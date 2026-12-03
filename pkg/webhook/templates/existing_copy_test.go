@@ -74,7 +74,7 @@ func TestRenderPlanComment_DiscardedCopyReadsAsARecordOnceApplying(t *testing.T)
 		},
 	})
 
-	assert.Contains(t, out, "**Applying automatically**",
+	assert.Contains(t, out, "**Applying now**",
 		"the fixture is the automatic path, which is what makes the section a record")
 	assert.Contains(t, out, "ℹ️ **This apply destroys work in progress**: 1 unfinished copy on the target\n")
 	assert.Contains(t, out, "- `orders` in `testapp` (last progress 3h 12m ago): the schema change differs from the one that started it")
@@ -208,7 +208,7 @@ func TestRenderPlanComment_AdoptedCopyReadsAsAnEventOnceApplying(t *testing.T) {
 		},
 	})
 
-	assert.Contains(t, out, "**Applying automatically**",
+	assert.Contains(t, out, "**Applying now**",
 		"the fixture is the automatic path, which is what makes both sections a record")
 	assert.Contains(t, out, "ℹ️ **This apply destroys work in progress**")
 	assert.Contains(t, out, "♻️ **Resuming work in progress**: 2 unfinished copies on the target will be continued")
@@ -534,7 +534,7 @@ func TestRenderPlanComment_PausedCommentsCloseTheSameWayAndWarnOnce(t *testing.T
 	}
 	out := RenderPlanComment(disclosed)
 	assert.Contains(t, out, footer)
-	assert.NotContains(t, out, "**Applying automatically**",
+	assert.NotContains(t, out, "**Applying now**",
 		"a nil cause means the reason is disclosed above, never that the apply is proceeding")
 	assert.Equal(t, 1, strings.Count(out, "⚠️"),
 		"the cause is surfaced once, by the section that explains it in full")
@@ -552,14 +552,14 @@ func TestRenderPlanComment_PausedCommentsCloseTheSameWayAndWarnOnce(t *testing.T
 		"- `orders` (alter) is in this plan\n")
 	assert.Contains(t, out, footer)
 	assert.Equal(t, 1, strings.Count(out, "⚠️"))
-	assert.NotContains(t, out, "**Applying automatically**")
+	assert.NotContains(t, out, "**Applying now**")
 	assert.Less(t, strings.Index(out, "⚠️"), strings.Index(out, footer),
 		"the warning belongs above the plan with the other disclosures, not in the footer")
 
 	// An apply already under way asks nothing, so neither the closing sentence
 	// nor a cause reaches the reader.
 	out = RenderPlanComment(base)
-	assert.Contains(t, out, "**Applying automatically**")
+	assert.Contains(t, out, "**Applying now**")
 	assert.NotContains(t, out, "review the plan above, then confirm manually")
 	assert.NotContains(t, out, "Confirmation required")
 }

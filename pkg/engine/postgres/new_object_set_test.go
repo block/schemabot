@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/block/pg-sprite/pkg/executor"
+	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -25,8 +26,76 @@ func TestNewObjectSetRefusalNamesTheFix(t *testing.T) {
 	assert.Equal(t, "`orders` and `refunds` can't be created in one change: index \"shared_idx\": "+executor.ErrDuplicateCreateName.Error()+". Rename the object in one of the files.", duplicate.Error())
 	require.ErrorIs(t, duplicate, executor.ErrDuplicateCreateName)
 
-	other := &newObjectSetRefusal{tables: []string{"a", "b", "c"}, err: errors.New("boom")}
+	other := &newObjectSetRefusal{tables: []string{"a", "b", "c"}, withTypes: true, err: errors.New("boom")}
 	assert.Equal(t, "`a`, `b` and `c` can't be created in one change with the enum types they use: boom. Apply the types first, then these tables.", other.Error())
+
+	linked := &newObjectSetRefusal{tables: []string{"categories", "posts"}, err: errors.New("boom")}
+	assert.Equal(t, "`categories` and `posts` can't be created in one change with the new tables they share foreign keys with: boom. Apply the tables they reference first, then these tables.", linked.Error())
+
+	alone := &newObjectSetRefusal{tables: []string{"posts"}, err: errors.New("boom")}
+	assert.Equal(t, "`posts` can't be created in one change with the new tables it shares foreign keys with: boom. Apply the tables it references first, then this table.", alone.Error())
+}
+
+// A foreign key cycle among new tables is refused naming each step of the
+// cycle, and found from any of its tables it is the same cycle.
+func TestNewTableCycleErrorNamesTheCycle(t *testing.T) {
+	pair := &newTableCycleError{tables: []string{"teams", "users"}}
+	assert.Equal(t, "These new tables form a foreign key cycle: `teams` references `users` and `users` references `teams`. SchemaBot creates each new table after the tables it references, so it can't create a cycle in one change. Leave one of the keys out, apply, then add that key in a later change.", pair.Error())
+	assert.Equal(t, (&newTableCycleError{tables: []string{"users", "teams"}}).key(), pair.key())
+	assert.NotEqual(t, (&newTableCycleError{tables: []string{"a", "b,c"}}).key(), (&newTableCycleError{tables: []string{"a,b", "c"}}).key(),
+		"two cycles whose names differ only in where a comma falls are different cycles")
+	assert.Equal(t, pair, newTableCycle(&pgstatement.ForeignKeyCycleError{Tables: []string{"users", "teams"}}), "a cycle reads from its first table by name")
+
+	three := &newTableCycleError{tables: []string{"a", "b", "c"}}
+	assert.Contains(t, three.Error(), "`a` references `b`, `b` references `c`, and `c` references `a`.")
+}
+
+func linkedMember(t *testing.T, table string, references ...string) newObjectSetMember {
+	t.Helper()
+	member, err := newObjectSetMemberFor(table, []engine.TableChange{{
+		Table:     table,
+		Operation: ddl.StatementCreateTable,
+		DDL:       "CREATE TABLE public." + table + " (id bigint PRIMARY KEY)",
+	}}, nil, references)
+	require.NoError(t, err)
+	return member
+}
+
+// New tables a foreign key connects are one set with no enum type, whichever
+// table sorts first, and a set reached through a table that also uses a new
+// type joins that type's set. Unconnected new tables stay apart.
+func TestNewObjectSetsGroupsTablesThroughTheirForeignKeys(t *testing.T) {
+	parser := postgresParser(t)
+	members := []newObjectSetMember{
+		linkedMember(t, "categories"),
+		linkedMember(t, "posts", "categories"),
+		linkedMember(t, "authors"),
+		linkedMember(t, "books", "authors"),
+	}
+
+	remaining, sets, refusals, err := newObjectSets("public", parser, nil, members)
+	require.NoError(t, err)
+	assert.Empty(t, refusals)
+	assert.Empty(t, remaining)
+	require.Len(t, sets, 2)
+	first, err := ddl.ParseNewObjectSet(parser, sets[0].DDL)
+	require.NoError(t, err)
+	assert.Empty(t, first.Types)
+	assert.Equal(t, []string{"categories", "posts"}, first.Tables)
+	second, err := ddl.ParseNewObjectSet(parser, sets[1].DDL)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"authors", "books"}, second.Tables)
+
+	typed := setMember(t, "orders", "status")
+	typed.references = []string{"categories"}
+	_, sets, refusals, err = newObjectSets("public", parser, []engine.TableChange{typeCreate("status")}, []newObjectSetMember{members[0], members[1], typed})
+	require.NoError(t, err)
+	assert.Empty(t, refusals)
+	require.Len(t, sets, 1)
+	joined, err := ddl.ParseNewObjectSet(parser, sets[0].DDL)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"status"}, joined.Types)
+	assert.Equal(t, []string{"categories", "posts", "orders"}, joined.Tables)
 }
 
 // A reviewed set whose tables pg-sprite would now run in another order is
@@ -56,7 +125,7 @@ func setMember(t *testing.T, table string, types ...string) newObjectSetMember {
 		Table:     table,
 		Operation: ddl.StatementCreateTable,
 		DDL:       "CREATE TABLE public." + table + " (" + strings.Join(columns, ", ") + ")",
-	}}, types)
+	}}, types, nil)
 	require.NoError(t, err)
 	return member
 }
@@ -152,13 +221,13 @@ func TestNewObjectSetMemberForAdmitsOnlyAPlainCreate(t *testing.T) {
 		"several changes": {[]engine.TableChange{create, create}, "plans 2 changes"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := newObjectSetMemberFor("orders", tc.changes, []string{"order_status"})
+			_, err := newObjectSetMemberFor("orders", tc.changes, []string{"order_status"}, nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.refusal)
 		})
 	}
 
-	member, err := newObjectSetMemberFor("orders", []engine.TableChange{create}, []string{"order_status"})
+	member, err := newObjectSetMemberFor("orders", []engine.TableChange{create}, []string{"order_status"}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "orders", member.table)
 	assert.Equal(t, []string{"order_status"}, member.types)

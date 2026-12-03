@@ -158,7 +158,10 @@ When the apply belongs to a PR, the PR is told: a `stop` command on the PR says
 so in its reply, and a `stop` sent from anywhere else gets a "Start Withdrawn"
 comment on the PR.
 A `stop` on a `stopped` apply with no `start` waiting is refused with
-`409 already_stopped`.
+`409 already_stopped`, and a `stop` or `cancel` on an apply that already
+finished is refused with `409 already_finished`. Neither is a failure: the
+command has nothing to act on, so the PR reply is headed "Nothing to Stop" or
+"Nothing to Cancel".
 A `stop` on an apply whose engine has no paused phase, such as PostgreSQL, is
 refused with `400` before anything is recorded. The error code names the next
 step: `stop_unsupported_cancel` when `cancel` ends it, `stop_unsupported_finishes`

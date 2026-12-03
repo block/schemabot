@@ -1680,7 +1680,7 @@ func normalizePlanNamespace(namespace string) string {
 
 // markAutoApplyCommentRefused edits the comment an automatic apply posted
 // before a change gate refused it, so its footer says the apply did not run
-// instead of "Applying automatically". It is best effort: a failed edit leaves
+// instead of "Applying now". It is best effort: a failed edit leaves
 // the refusal comment, which is posted either way, as the correct record. A
 // nil comment, the apply-confirm path, has nothing to edit. The edit claims only
 // what happened: the lock released only when this refusal released it, and the

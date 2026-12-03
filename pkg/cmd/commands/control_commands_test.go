@@ -188,15 +188,15 @@ func TestCancelCmdSendsNothingWhenThereIsNothingToCancel(t *testing.T) {
 		},
 		"completed": {
 			applyState: state.Apply.Completed,
-			want:       "Schema change already terminal (state: completed) - nothing to cancel\n",
+			want:       "Schema change already finished (completed), so there is nothing to cancel.\n",
 		},
 		"failed": {
 			applyState: state.Apply.Failed,
-			want:       "Schema change already terminal (state: failed) - nothing to cancel\n",
+			want:       "Schema change already finished (failed), so there is nothing to cancel.\n",
 		},
 		"already cancelled": {
 			applyState: state.Apply.Cancelled,
-			want:       "Schema change already terminal (state: cancelled) - nothing to cancel\n",
+			want:       "Schema change already finished (cancelled), so there is nothing to cancel.\n",
 		},
 	}
 	for name, tc := range cases {
