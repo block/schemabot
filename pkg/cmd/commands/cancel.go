@@ -89,7 +89,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 			return err
 		}
 		if !confirmed {
-			return nil
+			return cancelNotCarriedOut()
 		}
 	}
 
@@ -126,6 +126,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 			ApplyID:     cmd.ApplyID,
 			Reason:      settled.request.ErrorMessage,
 		})
+		return cancelNotCarriedOut()
 	case state.IsState(settled.state, state.Apply.Cancelled):
 		templates.WriteCancelSuccess(templates.CancelData{
 			Database:       cmd.Database,
@@ -173,10 +174,12 @@ func (cmd *CancelCmd) writeSettledAck(before string, settled cancelSettlement, l
 		State:       before,
 		EndState:    settled.state,
 	}
+	declined := false
 	switch {
 	case settled.state == "" && settled.request.declined():
 		ack.Outcome = controlOutcomeDeclined
 		ack.Reason = settled.request.ErrorMessage
+		declined = true
 	case state.IsState(settled.state, state.Apply.Cancelled):
 		ack.Outcome = controlOutcomeCancelled
 	case settled.state != "" && settled.request.completed():
@@ -189,7 +192,22 @@ func (cmd *CancelCmd) writeSettledAck(before string, settled cancelSettlement, l
 			fmt.Fprintf(os.Stderr, "The cancel is recorded, but its state could not be read: %v\n", lookupErr)
 		}
 	}
-	return writeJSON(ack)
+	if err := writeJSON(ack); err != nil {
+		return err
+	}
+	if declined {
+		return cancelNotCarriedOut()
+	}
+	return nil
+}
+
+// cancelNotCarriedOut is the status of a cancel that leaves the schema change
+// running: the operator did not confirm it, or the engine declined it. The
+// command has already said which, so the status is all that is left to
+// report, and a script reading it never takes a running schema change for a
+// cancelled one.
+func cancelNotCarriedOut() error {
+	return &ExitCodeError{Code: 1, Err: ErrSilent}
 }
 
 // cancelOperation is the control operation name the progress API reports a
