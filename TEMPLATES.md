@@ -7601,13 +7601,12 @@ schemabot apply -e staging
 
 **Schema `testapp`**
 
-**`orders`**: ❌ Failed (before row copy started)
+**`orders`**: ❌ Failed
 
 ```sql
 ALTER TABLE `orders`
     MODIFY COLUMN `status` enum('NEW','PENDING','SHIPPED','DELIVERED') NOT NULL;
 ```
-> ❌ Last error: preflight enumReorder check failed: reordering existing ENUM values on column `status` is unsafe: retained values must keep their relative order and new values must be appended at the end
 
 **`users`**: 🚫 Cancelled (not started)
 

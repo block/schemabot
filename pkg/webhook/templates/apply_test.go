@@ -1239,35 +1239,9 @@ func TestRenderApplyStatusComment_FailedBeforeRowCopyHasNoProgressBar(t *testing
 
 	result := RenderApplyStatusComment(data)
 
-	assert.Contains(t, result, "**`profiles`**: ❌ Failed (before row copy started)")
+	assert.Contains(t, result, "**`profiles`**: ❌ Failed\n")
 	assert.NotContains(t, result, "🟥", "no red bar segments for a copy that never started")
 	assert.NotContains(t, result, "⬜", "no empty bar segments for a copy that never started")
-}
-
-// An instant DDL change has no row copy phase, so its failure renders a plain
-// failed label — no progress bar, and no mention of row copy.
-func TestRenderApplyStatusComment_FailedInstantDDLHasPlainLabel(t *testing.T) {
-	data := ApplyStatusCommentData{
-		Database:    "testapp",
-		Environment: "qa",
-		State:       state.Apply.Failed,
-		Engine:      "Spirit",
-		Tables: []TableProgressData{
-			{
-				TableName: "profiles",
-				DDL:       "ALTER TABLE `profiles` ADD COLUMN `nickname` VARCHAR(64) NULL",
-				Status:    state.Task.Failed,
-				IsInstant: true,
-			},
-		},
-	}
-
-	result := RenderApplyStatusComment(data)
-
-	assert.Contains(t, result, "**`profiles`**: ❌ Failed\n")
-	assert.NotContains(t, result, "(before row copy started)", "instant DDL has no row copy phase to reference")
-	assert.NotContains(t, result, "🟥")
-	assert.NotContains(t, result, "⬜")
 }
 
 // A failure after row copy made progress keeps the red progress bar: the bar
@@ -1309,7 +1283,6 @@ func TestRenderApplyStatusComment_FailedAfterCopyProgressKeepsBar(t *testing.T) 
 			result := RenderApplyStatusComment(data)
 
 			assert.Contains(t, result, "❌ Failed")
-			assert.NotContains(t, result, "(before row copy started)")
 			assert.Contains(t, result, "🟥", "failed bar shows the progress the copy actually made")
 		})
 	}
@@ -1370,6 +1343,13 @@ func TestRenderApplyStatusComment_FailedTableErrorLine(t *testing.T) {
 		assert.Equal(t, 1, strings.Count(result, "preflight enumReorder check failed"))
 	})
 
+	t.Run("apply error naming the table is not repeated below the row", func(t *testing.T) {
+		result := render("table users failed: preflight enumReorder check failed", "preflight enumReorder check failed", 0)
+		assert.Contains(t, result, "> ❌ **Error:** table users failed: preflight enumReorder check failed")
+		assert.NotContains(t, result, "> ❌ Last error:")
+		assert.Equal(t, 1, strings.Count(result, "preflight enumReorder check failed"))
+	})
+
 	t.Run("table without an error renders no error line", func(t *testing.T) {
 		result := render("apply-level failure", "", 35)
 		assert.NotContains(t, result, "> ❌ Last error:")
@@ -1387,7 +1367,7 @@ func TestRenderApplyStatusComment_FailedTableErrorLine(t *testing.T) {
 
 	t.Run("pre-copy failure renders error line without a progress bar", func(t *testing.T) {
 		result := render("1 of 2 tables failed", "preflight enumReorder check failed", 0)
-		assert.Contains(t, result, "**`users`**: ❌ Failed (before row copy started)")
+		assert.Contains(t, result, "**`users`**: ❌ Failed\n")
 		assert.Contains(t, result, "> ❌ Last error: preflight enumReorder check failed")
 		assert.NotContains(t, result, "0%")
 	})

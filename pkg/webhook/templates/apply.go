@@ -1184,19 +1184,16 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 	case state.Task.Failed:
 		// A progress bar asserts that row copy happened. When the engine failed
 		// before copying a single row (e.g. a preflight check rejected the
-		// change), a red 0% bar reads as a copy that started and stalled — render
-		// the failure without one. An instant DDL change has no row copy phase
-		// at all, so its failure label does not mention one.
-		switch pct := ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied); {
-		case pct > 0:
+		// change, or the step copies no rows at all), a red 0% bar reads as a
+		// copy that started and stalled — render the failure without one. The
+		// DDL line below names the step that failed.
+		if pct := ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied); pct > 0 {
 			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", inlineCode(table.TableName), ui.ProgressBarFailed(pct))
-		case table.IsInstant:
+		} else {
 			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed\n", inlineCode(table.TableName))
-		default:
-			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed (before row copy started)\n", inlineCode(table.TableName))
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
-		if taskErrorAddsDetail(table.ErrorMessage, applyError) {
+		if taskErrorAddsDetail(table.TableName, table.ErrorMessage, applyError) {
 			writeTableErrorLine(sb, glyph.Failed, table.ErrorMessage)
 		}
 
