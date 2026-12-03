@@ -200,11 +200,41 @@ jobs:
         run: make test-unit
       - name: "Consumer-module startup test"
         run: make test-consumer-module
-      - name: "Binary module test"
-        env:
-          # The binary's module needs a newer Go than go.mod; let the go
-          # command fetch it.
-          GOTOOLCHAIN: auto
+
+  binary-module:
+    name: "Binary Module Tests"
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # A pull request that changes the binary's dependencies restores main's
+    # cache without them, so this job compiles cloudflared and its
+    # dependencies from source with the race detector. That build gets a
+    # budget of its own instead of spending the unit tests' one.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - name: "Configure Go"
+        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        with:
+          # The binary's module needs a newer Go than the root go.mod.
+          go-version-file: cmd/schemabot/go.mod
+          cache: false
+      - name: "Restore Go cache"
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', 'cmd/schemabot/go.sum', '.github/go-cache-epoch') }}
+          restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
+      # See the Unit Tests job: keep the restored build cache whole.
+      - name: "Keep the restored Go build cache"
+        run: |
+          set -euo pipefail
+          gocache="$(go env GOCACHE)"
+          mkdir -p "$gocache"
+          date +%s > "$gocache/trim.txt"
+      - name: "Test"
         run: make test-binary-module
 
   integration:

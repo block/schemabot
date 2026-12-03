@@ -150,6 +150,8 @@ func TestOpenFailsWhenCloudflaredExits(t *testing.T) {
 	useFake(t, &fakeCloudflared{exitErr: errors.New("failed to request quick Tunnel")})
 	_, err := Provider("dev").Open(t.Context(), "http://127.0.0.1:4567", discard())
 	require.ErrorContains(t, err, "failed to request quick Tunnel")
+	assert.ErrorContains(t, err, "cloudflared stopped before Cloudflare issued a quick tunnel address")
+	assert.ErrorContains(t, err, "can block api.trycloudflare.com; try another network")
 }
 
 // A tunnel that stops after it opened reports why on Done, so the server can
@@ -313,4 +315,6 @@ func TestCloudflaredErrorsDoNotExitTheProcess(t *testing.T) {
 	}})
 	err := app.RunContext(t.Context(), []string{"cloudflared", "tunnel"})
 	require.ErrorContains(t, err, "failed to request quick Tunnel")
+	assert.ErrorContains(t, err, "cloudflared stopped before Cloudflare issued a quick tunnel address")
+	assert.ErrorContains(t, err, "can block api.trycloudflare.com; try another network")
 }

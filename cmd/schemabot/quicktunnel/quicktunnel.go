@@ -242,6 +242,11 @@ func waitReady(ctx context.Context, t *quickTunnel, metricsURL string) (string, 
 		}
 		select {
 		case err := <-t.done:
+			if hostname == "" {
+				return "", fmt.Errorf("cloudflared stopped before Cloudflare issued a quick tunnel address: %w. "+
+					"A network that filters outbound traffic, such as a company network or VPN, can block "+
+					"api.trycloudflare.com; try another network", err)
+			}
 			return "", fmt.Errorf("cloudflared stopped before the tunnel connected: %w", err)
 		case <-ctx.Done():
 			if lastErr != nil {
