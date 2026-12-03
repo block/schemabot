@@ -28,6 +28,12 @@ import (
 type contentTreeRepo struct {
 	head       map[string]string
 	defaultTip map[string]string
+	// headRef and tipRef name the two commits; they default to "head-sha"
+	// and "default-tip-sha". A full object name lets the client's cache keep
+	// the commits' root trees across calls, as it does for real commits.
+	headRef, tipRef string
+	// requests counts every request the client sends, of any kind.
+	requests atomic.Int64
 
 	mu sync.Mutex
 	// trees maps each minted tree SHA to the commit and directory it lists.
@@ -45,6 +51,9 @@ type contentTreeRepo struct {
 	// failTree, when set, answers that tree's read with an error, after any
 	// together wait.
 	failTree string
+	// failTreeUnavailable answers failTree's read as GitHub being
+	// unavailable rather than as an error GitHub returned.
+	failTreeUnavailable bool
 	// unavailable answers every tree read as GitHub being unavailable.
 	unavailable bool
 }
@@ -54,8 +63,22 @@ type contentTree struct {
 	dir   string
 }
 
+func (r *contentTreeRepo) headName() string {
+	if r.headRef != "" {
+		return r.headRef
+	}
+	return "head-sha"
+}
+
+func (r *contentTreeRepo) tipName() string {
+	if r.tipRef != "" {
+		return r.tipRef
+	}
+	return "default-tip-sha"
+}
+
 func (r *contentTreeRepo) commits() map[string]map[string]string {
-	return map[string]map[string]string{"head-sha": r.head, "default-tip-sha": r.defaultTip}
+	return map[string]map[string]string{r.headName(): r.head, r.tipName(): r.defaultTip}
 }
 
 // subtreeSHA names dir at paths by its content: every path and blob under it.
@@ -106,16 +129,24 @@ func (r *contentTreeRepo) serve(t *testing.T, mux *http.ServeMux) {
 	t.Helper()
 	r.trees = map[string]contentTree{}
 	r.reads = map[string]int{}
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		r.requests.Add(1)
+		t.Errorf("unexpected GitHub request %s %s", req.Method, req.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	})
 	mux.HandleFunc("GET /repos/octocat/hello-world", func(w http.ResponseWriter, _ *http.Request) {
+		r.requests.Add(1)
 		assert.NoError(t, json.NewEncoder(w).Encode(gh.Repository{DefaultBranch: new("main")}))
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/ref/heads/main", func(w http.ResponseWriter, _ *http.Request) {
+		r.requests.Add(1)
 		assert.NoError(t, json.NewEncoder(w).Encode(gh.Reference{
 			Ref:    new("refs/heads/main"),
-			Object: &gh.GitObject{Type: new("commit"), SHA: new("default-tip-sha")},
+			Object: &gh.GitObject{Type: new("commit"), SHA: new(r.tipName())},
 		}))
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/{sha}", func(w http.ResponseWriter, req *http.Request) {
+		r.requests.Add(1)
 		n := r.inFlight.Add(1)
 		defer r.inFlight.Add(-1)
 		for {
@@ -144,6 +175,9 @@ func (r *contentTreeRepo) serve(t *testing.T, mux *http.ServeMux) {
 		}
 		r.mu.Lock()
 		fail, unavailable := sha == r.failTree, r.unavailable
+		if fail && r.failTreeUnavailable {
+			fail, unavailable = false, true
+		}
 		r.mu.Unlock()
 		if unavailable {
 			w.WriteHeader(http.StatusServiceUnavailable)

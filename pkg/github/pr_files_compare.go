@@ -13,8 +13,9 @@ import (
 // proposalComparisonReadsInFlight bounds the tree reads one comparison sends
 // at once. The comparison reads no more levels for being parallel, so the
 // bound only caps how hard one pull request leans on the installation at a
-// time, well inside GitHub's limit on concurrent requests.
-const proposalComparisonReadsInFlight = 4
+// time, well inside GitHub's limit on concurrent requests. Tests vary it to
+// show the request count does not depend on it.
+var proposalComparisonReadsInFlight = 4
 
 // comparisonSide names a ref in an error, so an operator can tell which side
 // of the comparison a failed read was for.
