@@ -78,6 +78,8 @@ func TestDroppedTablesRefusesEntriesTheConfigContradicts(t *testing.T) {
 
 	err = drops.RefuseDeclared("app", []string{"Orders"})
 	require.Error(t, err)
+	var refused *PlanRefusedError
+	assert.ErrorAs(t, err, &refused, "a drop_tables entry a schema file declares is a plan refusal")
 	assert.Contains(t, err.Error(), `drop_tables entry "orders" (the file spells it "Orders") is also declared by a schema file in namespace "app"`)
 	err = drops.RefuseDeclared("app", []string{"orders"})
 	require.Error(t, err)
@@ -92,5 +94,7 @@ func TestRefuseDropTablesOnUnsupportedEngines(t *testing.T) {
 	require.NoError(t, RefuseDropTables("PostgreSQL", nil))
 	err := RefuseDropTables("PostgreSQL", []string{"_jobs_old"})
 	require.Error(t, err)
+	var refused *PlanRefusedError
+	assert.ErrorAs(t, err, &refused, "drop_tables on an engine that ignores it is a plan refusal")
 	assert.Contains(t, err.Error(), "drop_tables is supported only on MySQL, and this is a PostgreSQL target")
 }
