@@ -116,6 +116,9 @@ type DDLChange struct {
 	// Notes are facts the engine reported about running the change that its
 	// DDL does not show, each printed above the DDL as a comment.
 	Notes []string
+	// Refused marks a change an engine refuses. The summary counts it as
+	// refused rather than as work, so it never reads as a table to alter.
+	Refused bool
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -466,6 +469,10 @@ func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, fi
 func ddlSummaryParts(changes []DDLChange) []string {
 	var counts ui.PlanCounts
 	for _, c := range changes {
+		if c.Refused {
+			counts.AddRefused()
+			continue
+		}
 		// ChangeType arrives either bare ("ALTER") or with the proto enum
 		// prefix ("CHANGE_TYPE_ALTER"); both name the same operation.
 		op := strings.ToLower(strings.TrimPrefix(strings.ToUpper(c.ChangeType), "CHANGE_TYPE_"))

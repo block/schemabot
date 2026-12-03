@@ -1116,7 +1116,7 @@ ALTER TABLE `orders` ADD COLUMN `notes` text;
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **2** changes refused
 
 
 ---
@@ -1156,7 +1156,7 @@ ALTER TABLE orders ADD COLUMN notes text;
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **1** change refused
 
 
 ---
@@ -1191,7 +1191,7 @@ CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **1** table to alter, **1** index to create
+📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused
 
 
 ---
@@ -1655,7 +1655,7 @@ ALTER TABLE users ADD COLUMN order_ref text UNIQUE;
 ALTER TABLE orders ADD COLUMN notes text;
 ```
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **1** change refused
 
 ---
 
@@ -4541,7 +4541,7 @@ Options: ⏸️ Defer Cutover
        ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
        ALTER TABLE public.events DROP CONSTRAINT events_kind_not_null_check;
 
-📋 Plan: 1 table to alter
+📋 Plan: 4 changes refused
 
 ⛔ Cannot apply: 4 changes the engine refuses to execute
   - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
@@ -4567,7 +4567,7 @@ An apply will fail on these statements. Each reason names its fix: make it and p
      ~ orders
        ALTER TABLE public.orders ALTER COLUMN total TYPE numeric(12, 2);
 
-📋 Plan: 1 table to alter
+📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
   - orders: the statement is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
@@ -9153,7 +9153,7 @@ ALTER TABLE `users`
     ADD PRIMARY KEY(`id`, `tenant_id`);
 ```
 
-📋 **Plan**: **1** table to alter
+📋 **Plan**: **1** change refused
 
 ---
 
@@ -9183,7 +9183,7 @@ DROP TABLE app.tickets;
 ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
 ```
 
-📋 **Plan**: **1** table to alter, **1** table to drop
+📋 **Plan**: **1** table to drop, **1** change refused
 
 ---
 

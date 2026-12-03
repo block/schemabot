@@ -13,6 +13,32 @@ import (
 // read as "no changes" on a safety-critical surface — and its create/alter/drop
 // and vschema counts must match the plan comment's summary.
 func TestSummarizeChanges(t *testing.T) {
+	t.Run("counts a refused statement apart from the work", func(t *testing.T) {
+		const refused = "ALTER TABLE users ALTER COLUMN email TYPE citext"
+		data := PlanCommentData{
+			DatabaseType: "postgres",
+			Changes: []KeyspaceChangeData{{
+				Keyspace:   "public",
+				Statements: []string{"ALTER TABLE orders ADD COLUMN note text", refused},
+				Refused:    map[string]bool{refused: true},
+			}},
+		}
+		assert.Equal(t, "1 alter, 1 refused", SummarizeChanges(data))
+	})
+
+	t.Run("counts refusals for a database type with no parser", func(t *testing.T) {
+		const refused = "ALTER TABLE users ADD COLUMN email text"
+		data := PlanCommentData{
+			DatabaseType: "unknown",
+			Changes: []KeyspaceChangeData{{
+				Keyspace:   "app",
+				Statements: []string{"ALTER TABLE orders ADD COLUMN note text", refused},
+				Refused:    map[string]bool{refused: true},
+			}},
+		}
+		assert.Equal(t, "1 DDL statement, 1 refused", SummarizeChanges(data))
+	})
+
 	t.Run("counts create, alter, drop", func(t *testing.T) {
 		data := PlanCommentData{
 			DatabaseType: "mysql",

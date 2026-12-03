@@ -280,6 +280,11 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 			})
 			at = len(groups) - 1
 			byPlan[key] = at
+		} else {
+			// The group renders its first member's DDL, and a later member
+			// can refuse a statement the first runs, so the summary counts
+			// it as refused for the whole group.
+			groups[at].Changes = templates.WithRefusals(groups[at].Changes, memberPlanChanges(e.ChangeSet))
 		}
 		groups[at].Members = append(groups[at].Members, names[i])
 		for _, bc := range memberBlockedChanges(e.ChangeSet) {
@@ -659,6 +664,7 @@ func addUnsafeTarget(list *[]templates.UnsafeChangeData, change templates.Unsafe
 // renderer should not be the thing that decides a shape is impossible.
 func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 	shardsByNamespace := make(map[string][]templates.KeyspaceShardChange, len(cs.Shards))
+	refusedOnShards := make(map[string][]string)
 	var shardedNamespaces []string
 	for _, sp := range cs.Shards {
 		if sp == nil {
@@ -670,6 +676,9 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 				continue
 			}
 			shard.Statements = append(shard.Statements, tc.GetDdl())
+			if strings.EqualFold(tc.GetExecutionMode(), engine.ExecutionModeBlocked) {
+				refusedOnShards[sp.GetNamespace()] = append(refusedOnShards[sp.GetNamespace()], tc.GetDdl())
+			}
 		}
 		// A shard with nothing to run already matches the desired schema while
 		// its siblings change. It is carried as a satisfied group rather than
@@ -706,8 +715,12 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 			}
 			ks.Statements = append(ks.Statements, tc.GetDdl())
 			markCatalogOnly(&ks, tc.GetDdl(), apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()))
+			markRefused(&ks, tc.GetDdl(), strings.EqualFold(tc.GetExecutionMode(), engine.ExecutionModeBlocked))
 			addChangeNotes(&ks, tc.GetDdl(), tc.GetNotes())
 			recordStatementTable(&ks, tc.GetDdl(), tc.GetTableName())
+		}
+		for _, stmt := range refusedOnShards[sc.GetNamespace()] {
+			markRefused(&ks, stmt, true)
 		}
 		setNamespaceWork(&ks, &apitypes.SchemaChangeResponse{Namespace: sc.GetNamespace(), Metadata: sc.GetMetadata()})
 		changes = append(changes, ks)
@@ -716,7 +729,11 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 		if named[ns] {
 			continue
 		}
-		changes = append(changes, templates.KeyspaceChangeData{Keyspace: ns, Shards: shardsByNamespace[ns]})
+		ks := templates.KeyspaceChangeData{Keyspace: ns, Shards: shardsByNamespace[ns]}
+		for _, stmt := range refusedOnShards[ns] {
+			markRefused(&ks, stmt, true)
+		}
+		changes = append(changes, ks)
 	}
 	return changes
 }

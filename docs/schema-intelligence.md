@@ -2067,7 +2067,7 @@ Staging
      ~ users
        ALTER TABLE `users` DROP PRIMARY KEY;
 
-📋 Plan: 1 table to alter
+📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
   - users: dropping primary key is not supported; direct execution is enabled but SchemaBot lacks a grant it needs to end sessions blocking the statement: grant its database user SELECT on performance_schema, PROCESS, and CONNECTION_ADMIN (or SUPER), then plan again

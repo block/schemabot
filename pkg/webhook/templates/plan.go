@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -806,6 +807,11 @@ type KeyspaceChangeData struct {
 	// statement the dialect's parser names no table for, such as a DROP INDEX,
 	// still groups with the other steps of its table's change.
 	Tables map[string]string
+	// Refused names, by statement, the changes an engine refuses, in the
+	// namespace view or on any shard. The plan summary counts them as refused
+	// rather than as work, so a refused change never reads as a table to
+	// alter.
+	Refused map[string]bool
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -2303,6 +2309,9 @@ func SummarizeChanges(data PlanCommentData) string {
 				prefix = "other "
 			}
 			return fmt.Sprintf("%d %sDDL %s", count, prefix, pluralize("statement", count))
+		},
+		func(count int) string {
+			return fmt.Sprintf("%d refused", count)
 		})
 	ddlSummary := strings.Join(parts, ", ")
 
@@ -2346,8 +2355,9 @@ func createdTableWithRowSecurity(parser ddl.StatementParser, keyspace, stmt stri
 // recognized statement outside every bucket contributes to other so the
 // summary stays complete; the shared counter decides which bucket each
 // classified statement lands in, so the CLI and the comment cannot disagree
-// on it. A database type with no registered parser yields no counts at all,
-// and the callers' raw-total fallback carries the statement count.
+// on it. A refused statement is counted as refused whatever the dialect. A
+// database type with no registered parser yields no other counts, and the
+// callers' raw-total fallback carries the rest of the statement count.
 func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.PlanCounts {
 	var counts ui.PlanCounts
 	parser, err := ddl.ParserForDialect(schema.DialectForDatabaseType(databaseType))
@@ -2355,11 +2365,22 @@ func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.P
 		slog.Warn("plan summary cannot classify statements; the summary will report the raw DDL statement total instead of create/alter/drop counts",
 			"database_type", databaseType, "error", err)
 		// The callers' raw-total fallback carries the count when classification
-		// is unavailable.
+		// is unavailable, less the refused statements counted here.
+		for _, ks := range changes {
+			for _, stmt := range keyspaceStatements(ks) {
+				if ks.Refused[stmt] {
+					counts.AddRefused()
+				}
+			}
+		}
 		return counts
 	}
 	for _, ks := range changes {
 		for _, stmt := range keyspaceStatements(ks) {
+			if ks.Refused[stmt] {
+				counts.AddRefused()
+				continue
+			}
 			stmtType, table, classifyErr := parser.Classify(stmt)
 			if classifyErr != nil {
 				createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)
@@ -3367,9 +3388,46 @@ func RendersTargetPlans(drift *DeploymentDriftData) bool {
 // renders its own members' plan.
 func targetPlanChanges(g DeploymentPlanGroup, data PlanCommentData) []KeyspaceChangeData {
 	if g.Primary && hasChanges(data.Changes) {
-		return data.Changes
+		// The group's other members can refuse a statement the primary's
+		// own plan runs, and the group carries their refusals.
+		return WithRefusals(data.Changes, g.Changes)
 	}
 	return g.Changes
+}
+
+// WithRefusals is changes with every statement from also marked refused
+// where also refuses it in the same keyspace. changes is not modified: each
+// keyspace that gains a refusal is a copy with its own Refused map.
+func WithRefusals(changes, also []KeyspaceChangeData) []KeyspaceChangeData {
+	refused := make(map[string]map[string]bool)
+	for _, ks := range also {
+		for stmt, r := range ks.Refused {
+			if !r {
+				continue
+			}
+			if refused[ks.Keyspace] == nil {
+				refused[ks.Keyspace] = make(map[string]bool)
+			}
+			refused[ks.Keyspace][stmt] = true
+		}
+	}
+	if len(refused) == 0 {
+		return changes
+	}
+	out := slices.Clone(changes)
+	for i := range out {
+		extra := refused[out[i].Keyspace]
+		if len(extra) == 0 {
+			continue
+		}
+		merged := maps.Clone(out[i].Refused)
+		if merged == nil {
+			merged = make(map[string]bool, len(extra))
+		}
+		maps.Copy(merged, extra)
+		out[i].Refused = merged
+	}
+	return out
 }
 
 // targetPlanID is the stored plan a target group's DDL comes from, the one a
@@ -3657,6 +3715,14 @@ func combinedTargetPlanChanges(data PlanCommentData) []KeyspaceChangeData {
 				finalizeOnly[ks.Keyspace] = true
 			}
 			for _, stmt := range keyspaceStatements(ks) {
+				// A statement any target refuses is counted as refused,
+				// whichever target's copy of it is kept.
+				if ks.Refused[stmt] {
+					if combined[i].Refused == nil {
+						combined[i].Refused = make(map[string]bool)
+					}
+					combined[i].Refused[stmt] = true
+				}
 				if _, dup := seen[ks.Keyspace][stmt]; dup {
 					continue
 				}
