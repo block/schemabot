@@ -154,6 +154,7 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 		{name: "revert", comment: "schemabot revert apply_123 -e production", message: "revert queued"},
 		{name: "skip-revert", comment: "schemabot skip-revert apply_123 -e production", message: "skip-revert queued"},
 		{name: "rollback-confirm", comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
+		{name: "cutover", comment: "schemabot cutover apply_123 -e production", message: "cutover queued"},
 		{name: "release", comment: "schemabot release apply_123 -e production", message: "release queued"},
 		{name: "freeze approve", comment: "schemabot freeze approve ovr-1a2b3c", message: "freeze queued"},
 	}
@@ -649,6 +650,89 @@ func TestDurableIssueCommentDriverRetriesRollbackApplyLookupFailure(t *testing.T
 	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
 }
 
+// A routed cutover command reaches the command core through the driver with
+// the payload's apply ID intact: an apply ID this deployment does not store
+// draws the apply-not-found answer naming that ID, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersCutoverThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot cutover apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{webhookEvents: store, applies: &planControlApplyStore{}}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven cutover command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "apply-not-found cutover answer")
+	require.Contains(t, body, "Apply not found: apply_a1b2c3")
+}
+
+// A storage failure while looking up the apply to cut over is retryable: the
+// cutover was acknowledged, so the driver re-drives it rather than dropping it
+// on a transient storage blip, and the intermediate attempt stays silent.
+func TestDurableIssueCommentDriverRetriesCutoverApplyLookupFailure(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot cutover apply_a1b2c3 -e staging"))
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{err: errors.New("apply lookup failed")},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	before := time.Now()
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.NotNil(t, failure.retryAfter, "apply lookup failure must stay retryable")
+		require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+		require.Contains(t, failure.errMsg, "apply lookup failed")
+	default:
+		require.FailNow(t, "expected cutover apply-lookup failure to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+}
+
+// The driver re-drives a cutover delivery whose earlier attempt already ran
+// the cutover but did not complete the delivery. The re-drive carries the same
+// comment, so it is the same command: it answers with how the first run ended
+// instead of running the cutover again, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersAReDrivenCutoverWithTheFirstRun(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot cutover apply-123 -e staging"))
+	apply := commandIDTestApply()
+	apply.PullRequest = 7
+	apply.State = state.Apply.Completed
+	metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
+	require.NoError(t, err)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{apply: apply},
+		controls: &settledCutoverControlStore{cutover: &storage.ApplyControlRequest{
+			ApplyID:   apply.ID,
+			Operation: storage.ControlOperationCutover,
+			Status:    storage.ControlRequestCompleted,
+			Metadata:  metadata,
+		}},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the re-driven cutover command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "cutover already handled answer")
+	require.Contains(t, body, "## Cutover Already Handled")
+	require.Contains(t, body, "SchemaBot already handled this cutover command, and the cutover ran. The schema change is now `completed`")
+}
+
 // A routed release command reaches the command core through the driver with
 // the payload's apply ID intact: an apply ID this deployment does not store
 // draws the apply-not-found answer naming that ID, and the delivery completes.
@@ -1092,6 +1176,34 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneRetryFailure(t *testing.T)
 	require.Contains(t, body, "Unlock Failed")
 	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
 	require.NotContains(t, body, "lock lookup failed")
+	require.Empty(t, comments, "the final attempt must post only one answer")
+}
+
+// A cutover that exhausts its attempts gets the driver's one terminal answer
+// too. The driver finds the command through durableIssueCommentCommandReady, so
+// this fails if cutover drops out of that list.
+func TestDurableIssueCommentDriverFinalAttemptPostsOneCutoverFailure(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot cutover apply_a1b2c3 -e staging")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{err: errors.New("apply lookup failed")},
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.Nil(t, failure.retryAfter, "the final attempt is terminal")
+	default:
+		require.FailNow(t, "expected the final cutover attempt to be marked failed")
+	}
+	require.Empty(t, store.completed)
+	body := requireComment(t, comments, "terminal cutover failure")
+	require.Contains(t, body, "Cutover Failed")
+	require.NotContains(t, body, "apply lookup failed")
 	require.Empty(t, comments, "the final attempt must post only one answer")
 }
 

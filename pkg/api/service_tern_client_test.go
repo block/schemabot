@@ -403,3 +403,19 @@ func TestService_RegisterEngineDuringLocalClientConstruction(t *testing.T) {
 		require.NoError(t, err)
 	}
 }
+
+// A panic while resolving a deployment's client fails that request with an
+// error. The resolution runs in its own goroutine, where nothing else would
+// recover the panic, so without this one bad config or secrets branch would
+// crash the whole server.
+func TestTernClientResolutionPanicFailsTheRequest(t *testing.T) {
+	svc := newTernClientTestService(t, newTernResolver(), "orders")
+	svc.newLocalTernClientFn = func(_, _, _ string, _ EnvironmentConfig) (tern.Client, error) {
+		panic("nil config branch")
+	}
+
+	result := receiveTernClientResult(t, ternClientAsync(svc, "orders"))
+	require.Error(t, result.err)
+	assert.Nil(t, result.client)
+	assert.Contains(t, result.err.Error(), "resolve tern client for orders/staging: panicked: nil config branch")
+}

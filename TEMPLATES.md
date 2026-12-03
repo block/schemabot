@@ -8654,7 +8654,7 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 
 *Applied by @jackjackbits at 2026-03-15 11:00:00 UTC*
 
-> ❌ **Error:** Error 1062: Duplicate entry &#39;12345&#39; for key &#39;addresses.idx_user_id&#39;
+> ❌ **Error:** Error 1062: Duplicate entry &#39;[value redacted]&#39; for key &#39;addresses.idx_user_id&#39;
 
 4 of 8 tables completed before failure.
 
@@ -8713,7 +8713,7 @@ schemabot apply -e staging
 2026-03-15 14:22:00 UTC [INF] Apply claimed by driver [queued -> running]
 2026-03-15 14:22:15 UTC [INF] Task started: schema change on `addresses`
 2026-03-15 14:25:00 UTC [WRN] Copy throttled by replication lag (1.2s)
-2026-03-15 14:28:00 UTC [ERR] Task failed: Error 1062: Duplicate entry '12345' for key 'addresses.idx_user_id'
+2026-03-15 14:28:00 UTC [ERR] Task failed: Error 1062: Duplicate entry '[value redacted]' for key 'addresses.idx_user_id'
 2026-03-15 14:29:00 UTC [ERR] Apply failed [running -> failed]
 ```
 
@@ -11093,7 +11093,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 **Targets**: 40 completed, 8 running, 79 queued, 1 failed (8 at a time)
 
-> ❌ **First failure:** <code>us/orders_062</code> — Error 1062: Duplicate entry &#39;12345&#39; for key &#39;orders.idx_user_id&#39;
+> ❌ **First failure:** <code>us/orders_062</code> — Error 1062: Duplicate entry &#39;[value redacted]&#39; for key &#39;orders.idx_user_id&#39;
 
 - ❌ `us` — 40 completed, 4 running, 19 queued, 1 failed (64 targets)
 - 🔄 `eu` — 4 running, 60 queued (64 targets)
@@ -11133,7 +11133,7 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 
 | Target | Status |
 | --- | --- |
-| `orders_062` | ❌ failed — Error 1062: Duplicate entry &#39;12345&#39; for key &#39;orders.idx_user_id&#39; |
+| `orders_062` | ❌ failed — Error 1062: Duplicate entry &#39;[value redacted]&#39; for key &#39;orders.idx_user_id&#39; |
 
 </dd></dl>
 </details>

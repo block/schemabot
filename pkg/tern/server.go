@@ -221,6 +221,17 @@ func callerAbandonedHealthCheck(ctx context.Context) bool {
 func (s *Server) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
 	resp, err := s.client.PullSchema(ctx, req)
 	if err != nil {
+		// A read the caller abandoned or ran out of budget for says nothing
+		// about the target, so it is answered with the context's own status
+		// rather than Internal. The caller owns that outcome and logs it once;
+		// an Internal answer here would count every abandoned namespace read
+		// as a data-plane failure.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			s.logger.DebugContext(ctx, "pull schema ended with its request context",
+				"database", req.GetDatabase(), "environment", req.GetEnvironment(),
+				"namespace", req.GetNamespace(), "context_error", ctxErr, "error", err)
+			return nil, status.FromContextError(ctxErr).Err()
+		}
 		if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
 			// The target refused what the pull needs, and every retry meets the
 			// same target. The caller reads the refusal's own text; the wraps

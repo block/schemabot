@@ -152,6 +152,25 @@ func TestEveryDisallowedObjectSaysWhereItGoes(t *testing.T) {
 	}
 }
 
+// A file that installs an extension or creates a schema is refused with the
+// step SchemaBot leaves to the operator: install or create it on the database
+// outside SchemaBot, then drop the statement from the file. A table can still
+// use an extension's types once the extension is installed.
+func TestPlanSaysToInstallExtensionsAndCreateSchemasOutsideSchemaBot(t *testing.T) {
+	refused := refusedSchemaFiles(t, schema.SchemaFiles{
+		"public": {Files: map[string]string{
+			"users.sql": "CREATE EXTENSION IF NOT EXISTS citext;\n" +
+				"CREATE SCHEMA billing;\n" +
+				"CREATE TABLE users (id bigint PRIMARY KEY, email citext);\n",
+		}},
+	})
+	require.Len(t, refused.Problems, 2)
+	assert.Equal(t, 1, refused.Problems[0].Line)
+	assert.Equal(t, "SchemaBot doesn't install extensions. Install this extension on the database outside SchemaBot, in public or a schema on the database's search_path, and remove the statement from the file. Tables can then use its types.", refused.Problems[0].Message)
+	assert.Equal(t, 2, refused.Problems[1].Line)
+	assert.Equal(t, "SchemaBot doesn't create schemas. Create this schema on the database outside SchemaBot, and remove the statement from the file.", refused.Problems[1].Message)
+}
+
 // A foreign key declared as a separate ALTER TABLE, the way a generated
 // change script declares it, is refused with where it goes instead: the
 // referencing table's CREATE TABLE.

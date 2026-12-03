@@ -318,8 +318,9 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 
 Error text SchemaBot did not author (dial failures, DSN fragments, hostnames, engine output) is
 never rendered into PR or check markdown as it arrived. Before reaching either surface it has
-control and bidi-format characters stripped, connection details redacted, and its length clamped,
-and it is escaped so it cannot inject markup or break out of the structure holding it. A message
+control and bidi-format characters stripped, connection details and the row values it quotes
+redacted, and its length clamped, and it is escaped so it cannot inject markup or break out of
+the structure holding it. A message
 that sanitizes away to nothing is never published as an empty one: a Check Run summary falls back
 to a fixed line, since a Check Run has to carry some summary, while a comment simply omits the
 error block rather than rendering an empty quote.
@@ -331,7 +332,8 @@ makes it hold: the callers that pass an error through to a comment do not indivi
 be careful. The unredacted error goes to the server log next to the repo, PR, environment,
 database, and command, so nothing is lost for triage. Inbound webhook payloads are size-bounded
 before decode. *Enforced:* the comment and table-cell sanitizers and the error-detail
-escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, applied by the error renderers themselves
+escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, over the redaction they
+share (`RedactError` and `RedactRowValues` in `pkg/presentation/error_redaction.go`), applied by the error renderers themselves
 (`pkg/webhook/templates/errors.go`); the code fences sized past any backtick run in their
 content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
@@ -726,7 +728,8 @@ since it answers about a later moment than the one the write was authorized unde
 would report a refusal that never happened, or hide one that did. *Enforced:* `apply_id` ownership
 markers on `checks` rows, with the ownership read and the conditional write in one transaction
 under a row lock, and the three release paths (`CompleteForApply`,
-`MarkActionRequiredForApply`, `RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
+`MarkActionRequiredForApply` with its held-only form `MarkActionRequiredForHeldApply`,
+`RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
 interface (`pkg/storage/storage.go`, `pkg/storage/internal/sqlstore/checks.go`,
 `pkg/webhook/apply_check_records.go`); refusals are counted.
 
@@ -796,8 +799,10 @@ retry would spend the GitHub requests the bound exists to cap.
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
-`pkg/webhook/pull_request.go`), and the durable delivery retry that re-runs a plan refused by the
-GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`).
+`pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
+GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), and the merge gate
+request that publishes a completed apply's outcome on every environment's aggregate of the PR that
+ran it, retried under the request's attempt budget (`pkg/webhook/merge_gate_originating.go`).
 A concurrent stale publication can leave an obsolete blocker without arming these retries;
 that case requires another fold ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -1478,7 +1483,7 @@ lock (`ClaimNext`, `RecordRetry` and `Settle`,
 
 ## Control operations (CO)
 
-Full doctrine: [grpc-control-edge-cases.md](grpc-control-edge-cases.md) and the Control
+Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
 Operations section of [AGENTS.md](../AGENTS.md).
 
 ### CO-1: Durable before acknowledged
@@ -1532,9 +1537,9 @@ which answers them through the drive tail's own terminal sweep
 the once-per-command recording of a command its caller can send more than once, which answers a
 re-send of a command that already settled instead of re-arming it (`RequestPendingCommand`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from the cutover intake in
-`pkg/tern/local_control.go` and from the release, revert and skip-revert intakes in
-`pkg/api/control_handlers.go`, where a release, revert or skip-revert PR comment arrives named by
-its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`)),
+`pkg/tern/local_control.go` and from the release, cutover, revert and skip-revert intakes in
+`pkg/api/control_handlers.go`, where a release, cutover, revert or skip-revert PR comment arrives
+named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1621,7 +1626,7 @@ Data-plane RPCs identify work by the operation's `external_id`, while every user
 (logs, comments, checks, CLI, HTTP) uses the string `apply_identifier`. Sending the user-facing ID
 to a data plane is a routing bug, and the internal numeric row ID appears on no surface at all.
 *Enforced:* the remote apply ID invariant
-([grpc-control-edge-cases.md](grpc-control-edge-cases.md)); ID resolution at the API boundary
+([grpc-control-edge-cases.md](design/grpc-control-edge-cases.md)); ID resolution at the API boundary
 (`pkg/api/control_handlers.go`); and the local client's resolution of a control request's apply
 identifier within its own database and environment scope (`resolveControlApply` and
 `activeTaskForControlApply`, `pkg/tern/local_control.go`).

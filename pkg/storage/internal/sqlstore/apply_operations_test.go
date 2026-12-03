@@ -4498,10 +4498,11 @@ func TestApplyOperationStore_FindNextApplyOperationCutover_BlocksOnSiblingInReve
 }
 
 // TestApplyOperationStore_FindNextApplyOperationCutover_TakesParkedTargetsWhenReady
-// verifies that the parked targets of one deployment cut over in list order
-// without waiting for one another: an earlier target that is still cutting
-// over does not hold a later one, and only the per-apply cutover cap bounds
-// how many cut over at once.
+// verifies that the parked targets of one deployment cut over as soon as their
+// own copies are ready, without waiting for one another: an earlier target that
+// is still cutting over does not hold a later one, and only the per-apply
+// cutover cap bounds how many cut over at once. Targets that are ready at the
+// same time are claimed in list order.
 func TestApplyOperationStore_FindNextApplyOperationCutover_TakesParkedTargetsWhenReady(t *testing.T) {
 	clearTables(t)
 	ctx := t.Context()

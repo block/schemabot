@@ -362,6 +362,13 @@ type CheckStore interface {
 	// claimed the row.
 	MarkActionRequiredForApply(ctx context.Context, check *Check, apply *Apply) (bool, error)
 
+	// MarkActionRequiredForHeldApply is MarkActionRequiredForApply restricted to
+	// a row the apply still holds in progress. It is for a writer that publishes
+	// a terminal outcome after the fact: once the row is settled, whether by the
+	// apply's own terminal write or by a later plan that reconciled it, the
+	// outcome is already recorded or superseded, and the write changes nothing.
+	MarkActionRequiredForHeldApply(ctx context.Context, check *Check, apply *Apply) (bool, error)
+
 	// MarkCancelledApplyFailed marks stored check state as a terminal failure
 	// owned by a cancelled apply when a completed forward task proves that apply
 	// may have changed the target. The row may be owned by this apply, an older
@@ -2625,7 +2632,9 @@ type ApplyLogStore interface {
 type ControlRequestStore interface {
 	// RequestPending records a pending request for an apply operation. If the
 	// same operation is already pending for the apply, the existing request is
-	// returned with alreadyPending=true.
+	// returned with alreadyPending=true. Re-arming a settled request keeps the
+	// operator command it carries (ApplyControlRequest.ControlCommandID), so a
+	// later re-send of that command still finds the request settled by it.
 	RequestPending(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingCommand records req as RequestPending does, for the
@@ -2633,8 +2642,11 @@ type ControlRequestStore interface {
 	// settled row that already carries that command is returned unchanged,
 	// with alreadyPending false: the command has run, and re-arming the row
 	// would retry it without the operator asking again. The caller tells that
-	// answer apart by the returned row's status. A req that carries no command
-	// is recorded as RequestPending records it.
+	// answer apart by the returned row's status. A command that joins a
+	// pending row is recorded on it when it is the latest to reach it
+	// (ApplyControlRequest.JoinedByControlCommand), so its own re-send finds the
+	// row settled once it settles. A req that carries no command is recorded as
+	// RequestPending records it.
 	RequestPendingCommand(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingSuperseding records req as RequestPending does and, in the
