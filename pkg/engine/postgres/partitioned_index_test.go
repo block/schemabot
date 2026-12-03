@@ -312,3 +312,49 @@ func TestBuildPartitionedIndexDropsTheLeftoverAPartitionDataFaultLeft(t *testing
 		})
 	}
 }
+
+// A unique partitioned build that stopped on one partition's rows removes
+// what it made before it returns, so the engine runs no drop of its own and
+// words pg-sprite's report: every index gone, or the indexes that remain
+// named for the operator to drop, since a partition created later inherits
+// what remains on the parent as a valid unique index.
+func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
+	fault := &executor.InvalidIndexError{Schema: "public", Index: "users_email_key_p123", Table: "users_2026",
+		Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
+	for name, tc := range map[string]struct {
+		unwind *executor.PartitionedIndexUnwindError
+		detail string
+	}{
+		"every index removed": {
+			unwind: &executor.PartitionedIndexUnwindError{Fault: fault,
+				Removed: []string{`"public"."users_email_key"`, `"public"."users_email_key_p123"`}},
+			detail: `index "public"."users_email_key_p123" ("users_2026") was not built: rows duplicate its key (23505), ` +
+				`and the build removed every index it had made, so no partition created later inherits it; correct the rows, then re-run`,
+		},
+		"the parent's index remains": {
+			unwind: &executor.PartitionedIndexUnwindError{Fault: fault,
+				Removed:   []string{`"public"."users_email_key_p123"`},
+				Remaining: []string{`"public"."users_email_key"`},
+				Unwind:    errors.New("lock not granted")},
+			detail: `index "public"."users_email_key_p123" ("users_2026") was not built: rows duplicate its key (23505), ` +
+				`and indexes it made remain, which a partition created later inherits as a valid unique index; ` +
+				`an operator must drop them, named "public"."users_email_key" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := scriptConcurrentIndex(t, func() error { return errors.New("no build is expected") },
+				func() error { return errors.New("no rebuild is expected") }, dropFailed(errors.New("no drop is expected")))
+			scriptPartitionedIndex(t, func(context.Context) error { return tc.unwind })
+
+			err := buildPartitionedIndex(t.Context(), dbconn.Config{}, nil, preflight.PreflightedTable{},
+				partitionedIndexChange(time.Hour), newTestTracker(t), slog.New(slog.DiscardHandler))
+
+			require.Error(t, err)
+			assert.Empty(t, calls.drop, "the unwind already removed what it could, so the engine drops nothing again")
+			r := classifyRefusal(err, "users")
+			require.NotNil(t, r)
+			assert.Equal(t, "data-fault", r.reason)
+			assert.Equal(t, tc.detail, r.detail)
+		})
+	}
+}

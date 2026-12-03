@@ -293,7 +293,7 @@ func (e *Engine) withholdIgnoredTables(ignored engine.IgnoredTables, req *engine
 			names[i] = ts.Name
 		}
 		if err := ignored.RefuseDeclared(ks, names); err != nil {
-			return nil, &engine.PlanRefusedError{Err: err}
+			return nil, err
 		}
 
 		live, ok := currentSchema[ks]
@@ -330,7 +330,7 @@ func (e *Engine) withholdIgnoredTables(ignored engine.IgnoredTables, req *engine
 // the same pair on every run.
 func parseDesiredSchemas(keyspace string, ns *schema.Namespace) ([]table.TableSchema, error) {
 	var schemas []table.TableSchema
-	var declared ddl.TableDeclarations
+	var declared engine.TableDeclarations
 	for _, filename := range slices.Sorted(maps.Keys(ns.Files)) {
 		content := ns.Files[filename]
 		if filename == "vschema.json" || !strings.HasSuffix(filename, ".sql") {
@@ -349,7 +349,7 @@ func parseDesiredSchemas(keyspace string, ns *schema.Namespace) ([]table.TableSc
 				return nil, &engine.PlanRefusedError{Err: fmt.Errorf("SQL usage error in keyspace %s/%s: %w", keyspace, filename, err)}
 			}
 			if err := declared.Declare(keyspace+"/"+filename, ct.TableName); err != nil {
-				return nil, &engine.PlanRefusedError{Err: err}
+				return nil, err
 			}
 			schemas = append(schemas, table.TableSchema{
 				Name:   ct.TableName,
