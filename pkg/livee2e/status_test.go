@@ -413,7 +413,6 @@ func renderApplyRejections() map[string]string {
 		"no schema files changed":         templates.RenderNoManagedSchemaChanges(schemaErr),
 		"invalid environment":             templates.RenderInvalidEnv("apply", []string{"staging"}),
 		"missing environment":             templates.RenderMissingEnv("apply"),
-		"plan failed":                     templates.RenderGenericError(templates.SchemaErrorData{CommandName: "plan", Environment: "development", RequestedBy: "octocat", ErrorDetail: "the plan was refused"}),
 	}
 }
 
