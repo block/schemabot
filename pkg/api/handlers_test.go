@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -6042,7 +6044,99 @@ func TestValidateRollbackSourceApplyNamesTheTablesThatKeptThePlanFromSaving(t *t
 	require.Error(t, err)
 	assert.Equal(t, "apply apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
 		"documents (row security is managed on this table), notes (row security is managed on this table). "+
-		"To undo the change, revert the schema files in a new pull request.", err.Error())
+		"To undo apply apply_blocked, revert its schema files in a new pull request.", err.Error())
+}
+
+// A plan blocked from saving by many tables with long reasons lists as many
+// as fit the error length a PR comment shows, counts the rest, and keeps the
+// remedy after the list whole.
+func TestValidateRollbackSourceApplyKeepsTheRemedyAfterALongBlockerList(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_blocked", 1, 10, now)
+	plan := rollbackGuardrailPlan(10, false)
+	for i := range 12 {
+		plan.Namespaces["orders"].RollbackBlockers = append(plan.Namespaces["orders"].RollbackBlockers, storage.RollbackBlocker{
+			Table:  fmt.Sprintf("customer_documents_%02d", i),
+			Reason: "row security is managed on this table, and SchemaBot can't write its policies yet",
+		})
+	}
+	svc := newRollbackGuardrailService(apply, plan, []*storage.Task{rollbackGuardrailTask(1, 10, now)})
+
+	_, _, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_blocked", Environment: "staging", Repository: "org/repo", PullRequest: 1,
+	})
+
+	require.Error(t, err)
+	msg := err.Error()
+	assert.LessOrEqual(t, utf8.RuneCountInString(msg), presentation.MaxErrorLen)
+	assert.Equal(t, msg, presentation.InlineError(msg), "a PR comment shows the refusal uncut")
+	assert.Contains(t, msg, "customer_documents_00 (row security is managed on this table, and SchemaBot can't write its policies yet)")
+	assert.Regexp(t, `, \d+ more tables\. To undo apply apply_blocked, revert its schema files in a new pull request\.$`, msg)
+}
+
+// Every rollback the source check refuses names what to do next: wait for an
+// apply still running, undo a settled one by reverting its schema files, or
+// roll it back from where it belongs.
+func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
+	now := time.Now().UTC()
+	request := RollbackSourceRequest{ApplyIdentifier: "apply_src", Environment: "staging", Repository: "org/repo", PullRequest: 1}
+	cases := []struct {
+		name    string
+		setup   func(*storage.Apply, *storage.Plan) []*storage.Task
+		request func(RollbackSourceRequest) RollbackSourceRequest
+		want    string
+	}{
+		{
+			name: "apply still running",
+			setup: func(a *storage.Apply, _ *storage.Plan) []*storage.Task {
+				a.State = state.Apply.Running
+				return nil
+			},
+			want: "apply apply_src is running; rollback requires a completed apply. Run the rollback again after it completes.",
+		},
+		{
+			name: "apply failed",
+			setup: func(a *storage.Apply, _ *storage.Plan) []*storage.Task {
+				a.State = state.Apply.Failed
+				return nil
+			},
+			want: "apply apply_src is failed; rollback requires a completed apply. To undo apply apply_src, revert its schema files in a new pull request.",
+		},
+		{
+			name:    "another pull request",
+			setup:   func(*storage.Apply, *storage.Plan) []*storage.Task { return nil },
+			request: func(r RollbackSourceRequest) RollbackSourceRequest { r.PullRequest = 2; return r },
+			want:    `apply "apply_src" belongs to PR #1, not #2. Roll it back from PR #1.`,
+		},
+		{
+			name: "no stored schema files",
+			setup: func(_ *storage.Apply, p *storage.Plan) []*storage.Task {
+				p.Namespaces["orders"].OriginalFiles = nil
+				p.Namespaces["orders"].OriginalFilesCaptured = false
+				return nil
+			},
+			want: "apply apply_src cannot be rolled back safely because its source plan has no stored original schema files. To undo apply apply_src, revert its schema files in a new pull request.",
+		},
+		{
+			name:  "no completed task",
+			setup: func(*storage.Apply, *storage.Plan) []*storage.Task { return nil },
+			want:  "no completed schema change task found for database orders environment staging. To undo apply apply_src, revert its schema files in a new pull request.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := rollbackGuardrailApply("apply_src", 1, 10, now)
+			plan := rollbackGuardrailPlan(10, true)
+			tasks := tc.setup(apply, plan)
+			req := request
+			if tc.request != nil {
+				req = tc.request(req)
+			}
+			_, _, err := newRollbackGuardrailService(apply, plan, tasks).ValidateRollbackSourceApply(t.Context(), req)
+			require.Error(t, err)
+			assert.Equal(t, tc.want, err.Error())
+		})
+	}
 }
 
 func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t *testing.T) {

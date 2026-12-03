@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/auth"
@@ -125,28 +126,63 @@ func ControlOperationErrorCode(err error) string {
 	return ""
 }
 
+// rollbackRevertRemedy is the next step for a rollback SchemaBot refuses
+// for good: the way to undo the apply without a rollback.
+func rollbackRevertRemedy(applyIdentifier string) string {
+	return fmt.Sprintf("To undo apply %s, revert its schema files in a new pull request.", applyIdentifier)
+}
+
 // rollbackNotCapturedConflict refuses a rollback of an apply whose plan could
 // not save the current schema of a namespace. When the plan recorded which
 // tables kept it from saving, the refusal names them with why, as the plan
 // did before anyone applied it, and names the way to undo the change instead.
+// The table list is cut to fit the error length a PR comment shows, so the
+// remedy after it is never cut off.
 func rollbackNotCapturedConflict(apply *storage.Apply, plan *storage.Plan) error {
+	remedy := rollbackRevertRemedy(apply.ApplyIdentifier)
 	for _, namespace := range slices.Sorted(maps.Keys(plan.Namespaces)) {
 		data := plan.Namespaces[namespace]
 		if data == nil || data.OriginalFilesCaptured || len(data.RollbackBlockers) == 0 {
 			continue
 		}
-		shown, more := presentation.RollbackBlockersShown(len(data.RollbackBlockers))
-		tables := make([]string, 0, shown+1)
-		for _, blocker := range data.RollbackBlockers[:shown] {
-			tables = append(tables, fmt.Sprintf("%s (%s)", blocker.Table, blocker.Reason))
-		}
-		if more > 0 {
-			tables = append(tables, presentation.RollbackBlockersMore(more))
-		}
-		return controlConflictf("apply %s can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace %s: %s. To undo the change, revert the schema files in a new pull request.",
-			apply.ApplyIdentifier, namespace, strings.Join(tables, ", "))
+		prefix := fmt.Sprintf("apply %s can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace %s: ",
+			apply.ApplyIdentifier, namespace)
+		suffix := ". " + remedy
+		budget := presentation.MaxErrorLen - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(suffix)
+		return controlConflictf("%s%s%s", prefix, rollbackBlockerList(data.RollbackBlockers, budget), suffix)
 	}
-	return controlConflictf("apply %s cannot be rolled back safely because its source plan has no stored original schema files", apply.ApplyIdentifier)
+	return controlConflictf("apply %s cannot be rolled back safely because its source plan has no stored original schema files. %s", apply.ApplyIdentifier, remedy)
+}
+
+// rollbackBlockerList names a namespace's rollback blockers with why, as many
+// as the plan lists and as fit in budget runes, and counts the rest.
+func rollbackBlockerList(blockers []storage.RollbackBlocker, budget int) string {
+	shown, _ := presentation.RollbackBlockersShown(len(blockers))
+	var tables []string
+	used := 0
+	for i, blocker := range blockers[:shown] {
+		entry := fmt.Sprintf("%s (%s)", blocker.Table, blocker.Reason)
+		if i > 0 {
+			entry = ", " + entry
+		}
+		rest := len(blockers) - i - 1
+		reserve := 0
+		if rest > 0 {
+			reserve = utf8.RuneCountInString(", " + presentation.RollbackBlockersMore(rest))
+		}
+		if used+utf8.RuneCountInString(entry)+reserve > budget {
+			break
+		}
+		tables = append(tables, entry)
+		used += utf8.RuneCountInString(entry)
+	}
+	if more := len(blockers) - len(tables); more > 0 {
+		if len(tables) == 0 {
+			return presentation.RollbackBlockersCount(more)
+		}
+		tables = append(tables, ", "+presentation.RollbackBlockersMore(more))
+	}
+	return strings.Join(tables, "")
 }
 
 func controlOperationHTTPStatus(err error) int {
@@ -247,7 +283,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return nil, nil, fmt.Errorf("load apply %s for rollback: %w", req.ApplyIdentifier, err)
 	}
 	if apply == nil {
-		return nil, nil, controlHTTPErrorf(http.StatusNotFound, "apply not found: %s", req.ApplyIdentifier)
+		return nil, nil, controlHTTPErrorf(http.StatusNotFound, "apply not found: %s. Check the apply ID.", req.ApplyIdentifier)
 	}
 
 	if err := validateRollbackSourceScope(req, apply); err != nil {
@@ -259,7 +295,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, nil, fmt.Errorf("load source plan %d for rollback apply %s: %w", apply.PlanID, apply.ApplyIdentifier, err)
 	}
 	if plan == nil {
-		return apply, nil, terminalControlf("source plan %d not found for rollback apply %s", apply.PlanID, apply.ApplyIdentifier)
+		return apply, nil, terminalControlf("source plan %d not found for rollback apply %s. %s", apply.PlanID, apply.ApplyIdentifier, rollbackRevertRemedy(apply.ApplyIdentifier))
 	}
 	if !plan.HasOriginalFilesCapture() {
 		return apply, plan, rollbackNotCapturedConflict(apply, plan)
@@ -270,7 +306,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, plan, err
 	}
 	if latestTask == nil {
-		return apply, plan, controlConflictf("no completed schema change task found for database %s environment %s", apply.Database, apply.Environment)
+		return apply, plan, controlConflictf("no completed schema change task found for database %s environment %s. %s", apply.Database, apply.Environment, rollbackRevertRemedy(apply.ApplyIdentifier))
 	}
 	if latestTask.ApplyID != apply.ID {
 		return apply, plan, s.notLatestApplyConflict(ctx, applyStore, apply, latestTask)
@@ -281,7 +317,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 			return apply, plan, err
 		}
 		if !memberOfRound {
-			return apply, plan, terminalControlf("latest schema change task for database %s points to plan %d, but apply %s points to plan %d", apply.Database, latestTask.PlanID, apply.ApplyIdentifier, apply.PlanID)
+			return apply, plan, terminalControlf("latest schema change task for database %s points to plan %d, but apply %s points to plan %d. %s", apply.Database, latestTask.PlanID, apply.ApplyIdentifier, apply.PlanID, rollbackRevertRemedy(apply.ApplyIdentifier))
 		}
 		s.logger.Debug("rollback source task ran a member plan of the apply's review round",
 			append(apply.LogAttrs(), "task_id", latestTask.TaskIdentifier, "task_plan_id", latestTask.PlanID)...)
@@ -346,11 +382,15 @@ func taskPlanIsMemberOfRound(ctx context.Context, planStore storage.PlanStore, t
 
 func validateRollbackSourceScope(req RollbackSourceRequest, apply *storage.Apply) error {
 	if !state.IsState(apply.State, state.Apply.Completed) {
-		return controlConflictf("apply %s is %s; rollback requires a completed apply", apply.ApplyIdentifier, apply.State)
+		next := "Run the rollback again after it completes."
+		if state.IsTerminalApplyState(apply.State) {
+			next = rollbackRevertRemedy(apply.ApplyIdentifier)
+		}
+		return controlConflictf("apply %s is %s; rollback requires a completed apply. %s", apply.ApplyIdentifier, apply.State, next)
 	}
 	if apply.Environment != req.Environment {
 		return controlHTTPErrorf(http.StatusBadRequest,
-			"apply %q belongs to environment %q, not %q", apply.ApplyIdentifier, apply.Environment, req.Environment)
+			"apply %q belongs to environment %q, not %q. Roll it back in environment %q.", apply.ApplyIdentifier, apply.Environment, req.Environment, apply.Environment)
 	}
 	if req.RequirePullRequestScope {
 		if req.Repository == "" {
@@ -363,13 +403,13 @@ func validateRollbackSourceScope(req RollbackSourceRequest, apply *storage.Apply
 	if req.Repository != "" {
 		if apply.Repository != req.Repository {
 			return controlHTTPErrorf(http.StatusBadRequest,
-				"apply %q belongs to repository %q, not %q", apply.ApplyIdentifier, apply.Repository, req.Repository)
+				"apply %q belongs to repository %q, not %q. Roll it back from a pull request in %s.", apply.ApplyIdentifier, apply.Repository, req.Repository, apply.Repository)
 		}
 	}
 	if req.PullRequest > 0 {
 		if apply.PullRequest != req.PullRequest {
 			return controlHTTPErrorf(http.StatusBadRequest,
-				"apply %q belongs to PR #%d, not #%d", apply.ApplyIdentifier, apply.PullRequest, req.PullRequest)
+				"apply %q belongs to PR #%d, not #%d. Roll it back from PR #%d.", apply.ApplyIdentifier, apply.PullRequest, req.PullRequest, apply.PullRequest)
 		}
 	}
 	return nil

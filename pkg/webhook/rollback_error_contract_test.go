@@ -838,7 +838,8 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released after the rejection")
 		body := requireComment(t, comments, "revalidation rejection comment")
 		assert.Contains(t, body, "Rollback Not Allowed")
-		assert.Contains(t, body, "no completed schema change task found")
+		assert.Contains(t, body, "No completed schema change task found")
+		assert.Contains(t, body, "To undo apply apply-123, revert its schema files in a new pull request.", "the refusal names its next step")
 	})
 
 	// A failed release does not turn a deterministic rejection into a
