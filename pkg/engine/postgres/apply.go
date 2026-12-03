@@ -1333,6 +1333,15 @@ func ownLeftoverWording(invalidErr *executor.InvalidIndexError, cleanup *ownLeft
 	const rerunRemoves = ", then re-run; the rerun removes the invalid index once it proves no build holds it"
 	const operatorDrops = "an operator must drop it"
 	switch {
+	case cleanup != nil && cleanup.unwind != nil && len(cleanup.unwind.Remaining) == 0:
+		w.causeAfter += ", and the build removed every index it had made, so no partition created later inherits it"
+	case cleanup != nil && cleanup.unwind != nil:
+		// What remains on the parent is inherited by every partition created
+		// later as a valid unique index, so the operator drops it before the
+		// rows are corrected and the build is re-run from the beginning.
+		w.causeAfter += ", and indexes it made remain, which a partition created later inherits as a valid unique index"
+		w.lead = "an operator must drop them"
+		w.remedyRest = fmt.Sprintf(", named %s (see the PostgreSQL invalid-index recovery guidance)", strings.Join(cleanup.unwind.Remaining, ", ")) + thenFix
 	case cleanup != nil && cleanup.cleaned && len(cleanup.skipped) > 0 && len(cleanup.dropped) > 0:
 		// The sweep dropped some entries and stepped over others, and its
 		// report does not say which one was this build's, so the cause
@@ -2096,10 +2105,6 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "attach-partition-index-unsupported",
 			cause:  fmt.Sprintf("%s has an index or key the attach cannot build on the table; nothing was built for it", quotedTable(table)),
 			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
-	case executor.CodeAttachPartitionForeignKeyUnsupported:
-		return &refusal{reason: "attach-partition-foreign-key-unsupported",
-			cause:  fmt.Sprintf("%s has a foreign key the attach cannot add to the table; nothing was added for it", quotedTable(table)),
-			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionUnderAnotherBound:
 		return &refusal{reason: "attach-partition-under-another-bound",
 			cause:  fmt.Sprintf("the table is already a partition of %s under another bound and was left as it is", quotedTable(table)),
@@ -2324,6 +2329,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodeInvalidIndexBuilderUnobservable, executor.CodeInvalidIndexUnproven,
 		executor.CodePartitionedIndexUnsettled, executor.CodePartitionedKeyUnsettled,
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
+		executor.CodePartitionedForeignKeyDeadlocked,
 		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
 		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeSynchronousStandbyMissing,
 		executor.CodeExecutionFailed:
@@ -2331,7 +2337,8 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// the table's lock until its own work on the table ends, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
 		// recovers or an operator clears or waits out, a partitioned index,
-		// key, or foreign key build that a rerun resumes, a concurrent detach that running the
+		// key, or foreign key build that a rerun resumes, including one whose
+		// foreign key step lost a deadlock and rolled back, a concurrent detach that running the
 		// same statement again finishes, an online attach whose parent changed
 		// under it or whose table is not yet ready, which a rerun brings up to
 		// the parent, a copy-and-swap run stopped at the
@@ -3454,11 +3461,32 @@ const (
 // it is dropped the same proven way. The drop
 // names the leaf's own build statement, the parent's statement retargeted at
 // the partition and the index the build gave it, because pg-sprite's proof
-// re-verifies the entry under that partition's lock. The partitioned table's
-// own index stays: it carries no rows and the rerun resumes from it.
+// re-verifies the entry under that partition's lock. For a build that is not
+// unique, the partitioned table's own index stays: it carries no rows and the
+// rerun resumes from it.
 func cleanupPartitionDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, change nativeApply, buildErr error, logger *slog.Logger) error {
 	var invalidErr *executor.InvalidIndexError
-	if !errors.As(buildErr, &invalidErr) || !dataFaultLeftPartitionIndex(invalidErr) {
+	if !errors.As(buildErr, &invalidErr) {
+		return buildErr
+	}
+	// A unique build that stopped on one partition's rows has already removed
+	// what it made, the parent's index and the partition's leftover with it,
+	// and reports what remains. Nothing is dropped again here: the refusal
+	// words that report, since an index left on the parent is inherited by
+	// every partition created later as a valid unique index.
+	if unwind, ok := errors.AsType[*executor.PartitionedIndexUnwindError](buildErr); ok && invalidErr.Code() == executor.CodeDataFault {
+		if len(unwind.Remaining) > 0 {
+			logger.Error("PostgreSQL could not remove every index a partitioned unique build made after a partition failed on its rows; a partition created later inherits what remains as a valid unique index",
+				"namespace", change.namespace, "table", change.table, "partition", invalidErr.Table,
+				"removed", strings.Join(unwind.Removed, ", "), "remaining", strings.Join(unwind.Remaining, ", "), "error", unwind.Unwind)
+		} else {
+			logger.Info("PostgreSQL removed every index a partitioned unique build made after a partition failed on its rows",
+				"namespace", change.namespace, "table", change.table, "partition", invalidErr.Table,
+				"removed", strings.Join(unwind.Removed, ", "))
+		}
+		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: invalidErr.Table != "", unwind: unwind}
+	}
+	if !dataFaultLeftPartitionIndex(invalidErr) {
 		return buildErr
 	}
 	leafSQL, err := pgstatement.PartitionIndex(change.sql, invalidErr.Schema, invalidErr.Table, invalidErr.Index, pgstatement.PartitionIndexConcurrently)
@@ -3566,6 +3594,10 @@ type ownLeftoverCleanupError struct {
 	cleaned       bool
 	dropped       []executor.DroppedIndex
 	skipped       []executor.QuarantinedIndex
+	// unwind is pg-sprite's report of a partitioned unique build that
+	// removed what it made after a partition failed on its rows; the engine
+	// runs no drop of its own then.
+	unwind *executor.PartitionedIndexUnwindError
 }
 
 func (e *ownLeftoverCleanupError) Error() string { return e.err.Error() }

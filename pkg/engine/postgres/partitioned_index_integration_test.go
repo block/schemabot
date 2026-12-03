@@ -154,12 +154,14 @@ func TestEngineApplyPartitionedIndexBuildRefusesAPlainTable(t *testing.T) {
 }
 
 // A unique index on a partitioned table whose rows in one partition duplicate
-// its key: that partition's build fails on its rows and leaves an invalid
-// index on the partition. The apply is refused naming the SQLSTATE, the
-// engine drops the partition's leftover the same proven way it drops a plain
-// table's, and the application can write the duplicate the live schema
-// allows into that partition.
-func TestEngineApplyPartitionedUniqueIndexOnDuplicateRowsDropsThePartitionsLeftover(t *testing.T) {
+// its key: that partition's build fails on its rows. pg-sprite then removes
+// what the build made, the parent's index with the partition indexes attached
+// to it and the failed partition's invalid leftover, so no partition created
+// later inherits a unique index the schema does not declare. The apply is
+// refused naming the SQLSTATE and saying every index is gone, the application
+// can write the duplicate the live schema allows into that partition, and a
+// partition created afterwards gets no unique index.
+func TestEngineApplyPartitionedUniqueIndexOnDuplicateRowsRemovesEveryIndexTheBuildMade(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "partitioned_data_fault_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.ledger (ref text NOT NULL, day date NOT NULL) PARTITION BY RANGE (day);
@@ -182,11 +184,25 @@ func TestEngineApplyPartitionedUniqueIndexOnDuplicateRowsDropsThePartitionsLefto
 	// so the detail is matched around it; the partition it names is where
 	// the rows to correct are.
 	assert.Regexp(t, `^index "public"\."ledger_ref_key_p\d+" \("ledger_2026"\) was not built: rows duplicate its key \(23505\), `+
-		`and its invalid leftover was dropped; list them with `+
+		`and the build removed every index it had made, so no partition created later inherits it; list them with `+
 		"`"+`SELECT ref, day, count\(\*\) FROM public\.ledger WHERE ref IS NOT NULL AND day IS NOT NULL `+
 		`GROUP BY 1, 2 HAVING count\(\*\) > 1 LIMIT 20`+"`; correct the rows, then re-run$", progress.ErrorMessage)
 	assertNoInvalidIndexOn(t, db, "ledger_2026")
 
 	_, err = db.ExecContext(t.Context(), "INSERT INTO public.ledger (ref, day) VALUES ('c', '2026-04-01'), ('c', '2026-04-01')")
 	require.NoError(t, err, "a write the live schema allows is not rejected by the failed build's index")
+
+	var parentIndex bool
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT to_regclass('public.ledger_ref_key') IS NOT NULL`).Scan(&parentIndex))
+	assert.False(t, parentIndex, "the parent's unique index is removed with the build")
+	_, err = db.ExecContext(t.Context(),
+		"CREATE TABLE public.ledger_2027 PARTITION OF public.ledger FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')")
+	require.NoError(t, err)
+	var inherited int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM pg_index WHERE indrelid = 'public.ledger_2027'::regclass AND indisunique`).Scan(&inherited))
+	assert.Zero(t, inherited, "a partition created after the failed build inherits no unique index")
+	_, err = db.ExecContext(t.Context(), "INSERT INTO public.ledger (ref, day) VALUES ('d', '2027-03-01'), ('d', '2027-03-01')")
+	require.NoError(t, err, "the new partition accepts the duplicates the live schema allows")
 }
