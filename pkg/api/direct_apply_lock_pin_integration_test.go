@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -96,10 +97,19 @@ func (f directApplyLockPinFixture) newService(t *testing.T, store storage.Storag
 // handler stalled in a database call fails the test instead of waiting for the
 // package timeout.
 func postDirectApply(ctx context.Context, svc *Service) *httptest.ResponseRecorder {
+	return postDirectApplyBody(ctx, svc, `{"plan_id":"plan-direct-apply","environment":"production","caller":"cli:alice@laptop"}`)
+}
+
+// postDirectApplyNamingLock is postDirectApply from a caller that sends the
+// lock row it holds.
+func postDirectApplyNamingLock(ctx context.Context, svc *Service, lockID int64) *httptest.ResponseRecorder {
+	return postDirectApplyBody(ctx, svc, fmt.Sprintf(`{"plan_id":"plan-direct-apply","environment":"production","caller":"cli:alice@laptop","lock_id":%d}`, lockID))
+}
+
+func postDirectApplyBody(ctx context.Context, svc *Service, body string) *httptest.ResponseRecorder {
 	ctx, cancel := context.WithTimeout(ctx, directApplyLockPinDeadline)
 	defer cancel()
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/apply",
-		strings.NewReader(`{"plan_id":"plan-direct-apply","environment":"production","caller":"cli:alice@laptop"}`))
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/apply", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	svc.handleApply(rec, req)
 	return rec
@@ -273,6 +283,103 @@ func TestHandleApply_DirectApplyRefusedWhenLockReleasedBeforeCreate(t *testing.T
 			}
 			require.NotNil(t, current, "the lock acquired again stays held")
 			assert.NotEqual(t, f.lock.ID, current.ID)
+		})
+	}
+}
+
+// An operator runs `schemabot apply` under the lock they took, and the lock is
+// released, or released and taken again, before the server reads it. The CLI
+// sends the lock row it holds, so the apply is refused and nothing is stored,
+// rather than recorded under no lock, or under the new holder's lock, as if
+// the operator had asked for an apply without one.
+func TestHandleApply_DirectApplyRefusedWhenNamedLockReleasedBeforeRead(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reacquire bool
+		wantError string
+	}{
+		{
+			name:      "released",
+			reacquire: false,
+			wantError: `apply rejected: the lock on database "testapp" was released while this apply was being queued, so nothing was queued; take the lock again, then apply again`,
+		},
+		{
+			name:      "released and acquired again",
+			reacquire: true,
+			wantError: "apply rejected: the lock on database \"testapp\" was released and taken again while this apply was being queued, so nothing was queued; check who holds it with `schemabot locks`, then apply again",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newDirectApplyLockPinFixture(t)
+			svc := f.newService(t, f.st)
+			t.Cleanup(func() { utils.CloseAndLog(svc) })
+
+			require.NoError(t, f.st.Locks().ForceRelease(ctx, "testapp", storage.DatabaseTypeMySQL))
+			if tc.reacquire {
+				require.NoError(t, f.st.Locks().Acquire(ctx, &storage.Lock{
+					DatabaseName: "testapp",
+					DatabaseType: storage.DatabaseTypeMySQL,
+					Owner:        "cli:bob@desktop",
+				}))
+			}
+
+			rec := postDirectApplyNamingLock(ctx, svc, f.lock.ID)
+			require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+			var resp apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Equal(t, tc.wantError, resp.Error)
+			assert.Equal(t, apitypes.ErrCodeLockChanged, resp.ErrorCode)
+
+			var applies int
+			require.NoError(t, f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM applies`).Scan(&applies))
+			assert.Zero(t, applies, "a refused apply stores no row")
+		})
+	}
+}
+
+// A caller that names the lock row it holds, while that lock is still held,
+// gets its apply recorded under that lock. A caller that names no lock, such
+// as `schemabot apply --no-lock` or an older CLI, gets the apply recorded under
+// whatever lock is held, or under none when no lock is held.
+func TestHandleApply_DirectApplyRecordsTheLockItNamesOrWhateverIsHeld(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		namesLock   bool
+		releaseLock bool
+		wantLock    bool
+	}{
+		{name: "names the lock it holds", namesLock: true, wantLock: true},
+		{name: "names no lock while one is held", wantLock: true},
+		{name: "names no lock and none is held", releaseLock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newDirectApplyLockPinFixture(t)
+			svc := f.newService(t, f.st)
+			t.Cleanup(func() { utils.CloseAndLog(svc) })
+			if tc.releaseLock {
+				require.NoError(t, f.st.Locks().ForceRelease(ctx, "testapp", storage.DatabaseTypeMySQL))
+			}
+
+			var rec *httptest.ResponseRecorder
+			if tc.namesLock {
+				rec = postDirectApplyNamingLock(ctx, svc, f.lock.ID)
+			} else {
+				rec = postDirectApply(ctx, svc)
+			}
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var resp apitypes.ApplyResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.True(t, resp.Accepted, resp.ErrorMessage)
+			apply, err := f.st.Applies().GetByApplyIdentifier(ctx, resp.ApplyID)
+			require.NoError(t, err)
+			require.NotNil(t, apply)
+			if tc.wantLock {
+				assert.Equal(t, f.lock.ID, apply.LockID)
+				return
+			}
+			assert.Zero(t, apply.LockID, "an apply that names no lock while none is held records none")
 		})
 	}
 }

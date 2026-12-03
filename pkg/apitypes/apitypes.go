@@ -126,7 +126,7 @@ const (
 	ErrCodeDeferredCutoverCapacity = "deferred_cutover_capacity" // --defer-cutover refused: the apply would hold more drivers at its cutover than are left for deferred work; apply without the flag
 	ErrCodeChangeGateRefused       = "change_gate_refused"       // Apply, start or cutover refused by a change gate, such as a freeze; the blockers say why
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
-	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record was released, or released and taken again, while it was queued; nothing was stored
+	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
 )
 
 var retryableErrorCodes = map[string]bool{
@@ -1046,6 +1046,13 @@ type ApplyRequest struct {
 	// Override is the reason to ask for a freeze override when a freeze
 	// refuses the apply. At most 500 characters after trimming.
 	Override string `json:"override,omitempty"`
+	// LockID names the database lock row the caller holds for this apply, as
+	// a lock acquire reported it. The server refuses the apply with
+	// ErrCodeLockChanged, and stores nothing, when that row is no longer the
+	// lock held on the plan's database. Without it the apply records whatever
+	// lock is held, or none. A supplied ID below 1 is refused rather than read
+	// as absent.
+	LockID *int64 `json:"lock_id,omitempty"`
 }
 
 // ControlRequest is the HTTP request body for control operations

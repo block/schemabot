@@ -641,6 +641,12 @@ type ApplyRequest struct {
 	// Override is the reason to ask for a freeze override when a freeze
 	// refuses the apply; see apitypes.ApplyRequest.Override.
 	Override string `json:"override,omitempty"`
+	// LockID names the database lock row the caller holds for this apply; see
+	// apitypes.ApplyRequest.LockID. Apply creation refuses the apply when that
+	// row is no longer the lock held on the plan's database, so an apply sent
+	// under a lock released before the server read it does not run with no
+	// lock. Absent, the apply records whatever lock is held, or none.
+	LockID *int64 `json:"lock_id,omitempty"`
 	// freezeOverride is the approved override request that admitted this
 	// apply, set by the server after the change gates and never by a caller.
 	freezeOverride *storage.FreezeOverrideRequest
@@ -1595,6 +1601,10 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "environment is required")
 		return
 	}
+	if req.LockID != nil && *req.LockID < 1 {
+		s.writeError(w, http.StatusBadRequest, "lock_id must be the positive lock ID a lock acquire reported")
+		return
+	}
 	override, ok := s.overrideReasonFromRequest(w, r, req.Override)
 	if !ok {
 		return
@@ -2131,6 +2141,27 @@ func (e *applyLockReleasedError) Error() string {
 
 func (e *applyLockReleasedError) Unwrap() error { return e.Err }
 
+// refuseNamedLockNotHeld refuses an apply whose caller named the lock row it
+// holds (namedLockID) when held, the lock apply creation read for the
+// database, is not that row: the lock was released before the read, or
+// released and taken again. Recording the read lock instead would run the
+// apply under no lock, or under someone else's. A caller that named no lock is
+// not checked, and its apply records whatever lock is held, or none.
+func refuseNamedLockNotHeld(database, databaseType string, namedLockID *int64, held *storage.Lock) error {
+	if namedLockID == nil {
+		return nil
+	}
+	if held == nil {
+		return &applyLockReleasedError{Database: database, Err: fmt.Errorf(
+			"the apply names lock row %d for %s/%s, but no lock is held: %w", *namedLockID, database, databaseType, storage.ErrLockNotFound)}
+	}
+	if held.ID != *namedLockID {
+		return &applyLockReleasedError{Database: database, Err: fmt.Errorf(
+			"the apply names lock row %d for %s/%s, but lock row %d is held: %w", *namedLockID, database, databaseType, held.ID, storage.ErrLockReplaced)}
+	}
+	return nil
+}
+
 // PlanNotFoundError identifies an apply that names a plan SchemaBot has no
 // record of. It matches storage.ErrPlanNotFound, and carries the plan
 // identifier so a caller can name the plan without presenting the error text.
@@ -2641,6 +2672,9 @@ func (s *Service) createStoredApply(
 			Caller:          caller,
 			Err:             err,
 		}
+	}
+	if err := refuseNamedLockNotHeld(plan.Database, plan.DatabaseType, req.LockID, lock); err != nil {
+		return nil, 0, err
 	}
 	if lock != nil {
 		lockID = lock.ID

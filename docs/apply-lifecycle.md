@@ -320,6 +320,12 @@ change that the plan the caller reviewed never disclosed is refused as
 was not shown: review that member's own plan and apply it in an apply narrowed
 to that member.
 
+A caller that holds the database lock sends its row ID as `"lock_id"`, the
+`id` its lock acquire reported. `409 lock_changed` means that lock was
+released, or released and taken again, before the apply was recorded, so
+nothing was queued. Take the lock again and resend the request with the new
+ID. A request without `lock_id` records whatever lock is held, or none.
+
 An apply started with `--defer-cutover` that would keep more drivers waiting
 at its cutover than `max_drivers_per_apply` gives one apply, or than the
 fleet's servers have, is refused with `deferred_cutover_capacity`

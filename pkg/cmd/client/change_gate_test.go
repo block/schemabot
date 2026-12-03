@@ -19,7 +19,7 @@ func TestChangeGateCallsSendOverrideOnlyWhenSet(t *testing.T) {
 		call func(url, override string) error
 	}{
 		"apply": {"/api/apply", func(url, override string) error {
-			_, err := CallApplyAPIWithOverride(url, "plan-1", "production", "", "", true, override, nil)
+			_, err := CallApplyAPIWithOverride(url, "plan-1", "production", "", "", true, override, 0, nil)
 			return err
 		}},
 		"start": {"/api/start", func(url, override string) error {
