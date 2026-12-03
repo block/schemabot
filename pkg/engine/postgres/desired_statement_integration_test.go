@@ -41,6 +41,11 @@ CREATE INDEX groups_area_idx ON groups (area);`,
 			reason:    `relation "groups_area_idx" already exists (SQLSTATE 42P07)`,
 			statement: "CREATE INDEX groups_area_idx",
 		},
+		"a default that calls a function that does not exist": {
+			file:      `CREATE TABLE groups (id bigint PRIMARY KEY, area text NOT NULL DEFAULT nosuch161());`,
+			reason:    `function nosuch161() does not exist (SQLSTATE 42883). No function matches the given name and argument types.`,
+			statement: "CREATE TABLE groups",
+		},
 		"a btree index on a column retyped to point": {
 			file: `CREATE TABLE groups (id bigint PRIMARY KEY, area point NOT NULL);
 CREATE INDEX groups_area_idx ON groups (area);`,
@@ -59,14 +64,20 @@ CREATE INDEX groups_area_idx ON groups (area);`,
 			require.Error(t, err)
 			assert.True(t, engine.IsPlanRefused(err), "a rejected statement of the file is a plan refusal: %v", err)
 			assert.ErrorIs(t, err, schemadiff.ErrDesiredStatementRejected)
-			assert.Contains(t, err.Error(), `plan PostgreSQL schema in "public"/"groups.sql"`)
-			assert.Contains(t, err.Error(), tc.reason)
-			assert.Contains(t, err.Error(), tc.statement)
 			refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
 			require.True(t, ok)
+			require.Len(t, refusal.Problems, 1, "the rejected statement is one problem of its file")
+			problem := refusal.Problems[0]
+			assert.Equal(t, "public/groups.sql", problem.File)
+			assert.Contains(t, problem.Message, "PostgreSQL rejects this statement: "+tc.reason)
+			assert.Contains(t, problem.Statement, tc.statement)
+			assert.NotContains(t, problem.Statement, "pgsprite_scratch_", "the statement reads as the file declares it, not as it ran on the scratch schema")
 			text, authored := refusal.AuthoredText()
-			assert.True(t, authored, "a rejection the server raised keeps the planner's own text")
-			assert.Contains(t, text, tc.reason)
+			assert.True(t, authored, "a rejection the server raised keeps the server's own text")
+			assert.True(t, strings.HasPrefix(text, "SchemaBot can't plan the schema files. Fix this problem, then plan again:\n- public/groups.sql: PostgreSQL rejects this statement: "),
+				"the refusal opens with the file and the server's answer, not the planner's wraps: %s", text)
+			assert.NotContains(t, text, "plan PostgreSQL schema in")
+			assert.NotContains(t, text, "the server rejected a statement of the desired file")
 			assert.NotContains(t, text, "event trigger", "a rejection the server raised is never blamed on database code")
 		})
 	}

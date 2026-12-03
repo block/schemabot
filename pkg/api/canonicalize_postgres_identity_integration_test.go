@@ -20,7 +20,7 @@ import (
 // them — without folding identity strings.
 func startCanonicalizeStorage(t *testing.T) *sql.DB {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, "schemabot")
+	dsn, db := testutil.StartSharedPostgres(t, "schemabot")
 	require.NoError(t, EnsureSchema(dsn, slog.New(slog.DiscardHandler), WithDialect(schema.DialectPostgres)))
 	return db
 }
@@ -154,7 +154,7 @@ func TestCanonicalizePostgresIdentityKeys_MultiColumnKeyCollision(t *testing.T) 
 // tables fails up front: folding arbitrary tables' columns on a mistyped DSN
 // must be impossible.
 func TestCanonicalizePostgresIdentityKeys_RefusesNonStorageDatabase(t *testing.T) {
-	_, db := testutil.StartPostgres(t, "notschemabot")
+	_, db := testutil.StartSharedPostgres(t, "notschemabot")
 
 	err := CanonicalizePostgresIdentityKeys(t.Context(), db, slog.New(slog.DiscardHandler))
 	require.Error(t, err)

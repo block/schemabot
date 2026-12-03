@@ -32,7 +32,7 @@ import (
 // MySQL lane (the unset default) is exercised by the e2e suite, which boots
 // the full server through this same path.
 func TestConnectStoragePostgresBootsEndToEnd(t *testing.T) {
-	dsn, assertDB := testutil.StartPostgres(t, "schemabot")
+	dsn, assertDB := testutil.StartSharedPostgres(t, "schemabot")
 	logger := slog.New(slog.DiscardHandler)
 
 	cfg := &api.ServerConfig{
@@ -88,7 +88,7 @@ func TestConnectStoragePostgresPoolCarriesStatementBudget(t *testing.T) {
 		{name: "explicit zero disables the budget", configured: "0", want: "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dsn, adminDB := testutil.StartPostgres(t, "schemabot")
+			dsn, adminDB := testutil.StartSharedPostgres(t, "schemabot")
 
 			// Every case runs against a hostile database default, so what the
 			// pool reports can only have come from SchemaBot writing it. On a
@@ -143,7 +143,7 @@ func TestStorageDialectDispatchFailsClosed(t *testing.T) {
 // Both servers are built against the same one: the option is then the only
 // difference between a request that is refused and the same request honored.
 func TestBuildCarriesLocalHostingToTheStorageSchemaAdapter(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "schemabot")
+	dsn, _ := testutil.StartSharedPostgres(t, "schemabot")
 	logger := slog.New(slog.DiscardHandler)
 	newConfig := func() *api.ServerConfig {
 		return &api.ServerConfig{

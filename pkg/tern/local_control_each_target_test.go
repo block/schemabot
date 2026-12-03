@@ -333,6 +333,76 @@ func TestLocalClient_PendingControlRecordsTargetsReachedBeforeASettledRefusal(t 
 	}
 }
 
+// A durable stop or cancel reaches two shards whose engine work has failed.
+// The first failed retryably, so the command takes effect on it; the second
+// failed for good, so the engine's settled-outcome refusal resolves the
+// request. The first shard is recorded stopped or cancelled before the request
+// resolves, so the drive does not retry it past the command it accepted.
+func TestLocalClient_PendingControlRecordsARetryableTargetBeforeASettledRefusal(t *testing.T) {
+	retryable := engine.NewSettledOutcomeError("the schema change on shard -40 failed")
+	settled := engine.NewSettledOutcomeError("the schema change on shard 40-80 failed")
+	tests := []struct {
+		name        string
+		operation   storage.ControlOperation
+		configure   func(eng *eachTargetControlEngine)
+		process     func(t *testing.T, client *LocalClient, apply *storage.Apply) (bool, error)
+		reachedTask string
+	}{
+		{
+			name:      "stop",
+			operation: storage.ControlOperationStop,
+			configure: func(eng *eachTargetControlEngine) { eng.stopErrs = []error{retryable, settled} },
+			process: func(t *testing.T, client *LocalClient, apply *storage.Apply) (bool, error) {
+				return client.processPendingStopControlRequest(t.Context(), apply)
+			},
+			reachedTask: state.Task.Stopped,
+		},
+		{
+			name:      "cancel",
+			operation: storage.ControlOperationCancel,
+			configure: func(eng *eachTargetControlEngine) { eng.cancelErrs = []error{retryable, settled} },
+			process: func(t *testing.T, client *LocalClient, apply *storage.Apply) (bool, error) {
+				return client.processPendingCancelControlRequest(t.Context(), apply)
+			},
+			reachedTask: state.Task.Cancelled,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			apply, tasks := eachTargetTestApply("apply-pending-"+tc.name+"-retryable-then-settled",
+				state.Task.Running, state.Task.Running)
+			eng := &eachTargetControlEngine{
+				controlCaptureEngine: &controlCaptureEngine{},
+				progressByTarget: map[string]*engine.ProgressResult{
+					"-40":   {State: engine.StateFailed, Retryable: true},
+					"40-80": {State: engine.StateFailed},
+				},
+			}
+			tc.configure(eng)
+			client := newEachTargetControlTestClient(apply, tasks, eng)
+			controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+				ApplyID:     apply.ID,
+				Operation:   tc.operation,
+				Status:      storage.ControlRequestPending,
+				RequestedBy: "cli:alice",
+			}}}
+			client.storage.(*controlTestStorage).controlRequests = controlRequests
+
+			standDown, err := tc.process(t, client, apply)
+
+			require.NoError(t, err)
+			assert.False(t, standDown, "the drive keeps going to record the refusing shard's own outcome")
+			assert.Equal(t, tc.reachedTask, tasks[0].State, "the shard whose failure the drive would retry")
+			assert.Equal(t, state.Task.Running, tasks[1].State, "the refusing shard is left for the drive's poll")
+			resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, tc.operation)
+			require.NoError(t, err)
+			require.NotNil(t, resolved)
+			assert.Equal(t, storage.ControlRequestFailed, resolved.Status)
+			assert.Equal(t, settled.Error(), resolved.ErrorMessage)
+		})
+	}
+}
+
 // Two shards of the same table are copying at different points when the
 // operator stops the apply. Each stopped shard keeps the rows it copied, read
 // from its own engine work, rather than one shard's count stamped on both.

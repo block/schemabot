@@ -22,7 +22,7 @@ import (
 // has to create the whole schema from nothing, and the plan that follows has to
 // agree that it did.
 func TestStorageSchemaDirect_ConvergesAnEmptyDatabaseAndReportsItConverged(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "schemabot")
+	dsn, db := testutil.StartSharedPostgres(t, "schemabot")
 	globals := &Globals{Version: "v1.4.0"}
 	require.False(t, testutil.PostgresTableExists(t, db, "public", "applies"),
 		"the database starts with no storage schema, so the convergence has to create it")
@@ -64,7 +64,7 @@ func TestStorageSchemaDirect_ConvergesAnEmptyDatabaseAndReportsItConverged(t *te
 // is this build's own, because a convergence has no flag to point it at another
 // release's.
 func TestStorageSchemaDirect_AttendedApplyPreviewsThisBuildsOwnSchema(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "schemabot")
+	dsn, db := testutil.StartSharedPostgres(t, "schemabot")
 	answerPrompt(t, "yes")
 
 	apply := &StorageApplyCmd{storageSchemaTargetFlags: storageSchemaTargetFlags{DSN: dsn}}
@@ -86,7 +86,7 @@ func TestStorageSchemaDirect_AttendedApplyPreviewsThisBuildsOwnSchema(t *testing
 // the whole schema reports as outstanding — the state an operator is in when
 // the bootstrap that would create it is what is failing.
 func TestStorageSchemaDirect_PlanReportsTheWholeSchemaOutstanding(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "schemabot")
+	dsn, _ := testutil.StartSharedPostgres(t, "schemabot")
 
 	plan := &StoragePlanCmd{
 		storageSchemaTargetFlags: storageSchemaTargetFlags{DSN: dsn},
