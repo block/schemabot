@@ -10,23 +10,52 @@ import (
 )
 
 // A change the engine proved touches only the catalog carries an ℹ️ label
-// beneath its SQL block, outside the SQL (UX-10), so a reviewer reading an ALTER on a large table can tell it
-// costs the same at any size; an unlabelled change on the same table does
-// not.
+// beneath its SQL block, outside the SQL (UX-10), so a reviewer reading an
+// ALTER on a large table can tell it costs the same at any size. A change
+// whose statements all touch only the catalog carries the label once, under
+// the one block that holds them. A change with a statement that rewrites the
+// table is not labelled, since it costs what that statement costs.
 func TestRenderPlanComment_LabelsCatalogOnlyChanges(t *testing.T) {
 	setDefault := "ALTER TABLE public.orders ALTER COLUMN note SET DEFAULT ''"
-	retype := "ALTER TABLE public.orders ALTER COLUMN note TYPE varchar(20)"
+	dropDefault := "ALTER TABLE public.orders ALTER COLUMN status DROP DEFAULT"
+	retype := "ALTER TABLE public.items ALTER COLUMN note TYPE varchar(20)"
+	retypedDefault := "ALTER TABLE public.items ALTER COLUMN note SET DEFAULT ''"
 	out := RenderPlanComment(PlanCommentData{
 		Database:     "shop",
 		Environment:  "staging",
 		DatabaseType: "postgres",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:    "public",
-			Statements:  []string{setDefault, retype},
-			CatalogOnly: map[string]bool{setDefault: true},
+			Statements:  []string{setDefault, dropDefault, retype, retypedDefault},
+			CatalogOnly: map[string]bool{setDefault: true, dropDefault: true, retypedDefault: true},
 		}},
 	})
 
-	assert.Contains(t, out, "```sql\nALTER TABLE public.orders ALTER COLUMN note SET DEFAULT '';\n```\n\n"+glyph.Info+" Changes the catalog only; no table rewrite.\n")
+	assert.Contains(t, out, "```sql\n"+
+		"ALTER TABLE public.orders ALTER COLUMN note SET DEFAULT '';\n"+
+		"ALTER TABLE public.orders ALTER COLUMN status DROP DEFAULT;\n"+
+		"```\n\n"+glyph.Info+" Changes the catalog only; no table rewrite.\n")
+	assert.Contains(t, out, "```sql\n"+
+		"ALTER TABLE public.items ALTER COLUMN note TYPE varchar(20);\n"+
+		"ALTER TABLE public.items ALTER COLUMN note SET DEFAULT '';\n"+
+		"```\n")
+	assert.Equal(t, 2, strings.Count(out, "```sql"), "one block per table's change")
 	assert.Equal(t, 1, strings.Count(out, "Changes the catalog only"), out)
+}
+
+// A NOT NULL PostgreSQL adds in four steps renders as one block holding every
+// step in the order the apply runs them, with the one line beneath saying
+// what the change does to the table. The long first step wraps beneath the
+// table name so the block's copy button does not cover it.
+func TestRenderPlanComment_ShowsAMultiStepChangeAsOneBlock(t *testing.T) {
+	out := PreviewCommentPlanSetNotNull()
+	assert.Equal(t, 1, strings.Count(out, "```sql"), out)
+	assert.Contains(t, out, "```sql\n"+
+		"ALTER TABLE app.orders\n"+
+		"    ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;\n"+
+		"ALTER TABLE app.orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check;\n"+
+		"ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;\n"+
+		"ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;\n"+
+		"```\n\n"+glyph.Info+" Scans the table once to check its existing rows; reads and writes continue, and the table is not rewritten.\n")
+	assert.NotContains(t, out, "Changes the catalog only")
 }

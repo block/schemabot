@@ -72,3 +72,24 @@ func TestPlanSQLHoldsOnlyStatements(t *testing.T) {
 		assert.Contains(t, after, line, "the CLI does not print a callout beneath the statement")
 	}
 }
+
+// The CLI prints a change PostgreSQL runs in several steps under its table's
+// name once, every step in order, with the change's one note beneath them.
+func TestWriteSQLChangesPrintsAChangeOnceWithItsSteps(t *testing.T) {
+	scan := "Scans the table once to check its existing rows; reads and writes continue, and the table is not rewritten."
+	cli := captureStdout(t, func() {
+		WriteSQLChanges([]DDLChange{
+			{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID", CatalogOnly: true},
+			{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE public.users VALIDATE CONSTRAINT users_name_not_null_check", Notes: []string{scan}},
+			{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE public.users ALTER COLUMN name SET NOT NULL", CatalogOnly: true},
+			{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE public.users DROP CONSTRAINT users_name_not_null_check", CatalogOnly: true},
+		}, schema.DialectPostgres)
+	})
+	plain := ansiEscape.ReplaceAllString(cli, "")
+	assert.Equal(t, 1, strings.Count(plain, "users\n"), "the table's name prints once:\n%s", plain)
+	assert.Equal(t, 1, strings.Count(plain, scan), plain)
+	assert.NotContains(t, plain, "Changes the catalog only", "a change with a step that scans the table is not labelled catalog-only")
+	assert.Less(t, strings.Index(plain, "ADD CONSTRAINT"), strings.Index(plain, "VALIDATE CONSTRAINT"))
+	assert.Less(t, strings.Index(plain, "SET NOT NULL"), strings.Index(plain, "DROP CONSTRAINT"))
+	assert.Greater(t, strings.Index(plain, scan), strings.Index(plain, "DROP CONSTRAINT"), "the note follows every step")
+}

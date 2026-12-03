@@ -628,7 +628,7 @@ func (f *shardedDDLFormatter) format(statements []string) []string {
 	if blocks, ok := f.blocks[key]; ok {
 		return blocks
 	}
-	blocks := formatDDLBlocks(statements, f.dialect)
+	blocks := formatDDLBlocks(planChangeStatements(statements, f.dialect), f.dialect)
 	f.blocks[key] = blocks
 	return blocks
 }

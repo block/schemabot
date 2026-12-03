@@ -2088,7 +2088,9 @@ acquired or released.
 A table change carries `"catalog_only": true` when the engine proved it
 touches only the catalog, so its cost does not grow with the table, such as a
 PostgreSQL `ADD COLUMN` with no default. `schemabot plan` and the PR comment
-both label it with the same line beneath the statement, and a table whose every change
+both label it with the same line beneath the statement. When one change to a
+table runs as several statements, both show them together, with the label
+only when every statement carries it, and a table whose every change
 carries it gets no size line. A change the engine refuses carries
 `"catalog_only": false` and no label, since it never runs:
 
@@ -2102,11 +2104,14 @@ A table change can also carry `notes`: facts about running it that its DDL
 does not show. They are display-only. Each note is one callout beneath the
 statement: `schemabot plan` and the PR comment print its first line on an ℹ️
 line, and each later line, after a line feed, as a bullet beneath it.
-PostgreSQL adds one when a schema file declares an index whose live copy a
-failed concurrent build left invalid. The plan creates the index again, and
-the note names the index, says the create replaces the invalid copy once no
-build is running on it and, for a unique index, says that the build fails
-while rows repeat its key:
+PostgreSQL notes the step that does a change's work on the table's rows: a
+`VALIDATE CONSTRAINT`, which scans the table once while reads and writes
+continue, and a `CREATE INDEX CONCURRENTLY`, which builds while they
+continue. It adds another when a schema file declares an index whose live
+copy a failed concurrent build left invalid. The plan creates the index
+again, and the note names the index, says the create replaces the invalid
+copy once no build is running on it and, for a unique index, says that the
+build fails while rows repeat its key:
 
 ```json
 {
@@ -2114,6 +2119,7 @@ while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
+    "Builds the index while reads and writes continue; the table is not rewritten.",
     "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
@@ -2122,6 +2128,7 @@ while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
+       ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
        ℹ️ Rebuilds invalid index `public.events_name_key`:
           - Once no build is running on it, the apply drops the invalid copy and builds it again.
           - The build fails while rows repeat its key (`name`).
