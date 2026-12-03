@@ -114,6 +114,15 @@ func plannerRefusal(namespace, filename string, err error) error {
 		problems := []engine.PlanProblem{rejectedStatementProblem(namespace+"/"+filename, rejected)}
 		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
 	}
+	if unsupported, ok := errors.AsType[*schemadiff.UnsupportedChangeError](err); ok {
+		// A change the diff does not derive is fixed in the file or on the
+		// target, as the refusal says, so it is listed as a problem of that
+		// file, and the planner's wraps stay in the cause for the server log.
+		slog.Info("PostgreSQL plan refused: the planner does not derive a change a schema file asks for",
+			"namespace", namespace, "file", filename, "cause", unsupported.Cause, "error", wrapped)
+		problems := []engine.PlanProblem{unsupportedChangeProblem(namespace+"/"+filename, unsupported)}
+		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
+	}
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrDisallowedStatement),

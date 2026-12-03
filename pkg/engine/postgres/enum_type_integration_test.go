@@ -453,8 +453,8 @@ func TestEngineApplyEnumLabelRefusedWithoutOwnership(t *testing.T) {
 // A types file the live type cannot converge onto has no plan that reaches
 // it: PostgreSQL cannot drop or move an enum label, and a plan never
 // replaces a type. Each case fails the plan with an error naming the
-// schema file, the type, and what blocks it, and returns no partial plan,
-// not even the labels it could add.
+// schema file, the type, and what blocks it, as a problem of that file, and
+// returns no partial plan, not even the labels it could add.
 func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
 	ordersTable := func(labels string) string {
 		return `CREATE TYPE public.order_status AS ENUM ` + labels + `;
@@ -502,9 +502,8 @@ func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
 			result, err := planEnumFilesAgainst(t, tt.database, tt.setup, tt.files)
 			require.Error(t, err)
 			assert.Nil(t, result, "a refused types file returns no partial plan")
-			assert.ErrorContains(t, err, `plan PostgreSQL schema in "public"/"order_status.sql"`)
-			assert.ErrorContains(t, err, `plan PostgreSQL enum type "order_status"`)
-			assert.ErrorContains(t, err, tt.reason)
+			assert.ErrorContains(t, err, "- public/order_status.sql: unsupported schema change: "+tt.reason)
+			assert.NotContains(t, err.Error(), "plan PostgreSQL schema in", "the refusal names the file, not the planner's wraps")
 		})
 	}
 }
