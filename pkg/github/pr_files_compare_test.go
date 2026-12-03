@@ -42,8 +42,11 @@ type contentTreeRepo struct {
 	// one after the other fails.
 	together map[string]bool
 	arrived  sync.WaitGroup
-	// failTree, when set, answers that tree's read with an error.
+	// failTree, when set, answers that tree's read with an error, after any
+	// together wait.
 	failTree string
+	// unavailable answers every tree read as GitHub being unavailable.
+	unavailable bool
 }
 
 type contentTree struct {
@@ -126,11 +129,6 @@ func (r *contentTreeRepo) serve(t *testing.T, mux *http.ServeMux) {
 		r.mu.Lock()
 		r.reads[sha]++
 		r.mu.Unlock()
-		if sha == r.failTree {
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			_, _ = fmt.Fprint(w, `{"message":"tree unreadable"}`)
-			return
-		}
 		r.mu.Lock()
 		wait := r.together[sha]
 		r.mu.Unlock()
@@ -143,6 +141,19 @@ func (r *contentTreeRepo) serve(t *testing.T, mux *http.ServeMux) {
 			case <-time.After(5 * time.Second):
 				t.Errorf("tree %s was read alone: the comparison reads the head and the default branch tip one after the other", sha)
 			}
+		}
+		r.mu.Lock()
+		fail, unavailable := sha == r.failTree, r.unavailable
+		r.mu.Unlock()
+		if unavailable {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"message":"unavailable"}`)
+			return
+		}
+		if fail {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = fmt.Fprint(w, `{"message":"tree unreadable"}`)
+			return
 		}
 		var entries []*gh.TreeEntry
 		if paths, root := r.commits()[sha]; root {
@@ -169,6 +180,25 @@ func (r *contentTreeRepo) totalReads() int {
 		total += n
 	}
 	return total
+}
+
+// treesRead returns how many distinct trees have been read.
+func (r *contentTreeRepo) treesRead() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.reads)
+}
+
+func (r *contentTreeRepo) resetReads() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reads = map[string]int{}
+}
+
+func (r *contentTreeRepo) readsOf(sha string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reads[sha]
 }
 
 func (r *contentTreeRepo) readTwice() []string {
@@ -299,4 +329,61 @@ func TestPRFilesProposedAgainstDefaultBranchSpendsOneReadWhenNothingCanBeRead(t 
 	assert.Nil(t, proposed)
 	assert.Contains(t, err.Error(), "schema/orders/orders.sql at head head-sha")
 	assert.Equal(t, 1, repo.totalReads(), "the failed first read is the only one sent")
+}
+
+// A comparison whose first levels all come from the cache has not yet learned
+// whether GitHub answers. When GitHub is unavailable, it spends its retries on
+// one read and sends no other, rather than opening a read per slot in flight
+// against a GitHub that answers none of them.
+func TestPRFilesComparisonProbesBeforeFanningOutPastCachedLevels(t *testing.T) {
+	defer SetUnavailableReadRetryDelayForTest(time.Millisecond)()
+	repo := &contentTreeRepo{
+		head:       map[string]string{"a/x.sql": "x-new", "b/y.sql": "y-new", "c/z.sql": "z-new"},
+		defaultTip: map[string]string{"a/x.sql": "x-old", "b/y.sql": "y-old", "c/z.sql": "z-old"},
+	}
+	ic := newContentTreeClient(t, repo)
+	levelCache := make(map[string][]TreeEntry)
+	_, err := ic.pathsDifferFromDefaultBranch(t.Context(), "octocat/hello-world", "head-sha", "default-tip-sha", []string{"a/x.sql"}, levelCache)
+	require.NoError(t, err, "the first comparison caches both roots")
+	repo.resetReads()
+	repo.mu.Lock()
+	repo.unavailable = true
+	repo.mu.Unlock()
+
+	_, err = ic.pathsDifferFromDefaultBranch(t.Context(), "octocat/hello-world", "head-sha", "default-tip-sha", []string{"b/y.sql", "c/z.sql"}, levelCache)
+
+	require.Error(t, err)
+	assert.True(t, IsUnavailableError(err), "the failure is reported as GitHub being unavailable: %v", err)
+	assert.Equal(t, 1, repo.treesRead(), "only the probe's tree is requested; the other three levels the round needs are never sent")
+}
+
+// A round in which one read fails still caches the levels its other reads
+// returned, and still fails the comparison closed. A retry then reads only
+// what it is still missing.
+func TestPRFilesComparisonKeepsTheLevelsAFailedRoundRead(t *testing.T) {
+	repo := &contentTreeRepo{
+		head:       map[string]string{"schema/orders/orders.sql": "orders-new"},
+		defaultTip: map[string]string{"schema/orders/orders.sql": "orders-old"},
+	}
+	ic := newContentTreeClient(t, repo)
+	headSchema := repo.subtreeSHA(repo.head, "schema")
+	tipSchema := repo.subtreeSHA(repo.defaultTip, "schema")
+	repo.together = map[string]bool{headSchema: true, tipSchema: true}
+	repo.arrived.Add(len(repo.together))
+	repo.failTree = tipSchema
+	files := []PRFile{{Filename: "schema/orders/orders.sql", Status: "modified"}}
+
+	_, _, err := ic.PRFilesProposedAgainstDefaultBranch(t.Context(), "octocat/hello-world", "head-sha", files)
+	require.Error(t, err, "the failed read fails the comparison closed")
+	assert.Contains(t, err.Error(), "at default branch tip default-tip-sha")
+
+	repo.mu.Lock()
+	repo.failTree, repo.together = "", nil
+	repo.mu.Unlock()
+	proposed, _, err := ic.PRFilesProposedAgainstDefaultBranch(t.Context(), "octocat/hello-world", "head-sha", files)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"schema/orders/orders.sql"}, filenames(proposed))
+	assert.Equal(t, 1, repo.readsOf(headSchema), "the head's schema/ level the failed round read is reused, not read again")
+	assert.Equal(t, 2, repo.readsOf(tipSchema), "only the level that failed is read again")
 }

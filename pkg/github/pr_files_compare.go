@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -111,10 +112,15 @@ func (ic *InstallationClient) pathsDifferFromDefaultBranch(ctx context.Context, 
 		})
 	}
 
-	for active, first := comparisons, true; len(active) > 0; first = false {
-		if err := ic.readComparisonLevels(ctx, repo, active, first, levelCache); err != nil {
+	// probed records that a level this comparison had to read from GitHub
+	// came back. Until one has, each round's first read goes alone.
+	probed := false
+	for active := comparisons; len(active) > 0; {
+		read, err := ic.readComparisonLevels(ctx, repo, active, !probed, levelCache)
+		if err != nil {
 			return nil, err
 		}
+		probed = probed || read
 		next := active[:0]
 		for _, c := range active {
 			advanceComparison(c, levelCache)
@@ -133,12 +139,20 @@ func (ic *InstallationClient) pathsDifferFromDefaultBranch(ctx context.Context, 
 // that neither cache holds, at most proposalComparisonReadsInFlight at a time,
 // and stores each one in levelCache and the client's cache.
 //
-// On the comparison's first round, the first read goes alone. A comparison
-// that cannot read at all, because GitHub is down or the installation's quota
-// reserve refuses the read, then spends one request finding that out, as a
-// walk that reads one level at a time does, rather than one per read in
-// flight.
-func (ic *InstallationClient) readComparisonLevels(ctx context.Context, repo string, active []*pathComparison, firstRound bool, levelCache map[string][]TreeEntry) error {
+// With probe set, the round's first read goes alone. A comparison that cannot
+// read at all, because GitHub is down or the installation's quota reserve
+// refuses the read, then spends one read finding that out, as a walk that
+// reads one level at a time does, rather than one per read in flight. The
+// caller keeps probe set until a read has come back, so a comparison whose
+// first levels all come from the cache still probes before it fans out.
+//
+// A read that fails stops the round from starting any more, but the reads
+// already in flight finish, and every level that came back is cached before
+// the error is returned. A retry then resumes from those levels rather than
+// sending the same reads again.
+//
+// read reports whether any level was read from GitHub.
+func (ic *InstallationClient) readComparisonLevels(ctx context.Context, repo string, active []*pathComparison, probe bool, levelCache map[string][]TreeEntry) (read bool, err error) {
 	type levelRead struct {
 		treeSHA string
 		// path and cursor name the first walk that needed the level, for
@@ -146,6 +160,8 @@ func (ic *InstallationClient) readComparisonLevels(ctx context.Context, repo str
 		path    string
 		cursor  *comparisonCursor
 		entries []TreeEntry
+		// done reports that the read came back.
+		done bool
 	}
 	var reads []*levelRead
 	queued := make(map[string]bool)
@@ -162,36 +178,45 @@ func (ic *InstallationClient) readComparisonLevels(ctx context.Context, repo str
 		}
 	}
 	if len(reads) == 0 {
-		return nil
+		return false, nil
 	}
-	readLevel := func(ctx context.Context, read *levelRead) error {
+	var failed atomic.Bool
+	readLevel := func(read *levelRead) error {
+		if failed.Load() {
+			return nil
+		}
 		entries, _, err := ic.fetchGitTreeShallow(ctx, repo, read.treeSHA)
 		if err != nil {
+			failed.Store(true)
 			return fmt.Errorf("resolve %s at %s %s: %w", read.path, read.cursor.side, read.cursor.ref, err)
 		}
 		read.entries = entries
+		read.done = true
 		return nil
 	}
 
 	together := reads
-	if firstRound {
-		if err := readLevel(ctx, reads[0]); err != nil {
-			return err
+	if probe {
+		if err := readLevel(reads[0]); err != nil {
+			return false, err
 		}
 		together = reads[1:]
 	}
-	group, groupCtx := errgroup.WithContext(ctx)
+	// The group shares no cancelling context: a failed read must not cut
+	// short the reads already in flight, whose levels are cached below.
+	var group errgroup.Group
 	group.SetLimit(proposalComparisonReadsInFlight)
-	for _, read := range together {
-		group.Go(func() error { return readLevel(groupCtx, read) })
+	for _, levelRead := range together {
+		group.Go(func() error { return readLevel(levelRead) })
 	}
-	if err := group.Wait(); err != nil {
-		return err
+	err = group.Wait()
+	for _, levelRead := range reads {
+		if levelRead.done {
+			ic.storeTreeLevel(repo, levelRead.treeSHA, levelRead.entries, levelCache)
+			read = true
+		}
 	}
-	for _, read := range reads {
-		ic.storeTreeLevel(repo, read.treeSHA, read.entries, levelCache)
-	}
-	return nil
+	return read, err
 }
 
 // advanceComparison moves both of a comparison's cursors down one segment,
