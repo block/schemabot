@@ -66,6 +66,15 @@ func TestAuthConfigValidate(t *testing.T) {
 		}}).Validate())
 	})
 
+	t.Run("tokens under another auth type are refused", func(t *testing.T) {
+		tokens := []api.APITokenConfig{{Name: "laptop", Token: "env:A", Access: "write"}}
+		for _, authType := range []string{"", "none", "oidc", "forward_auth"} {
+			err := (&api.AuthConfig{Type: authType, Issuer: "https://issuer.example.com", Audience: "schemabot", Tokens: tokens}).Validate()
+			require.Error(t, err, "auth type %q", authType)
+			assert.Contains(t, err.Error(), "set auth.type: token")
+		}
+	})
+
 	t.Run("token access defaults to read", func(t *testing.T) {
 		assert.True(t, api.APITokenConfig{Name: "ci", Token: "env:A"}.ReadOnly())
 		assert.True(t, api.APITokenConfig{Name: "ci", Token: "env:A", Access: "read"}.ReadOnly())

@@ -3070,8 +3070,8 @@ func validateIdentifiers(field string, values []string) error {
 // When Type is empty or "none" (the default), authentication is disabled and
 // all requests are allowed — unchanged from deployments without this config.
 type AuthConfig struct {
-	// Type selects the authenticator: "none" (or "", the default), "oidc", or
-	// "forward_auth".
+	// Type selects the authenticator: "none" (or "", the default), "oidc",
+	// "forward_auth", or "token".
 	Type string `yaml:"type"`
 
 	// Issuer is the OIDC provider's issuer URL. Required when Type is "oidc".
@@ -3206,6 +3206,11 @@ func (a *AuthConfig) Enabled() bool {
 // Validate checks the auth configuration. Unknown types are rejected so a
 // typo fails closed at startup rather than silently disabling auth.
 func (a *AuthConfig) Validate() error {
+	// Tokens under another type would be ignored, leaving the API to that
+	// type's rules, which for "none" means open to every caller.
+	if len(a.Tokens) > 0 && a.Type != "token" {
+		return fmt.Errorf("auth.tokens is set but auth.type is %q; set auth.type: token to use the tokens, or remove them", a.Type)
+	}
 	switch a.Type {
 	case "", "none":
 		return nil
