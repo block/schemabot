@@ -246,7 +246,6 @@ any size, so the size limit does not apply to them.
 | `ADD COLUMN` | pg-sprite proves against the live table that it neither rewrites nor scans the rows, its default is absent or runs only built-in code, and its type is built in or an enum |
 | `ALTER COLUMN ... SET DEFAULT` | The new default runs only built-in code |
 | `ALTER COLUMN ... TYPE` | The new type is binary-coercible from the old one, such as a wider `varchar` or a larger `numeric` precision at the same scale, and no index, key, or `CHECK` reads the column |
-| `ALTER COLUMN ... SET NOT NULL` | A validated `CHECK (col IS NOT NULL)` already covers every row, on every partition |
 | `ADD CONSTRAINT ... NOT VALID` | A `CHECK` that runs only built-in code, or any `FOREIGN KEY` |
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
@@ -259,7 +258,10 @@ the order the apply runs them. The line beneath it names the step that does
 the work on the rows: `VALIDATE CONSTRAINT` scans the table while reads
 and writes continue, and `CREATE INDEX CONCURRENTLY` builds while they
 continue. Neither rewrites the table, so the change is not labelled
-catalog-only.
+catalog-only. A `SET NOT NULL` always runs this way, even when a validated
+`CHECK (col IS NOT NULL)` already covers every row: its steps add and
+validate a check of their own, and only the steps around that validation
+are catalog-only.
 
 Everything else that runs in place counts against the size limit. That
 includes a default, type, or `CHECK` that runs a user's function or a
