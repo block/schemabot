@@ -22,27 +22,49 @@ type Tunnel interface {
 	Close() error
 }
 
-// Opener opens a tunnel to origin, a local http:// address. It returns once
-// a request to the tunnel's URL reaches origin, so the caller can hand the
-// URL to GitHub right away.
+// Opener opens a tunnel to origin, a local http:// address that is already
+// serving when Opener is called. It returns once the tunnel forwards
+// requests to origin, so the caller can hand the URL to GitHub right away.
 type Opener func(ctx context.Context, origin string, logger *slog.Logger) (Tunnel, error)
+
+// Provider is a kind of tunnel a binary ships.
+type Provider struct {
+	// Open opens a tunnel.
+	Open Opener
+	// Issued reports whether url is an address this provider hands out. A
+	// GitHub App has one webhook URL, so a server takes over an App's webhook
+	// only when it is unset or points at an earlier tunnel of this provider,
+	// never when it points at a deployment.
+	Issued func(url string) bool
+}
 
 var (
 	mu         sync.Mutex
-	registered Opener
+	registered *Provider
 )
 
-// Register makes open the tunnel this binary uses. A binary that ships a
-// tunnel calls it once, before the CLI starts.
-func Register(open Opener) {
+// Register makes p the tunnel this binary uses. A binary that ships a tunnel
+// calls it once, before the CLI starts.
+func Register(p Provider) {
 	mu.Lock()
 	defer mu.Unlock()
-	registered = open
+	registered = &p
 }
 
 // Registered returns the tunnel this binary ships, or nil when it ships none.
-func Registered() Opener {
+func Registered() *Provider {
 	mu.Lock()
 	defer mu.Unlock()
-	return registered
+	if registered == nil {
+		return nil
+	}
+	p := *registered
+	return &p
+}
+
+// unregister forgets the registered tunnel, for tests.
+func unregister() {
+	mu.Lock()
+	defer mu.Unlock()
+	registered = nil
 }

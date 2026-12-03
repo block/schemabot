@@ -69,15 +69,16 @@ type options struct {
 	localHosted bool
 	// tunnel, when set, gives the webhook endpoint a public address and
 	// points the GitHub App at it.
-	tunnel tunnel.Opener
+	tunnel *tunnel.Provider
 }
 
-// WithWebhookTunnel serves the webhook endpoint through a tunnel opened with
-// open, on a listener of its own that serves nothing else, and points the
-// GitHub App at the tunnel's address. It is for a server with no public
-// address, such as one on a laptop.
-func WithWebhookTunnel(open tunnel.Opener) Option {
-	return func(o *options) { o.tunnel = open }
+// WithWebhookTunnel serves the webhook endpoint through a tunnel from p, on a
+// listener of its own that serves nothing else, and points the GitHub App at
+// the tunnel's address while the server runs. It is for a server with no
+// public address, such as one on a laptop, and refuses an App whose webhook
+// points at a deployment.
+func WithWebhookTunnel(p tunnel.Provider) Option {
+	return func(o *options) { o.tunnel = &p }
 }
 
 // withLocalHosting marks the server as hosted by the local runtime. It is
@@ -187,9 +188,9 @@ func versionFromBuildInfo(info *debug.BuildInfo) string {
 
 type webhookRuntime struct {
 	handler http.Handler
-	// pointWebhook points the GitHub App's webhook at a URL. It is set only
+	// appWebhook reads and sets the GitHub App's webhook URL. It is set only
 	// when the server runs as exactly one App.
-	pointWebhook                   func(ctx context.Context, webhookURL string) (bool, error)
+	appWebhook                     appWebhook
 	startDurableWebhookDispatch    func(context.Context)
 	stopDurableWebhookDispatch     func()
 	drainInProcessWebhookWork      func(context.Context)
@@ -542,17 +543,19 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	if err != nil {
 		return err
 	}
-	// The webhook tunnel opens and points the App at itself here too, before
-	// anything starts: a tunnel that cannot open, or an App that cannot be
-	// pointed, ends startup before the server has claimed any work.
+	errCh := make(chan error, 4)
+	// The webhook tunnel opens here too, before anything starts: an App that
+	// cannot be read or must not be taken over, or a tunnel that cannot open,
+	// ends startup before the server has claimed any work. Its listener
+	// serves from now on, so the tunnel can reach it while it opens, but
+	// takes no delivery until the server has started.
 	var tun *webhookTunnel
 	if srv.tunnel != nil {
 		listener, err := listenOnLoopback(runCtx, "webhook tunnel", "0")
 		if err != nil {
 			return releaseBound(err)
 		}
-		bound = append(bound, listener)
-		tun, err = srv.openWebhookTunnel(runCtx, listener)
+		tun, err = srv.openWebhookTunnel(runCtx, listener, errCh)
 		if err != nil {
 			return releaseBound(err)
 		}
@@ -590,7 +593,6 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		IdleTimeout:  60 * time.Second,
 	}
 
-	errCh := make(chan error, 4)
 	go func() {
 		srv.logger.Info("starting http server", "port", port)
 		if err := server.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -604,26 +606,29 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		}
 	}()
 
-	var tunnelDone <-chan error
-	if tun != nil {
-		tun.serve(errCh)
-		tunnelDone = tun.done()
-	}
-
 	// Wait for the run context to end — a shutdown signal or the caller
 	// cancelling — for a fatal server error, or for the webhook tunnel to
-	// stop. A stopped tunnel shuts the server down gracefully: GitHub has
-	// nowhere to deliver, but the work in flight still drains.
-	var tunnelErr error
-	select {
-	case <-runCtx.Done():
-		logShutdownCause(runCtx, srv.logger, signalled)
-	case err := <-errCh:
-		return err
-	case err := <-tunnelDone:
-		tunnelErr = tunnelStopped(tun.webhookURL, err)
-		srv.logger.Error("webhook tunnel stopped; shutting the server down, since GitHub can no longer deliver to it",
-			"webhook_url", tun.webhookURL, "error", err)
+	// stop. Every one of them shuts the server down the same way below, so
+	// a listener that fails or a tunnel that drops still drains the work in
+	// flight, and the run returns the error that ended it.
+	var runErr error
+	var tunnelDone <-chan error
+	if tun != nil {
+		tunnelDone = tun.done()
+		runErr = tun.takeDeliveries(runCtx)
+	}
+	if runErr == nil {
+		select {
+		case <-runCtx.Done():
+			logShutdownCause(runCtx, srv.logger, signalled)
+		case err := <-errCh:
+			runErr = err
+			srv.logger.Error("server listener failed; shutting the server down", "error", err)
+		case err := <-tunnelDone:
+			runErr = tunnelStopped(tun.webhookURL, err)
+			srv.logger.Error("webhook tunnel stopped; shutting the server down, since GitHub can no longer deliver to it",
+				"webhook_url", tun.webhookURL, "error", err)
+		}
 	}
 
 	// The drives keep running until Close, but new claims stop here: an idle
@@ -641,7 +646,7 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	if tun != nil {
 		shutdownErr = errors.Join(shutdownErr, tun.shutdown(shutdownCtx))
 	}
-	return errors.Join(tunnelErr, shutdownErr)
+	return errors.Join(runErr, shutdownErr)
 }
 
 // Server is a built but not-yet-listening SchemaBot server. Build constructs it
@@ -693,7 +698,7 @@ type Server struct {
 	// boundaries a normally hosted one does not (AZ-6).
 	localHosted bool
 	// tunnel is WithWebhookTunnel's opener, or nil.
-	tunnel tunnel.Opener
+	tunnel *tunnel.Provider
 	// version is the build's SchemaBot version as the logs carry it, which
 	// means it may be the unidentifiable-build sentinel. Storage schema
 	// reports attribute this binary's embedded files to it, and take it
@@ -1707,7 +1712,7 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 		stopDurableWebhookDispatch:     handler.StopDurableWebhookDispatch,
 		drainInProcessWebhookWork:      handler.DrainInProcessWebhookWork,
 		handler:                        handler,
-		pointWebhook:                   ghClient.PointWebhook,
+		appWebhook:                     ghClient,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    []*ghclient.QuotaProbe{newQuotaProbe(serverConfig, ghClient, "default", logger)},
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
@@ -1771,7 +1776,7 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		cfg  api.GitHubAppConfig
 	}
 	entries := make([]appEntry, 0, len(appsByID))
-	var pointWebhook func(ctx context.Context, webhookURL string) (bool, error)
+	var soleApp appWebhook
 	for id, app := range appsByID {
 		entries = append(entries, appEntry{id: id, name: app.Name, cfg: app.Config})
 	}
@@ -1812,7 +1817,7 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		if len(entries) == 1 {
 			// serve --tunnel points the App's webhook, which is
 			// unambiguous only when the config names one App.
-			pointWebhook = appClient.PointWebhook
+			soleApp = appClient
 		}
 		quotaProbes = append(quotaProbes, newQuotaProbe(serverConfig, appClient, e.name, logger))
 		secretsByApp[e.name] = []byte(secret)
@@ -1855,7 +1860,7 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		handler:                        handler,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    quotaProbes,
-		pointWebhook:                   pointWebhook,
+		appWebhook:                     soleApp,
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
 		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil

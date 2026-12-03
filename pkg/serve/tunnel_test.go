@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -22,13 +23,16 @@ import (
 )
 
 // fakeTunnel stands in for a public tunnel: its URL is the loopback origin
-// itself, so a request to the URL reaches exactly what the tunnel would.
+// itself, so a request to the URL reaches exactly what the tunnel would. Like
+// a real provider, it opens only once a request reaches the origin.
 type fakeTunnel struct {
 	openErr error
 	done    chan error
 	mu      sync.Mutex
 	url     string
 	closed  bool
+	// probeStatus is what the origin answered the readiness request.
+	probeStatus int
 }
 
 func newFakeTunnel() *fakeTunnel { return &fakeTunnel{done: make(chan error, 1)} }
@@ -43,43 +47,80 @@ func (f *fakeTunnel) Close() error {
 }
 func (f *fakeTunnel) isClosed() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.closed }
 
-func (f *fakeTunnel) open(_ context.Context, origin string, _ *slog.Logger) (tunnel.Tunnel, error) {
+func (f *fakeTunnel) provider() *tunnel.Provider {
+	return &tunnel.Provider{
+		Open: f.open,
+		Issued: func(u string) bool {
+			return strings.HasPrefix(u, "https://") && strings.Contains(u, ".tunnel.example/")
+		},
+	}
+}
+
+func (f *fakeTunnel) open(ctx context.Context, origin string, _ *slog.Logger) (tunnel.Tunnel, error) {
 	if f.openErr != nil {
 		return nil, f.openErr
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/webhook", strings.NewReader("{}"))
+	if err != nil {
+		return nil, fmt.Errorf("build readiness request: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("the origin is not serving: %w", err)
+	}
+	defer resp.Body.Close()
 	f.mu.Lock()
 	f.url = origin
+	f.probeStatus = resp.StatusCode
 	f.mu.Unlock()
 	return f, nil
 }
 
-type pointedApp struct {
-	mu   sync.Mutex
-	urls []string
-	err  error
+// fakeApp is a GitHub App's webhook config.
+type fakeApp struct {
+	mu      sync.Mutex
+	url     string
+	history []string
+	setErr  error
 }
 
-func (p *pointedApp) point(_ context.Context, webhookURL string) (bool, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.urls = append(p.urls, webhookURL)
-	return true, p.err
+func (a *fakeApp) WebhookURL(context.Context) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.url, nil
 }
 
-func (p *pointedApp) pointed() []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]string(nil), p.urls...)
+func (a *fakeApp) SetWebhookURL(_ context.Context, u string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.setErr != nil {
+		return a.setErr
+	}
+	a.url = u
+	a.history = append(a.history, u)
+	return nil
 }
 
-func tunnelTestServer(handler http.Handler, app *pointedApp, ft *fakeTunnel) *Server {
+func (a *fakeApp) current() string { a.mu.Lock(); defer a.mu.Unlock(); return a.url }
+func (a *fakeApp) sets() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.history...)
+}
+
+// placeholderWebhook is the URL a freshly created App's webhook points at.
+const placeholderWebhook = "https://webhook-url-not-set.invalid/webhook"
+
+func tunnelTestServer(handler http.Handler, app *fakeApp, ft *fakeTunnel) *Server {
 	s := &Server{
 		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		webhook: webhookRuntime{handler: handler},
-		tunnel:  ft.open,
+		tunnel:  ft.provider(),
 	}
 	if app != nil {
-		s.webhook.pointWebhook = app.point
+		s.webhook.appWebhook = app
 	}
 	return s
 }
@@ -103,20 +144,24 @@ func tunnelRequest(t *testing.T, method, url string) int {
 	return resp.StatusCode
 }
 
-// A laptop server with --tunnel gets a public webhook address: the App is
-// pointed at the tunnel's /webhook, deliveries reach the webhook handler, and
-// nothing else the server serves is reachable through the tunnel.
+// A laptop server with --tunnel gets a public webhook address. The origin
+// serves before the tunnel opens, so a provider that checks it can reach the
+// origin gets a response, but no delivery is accepted until the server has
+// started. Then the App is pointed at the tunnel's /webhook, deliveries reach
+// the webhook handler, and nothing else the server serves is reachable.
 func TestWebhookTunnelServesOnlyTheWebhook(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
-	app := &pointedApp{}
+	app := &fakeApp{url: placeholderWebhook}
 	ft := newFakeTunnel()
 	s := tunnelTestServer(handler, app, ft)
 
-	tun, err := s.openWebhookTunnel(t.Context(), loopbackListener(t))
+	tun, err := s.openWebhookTunnel(t.Context(), loopbackListener(t), make(chan error, 1))
 	require.NoError(t, err)
-	tun.serve(make(chan error, 1))
+	assert.Equal(t, http.StatusServiceUnavailable, ft.probeStatus, "a delivery before the server starts is refused, not acknowledged")
+	assert.Equal(t, placeholderWebhook, app.current(), "the App is not pointed before the server starts")
 
-	require.Equal(t, []string{ft.URL() + "/webhook"}, app.pointed())
+	require.NoError(t, tun.takeDeliveries(t.Context()))
+	assert.Equal(t, ft.URL()+"/webhook", app.current())
 	assert.Equal(t, http.StatusAccepted, tunnelRequest(t, http.MethodPost, ft.URL()+"/webhook"))
 	assert.Equal(t, http.StatusMethodNotAllowed, tunnelRequest(t, http.MethodGet, ft.URL()+"/webhook"))
 	assert.Equal(t, http.StatusNotFound, tunnelRequest(t, http.MethodGet, ft.URL()+"/health"))
@@ -125,28 +170,51 @@ func TestWebhookTunnelServesOnlyTheWebhook(t *testing.T) {
 
 	require.NoError(t, tun.shutdown(t.Context()))
 	assert.True(t, ft.isClosed(), "shutdown closes the tunnel")
+	assert.Equal(t, placeholderWebhook, app.current(), "shutdown puts the App's webhook back where it was")
+}
+
+// A server takes over an App's webhook only when it is unset, a placeholder
+// or an earlier tunnel. An App that serves a deployment is refused before the
+// tunnel opens, so the deployment keeps its webhooks.
+func TestWebhookTunnelTakeover(t *testing.T) {
+	for name, tc := range map[string]struct {
+		current string
+		allowed bool
+	}{
+		"unset":                 {current: "", allowed: true},
+		"placeholder":           {current: placeholderWebhook, allowed: true},
+		"earlier tunnel":        {current: "https://old-river.tunnel.example/webhook", allowed: true},
+		"a deployment":          {current: "https://schemabot.example.com/webhook", allowed: false},
+		"a deployment over ip":  {current: "https://203.0.113.10/webhook", allowed: false},
+		"a lookalike of tunnel": {current: "https://tunnel.example.attacker.example/webhook", allowed: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := &fakeApp{url: tc.current}
+			ft := newFakeTunnel()
+			s := tunnelTestServer(http.NotFoundHandler(), app, ft)
+			tun, err := s.openWebhookTunnel(t.Context(), loopbackListener(t), make(chan error, 1))
+			if !tc.allowed {
+				require.ErrorContains(t, err, "serves another SchemaBot")
+				assert.Empty(t, ft.URL(), "no tunnel opens for an App that serves a deployment")
+				assert.Equal(t, tc.current, app.current())
+				assert.Empty(t, app.sets())
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, tun.takeDeliveries(t.Context()))
+			require.NoError(t, tun.shutdown(t.Context()))
+			assert.Equal(t, tc.current, app.current(), "the App's webhook is put back")
+		})
+	}
 }
 
 // --tunnel needs the one App whose webhook it moves.
 func TestWebhookTunnelNeedsOneGitHubApp(t *testing.T) {
 	ft := newFakeTunnel()
 	s := tunnelTestServer(http.NotFoundHandler(), nil, ft)
-	l := loopbackListener(t)
-	t.Cleanup(func() { assert.NoError(t, l.Close()) })
-	_, err := s.openWebhookTunnel(t.Context(), l)
+	_, err := s.openWebhookTunnel(t.Context(), loopbackListener(t), make(chan error, 1))
 	require.ErrorContains(t, err, "exactly one GitHub App")
 	assert.Empty(t, ft.URL(), "no tunnel opens without an App to point at it")
-}
-
-// When the App cannot be pointed at the tunnel, the tunnel closes.
-func TestWebhookTunnelClosesWhenTheAppCannotBePointed(t *testing.T) {
-	ft := newFakeTunnel()
-	s := tunnelTestServer(http.NotFoundHandler(), &pointedApp{err: errors.New("401 Bad credentials")}, ft)
-	l := loopbackListener(t)
-	t.Cleanup(func() { assert.NoError(t, l.Close()) })
-	_, err := s.openWebhookTunnel(t.Context(), l)
-	require.ErrorContains(t, err, "401 Bad credentials")
-	assert.True(t, ft.isClosed())
 }
 
 // On shutdown a delivery still being handled finishes before the tunnel
@@ -160,10 +228,10 @@ func TestWebhookTunnelDrainsBeforeClosing(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	ft := newFakeTunnel()
-	s := tunnelTestServer(handler, &pointedApp{}, ft)
-	tun, err := s.openWebhookTunnel(t.Context(), loopbackListener(t))
+	s := tunnelTestServer(handler, &fakeApp{}, ft)
+	tun, err := s.openWebhookTunnel(t.Context(), loopbackListener(t), make(chan error, 1))
 	require.NoError(t, err)
-	tun.serve(make(chan error, 1))
+	require.NoError(t, tun.takeDeliveries(t.Context()))
 
 	delivered := make(chan int, 1)
 	go func() { delivered <- tunnelRequest(t, http.MethodPost, ft.URL()+"/webhook") }()
@@ -187,7 +255,7 @@ func TestWebhookTunnelDrainsBeforeClosing(t *testing.T) {
 // With a tunnel, the API and metrics ports listen on loopback only, so the
 // tunnel is the one way in from outside the machine.
 func TestWebhookTunnelKeepsTheOtherPortsOnLoopback(t *testing.T) {
-	s := tunnelTestServer(http.NotFoundHandler(), &pointedApp{}, newFakeTunnel())
+	s := tunnelTestServer(http.NotFoundHandler(), &fakeApp{}, newFakeTunnel())
 	l, err := s.listener()(t.Context(), "http", "0")
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, l.Close()) })
@@ -204,30 +272,46 @@ func TestWebhookTunnelKeepsTheOtherPortsOnLoopback(t *testing.T) {
 	assert.False(t, addr2.IP.IsLoopback(), "without a tunnel the server listens on every interface, as before")
 }
 
-// runTunnelServer runs serveUntilShutdown with a tunnel on held ports, the
-// way schemabot serve --tunnel does, and reports whether background work
-// started.
-func runTunnelServer(t *testing.T, ft *fakeTunnel, app *pointedApp) (served chan error, started chan struct{}, closed *bool) {
+// tunnelRun is serveUntilShutdown running with a tunnel on held ports, the
+// way schemabot serve --tunnel does.
+type tunnelRun struct {
+	served  chan error
+	started chan struct{}
+	closed  *bool
+	held    *heldPorts
+	ports   []int
+}
+
+func runTunnelServer(t *testing.T, ft *fakeTunnel, app *fakeApp) *tunnelRun {
 	t.Helper()
 	held, ports := holdPorts(t, 2)
-	started = make(chan struct{}, 1)
-	srv, serverClosed := newBindTestServer(t, slog.New(slog.DiscardHandler), ports[1], http.NotFoundHandler(), func() { started <- struct{}{} })
+	r := &tunnelRun{started: make(chan struct{}, 1), served: make(chan error, 1), held: held, ports: ports}
+	srv, serverClosed := newBindTestServer(t, slog.New(slog.DiscardHandler), ports[1], http.NotFoundHandler(), func() { r.started <- struct{}{} })
+	r.closed = serverClosed
 	srv.listen = held.listen
-	srv.tunnel = ft.open
-	srv.webhook.pointWebhook = app.point
+	srv.tunnel = ft.provider()
+	srv.webhook.appWebhook = app
 
 	runCtx, signalled, stopWatching := watchForShutdownSignal(t.Context())
 	t.Cleanup(stopWatching)
-	served = make(chan error, 1)
-	go func() { served <- serveUntilShutdown(runCtx, srv, signalled, strconv.Itoa(ports[0]), "") }()
-	return served, started, serverClosed
+	go func() { r.served <- serveUntilShutdown(runCtx, srv, signalled, strconv.Itoa(ports[0]), "") }()
+	return r
 }
 
-func waitServed(t *testing.T, served chan error, closed *bool) error {
+func (r *tunnelRun) waitStarted(t *testing.T) {
 	t.Helper()
 	select {
-	case err := <-served:
-		*closed = true
+	case <-r.started:
+	case <-time.After(runShutdownDeadline):
+		require.FailNow(t, "the server did not start")
+	}
+}
+
+func (r *tunnelRun) wait(t *testing.T) error {
+	t.Helper()
+	select {
+	case err := <-r.served:
+		*r.closed = true
 		return err
 	case <-time.After(runShutdownDeadline):
 		require.FailNowf(t, "run did not return", "the server did not return within %s", runShutdownDeadline)
@@ -235,24 +319,23 @@ func waitServed(t *testing.T, served chan error, closed *bool) error {
 	}
 }
 
-// A tunnel that cannot open, or an App that cannot be pointed at it, ends
-// startup before the server starts any background work, so it never claims
-// work it would have to hand back.
+// An App that serves a deployment, or a tunnel that cannot open, ends startup
+// before the server starts any background work, so it never claims work it
+// would have to hand back.
 func TestServeTunnelFailsBeforeStartingBackgroundWork(t *testing.T) {
 	for name, tc := range map[string]struct {
 		ft  *fakeTunnel
-		app *pointedApp
+		app *fakeApp
 		err string
 	}{
-		"tunnel does not open":  {ft: &fakeTunnel{openErr: errors.New("quick tunnel not ready"), done: make(chan error, 1)}, app: &pointedApp{}, err: "quick tunnel not ready"},
-		"App cannot be pointed": {ft: newFakeTunnel(), app: &pointedApp{err: errors.New("401 Bad credentials")}, err: "401 Bad credentials"},
+		"tunnel does not open":    {ft: &fakeTunnel{openErr: errors.New("quick tunnel not ready"), done: make(chan error, 1)}, app: &fakeApp{}, err: "quick tunnel not ready"},
+		"App serves a deployment": {ft: newFakeTunnel(), app: &fakeApp{url: "https://schemabot.example.com/webhook"}, err: "serves another SchemaBot"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			served, started, closed := runTunnelServer(t, tc.ft, tc.app)
-			err := waitServed(t, served, closed)
-			require.ErrorContains(t, err, tc.err)
+			r := runTunnelServer(t, tc.ft, tc.app)
+			require.ErrorContains(t, r.wait(t), tc.err)
 			select {
-			case <-started:
+			case <-r.started:
 				t.Fatal("background work started behind a tunnel that failed")
 			default:
 			}
@@ -260,37 +343,62 @@ func TestServeTunnelFailsBeforeStartingBackgroundWork(t *testing.T) {
 	}
 }
 
-// A tunnel that drops while the server runs shuts it down gracefully, and the
-// run returns why, so the operator sees the cause.
+// A tunnel that drops while the server runs shuts it down gracefully, puts
+// the App's webhook back, and returns why, so the operator sees the cause.
 func TestServeTunnelDropShutsDownGracefully(t *testing.T) {
 	ft := newFakeTunnel()
-	served, started, closed := runTunnelServer(t, ft, &pointedApp{})
-	select {
-	case <-started:
-	case <-time.After(runShutdownDeadline):
-		require.FailNow(t, "the server did not start")
-	}
+	app := &fakeApp{url: placeholderWebhook}
+	r := runTunnelServer(t, ft, app)
+	r.waitStarted(t)
 
 	ft.done <- errors.New("edge connection lost")
-	err := waitServed(t, served, closed)
+	err := r.wait(t)
 	require.ErrorContains(t, err, "edge connection lost")
 	require.ErrorContains(t, err, "webhook tunnel")
 	assert.True(t, ft.isClosed())
+	assert.Equal(t, placeholderWebhook, app.current(), "a lost tunnel leaves the App where it was before")
 }
 
-// A server told to stop closes its tunnel on the way down and returns
-// cleanly.
+// A listener that fails while the tunnel is open shuts the server down the
+// same way, closing the tunnel, and the run returns the listener's error.
+func TestServeTunnelListenerFailureClosesTheTunnel(t *testing.T) {
+	ft := newFakeTunnel()
+	app := &fakeApp{url: placeholderWebhook}
+	r := runTunnelServer(t, ft, app)
+	r.waitStarted(t)
+
+	listener := r.held.listeners[strconv.Itoa(r.ports[0])]
+	require.NoError(t, listener.Listener.Close(), "the HTTP listener fails under the server")
+	err := r.wait(t)
+	require.ErrorContains(t, err, "http server")
+	assert.True(t, ft.isClosed(), "the tunnel closes with the server")
+	assert.Equal(t, placeholderWebhook, app.current())
+}
+
+// When the App cannot be pointed at the tunnel once the server has started,
+// the server shuts down gracefully and says why.
+func TestServeTunnelAppThatCannotBePointed(t *testing.T) {
+	ft := newFakeTunnel()
+	app := &fakeApp{url: placeholderWebhook, setErr: errors.New("401 Bad credentials")}
+	r := runTunnelServer(t, ft, app)
+	require.ErrorContains(t, r.wait(t), "401 Bad credentials")
+	assert.True(t, ft.isClosed())
+}
+
+// A server told to stop closes its tunnel on the way down, puts the App's
+// webhook back, and returns cleanly.
 func TestServeTunnelStopsOnSignal(t *testing.T) {
 	ft := newFakeTunnel()
-	served, started, closed := runTunnelServer(t, ft, &pointedApp{})
-	select {
-	case <-started:
-	case <-time.After(runShutdownDeadline):
-		require.FailNow(t, "the server did not start")
-	}
+	app := &fakeApp{url: "https://old-river.tunnel.example/webhook"}
+	r := runTunnelServer(t, ft, app)
+	r.waitStarted(t)
+	require.Eventually(t, func() bool { return app.current() == ft.URL()+"/webhook" }, runShutdownDeadline, 10*time.Millisecond,
+		"the App points at the tunnel once the server has started")
+
 	self, err := os.FindProcess(os.Getpid())
 	require.NoError(t, err)
 	require.NoError(t, self.Signal(syscall.SIGTERM))
-	require.NoError(t, waitServed(t, served, closed))
+	require.NoError(t, r.wait(t))
 	assert.True(t, ft.isClosed())
+	assert.Equal(t, "https://old-river.tunnel.example/webhook", app.current())
 }

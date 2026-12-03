@@ -43,20 +43,16 @@ func hookConfigClient(t *testing.T, url string) (*Client, *[]string) {
 	return client, &calls
 }
 
-// A server at a new address points its App there.
-func TestPointWebhookMovesTheApp(t *testing.T) {
+// A server reads where its App sends webhooks, then points it at itself.
+func TestWebhookURLReadsAndSetsTheApp(t *testing.T) {
 	client, calls := hookConfigClient(t, "https://old.trycloudflare.com/webhook")
-	changed, err := client.PointWebhook(t.Context(), "https://new.trycloudflare.com/webhook")
+	url, err := client.WebhookURL(t.Context())
 	require.NoError(t, err)
-	assert.True(t, changed)
-	assert.Equal(t, []string{"GET /app/hook/config", "PATCH /app/hook/config"}, *calls)
-}
+	assert.Equal(t, "https://old.trycloudflare.com/webhook", url)
 
-// An App already pointed at the server is left alone.
-func TestPointWebhookLeavesACurrentApp(t *testing.T) {
-	client, calls := hookConfigClient(t, "https://new.trycloudflare.com/webhook")
-	changed, err := client.PointWebhook(t.Context(), "https://new.trycloudflare.com/webhook")
+	require.NoError(t, client.SetWebhookURL(t.Context(), "https://new.trycloudflare.com/webhook"))
+	url, err = client.WebhookURL(t.Context())
 	require.NoError(t, err)
-	assert.False(t, changed)
-	assert.Equal(t, []string{"GET /app/hook/config"}, *calls)
+	assert.Equal(t, "https://new.trycloudflare.com/webhook", url)
+	assert.Equal(t, []string{"GET /app/hook/config", "PATCH /app/hook/config", "GET /app/hook/config"}, *calls)
 }

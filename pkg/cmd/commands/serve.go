@@ -28,10 +28,10 @@ type ServeCmd struct {
 // command and cancels this context on the first one. A server running on a
 // context of its own would leave that signal with nothing to act on.
 func (cmd *ServeCmd) Run(ctx context.Context, g *Globals) error {
-	var openTunnel tunnel.Opener
+	var provider *tunnel.Provider
 	if cmd.Tunnel {
-		openTunnel = tunnel.Registered()
-		if openTunnel == nil {
+		provider = tunnel.Registered()
+		if provider == nil {
 			return errNoTunnel
 		}
 	}
@@ -51,8 +51,8 @@ func (cmd *ServeCmd) Run(ctx context.Context, g *Globals) error {
 		serve.WithLogger(logger),
 		serve.WithBuildInfo(g.Version, g.Commit, g.Date),
 	}
-	if openTunnel != nil {
-		opts = append(opts, serve.WithWebhookTunnel(openTunnel))
+	if provider != nil {
+		opts = append(opts, serve.WithWebhookTunnel(*provider))
 	}
 	return serve.Run(ctx, serverConfig, opts...)
 }
