@@ -509,13 +509,16 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	// ones already bound.
 	listen := srv.listener()
 	var bound []net.Listener
+	releaseBound := func(err error) error {
+		for _, earlier := range bound {
+			err = errors.Join(err, earlier.Close())
+		}
+		return err
+	}
 	bind := func(name, port string) (net.Listener, error) {
 		listener, err := listen(runCtx, name, port)
 		if err != nil {
-			for _, earlier := range bound {
-				err = errors.Join(err, earlier.Close())
-			}
-			return nil, err
+			return nil, releaseBound(err)
 		}
 		bound = append(bound, listener)
 		return listener, nil
@@ -538,6 +541,21 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	metricsListener, err := bind("metrics", metricsPort)
 	if err != nil {
 		return err
+	}
+	// The webhook tunnel opens and points the App at itself here too, before
+	// anything starts: a tunnel that cannot open, or an App that cannot be
+	// pointed, ends startup before the server has claimed any work.
+	var tun *webhookTunnel
+	if srv.tunnel != nil {
+		listener, err := listenOnLoopback(runCtx, "webhook tunnel", "0")
+		if err != nil {
+			return releaseBound(err)
+		}
+		bound = append(bound, listener)
+		tun, err = srv.openWebhookTunnel(runCtx, listener)
+		if err != nil {
+			return releaseBound(err)
+		}
 	}
 
 	if grpcServer != nil {
@@ -586,21 +604,26 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		}
 	}()
 
-	// Wait for the run context to end — a shutdown signal or the caller
-	// cancelling — or for a fatal server error.
-	if srv.tunnel != nil {
-		stopTunnel, err := srv.startWebhookTunnel(runCtx, errCh)
-		if err != nil {
-			return errors.Join(err, server.Close(), metricsServer.Close())
-		}
-		defer stopTunnel()
+	var tunnelDone <-chan error
+	if tun != nil {
+		tun.serve(errCh)
+		tunnelDone = tun.done()
 	}
 
+	// Wait for the run context to end — a shutdown signal or the caller
+	// cancelling — for a fatal server error, or for the webhook tunnel to
+	// stop. A stopped tunnel shuts the server down gracefully: GitHub has
+	// nowhere to deliver, but the work in flight still drains.
+	var tunnelErr error
 	select {
 	case <-runCtx.Done():
 		logShutdownCause(runCtx, srv.logger, signalled)
 	case err := <-errCh:
 		return err
+	case err := <-tunnelDone:
+		tunnelErr = tunnelStopped(tun.webhookURL, err)
+		srv.logger.Error("webhook tunnel stopped; shutting the server down, since GitHub can no longer deliver to it",
+			"webhook_url", tun.webhookURL, "error", err)
 	}
 
 	// The drives keep running until Close, but new claims stop here: an idle
@@ -614,7 +637,11 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	defer cancel()
 
 	srv.logger.Info("shutting down server")
-	return errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
+	shutdownErr := errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
+	if tun != nil {
+		shutdownErr = errors.Join(shutdownErr, tun.shutdown(shutdownCtx))
+	}
+	return errors.Join(tunnelErr, shutdownErr)
 }
 
 // Server is a built but not-yet-listening SchemaBot server. Build constructs it
@@ -1744,6 +1771,7 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		cfg  api.GitHubAppConfig
 	}
 	entries := make([]appEntry, 0, len(appsByID))
+	var pointWebhook func(ctx context.Context, webhookURL string) (bool, error)
 	for id, app := range appsByID {
 		entries = append(entries, appEntry{id: id, name: app.Name, cfg: app.Config})
 	}
@@ -1781,6 +1809,11 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 			ghclient.WithListenOnlyRepos(serverConfig),
 			ghclient.WithQuotaReserve(e.cfg.QuotaReserve))
 		clients[e.name] = appClient
+		if len(entries) == 1 {
+			// serve --tunnel points the App's webhook, which is
+			// unambiguous only when the config names one App.
+			pointWebhook = appClient.PointWebhook
+		}
 		quotaProbes = append(quotaProbes, newQuotaProbe(serverConfig, appClient, e.name, logger))
 		secretsByApp[e.name] = []byte(secret)
 		appByID[e.id] = e.name
@@ -1822,6 +1855,7 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		handler:                        handler,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    quotaProbes,
+		pointWebhook:                   pointWebhook,
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
 		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil
