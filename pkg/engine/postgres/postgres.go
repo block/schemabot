@@ -1461,10 +1461,16 @@ func partitionedIndexBuildSteps(report pgplan.Report) map[string]bool {
 // the steps its decisions list as catalog-only, such as the NOT VALID step of
 // an added constraint, while the step that validates every row stays under
 // the ceiling.
+//
+// The whole-statement proof is about the statement as written. A statement
+// pg-sprite substitutes with a sequence runs other steps, such as a SET NOT
+// NULL that adds its own helper and validates it against every row, so only
+// the steps its decisions list are catalog-only, even when the statement as
+// written would be.
 func catalogOnlySteps(report pgplan.Report) map[string]bool {
 	steps := make(map[string]bool)
 	for _, statement := range report.Statements {
-		if planner.ProvenCatalogOnly(statement.Decisions) {
+		if planner.ProvenCatalogOnly(statement.Decisions) && !runsAsSequence(statement) {
 			for _, sql := range statement.ExecSQL {
 				steps[sql] = true
 			}
@@ -1477,6 +1483,18 @@ func catalogOnlySteps(report pgplan.Report) map[string]bool {
 		}
 	}
 	return steps
+}
+
+// runsAsSequence reports whether pg-sprite runs statement as a safer sequence
+// instead of as written: one of its decisions carries steps other than the
+// statement itself.
+func runsAsSequence(statement pgplan.Statement) bool {
+	for _, decision := range statement.Decisions {
+		if len(decision.SaferSQL) > 0 && !slices.Equal(decision.SaferSQL, []string{statement.SQL}) {
+			return true
+		}
+	}
+	return false
 }
 
 // concurrentIndexStatement reports whether sql is a single CREATE INDEX

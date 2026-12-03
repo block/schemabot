@@ -1796,6 +1796,33 @@ func TestCatalogOnlyStepsRequiresEveryDecisionProven(t *testing.T) {
 	assert.Equal(t, map[string]bool{"ALTER TABLE a ADD COLUMN x text": true}, catalogOnlySteps(report))
 }
 
+// A SET NOT NULL over a validated check of another name is catalog-only as
+// written, but pg-sprite runs it as a sequence that adds its own helper and
+// validates it against every row. Only the steps the decision lists are
+// catalog-only, so the validation stays under the size ceiling and is never
+// labelled catalog-only.
+func TestCatalogOnlyStepsOfASubstitutedStatementAreTheDecisionsSteps(t *testing.T) {
+	const (
+		setNotNull = `ALTER TABLE public.t ALTER COLUMN v SET NOT NULL`
+		add        = `ALTER TABLE "public"."t" ADD CONSTRAINT "t_v_not_null_check" CHECK ("v" IS NOT NULL) NOT VALID`
+		validate   = `ALTER TABLE "public"."t" VALIDATE CONSTRAINT "t_v_not_null_check"`
+		flip       = `ALTER TABLE "public"."t" ALTER COLUMN "v" SET NOT NULL`
+		drop       = `ALTER TABLE "public"."t" DROP CONSTRAINT "t_v_not_null_check"`
+	)
+	report := pgplan.NewReport(pgplan.SourceDiff)
+	report.Statements = []pgplan.Statement{{
+		SQL:     setNotNull,
+		ExecSQL: []string{add, validate, flip, drop},
+		Decisions: []planner.Decision{{
+			ProvenCatalogOnly: true,
+			SaferSQL:          []string{add, validate, flip, drop},
+			CatalogOnlySteps:  []string{add, flip, drop},
+		}},
+	}}
+
+	assert.Equal(t, map[string]bool{add: true, flip: true, drop: true}, catalogOnlySteps(report))
+}
+
 // An executable step without a named target fails the plan closed because a
 // size check cannot answer for an unidentified table.
 func TestBlockOversizedTableRequiresTargetTable(t *testing.T) {
