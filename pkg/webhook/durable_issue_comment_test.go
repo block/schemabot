@@ -151,6 +151,8 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 		{name: "apply-confirm", comment: "schemabot apply-confirm -e production", message: "apply-confirm queued"},
 		{name: "unlock", comment: "schemabot unlock", message: "unlock queued"},
 		{name: "rollback", comment: "schemabot rollback apply_123 -e production", message: "rollback queued"},
+		{name: "revert", comment: "schemabot revert apply_123 -e production", message: "revert queued"},
+		{name: "skip-revert", comment: "schemabot skip-revert apply_123 -e production", message: "skip-revert queued"},
 		{name: "rollback-confirm", comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
 		{name: "cutover", comment: "schemabot cutover apply_123 -e production", message: "cutover queued"},
 		{name: "release", comment: "schemabot release apply_123 -e production", message: "release queued"},
@@ -1012,6 +1014,171 @@ func TestDurableFreezeApproveFinalAttemptNamesTheUnreadableApproverCheck(t *test
 	assert.Contains(t, body, "Nothing was approved. SchemaBot could not check whether @testuser is a freeze approver.")
 	assert.NotContains(t, body, "Environments")
 	assert.Empty(t, comments, "the final attempt must post only one answer")
+}
+
+// durableRevertWindowCommands are the two PR commands that act on an apply in
+// its revert window, with the control each one records.
+var durableRevertWindowCommands = []struct {
+	name      string
+	heading   string
+	operation storage.ControlOperation
+}{
+	{name: "revert", heading: "## Revert Already Handled", operation: storage.ControlOperationRevert},
+	{name: "skip-revert", heading: "## Skip-Revert Already Handled", operation: storage.ControlOperationSkipRevert},
+}
+
+// A routed revert or skip-revert command reaches the command core through the
+// driver with the payload's apply ID intact: an apply ID this deployment does
+// not store draws the apply-not-found answer naming that ID, and the delivery
+// completes.
+func TestDurableIssueCommentDriverAnswersRevertWindowCommandsThroughCore(t *testing.T) {
+	for _, cmd := range durableRevertWindowCommands {
+		t.Run(cmd.name, func(t *testing.T) {
+			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot " + cmd.name + " apply_a1b2c3 -e staging"))
+			st := &durableWebhookTestStorage{webhookEvents: store, applies: &planControlApplyStore{}}
+			h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the driven "+cmd.name+" command to complete its delivery")
+			}
+			require.Empty(t, store.failed)
+			body := requireComment(t, comments, "apply-not-found "+cmd.name+" answer")
+			require.Contains(t, body, "Apply not found: apply_a1b2c3")
+		})
+	}
+}
+
+// A storage failure while looking up the apply to revert or to skip the revert
+// for is retryable: the command was acknowledged, so the driver re-drives it
+// rather than dropping it on a transient storage blip, and the intermediate
+// attempt stays silent.
+func TestDurableIssueCommentDriverRetriesRevertWindowApplyLookupFailure(t *testing.T) {
+	for _, cmd := range durableRevertWindowCommands {
+		t.Run(cmd.name, func(t *testing.T) {
+			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot " + cmd.name + " apply_a1b2c3 -e staging"))
+			st := &durableWebhookTestStorage{
+				webhookEvents: store,
+				applies:       &planControlApplyStore{err: errors.New("apply lookup failed")},
+			}
+			h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+			before := time.Now()
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case failure := <-store.failed:
+				require.NotNil(t, failure.retryAfter, "apply lookup failure must stay retryable")
+				require.True(t, failure.retryAfter.After(before), "retry must be scheduled in the future")
+				require.Contains(t, failure.errMsg, "apply lookup failed")
+				require.Contains(t, failure.errMsg, "apply_a1b2c3")
+			default:
+				require.FailNow(t, "expected "+cmd.name+" apply-lookup failure to be marked failed")
+			}
+			require.Empty(t, store.completed)
+			require.Empty(t, comments, "an intermediate durable attempt must not post a retry comment")
+		})
+	}
+}
+
+// The driver re-drives a revert or skip-revert delivery whose earlier attempt
+// already sent the control but did not complete the delivery, and the pod
+// that ran it is gone. The re-drive carries the same comment, so it is the same
+// command: it answers with how the first run ended instead of sending the
+// control again, and the delivery completes.
+func TestDurableIssueCommentDriverAnswersAReDrivenRevertWindowCommandWithTheFirstRun(t *testing.T) {
+	for _, cmd := range durableRevertWindowCommands {
+		t.Run(cmd.name, func(t *testing.T) {
+			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot " + cmd.name + " apply-123 -e staging"))
+			apply := commandIDTestApply()
+			apply.PullRequest = 7
+			apply.Engine = storage.EnginePlanetScale
+			apply.DatabaseType = storage.DatabaseTypeVitess
+			apply.State = state.Apply.Completed
+			metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
+			require.NoError(t, err)
+			st := &durableWebhookTestStorage{
+				webhookEvents: store,
+				applies:       &planControlApplyStore{apply: apply},
+				controls: &settledRevertWindowControlStore{request: &storage.ApplyControlRequest{
+					ApplyID:   apply.ID,
+					Operation: cmd.operation,
+					Status:    storage.ControlRequestCompleted,
+					Metadata:  metadata,
+				}},
+			}
+			h, comments := newDurableDriverHarness(t, st, nil, nil)
+			h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the re-driven "+cmd.name+" command to complete its delivery")
+			}
+			require.Empty(t, store.failed)
+			body := requireComment(t, comments, cmd.name+" already handled answer")
+			require.Contains(t, body, cmd.heading)
+			require.Contains(t, body, "SchemaBot already handled this "+cmd.name+" command, and the "+cmd.name+" ran. The schema change is now `completed`")
+		})
+	}
+}
+
+// The driver re-drives a revert or skip-revert delivery whose earlier attempt
+// recorded the control, which stays pending until the apply owner settles it,
+// but did not complete the delivery. The re-drive is the same command, so it is
+// answered as accepted without recording a second request or calling the data
+// plane, and the delivery completes. The control store serves only the pending
+// request, so a second request would fail the attempt.
+func TestDurableIssueCommentDriverAnswersAReDrivenRevertWindowCommandWhileItIsPending(t *testing.T) {
+	for _, cmd := range []struct {
+		name      string
+		heading   string
+		operation storage.ControlOperation
+	}{
+		{name: "revert", heading: "## Revert Request Accepted", operation: storage.ControlOperationRevert},
+		{name: "skip-revert", heading: "## Skip-Revert Request Accepted", operation: storage.ControlOperationSkipRevert},
+	} {
+		t.Run(cmd.name, func(t *testing.T) {
+			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot " + cmd.name + " apply-123 -e staging"))
+			apply := commandIDTestApply()
+			apply.PullRequest = 7
+			apply.Engine = storage.EnginePlanetScale
+			apply.DatabaseType = storage.DatabaseTypeVitess
+			apply.State = state.Apply.RevertWindow
+			metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
+			require.NoError(t, err)
+			st := &durableWebhookTestStorage{
+				webhookEvents: store,
+				applies:       &planControlApplyStore{apply: apply},
+				controls: &settledRevertWindowControlStore{request: &storage.ApplyControlRequest{
+					ApplyID:   apply.ID,
+					Operation: cmd.operation,
+					Status:    storage.ControlRequestPending,
+					Metadata:  metadata,
+				}},
+			}
+			h, comments := newDurableDriverHarness(t, st, nil, nil)
+			h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the re-driven "+cmd.name+" command to complete its delivery")
+			}
+			require.Empty(t, store.failed)
+			body := requireComment(t, comments, cmd.name+" accepted answer")
+			require.Contains(t, body, cmd.heading)
+			require.NotContains(t, body, "Already Handled")
+			require.Empty(t, comments, "the re-drive must post only one answer")
+		})
+	}
 }
 
 // A storage failure while looking up the PR's locks is retryable: the unlock
