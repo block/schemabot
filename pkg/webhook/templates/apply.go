@@ -348,8 +348,12 @@ func renderApplyStatusCommentBody(data ApplyStatusCommentData, includeLastUpdate
 	return sb.String()
 }
 
+// writeApplyStep writes the running statement's place in the engine's step
+// sequence. A sequence of one step is left out: the running row already shows
+// its statement, and "step 1 of 1" above rows that count several tasks would
+// read as the apply having one step.
 func writeApplyStep(sb *strings.Builder, data ApplyStatusCommentData) {
-	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 0 {
+	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 1 {
 		return
 	}
 	fmt.Fprintf(sb, "\nstep %d of %d", data.Step, data.StepsTotal)

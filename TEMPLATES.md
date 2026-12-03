@@ -6924,8 +6924,6 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 **Status**: In Progress
 
-step 1 of 1 · `CREATE INDEX CONCURRENTLY idx_users_email_created ON public.users (email, created_at)`
-
 **Schema `public`**
 
 **`users`**: 🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 25.37%

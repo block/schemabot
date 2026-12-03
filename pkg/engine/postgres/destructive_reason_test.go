@@ -195,3 +195,37 @@ func TestDestructiveReasonWithoutADroppedObject(t *testing.T) {
 	assert.Empty(t, destructiveReason(pgplan.Statement{}, "users", false))
 	assert.Equal(t, `statement removes live structure from table "users"`, destructiveReason(pgplan.Statement{Destructive: true}, "users", false))
 }
+
+// A dropped index or unique constraint whose work another index or key of the
+// table takes over before the drop runs names what takes over, so a reviewer
+// reads that lookups and uniqueness are kept rather than lost. A plain index
+// swapped for a unique constraint on the same column is the usual case.
+func TestDestructiveReasonNamesWhatKeepsADroppedIndexsWork(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		kind       schemadiff.DroppedKind
+		definition string
+		uniqueness string
+		lookups    string
+		want       string
+	}{
+		{"plain index kept by a unique one", schemadiff.DroppedIndex, "CREATE INDEX note ON public.users USING btree (slug)", "", "users_slug_key",
+			`statement drops index "note" from table "users" once the table has what replaces it: "users_slug_key" answers every lookup it answers`},
+		{"unique index kept by another", schemadiff.DroppedIndex, "CREATE UNIQUE INDEX note ON public.users USING btree (a)", "users_a_b_key", "",
+			`statement drops unique index "note" from table "users" once the table has what replaces it: "users_a_b_key" rejects every duplicate it rejects, but queries that use it lose it`},
+		{"unique constraint kept by another", schemadiff.DroppedConstraint, "UNIQUE (a)", "users_a_key", "users_a_key",
+			`statement drops unique constraint "note" from table "users" once the table has what replaces it: "users_a_key" rejects every duplicate it rejects, and "users_a_key" answers every lookup it answers`},
+		{"unique index with only lookups kept", schemadiff.DroppedIndex, "CREATE UNIQUE INDEX note ON public.users USING btree (a)", "", "users_a_idx",
+			`statement drops unique index "note" from table "users": rows written after the drop can repeat the values it keeps unique, and building it again fails once any do`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statement := droppedStatement(tc.kind, "note")
+			statement.Drops.Definition = tc.definition
+			statement.UniquenessKeptBy = tc.uniqueness
+			statement.LookupsKeptBy = tc.lookups
+			got := destructiveReason(statement, "users", false)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, []string{tc.want}, ui.LintReasons(got), "the reason renders as one finding")
+		})
+	}
+}

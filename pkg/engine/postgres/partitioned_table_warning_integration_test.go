@@ -17,10 +17,11 @@ import (
 
 // A schema file declares a partitioned table but cannot declare its
 // partitions, so a plan that creates the table warns that every insert into it
-// fails until a partition exists, and still plans the create. A partitioned
-// table that already exists keeps the warning on every plan until it has a
-// partition. One with partitions, and a plain table, which takes rows as soon
-// as it exists, are not warned about.
+// fails until a partition exists, and still plans the create. A plan that
+// changes a partitioned table that already exists warns while it has no
+// partition, and a plan that leaves it alone does not repeat the warning. One
+// with partitions, and a plain table, which takes rows as soon as it exists,
+// are not warned about.
 func TestEnginePlanWarnsThatAPartitionedTableHasNoPartitions(t *testing.T) {
 	const database = "partitioned_warning"
 	dsn, db := testutil.StartPostgres(t, database)
@@ -78,12 +79,19 @@ func TestEnginePlanWarnsThatAPartitionedTableHasNoPartitions(t *testing.T) {
 			require.NoError(t, err)
 		}()
 
-		result := plan(map[string]string{
+		unchanged := plan(map[string]string{
 			"visits.sql": visits,
 			"clicks.sql": "CREATE TABLE clicks (id bigint, at timestamptz NOT NULL) PARTITION BY RANGE (at);\n",
 		})
+		assert.Empty(t, unchanged.Changes)
+		assert.Empty(t, unchanged.LintViolations, "a plan that leaves the table alone does not repeat the warning")
 
-		assert.Empty(t, result.Changes)
+		result := plan(map[string]string{
+			"visits.sql": visits,
+			"clicks.sql": "CREATE TABLE clicks (id bigint, at timestamptz NOT NULL, ref text) PARTITION BY RANGE (at);\n",
+		})
+
+		require.Len(t, result.Changes, 1)
 		assert.Equal(t, []engine.LintViolation{{
 			Table:    "clicks",
 			Linter:   linterPartitionedTableWithoutPartitions,

@@ -152,6 +152,25 @@ func TestSummarizeChanges(t *testing.T) {
 		assert.Zero(t, counts.Other)
 	})
 
+	t.Run("counts a PostgreSQL table created with its row security as a table to create", func(t *testing.T) {
+		// The create and its row security run as one change. A reviewer reads
+		// it as one table to create, as the CLI counts it, not as another DDL
+		// statement.
+		changes := []KeyspaceChangeData{{
+			Keyspace: "app",
+			Statements: []string{
+				"CREATE TABLE app.categories (id bigint PRIMARY KEY, name text NOT NULL)",
+				"CREATE TABLE app.notes (id bigint PRIMARY KEY, owner text NOT NULL);\n" +
+					"ALTER TABLE \"app\".\"notes\" ENABLE ROW LEVEL SECURITY;\n" +
+					"ALTER TABLE \"app\".\"notes\" NO FORCE ROW LEVEL SECURITY;\n" +
+					"CREATE POLICY \"notes_owner\" ON \"app\".\"notes\" AS PERMISSIVE FOR ALL TO PUBLIC USING ((owner = CURRENT_USER))",
+			},
+		}}
+		counts := countStatementTypes(changes, "postgres")
+		assert.Equal(t, 2, counts.Created)
+		assert.Zero(t, counts.Other)
+	})
+
 	t.Run("counts a PostgreSQL index on an existing table beside a create set", func(t *testing.T) {
 		// A greenfield create set is one table to create however many indexes
 		// it carries; each concurrent index build on an existing table is one

@@ -2176,15 +2176,59 @@ func destructiveReason(statement pgplan.Statement, table string, addsColumn bool
 	case schemadiff.DroppedNotNull:
 		return fmt.Sprintf("statement lets column %s of table %s hold NULL: once NULLs are written, making it NOT NULL again means fixing those rows first", findingName(name), findingName(table))
 	case schemadiff.DroppedConstraint:
+		if strings.HasPrefix(dropped.Definition, "UNIQUE ") {
+			if reason, ok := keptByReason(statement, "unique constraint", name, table, true); ok {
+				return reason
+			}
+		}
 		return droppedConstraintReason(name, table, dropped.Definition)
 	case schemadiff.DroppedIndex:
-		if strings.HasPrefix(dropped.Definition, "CREATE UNIQUE INDEX ") {
+		unique := strings.HasPrefix(dropped.Definition, "CREATE UNIQUE INDEX ")
+		noun := "index"
+		if unique {
+			noun = "unique index"
+		}
+		if reason, ok := keptByReason(statement, noun, name, table, unique); ok {
+			return reason
+		}
+		if unique {
 			return fmt.Sprintf("statement drops unique index %s from table %s: rows written after the drop can repeat the values it keeps unique, and building it again fails once any do", findingName(name), findingName(table))
 		}
 		return fmt.Sprintf("statement drops index %s from table %s: queries that use it lose it, and putting it back means building it again", findingName(name), findingName(table))
 	default:
 		return fmt.Sprintf("statement removes live structure from table %s", findingName(table))
 	}
+}
+
+// keptByReason is the reason for a dropped index or unique constraint whose
+// work another index or key of the table takes over, in place before the
+// drop runs, as the planner records (UniquenessKeptBy, LookupsKeptBy). It
+// names what keeps the dropped object's guarantee and says what, if
+// anything, still stops applying. ok is false when nothing takes over.
+func keptByReason(statement pgplan.Statement, noun, name, table string, unique bool) (string, bool) {
+	uniqueness, lookups := statement.UniquenessKeptBy, statement.LookupsKeptBy
+	if unique && uniqueness == "" {
+		// Lookups alone do not keep what a unique object guarantees.
+		return "", false
+	}
+	if uniqueness == "" && lookups == "" {
+		return "", false
+	}
+	var kept, lost []string
+	if uniqueness != "" {
+		kept = append(kept, fmt.Sprintf("%s rejects every duplicate it rejects", findingName(uniqueness)))
+	}
+	if lookups != "" {
+		kept = append(kept, fmt.Sprintf("%s answers every lookup it answers", findingName(lookups)))
+	} else {
+		lost = append(lost, "queries that use it lose it")
+	}
+	reason := fmt.Sprintf("statement drops %s %s from table %s once the table has what replaces it: %s",
+		noun, findingName(name), findingName(table), strings.Join(kept, ", and "))
+	if len(lost) > 0 {
+		reason += ", but " + strings.Join(lost, ", and ")
+	}
+	return reason, true
 }
 
 // replacesConstraintInPlace reports a statement that drops a constraint and
