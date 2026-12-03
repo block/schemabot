@@ -15,9 +15,9 @@ to see what is changing across your fleet.
 | Build an integration | [Use structured output](#use-the-cli-from-scripts-and-agents) |
 | Converge SchemaBot's own storage schema | [Storage schema guide](storage-schema.md) |
 
-The examples use a MySQL database named `shop` in `staging`.
-Substitute a database and environment from your server's inventory. The local
-quick start uses `testapp`; it does not create the `shop` database shown here.
+The examples use a MySQL database named `shop`, the database the
+[sample](init.md) creates, in `staging`. Substitute a database and environment
+from your server's inventory.
 
 ## Initialize your database
 
@@ -1628,6 +1628,14 @@ A rollout of several targets offers the same keys: `s` stops every target still 
 </details>
 
 ## Use the CLI from scripts and agents
+
+`schemabot version` prints the build, the same line as `--version`, without a
+server or credentials:
+
+```console
+$ schemabot version
+v0.1.91 (commit: 8b7a085f12fcf56cc7a288a316e95f29a916fa92)
+```
 
 Prefer structured output when another program consumes the result:
 

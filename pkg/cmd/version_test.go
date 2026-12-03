@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"testing"
@@ -13,12 +14,18 @@ import (
 )
 
 // A newcomer or an agent asking which build they have often types the command
-// form first. version prints the same line as --version and runs without a
-// server, a profile, or credentials.
+// form first. version prints the same line as --version, built from the same
+// variables main gives kong, and runs without a server, a profile, or
+// credentials.
 func TestVersionCommandPrintsTheBuild(t *testing.T) {
+	var flagOut bytes.Buffer
 	var cli CLI
-	parser, err := kong.New(&cli, kong.Name("schemabot"), kong.Vars{"version": "test", "cli_name": "schemabot"})
+	parser, err := kong.New(&cli, kong.Name("schemabot"), cliVars("v1.2.3", "abc1234"),
+		kong.Writers(&flagOut, io.Discard), kong.Exit(func(int) {}))
 	require.NoError(t, err)
+	_, _ = parser.Parse([]string{"--version"})
+	assert.Equal(t, "v1.2.3 (commit: abc1234)\n", flagOut.String(), "--version prints the build line")
+
 	ctx, err := parser.Parse([]string{"version"})
 	require.NoError(t, err)
 	assert.Equal(t, "version", ctx.Command())
@@ -27,12 +34,13 @@ func TestVersionCommandPrintsTheBuild(t *testing.T) {
 	out := captureStdout(t, func() {
 		require.NoError(t, ctx.Run(&commands.Globals{Version: "v1.2.3", Commit: "abc1234"}))
 	})
-	assert.Equal(t, "v1.2.3 (commit: abc1234)\n", out)
-	assert.Equal(t, versionLine("v1.2.3", "abc1234"), "v1.2.3 (commit: abc1234)", "version and --version print the same line")
+	assert.Equal(t, flagOut.String(), out, "version prints the same line as --version")
 }
 
-// Every command that reads or changes schema state reaches the server, so the
-// CLI resolves its endpoint and token first; init, local, and version do not.
+// init, the local subcommands, and version run before any server is
+// configured, so the CLI skips resolving an endpoint and token for them. Every
+// other command resolves both first, including the ones that read no schema
+// state, such as configure and serve.
 func TestReachesServer(t *testing.T) {
 	for _, command := range []string{"plan", "apply", "progress", "status", "configure", "serve"} {
 		assert.True(t, reachesServer(command), command)

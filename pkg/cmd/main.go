@@ -122,10 +122,7 @@ func main() {
 		kong.UsageOnError(),
 		kong.ConfigureHelp(helpOptions()),
 		commandGroups(),
-		kong.Vars{
-			"version":  versionLine(version, commit),
-			"cli_name": cliname.Name(),
-		},
+		cliVars(version, commit),
 	)
 
 	cli.Version = version
@@ -366,6 +363,15 @@ func (VersionCmd) Run(g *commands.Globals) error {
 		return fmt.Errorf("print version: %w", err)
 	}
 	return nil
+}
+
+// cliVars are the variables kong interpolates into the CLI's tags: the line
+// --version prints, and the tool name a wrapper passes with --cli-name.
+func cliVars(version, commit string) kong.Vars {
+	return kong.Vars{
+		"version":  versionLine(version, commit),
+		"cli_name": cliname.Name(),
+	}
 }
 
 // versionLine is how both version and --version name the build.
