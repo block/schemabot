@@ -72,3 +72,15 @@ To try SchemaBot first, [`schemabot aws create`](../../docs/aws.md) runs this mo
 - **One server for state and your databases.** Pointing a database in `config` at the server `database` creates is fine while SchemaBot manages one database. Once it manages more, keep the state server to itself, so no one database's server holds the state of every other.
 - **Who can reach it.** The load balancer is public. Set `api_tokens`, or `auth` in `config`: an API without auth accepts plans and applies from anyone who finds the URL. `/webhook` and the health checks need no token; GitHub signs every webhook.
 - **Deleting a database.** A server `database` creates has deletion protection: apply with `deletion_protection = false` before a destroy. The destroy leaves a final snapshot named `<name>-final-<suffix>`, unless `final_snapshot = false`.
+
+## Try a change before it is released
+
+`schemabot aws create` uses the module and image of the CLI's own release. To run a checkout of this repository instead, build the image from it, then point `create` at the image and at the checkout's module:
+
+```bash
+go build -o bin/schemabot ./cmd/schemabot
+image=$(scripts/aws-dev-image.sh)
+bin/schemabot aws create --image "$image" --module-source "$PWD/terraform/aws"
+```
+
+`scripts/aws-dev-image.sh` needs Docker with `buildx`. It pushes the image to an ECR repository named `schemabot-dev` in your account, which `aws destroy` leaves behind; delete it with `aws ecr delete-repository --repository-name schemabot-dev --force`. Run `create` again after a change to pick it up: Terraform copies the module from the checkout on every run.
