@@ -134,7 +134,11 @@ making a nullable column `NOT NULL`, adding an index, and rebuilding the table
 with `ENGINE=` or `FORCE` are among the changes it cannot make. MySQL can move a
 column in the same statement that adds or drops one, so a move alone does not
 block such a statement. The judgement is conservative: a change MySQL might make
-stays on the default path. A blocked verdict names the foreign key refusal, the
+stays on the default path. That change can still fail there, because the judgement
+does not see the server's minor version (an instant `DROP COLUMN`, or an `ADD
+COLUMN` anywhere but the end of the table, needs MySQL 8.0.29 or later) or how many
+instant changes the table has already used up. Neither can turn a blocked verdict
+into a change that would have run. A blocked verdict names the foreign key refusal, the
 clause MySQL cannot make, and the limit that kept the table off direct
 execution, for example:
 
