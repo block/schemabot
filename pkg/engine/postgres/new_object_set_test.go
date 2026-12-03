@@ -42,6 +42,8 @@ func TestNewTableCycleErrorNamesTheCycle(t *testing.T) {
 	pair := &newTableCycleError{tables: []string{"teams", "users"}}
 	assert.Equal(t, "These new tables form a foreign key cycle: `teams` references `users` and `users` references `teams`. SchemaBot creates each new table after the tables it references, so it can't create a cycle in one change. Leave one of the keys out, apply, then add that key in a later change.", pair.Error())
 	assert.Equal(t, (&newTableCycleError{tables: []string{"users", "teams"}}).key(), pair.key())
+	assert.NotEqual(t, (&newTableCycleError{tables: []string{"a", "b,c"}}).key(), (&newTableCycleError{tables: []string{"a,b", "c"}}).key(),
+		"two cycles whose names differ only in where a comma falls are different cycles")
 	assert.Equal(t, pair, newTableCycle(&pgstatement.ForeignKeyCycleError{Tables: []string{"users", "teams"}}), "a cycle reads from its first table by name")
 
 	three := &newTableCycleError{tables: []string{"a", "b", "c"}}

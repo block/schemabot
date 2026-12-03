@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/schemadiff"
@@ -177,8 +178,14 @@ func newTableCycle(cycle *pgstatement.ForeignKeyCycleError) *newTableCycleError 
 }
 
 // key identifies the cycle by its tables, whichever table it was found from.
+// Each name is quoted, so names that contain the separator can't make two
+// different cycles share a key.
 func (e *newTableCycleError) key() string {
 	sorted := slices.Clone(e.tables)
 	slices.Sort(sorted)
-	return strings.Join(sorted, ",")
+	quoted := make([]string, len(sorted))
+	for i, table := range sorted {
+		quoted[i] = strconv.Quote(table)
+	}
+	return strings.Join(quoted, ",")
 }
