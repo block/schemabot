@@ -123,24 +123,29 @@ engine accepts the statement, but the copy refuses the table
         ├─ within the bound ─────────────────────► direct
         └─ size unavailable or above the bound
                 │ the table holds a foreign key of its own,
-                │ and MySQL's DDL cannot make the change?
+                │ and the statement requires a copy?
                 ├─ no ───────────────────────────► engine's default path
                 └─ yes ──────────────────────────► blocked
 ```
 
-The engine judges whether MySQL's own DDL can make the change. Moving a column
-with `FIRST` or `AFTER`, changing a column's type, character set or collation,
-making a nullable column `NOT NULL`, adding an index, and rebuilding the table
-with `ENGINE=` or `FORCE` are among the changes it cannot make. MySQL can move a
-column in the same statement that adds or drops one, so a move alone does not
-block such a statement. The judgement is conservative: a change MySQL might make
-stays on the default path. That change can still fail there, because the judgement
-does not see the server's minor version (an instant `DROP COLUMN`, or an `ADD
-COLUMN` anywhere but the end of the table, needs MySQL 8.0.29 or later) or how many
-instant changes the table has already used up. Neither can turn a blocked verdict
-into a change that would have run. A blocked verdict names the foreign key refusal, the
-clause MySQL cannot make, and the limit that kept the table off direct
-execution, for example:
+A statement is blocked on three facts. The copy process refuses the table
+because it holds a foreign key of its own. The statement requires a copy: MySQL
+cannot make it without rebuilding the table, on any version the engine supports.
+And direct execution cannot take it, because the table's size is unavailable or
+above the bound. Moving a column with `FIRST` or `AFTER`, changing a column's
+type, character set or collation, making a nullable column `NOT NULL`, adding an
+index, and rebuilding the table with `ENGINE=` or `FORCE` all require a copy.
+MySQL can move a column in the same statement that adds or drops one, so a move
+alone does not block such a statement.
+
+A statement that does not require a copy stays on the default path, where it can
+still fail: the judgement does not see the server's minor version (an instant
+`DROP COLUMN`, or an `ADD COLUMN` anywhere but the end of the table, needs MySQL
+8.0.29 or later) or how many instant changes the table has already used up.
+Neither can turn a blocked verdict into a change that would have run.
+
+A blocked verdict names the foreign key refusal, the clause that requires a
+copy, and the limit that kept the table off direct execution, for example:
 
 > `feed_items`: tables with existing foreign key constraints are not supported,
 > and the change cannot run as native MySQL DDL either because it moves column

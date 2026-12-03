@@ -166,8 +166,8 @@ func TestEngine_Plan_ForeignKeyTablesRouteDirect(t *testing.T) {
 // Above the policy's bound, a table the copy process refuses is blocked only
 // when the engine's default path is certain to fail it. The child holds a
 // foreign key of its own, which only its own statement could drop, and a
-// TIMESTAMP to DATETIME change is one MySQL's native DDL cannot make, so the
-// plan blocks it and says why. The parent is refused only because the child's
+// TIMESTAMP to DATETIME change requires a copy, so the plan blocks it and says
+// why. The parent is refused only because the child's
 // foreign key references it, which a direct statement on the child can drop
 // before the engine runs, so it stays on the default path with no verdict, as
 // does the table outside the relationship.
@@ -219,8 +219,8 @@ func columnOrder(t *testing.T, db *sql.DB, table string) []string {
 }
 
 // Reordering a column of a foreign key's child above the policy's bound is
-// blocked at plan time: the copy process refuses the table, MySQL's native DDL
-// cannot move a column, and direct execution cannot take a table that large.
+// blocked at plan time: the copy process refuses the table, the move requires a
+// copy, and direct execution cannot take a table that large.
 // The plan says so before the operator confirms, instead of the apply failing
 // part-way through.
 func TestEngine_Plan_ForeignKeyChildReorderAboveBoundBlocked(t *testing.T) {
@@ -261,7 +261,7 @@ func TestEngine_ForeignKeyChildMetadataChangeAboveBoundCompletesOnEngine(t *test
 }
 
 // A parent refused only because a child's foreign key references it stays on
-// the default path even for a change native DDL cannot make: a direct
+// the default path even for a change that requires a copy: a direct
 // statement on the child in the same apply may drop that foreign key before
 // the engine runs, so the failure is not certain at plan time.
 func TestEngine_Plan_ForeignKeyParentReorderAboveBoundStaysOnEngine(t *testing.T) {
