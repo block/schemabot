@@ -145,6 +145,20 @@ func TestFirstApplyAfterSkipsEarlierApplies(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// An apply that finishes before SchemaBot posts its status comment shows only
+// its final summary, and the command that started it still finds it. A
+// summary for an apply the run already knows is not read as a new apply.
+func TestFirstApplyAfterFindsAnApplyThatShowsOnlyItsSummary(t *testing.T) {
+	comments := []Comment{
+		{ID: 10, Body: renderStatus("apply-aaaaaaaaaaaaaaaa", state.Apply.Running)},
+		{ID: 21, Body: renderSummary("apply-aaaaaaaaaaaaaaaa", state.Apply.Completed)},
+		{ID: 22, Body: renderSummary("apply-bbbbbbbbbbbbbbbb", state.Apply.Completed)},
+	}
+	got, ok := firstApplyAfter(withoutApplies(comments, map[string]bool{"apply-aaaaaaaaaaaaaaaa": true}), 20)
+	require.True(t, ok)
+	assert.Equal(t, ApplyStatus{ApplyID: "apply-bbbbbbbbbbbbbbbb", Status: StatusApplied}, got)
+}
+
 func TestInFlightAppliesListsUnfinishedOnes(t *testing.T) {
 	comments := []Comment{
 		{ID: 1, Body: renderStatus("apply-aaaaaaaaaaaaaaaa", state.Apply.Running)},

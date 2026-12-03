@@ -106,9 +106,19 @@ func latestApplyStatus(comments []Comment, applyID string) (ApplyStatus, bool) {
 	return latest, found
 }
 
-// firstApplyAfter returns the first apply status comment posted after the
-// comment with ID after: the apply a command started. comments must be
-// SchemaBot's alone.
+// applyComment reads the apply a status comment or a final summary comment is
+// about. An apply that finishes before SchemaBot posts its status comment
+// shows only its summary.
+func applyComment(body string) (ApplyStatus, bool) {
+	if s, ok := ParseApplyStatus(body); ok {
+		return s, true
+	}
+	return parseFinalSummary(body)
+}
+
+// firstApplyAfter returns the apply of the first status or final summary
+// comment posted after the comment with ID after: the apply a command
+// started. comments must be SchemaBot's alone.
 func firstApplyAfter(comments []Comment, after int64) (ApplyStatus, bool) {
 	var first ApplyStatus
 	var firstID int64
@@ -117,7 +127,7 @@ func firstApplyAfter(comments []Comment, after int64) (ApplyStatus, bool) {
 		if c.ID <= after {
 			continue
 		}
-		s, ok := ParseApplyStatus(c.Body)
+		s, ok := applyComment(c.Body)
 		if !ok {
 			continue
 		}
