@@ -319,6 +319,24 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events"))
 }
 
+// The drop of a changed partitioned index's old definition, which the plan
+// writes after building the replacement, runs. A partitioned index the file
+// removes outright stays refused, since nothing replaces what it enforced.
+func TestExecutionVerdictRunsOnlyAReplacedPartitionedIndexDrop(t *testing.T) {
+	drop := pgplan.Statement{
+		SQL:         "DROP INDEX public.events_id_day_uq",
+		ExecSQL:     []string{"DROP INDEX public.events_id_day_uq"},
+		Disposition: router.DispositionRefuse,
+		Execution:   planner.ExecutionBlockingIndexDrop,
+		Drops:       &schemadiff.DroppedObject{Kind: schemadiff.DroppedIndex, Name: "events_id_day_uq", Definition: "CREATE UNIQUE INDEX events_id_day_uq ON ONLY public.events USING btree (id, day)"},
+	}
+	assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: blockingIndexDropReason("events")},
+		executionVerdict(pgplan.FormatVersion, "", drop, "public", "events"))
+
+	drop.Replacement = &schemadiff.IndexReplacement{Index: "events_id_day_uq_new", Def: "CREATE UNIQUE INDEX events_id_day_uq_new ON ONLY public.events USING btree (id, day) INCLUDE (kind)"}
+	assert.Equal(t, stepVerdict{}, executionVerdict(pgplan.FormatVersion, "", drop, "public", "events"))
+}
+
 // Every execution contract the planner can attach either runs or is blocked
 // with a sentence written for it; only a contract outside the planner's
 // closed set is reported as vocabulary that moved.
@@ -1270,12 +1288,12 @@ func TestBlockRewriteStepsKeepsEarlierVerdictsAndIndexBuilds(t *testing.T) {
 	assert.Equal(t, "size verdict", changes[1].ModeReason)
 }
 
-// TestBlockRewriteStepsKeepsConcurrentIndexDrops proves the size verdict
-// leaves a concurrent index drop executable on a table over the ceiling: the
-// drop reads no rows and rewrites nothing, so the table's size does not bound
-// it. A blocking index drop and a drop of several indexes stay under the
-// ceiling.
-func TestBlockRewriteStepsKeepsConcurrentIndexDrops(t *testing.T) {
+// TestBlockRewriteStepsKeepsIndexDrops proves the size verdict leaves a drop
+// of one index executable on a table over the ceiling, concurrent or the
+// plain drop of a changed partitioned index's old definition: neither reads
+// rows or rewrites anything, so the table's size does not bound it. A drop of
+// several indexes stays under the ceiling.
+func TestBlockRewriteStepsKeepsIndexDrops(t *testing.T) {
 	changes := []engine.TableChange{
 		{Table: "orders", DDL: "DROP INDEX CONCURRENTLY public.orders_status_idx"},
 		{Table: "orders", DDL: "DROP INDEX public.orders_status_idx"},
@@ -1285,8 +1303,8 @@ func TestBlockRewriteStepsKeepsConcurrentIndexDrops(t *testing.T) {
 	require.NoError(t, blockRewriteSteps(changes, "size verdict", nil, nil, nil))
 	assert.Empty(t, changes[0].ExecutionMode)
 	assert.Empty(t, changes[0].ModeReason)
-	assert.Equal(t, engine.ExecutionModeBlocked, changes[1].ExecutionMode)
-	assert.Equal(t, "size verdict", changes[1].ModeReason)
+	assert.Empty(t, changes[1].ExecutionMode)
+	assert.Empty(t, changes[1].ModeReason)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[2].ExecutionMode)
 	assert.Equal(t, "size verdict", changes[2].ModeReason)
 }

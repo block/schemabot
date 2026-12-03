@@ -152,9 +152,9 @@ type nativeApply struct {
 	// which the apply checks before dropping it: under the table's lock, or
 	// for an index drop, right before the concurrent drop.
 	dropped *schemadiff.DroppedObject
-	// indexDrop is set for a DROP INDEX CONCURRENTLY of the index dropped
-	// names, which runs through pg-sprite's concurrent index drop.
-	indexDrop bool
+	// indexDrop says which of pg-sprite's index drops runs the statement, if
+	// it drops the index dropped names.
+	indexDrop indexDropKind
 	// adopts is the plan's record of the index the statement's constraint
 	// takes over, which the apply checks under the table's lock before the
 	// constraint attaches it.
@@ -472,7 +472,11 @@ func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (n
 		if err != nil {
 			return nativeApply{}, err
 		}
-		change.indexDrop, err = indexDropForApply(req.Database, change.namespace, tc.Table, statements[0], change.dropped)
+		change.replacement, err = indexReplacementForApply(req.Database, tc, change.dropped)
+		if err != nil {
+			return nativeApply{}, err
+		}
+		change.indexDrop, err = indexDropForApply(req.Database, change.namespace, tc.Table, statements[0], change.dropped, change.replacement != nil)
 		if err != nil {
 			return nativeApply{}, err
 		}
@@ -481,10 +485,6 @@ func validateOptimisticShape(req *engine.ApplyRequest, tc engine.TableChange) (n
 			return nativeApply{}, err
 		}
 		change.adopts, err = reviewedAdoptionForApply(req.Database, tc, statements[0])
-		if err != nil {
-			return nativeApply{}, err
-		}
-		change.replacement, err = indexReplacementForApply(req.Database, tc, change.dropped)
 		if err != nil {
 			return nativeApply{}, err
 		}
@@ -2844,9 +2844,11 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		// must not reach the transactional optimistic executor.
 		return buildIndexConcurrently(ctx, pool, change, tracker, logger)
 	}
-	if change.indexDrop {
+	if change.indexDrop != indexDropNone {
 		// A concurrent drop cannot run inside a transaction block either, so
-		// it takes pg-sprite's checked concurrent drop.
+		// it takes pg-sprite's checked concurrent drop. The drop of a
+		// partitioned index takes pg-sprite's checked blocking drop, which
+		// owns its transaction.
 		return executeIndexDrop(ctx, pool, change, tracker, logger)
 	}
 	// Every other statement runs exactly as reviewed, under the
@@ -3068,9 +3070,9 @@ func applyTablePreflightLimit(change nativeApply, tableSizeLimit int64) int64 {
 	if change.durationBoundedIndexBuild() || change.durationBoundedValidation() {
 		return preflight.NoSizeLimit
 	}
-	if change.indexDrop {
-		// A concurrent index drop scans no rows, so the table's size does
-		// not bound it.
+	if change.indexDrop != indexDropNone {
+		// An index drop scans no rows, so the table's size does not bound
+		// it.
 		return preflight.NoSizeLimit
 	}
 	return tableSizeLimit
