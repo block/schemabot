@@ -1040,7 +1040,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		} else {
 			// Automatic apply is proceeding. No unlock hint — it's noise on the
 			// happy path; the operator can still unlock from the CLI if needed.
-			sb.WriteString("**Applying automatically**\n")
+			sb.WriteString("**Applying now**\n")
 		}
 	case data.MemberApplyRefusal != "":
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)

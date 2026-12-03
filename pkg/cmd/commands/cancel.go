@@ -71,7 +71,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 		if cmd.JSON {
 			return writeControlAck(cancelOperation, cmd.ControlFlags, controlOutcomeNoChange, curState)
 		}
-		fmt.Printf("Schema change already terminal (state: %s) - nothing to cancel\n", curState)
+		fmt.Printf("Schema change already finished (%s), so there is nothing to cancel.\n", curState)
 		return nil
 	}
 

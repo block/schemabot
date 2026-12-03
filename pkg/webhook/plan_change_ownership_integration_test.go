@@ -703,7 +703,7 @@ func TestE2ELockedAutoApplyCommentOmitsAttributedChange(t *testing.T) {
 	select {
 	case body := <-result.comments:
 		assert.Contains(t, body, "Lock acquired by")
-		assert.Contains(t, body, "Applying automatically")
+		assert.Contains(t, body, "Applying now")
 		assert.NotContains(t, body, "Check before applying")
 		assert.NotContains(t, body, "octocat/hello-world#2")
 	case <-time.After(webhookIntegrationPollDeadline):
