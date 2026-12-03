@@ -1563,3 +1563,19 @@ func TestKeepEquivalentWrapDiscardsWrapOfUnparseableStatement(t *testing.T) {
 		})
 	}
 }
+
+// A one-clause ALTER TABLE too long for its line puts the clause beneath the
+// table name, so a code block's copy button never covers it; a short one, and
+// one whose table name follows ONLY, stay as they are.
+func TestWrapLongAlterClause(t *testing.T) {
+	long := "ALTER TABLE app.reval_uq ADD CONSTRAINT reval_uq_v_not_null_check CHECK (v IS NOT NULL) NOT VALID;"
+	assert.Equal(t, "ALTER TABLE app.reval_uq\n    ADD CONSTRAINT reval_uq_v_not_null_check CHECK (v IS NOT NULL) NOT VALID;",
+		WrapLongAlterClause(schema.DialectPostgres, long, 80))
+	short := "ALTER TABLE app.reval_uq ALTER COLUMN v SET NOT NULL;"
+	assert.Equal(t, short, WrapLongAlterClause(schema.DialectPostgres, short, 80))
+	only := "ALTER TABLE ONLY app.reval_uq ADD CONSTRAINT reval_uq_v_not_null_check CHECK (v IS NOT NULL) NOT VALID;"
+	assert.Equal(t, only, WrapLongAlterClause(schema.DialectPostgres, only, 80))
+	mysql := "ALTER TABLE `orders` ADD COLUMN `coupon_code_for_the_holiday_campaign` varchar(255) NOT NULL DEFAULT '';"
+	assert.Equal(t, "ALTER TABLE `orders`\n    ADD COLUMN `coupon_code_for_the_holiday_campaign` varchar(255) NOT NULL DEFAULT '';",
+		WrapLongAlterClause(schema.DialectMySQL, mysql, 80))
+}

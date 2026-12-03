@@ -235,6 +235,7 @@ func previewCommentPlanAllOutput() {
 		{"POSTGRES PLAN (NO CHANGES, ENUM LABEL KEPT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesEnumLabelKept()) }},
 		{"POSTGRES PLAN (NO ROLLBACK)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers()) }},
 		{"POSTGRES PLAN (CATALOG-ONLY CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanCatalogOnly()) }},
+		{"POSTGRES PLAN (SET NOT NULL)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanSetNotNull()) }},
 		{"POSTGRES PLAN (INVALID INDEX REBUILD)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanInvalidIndexRebuild()) }},
 		{"POSTGRES PLAN (ENUM LABELS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanEnumLabels()) }},
 		{"MYSQL PLAN (IGNORE TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables()) }},

@@ -865,6 +865,13 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("note the invalid index rebuilt for table %q: %w", report.Table, err)
 			}
+			if stepMode == "" {
+				workNotes, err := stepWorkNotes(sql)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("note what a step of table %q does to its rows: %w", report.Table, err)
+				}
+				notes = append(workNotes, notes...)
+			}
 			replacementMetadata, err := stepReplacementMetadata(statement, sql)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the replacement index for table %q: %w", report.Table, err)

@@ -704,6 +704,7 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 			ks.Statements = append(ks.Statements, tc.GetDdl())
 			markCatalogOnly(&ks, tc.GetDdl(), apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()))
 			addChangeNotes(&ks, tc.GetDdl(), tc.GetNotes())
+			recordStatementTable(&ks, tc.GetDdl(), tc.GetTableName())
 		}
 		setNamespaceWork(&ks, &apitypes.SchemaChangeResponse{Namespace: sc.GetNamespace(), Metadata: sc.GetMetadata()})
 		changes = append(changes, ks)

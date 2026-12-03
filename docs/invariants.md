@@ -1929,9 +1929,9 @@ The SQL a plan shows, in the CLI and the PR comment, holds only the statements t
 What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
 fact an engine reports about running it, renders as text beneath the statement, never as a comment
 inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
-*Enforced:* the one derivation of a statement's callouts (`StatementCallouts` in
-`pkg/presentation/change_notes.go`), each surface printing them after the statement
-(`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
+*Enforced:* the one derivation of a change's callouts (`ChangeCallouts`, built on
+`StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
+the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
 `pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
 callout through both surfaces and fails when one lands inside the SQL
 (`TestPlanSQLHoldsOnlyStatements` in `pkg/cmd/internal/templates`).
