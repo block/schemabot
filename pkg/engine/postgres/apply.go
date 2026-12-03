@@ -2096,10 +2096,6 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "attach-partition-index-unsupported",
 			cause:  fmt.Sprintf("%s has an index or key the attach cannot build on the table; nothing was built for it", quotedTable(table)),
 			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
-	case executor.CodeAttachPartitionForeignKeyUnsupported:
-		return &refusal{reason: "attach-partition-foreign-key-unsupported",
-			cause:  fmt.Sprintf("%s has a foreign key the attach cannot add to the table; nothing was added for it", quotedTable(table)),
-			remedy: "attach the partition outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionUnderAnotherBound:
 		return &refusal{reason: "attach-partition-under-another-bound",
 			cause:  fmt.Sprintf("the table is already a partition of %s under another bound and was left as it is", quotedTable(table)),
@@ -2324,6 +2320,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodeInvalidIndexBuilderUnobservable, executor.CodeInvalidIndexUnproven,
 		executor.CodePartitionedIndexUnsettled, executor.CodePartitionedKeyUnsettled,
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
+		executor.CodePartitionedForeignKeyDeadlocked,
 		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
 		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeSynchronousStandbyMissing,
 		executor.CodeExecutionFailed:
@@ -2331,7 +2328,8 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// the table's lock until its own work on the table ends, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
 		// recovers or an operator clears or waits out, a partitioned index,
-		// key, or foreign key build that a rerun resumes, a concurrent detach that running the
+		// key, or foreign key build that a rerun resumes, including one whose
+		// foreign key step lost a deadlock and rolled back, a concurrent detach that running the
 		// same statement again finishes, an online attach whose parent changed
 		// under it or whose table is not yet ready, which a rerun brings up to
 		// the parent, a copy-and-swap run stopped at the
