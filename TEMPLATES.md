@@ -1191,7 +1191,7 @@ CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **1** table to alter, **1** index to create
+📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused
 
 
 ---
@@ -1655,7 +1655,7 @@ ALTER TABLE users ADD COLUMN order_ref text UNIQUE;
 ALTER TABLE orders ADD COLUMN notes text;
 ```
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **1** change refused
 
 ---
 
@@ -9154,7 +9154,7 @@ ALTER TABLE `users`
     ADD PRIMARY KEY(`id`, `tenant_id`);
 ```
 
-📋 **Plan**: **1** table to alter
+📋 **Plan**: **1** change refused
 
 ---
 
@@ -9184,7 +9184,7 @@ DROP TABLE app.tickets;
 ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
 ```
 
-📋 **Plan**: **1** table to alter, **1** table to drop
+📋 **Plan**: **1** table to drop, **1** change refused
 
 ---
 

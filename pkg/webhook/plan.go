@@ -1815,6 +1815,25 @@ func markCatalogOnly(ks *templates.KeyspaceChangeData, statement string, labeled
 	ks.CatalogOnly[statement] = true
 }
 
+// shardRefusals names, per namespace, the statements a shard of the plan
+// refuses. A refusal one shard carries keeps the keyspace from applying, so
+// the summary counts the statement as refused even when the namespace-level
+// view does not mark it.
+func shardRefusals(shards []*apitypes.ShardPlanResponse) map[string][]string {
+	refused := make(map[string][]string)
+	for _, sp := range shards {
+		if sp == nil {
+			continue
+		}
+		for _, t := range sp.Changes {
+			if t != nil && t.DDL != "" && t.EngineBlocked() {
+				refused[sp.Namespace] = append(refused[sp.Namespace], t.DDL)
+			}
+		}
+	}
+	return refused
+}
+
 // markRefused records statement as refused on ks when its engine refuses it.
 func markRefused(ks *templates.KeyspaceChangeData, statement string, refused bool) {
 	if !refused {
@@ -1980,7 +1999,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 	// Per-shard changes, grouped by keyspace, so a sharded keyspace can show what
 	// applies to which shard rather than the collapsed namespace-level view.
 	shardsByKeyspace := make(map[string][]templates.KeyspaceShardChange)
-	refusedOnShards := make(map[string][]string)
+	refusedOnShards := shardRefusals(planResp.Shards)
 	var malformedShardErrors []string
 	for _, sp := range planResp.Shards {
 		if sp == nil {
@@ -1992,9 +2011,6 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 				continue
 			}
 			shard.Statements = append(shard.Statements, t.DDL)
-			if t.EngineBlocked() {
-				refusedOnShards[sp.Namespace] = append(refusedOnShards[sp.Namespace], t.DDL)
-			}
 		}
 		if len(shard.Statements) == 0 {
 			if len(sp.Changes) > 0 {

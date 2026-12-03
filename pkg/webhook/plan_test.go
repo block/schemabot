@@ -92,12 +92,35 @@ func TestRollbackKeyspaceChanges_CarriesNamespaceWork(t *testing.T) {
 			apitypes.VSchemaGeneratedOnlyMetadataKey: "true",
 			apitypes.NeedsFinalizerMetadataKey:       "true",
 		},
-	}})
+	}}, nil)
 	assert.Equal(t, []templates.KeyspaceChangeData{{
 		Keyspace:   "payments_001",
 		Statements: []string{refundNotesDDL},
 		Finalize:   true,
 	}}, got)
+}
+
+// A sharded rollback restores a column on `orders`, and one shard's engine
+// refuses the statement while the namespace-level row does not mark it. The
+// rollback comment counts it as refused, as the plan comment does, so its
+// summary agrees with the rejection beneath it.
+func TestRollbackSummaryCountsAStatementOneShardRefusesAsRefused(t *testing.T) {
+	const ddl = "ALTER TABLE `orders` ADD COLUMN `note` TEXT"
+	got := rollbackKeyspaceChanges([]*apitypes.SchemaChangeResponse{{
+		Namespace:    "commerce",
+		TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", DDL: ddl, ChangeType: "ALTER"}},
+	}}, []*apitypes.ShardPlanResponse{
+		{Namespace: "commerce", Shard: "-80", Changes: []*apitypes.TableChangeResponse{{TableName: "orders", DDL: ddl, ChangeType: "ALTER"}}},
+		{Namespace: "commerce", Shard: "80-", Changes: []*apitypes.TableChangeResponse{{TableName: "orders", DDL: ddl, ChangeType: "ALTER",
+			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "the shard's table is over the direct execution bound"}}},
+	})
+
+	require.Len(t, got, 1)
+	assert.Equal(t, map[string]bool{ddl: true}, got[0].Refused)
+	summary := templates.RenderPlanComment(templates.PlanCommentData{
+		Database: "commerce", Environment: "staging", IsMySQL: true, DatabaseType: "vitess", Changes: got,
+	})
+	assert.Contains(t, summary, "📋 **Plan**: **1** change refused")
 }
 
 // A divergent sharded plan, including a malformed shard row with no DDL,

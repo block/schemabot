@@ -2311,7 +2311,7 @@ func SummarizeChanges(data PlanCommentData) string {
 			return fmt.Sprintf("%d %sDDL %s", count, prefix, pluralize("statement", count))
 		},
 		func(count int) string {
-			return fmt.Sprintf("%d %s refused", count, pluralize("change", count))
+			return fmt.Sprintf("%d refused", count)
 		})
 	ddlSummary := strings.Join(parts, ", ")
 
@@ -2355,8 +2355,9 @@ func createdTableWithRowSecurity(parser ddl.StatementParser, keyspace, stmt stri
 // recognized statement outside every bucket contributes to other so the
 // summary stays complete; the shared counter decides which bucket each
 // classified statement lands in, so the CLI and the comment cannot disagree
-// on it. A database type with no registered parser yields no counts at all,
-// and the callers' raw-total fallback carries the statement count.
+// on it. A refused statement is counted as refused whatever the dialect. A
+// database type with no registered parser yields no other counts, and the
+// callers' raw-total fallback carries the rest of the statement count.
 func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.PlanCounts {
 	var counts ui.PlanCounts
 	parser, err := ddl.ParserForDialect(schema.DialectForDatabaseType(databaseType))
@@ -2364,7 +2365,14 @@ func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.P
 		slog.Warn("plan summary cannot classify statements; the summary will report the raw DDL statement total instead of create/alter/drop counts",
 			"database_type", databaseType, "error", err)
 		// The callers' raw-total fallback carries the count when classification
-		// is unavailable.
+		// is unavailable, less the refused statements counted here.
+		for _, ks := range changes {
+			for _, stmt := range keyspaceStatements(ks) {
+				if ks.Refused[stmt] {
+					counts.AddRefused()
+				}
+			}
+		}
 		return counts
 	}
 	for _, ks := range changes {

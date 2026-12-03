@@ -629,7 +629,7 @@ func PreviewCommentPlanBlockedOneOfSeveral() string {
 		Repository:   previewRepository,
 		RequestedBy:  previewRequestedBy,
 		DatabaseType: "postgres",
-		Changes:      []KeyspaceChangeData{{Keyspace: "public", Statements: statements}},
+		Changes:      []KeyspaceChangeData{{Keyspace: "public", Statements: statements, Refused: map[string]bool{statements[1]: true}}},
 		BlockedChanges: previewBlockedChanges(
 			&apitypes.TableChangeResponse{TableName: "posts", DDL: statements[0]},
 			refused,
@@ -1030,6 +1030,7 @@ func PreviewCommentApplyBlockedRejected() string {
 					"ALTER TABLE users ADD COLUMN order_ref text UNIQUE",
 					"ALTER TABLE orders ADD COLUMN notes text",
 				},
+				Refused: map[string]bool{"ALTER TABLE users ADD COLUMN order_ref text UNIQUE": true},
 			},
 		},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
@@ -4414,6 +4415,7 @@ func PreviewCommentRollbackBlockedRejected() string {
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)"},
+			Refused:    map[string]bool{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)": true},
 		}},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users",
 			"Spirit cannot change a primary key, and the table has ~48,200 rows, over the 10,000 row bound for direct execution")),
@@ -4434,6 +4436,7 @@ func PreviewCommentRollbackBlockedRejectedKeptLabel() string {
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "app",
 			Statements: []string{"DROP TABLE app.tickets", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer"},
+			Refused:    map[string]bool{"ALTER TABLE app.metrics ALTER COLUMN value TYPE integer": true},
 		}},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("metrics",
 			"retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online")),
