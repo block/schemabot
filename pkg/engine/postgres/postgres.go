@@ -900,7 +900,11 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the replacement index for table %q: %w", report.Table, err)
 			}
-			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata)
+			renameMetadata, err := stepRenameMetadata(statement, sql)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("record the renamed index for table %q: %w", report.Table, err)
+			}
+			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata, renameMetadata)
 			if unrecordedDrop && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", quoteName(table))
@@ -1358,7 +1362,7 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
 		}
 		durationBounded[i] = concurrentIndex || partitionedBuilds[changes[i].DDL] || reviewedValidation
-		if indexDrop[i], err = concurrentIndexDropStatement(changes[i].DDL); err != nil {
+		if indexDrop[i], err = singleIndexDropStatement(changes[i].DDL); err != nil {
 			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
 		}
 	}
@@ -1476,17 +1480,17 @@ func concurrentIndexStatement(sql string) (bool, error) {
 	return statement.Kind() == pgstatement.KindCreateIndex && statement.Concurrent(), nil
 }
 
-// concurrentIndexDropStatement reports whether sql is a single DROP INDEX
-// CONCURRENTLY of one index, the shape the apply runs through pg-sprite's
-// concurrent index drop. The plan and apply paths share this classification
-// so the two agree on which drops run outside the table size ceiling.
-func concurrentIndexDropStatement(sql string) (bool, error) {
+// singleIndexDropStatement reports whether sql is a DROP INDEX of one index,
+// the shape the apply runs through pg-sprite's index drops: concurrently, or,
+// for a changed partitioned index, the plain drop once its replacement is
+// built. Neither scans rows, so the table size ceiling bounds neither, and
+// a plain drop the plan refused keeps its own verdict.
+func singleIndexDropStatement(sql string) (bool, error) {
 	statement, err := pgstatement.ParseOne(sql)
 	if err != nil {
 		return false, fmt.Errorf("parse PostgreSQL statement: %w", err)
 	}
-	return statement.Kind() == pgstatement.KindDropIndex && statement.Concurrent() &&
-		statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
+	return statement.Kind() == pgstatement.KindDropIndex && statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
 }
 
 // undeclaredTableDrops surfaces every live table in the namespace that no
@@ -1766,6 +1770,9 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(formatVersion)},
 		}
 	}
+	if replacedPartitionedIndexDrop(statement) {
+		return stepVerdict{}
+	}
 	if verdict, ok := executionContractVerdict(statement.Execution, table); !ok {
 		return verdict
 	}
@@ -1907,6 +1914,20 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: string(execution)},
 		}, false
 	}
+}
+
+// replacedPartitionedIndexDrop reports the drop of a partitioned table's
+// index that a changed definition replaces. The plan builds the replacement
+// first, so the old index keeps enforcing the table until the new one does,
+// and the drop is the one plain DROP INDEX PostgreSQL has for that index: it
+// changes only the catalog, under a lock on the table and every partition
+// that the apply bounds like any brief lock. The apply runs it only while the
+// replacement is still valid with the definition the plan built. A drop the
+// file asks for on its own stays refused, since nothing replaces what it
+// removes.
+func replacedPartitionedIndexDrop(statement pgplan.Statement) bool {
+	return statement.Execution == planner.ExecutionBlockingIndexDrop && statement.Replacement != nil &&
+		statement.Drops != nil && statement.Drops.Kind == schemadiff.DroppedIndex && len(statement.ExecSQL) == 1
 }
 
 // blockingIndexDropReason is the sentence for dropping an index of a
