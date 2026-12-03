@@ -7,6 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -237,4 +238,23 @@ func sentence(text string) string {
 		text += "."
 	}
 	return text
+}
+
+// rejectedStatementProblem is a statement of the file that the server
+// rejected while the planner built the declared table on its scratch schema:
+// a function, column, type, or role that does not exist, two names that
+// collide once the server truncates them, and the like. The server's message,
+// SQLSTATE, and hint name the fault, so the problem says them as the server
+// does and asks for the edit. The statement is the one that ran, which is the
+// file's statement as the planner wrote it out.
+func rejectedStatementProblem(file string, rejected *schemadiff.DesiredStatementError) engine.PlanProblem {
+	message := fmt.Sprintf("PostgreSQL rejects this statement: %s (SQLSTATE %s).", rejected.Err.Message, rejected.Err.Code)
+	if rejected.Err.Hint != "" {
+		message += " " + sentence(rejected.Err.Hint)
+	}
+	return engine.PlanProblem{
+		File:      file,
+		Message:   message + " Correct it in this file, then plan again.",
+		Statement: rejected.Statement,
+	}
 }

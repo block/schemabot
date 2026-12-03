@@ -105,6 +105,13 @@ func plannerRefusal(namespace, filename string, err error) error {
 		return &engine.PlanRefusedError{Err: &engine.OperatorMessage{Message: message, Err: err}}
 	}
 	wrapped := fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+	if rejected, ok := errors.AsType[*schemadiff.DesiredStatementError](err); ok && rejected.Err != nil {
+		// The server's answer names the fault in the file, so it is listed as
+		// a problem of that file, as a refusal of the parse is, and the
+		// planner's wraps stay in the cause for the server log.
+		problems := []engine.PlanProblem{rejectedStatementProblem(namespace+"/"+filename, rejected)}
+		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
+	}
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrDisallowedStatement),
