@@ -1644,6 +1644,16 @@ func (s *Service) storedStopCommand(ctx context.Context, apply *storage.Apply) (
 // resolved and checked, and attempts an immediate local stop. Its returns are
 // those of executeStopForApply.
 func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
+	// A finished schema change has nothing to stop on any engine, so that is
+	// the answer, rather than an engine's reason it could not pause one that
+	// is running.
+	if state.IsTerminalApplyState(apply.State) {
+		s.logger.Info("operator: refused a stop because the apply already finished",
+			append(apply.LogAttrs(), "requested_by", caller)...)
+		err := alreadyFinishedConflict(apply.State, "stop")
+		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
+		return nil, 0, err
+	}
 	if code, refusal, refused := s.stopRefusalForEngine(ctx, apply); refused {
 		s.logger.Info("operator: refused a stop because the apply's engine has no stopped phase",
 			append(apply.LogAttrs(), "requested_by", caller)...)
