@@ -447,3 +447,9 @@ leaves two different builds answering to one version.
 
 Ship the fix as the next patch release instead, and say in its notes what was
 wrong with its predecessor so operators know whether they need to skip it.
+
+The publish workflow enforces this for images. Rerunning a release whose
+server and LocalScale images are already published from the same commit skips
+their push and keeps the published digests. A version tag already published
+from another commit fails the run on purpose
+(`scripts/ci/release-image-published.sh`).
