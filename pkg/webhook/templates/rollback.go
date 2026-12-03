@@ -40,7 +40,9 @@ func renderRollbackPlanComment(data PlanCommentData, budget *ddlBlockBudget) str
 
 	// Detailed changes
 	writeKeyspaceChanges(&sb, data, budget)
-	writeRollbackKeptSections(&sb, data)
+	writeRollbackKeeps(&sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
+		data.RollbackKeeps.Changes)
+	writeRollbackLeavesAlone(&sb, data.ApplyID, data.RollbackKeeps.LeftAlone)
 
 	// The rollback's unsafe changes are named here, because confirming them
 	// takes --allow-unsafe and the operator should see what that destroys.
@@ -414,15 +416,6 @@ func RenderRollbackNothingToDo(database, environment, applyID, cliName string, k
 	return sb.String()
 }
 
-// writeRollbackKeptSections writes what a rollback plan leaves as it is: the
-// apply's changes it does not undo, then the tables it leaves alone because
-// the apply did not change them. It writes nothing when there are neither.
-func writeRollbackKeptSections(sb *strings.Builder, data PlanCommentData) {
-	writeRollbackKeeps(sb, data.ApplyID, storedPlanRef{cliName: data.CLIName, environment: data.Environment, id: data.RollbackKeeps.PlanID},
-		data.RollbackKeeps.Changes)
-	writeRollbackLeavesAlone(sb, data.ApplyID, data.RollbackKeeps.LeftAlone)
-}
-
 // writeRollbackKeeps names the changes of the apply being rolled back that
 // the rollback leaves in place, or writes nothing when there are none. Each
 // is named as text, a type or a label on a type, never as SQL, so the only
@@ -434,7 +427,7 @@ func writeRollbackKeeps(sb *strings.Builder, applyID string, plan storedPlanRef,
 	if len(kept) == 0 {
 		return
 	}
-	fmt.Fprintf(sb, "%s %s\n\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
+	fmt.Fprintf(sb, "%s **%s**\n\n", glyph.Attention, presentation.RollbackKeeps("`"+applyID+"`"))
 	for _, change := range kept[:min(len(kept), maxRollbackKeptListed)] {
 		sb.WriteString("- " + rollbackKeptChange(change) + "\n")
 	}
@@ -469,9 +462,38 @@ func writeRollbackLeavesAlone(sb *strings.Builder, applyID string, tables []*api
 func rollbackKeptChange(change *apitypes.RollbackKeptChange) string {
 	typeName := inlineCode(change.Namespace + "." + change.Name)
 	if change.Label == "" {
-		return presentation.RollbackKeptType(typeName)
+		return presentation.RollbackKeptTypeItem(typeName)
 	}
-	return presentation.RollbackKeptLabel(inlineCode(change.Label), typeName)
+	return presentation.RollbackKeptLabelItem(inlineCode(change.Label), typeName)
+}
+
+// writeRejectedRollbackLabels names the enum labels the apply of a rejected
+// rollback added, or writes nothing when it added none. The rejection sends
+// the operator to a PR that undoes the apply, which cannot remove a label
+// either. The apply's other kept changes are left out: whether such a PR
+// removes them depends on what it changes.
+func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackKeptChange) {
+	var labels []*apitypes.RollbackKeptChange
+	for _, change := range kept {
+		if change.Label != "" {
+			labels = append(labels, change)
+		}
+	}
+	if len(labels) == 0 {
+		return
+	}
+	if len(labels) == 1 {
+		fmt.Fprintf(sb, "\n%s %s\n", glyph.Attention,
+			presentation.RejectedRollbackKeptLabel(inlineCode(labels[0].Label), inlineCode(labels[0].Namespace+"."+labels[0].Name)))
+		return
+	}
+	fmt.Fprintf(sb, "\n%s %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabels)
+	for _, change := range labels[:min(len(labels), maxRollbackKeptListed)] {
+		sb.WriteString("- " + presentation.RollbackKeptLabel(inlineCode(change.Label), inlineCode(change.Namespace+"."+change.Name)) + "\n")
+	}
+	if rest := len(labels) - maxRollbackKeptListed; rest > 0 {
+		fmt.Fprintf(sb, "- and %d more\n", rest)
+	}
 }
 
 // RenderRollbackLockNotOwned renders the message posted when rollback-confirm is

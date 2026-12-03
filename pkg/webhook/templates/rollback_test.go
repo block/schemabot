@@ -645,9 +645,9 @@ func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
 	})
 	assert.Equal(t, "## Nothing Else to Roll Back\n\n"+
 		"**Database**: `testapp` | **Environment**: `staging`\n\n"+
-		"⚠️ Rollback keeps these changes from `apply-xyz`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n"+
-		"- the label `'meh'` on `app.mood`\n"+
-		"- the type `app.status`\n\n"+
+		"⚠️ **Rolling back `apply-xyz` does not undo:**\n\n"+
+		"- the label `'meh'` on `app.mood`: PostgreSQL can't remove an enum label\n"+
+		"- the type `app.status`: rollback reverses only table changes\n\n"+
 		"Nothing else to roll back: every table the apply changed already matches its state before the apply.", rendered)
 	assert.NotContains(t, rendered, "already matches the state before apply")
 }
@@ -663,42 +663,46 @@ func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 		PlanID:  "plan_source",
 	}
 	rendered := RenderRollbackPlanComment(data)
-	keeps := "⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n" +
-		"- the type `app.mood`\n"
+	keeps := "⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**\n\n" +
+		"- the type `app.mood`: rollback reverses only table changes\n"
 	require.Contains(t, rendered, keeps)
 	assert.NotContains(t, rendered, "CREATE TYPE", "a kept change is named, not shown as SQL")
 	assert.Less(t, strings.Index(rendered, "DROP TABLE `audit_log`"), strings.Index(rendered, keeps),
 		"the kept changes follow the statements the rollback runs")
-	assert.NotContains(t, RenderRollbackPlanComment(sampleRollbackPlanUnsafeData()), "Rollback keeps",
+	assert.NotContains(t, RenderRollbackPlanComment(sampleRollbackPlanUnsafeData()), "does not undo",
 		"a rollback that keeps nothing says nothing about it")
 }
 
-// A rollback rejected for a statement the engine refuses still names the
-// type changes the apply made that a rollback leaves in place, beneath the
-// statements it planned, so the operator who undoes the apply with a PR
-// instead knows the label and the type stay.
-func TestRenderBlockedChangesRollbackRejectedNamesWhatTheRollbackKeeps(t *testing.T) {
-	rendered := PreviewCommentRollbackBlockedRejectedKeeps()
-	keeps := "⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n" +
-		"- the label `'on_hold'` on `app.order_status`\n" +
-		"- the type `app.ticket_state`\n"
-	require.Contains(t, rendered, keeps)
-	assert.Contains(t, rendered, "**⛔ Rollback rejected**: 1 planned change the engine refuses to execute")
-	assert.Less(t, strings.Index(rendered, "DROP TABLE app.tickets"), strings.Index(rendered, keeps),
-		"the kept changes follow the statements the rollback planned")
-	assert.Less(t, strings.Index(rendered, keeps), strings.Index(rendered, "Rollback rejected"),
-		"the kept changes come before the rejection and its fix")
-
-	leftAlone := PreviewCommentRollbackBlockedRejected()
-	assert.NotContains(t, leftAlone, "Rollback keeps", "a rejected rollback that keeps nothing says nothing about it")
+// A rollback rejected for a statement the engine refuses does not run, so it
+// does not list what it would leave in place. Its fix is a PR that undoes the
+// apply, and no PR can remove an enum label, so it names the label the apply
+// added, after the fix. A type the apply created is not named: whether that
+// PR removes it depends on what it changes.
+func TestRenderBlockedChangesRollbackRejectedNamesTheLabelNoPRRemoves(t *testing.T) {
+	rendered := PreviewCommentRollbackBlockedRejectedKeptLabel()
+	label := "\n⚠️ PostgreSQL can't remove the label `'on_hold'` on `app.order_status`, so a PR that undoes this apply can't remove it either.\n"
+	require.Contains(t, rendered, label)
+	assert.True(t, strings.HasSuffix(rendered, label), "the label follows the fix")
+	assert.NotContains(t, rendered, "does not undo", "a rollback that does not run lists nothing it leaves in place")
+	assert.NotContains(t, rendered, "ticket_state")
 
 	data := sampleRollbackPlanUnsafeData()
 	data.BlockedChanges = previewBlockedChanges(previewBlockedChange("audit_log", "refused"))
-	data.RollbackKeeps = RollbackKeptData{LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}}}
-	assert.Contains(t, RenderBlockedChangesRollbackRejected(data), "- `testapp.orders`\n",
-		"a rejected rollback also names the tables it leaves alone")
-	assert.NotContains(t, RenderBlockedChangesApplyRejected(data), "testapp.orders",
-		"an apply rejection is not a rollback and names no kept changes")
+	data.RollbackKeeps = RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", Label: "'meh'"},
+			{Namespace: "app", Name: "mood", Label: "'happy'"},
+		},
+		LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}},
+	}
+	rejected := RenderBlockedChangesRollbackRejected(data)
+	assert.Contains(t, rejected, "\n⚠️ PostgreSQL can't remove an enum label, so a PR that undoes this apply can't remove these either:\n\n"+
+		"- the label `'meh'` on `app.mood`\n"+
+		"- the label `'happy'` on `app.mood`\n")
+	assert.NotContains(t, rejected, "testapp.orders", "a rollback that does not run names no tables it leaves alone")
+	assert.NotContains(t, RenderBlockedChangesApplyRejected(data), "can't remove",
+		"an apply rejection is not a rollback and names no labels")
+	assert.NotContains(t, PreviewCommentRollbackBlockedRejected(), "can't remove", "an apply that added no label names none")
 }
 
 // A kept type name and label come from the PR's schema files, so a backtick
@@ -711,7 +715,7 @@ func TestRenderRollbackKeepsQuotesSchemaAuthoredNames(t *testing.T) {
 		},
 		PlanID: "plan_source",
 	})
-	assert.Contains(t, rendered, "- the label ```` E'ok\\n```' ```` on ```` app.mo`od ``` **bold** ````\n")
+	assert.Contains(t, rendered, "- the label ```` E'ok\\n```' ```` on ```` app.mo`od ``` **bold** ````: PostgreSQL can't remove an enum label\n")
 	assert.NotContains(t, rendered, "\n```\n")
 }
 

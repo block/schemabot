@@ -9098,7 +9098,7 @@ SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply
 </details>
 
 <details>
-<summary><a name="rollback-rejected-keeps-type-changes"></a><strong>Rollback Rejected (Keeps Type Changes)</strong></summary>
+<summary><a name="rollback-rejected-kept-enum-label"></a><strong>Rollback Rejected (Kept Enum Label)</strong></summary>
 
 
 ## Schema Rollback Plan — Staging
@@ -9116,11 +9116,6 @@ DROP TABLE app.tickets;
 ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
 ```
 
-⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.
-
-- the label `'on_hold'` on `app.order_status`
-- the type `app.ticket_state`
-
 📋 **Plan**: **1** table to alter, **1** table to drop
 
 ---
@@ -9129,6 +9124,8 @@ ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
 - `metrics`: retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online
 
 SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
+
+⚠️ PostgreSQL can't remove the label `'on_hold'` on `app.order_status`, so a PR that undoes this apply can't remove it either.
 
 </details>
 
@@ -9328,10 +9325,10 @@ The lock on `orders` could not be checked. If this PR still holds it, release it
 
 **Database**: `testapp` | **Environment**: `staging`
 
-⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.
+⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**
 
-- the label `'meh'` on `app.mood`
-- the label `'happy'` on `app.mood`
+- the label `'meh'` on `app.mood`: PostgreSQL can't remove an enum label
+- the label `'happy'` on `app.mood`: PostgreSQL can't remove an enum label
 
 Nothing else to roll back: every table the apply changed already matches its state before the apply.
 </details>

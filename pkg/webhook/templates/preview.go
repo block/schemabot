@@ -4360,11 +4360,11 @@ func PreviewCommentRollbackBlockedRejected() string {
 	})
 }
 
-// PreviewCommentRollbackBlockedRejectedKeeps renders the rejection of a
+// PreviewCommentRollbackBlockedRejectedKeptLabel renders the rejection of a
 // PostgreSQL rollback whose apply also added an enum label and created a
-// type. The rollback cannot run, and the comment still names the label and
-// the type, which no rollback removes.
-func PreviewCommentRollbackBlockedRejectedKeeps() string {
+// type. The rollback cannot run, and its fix is a PR that undoes the apply,
+// so the comment names the label, which no PR can remove.
+func PreviewCommentRollbackBlockedRejectedKeptLabel() string {
 	return RenderBlockedChangesRollbackRejected(PlanCommentData{
 		Database:     "testapp",
 		Environment:  "staging",

@@ -315,10 +315,9 @@ type blockedRejection struct {
 	title   string
 	heading string
 	fix     string
-	// rollback marks a rejected rollback. It names what the apply changed
-	// that a rollback leaves in place, as a rollback plan it can run does, so
-	// the operator who undoes the apply another way knows those changes stay
-	// unless that way removes them.
+	// rollback marks a rejected rollback. Its fix is a PR that undoes the
+	// apply, so it names the enum labels the apply added, which no PR can
+	// remove.
 	rollback bool
 }
 
@@ -357,9 +356,6 @@ func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejecti
 	if totalStatements+keyspaceUpdates > 0 {
 		writeKeyspaceChanges(&sb, data, budget)
 	}
-	if words.rollback {
-		writeRollbackKeptSections(&sb, data)
-	}
 	writeTableSizesSection(&sb, data)
 	writeCollationChangesSection(&sb, data)
 
@@ -372,6 +368,9 @@ func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejecti
 		writeEngineReasonItem(&sb, blockedChangeLabel(c), c.Reason)
 	}
 	sb.WriteString("\n" + words.fix + "\n")
+	if words.rollback {
+		writeRejectedRollbackLabels(&sb, data.RollbackKeeps.Changes)
+	}
 
 	return appendAgentHint(sb.String(), data.AgentHint)
 }
