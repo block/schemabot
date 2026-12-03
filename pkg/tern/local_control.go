@@ -2151,6 +2151,12 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 			if err := c.resolveFailedEngineStop(ctx, eng, task, creds, req.ResumeState, stopErr); err != nil {
 				return endSweep(task, err)
 			}
+			if eachTarget && refusalTookEffect(stopErr) {
+				c.logger.Info("the stop took effect on this target's retryable failure; the stop continues to the remaining targets",
+					task.LogAttrs()...)
+				stopped = append(stopped, task)
+				continue
+			}
 			if eachTarget {
 				c.logger.Info("engine has no live work for this target; the stop continues to the remaining targets",
 					append(task.LogAttrs(), "error", stopErr)...)
@@ -2275,6 +2281,12 @@ func (c *LocalClient) cancelEngineForTasks(ctx context.Context, eng engine.Engin
 			}
 			if err := c.resolveFailedEngineCancel(ctx, eng, task, creds, req.ResumeState, cancelErr); err != nil {
 				return endSweep(task, err)
+			}
+			if refusalTookEffect(cancelErr) {
+				c.logger.Info("the cancel took effect on this target's retryable failure; the cancel continues to the remaining targets",
+					task.LogAttrs()...)
+				cancelled = append(cancelled, task)
+				continue
 			}
 			c.logger.Info("engine has no live work for this target; the cancel continues to the remaining targets",
 				append(task.LogAttrs(), "error", cancelErr)...)
@@ -2413,6 +2425,16 @@ func (c *LocalClient) resolveSettledOutcomeControl(ctx context.Context, eng engi
 
 // failureIsRetried reports whether a probe shows a failure the drive runs
 // again rather than one the change settled on.
+// refusalTookEffect reports whether a stop or cancel the engine refused, and
+// that resolveFailedEngineStop or resolveFailedEngineCancel then resolved
+// without an error, took effect on its target. A settled-outcome refusal
+// resolves without an error only over a failure the drive would retry, which
+// the command ends (resolveSettledOutcomeControl); every other refusal that
+// resolves found no live work on the target.
+func refusalTookEffect(controlErr error) bool {
+	return engine.IsSettledOutcome(controlErr)
+}
+
 func failureIsRetried(progress *engine.ProgressResult) bool {
 	return progress != nil && progress.State == engine.StateFailed && progress.Retryable
 }
