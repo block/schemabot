@@ -482,8 +482,7 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 }
 
 // A foreign key that references a table the target does not have fails the
-// plan with the fix appended: the referenced table must already exist on the
-// target. The remedy matches through wrapping, and any other failure gets
+// plan with the fix appended: declare the referenced table. The remedy matches through wrapping, and any other failure gets
 // none, a referenced table the planning role cannot read or reference
 // included, since that refusal leads with its grant.
 func TestReferencedTableRemedy(t *testing.T) {
@@ -493,7 +492,7 @@ func TestReferencedTableRemedy(t *testing.T) {
 		want string
 	}{
 		{"not found", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotFound),
-			"; a foreign key can reference only a table that already exists on the target, so apply the referenced table first, then add the foreign key to the file in a later change"},
+			"; a foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table"},
 		{"not readable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReadable), ""},
 		{"not referenceable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReferenceable), ""},
 		{"other failure", errors.New("connection reset"), ""},

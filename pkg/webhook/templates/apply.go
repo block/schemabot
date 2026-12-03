@@ -1470,11 +1470,14 @@ func dialectForEngine(engine, applyID string) schema.Dialect {
 }
 
 // writeDDLLine writes the DDL statement as a sql code block below the table
-// name, drawing on the comment's shared DDL budget.
+// name, drawing on the comment's shared DDL budget. A long one-clause ALTER
+// TABLE wraps as it does in the plan comment, so the block's copy button never
+// covers it. Each step keeps a row of its own here, since each reports its own
+// status.
 func writeDDLLine(sb *strings.Builder, dialect schema.Dialect, rawDDL string, budget *ddlBlockBudget) {
 	if rawDDL != "" {
 		sb.WriteString("\n")
-		writeSQLFencedBlock(sb, ddl.FormatDDLForDialect(dialect, rawDDL), budget)
+		writeSQLFencedBlock(sb, ddl.WrapLongAlterClause(dialect, ddl.FormatDDLForDialect(dialect, rawDDL), sqlBlockLineWidth), budget)
 	}
 }
 

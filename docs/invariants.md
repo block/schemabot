@@ -416,7 +416,7 @@ requires an authorized actor (AZ-4) and a verified identity (AZ-3), and reaching
 changes who is asking, never what they are allowed to do. *Enforced:* the shared `Execute*`
 service methods behind both surfaces (`pkg/api/plan_handlers.go`, `pkg/api/control_handlers.go`),
 called by the comment-command dispatcher (`pkg/webhook`) and by the HTTP routes the CLI uses; and
-`TestEveryPRCommandHasACLIEquivalent` (`pkg/cmd/command_parity_test.go`), which walks the
+`TestEveryPRCommandHasACLIEquivalent` (`pkg/cmd/cli/command_parity_test.go`), which walks the
 registered comment commands and requires each one to have a CLI command of the same name or a
 justified exemption naming the CLI capability that covers it. That test mechanizes the spelling
 half only: a CLI command whose behavior drifted from its comment counterpart still passes, so the
@@ -1929,9 +1929,9 @@ The SQL a plan shows, in the CLI and the PR comment, holds only the statements t
 What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
 fact an engine reports about running it, renders as text beneath the statement, never as a comment
 inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
-*Enforced:* the one derivation of a statement's callouts (`StatementCallouts` in
-`pkg/presentation/change_notes.go`), each surface printing them after the statement
-(`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
+*Enforced:* the one derivation of a change's callouts (`ChangeCallouts`, built on
+`StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
+the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
 `pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
 callout through both surfaces and fails when one lands inside the SQL
 (`TestPlanSQLHoldsOnlyStatements` in `pkg/cmd/internal/templates`).
@@ -2177,8 +2177,10 @@ table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file pa
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
-plan blocked, the refusals of tables that cannot be created with a new enum type they use in
-`pkg/engine/postgres/new_enum_type_use.go` and `pkg/engine/postgres/new_object_set.go`, and the
+plan blocked, the refusals of tables that cannot be created with a new enum type they use or the
+new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
+`pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
+`pkg/engine/postgres/new_table_references.go`, and the
 apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
 `pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission

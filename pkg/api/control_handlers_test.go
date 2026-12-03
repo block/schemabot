@@ -510,3 +510,20 @@ func TestStopRequestCountsCountTables(t *testing.T) {
 		})
 	}
 }
+
+// A stop or cancel of a schema change that already finished says how it
+// finished and that the command has nothing to act on, not the internal state.
+func TestAlreadyFinishedConflictSaysHowTheSchemaChangeFinished(t *testing.T) {
+	cases := []struct{ state, operation, want string }{
+		{state.Apply.Completed, "cancel", "schema change already completed, so there is nothing to cancel"},
+		{state.Apply.Failed, "stop", "schema change already failed, so there is nothing to stop"},
+		{state.Apply.Cancelled, "cancel", "schema change was already cancelled, so there is nothing to cancel"},
+		{state.Apply.Reverted, "stop", "schema change was already reverted, so there is nothing to stop"},
+	}
+	for _, tc := range cases {
+		err := alreadyFinishedConflict(tc.state, tc.operation)
+		assert.EqualError(t, err, tc.want)
+		assert.False(t, IsInternalControlError(err), "the refusal is a conflict the caller can read")
+		assert.Equal(t, apitypes.ErrCodeAlreadyFinished, ControlOperationErrorCode(err), "the PR comment heads the reply by this code")
+	}
+}

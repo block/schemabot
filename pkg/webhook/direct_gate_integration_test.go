@@ -557,7 +557,7 @@ func TestE2EAutomaticApplyDoesNotDispatchWhenCheckStateCannotBeStored(t *testing
 	select {
 	case body := <-result.comments:
 		assert.Contains(t, body, "SchemaBot could not record the check state for this apply. Nothing was applied.")
-		assert.NotContains(t, body, "Applying automatically", "no plan comment announces an apply that never dispatches")
+		assert.NotContains(t, body, "Applying now", "no plan comment announces an apply that never dispatches")
 	case <-time.After(webhookIntegrationPollDeadline):
 		require.FailNow(t, "timed out waiting for the check state error comment")
 	}

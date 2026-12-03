@@ -311,7 +311,8 @@ ALTER TABLE `products`
 ```
 
 ```sql
-ALTER TABLE `customers` MODIFY COLUMN `handle` varchar(64) COLLATE utf8mb4_bin NOT NULL;
+ALTER TABLE `customers`
+    MODIFY COLUMN `handle` varchar(64) COLLATE utf8mb4_bin NOT NULL;
 ```
 
 📊 **Table sizes**:
@@ -663,10 +664,45 @@ ALTER TABLE app.orders ADD COLUMN note text;
 ℹ️ Changes the catalog only; no table rewrite.
 
 ```sql
-CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders USING btree (note);
+CREATE INDEX CONCURRENTLY events_note_idx ON app.events USING btree (note);
 ```
 
+ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+
 📋 **Plan**: **1** table to alter, **1** index to create
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-set-not-null"></a><strong>Postgres Plan (Set Not Null)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+ALTER TABLE app.orders
+    ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;
+ALTER TABLE app.orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check;
+ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;
+ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;
+```
+
+ℹ️ Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.
+
+📋 **Plan**: **1** table to alter
 
 
 ---
@@ -722,14 +758,10 @@ schemabot apply -e staging
 #### Schema Name: `app`
 ```sql
 ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';
-```
-
-ℹ️ Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label.
-
-```sql
 ALTER TYPE app.mood ADD VALUE 'happy';
 ```
 
+ℹ️ Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label.
 ℹ️ Rollback keeps the label `'happy'` on `mood`: PostgreSQL can't remove an enum label.
 
 📋 **Plan**: **1** type to alter
@@ -1073,10 +1105,8 @@ ALTER TABLE `users`
 ```
 
 ```sql
-ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`);
-```
-
-```sql
+ALTER TABLE `orders`
+    ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`);
 ALTER TABLE `orders` ADD COLUMN `notes` text;
 ```
 
@@ -1166,7 +1196,7 @@ If a transaction holds a table's metadata lock past a short wait, SchemaBot kill
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -1385,7 +1415,7 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -2045,7 +2075,7 @@ ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -3121,9 +3151,6 @@ ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL;
 
 ```sql
 ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL;
-```
-
-```sql
 ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
 ```
 
@@ -4095,6 +4122,32 @@ If SchemaBot should manage them, ask a SchemaBot operator to add the directory t
 </details>
 
 <details>
+<summary><a name="nothing-to-cancel"></a><strong>Nothing To Cancel</strong></summary>
+
+
+## ℹ️ Nothing to Cancel
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Schema change already completed, so there is nothing to cancel.
+</details>
+
+<details>
+<summary><a name="nothing-to-stop"></a><strong>Nothing To Stop</strong></summary>
+
+
+## ℹ️ Nothing to Stop
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging`.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 
@@ -4412,14 +4465,8 @@ Options: ⏸️ Defer Cutover
 
      ~ events
        ALTER TABLE public.events ADD CONSTRAINT events_kind_not_null_check CHECK (kind IS NOT NULL) NOT VALID;
-
-     ~ events
        ALTER TABLE public.events VALIDATE CONSTRAINT events_kind_not_null_check;
-
-     ~ events
        ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
-
-     ~ events
        ALTER TABLE public.events DROP CONSTRAINT events_kind_not_null_check;
 
 📋 Plan: 1 table to alter
@@ -5207,7 +5254,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -5259,7 +5306,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -5523,7 +5570,7 @@ ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -7424,7 +7471,8 @@ schemabot apply -e staging
 **`orders`**: ❌ Failed (before row copy started)
 
 ```sql
-ALTER TABLE `orders` MODIFY COLUMN `status` enum('NEW','PENDING','SHIPPED','DELIVERED') NOT NULL;
+ALTER TABLE `orders`
+    MODIFY COLUMN `status` enum('NEW','PENDING','SHIPPED','DELIVERED') NOT NULL;
 ```
 > ❌ Last error: preflight enumReorder check failed: reordering existing ENUM values on column `status` is unsafe: retained values must keep their relative order and new values must be appended at the end
 

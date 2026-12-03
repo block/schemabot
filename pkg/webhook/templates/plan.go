@@ -785,6 +785,10 @@ type KeyspaceChangeData struct {
 	// Notes names, by statement, the facts the engine reported about running
 	// it that the SQL does not show, each written as a comment above its SQL.
 	Notes map[string][]string
+	// Tables names, by statement, the table the engine planned it under. A
+	// statement the dialect's parser names no table for, such as a DROP INDEX,
+	// still groups with the other steps of its table's change.
+	Tables map[string]string
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -1040,7 +1044,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		} else {
 			// Automatic apply is proceeding. No unlock hint — it's noise on the
 			// happy path; the operator can still unlock from the CLI if needed.
-			sb.WriteString("**Applying automatically**\n")
+			sb.WriteString("**Applying now**\n")
 		}
 	case data.MemberApplyRefusal != "":
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)
@@ -2396,7 +2400,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, ks.Notes, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.Tables, ks.CatalogOnly, ks.Notes, dialect, budget)
 			}
 		}
 	}
@@ -2680,57 +2684,102 @@ func formatTableSize(ts TableSizeData) string {
 	return size
 }
 
-// writePlanDDLBlocks writes one fenced SQL block per statement, in plan
-// order, so a reviewer reads each table's change on its own instead of
-// picking it out of one run of every statement in the plan. Each statement is
-// one unit of work the apply runs, so the blocks also mirror how the change
-// will be applied. Blocks are formatted under the plan's own dialect and
-// together draw one share of the comment's DDL budget. A greenfield create
-// set stays one block — the table and the indexes it ships with — with each
-// of its statements formatted on its own line. Rendering is best-effort, so a
-// statement that is neither a single statement nor a valid create set is
-// still rendered as written, and the reason is logged for triage.
+// writePlanDDLBlocks writes one fenced SQL block per change, in plan order,
+// so a reviewer reads each table's change on its own instead of picking it
+// out of one run of every statement in the plan. A change is the run of
+// consecutive statements that alter one table (planChangeStatements): an
+// engine that makes a change safely in several steps, such as a NOT NULL
+// added through a CHECK it validates first, shows every step in the one
+// block, in the order the apply runs them. Blocks are formatted under the
+// plan's own dialect and together draw one share of the comment's DDL budget.
+// A greenfield create set stays one block — the table and the indexes it
+// ships with — with each of its statements formatted on its own line.
+// Rendering is best-effort, so a statement that is neither a single statement
+// nor a valid create set is still rendered as written, and the reason is
+// logged for triage.
 func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema.Dialect, budget *ddlBlockBudget) {
-	writeSQLFencedBlocks(sb, formatDDLBlocks(statements, dialect), budget)
+	writeSQLFencedBlocks(sb, formatDDLBlocks(planChangeStatements(statements, nil, dialect), dialect), budget)
 	sb.WriteString("\n")
 }
 
 // writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
-// each statement's callouts (presentation.StatementCallouts) as text beneath
-// its block. They stay outside the SQL, so the block holds only what the
-// apply runs (UX-10).
-func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
-	callouts := make([]string, len(statements))
-	for i, stmt := range statements {
-		if lines := presentation.StatementCallouts(catalogOnly[stmt], notes[stmt]); len(lines) > 0 {
+// each change's callouts (presentation.ChangeCallouts) as text beneath its
+// block. They stay outside the SQL, so the block holds only what the apply
+// runs (UX-10).
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables map[string]string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
+	changes := planChangeStatements(statements, tables, dialect)
+	callouts := make([]string, len(changes))
+	for i, change := range changes {
+		steps := make([]presentation.ChangeStep, len(change))
+		for j, stmt := range change {
+			steps[j] = presentation.ChangeStep{CatalogOnly: catalogOnly[stmt], Notes: notes[stmt]}
+		}
+		if lines := presentation.ChangeCallouts(steps); len(lines) > 0 {
 			callouts[i] = "\n" + strings.Join(lines, "\n") + "\n"
 		}
 	}
-	writeSQLFencedBlocksWithCallouts(sb, formatDDLBlocks(statements, dialect), callouts, budget)
+	writeSQLFencedBlocksWithCallouts(sb, formatDDLBlocks(changes, dialect), callouts, budget)
 	sb.WriteString("\n")
 }
 
-// formatDDLBlocks formats each statement as the content of its own SQL block,
-// as writePlanDDLBlocks describes.
-func formatDDLBlocks(statements []string, dialect schema.Dialect) []string {
-	blocks := make([]string, 0, len(statements))
+// planChangeStatements splits a plan's statements into its changes: each run
+// of consecutive statements on one table is one change, and every other
+// statement is a change of its own. A statement's table is the one the engine
+// planned it under (tables), or else the one the dialect's parser reads from
+// it. A statement with neither, such as a create set, stands alone.
+func planChangeStatements(statements []string, tables map[string]string, dialect schema.Dialect) [][]string {
+	parser, parserErr := ddl.ParserForDialect(dialect)
+	if parserErr != nil {
+		slog.Warn("DDL blocks cannot group statements by table; each statement will be rendered in a block of its own",
+			"dialect", dialect, "error", parserErr)
+	}
+	changes := make([][]string, 0, len(statements))
+	previous := ""
+	for _, stmt := range statements {
+		table := tables[stmt]
+		if table == "" && parserErr == nil {
+			if _, name, err := parser.Classify(stmt); err == nil {
+				table = name
+			}
+		}
+		if table != "" && table == previous {
+			changes[len(changes)-1] = append(changes[len(changes)-1], stmt)
+			continue
+		}
+		changes = append(changes, []string{stmt})
+		previous = table
+	}
+	return changes
+}
+
+// sqlBlockLineWidth is how long a one-clause ALTER TABLE in a PR comment's
+// SQL block may run on one line before its clause moves beneath the table
+// name, so the block's copy button never covers the statement.
+const sqlBlockLineWidth = 80
+
+// formatDDLBlocks formats each change as the content of its own SQL block,
+// as writePlanDDLBlocks describes, each statement starting a line of its own.
+func formatDDLBlocks(changes [][]string, dialect schema.Dialect) []string {
+	blocks := make([]string, 0, len(changes))
 	parser, parserErr := ddl.ParserForDialect(dialect)
 	if parserErr != nil {
 		slog.Warn("DDL block cannot split create sets; multi-statement DDL will be rendered as written",
 			"dialect", dialect, "error", parserErr)
 	}
-	for _, stmt := range statements {
-		statementsToFormat := []string{stmt}
-		if parserErr == nil {
-			if _, _, classifyErr := parser.Classify(stmt); classifyErr != nil {
-				statementsToFormat = createSetStatementsToFormat(parser, dialect, stmt, classifyErr)
+	for _, change := range changes {
+		var formatted []string
+		for _, stmt := range change {
+			statementsToFormat := []string{stmt}
+			if parserErr == nil {
+				if _, _, classifyErr := parser.Classify(stmt); classifyErr != nil {
+					statementsToFormat = createSetStatementsToFormat(parser, dialect, stmt, classifyErr)
+				}
+			}
+			for _, statementToFormat := range statementsToFormat {
+				formatted = append(formatted, ddl.WrapLongAlterClause(dialect, ddl.FormatDDLForDialect(dialect, statementToFormat), sqlBlockLineWidth))
 			}
 		}
-		formattedCreateSet := make([]string, 0, len(statementsToFormat))
-		for _, statementToFormat := range statementsToFormat {
-			formattedCreateSet = append(formattedCreateSet, ddl.FormatDDLForDialect(dialect, statementToFormat))
-		}
-		blocks = append(blocks, strings.Join(formattedCreateSet, "\n"))
+		blocks = append(blocks, strings.Join(formatted, "\n"))
 	}
 	return blocks
 }

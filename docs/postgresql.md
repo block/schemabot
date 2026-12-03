@@ -250,8 +250,16 @@ any size, so the size limit does not apply to them.
 | `ADD CONSTRAINT ... NOT VALID` | A `CHECK` that runs only built-in code, or any `FOREIGN KEY` |
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
-The plan comment and `schemabot plan` mark each of these with
-`ℹ️ Changes the catalog only; no table rewrite.` beneath the statement.
+The plan comment and `schemabot plan` mark a change made only of these with
+`ℹ️ Changes the catalog only; no table rewrite.` beneath it.
+
+A change SchemaBot runs in several steps, such as a `NOT NULL` or a foreign
+key added through a validation, shows as one SQL block holding every step in
+the order the apply runs them. The line beneath it names the step that does
+the work on the rows: `VALIDATE CONSTRAINT` scans the table while reads
+and writes continue, and `CREATE INDEX CONCURRENTLY` builds while they
+continue. Neither rewrites the table, so the change is not labelled
+catalog-only.
 
 Everything else that runs in place counts against the size limit. That
 includes a default, type, or `CHECK` that runs a user's function or a
@@ -818,7 +826,7 @@ plan creates a type and new tables in the same schema use it, the type and
 those tables are one change: the type first, then each table with its
 indexes, in one transaction. Either all of them exist afterwards or none do.
 Tables that share a type, directly or through another type, land in the same
-change. Some tables that use the new type cannot join it, and the plan refuses
+change, and so do the new tables their foreign keys connect them to. Some tables that use the new type cannot join it, and the plan refuses
 each one and names the type to apply first:
 
 - a table that already exists;
@@ -1192,8 +1200,19 @@ written as `public.<table>` from a file in `public`, because every plan reads
 `public` on its search path. Keep the referenced table in the file's own
 namespace, and in a file in `public` reference it unqualified.
 
-The referenced table must already exist on the target. A table the same plan
-creates does not count: create the referenced table first, then add the key.
+The referenced table must already exist on the target, or be a new table
+another file of the same namespace declares. New tables whose keys reference
+each other are one change: each table is created after the tables it
+references, in one transaction, so either all of them exist afterwards or none
+do. An existing table can gain a key to a new table in the same plan, because
+the new table is created first. Two exceptions:
+
+- New tables whose keys form a cycle, such as `teams` and `users` that each
+  reference the other, have no order to be created in. The plan refuses them
+  and names every table of the cycle. Leave one of the keys out, apply, then
+  add that key in a later change.
+- A new table with row-level security is created in a change of its own, so a
+  key to it from another table is refused, naming the table to apply first.
 
 **How an added key runs.** Each step commits on its own:
 

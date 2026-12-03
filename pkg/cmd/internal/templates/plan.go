@@ -257,23 +257,47 @@ func colorizeDiffLine(line string) string {
 }
 
 // WriteSQLChanges writes the SQL changes section matching the progress view format:
-// table name on its own line with change symbol, DDL indented below.
+// table name on its own line with change symbol, DDL indented below. The
+// consecutive statements that change one table print under one name, in the
+// order the apply runs them, with the change's callouts once beneath them
+// (presentation.ChangeCallouts), as the PR comment shows them in one block.
 func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	combined := changes
 	if dialect == schema.DialectMySQL {
 		combined = combineAlterStatements(changes)
 	}
-	for _, change := range combined {
+	for _, change := range groupTableChanges(combined) {
 		// Table name line: "     ~ tablename:"
-		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), change.TableName)
-		// DDL uses the target dialect; only MySQL statements are combined.
-		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))
-		// Callouts follow the statement as text, outside its SQL (UX-10).
-		for _, line := range presentation.StatementCallouts(change.CatalogOnly, change.Notes) {
+		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change[0].ChangeType), change[0].TableName)
+		steps := make([]presentation.ChangeStep, len(change))
+		for i, statement := range change {
+			// DDL uses the target dialect; only MySQL statements are combined.
+			fmt.Print(formatProgressDDLForDialect(dialect, statement.DDL))
+			steps[i] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
+		}
+		// Callouts follow the statements as text, outside their SQL (UX-10).
+		for _, line := range presentation.ChangeCallouts(steps) {
 			fmt.Println(indentContent + calloutIndent(line) + line)
 		}
 		fmt.Println()
 	}
+}
+
+// groupTableChanges splits changes into runs of consecutive statements on one
+// table in one namespace, each run one change to that table.
+func groupTableChanges(changes []DDLChange) [][]DDLChange {
+	var groups [][]DDLChange
+	for _, change := range changes {
+		if n := len(groups); n > 0 {
+			last := groups[n-1][0]
+			if last.Namespace == change.Namespace && last.TableName == change.TableName {
+				groups[n-1] = append(groups[n-1], change)
+				continue
+			}
+		}
+		groups = append(groups, []DDLChange{change})
+	}
+	return groups
 }
 
 // calloutIndent returns the extra indent that sets a callout's detail line
@@ -457,7 +481,7 @@ func ddlSummaryParts(changes []DDLChange) []string {
 }
 
 // newObjectSetIn reports whether a create change is a PostgreSQL set of new
-// objects: enum types created together with the new tables that use them,
+// objects: new enum types and tables created together in one transaction,
 // stored under the first table. Only the PostgreSQL planner emits one, and no
 // MySQL or Vitess create parses as one, so every other create is counted as
 // the single table it names.

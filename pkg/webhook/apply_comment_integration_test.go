@@ -4444,6 +4444,32 @@ func TestE2EInitialProgressCommentFinalizedForFastApply(t *testing.T) {
 		}
 	})
 
+	t.Run("apply whose summary is already on the PR gets no progress comment", func(t *testing.T) {
+		// A fast rollback can settle and post its summary before the handler
+		// posts the first status comment. The summary stays the last word on
+		// the PR instead of a bare status comment landing below it.
+		apply := newApply(t, state.Apply.Completed)
+		h, capture := newHandler(t)
+		require.NoError(t, st.ApplyComments().Upsert(ctx, &storage.ApplyComment{
+			ApplyID: apply.ID, CommentState: state.Comment.Summary, GitHubCommentID: 515151,
+		}))
+
+		pending := *apply
+		pending.State = state.Apply.Pending
+		h.postInitialProgressComment(ctx, apply.Repository, apply.PullRequest, apply.InstallationID, apply,
+			formatProgressComment(&pending, nil, nil, "", 0))
+
+		select {
+		case created := <-capture.creates:
+			require.FailNow(t, fmt.Sprintf("a progress comment must not post below the summary, got: %q", created.Body))
+		case <-time.After(500 * time.Millisecond):
+			// expected: the summary is the last comment for this apply
+		}
+		comment, err := st.ApplyComments().Get(ctx, apply.ID, state.Comment.Progress)
+		require.NoError(t, err)
+		assert.Nil(t, comment, "no progress comment is tracked")
+	})
+
 	t.Run("active apply is left to the observer", func(t *testing.T) {
 		apply := newApply(t, state.Apply.Running)
 		h, capture := newHandler(t)

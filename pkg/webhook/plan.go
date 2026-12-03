@@ -1827,6 +1827,18 @@ func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []
 	ks.Notes[statement] = append(ks.Notes[statement], notes...)
 }
 
+// recordStatementTable records the table the engine planned statement under
+// on ks, so the plan groups it with the other steps of that table's change.
+func recordStatementTable(ks *templates.KeyspaceChangeData, statement, table string) {
+	if table == "" {
+		return
+	}
+	if ks.Tables == nil {
+		ks.Tables = make(map[string]string)
+	}
+	ks.Tables[statement] = table
+}
+
 // planCollationChanges lists the collation changes the engine reported for a
 // namespace's table changes, in plan order.
 func planCollationChanges(sc *apitypes.SchemaChangeResponse) []templates.CollationChangeData {
@@ -2005,6 +2017,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 			ksData.Statements = append(ksData.Statements, t.DDL)
 			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
 			addChangeNotes(&ksData, t.DDL, t.Notes)
+			recordStatementTable(&ksData, t.DDL, t.TableName)
 		}
 		setNamespaceWork(&ksData, sc)
 		data.Changes = append(data.Changes, ksData)

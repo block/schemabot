@@ -152,14 +152,14 @@ func PreviewCommentPlanRollbackBlockers() string {
 	})
 }
 
-// PreviewCommentPlanCatalogOnly renders a PostgreSQL plan on a large table
-// where one statement only touches the catalog and the other builds an index.
-// The label above the first tells the reviewer its cost does not grow with
-// the table; the second carries no label, so the reviewer can see which one
-// is the expensive step.
+// PreviewCommentPlanCatalogOnly renders a PostgreSQL plan on two large
+// tables where the change to one only touches the catalog and the change to
+// the other builds an index. The label beneath the first tells the reviewer
+// its cost does not grow with the table; the second carries the build's note
+// instead, so the reviewer can see which one is the expensive change.
 func PreviewCommentPlanCatalogOnly() string {
 	add := "ALTER TABLE app.orders ADD COLUMN note text;"
-	index := "CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders (note);"
+	index := "CREATE INDEX CONCURRENTLY events_note_idx ON app.events (note);"
 	return RenderPlanComment(PlanCommentData{
 		Database: "testapp", SchemaName: "app", Environment: "staging",
 		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
@@ -168,6 +168,30 @@ func PreviewCommentPlanCatalogOnly() string {
 			Keyspace:    "app",
 			Statements:  []string{add, index},
 			CatalogOnly: map[string]bool{add: true},
+			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue; the table is not rewritten."}},
+		}},
+	})
+}
+
+// PreviewCommentPlanSetNotNull renders a PostgreSQL plan that makes a column
+// NOT NULL. The engine runs it in four steps: a CHECK added NOT VALID, its
+// validation, the SET NOT NULL the validated CHECK proves, and the CHECK's
+// drop. The steps show in one block, in the order the apply runs them, with
+// one line beneath saying what the change does to the table.
+func PreviewCommentPlanSetNotNull() string {
+	add := "ALTER TABLE app.orders ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;"
+	validate := "ALTER TABLE app.orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check;"
+	setNotNull := "ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;"
+	drop := "ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:    "app",
+			Statements:  []string{add, validate, setNotNull, drop},
+			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }
@@ -1735,6 +1759,30 @@ func PreviewCommentErrorGenericAutoPlan() string {
 		Environments: []string{"staging"},
 		CommandName:  action.Plan,
 		ErrorDetail:  "failed to fetch repository contents: API rate limit exceeded",
+	})
+}
+
+// PreviewCommentNothingToCancel renders the reply to a cancel of a schema
+// change that already completed: nothing is left to cancel.
+func PreviewCommentNothingToCancel() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Cancel,
+		ErrorDetail: "Schema change already completed, so there is nothing to cancel.",
+	})
+}
+
+// PreviewCommentNothingToStop renders the reply to a stop of a schema change
+// that is already stopped, which names the start that resumes it.
+func PreviewCommentNothingToStop() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Stop,
+		ErrorDetail: "Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging`.",
 	})
 }
 

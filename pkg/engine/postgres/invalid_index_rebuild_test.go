@@ -88,7 +88,8 @@ func TestTableChangesNotesAnInvalidIndexRebuild(t *testing.T) {
 			}
 			report.Advisories = []schemadiff.Advisory{{Kind: tc.advisory, Index: index}}
 
-			assert.Equal(t, tc.want, planOrders(t, report).Notes)
+			assert.Equal(t, append([]string{concurrentIndexNote}, tc.want...), planOrders(t, report).Notes,
+				"the build's note leads, then any rebuild note")
 		})
 	}
 }
@@ -99,12 +100,13 @@ func note(lines ...string) []string {
 	return []string{strings.Join(lines, "\n")}
 }
 
-// A create of an index other than the invalid one carries no note.
+// A create of an index other than the invalid one carries no rebuild note,
+// only the note every concurrent build carries.
 func TestTableChangesNotesOnlyTheRebuiltIndex(t *testing.T) {
 	report := existingTableReport("CREATE INDEX CONCURRENTLY events_org_idx ON public.events (org_id)")
 	report.Schema = "public"
 	report.Table = "events"
 	report.Advisories = []schemadiff.Advisory{{Kind: schemadiff.AdvisoryInvalidIndexRebuild, Index: "events_name_key"}}
 
-	assert.Empty(t, planOrders(t, report).Notes)
+	assert.Equal(t, []string{concurrentIndexNote}, planOrders(t, report).Notes)
 }
