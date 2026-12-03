@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/google/go-github/v86/github"
 )
 
@@ -54,22 +56,98 @@ type apiGitHub struct {
 	repo   string
 }
 
-// NewGitHub returns a GitHub client for repo ("owner/name") that
-// authenticates with token.
-func NewGitHub(repo, token string) (GitHub, error) {
+// GitHubApp is the GitHub App the runner acts as on one repository. The
+// runner acts as that App, never as a person, so a run needs no personal
+// token and every comment it posts is the App's.
+type GitHubApp struct {
+	appID  int64
+	owner  string
+	repo   string
+	apps   *ghinstallation.AppsTransport
+	apiURL *url.URL // nil for GitHub's own API; tests point it at a fake
+}
+
+// NewGitHubApp checks the App the runner acts as on repo ("owner/name"): its
+// ID and its private key. It calls nothing, so the whole configuration fails
+// before the run opens anything.
+func NewGitHubApp(repo string, appID int64, privateKey []byte) (*GitHubApp, error) {
 	owner, name, ok := strings.Cut(repo, "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 		return nil, fmt.Errorf("repository %q is not in owner/name form", repo)
 	}
-	if token == "" {
-		return nil, errors.New("a GitHub token is required")
+	if appID <= 0 {
+		return nil, errors.New("a GitHub App ID is required")
 	}
-	httpClient := &http.Client{Timeout: 30 * time.Second}
-	return &apiGitHub{
-		client: github.NewClient(httpClient).WithAuthToken(token),
-		owner:  owner,
-		repo:   name,
-	}, nil
+	if len(privateKey) == 0 {
+		return nil, errors.New("the GitHub App's private key is required")
+	}
+	apps, err := ghinstallation.NewAppsTransport(http.DefaultTransport, appID, privateKey)
+	if err != nil {
+		return nil, fmt.Errorf("load the private key of GitHub App %d: %w", appID, err)
+	}
+	return &GitHubApp{appID: appID, owner: owner, repo: name, apps: apps}, nil
+}
+
+// SignIn returns a GitHub client that calls the API with the App's
+// installation token on the repository. schemaBotSlug is the slug of the
+// SchemaBot App under test: SchemaBot never runs its own App's comments as
+// commands, and the runner reads that App's comments as SchemaBot's replies,
+// so a runner App with the same slug is refused.
+//
+// It reads the App and its installation once, so a key GitHub refuses, an App
+// that is not installed on the repository, or SchemaBot's own App fails here,
+// before the run touches anything. Both reads only read, so a server error, a
+// rate limit, or a connection that got no answer wraps ErrInconclusive.
+func (a *GitHubApp) SignIn(ctx context.Context, schemaBotSlug string) (GitHub, error) {
+	appClient := github.NewClient(&http.Client{Transport: a.apps, Timeout: 30 * time.Second})
+	if a.apiURL != nil {
+		a.apps.BaseURL = strings.TrimSuffix(a.apiURL.String(), "/")
+		appClient.BaseURL = a.apiURL
+	}
+	app, _, err := appClient.Apps.Get(ctx, "")
+	if err != nil {
+		return nil, inconclusiveWhenSignInUnanswered(fmt.Errorf("read GitHub App %d: %w", a.appID, err))
+	}
+	if strings.EqualFold(app.GetSlug(), schemaBotSlug) {
+		return nil, fmt.Errorf("GitHub App %d is %s, the SchemaBot App under test; the runner needs an App of its own, listed in the test database's command_apps", a.appID, app.GetSlug())
+	}
+	installation, _, err := appClient.Apps.FindRepositoryInstallation(ctx, a.owner, a.repo)
+	if err != nil {
+		return nil, inconclusiveWhenSignInUnanswered(
+			fmt.Errorf("find the installation of GitHub App %d on %s/%s: %w", a.appID, a.owner, a.repo, err))
+	}
+	tokens := ghinstallation.NewFromAppsTransport(a.apps, installation.GetID())
+	client := github.NewClient(&http.Client{Transport: tokens, Timeout: 30 * time.Second})
+	if a.apiURL != nil {
+		client.BaseURL = a.apiURL
+	}
+	return &apiGitHub{client: client, owner: a.owner, repo: a.repo}, nil
+}
+
+// inconclusiveWhenSignInUnanswered wraps ErrInconclusive around a sign-in
+// failure that says nothing about the App: GitHub unavailable, or a
+// connection that ended before GitHub answered. Sign-in only reads, so
+// retrying it is always safe.
+func inconclusiveWhenSignInUnanswered(err error) error {
+	if unanswered(err) {
+		return fmt.Errorf("%w: %w", err, ErrInconclusive)
+	}
+	return inconclusiveWhenGitHubUnavailable(err)
+}
+
+// unanswered reports whether err is a call that got no HTTP answer at all,
+// such as a refused or reset connection or a timeout.
+func unanswered(err error) bool {
+	var transport *url.Error
+	if !errors.As(err, &transport) {
+		return false
+	}
+	var resp *github.ErrorResponse
+	if errors.As(err, &resp) && resp.Response != nil {
+		return false
+	}
+	var mint *ghinstallation.HTTPError
+	return !errors.As(err, &mint) || mint.Response == nil
 }
 
 func (g *apiGitHub) BranchHead(ctx context.Context, branch string) (string, error) {
@@ -269,10 +347,34 @@ func githubUnavailable(err error) bool {
 	if errors.As(err, &rateLimit) || errors.As(err, &secondary) {
 		return true
 	}
+	// The App's installation token is minted and refreshed outside go-github,
+	// so a failure there arrives as ghinstallation's own error. A mint that
+	// got no answer sent no API request, so it cannot have posted anything.
+	var mint *ghinstallation.HTTPError
+	if errors.As(err, &mint) {
+		if mint.Response == nil {
+			return true
+		}
+		return unavailableStatus(mint.Response)
+	}
 	var resp *github.ErrorResponse
 	if !errors.As(err, &resp) || resp.Response == nil {
 		return false
 	}
-	code := resp.Response.StatusCode
-	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+	return unavailableStatus(resp.Response)
+}
+
+// unavailableStatus reports whether resp is GitHub declining for reasons of
+// its own: a server error, a 429, or a 403 that carries a rate limit's
+// headers. Any other refusal, such as a key GitHub does not accept, is a
+// setup mistake.
+func unavailableStatus(resp *http.Response) bool {
+	switch code := resp.StatusCode; {
+	case code == http.StatusTooManyRequests || code >= http.StatusInternalServerError:
+		return true
+	case code == http.StatusForbidden:
+		return resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != ""
+	default:
+		return false
+	}
 }

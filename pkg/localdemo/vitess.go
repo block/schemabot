@@ -51,9 +51,10 @@ const (
 )
 
 // releaseVersion matches the versions the release workflow publishes an image
-// for. A development build carries something else (a commit, "dev", or an
-// empty string), and the sample then follows the default branch.
-var releaseVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
+// for: a release tag, with or without a prerelease suffix. A development build
+// carries something else (a commit, "dev", or an empty string), and the sample
+// then follows the default branch.
+var releaseVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
 // localscaleImage pins the sample to the image published for this CLI's own
 // release, so a change to the API the engine speaks reaches both sides at once.

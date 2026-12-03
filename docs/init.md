@@ -37,11 +37,24 @@ $ schemabot init --sample --type mysql --non-interactive --json
 ```
 
 Use `--type postgres` for PostgreSQL, or `--type vitess` for a sharded Vitess cluster; `init --sample --type vitess` is how you set up a Vitess target. Names and paths vary by project. A sample's setup records its
-profile in `schemabot.yaml`, so `plan` and `apply` in that directory reach that sample without
-`--profile`, whatever your default profile is. The key belongs to the machine that runs the
+profile in the schema directory's `schemabot.yaml` (`schema/schemabot.yaml` above), so `plan -s schema`
+and `apply -s schema` reach that sample without `--profile`, whatever your default profile is. The key belongs to the machine that runs the
 sample; a real project's `init` writes none, so its `schemabot.yaml` stays shareable. Each project gets its own sample and runtime;
 retrying setup keeps your data and never overwrites schema edits. Initialization only succeeds
 when the files match the live database; use `plan` to review edits you have not applied yet. Samples listen only on `127.0.0.1`.
+
+Each table is a `.sql` file under the schema directory, so a first edit is a change to one of them. In the MySQL sample, add a column to `schema/shop/customers.sql`:
+
+```sql
+CREATE TABLE `customers` (
+  `id` bigint unsigned NOT NULL,
+  `email` varchar(255) NOT NULL,
+  `nickname` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+```
+
+Then `schemabot plan -s schema -e development` shows the `ALTER TABLE`, and `schemabot apply -s schema -e development` runs it.
 
 Docker retains sample data across restarts. To stop the database, run `docker stop` with the
 container name printed during setup. Start it again with `docker start <container-name>`,

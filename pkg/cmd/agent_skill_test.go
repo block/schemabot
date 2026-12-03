@@ -335,6 +335,7 @@ var cliCommandKinds = map[string]cliKind{
 	"preview":    cliWorksLocally,
 	"configure":  cliWorksLocally,
 	"login":      cliWorksLocally,
+	"version":    cliReadsOnly,
 	"freeze":     cliChangesSchemaBot,
 	"unfreeze":   cliChangesSchemaBot,
 	"settings":   cliChangesSchemaBot,

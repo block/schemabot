@@ -39,6 +39,23 @@ type durableWebhookTestStorage struct {
 	controls      storage.ControlRequestStore
 	overrides     storage.FreezeOverrideStore
 	applyLogs     storage.ApplyLogStore
+	checks        storage.CheckStore
+	applyComments storage.ApplyCommentStore
+}
+
+// Checks falls back to the embedded emptyStorage store when a test leaves it
+// unset; a test that has a command write check rows sets its own.
+func (s *durableWebhookTestStorage) Checks() storage.CheckStore {
+	if s.checks != nil {
+		return s.checks
+	}
+	return s.emptyStorage.Checks()
+}
+
+// ApplyComments serves the tracked comment store a test sets, for commands
+// that post a tracked progress comment.
+func (s *durableWebhookTestStorage) ApplyComments() storage.ApplyCommentStore {
+	return s.applyComments
 }
 
 // ApplyLogs serves the apply log store a test sets, for commands that record
