@@ -242,7 +242,7 @@ func TestBuildPartitionedIndexDropsTheLeftoverAPartitionDataFaultLeft(t *testing
 	}{
 		"dropped": {
 			verdict: leaf(duplicate, executor.ErrBuildLeftInvalidIndex, "users_2026"), drop: droppedOneIndex, drops: 1,
-			detail: `index "public"."users_email_idx_p123" ("users_2026") was not built: rows duplicate its key (23505), and its invalid leftover was dropped; correct the rows, then re-run`,
+			detail: `index "public"."users_email_idx" on partition "users_2026" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; correct the rows, then re-run`,
 		},
 		"drop failed after quarantining the leftover": {
 			verdict: leaf(duplicate, executor.ErrBuildLeftInvalidIndex, "users_2026"), drops: 1,
@@ -317,7 +317,9 @@ func TestBuildPartitionedIndexDropsTheLeftoverAPartitionDataFaultLeft(t *testing
 // what it made before it returns, so the engine runs no drop of its own and
 // words pg-sprite's report: every index gone, or the indexes that remain
 // named for the operator to drop, since a partition created later inherits
-// what remains on the parent as a valid unique index.
+// what remains on the parent as a valid unique index. The failure names the
+// index the schema file declares and the partition whose rows to correct,
+// not the name the build gave that partition's index.
 func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
 	fault := &executor.InvalidIndexError{Schema: "public", Index: "users_email_key_p123", Table: "users_2026",
 		Build: &pgconn.PgError{Code: "23505"}, Cleanup: executor.ErrBuildLeftInvalidIndex}
@@ -328,7 +330,7 @@ func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
 		"every index removed": {
 			unwind: &executor.PartitionedIndexUnwindError{Fault: fault,
 				Removed: []string{`"public"."users_email_key"`, `"public"."users_email_key_p123"`}},
-			detail: `index "public"."users_email_key_p123" ("users_2026") was not built: rows duplicate its key (23505), ` +
+			detail: `index "public"."users_email_key" on partition "users_2026" was not built: rows duplicate its key (23505), ` +
 				`and the build removed every index it had made, so no partition created later inherits it; correct the rows, then re-run`,
 		},
 		"the parent's index remains": {
@@ -336,7 +338,7 @@ func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
 				Removed:   []string{`"public"."users_email_key_p123"`},
 				Remaining: []string{`"public"."users_email_key"`},
 				Unwind:    errors.New("lock not granted")},
-			detail: `index "public"."users_email_key_p123" ("users_2026") was not built: rows duplicate its key (23505), ` +
+			detail: `index "public"."users_email_key" on partition "users_2026" was not built: rows duplicate its key (23505), ` +
 				`and indexes it made remain, which a partition created later inherits as a valid unique index; ` +
 				`an operator must drop them, named "public"."users_email_key" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
@@ -346,8 +348,10 @@ func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
 				func() error { return errors.New("no rebuild is expected") }, dropFailed(errors.New("no drop is expected")))
 			scriptPartitionedIndex(t, func(context.Context) error { return tc.unwind })
 
+			change := partitionedIndexChange(time.Hour)
+			change.sql = "CREATE UNIQUE INDEX users_email_key ON public.users (email)"
 			err := buildPartitionedIndex(t.Context(), dbconn.Config{}, nil, preflight.PreflightedTable{},
-				partitionedIndexChange(time.Hour), newTestTracker(t), slog.New(slog.DiscardHandler))
+				change, newTestTracker(t), slog.New(slog.DiscardHandler))
 
 			require.Error(t, err)
 			assert.Empty(t, calls.drop, "the unwind already removed what it could, so the engine drops nothing again")

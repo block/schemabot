@@ -830,7 +830,7 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := invalidIndexNames(tt.err, tt.withTable, tt.room)
+			got := invalidIndexNames(tt.err, tt.withTable, tableInParens, tt.room)
 
 			assert.Equal(t, tt.want, got)
 			if tt.belowFloor {

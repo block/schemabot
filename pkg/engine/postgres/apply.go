@@ -1155,8 +1155,25 @@ func tooManyColumnsDetail(err error, table string) (string, bool) {
 // path composes them through invalidIndexDetail.
 func invalidIndexAdvice(invalidErr *executor.InvalidIndexError, cleanup *ownLeftoverCleanupError, stepClause string) (cause, remedy string) {
 	w := invalidIndexWordingFor(invalidErr, cleanup)
-	names := invalidIndexNames(invalidErr, w.namesTable, w.namesRoom(stepClause))
+	shown, around := invalidErr, tableInParens
+	if cleanup.partitionIndexGone() {
+		declared := *invalidErr
+		declared.Index = cleanup.declaredIndex
+		shown, around = &declared, tableAsPartition
+	}
+	names := invalidIndexNames(shown, w.namesTable, around, w.namesRoom(stepClause))
 	return w.causeBefore + names + w.causeAfter, w.lead + w.remedyRest
+}
+
+// partitionIndexGone reports whether the cleanup of a partition's failed
+// build left nothing of the index the build gave that partition: the build
+// unwound what it made, or the engine dropped the leftover or found it gone
+// without stepping over anything it could not drop.
+func (c *ownLeftoverCleanupError) partitionIndexGone() bool {
+	if c == nil || !c.onPartition || c.declaredIndex == "" {
+		return false
+	}
+	return c.unwind != nil || (c.cleaned && len(c.skipped) == 0)
 }
 
 // invalidIndexWording is the operator-facing prose of one invalid-index
@@ -1552,8 +1569,20 @@ func leftoverStillChecks(build error) string {
 // the schema first, each keeping at least its cut mark, so the cause always
 // shows where a name stood. A cut costs the operator little — the server
 // log beside the failure carries the identifiers whole.
-func invalidIndexNames(invalidErr *executor.InvalidIndexError, withTable bool, room int) string {
-	const dot, openParen, closeParen = ".", " (", ")"
+// tableAround is the text either side of the table an index is named with.
+type tableAround struct{ open, close string }
+
+var (
+	// tableInParens follows the index with the table it sits on.
+	tableInParens = tableAround{open: " (", close: ")"}
+	// tableAsPartition names the partition a partitioned index was not
+	// built on.
+	tableAsPartition = tableAround{open: " on partition "}
+)
+
+func invalidIndexNames(invalidErr *executor.InvalidIndexError, withTable bool, around tableAround, room int) string {
+	const dot = "."
+	openParen, closeParen := around.open, around.close
 	schema, index := quoteName(invalidErr.Schema), quoteName(invalidErr.Index)
 	table := ""
 	if withTable {
@@ -3484,7 +3513,8 @@ func cleanupPartitionDataFaultIndex(ctx context.Context, pool *pgxpool.Pool, cha
 				"namespace", change.namespace, "table", change.table, "partition", invalidErr.Table,
 				"removed", strings.Join(unwind.Removed, ", "))
 		}
-		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: invalidErr.Table != "", unwind: unwind}
+		return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: invalidErr.Table != "", unwind: unwind,
+			declaredIndex: declaredIndexName(change, logger)}
 	}
 	if !dataFaultLeftPartitionIndex(invalidErr) {
 		return buildErr
@@ -3560,7 +3590,30 @@ func dropOwnLeftoverIndex(ctx context.Context, pool *pgxpool.Pool, change native
 			"namespace", change.namespace, "table", change.table,
 			"index_schema", invalidErr.Schema, "index", invalidErr.Index, "duration", report.Duration)
 	}
-	return &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, cleaned: true, dropped: report.Dropped, skipped: report.Skipped, onPartition: partition != ""}
+	outcome := &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, cleaned: true, dropped: report.Dropped, skipped: report.Skipped, onPartition: partition != ""}
+	if partition != "" {
+		outcome.declaredIndex = declaredIndexName(change, logger)
+	}
+	return outcome
+}
+
+// declaredIndexName returns the index a partitioned build's statement
+// creates, the name the schema file declares, or "" when the statement
+// cannot be read, in which case the failure names the partition's own index.
+func declaredIndexName(change nativeApply, logger *slog.Logger) string {
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	if err != nil {
+		logger.Warn("PostgreSQL partitioned index failure will name the partition's index, since no statement parser is available",
+			"namespace", change.namespace, "table", change.table, "error", err)
+		return ""
+	}
+	index, _, _, err := parser.CreateIndex(change.sql)
+	if err != nil {
+		logger.Warn("PostgreSQL partitioned index failure will name the partition's index, since the build statement could not be read",
+			"namespace", change.namespace, "table", change.table, "error", err)
+		return ""
+	}
+	return index
 }
 
 // dataFaultLeftOwnIndex reports whether a build failed on the table's rows
@@ -3584,6 +3637,11 @@ type ownLeftoverCleanupError struct {
 	// table, which the detail names because that partition holds the rows
 	// to correct.
 	onPartition bool
+	// declaredIndex is the partitioned index the schema file declares. Once
+	// nothing of the partition's own index remains, the detail names this
+	// index and the partition instead of the name the build gave the
+	// partition, which the operator never wrote.
+	declaredIndex string
 	// recoveryBound is the bound a caller-owned recovery's own deadline
 	// enforced when that deadline ended the rebuild, and zero otherwise; the
 	// verdict carries no statement budget to say so.
