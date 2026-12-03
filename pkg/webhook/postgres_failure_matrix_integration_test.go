@@ -27,7 +27,7 @@ import (
 // acknowledged on the PR is never lost to a pod restart.
 func TestPostgresConfigFixtureQueuedApplySurvivesRestart(t *testing.T) {
 	fixture := loadPostgresConfigFixture(t, "postgres")
-	dsn, db := testutil.StartPostgres(t, fixture.config.Database)
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
 	createFixtureUsersTable(t, db)
 
 	// First instance: accept and durably queue the apply, but never drive it —
@@ -93,7 +93,7 @@ func TestPostgresConfigFixtureConcurrentIndexBuildSurvivesRestart(t *testing.T) 
 	const indexName = "users_email_idx"
 	fixture := loadPostgresConfigFixture(t, "postgres")
 	fixture.schema += "\nCREATE INDEX " + indexName + " ON users (email);\n"
-	dsn, db := testutil.StartPostgres(t, fixture.config.Database)
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email text)")
 	require.NoError(t, err)
 
@@ -198,7 +198,7 @@ func TestPostgresConfigFixtureConcurrentIndexBuildSurvivesRestart(t *testing.T) 
 // completes its native DDL on the target once its lock clears.
 func TestPostgresConfigFixtureStopIsRefusedAndAStoredStopIsDeclined(t *testing.T) {
 	fixture := loadPostgresConfigFixture(t, "postgres")
-	dsn, db := testutil.StartPostgres(t, fixture.config.Database)
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
 	createFixtureUsersTable(t, db)
 
 	svc := setupE2EServiceOpts(t, fixture.config.Database, e2eServiceOpts{
@@ -299,7 +299,7 @@ func TestPostgresConfigFixtureStopIsRefusedAndAStoredStopIsDeclined(t *testing.T
 // drive must not retry.
 func TestPostgresConfigFixtureApplyPrivilegeRefusalIsPermanent(t *testing.T) {
 	fixture := loadPostgresConfigFixture(t, "postgres")
-	dsn, db := testutil.StartPostgres(t, fixture.config.Database)
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
 	createFixtureUsersTable(t, db)
 	// The limited role can plan (CONNECT, USAGE, and CREATE for the diff
 	// planner's scratch schema) and holds inheritable membership in the

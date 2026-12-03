@@ -23,7 +23,7 @@ import (
 // operator or an agent runs it instead of retrying. After the GRANT the same
 // plan succeeds.
 func TestEnginePlanRefusesARoleWithoutCreateOnTheDatabase(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "planning_grants_test")
+	dsn, db := testutil.StartSharedPostgres(t, "planning_grants_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE ROLE lp_engine LOGIN PASSWORD 'lp_engine';
 		GRANT CONNECT ON DATABASE planning_grants_test TO lp_engine;
@@ -87,7 +87,7 @@ func TestEnginePlanRefusesARoleWithoutCreateOnTheDatabase(t *testing.T) {
 // same way. With table_owner set,
 // or for the first table in a schema, the plan carries no such warning.
 func TestEnginePlanWarnsWhenANewTablesOwnerDiffersFromItsNeighbors(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "owner_warning_test")
+	dsn, db := testutil.StartSharedPostgres(t, "owner_warning_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE ROLE app_owner;
 		CREATE ROLE sb_dep LOGIN PASSWORD 'sb_dep';

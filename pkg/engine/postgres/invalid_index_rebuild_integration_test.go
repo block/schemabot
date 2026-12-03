@@ -18,7 +18,7 @@ import (
 // the planned change tells the reviewer that the create rebuilds the invalid
 // entry and that the build fails while names repeat.
 func TestEnginePlanNotesAnInvalidUniqueIndexRebuild(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "invalid_index_rebuild_test")
+	dsn, db := testutil.StartSharedPostgres(t, "invalid_index_rebuild_test")
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TABLE public.events (id bigint PRIMARY KEY, name text NOT NULL);
 		INSERT INTO public.events VALUES (1, 'signup'), (2, 'signup')`)
