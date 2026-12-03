@@ -2077,7 +2077,8 @@ An apply will fail on these statements. Each reason names its fix: make it and p
 Error: apply refused: 1 change the engine refuses to execute (listed above)
 ```
 
-A reason with several independent causes lists each on its own line. With
+A reason with several independent causes lists each on its own line, and a
+cause whose fix takes several steps numbers them beneath it. With
 `-o json` the plan is not rendered, so the error lists every refused table
 with its reason, one per line, under the same count.
 This also applies to a whole rollout, where it is reported before any member

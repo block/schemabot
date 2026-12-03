@@ -818,7 +818,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	catalogOnly := catalogOnlySteps(report)
 	rebuilds := invalidIndexRebuilds(report)
 	for i, statement := range report.Statements {
-		mode, reason := verdicts[i].mode, verdicts[i].reason
+		mode, reason, encoded := verdicts[i].mode, verdicts[i].reason, verdicts[i].encoded
 		rendered := statement.ExecSQL
 		if len(rendered) == 0 {
 			rendered = []string{statement.SQL}
@@ -831,7 +831,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if table == "" {
 				table = report.Table
 			}
-			stepMode, stepReason := mode, reason
+			stepMode, stepReason, stepEncoded := mode, reason, encoded
 			// The apply path derives a privilege tier for every statement it
 			// executes, and that derivation refuses shapes outside the
 			// native-safe set. Run the same authority here, for blocked steps
@@ -848,6 +848,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			case stepMode == "":
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s is a shape SchemaBot's PostgreSQL support does not execute yet; rewriting the change cannot make it eligible", quoteName(table))
+				stepEncoded = false
 			}
 			metadata, unrecordedDrop, err := stepDropMetadata(statement, sql)
 			if err != nil {
@@ -880,14 +881,17 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if unrecordedDrop && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepEncoded = false
 			}
 			if unrecordedAdoption && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepEncoded = false
 			}
 			if unrecordedValidation && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepEncoded = false
 			}
 			// Verdict reasons quote the table name, a planner-sourced
 			// identifier, so the reserved cause separator is neutralized
@@ -908,7 +912,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 				IsUnsafe:      statement.Destructive || len(risks) > 0,
 				UnsafeReason:  unsafeReason,
 				ExecutionMode: stepMode,
-				ModeReason:    engine.SanitizeBlockedCause(stepReason),
+				ModeReason:    stepModeReason(stepReason, stepEncoded),
 				// Only a step that runs is labelled: a blocked one runs
 				// nowhere, so its cost is not the reviewer's question.
 				CatalogOnly: stepMode == "" && catalogOnly[sql],
@@ -926,9 +930,25 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 // unrecognized is set when the verdict is a placeholder for planner
 // vocabulary this build does not map, so the caller can log what moved.
 type stepVerdict struct {
-	mode         string
-	reason       string
+	mode   string
+	reason string
+	// encoded marks a reason built with engine.JoinBlockedCauses and
+	// engine.BlockedCauseWithSteps, which sanitize every part they are
+	// given, so its separators are the causes and steps it was built with.
+	encoded      bool
 	unrecognized *unrecognizedPlannerVocabulary
+}
+
+// stepModeReason is a step's reason as its TableChange carries it. A reason
+// composed as prose quotes planner-sourced identifiers, so its reserved
+// separators are neutralized and it stays the one cause it was written as;
+// an encoded one already had each part sanitized and keeps its causes and
+// steps.
+func stepModeReason(reason string, encoded bool) string {
+	if encoded {
+		return reason
+	}
+	return engine.SanitizeBlockedCause(reason)
 }
 
 // unrecognizedPlannerVocabulary names a planner value outside the set this
@@ -1653,7 +1673,8 @@ func blockChangesAtTier(changes []engine.TableChange, tiers []preflight.Tier, ti
 func appendBlockedCauseAtTier(changes []engine.TableChange, tiers []preflight.Tier, tier preflight.Tier, reason string) {
 	for i := range changes {
 		if changes[i].ExecutionMode == engine.ExecutionModeBlocked && tiers[i] == tier && !strings.Contains(changes[i].ModeReason, reason) {
-			changes[i].ModeReason += clauseSeparator + reason
+			causes := append(engine.BlockedCauses(changes[i].ModeReason), engine.SanitizeBlockedCause(reason))
+			changes[i].ModeReason = engine.JoinBlockedCauses(causes)
 		}
 	}
 }
@@ -1775,7 +1796,9 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		}
 		reason, unknown, ok := operationRefusalReason(statement.Decisions, table)
 		if ok {
-			return blocked(reason)
+			refusal := blocked(reason)
+			refusal.encoded = true
+			return refusal
 		}
 		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written", quoteName(table)))
 		// An absent cause is a refusal from outside the create path and an

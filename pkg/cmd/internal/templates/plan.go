@@ -774,8 +774,10 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 // own. Shards names the shards it is refused on, empty for a change planned
 // once for its namespace, and TotalShards is how many shards the plan covers.
 type BlockedChange struct {
-	Table  string
-	Causes []string
+	Table string
+	// Causes is each independent reason the engine refuses the change for,
+	// with the steps of its fix when the engine gave them as steps.
+	Causes []engine.BlockedCause
 	// Steps is how many of the table's statements the reason refuses. Zero
 	// reads as one.
 	Steps       int
@@ -788,15 +790,9 @@ type BlockedChange struct {
 func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 	var notices []BlockedChange
 	for _, bc := range result.BlockedChanges() {
-		var causes []string
-		for _, cause := range engine.BlockedCauses(bc.Reason) {
-			if cause = presentation.InlineBlockedCause(cause); cause != "" {
-				causes = append(causes, cause)
-			}
-		}
 		notices = append(notices, BlockedChange{
 			Table:       bc.Table,
-			Causes:      causes,
+			Causes:      presentation.InlineBlockedCauses(bc.Reason),
 			Steps:       bc.Steps,
 			Shards:      bc.Shards,
 			TotalShards: bc.TotalShards,
@@ -837,9 +833,9 @@ func BlockedChangeCount(changes []BlockedChange) string {
 	return fmt.Sprintf("%d changes", n)
 }
 
-// BlockedChangeLines lists changes one line per table, "- <table>: <cause>",
+// BlockedChangeLines lists changes one bullet per table, "- <table>: <cause>",
 // with each further cause on its own indented line, since each needs its
-// own fix.
+// own fix. A cause's steps are numbered beneath the line that names it.
 func BlockedChangeLines(changes []BlockedChange) []string {
 	var lines []string
 	for _, c := range changes {
@@ -848,10 +844,21 @@ func BlockedChangeLines(changes []BlockedChange) []string {
 			lines = append(lines, "- "+table)
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0]))
+		lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0].Headline))
+		lines = append(lines, blockedStepLines("    ", c.Causes[0].Steps)...)
 		for _, cause := range c.Causes[1:] {
-			lines = append(lines, "  - "+cause)
+			lines = append(lines, "  - "+cause.Headline)
+			lines = append(lines, blockedStepLines("      ", cause.Steps)...)
 		}
+	}
+	return lines
+}
+
+// blockedStepLines numbers a cause's steps under the line that names it.
+func blockedStepLines(indent string, steps []string) []string {
+	lines := make([]string, 0, len(steps))
+	for i, step := range steps {
+		lines = append(lines, fmt.Sprintf("%s%d. %s", indent, i+1, step))
 	}
 	return lines
 }

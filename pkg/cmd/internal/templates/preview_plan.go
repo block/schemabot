@@ -133,6 +133,34 @@ func previewPostgresBlockedPlanOutput() {
 	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
 }
 
+// previewPostgresBlockedByViewPlanOutput is a PostgreSQL plan the engine
+// refuses because a view reads the column it retypes. The refusal names the
+// view, then lists the steps to take outside SchemaBot in order.
+func previewPostgresBlockedByViewPlanOutput() {
+	WritePlanHeader(PlanHeaderData{
+		Engine:      "postgres",
+		Database:    "testapp",
+		SchemaName:  "testapp",
+		Environment: "staging",
+	})
+
+	changes := []DDLChange{
+		{ChangeType: "ALTER", TableName: "orders", DDL: `ALTER TABLE "public"."orders" ALTER COLUMN "total" TYPE numeric(12,2)`},
+	}
+	WriteSQLChanges(changes, schema.DialectPostgres)
+	reason := engine.BlockedCauseWithSteps(`statement for table "orders" is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:`, []string{
+		"Drop the view.",
+		"Change the column.",
+		"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
+		"Commit, then plan again. The table's reads and writes wait until the commit, through the table's rewrite.",
+	})
+	WritePlanSummary(changes)
+	plan := &apitypes.PlanResponse{Database: "testapp", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
+		{TableName: "orders", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason},
+	}}}}
+	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+}
+
 func previewPlanNoChangesOutput() {
 	WritePlanHeader(PlanHeaderData{
 		Database:    "testapp",
