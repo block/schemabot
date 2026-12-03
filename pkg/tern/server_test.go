@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -223,6 +224,35 @@ func TestServerPullSchemaMapsKnownErrorsToStatusCode(t *testing.T) {
 			assert.Equal(t, tc.want, status.Code(err))
 		})
 	}
+}
+
+// endsWithContextClient fails a pull the way the Go MySQL driver does once its
+// context ends mid-read: with an error that does not wrap the context's own.
+type endsWithContextClient struct {
+	Client
+}
+
+func (endsWithContextClient) PullSchema(ctx context.Context, _ *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
+	<-ctx.Done()
+	return nil, errors.New("load live schema: invalid connection")
+}
+
+// A pull that ends because its caller hung up or ran out of budget is answered
+// with the context's own status, not Internal: the read did not fail, it was
+// stopped, and an Internal answer would count every abandoned namespace read as
+// a data-plane failure.
+func TestServerPullSchemaAnswersAnEndedContextWithItsOwnStatus(t *testing.T) {
+	server := NewServer(endsWithContextClient{}, slog.Default())
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := server.PullSchema(cancelled, &ternv1.PullSchemaRequest{Database: "orders"})
+	assert.Equal(t, codes.Canceled, status.Code(err))
+
+	expired, stop := context.WithTimeout(t.Context(), time.Millisecond)
+	defer stop()
+	_, err = server.PullSchema(expired, &ternv1.PullSchemaRequest{Database: "orders"})
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
 }
 
 // A plan the engine refuses is the schema files' to fix, so the server answers

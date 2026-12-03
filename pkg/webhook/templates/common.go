@@ -245,9 +245,9 @@ func writeVSchemaDiffFence(sb *strings.Builder, diff string, budget int) {
 // sanitizeCommentError makes an untrusted engine or task error safe to render
 // in a public PR comment: it normalizes line endings, strips control and
 // format characters (including bidi overrides usable for visual spoofing),
-// drops gRPC status prefixes, redacts connection details that leak
-// credentials, identifiers, or internal infrastructure, trims surrounding
-// whitespace, and clamps the length by rune count. The raw error remains
+// drops gRPC status prefixes, redacts the row values it quotes and connection
+// details that leak credentials, identifiers, or internal infrastructure, trims
+// surrounding whitespace, and clamps the length by rune count. The raw error remains
 // available server-side in the apply logs, so nothing is lost for triage.
 func sanitizeCommentError(msg string) string {
 	return presentation.RedactError(msg, maxCommentErrorLen)
@@ -279,7 +279,7 @@ const maxCellErrorLen = 255
 func sanitizeCellError(msg string) string {
 	msg = strings.ReplaceAll(presentation.InlineError(msg), "|", "/")
 	if runes := []rune(msg); len(runes) > maxCellErrorLen {
-		msg = string(runes[:maxCellErrorLen-1]) + "…"
+		msg = presentation.TrimPartialRedactionMarker(string(runes[:maxCellErrorLen-1])) + "…"
 	}
 	return msg
 }

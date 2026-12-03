@@ -62,10 +62,10 @@ SchemaBot already builds around that contract:
   partition is declared through its parent.
 
 The PostgreSQL guide documents the same current boundary. Its
-[Partitioned tables](postgresql.md#partitioned-tables) section records that a
+[Partitioned tables](../postgresql.md#partitioned-tables) section records that a
 parent-level build is refused today with pg-sprite's typed
 `capability-boundary` refusal, a class that names a planned capability rather
-than a permanent rule. Its [Index builds](postgresql.md#index-builds) section
+than a permanent rule. Its [Index builds](../postgresql.md#index-builds) section
 records that an ordinary concurrent build uses
 `postgres.concurrent_index_max_duration`, progress comes from pg-sprite's
 tracker, and a later drive recovers proven abandoned debris.

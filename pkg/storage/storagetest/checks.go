@@ -516,6 +516,63 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "success", stored.Conclusion)
 	})
 
+	// The held-only write lands while the apply holds its row in progress and
+	// changes nothing once the row is settled: a plan that already replaced
+	// the apply's result keeps it, as does the apply's own completed write.
+	t.Run("MarkActionRequiredForHeldApplyGuards", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		lock := CreateLock(t, store, "held_action_guard_db", storage.DatabaseTypeMySQL)
+		rollback := CreateApplyWithStateAndEnv(t, store, lock, "held-action-rollback", 714, state.Apply.Completed, "staging")
+		settled := &storage.Check{
+			Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "def",
+			Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+			Status: "completed", Conclusion: "success",
+		}
+		require.NoError(t, store.Checks().Upsert(ctx, settled))
+
+		demand := *settled
+		demand.HeadSHA = "abc"
+		demand.HasChanges = true
+		demand.Conclusion = "action_required"
+		demand.BlockingReason = "rollback_completed"
+
+		updated, err := store.Checks().MarkActionRequiredForHeldApply(ctx, &demand, rollback)
+		require.NoError(t, err)
+		assert.False(t, updated, "a settled row must keep the plan that settled it")
+		stored, err := store.Checks().Get(ctx, lock.Repository, lock.PullRequest, "staging", lock.DatabaseType, lock.DatabaseName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "success", stored.Conclusion)
+		assert.Equal(t, "def", stored.HeadSHA)
+		assert.Empty(t, stored.BlockingReason)
+
+		// A completed row the apply still owns is settled too.
+		ownedCompleted := *settled
+		ownedCompleted.ApplyID = rollback.ID
+		require.NoError(t, store.Checks().Upsert(ctx, &ownedCompleted))
+		updated, err = store.Checks().MarkActionRequiredForHeldApply(ctx, &demand, rollback)
+		require.NoError(t, err)
+		assert.False(t, updated, "a completed row the apply owns is already settled")
+
+		held := *settled
+		held.ApplyID = rollback.ID
+		held.Status = "in_progress"
+		held.Conclusion = ""
+		require.NoError(t, store.Checks().Upsert(ctx, &held))
+		updated, err = store.Checks().MarkActionRequiredForHeldApply(ctx, &demand, rollback)
+		require.NoError(t, err)
+		assert.True(t, updated, "the row the apply holds in progress takes its result")
+		stored, err = store.Checks().Get(ctx, lock.Repository, lock.PullRequest, "staging", lock.DatabaseType, lock.DatabaseName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "completed", stored.Status)
+		assert.Equal(t, "action_required", stored.Conclusion)
+		assert.Equal(t, "rollback_completed", stored.BlockingReason)
+		assert.Zero(t, stored.ApplyID, "the write releases ownership like MarkActionRequiredForApply")
+	})
+
 	// A completed task under the cancelled apply is durable evidence that the
 	// target may have changed, so the ownership-releasing write must fail closed.
 	t.Run("MarkActionRequiredSkipsCancelledApplyWithCompletedTask", func(t *testing.T) {

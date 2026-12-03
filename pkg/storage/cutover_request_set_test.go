@@ -86,3 +86,41 @@ func TestSettledByControlCommand(t *testing.T) {
 		})
 	}
 }
+
+// TestJoinedByControlCommand pins which commands that join a pending request
+// are recorded on it: a command when the request carries none, or a later
+// command from the same origin. The command it already carries, an earlier
+// one, one from another origin, or an id without an order leaves the recorded
+// command in place, and a settled request is never joined.
+func TestJoinedByControlCommand(t *testing.T) {
+	request := func(t *testing.T, status ControlRequestStatus, recorded string) *ApplyControlRequest {
+		t.Helper()
+		metadata, err := WithControlCommandID(nil, recorded)
+		require.NoError(t, err)
+		return &ApplyControlRequest{ID: 9, Operation: ControlOperationRevert, Status: status, Metadata: metadata}
+	}
+
+	tests := []struct {
+		name     string
+		status   ControlRequestStatus
+		recorded string
+		sent     string
+		want     bool
+	}{
+		{name: "a request that carries no command", status: ControlRequestPending, recorded: "", sent: "9.2", want: true},
+		{name: "a later command from the same origin", status: ControlRequestPending, recorded: "9.1", sent: "9.2", want: true},
+		{name: "the same command", status: ControlRequestPending, recorded: "9.1", sent: "9.1", want: false},
+		{name: "an earlier command", status: ControlRequestPending, recorded: "9.2", sent: "9.1", want: false},
+		{name: "another origin", status: ControlRequestPending, recorded: "9.1", sent: "8.5", want: false},
+		{name: "an unordered id", status: ControlRequestPending, recorded: "cmd-a", sent: "cmd-b", want: false},
+		{name: "no command sent", status: ControlRequestPending, recorded: "9.1", sent: "", want: false},
+		{name: "a settled request", status: ControlRequestFailed, recorded: "9.1", sent: "9.2", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := request(t, tc.status, tc.recorded).JoinedByControlCommand(tc.sent)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
