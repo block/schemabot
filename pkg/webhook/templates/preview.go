@@ -191,7 +191,7 @@ func PreviewCommentPlanSetNotNull() string {
 			Keyspace:    "app",
 			Statements:  []string{add, validate, setNotNull, drop},
 			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
-			Notes:       map[string][]string{validate: {"Scans the table once to check its existing rows; reads and writes continue, and the table is not rewritten."}},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }

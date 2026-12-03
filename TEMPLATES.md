@@ -700,7 +700,7 @@ ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;
 ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;
 ```
 
-ℹ️ Scans the table once to check its existing rows; reads and writes continue, and the table is not rewritten.
+ℹ️ Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.
 
 📋 **Plan**: **1** table to alter
 
@@ -7445,7 +7445,8 @@ schemabot apply -e staging
 **`orders`**: ❌ Failed (before row copy started)
 
 ```sql
-ALTER TABLE `orders` MODIFY COLUMN `status` enum('NEW','PENDING','SHIPPED','DELIVERED') NOT NULL;
+ALTER TABLE `orders`
+    MODIFY COLUMN `status` enum('NEW','PENDING','SHIPPED','DELIVERED') NOT NULL;
 ```
 > ❌ Last error: preflight enumReorder check failed: reordering existing ENUM values on column `status` is unsafe: retained values must keep their relative order and new values must be appended at the end
 

@@ -494,6 +494,10 @@ func TestMemberPlanChanges_CarriesNamespaceStatements(t *testing.T) {
 			"ALTER TABLE users ADD COLUMN email VARCHAR(255)",
 			"ALTER TABLE orders ADD COLUMN total BIGINT",
 		},
+		Tables: map[string]string{
+			"ALTER TABLE users ADD COLUMN email VARCHAR(255)": "users",
+			"ALTER TABLE orders ADD COLUMN total BIGINT":      "orders",
+		},
 	}}, changes)
 }
 

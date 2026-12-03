@@ -256,7 +256,7 @@ The plan comment and `schemabot plan` mark a change made only of these with
 A change SchemaBot runs in several steps, such as a `NOT NULL` or a foreign
 key added through a validation, shows as one SQL block holding every step in
 the order the apply runs them. The line beneath it names the step that does
-the work on the rows: `VALIDATE CONSTRAINT` scans the table once while reads
+the work on the rows: `VALIDATE CONSTRAINT` scans the table while reads
 and writes continue, and `CREATE INDEX CONCURRENTLY` builds while they
 continue. Neither rewrites the table, so the change is not labelled
 catalog-only.

@@ -64,7 +64,7 @@ func TestChangeCalloutsLabelAndNoteAChangeOnce(t *testing.T) {
 	assert.Equal(t, []string{glyph.Info + " Changes the catalog only; no table rewrite."},
 		ChangeCallouts([]ChangeStep{{CatalogOnly: true}, {CatalogOnly: true}}))
 
-	scan := "Scans the table once to check its existing rows."
+	scan := "Scans the table to check its existing rows."
 	assert.Equal(t, []string{glyph.Info + " " + scan}, ChangeCallouts([]ChangeStep{
 		{CatalogOnly: true},
 		{Notes: []string{scan}},

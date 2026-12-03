@@ -2105,7 +2105,7 @@ does not show. They are display-only. Each note is one callout beneath the
 statement: `schemabot plan` and the PR comment print its first line on an ℹ️
 line, and each later line, after a line feed, as a bullet beneath it.
 PostgreSQL notes the step that does a change's work on the table's rows: a
-`VALIDATE CONSTRAINT`, which scans the table once while reads and writes
+`VALIDATE CONSTRAINT`, which scans the table while reads and writes
 continue, and a `CREATE INDEX CONCURRENTLY`, which builds while they
 continue. It adds another when a schema file declares an index whose live
 copy a failed concurrent build left invalid. The plan creates the index

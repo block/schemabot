@@ -7,7 +7,7 @@ import "fmt"
 // what it does to the table. The other steps of such a change touch only the
 // catalog, and the plan labels them so; these name the one that does not.
 const (
-	validationStepNote  = "Scans the table once to check its existing rows; reads and writes continue, and the table is not rewritten."
+	validationStepNote  = "Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."
 	concurrentIndexNote = "Builds the index while reads and writes continue; the table is not rewritten."
 )
 

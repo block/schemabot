@@ -785,6 +785,10 @@ type KeyspaceChangeData struct {
 	// Notes names, by statement, the facts the engine reported about running
 	// it that the SQL does not show, each written as a comment above its SQL.
 	Notes map[string][]string
+	// Tables names, by statement, the table the engine planned it under. A
+	// statement the dialect's parser names no table for, such as a DROP INDEX,
+	// still groups with the other steps of its table's change.
+	Tables map[string]string
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -2395,7 +2399,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, ks.Notes, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.Tables, ks.CatalogOnly, ks.Notes, dialect, budget)
 			}
 		}
 	}
@@ -2693,7 +2697,7 @@ func formatTableSize(ts TableSizeData) string {
 // nor a valid create set is still rendered as written, and the reason is
 // logged for triage.
 func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema.Dialect, budget *ddlBlockBudget) {
-	writeSQLFencedBlocks(sb, formatDDLBlocks(planChangeStatements(statements, dialect), dialect), budget)
+	writeSQLFencedBlocks(sb, formatDDLBlocks(planChangeStatements(statements, nil, dialect), dialect), budget)
 	sb.WriteString("\n")
 }
 
@@ -2701,8 +2705,8 @@ func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema
 // each change's callouts (presentation.ChangeCallouts) as text beneath its
 // block. They stay outside the SQL, so the block holds only what the apply
 // runs (UX-10).
-func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
-	changes := planChangeStatements(statements, dialect)
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables map[string]string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
+	changes := planChangeStatements(statements, tables, dialect)
 	callouts := make([]string, len(changes))
 	for i, change := range changes {
 		steps := make([]presentation.ChangeStep, len(change))
@@ -2719,9 +2723,10 @@ func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalog
 
 // planChangeStatements splits a plan's statements into its changes: each run
 // of consecutive statements on one table is one change, and every other
-// statement is a change of its own. A statement the dialect's parser cannot
-// classify, such as a create set, names no table, so it stands alone.
-func planChangeStatements(statements []string, dialect schema.Dialect) [][]string {
+// statement is a change of its own. A statement's table is the one the engine
+// planned it under (tables), or else the one the dialect's parser reads from
+// it. A statement with neither, such as a create set, stands alone.
+func planChangeStatements(statements []string, tables map[string]string, dialect schema.Dialect) [][]string {
 	parser, parserErr := ddl.ParserForDialect(dialect)
 	if parserErr != nil {
 		slog.Warn("DDL blocks cannot group statements by table; each statement will be rendered in a block of its own",
@@ -2730,8 +2735,8 @@ func planChangeStatements(statements []string, dialect schema.Dialect) [][]strin
 	changes := make([][]string, 0, len(statements))
 	previous := ""
 	for _, stmt := range statements {
-		table := ""
-		if parserErr == nil {
+		table := tables[stmt]
+		if table == "" && parserErr == nil {
 			if _, name, err := parser.Classify(stmt); err == nil {
 				table = name
 			}

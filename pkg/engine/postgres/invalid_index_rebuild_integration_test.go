@@ -44,6 +44,7 @@ CREATE UNIQUE INDEX events_name_key ON events (name);`,
 	change := result.Changes[0].TableChanges[0]
 	assert.Contains(t, change.DDL, "CREATE UNIQUE INDEX CONCURRENTLY events_name_key")
 	assert.Equal(t, []string{
+		concurrentIndexNote,
 		"Rebuilds invalid index `public.events_name_key`:\n" +
 			"Once no build is running on it, the apply drops the invalid copy and builds it again.\n" +
 			"The build fails while rows repeat its key (`name`).",

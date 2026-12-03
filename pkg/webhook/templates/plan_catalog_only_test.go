@@ -56,6 +56,55 @@ func TestRenderPlanComment_ShowsAMultiStepChangeAsOneBlock(t *testing.T) {
 		"ALTER TABLE app.orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check;\n"+
 		"ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;\n"+
 		"ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;\n"+
-		"```\n\n"+glyph.Info+" Scans the table once to check its existing rows; reads and writes continue, and the table is not rewritten.\n")
+		"```\n\n"+glyph.Info+" Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.\n")
 	assert.NotContains(t, out, "Changes the catalog only")
+}
+
+// An index swap PostgreSQL runs as a concurrent build, a drop and a rename
+// renders as one block. The parser names no table for the drop or the rename,
+// so the block groups them by the table the engine planned them under, as
+// `schemabot plan` does.
+func TestRenderPlanComment_GroupsAnIndexSwapByItsPlannedTable(t *testing.T) {
+	build := "CREATE UNIQUE INDEX CONCURRENTLY orders_email_key_new ON public.orders USING btree (lower(email))"
+	drop := "DROP INDEX CONCURRENTLY public.orders_email_key"
+	rename := "ALTER INDEX public.orders_email_key_new RENAME TO orders_email_key"
+	other := "ALTER TABLE public.items ADD COLUMN note text"
+	out := RenderPlanComment(PlanCommentData{
+		Database:     "shop",
+		Environment:  "staging",
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "public",
+			Statements: []string{build, drop, rename, other},
+			Tables:     map[string]string{build: "orders", drop: "orders", rename: "orders", other: "items"},
+		}},
+	})
+
+	assert.Equal(t, 2, strings.Count(out, "```sql"), out)
+	assert.Contains(t, out, "```sql\n"+
+		"CREATE UNIQUE INDEX CONCURRENTLY orders_email_key_new ON public.orders USING btree (lower(email));\n"+
+		"DROP INDEX CONCURRENTLY public.orders_email_key;\n"+
+		"ALTER INDEX public.orders_email_key_new RENAME TO orders_email_key;\n"+
+		"```\n", out)
+}
+
+// A step of a PostgreSQL apply keeps a row of its own with its status, and a
+// long one-clause ALTER TABLE in that row wraps beneath its table name as it
+// does in the plan comment, so the block's copy button does not cover it.
+func TestRenderApplyStatusComment_WrapsALongStepBeneathItsTable(t *testing.T) {
+	out := RenderApplyStatusComment(ApplyStatusCommentData{
+		ApplyID:  "apply-wrap",
+		Database: "shop",
+		Engine:   "postgres",
+		State:    "running",
+		Tables: []TableProgressData{{
+			TableName: "orders",
+			Status:    "pending",
+			DDL:       "ALTER TABLE app.orders ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID",
+		}},
+	})
+	assert.Contains(t, out, "```sql\n"+
+		"ALTER TABLE app.orders\n"+
+		"    ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;\n"+
+		"```", out)
 }
