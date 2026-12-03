@@ -13,6 +13,7 @@ make build                # Build binary → bin/schemabot
 make test                 # Run ALL tests (unit + integration + e2e)
 make test-unit            # Unit tests only (fast, no containers)
 make test-consumer-module # Consumer-module startup tests (fast, no containers)
+make test-binary-module   # Tests for the installed binary's module, cmd/schemabot (fast, no containers)
 make test-integration     # Integration tests (testcontainers)
 make test-e2e             # E2E tests (docker-compose: local + gRPC)
 make test-e2e-local       # E2E local tests only
@@ -32,16 +33,17 @@ make lint                 # golangci-lint via Docker
 
 ## Test Architecture
 
-Four test layers, each with its own make target:
+Five test layers, each with its own make target:
 
 - **Unit** (`make test-unit`, `./...` plus the Python tests under `scripts/`) — No containers, no network. Fast. Tests individual functions and packages with `-race`, and the shell scripts the test targets run.
 - **Consumer module** (`make test-consumer-module`, `e2e/consumermodule/`) — No containers, no network, no build tags. A nested Go module that embeds schemabot the way a host binary does, pinning newer dependency versions than this repo to prove the public startup surface tolerates version skew. Runs in the Unit Tests CI job. Module-boundary tests belong here.
+- **Binary module** (`make test-binary-module`, `cmd/schemabot/`) — No containers, no network. The nested Go module that builds the `schemabot` binary people install: the CLI from `pkg/cmd/cli` plus the webhook tunnel, whose dependencies and newer Go stay out of the main module. golangci-lint cannot type-check it, so the target runs `go vet` and the pre-commit hook runs gofmt and `go vet` on it. Runs in the Unit Tests CI job.
 - **Integration** (`make test-integration`, `-tags=integration ./...`) — A mix of Docker containers (MySQL via testcontainers) and in-process server/gRPC components. Tests cross-package interactions without requiring a full deployment. Lives in `pkg/` and `integration/`.
 - **E2E** (`make test-e2e`, `-tags=e2e ./e2e/...`) — Full docker-compose stack. All components (SchemaBot server, MySQL instances) are real containers — nothing is in-process or mocked. Tests the CLI against a running system. Lives in `e2e/local/` and `e2e/grpc/`.
 
 Integration tests are the workhorse — most test coverage lives here since they're cheaper to run than full e2e. E2E tests are more expensive (docker-compose setup/teardown) but essential for validating the CLI against a real running system. Robust automated tests across all layers are the only safe way to evolve SchemaBot.
 
-CI mirrors local dev — every CI test job runs make targets, not bespoke commands. The Unit Tests job runs `make test-unit` followed by `make test-consumer-module`; the other jobs each run their single corresponding target. The two sharded jobs are the exception. The Integration job splits the packages across parallel runners and leaves out the LocalScale packages that have their own job; the LocalScale job splits its tests across shards and runs each through `scripts/ci/run-localscale-shard.sh`. Both give Go a timeout below the job's so a hung test panics with a goroutine dump naming the culprit. The LocalScale job additionally streams per-test output, so a shard killed before Go's timeout still shows which tests had started; keep anything that buffers to EOF, such as `tail`, out of that pipeline. `make test-integration` and `make test-localscale` each run everything in one pass on the make target's own timeout, so a CI-only timeout will not necessarily reproduce locally.
+CI mirrors local dev — every CI test job runs make targets, not bespoke commands. The Unit Tests job runs `make test-unit` followed by `make test-consumer-module` and `make test-binary-module`; the other jobs each run their single corresponding target. The two sharded jobs are the exception. The Integration job splits the packages across parallel runners and leaves out the LocalScale packages that have their own job; the LocalScale job splits its tests across shards and runs each through `scripts/ci/run-localscale-shard.sh`. Both give Go a timeout below the job's so a hung test panics with a goroutine dump naming the culprit. The LocalScale job additionally streams per-test output, so a shard killed before Go's timeout still shows which tests had started; keep anything that buffers to EOF, such as `tail`, out of that pipeline. `make test-integration` and `make test-localscale` each run everything in one pass on the make target's own timeout, so a CI-only timeout will not necessarily reproduce locally.
 
 ## Git
 
