@@ -199,7 +199,7 @@ The `private-key` and `webhook-secret` fields support secret references — the 
 | File | `"file:/run/secrets/github-key.pem"` |
 | AWS Secrets Manager | `"secretsmanager:my-app/github#private-key"` |
 
-For AWS, [deploy/aws/](../deploy/aws/) creates the App with `schemabot github create-app` and passes its credentials to the server through Secrets Manager.
+On AWS, the [Terraform module](../terraform/aws/) takes the App's credentials as its `github_app` input and passes them to the server through Secrets Manager.
 
 ## 5. Start SchemaBot
 
@@ -372,7 +372,7 @@ GitHub needs to reach SchemaBot's `POST /webhook` endpoint over the public inter
 https://your-schemabot-host/webhook
 ```
 
-See [deploy/aws/](../deploy/aws/) for a complete example on ECS Express Mode.
+The [Terraform module](../terraform/aws/) runs SchemaBot on ECS Express Mode with a public HTTPS URL.
 
 If SchemaBot runs on Kubernetes, pods aren't publicly accessible by default. You'll need an ingress path — for example, an API Gateway or reverse proxy in front of an internal load balancer, or an ingress controller like nginx or Traefik with a route to `/webhook`.
 

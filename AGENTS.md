@@ -320,12 +320,15 @@ When the upstream fix is right but cannot wait for a release, land the smallest 
 ## AWS Infrastructure
 
 - **Always deploy from the worktree you're working in.** The `deploy/aws-multi-env/` deploy script uses `git rev-parse --show-toplevel` to resolve paths, so it builds whatever code is in your current working tree. Verify with `pwd` and `git branch --show-current` before deploying.
-- **Always commit before deploying.** The `deploy/aws-multi-env/` Docker image is tagged by commit SHA — uncommitted changes are easy to lose and make it unclear what was deployed.
-- **Never run `terraform destroy` directly.** Use the layout's `scripts/destroy.sh`, which requires explicit confirmation.
+- **Always commit before deploying.** The Docker image is tagged by commit SHA — uncommitted changes are easy to lose and make it unclear what was deployed.
+- **Never run `terraform destroy` directly.** Use `deploy/aws-multi-env/scripts/destroy.sh` which requires explicit confirmation.
 - **Always get user approval** before destroying AWS infrastructure, even when asked to "clean up" or "start fresh".
-- Use the canonical scripts for all AWS operations. Two deployment layouts exist:
-  - `deploy/aws/` is the single-environment try-it box on ECS Express Mode, running the released image. `scripts/bootstrap.sh --type mysql|postgres [-y]` creates or updates it, `scripts/logs.sh` shows its logs, and `scripts/destroy.sh` tears it down (always interactive).
-  - `deploy/aws-multi-env/` runs separate staging and production instances. `scripts/bootstrap.sh [-y]` creates or updates all infrastructure, `scripts/deploy.sh [--skip-build]` builds and deploys a new image, `scripts/destroy.sh` tears it down (always interactive), and `scripts/bootstrap-planetscale.sh` bootstraps the PlanetScale database.
+- Use the canonical scripts for all `deploy/aws-multi-env/` operations (separate staging and production instances):
+  - `scripts/bootstrap.sh [-y]` — create/update all infrastructure
+  - `scripts/deploy.sh [--skip-build]` — build and deploy new image
+  - `scripts/destroy.sh` — tear down all infrastructure (always interactive)
+  - `scripts/bootstrap-planetscale.sh` — bootstrap PlanetScale database
+- `terraform/aws/` is a Terraform module that users call from their own Terraform, pinned to a release tag. Every change keeps `terraform test` passing (it runs against mocked AWS in CI) and keeps the README's inputs table in step with `variables.tf`. Inputs are part of its public interface: rename or remove one only as a breaking change called out in the PR's upgrade notes.
 
 ## Go Style
 
