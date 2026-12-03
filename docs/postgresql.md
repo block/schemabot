@@ -606,10 +606,11 @@ its fix (see [indexes a pull leaves out](schema-intelligence.md#indexes-a-pull-l
 Declaring it in the file builds it again through the recovery above.
 
 A plan never builds or drops an invalid index that no schema file declares.
-It warns about each one instead, even when it has no changes to run. The
-warning says whether writes still update the index, as they do for the old
-copy a cancelled `REINDEX CONCURRENTLY` leaves behind, and ends with how to
-keep it or drop it. An index pg-sprite set aside after an abandoned build is
+It warns about each one on a table a schema file declares instead, even when
+it has no changes to run. The warning says whether writes still update the
+index and ends with how to keep it or drop it. A copy a `REINDEX CONCURRENTLY`
+left beside a valid index (`<index>_ccnew` or `<index>_ccold`) is offered only
+as one to drop, or, while the reindex runs, as one it removes itself. An index pg-sprite set aside after an abandoned build is
 not listed, because pg-sprite drops it itself.
 
 ### Partitioned index builds

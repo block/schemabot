@@ -1094,9 +1094,9 @@ func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
 			Table:      "orders",
 			LinterName: presentation.LinterInvalidIndexUndeclared,
 			Message: "Invalid index `public.orders_status_idx_ccold` is not in any schema file, so this plan leaves it in place. " +
-				"Its concurrent build did not finish, but every write to the table still updates it. No query uses it. " +
-				"To keep it, declare it in the table's schema file and the apply builds it again. " +
-				"Otherwise drop it with DROP INDEX CONCURRENTLY public.orders_status_idx_ccold.",
+				"It is a copy a cancelled REINDEX CONCURRENTLY of `public.orders_status_idx` left behind. " +
+				"Every write to the table still updates it. " +
+				"It only duplicates that index, so drop it with DROP INDEX CONCURRENTLY public.orders_status_idx_ccold.",
 		}},
 	})
 }
