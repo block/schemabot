@@ -34,8 +34,8 @@ func TestBlockedChangeLinesNumberTheSteps(t *testing.T) {
 }
 
 // The CLI names the one refused statement of a table whose other statements
-// the engine does not refuse, on one bounded line, and says the others apply
-// once it is out of the plan, as the PR comment does.
+// the engine does not refuse, on one bounded line, and says the others are not
+// refused, as the PR comment does.
 func TestBlockedChangeLinesNameTheOneRefusedStatement(t *testing.T) {
 	plan := &apitypes.PlanResponse{Database: "testapp", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
 		{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN extra hstore"},
@@ -43,7 +43,7 @@ func TestBlockedChangeLinesNameTheOneRefusedStatement(t *testing.T) {
 	}}}}
 	assert.Equal(t, []string{
 		"- posts (ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()): the change needs a full copy of the table",
-		"  - The other statement on posts is not refused: it applies once this one is out of the plan.",
+		"  - The other statement on posts is not refused.",
 	}, BlockedChangeLines(BlockedChangeNotices(plan)))
 }
 

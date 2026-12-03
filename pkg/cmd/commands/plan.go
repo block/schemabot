@@ -913,7 +913,7 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 	// the same DDL but are refused differently render apart.
 	var blocked []string
 	for _, bc := range result.BlockedChanges() {
-		blocked = append(blocked, fmt.Sprintf("%s:%s:%d:%s:%s:%d:%t", bc.Table, bc.Reason, bc.Steps, strings.Join(bc.Shards, ","), strings.Join(bc.Statements, ";"), bc.Unrefused, bc.LoneRefusal))
+		blocked = append(blocked, fmt.Sprintf("%s:%s:%d:%s:%s:%d", bc.Table, bc.Reason, bc.Steps, strings.Join(bc.Shards, ","), strings.Join(bc.Statements, ";"), bc.Unrefused))
 	}
 	var lint []string
 	for _, violation := range result.LintNonErrors() {

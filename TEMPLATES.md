@@ -1187,7 +1187,7 @@ CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
 - `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
-  - The other 2 statements on `posts` are not refused: they apply once this one is out of the plan.
+  - The other 2 statements on `posts` are not refused.
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 

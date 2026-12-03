@@ -6,6 +6,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -183,14 +184,37 @@ func TestRenderMultiEnvPlanComment_BlockedPerEnvironment(t *testing.T) {
 }
 
 // A table that plans several statements, of which one is refused, names the
-// refused statement beside the table and says the others apply once it is
-// out of the plan, so the reader neither hunts for it nor takes the whole
-// table for refused.
+// refused statement beside the table and says the others are not refused, so
+// the reader neither hunts for it nor takes the whole table for refused.
 func TestRenderPlanCommentNamesTheOneRefusedStatement(t *testing.T) {
 	rendered := PreviewCommentPlanBlockedOneOfSeveral()
 	assert.Contains(t, rendered, "⛔ **Cannot apply**: 1 change the engine refuses to execute\n"+
 		"- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table")
-	assert.Contains(t, rendered, "\n  - The other 2 statements on `posts` are not refused: they apply once this one is out of the plan.\n")
+	assert.Contains(t, rendered, "\n  - The other 2 statements on `posts` are not refused.\n")
+	assert.NotContains(t, rendered, "apply once", "the plan's other refusals and unsafe changes still decide whether anything applies")
+}
+
+// A plan that refuses one of three statements on `posts` and the only
+// statement on `users` says only that the other two `posts` statements are not
+// refused. It promises nothing about them applying, since `users` still blocks
+// the apply, and the remedy tells the reader to fix each refusal and plan
+// again.
+func TestBlockedChangeOthersUnrefusedPromisesNoApplyWhileAnotherTableIsBlocked(t *testing.T) {
+	refused := previewBlockedChange("posts", "the change needs a full copy of the table")
+	refused.DDL = "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
+	users := previewBlockedChange("users", "retyping the key rewrites the table")
+	users.DDL = "ALTER TABLE public.users ALTER COLUMN id TYPE bigint"
+	others := []*apitypes.TableChangeResponse{
+		{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN extra hstore"},
+		{TableName: "posts", DDL: "CREATE INDEX posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)"},
+	}
+	var sb strings.Builder
+	writeBlockedChanges(&sb, previewBlockedChanges(others[0], refused, others[1], users))
+	assert.Equal(t, "⛔ **Cannot apply**: 2 changes the engine refuses to execute\n"+
+		"- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table\n"+
+		"  - The other 2 statements on `posts` are not refused.\n"+
+		"- `users`: retyping the key rewrites the table\n\n"+
+		presentation.BlockedChangesRemedy+"\n\n", sb.String())
 }
 
 // A table whose only statement is refused keeps the plain table label. Two

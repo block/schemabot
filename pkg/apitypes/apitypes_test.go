@@ -883,9 +883,8 @@ func TestPlanResponse_BlockedChangesDropTableLeadIn(t *testing.T) {
 
 // A table that plans more than one statement names every statement its
 // reasons refuse, each change listing its own, and its last change says how
-// many of the table's statements no engine refuses. The others apply once a
-// lone refusal is out of the plan; with more refused, they only are not
-// refused. A table whose only statement is refused names none.
+// many of the table's statements no engine refuses. A table whose only
+// statement is refused names none.
 func TestPlanResponse_BlockedChangesNameEveryRefusedStatement(t *testing.T) {
 	refused := &TableChangeResponse{TableName: "posts", DDL: "ALTER TABLE posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()", ExecutionMode: "blocked", ModeReason: "full copy"}
 	plan := func(changes ...*TableChangeResponse) *PlanResponse {
@@ -898,7 +897,6 @@ func TestPlanResponse_BlockedChangesNameEveryRefusedStatement(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, []string{refused.DDL}, got[0].Statements)
 	assert.Equal(t, 2, got[0].Unrefused, "only the refused table's own statements count")
-	assert.True(t, got[0].LoneRefusal)
 
 	got = plan(refused).BlockedChanges()
 	require.Len(t, got, 1)
@@ -913,7 +911,6 @@ func TestPlanResponse_BlockedChangesNameEveryRefusedStatement(t *testing.T) {
 	assert.Equal(t, 2, got[0].Steps)
 	assert.Equal(t, []string{refused.DDL, twice.DDL}, got[0].Statements)
 	assert.Equal(t, 1, got[0].Unrefused)
-	assert.False(t, got[0].LoneRefusal, "taking one out leaves the table refused")
 
 	got = plan(refused, &twice).BlockedChanges()
 	require.Len(t, got, 1)
@@ -930,7 +927,6 @@ func TestPlanResponse_BlockedChangesNameEveryRefusedStatement(t *testing.T) {
 	assert.Zero(t, got[0].Unrefused)
 	assert.Equal(t, []string{another.DDL}, got[1].Statements)
 	assert.Equal(t, 1, got[1].Unrefused)
-	assert.False(t, got[1].LoneRefusal)
 
 	// A statement the namespace accepts but one shard refuses is named too.
 	sharded := plan(refused, other("ALTER TABLE posts ADD COLUMN extra hstore"))

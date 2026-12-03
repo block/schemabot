@@ -783,11 +783,10 @@ type BlockedChange struct {
 	Steps       int
 	Shards      []string
 	TotalShards int
-	// Statements, Unrefused and LoneRefusal name which of the table's
-	// statements are refused (apitypes.BlockedChange.Statements).
-	Statements  []string
-	Unrefused   int
-	LoneRefusal bool
+	// Statements and Unrefused name which of the table's statements are
+	// refused (apitypes.BlockedChange.Statements).
+	Statements []string
+	Unrefused  int
 }
 
 // BlockedChangeNotices is the plan's blocked changes, each with its engine's
@@ -803,7 +802,6 @@ func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 			TotalShards: bc.TotalShards,
 			Statements:  bc.Statements,
 			Unrefused:   bc.Unrefused,
-			LoneRefusal: bc.LoneRefusal,
 		})
 	}
 	return notices
@@ -869,7 +867,7 @@ func BlockedChangeLines(changes []BlockedChange) []string {
 			}
 		}
 		if c.Unrefused > 0 {
-			lines = append(lines, "  - "+presentation.BlockedChangeOthersUnrefused(c.Table, c.Unrefused, c.LoneRefusal))
+			lines = append(lines, "  - "+presentation.BlockedChangeOthersUnrefused(c.Table, c.Unrefused))
 		}
 	}
 	return lines

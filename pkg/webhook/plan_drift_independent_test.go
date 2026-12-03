@@ -577,7 +577,7 @@ func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *t
 					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0", "ALTER TABLE public.events VALIDATE CONSTRAINT c1"}},
 				{Namespace: "archive", Table: "archive.audit", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
 				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-002"}, TotalTargets: 2,
-					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0"}, Unrefused: 1, LoneRefusal: true},
+					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0"}, Unrefused: 1},
 			},
 		},
 	} {
@@ -666,5 +666,4 @@ func TestMemberBlockedChangesNameTheOneRefusedStatement(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, []string{refused}, got[0].Statements)
 	assert.Equal(t, 1, got[0].Unrefused)
-	assert.True(t, got[0].LoneRefusal)
 }

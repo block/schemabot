@@ -1681,11 +1681,8 @@ type BlockedChange struct {
 	Statements []string
 	// Unrefused is how many of the table's statements no engine refuses, set
 	// on the last of the table's changes when the table's statements are
-	// named. LoneRefusal reports that the table has exactly one refused
-	// statement, so the others apply once it is out of the plan; with more,
-	// taking one out still leaves the table refused.
-	Unrefused   int
-	LoneRefusal bool
+	// named.
+	Unrefused int
 }
 
 // BlockedChanges returns the plan's changes that carry the blocked verdict, in
@@ -1863,7 +1860,6 @@ func (g *blockedChangeGroups) list() []BlockedChange {
 			change.Statements = slices.Clone(g.statements[bc])
 			if bc == last[key] {
 				change.Unrefused = unrefused
-				change.LoneRefusal = refused[key] == 1
 			}
 		}
 		if len(namespaces) > 1 && change.Namespace != "" {

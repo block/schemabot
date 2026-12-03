@@ -27,19 +27,13 @@ const BlockedChangesFix = "Each reason names its fix: make it and plan again, or
 
 // BlockedChangeOthersUnrefused follows the refused statements of table whose
 // other n planned statements no engine refuses, so the reader does not take
-// the whole table for refused. lone reports that one statement is refused,
-// so the others apply once it is out of the plan; with more refused, taking
-// one out still leaves the table refused, and the line says only that the
-// others are not. table is formatted for the surface.
-func BlockedChangeOthersUnrefused(table string, n int, lone bool) string {
-	switch {
-	case n == 1 && lone:
-		return fmt.Sprintf("The other statement on %s is not refused: it applies once this one is out of the plan.", table)
-	case lone:
-		return fmt.Sprintf("The other %d statements on %s are not refused: they apply once this one is out of the plan.", n, table)
-	case n == 1:
+// the whole table for refused. It promises nothing about them applying: an
+// apply still needs every refusal in the plan fixed and any unsafe change
+// confirmed, which the remedy after the list and the plan's other sections
+// say. table is formatted for the surface.
+func BlockedChangeOthersUnrefused(table string, n int) string {
+	if n == 1 {
 		return fmt.Sprintf("The other statement on %s is not refused.", table)
-	default:
-		return fmt.Sprintf("The other %d statements on %s are not refused.", n, table)
 	}
+	return fmt.Sprintf("The other %d statements on %s are not refused.", n, table)
 }

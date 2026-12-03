@@ -139,12 +139,11 @@ type BlockedChangeData struct {
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
 	// Statements are the refused statements of a table that plans more than
-	// one, Unrefused how many of the table's statements no engine refuses,
-	// and LoneRefusal whether one statement is refused, so the item names
-	// which statements are refused (apitypes.BlockedChange.Statements).
-	Statements  []string
-	Unrefused   int
-	LoneRefusal bool
+	// one, and Unrefused how many of the table's statements no engine
+	// refuses, so the item names which statements are refused
+	// (apitypes.BlockedChange.Statements).
+	Statements []string
+	Unrefused  int
 }
 
 // DirectChangeData is a planned change the database's direct execution policy
@@ -173,11 +172,10 @@ type DirectChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
-	// Statements, Unrefused and LoneRefusal mirror BlockedChangeData's, so
-	// the two disclosures keep one shape. A direct change leaves them empty.
-	Statements  []string
-	Unrefused   int
-	LoneRefusal bool
+	// Statements and Unrefused mirror BlockedChangeData's, so the two
+	// disclosures keep one shape. A direct change leaves them empty.
+	Statements []string
+	Unrefused  int
 }
 
 // AttributedChangeData is a table carrying a planned destructive change that
@@ -3717,7 +3715,6 @@ func BlockedChangesData(plan *apitypes.PlanResponse) []BlockedChangeData {
 			TotalShards: bc.TotalShards,
 			Statements:  bc.Statements,
 			Unrefused:   bc.Unrefused,
-			LoneRefusal: bc.LoneRefusal,
 		})
 	}
 	return out
@@ -3843,7 +3840,7 @@ func writeBlockedChangeItem(sb *strings.Builder, c BlockedChangeData, label stri
 		}
 	}
 	if c.Unrefused > 0 {
-		fmt.Fprintf(sb, "  - %s\n", presentation.BlockedChangeOthersUnrefused(inlineCode(c.Table), c.Unrefused, c.LoneRefusal))
+		fmt.Fprintf(sb, "  - %s\n", presentation.BlockedChangeOthersUnrefused(inlineCode(c.Table), c.Unrefused))
 	}
 }
 
