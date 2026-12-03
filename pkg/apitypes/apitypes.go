@@ -1828,13 +1828,15 @@ func (g *blockedChangeGroups) list() []BlockedChange {
 		return nil
 	}
 	namespaces := make(map[string]bool)
+	groupsPerTable := make(map[[2]string]int)
 	for _, bc := range g.order {
 		namespaces[bc.Namespace] = true
+		groupsPerTable[[2]string{bc.Namespace, bc.Table}]++
 	}
 	out := make([]BlockedChange, 0, len(g.order))
 	for _, bc := range g.order {
 		change := *bc
-		if statement, others, ok := g.refusedAmongOthers(bc); ok {
+		if statement, others, ok := g.refusedAmongOthers(bc, groupsPerTable[[2]string{bc.Namespace, bc.Table}]); ok {
 			change.Statement, change.Unrefused = statement, others
 		}
 		if len(namespaces) > 1 && change.Namespace != "" {
@@ -1846,13 +1848,16 @@ func (g *blockedChangeGroups) list() []BlockedChange {
 }
 
 // refusedAmongOthers returns the one statement a group refuses and how many
-// statements of the same table no engine refuses, when there are any. A
-// group refused on shards, or refusing several statements, names none: its
-// table's statements differ per shard, or the step count already says how
-// many of them the reason covers.
-func (g *blockedChangeGroups) refusedAmongOthers(bc *BlockedChange) (string, int, bool) {
+// statements of the same table no engine refuses, when there are any and the
+// statement is the table's only refusal, so the others apply once it is out
+// of the plan. tableGroups is how many groups list the table. A table refused
+// for another reason or on a shard too, a group refused on shards, and a group
+// refusing several statements name none: taking one statement out would leave
+// the table refused, its statements differ per shard, or the step count
+// already says how many of them the reason covers.
+func (g *blockedChangeGroups) refusedAmongOthers(bc *BlockedChange, tableGroups int) (string, int, bool) {
 	statements := g.statements[bc]
-	if len(bc.Shards) > 0 || len(statements) != 1 || statements[0] == "" {
+	if tableGroups != 1 || len(bc.Shards) > 0 || len(statements) != 1 || statements[0] == "" {
 		return "", 0, false
 	}
 	others := g.unrefused[[2]string{bc.Namespace, bc.Table}]

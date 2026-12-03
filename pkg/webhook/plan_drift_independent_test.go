@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/glyph"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
+	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -572,7 +573,8 @@ func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *t
 			wantBlocked: []templates.BlockedChangeData{
 				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
 				{Namespace: "archive", Table: "archive.audit", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
-				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-002"}, TotalTargets: 2},
+				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-002"}, TotalTargets: 2,
+					Statement: "ALTER TABLE public.events VALIDATE CONSTRAINT c0", Unrefused: 1},
 			},
 		},
 	} {
@@ -643,4 +645,22 @@ func TestReviewDriftComment_UnmatchedDropTablesOnlyWhenNoTargetHasTheTable(t *te
 			assert.Equal(t, tc.wantLine, strings.Count(out, line), out)
 		})
 	}
+}
+
+// A member target that refuses one statement among others on a table names
+// that statement in its disclosure, as the primary plan's comment does, so
+// targets that refuse different statements are told apart.
+func TestMemberBlockedChangesNameTheOneRefusedStatement(t *testing.T) {
+	refused := "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
+	cs := tern.ChangeSet{Changes: []*ternv1.SchemaChange{{Namespace: "public", TableChanges: []*ternv1.TableChange{
+		{TableName: "posts", Namespace: "public", Ddl: "ALTER TABLE public.posts ADD COLUMN extra hstore", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER},
+		{TableName: "posts", Namespace: "public", Ddl: refused, ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "the change needs a full copy of the table"},
+	}}}}
+
+	got := memberBlockedChanges(cs)
+
+	require.Len(t, got, 1)
+	assert.Equal(t, refused, got[0].Statement)
+	assert.Equal(t, 1, got[0].Unrefused)
 }

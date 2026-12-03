@@ -421,6 +421,7 @@ func memberBlockedChanges(cs tern.ChangeSet) []templates.BlockedChangeData {
 			out = append(out, &apitypes.TableChangeResponse{
 				TableName:     tc.GetTableName(),
 				Namespace:     tc.GetNamespace(),
+				DDL:           tc.GetDdl(),
 				ExecutionMode: tc.GetExecutionMode(),
 				ModeReason:    tc.GetModeReason(),
 			})

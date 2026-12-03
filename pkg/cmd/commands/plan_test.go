@@ -234,6 +234,19 @@ func TestPlanFingerprint_RefusalSetsPlansApart(t *testing.T) {
 
 	assert.NotEqual(t, staging, production, "a refusal on one environment only sets the plans apart")
 	assert.NotEqual(t, production, otherReason, "refusals for different reasons set the plans apart")
+
+	// Two environments that plan the same statements but refuse a different
+	// one on the same table, for the same reason, name different statements.
+	kind := &apitypes.TableChangeResponse{DDL: "ALTER TABLE events ADD COLUMN kind text", ChangeType: "ALTER", TableName: "events"}
+	note := &apitypes.TableChangeResponse{DDL: "ALTER TABLE events ADD COLUMN note text", ChangeType: "ALTER", TableName: "events"}
+	refuse := func(tc *apitypes.TableChangeResponse) *apitypes.TableChangeResponse {
+		blocked := *tc
+		blocked.ExecutionMode, blocked.ModeReason = "blocked", "the change needs a full copy of the table"
+		return &blocked
+	}
+	refusesKind := planFingerprint(planWithTables(refuse(kind), note))
+	refusesNote := planFingerprint(planWithTables(kind, refuse(note)))
+	assert.NotEqual(t, refusesKind, refusesNote, "refusing different statements sets the plans apart")
 }
 
 // Each environment proves a change catalog-only against its own catalog, and

@@ -909,4 +909,27 @@ func TestPlanResponse_BlockedChangesNameTheOneRefusedStatement(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, 2, got[0].Steps)
 	assert.Empty(t, got[0].Statement)
+
+	// A table refused for a second reason stays refused once either statement
+	// is out of the plan, so neither is named.
+	another := *refused
+	another.DDL, another.ModeReason = "ALTER TABLE posts ALTER COLUMN id TYPE bigint", "retype"
+	got = plan(refused, &another, other("ALTER TABLE posts ADD COLUMN extra hstore")).BlockedChanges()
+	require.Len(t, got, 2)
+	for _, bc := range got {
+		assert.Empty(t, bc.Statement, "the table is refused for another reason too")
+		assert.Zero(t, bc.Unrefused)
+	}
+
+	// A statement the namespace accepts but one shard refuses leaves the table
+	// refused too, so the namespace's refusal names no statement.
+	sharded := plan(refused, other("ALTER TABLE posts ADD COLUMN extra hstore"))
+	sharded.Shards = []*ShardPlanResponse{{Namespace: "public", Shard: "-80", Changes: []*TableChangeResponse{
+		{TableName: "posts", DDL: "ALTER TABLE posts ADD COLUMN extra hstore", ExecutionMode: "blocked", ModeReason: "shard refuses"},
+	}}}
+	got = sharded.BlockedChanges()
+	require.Len(t, got, 2)
+	for _, bc := range got {
+		assert.Empty(t, bc.Statement, "the table is refused on a shard too")
+	}
 }
