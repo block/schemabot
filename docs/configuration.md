@@ -45,7 +45,14 @@
 
 For guided local setup, start with [the initialization wizard](init.md).
 
-SchemaBot loads config from the `SCHEMABOT_CONFIG_FILE` environment variable.
+SchemaBot loads its config from one of two environment variables. Set exactly one; with both, the server refuses to start.
+
+| Variable | Holds | Use it when |
+|---|---|---|
+| `SCHEMABOT_CONFIG_FILE` | The path of a YAML file | You can mount or ship a file: a VM, Docker with a volume, Kubernetes with a ConfigMap |
+| `SCHEMABOT_CONFIG` | The YAML itself | The host sets environment variables but can't mount a file, such as AWS ECS Express Mode, Fly.io or Cloud Run |
+
+Either way the config goes through the same strict parse and validation. Keep secrets out of it: use `env:`, `file:` or `secretsmanager:` references, so the config can be stored and shown without exposing credentials. On AWS ECS, store the YAML in a Secrets Manager secret and inject it into `SCHEMABOT_CONFIG` with the container's `secrets` setting: the task definition then holds only the secret's ARN, which keeps it well under ECS's 64 KiB task definition limit. Values are read once at startup, so restart the service after changing the config.
 
 ## Local Mode
 

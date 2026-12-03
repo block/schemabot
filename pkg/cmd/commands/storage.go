@@ -58,11 +58,11 @@ func (c *StorageCmd) UsesAPI(subcommand string) bool {
 // rerunning it is safe.
 //
 // The storage DSN comes from --dsn directly, or from the server config
-// (--config, falling back to $SCHEMABOT_CONFIG_FILE) whose storage dialect
+// (--config, falling back to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE) whose storage dialect
 // must be postgres.
 type ResyncIdentitySequencesCmd struct {
 	DSN    string `help:"PostgreSQL DSN of the storage database to resync; bypasses the server config"`
-	Config string `help:"Server config file to resolve the storage DSN from; defaults to $SCHEMABOT_CONFIG_FILE when neither flag is set"`
+	Config string `help:"Server config file to resolve the storage DSN from; defaults to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE when neither flag is set"`
 }
 
 // storagePingTimeout bounds the connection check so an unreachable storage
@@ -122,11 +122,11 @@ func (cmd *ResyncIdentitySequencesCmd) Run(ctx context.Context, g *Globals) erro
 // prompts for confirmation unless --auto-approve is set.
 //
 // The storage DSN comes from --dsn directly, or from the server config
-// (--config, falling back to $SCHEMABOT_CONFIG_FILE) whose storage dialect
+// (--config, falling back to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE) whose storage dialect
 // must be postgres.
 type CanonicalizeIdentityKeysCmd struct {
 	DSN         string `help:"PostgreSQL DSN of the storage database to canonicalize; bypasses the server config"`
-	Config      string `help:"Server config file to resolve the storage DSN from; defaults to $SCHEMABOT_CONFIG_FILE when neither flag is set"`
+	Config      string `help:"Server config file to resolve the storage DSN from; defaults to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE when neither flag is set"`
 	AutoApprove bool   `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
 }
 

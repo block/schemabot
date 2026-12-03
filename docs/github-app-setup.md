@@ -349,7 +349,8 @@ The same edit reconciles drift on any database, not only a new one. See [Reconci
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SCHEMABOT_CONFIG_FILE` | Yes | — | Path to server config YAML |
+| `SCHEMABOT_CONFIG_FILE` | One of these two | — | Path to server config YAML |
+| `SCHEMABOT_CONFIG` | One of these two | — | The server config YAML itself, for hosts that cannot mount a file |
 | `STORAGE_DSN` | No | — | Fallback storage DSN if `storage.dsn` is not set in config |
 | `GITHUB_APP_ID` | No | — | Fallback if `github.app-id` is not set in config |
 | `PORT` | No | `8080` | HTTP server port |

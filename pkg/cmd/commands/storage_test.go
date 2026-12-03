@@ -75,6 +75,25 @@ storage:
 	assert.Contains(t, source, "$SCHEMABOT_CONFIG_FILE")
 }
 
+// The storage maintenance commands read the same config the server does, so a
+// host that hands the server its config in SCHEMABOT_CONFIG can run them with
+// no file. The source they report never echoes the inline YAML.
+func TestResolveStorageDSN_ConfigFromInlineEnv(t *testing.T) {
+	t.Setenv("SCHEMABOT_CONFIG_FILE", "")
+	config, err := os.ReadFile(writeStorageTestConfig(t, `
+storage:
+  dialect: postgres
+  dsn: postgres://schemabot:hunter2-distinctive@storage-host:5432/schemabot
+`))
+	require.NoError(t, err)
+	t.Setenv("SCHEMABOT_CONFIG", string(config))
+	dsn, source, err := resolveStorageDSN("", "", "the identity sequence resync")
+	require.NoError(t, err)
+	assert.Equal(t, "postgres://schemabot:hunter2-distinctive@storage-host:5432/schemabot", dsn)
+	assert.Contains(t, source, "$SCHEMABOT_CONFIG")
+	assert.NotContains(t, source, "hunter2-distinctive")
+}
+
 func TestResolveStorageDSN_RejectsNonPostgresStorageDialect(t *testing.T) {
 	path := writeStorageTestConfig(t, `
 storage:

@@ -87,8 +87,8 @@ func (f *storageSchemaTargetFlags) target() (*storageTarget, error) {
 // as "no DSN" would send the command through the API instead and report a
 // different database than the operator addressed (AZ-5).
 //
-// Only a flag routes, never the environment. $SCHEMABOT_CONFIG_FILE is the
-// fallback --config source for the storage maintenance commands, which are
+// Only a flag routes, never the environment. $SCHEMABOT_CONFIG and
+// $SCHEMABOT_CONFIG_FILE are the fallback --config source for the storage maintenance commands, which are
 // direct-only and have no other path to take; on these two it is never read,
 // because a direct connection is already chosen by then or not at all. An
 // operator who runs these with no target flags asked for the server's storage,
