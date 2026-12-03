@@ -375,6 +375,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			return nil, err
 		}
 		schemaChange := engine.SchemaChange{Namespace: namespace}
+		invalidIndexes := &namespaceInvalidIndexes{pool: pool, namespace: namespace}
 		files := sortedKeys(ns.Files)
 		desiredTables := make(map[string]bool, len(files))
 		// declaredReferrers names, per table, the declared tables whose
@@ -609,6 +610,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"value", vocabulary.value)
 			}
 			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
+			invalidWarnings, err := invalidIndexUndeclaredWarnings(ctx, req.Database, invalidIndexes, report, table)
+			if err != nil {
+				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, invalidWarnings...)
 			changes, createRole, err := blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
 			if err != nil {
 				return nil, fmt.Errorf("verify privileges for table %q in namespace %q: %w", table, namespace, err)

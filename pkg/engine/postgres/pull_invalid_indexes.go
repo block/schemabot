@@ -166,16 +166,29 @@ func leftOutIndexReason(namespace string, ix schemadiff.InvalidIndex) string {
 	if ix.BuilderPID != 0 {
 		return fmt.Sprintf("invalid while a concurrent build is still running on it (backend %d). Wait for the build to finish, then pull again.", ix.BuilderPID)
 	}
-	name := qualifiedName(namespace, ix.Name)
 	var b strings.Builder
 	if ix.Unique {
 		b.WriteString("invalid, a unique index whose concurrent build did not finish.")
 		if ix.Ready {
 			b.WriteString(" It still rejects writes that repeat its key.")
 		}
-		b.WriteString(" To keep it, resolve the rows with duplicate keys, then ")
 	} else {
-		b.WriteString("invalid, a concurrent build that did not finish. To keep it, ")
+		b.WriteString("invalid, a concurrent build that did not finish.")
+	}
+	b.WriteString(" ")
+	b.WriteString(invalidIndexFix(namespace, ix))
+	return b.String()
+}
+
+// invalidIndexFix says how to keep or drop an invalid index no build is
+// running on, for a pull that left it out and a plan that leaves it in
+// place.
+func invalidIndexFix(namespace string, ix schemadiff.InvalidIndex) string {
+	name := qualifiedName(namespace, ix.Name)
+	var b strings.Builder
+	b.WriteString("To keep it, ")
+	if ix.Unique {
+		b.WriteString("resolve the rows with duplicate keys, then ")
 	}
 	if ix.Partition {
 		fmt.Fprintf(&b, "rebuild it with REINDEX INDEX CONCURRENTLY %s", name)

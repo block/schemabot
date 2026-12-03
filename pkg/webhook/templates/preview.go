@@ -1081,6 +1081,26 @@ func PreviewCommentPlanNoChangesEnumLabelKept() string {
 	})
 }
 
+// PreviewCommentPlanNoChangesInvalidIndexUndeclared renders a PostgreSQL plan
+// with nothing to run whose table carries an invalid index no schema file
+// declares: the old copy a cancelled REINDEX CONCURRENTLY left, which every
+// write still updates.
+func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		LintViolations: []LintViolationData{{
+			Table:      "orders",
+			LinterName: invalidIndexUndeclaredLinter,
+			Message: "Invalid index `public.orders_status_idx_ccold` is not in any schema file, so this plan leaves it in place. " +
+				"Its concurrent build did not finish, but every write to the table still updates it. No query uses it. " +
+				"To keep it, declare it in the table's schema file and the apply builds it again. " +
+				"Otherwise drop it with DROP INDEX CONCURRENTLY public.orders_status_idx_ccold.",
+		}},
+	})
+}
+
 // PreviewCommentPlanBaseSchemaChanged renders a plan of a branch that is
 // missing a newer change its base branch made to the environment's schema.
 func PreviewCommentPlanBaseSchemaChanged() string {
