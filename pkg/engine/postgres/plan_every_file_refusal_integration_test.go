@@ -48,7 +48,7 @@ func TestEnginePlanListsEveryFileItRefusesAsWritten(t *testing.T) {
 		files = append(files, problem.File)
 	}
 	assert.Equal(t, []string{"public/accounts.sql", "public/ledgers.sql", "public/notes.sql"}, files, "every refused file is listed, in file order")
-	assert.Equal(t, `Unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.`,
+	assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.`,
 		refusal.Problems[0].Message)
 	assert.Contains(t, refusal.Problems[1].Message, "run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first")
 	assert.Contains(t, refusal.Problems[2].Message, "PostgreSQL rejects this statement: function nosuch279() does not exist")
@@ -56,5 +56,5 @@ func TestEnginePlanListsEveryFileItRefusesAsWritten(t *testing.T) {
 	text := err.Error()
 	assert.NotContains(t, text, "plan PostgreSQL schema in", "the refusal reads in the files' terms, not the planner's wraps")
 	assert.NotContains(t, text, "plan PostgreSQL table")
-	assert.Contains(t, text, "SchemaBot can't plan the schema files. Fix these 3 problems, then plan again:\n- public/accounts.sql: Unsupported schema change: ")
+	assert.Contains(t, text, "SchemaBot can't plan the schema files. Fix these 3 problems, then plan again:\n- public/accounts.sql: unsupported schema change: ")
 }

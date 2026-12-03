@@ -240,18 +240,16 @@ func sentence(text string) string {
 	return text
 }
 
-// rejectedStatementProblem is a statement of the file that the server
-// rejected while the planner built the declared table on its scratch schema:
-// a function, column, type, or role that does not exist, two names that
-// collide once the server truncates them, and the like. The server's message,
-// SQLSTATE, and hint name the fault, so the problem says them as the server
-// does and asks for the edit. The statement is the one that ran, which is the
-// file's statement as the planner wrote it out.
 // unsupportedChangeProblem lists a change the diff does not derive as a
 // problem of the file that asks for it. pg-sprite's refusal names the
-// difference and what to run or declare instead.
+// difference and what to run or declare instead. It follows the file's name
+// mid-sentence, so it keeps pg-sprite's lower case and only gains a period.
 func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedChangeError) engine.PlanProblem {
-	return engine.PlanProblem{File: file, Message: sentence(unsupported.Error())}
+	message := strings.TrimSpace(unsupported.Error())
+	if !strings.HasSuffix(message, ".") {
+		message += "."
+	}
+	return engine.PlanProblem{File: file, Message: message}
 }
 
 // fileProblems collects the table files of one namespace that a planner
@@ -292,6 +290,13 @@ func (f *fileProblems) refusal() error {
 	return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: f.problems, Causes: f.causes}, Problems: f.problems}
 }
 
+// rejectedStatementProblem is a statement of the file that the server
+// rejected while the planner built the declared table on its scratch schema:
+// a function, column, type, or role that does not exist, two names that
+// collide once the server truncates them, and the like. The server's message,
+// SQLSTATE, and hint name the fault, so the problem says them as the server
+// does and asks for the edit. The statement is the one that ran, which is the
+// file's statement as the planner wrote it out.
 func rejectedStatementProblem(file string, rejected *schemadiff.DesiredStatementError) engine.PlanProblem {
 	message := fmt.Sprintf("PostgreSQL rejects this statement: %s (SQLSTATE %s).", rejected.Err.Message, rejected.Err.Code)
 	if rejected.Err.Hint != "" {

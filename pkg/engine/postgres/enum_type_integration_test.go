@@ -502,7 +502,7 @@ func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
 			result, err := planEnumFilesAgainst(t, tt.database, tt.setup, tt.files)
 			require.Error(t, err)
 			assert.Nil(t, result, "a refused types file returns no partial plan")
-			assert.ErrorContains(t, err, "- public/order_status.sql: Unsupported schema change: "+tt.reason)
+			assert.ErrorContains(t, err, "- public/order_status.sql: unsupported schema change: "+tt.reason)
 			assert.NotContains(t, err.Error(), "plan PostgreSQL schema in", "the refusal names the file, not the planner's wraps")
 		})
 	}
