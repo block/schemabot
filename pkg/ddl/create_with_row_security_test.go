@@ -24,7 +24,8 @@ CREATE POLICY "notes_owner" ON "app"."notes" AS PERMISSIVE FOR ALL TO PUBLIC USI
 }
 
 // Any other script is not a create with row security, and the reader says so
-// without an error.
+// without an error. That includes a script whose row security or index
+// targets a table of the same name in another schema, or another table.
 func TestCreatedTableWithRowSecurityRefusesOtherScripts(t *testing.T) {
 	p := postgresStatementParser{}
 	for _, script := range []string{
@@ -33,6 +34,9 @@ func TestCreatedTableWithRowSecurityRefusesOtherScripts(t *testing.T) {
 		"ALTER TABLE \"app\".\"notes\" ENABLE ROW LEVEL SECURITY;\nCREATE POLICY \"p\" ON \"app\".\"notes\" AS PERMISSIVE FOR ALL TO PUBLIC USING (true);",
 		"CREATE TABLE app.notes (id bigint PRIMARY KEY);\nALTER TABLE \"app\".\"other\" ENABLE ROW LEVEL SECURITY;",
 		"CREATE TABLE app.notes (id bigint PRIMARY KEY);\nALTER TABLE app.notes ADD COLUMN body text;",
+		"CREATE TABLE app.notes (id bigint PRIMARY KEY);\nALTER TABLE \"other\".\"notes\" ENABLE ROW LEVEL SECURITY;",
+		"CREATE TABLE app.notes (id bigint PRIMARY KEY);\nCREATE INDEX other_idx ON app.other (id);\nALTER TABLE \"app\".\"notes\" ENABLE ROW LEVEL SECURITY;",
+		"CREATE TABLE app.notes (id bigint PRIMARY KEY);\nCREATE INDEX notes_id_idx ON other.notes (id);\nALTER TABLE \"app\".\"notes\" ENABLE ROW LEVEL SECURITY;",
 	} {
 		_, ok, err := CreatedTableWithRowSecurity(p, script)
 		require.NoError(t, err, script)
