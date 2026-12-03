@@ -167,17 +167,24 @@ func showStoredPlan(endpoint, planID, environment string, outputJSON bool) error
 		return writeJSON(result)
 	}
 
-	fmt.Println(result.PlanID)
-	fmt.Printf("  Database:    %s (%s)\n", result.Database, result.DatabaseType)
-	fmt.Printf("  Environment: %s\n", result.Environment)
+	writeStoredPlanHeader(result)
+	writePlanBody(result.Plan, false)
+	return nil
+}
+
+// writeStoredPlanHeader prints a stored plan's provenance above its body. The
+// server echoes the plan's ID, database and environment back, so control runes
+// are removed from them where they are printed.
+func writeStoredPlanHeader(result *apitypes.StoredPlanResponse) {
+	fmt.Println(ui.TerminalSafeLine(result.PlanID))
+	fmt.Printf("  Database:    %s (%s)\n", ui.TerminalSafeLine(result.Database), ui.TerminalSafeLine(result.DatabaseType))
+	fmt.Printf("  Environment: %s\n", ui.TerminalSafeLine(result.Environment))
 	fmt.Printf("  Source:      %s\n", planSource(&result.PlanSummaryResponse))
 	if result.HeadSHA != "" {
 		fmt.Printf("  Head SHA:    %s\n", ui.TerminalSafeLine(result.HeadSHA))
 	}
 	fmt.Printf("  Created:     %s\n", result.CreatedAt.Format(time.RFC3339))
 	fmt.Println()
-	writePlanBody(result.Plan, false)
-	return nil
 }
 
 // checkStoredPlanEnvironment refuses a stored plan made for an environment

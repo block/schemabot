@@ -10,6 +10,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // DatabasesCmd lists databases configured on the SchemaBot server.
@@ -61,12 +62,14 @@ func writeDatabaseList(w io.Writer, resp *apitypes.DatabaseListResponse, nameFil
 	if _, err := fmt.Fprintln(tw, "DATABASE\tTYPE\tENVIRONMENTS\tDEPLOYMENTS"); err != nil {
 		return err
 	}
+	// The names are the server's, so control runes are removed from each cell,
+	// a tab among them, which would otherwise start a column of its own.
 	for _, database := range resp.Databases {
 		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
-			database.Database,
-			database.Type,
-			databaseEnvironments(database.Environments),
-			databaseDeployments(database.Environments),
+			ui.TerminalSafeLine(database.Database),
+			ui.TerminalSafeLine(database.Type),
+			ui.TerminalSafeLine(databaseEnvironments(database.Environments)),
+			ui.TerminalSafeLine(databaseDeployments(database.Environments)),
 		); err != nil {
 			return err
 		}

@@ -739,7 +739,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 
 	label := strings.ToUpper(operation[:1]) + operation[1:]
 	if applyID != "" {
-		fmt.Printf("\n%s started: %s\n", label, applyID)
+		fmt.Printf("\n%s started: %s\n", label, ui.TerminalSafeLine(applyID))
 	} else {
 		fmt.Printf("\n%s started successfully.\n", label)
 	}
@@ -949,10 +949,11 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 	return options
 }
 
-// printWatchInstructions prints the "To watch and manage" hint.
+// printWatchInstructions prints the "To watch and manage" hint. The apply ID
+// is the one the server answered with, so control runes are removed from it.
 func printWatchInstructions(applyID, database, environment string) {
 	if applyID != "" {
-		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(applyID, environment))
+		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(ui.TerminalSafeLine(applyID), environment))
 	} else {
 		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
 	}
