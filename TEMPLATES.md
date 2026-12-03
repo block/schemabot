@@ -7601,13 +7601,12 @@ schemabot apply -e staging
 
 **Schema `testapp`**
 
-**`orders`**: ❌ Failed (before row copy started)
+**`orders`**: ❌ Failed
 
 ```sql
 ALTER TABLE `orders`
     MODIFY COLUMN `status` enum('NEW','PENDING','SHIPPED','DELIVERED') NOT NULL;
 ```
-> ❌ Last error: preflight enumReorder check failed: reordering existing ENUM values on column `status` is unsafe: retained values must keep their relative order and new values must be appended at the end
 
 **`users`**: 🚫 Cancelled (not started)
 
@@ -9487,7 +9486,7 @@ Single table progress (default):
 
   ── testapp ──
 
-     ~ users: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ users: ❌ Failed
        ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
@@ -10196,7 +10195,7 @@ To resume from where it stopped:
 
   ── myapp_sharded ──
 
-     ~ users: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ users: ❌ Failed
        ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
@@ -12988,7 +12987,7 @@ To stop this schema change:
 ❌ eu-west — failed (orders-eu-west)
   duplicate key name 'idx_orders_source'
 
-     ~ orders: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ orders: ❌ Failed
        ALTER TABLE `orders` ADD INDEX `idx_orders_source`(`source`);
 
 
@@ -13025,7 +13024,7 @@ To retry once the failure above is resolved — a new apply plans again from the
 ❌ us-east — failed (orders-us-east)
   duplicate key name 'idx_orders_source'
 
-     ~ orders: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ orders: ❌ Failed
        ALTER TABLE `orders` ADD INDEX `idx_orders_source`(`source`);
 
 

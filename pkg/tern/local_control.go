@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -2673,7 +2674,7 @@ func firstFailedTaskError(tasks []*storage.Task) string {
 	for _, failedState := range []string{state.Task.Failed, state.Task.FailedRetryable} {
 		for _, task := range tasks {
 			if state.IsState(task.State, failedState) && task.ErrorMessage != "" {
-				return fmt.Sprintf("table %s failed: %s", task.TableName, task.ErrorMessage)
+				return presentation.TableFailedReason(task.TableName, task.ErrorMessage)
 			}
 		}
 	}

@@ -73,6 +73,19 @@ func ProgressBarFailed(percent int) string {
 	return ProgressBar(percent, ColorRed)
 }
 
+// FailedRowCopyBar is the red bar on a failed table's row, or "" when the
+// table failed before copying a row. A bar asserts that row copy happened, so
+// a table a preflight check rejected, or a step that copies no rows, renders
+// its failure without one rather than as a copy that started and stalled. The
+// CLI and the PR comment both draw a failed row from it.
+func FailedRowCopyBar(percentComplete int, rowsCopied int64) string {
+	pct := RowCopyDisplayPercent(percentComplete, rowsCopied)
+	if pct <= 0 {
+		return ""
+	}
+	return ProgressBarFailed(pct)
+}
+
 func progressBarSegments(filledColor string, filled, empty int) string {
 	return strings.Repeat(filledColor, filled) + strings.Repeat(ColorEmpty, empty)
 }
