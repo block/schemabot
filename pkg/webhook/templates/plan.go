@@ -2291,6 +2291,19 @@ func SummarizeChanges(data PlanCommentData) string {
 	return strings.Join(summaries, " · ")
 }
 
+// createdTableWithRowSecurity returns the table a script creates together
+// with its row security, which the plan runs as one change and counts as one
+// table to create, as the CLI does from the engine's change type.
+func createdTableWithRowSecurity(parser ddl.StatementParser, keyspace, stmt string) (string, bool) {
+	table, ok, err := ddl.CreatedTableWithRowSecurity(parser, stmt)
+	if err != nil {
+		slog.Warn("plan summary could not read a script as a table created with row security; it is counted as another statement",
+			"keyspace", keyspace, "error", err)
+		return "", false
+	}
+	return table, ok
+}
+
 // countStatementTypes counts CREATE, ALTER, DROP, and other statements across all
 // keyspaces with each dialect's parser, counting a valid greenfield create set
 // as one create. It walks the statements the comment renders
@@ -2322,6 +2335,10 @@ func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.P
 				if createSetErr != nil {
 					newObjects, newObjectsErr := ddl.ParseNewObjectSet(parser, stmt)
 					if newObjectsErr != nil {
+						if created, ok := createdTableWithRowSecurity(parser, ks.Keyspace, stmt); ok {
+							counts.AddTable(ks.Keyspace, ddl.StatementTypeToOp(ddl.StatementCreateTable), created)
+							continue
+						}
 						slog.Warn("plan summary could not classify a statement or parse it as a supported create set; it is left out of the create/alter/drop counts",
 							"database_type", databaseType, "keyspace", ks.Keyspace,
 							"classify_error", classifyErr, "create_set_error", createSetErr, "new_object_set_error", newObjectsErr)

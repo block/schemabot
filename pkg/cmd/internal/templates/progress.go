@@ -255,8 +255,11 @@ func shardFailureCallout(data ProgressData) string {
 	return ShardFailureCallout(data.State, data.Operations, data.Tables, data.Released)
 }
 
+// writeProgressStep prints the running statement's place in the engine's
+// step sequence, leaving out a sequence of one step as the PR comment does
+// (writeApplyStep).
 func writeProgressStep(data ProgressData) {
-	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 0 {
+	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 1 {
 		return
 	}
 	fmt.Printf("\nstep %d of %d", data.Step, data.StepsTotal)

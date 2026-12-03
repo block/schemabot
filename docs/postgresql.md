@@ -786,8 +786,8 @@ parent.
 A schema file declares the parent only, so a new partitioned table has no
 partitions. It holds no rows itself, so every insert into it fails until a
 partition exists. The plan creates it and warns
-(`partitioned_table_without_partitions`), and every later plan repeats the
-warning while the table still has no partitions. Create its partitions outside
+(`partitioned_table_without_partitions`), and a later plan that changes the
+table repeats the warning while it still has no partitions. Create its partitions outside
 SchemaBot, with `CREATE TABLE ... PARTITION OF`, before the application writes
 to it. The partitions stay out of the schema files, and SchemaBot never plans
 to drop them.

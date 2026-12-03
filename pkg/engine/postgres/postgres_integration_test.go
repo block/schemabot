@@ -1444,7 +1444,7 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 	assert.Equal(t, []string{"audit_log_archive_2019"}, result.ExemptTables[0].Tables)
 	assert.Equal(t, "archive naming", result.ExemptTables[0].Reason)
 
-	const hierarchy = "SchemaBot does not drop a partitioned table or a table in an inheritance hierarchy"
+	const hierarchy = "SchemaBot does not drop table"
 	const cycle = "its foreign keys form a cycle with other tables the plan drops"
 	wants := []struct{ table, blockedBecause string }{
 		{"_settings", ""},
@@ -1478,9 +1478,14 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 			continue
 		}
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode, want.table)
-		assert.Contains(t, change.ModeReason, `table "`+want.table+`" exists on the target but no schema file in namespace "public" declares it`)
 		assert.Contains(t, change.ModeReason, want.blockedBecause)
 		assert.Empty(t, change.Metadata[reviewedTableDropMetadataKey], "a blocked drop records nothing to execute")
+		if want.blockedBecause == hierarchy {
+			assert.True(t, strings.HasPrefix(change.ModeReason, hierarchy+` "`+want.table+`": `), change.ModeReason)
+			assert.NotContains(t, change.ModeReason, "no schema file", "the hierarchy is the reason that decides the drop")
+			continue
+		}
+		assert.Contains(t, change.ModeReason, `table "`+want.table+`" exists on the target but no schema file in namespace "public" declares it`)
 	}
 	assert.NotContains(t, changes[7].Metadata[reviewedTableDropMetadataKey], "referenced by",
 		"regions is dropped after warehouses, so no foreign key references it by then")
