@@ -630,15 +630,20 @@ logs-raw:
 logs-grpc:
 	./scripts/dev-logs.sh --grpc
 
+# The module in cmd/schemabot needs a newer Go than this one. GOTOOLCHAIN=auto
+# lets the go command download it even where the environment pins the local
+# toolchain, as actions/setup-go does in CI.
+BINARY_MODULE_GO := GOTOOLCHAIN=auto go
+
 # Build binaries. bin/schemabot is the binary people install: the CLI with the
 # webhook tunnel built in, from its own module in cmd/schemabot (see the
 # comment in cmd/schemabot/main.go).
 build: ## Build the schemabot binary
-	cd cmd/schemabot && go build -ldflags "$(LDFLAGS)" -o $(CURDIR)/bin/schemabot .
+	cd cmd/schemabot && $(BINARY_MODULE_GO) build -ldflags "$(LDFLAGS)" -o $(CURDIR)/bin/schemabot .
 
 # Install CLI to GOBIN
 install: ## Install schemabot CLI to GOBIN
-	cd cmd/schemabot && go build -ldflags "$(LDFLAGS)" -o $(GOBIN)/schemabot .
+	cd cmd/schemabot && $(BINARY_MODULE_GO) build -ldflags "$(LDFLAGS)" -o $(GOBIN)/schemabot .
 
 # Install CLI to /usr/local/bin (available on PATH)
 cli: build ## Install schemabot CLI to /usr/local/bin
@@ -662,7 +667,7 @@ test-consumer-module: ## Run consumer-module startup tests
 # Test the module that builds the installed schemabot binary (cmd/schemabot).
 # It needs a newer Go than this module, which the go command downloads.
 test-binary-module: ## Run tests for the schemabot binary's module
-	cd cmd/schemabot && go vet ./... && $(GOTEST) -race ./...
+	cd cmd/schemabot && $(BINARY_MODULE_GO) vet ./... && GOTOOLCHAIN=auto $(GOTEST) -race ./...
 
 # Run integration tests (uses testcontainers for MySQL)
 # Note: -race is omitted because Spirit (upstream) has known data races in

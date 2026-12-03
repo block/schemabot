@@ -6,6 +6,7 @@
 package quicktunnel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -32,6 +34,9 @@ const (
 	// connect to Cloudflare's edge.
 	readyTimeout = 60 * time.Second
 	pollInterval = 250 * time.Millisecond
+	// reachableTimeout bounds how long Open waits, once the tunnel is
+	// connected, for its public address to resolve and reach the origin.
+	reachableTimeout = 60 * time.Second
 	// closeTimeout bounds how long Close waits for cloudflared to stop.
 	closeTimeout = 10 * time.Second
 )
@@ -50,9 +55,65 @@ var runCloudflared = func(ctx context.Context, version string, args []string) er
 			CloudflaredVersion: "schemabot-" + version,
 		}, make(chan struct{}))
 	})
-	app := &cli.App{Name: "cloudflared", Commands: cftunnel.Commands()}
-	return app.RunContext(ctx, args)
+	return cloudflaredApp(cftunnel.Commands()).RunContext(ctx, args)
 }
+
+// cloudflaredApp is the CLI app that runs cloudflared's commands inside
+// schemabot. Two things make it safe to embed. Its errors come back from
+// RunContext instead of exiting the process, since urfave/cli exits on an
+// error that carries an exit code unless the app handles it, and an exit here
+// would skip schemabot's graceful shutdown. And no environment variable sets
+// any of its flags: every flag the tunnel needs is passed explicitly, and a
+// variable such as TUNNEL_TOKEN, TUNNEL_BASTION or TUNNEL_HELLO_WORLD in
+// schemabot's environment must not send the tunnel anywhere but the webhook
+// listener.
+func cloudflaredApp(commands []*cli.Command) *cli.App {
+	ignoreEnvironment(commands)
+	return &cli.App{
+		Name:           "cloudflared",
+		Commands:       commands,
+		ExitErrHandler: func(*cli.Context, error) {},
+	}
+}
+
+// ignoreEnvironment removes the environment variables bound to every flag of
+// commands and their subcommands. It changes only these command values, not
+// the process environment.
+func ignoreEnvironment(commands []*cli.Command) {
+	for _, c := range commands {
+		for _, f := range c.Flags {
+			clearEnvVars(reflect.ValueOf(f))
+		}
+		ignoreEnvironment(c.Subcommands)
+	}
+}
+
+// clearEnvVars empties the EnvVars field of a urfave/cli flag, following the
+// embedded flag inside the wrappers cloudflared uses to read flags from a
+// config file.
+func clearEnvVars(v reflect.Value) {
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	if env := v.FieldByName("EnvVars"); env.IsValid() && env.CanSet() && env.Type() == reflect.TypeFor[[]string]() {
+		env.Set(reflect.Zero(env.Type()))
+	}
+	for i := range v.NumField() {
+		if v.Type().Field(i).Anonymous {
+			clearEnvVars(v.Field(i))
+		}
+	}
+}
+
+// publicURL is the address a quick tunnel with this hostname serves. A
+// variable so tests can stand in for Cloudflare's edge.
+var publicURL = func(hostname string) string { return "https://" + hostname }
 
 var (
 	initOnce sync.Once
@@ -94,18 +155,7 @@ func open(ctx context.Context, version, origin string, logger *slog.Logger) (tun
 
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	t := &quickTunnel{cancel: cancel, stopped: make(chan struct{}), done: make(chan error, 1)}
-	args := []string{
-		"cloudflared", "tunnel",
-		"--no-autoupdate",
-		// No config file: a cloudflared config on this machine must not
-		// change where the tunnel sends traffic.
-		"--config", "",
-		"--loglevel", "warn",
-		"--transport-loglevel", "warn",
-		"--grace-period", "1s",
-		"--metrics", metricsAddr,
-		"--url", origin,
-	}
+	args := cloudflaredArgs(metricsAddr, origin)
 	go func() {
 		// Unlock before stopped closes, so a tunnel opened right after Close
 		// returns finds the process free.
@@ -121,13 +171,34 @@ func open(ctx context.Context, version, origin string, logger *slog.Logger) (tun
 		t.done <- err
 	}()
 
-	url, err := waitReady(ctx, t, "http://"+metricsAddr)
+	hostname, err := waitReady(ctx, t, "http://"+metricsAddr)
 	if err != nil {
+		return nil, errors.Join(err, t.Close())
+	}
+	url := publicURL(hostname)
+	if err := waitReachable(ctx, t, url, origin); err != nil {
 		return nil, errors.Join(err, t.Close())
 	}
 	t.url = url
 	logger.Info("Cloudflare quick tunnel connected", "url", url, "origin", origin)
 	return t, nil
+}
+
+// cloudflaredArgs is the quick tunnel command line: a tunnel to origin, with
+// its address and connection state on a metrics server at metricsAddr.
+func cloudflaredArgs(metricsAddr, origin string) []string {
+	return []string{
+		"cloudflared", "tunnel",
+		"--no-autoupdate",
+		// No config file: a cloudflared config on this machine must not
+		// change where the tunnel sends traffic.
+		"--config", "",
+		"--loglevel", "warn",
+		"--transport-loglevel", "warn",
+		"--grace-period", "1s",
+		"--metrics", metricsAddr,
+		"--url", origin,
+	}
 }
 
 type quickTunnel struct {
@@ -151,7 +222,7 @@ func (t *quickTunnel) Close() error {
 }
 
 // waitReady polls cloudflared's metrics server until the quick tunnel has an
-// address and at least one connection to the edge, and returns the address.
+// address and at least one connection to the edge, and returns its hostname.
 func waitReady(ctx context.Context, t *quickTunnel, metricsURL string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
 	defer cancel()
@@ -166,7 +237,7 @@ func waitReady(ctx context.Context, t *quickTunnel, metricsURL string) (string, 
 			var ready bool
 			ready, lastErr = connected(ctx, client, metricsURL)
 			if ready {
-				return "https://" + hostname, nil
+				return hostname, nil
 			}
 		}
 		select {
@@ -180,6 +251,50 @@ func waitReady(ctx context.Context, t *quickTunnel, metricsURL string) (string, 
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+// waitReachable waits until a request through the tunnel's public address
+// gets the answer the origin gives directly. A connection to Cloudflare's edge
+// does not mean the new hostname resolves yet, or that the edge routes it to
+// this origin, and the caller points GitHub at the address as soon as Open
+// returns.
+func waitReachable(ctx context.Context, t *quickTunnel, public, origin string) error {
+	ctx, cancel := context.WithTimeout(ctx, reachableTimeout)
+	defer cancel()
+	client := &http.Client{Timeout: 5 * time.Second}
+	var lastErr error
+	for {
+		lastErr = sameAnswer(ctx, client, public, origin)
+		if lastErr == nil {
+			return nil
+		}
+		select {
+		case err := <-t.done:
+			return fmt.Errorf("cloudflared stopped before %s reached the origin: %w", public, err)
+		case <-ctx.Done():
+			return fmt.Errorf("%s did not reach the origin: %w", public, errors.Join(context.Cause(ctx), lastErr))
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+// sameAnswer returns nil when GET / through the public address answers with
+// the status and body the origin gives directly, and says how it differs
+// otherwise. Cloudflare answers an address it cannot route with an error page
+// of its own, which differs from the origin's answer.
+func sameAnswer(ctx context.Context, client *http.Client, public, origin string) error {
+	want, wantStatus, err := get(ctx, client, origin+"/")
+	if err != nil {
+		return fmt.Errorf("ask the origin directly: %w", err)
+	}
+	got, gotStatus, err := get(ctx, client, public+"/")
+	if err != nil {
+		return err
+	}
+	if gotStatus != wantStatus || !bytes.Equal(got, want) {
+		return fmt.Errorf("%s answered %d, the origin answers %d", public, gotStatus, wantStatus)
+	}
+	return nil
 }
 
 func quickTunnelHostname(ctx context.Context, client *http.Client, metricsURL string) (string, error) {
