@@ -284,14 +284,40 @@ func TestFinishedStatusReadsASummaryWhenTheStatusCommentLags(t *testing.T) {
 }
 
 // renderAlreadyFinished renders SchemaBot's refusal of a cancel for an apply
-// that finished in applyState.
-func renderAlreadyFinished(applyState string) string {
+// that completed.
+func renderAlreadyFinished(string) string {
+	return renderCancelRefused("schema change already completed, so there is nothing to cancel")
+}
+
+// renderCancelRefused renders SchemaBot's refusal of a cancel with detail.
+func renderCancelRefused(detail string) string {
 	return templates.RenderGenericError(templates.SchemaErrorData{
 		CommandName: "cancel",
 		Environment: "development",
 		RequestedBy: "octocat",
-		ErrorDetail: "schema change is already terminal (current state: " + applyState + ")",
+		ErrorDetail: detail,
 	})
+}
+
+// A stop or cancel refused because the apply finished names how it finished,
+// and a release that names only the state is read too, so the check reads
+// either release's reply.
+func TestRefusedAsFinishedReadsAStopOrCancelRefusal(t *testing.T) {
+	cases := map[string]string{
+		"schema change already completed, so there is nothing to cancel":     state.Apply.Completed,
+		"schema change already failed, so there is nothing to stop":          state.Apply.Failed,
+		"schema change was already cancelled, so there is nothing to cancel": state.Apply.Cancelled,
+		"schema change was already reverted, so there is nothing to stop":    state.Apply.Reverted,
+		"schema change is already stopped, so there is nothing to stop":      state.Apply.Stopped,
+		"schema change is already terminal (current state: completed)":       state.Apply.Completed,
+	}
+	for detail, want := range cases {
+		t.Run(detail, func(t *testing.T) {
+			got, ok := refusedAsFinished([]Comment{{ID: 5, Body: renderCancelRefused(detail)}}, 4)
+			require.True(t, ok)
+			assert.Equal(t, want, got)
+		})
+	}
 }
 
 // renderStartRefused renders SchemaBot's refusal of a start for an apply that

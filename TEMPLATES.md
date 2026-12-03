@@ -1166,7 +1166,7 @@ If a transaction holds a table's metadata lock past a short wait, SchemaBot kill
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -1385,7 +1385,7 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -2045,7 +2045,7 @@ ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -5207,7 +5207,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -5259,7 +5259,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -5523,7 +5523,7 @@ ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 

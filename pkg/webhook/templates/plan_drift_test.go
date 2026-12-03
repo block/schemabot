@@ -646,7 +646,7 @@ func TestRenderPlanComment_ConvergedPrimaryApplyAsksForConfirmation(t *testing.T
 	assert.Less(t, strings.Index(out, cause), strings.Index(out, plan), "the cause leads the targets' plans")
 	assert.Equal(t, 1, strings.Count(out, "⚠️ **The plan for target"), "the cause renders once")
 	assert.Contains(t, out, "**Confirmation required** — review the plan above, then confirm manually:\n```\nschemabot apply-confirm -e production\n```\n")
-	assert.NotContains(t, out, "**Applying automatically**")
+	assert.NotContains(t, out, "**Applying now**")
 	assert.NotContains(t, out, "No changes to apply")
 }
 
@@ -672,7 +672,7 @@ func TestRenderPlanComment_RolloutApplyListsAnotherTargetsNewUnsafeChange(t *tes
 	out = RenderPlanComment(data)
 	assert.NotContains(t, out, "**Issues**", "the running comment leaves the consented unsafe changes out")
 	assert.Contains(t, out, "DROP COLUMN `legacy_ref`", "the target's DDL stays on the running comment")
-	assert.Contains(t, out, "**Applying automatically**")
+	assert.Contains(t, out, "**Applying now**")
 }
 
 // A multi-environment plan offers the apply for an environment whose reviewed

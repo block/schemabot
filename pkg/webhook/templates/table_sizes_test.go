@@ -72,7 +72,7 @@ func TestRenderPlanComment_TableSizesRenderUnderDDL(t *testing.T) {
 func TestRenderPlanComment_AutomaticApplyOmitsTableSizes(t *testing.T) {
 	out := RenderPlanComment(lockedTableSizePlanData(false))
 
-	assert.Contains(t, out, "**Applying automatically**")
+	assert.Contains(t, out, "**Applying now**")
 	assert.Contains(t, out, "📋 **Plan**:")
 	assert.NotContains(t, out, "Table sizes")
 }
@@ -83,7 +83,7 @@ func TestRenderPlanComment_AutomaticApplyOmitsTableSizes(t *testing.T) {
 func TestRenderPlanComment_PausedApplyKeepsTableSizes(t *testing.T) {
 	out := RenderPlanComment(lockedTableSizePlanData(true))
 
-	assert.NotContains(t, out, "**Applying automatically**")
+	assert.NotContains(t, out, "**Applying now**")
 	assert.Contains(t, out, "📊 **Table sizes**:\n- `mutes`: ~1.1 GB\n")
 }
 
