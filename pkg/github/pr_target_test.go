@@ -648,3 +648,48 @@ func TestCachedPRTargetWarnsOncePerPolicyRead(t *testing.T) {
 	}
 	assert.Equal(t, 1, strings.Count(logs.String(), "lacks Administration: read"))
 }
+
+// The classic branch protection query is retried when GitHub's GraphQL
+// endpoint answers with a 5xx, and is not when it answers with a 4xx, which
+// says the request itself was refused and would be refused again.
+func TestEvaluatePRTargetRetriesClassicProtectionOnlyWhileGitHubIsUnavailable(t *testing.T) {
+	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
+	for _, tc := range []struct {
+		name        string
+		firstStatus int
+		wantReads   int32
+		wantErr     string
+	}{
+		{name: "502 then answer", firstStatus: http.StatusBadGateway, wantReads: 2},
+		{name: "400 is final", firstStatus: http.StatusBadRequest, wantReads: 1, wantErr: "400 Bad Request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupRateLimitedTestGitHubServer(t)
+			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			mux.HandleFunc("GET /repos/octocat/hello-world/rules/branches/release", func(w http.ResponseWriter, _ *http.Request) {
+				_, err := io.WriteString(w, `[]`)
+				require.NoError(t, err)
+			})
+			var classicReads atomic.Int32
+			mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+				if classicReads.Add(1) == 1 {
+					w.WriteHeader(tc.firstStatus)
+					return
+				}
+				writePolicyClassicResponse(t, w, r, `{"requiresStatusChecks":true,"requiredStatusCheckContexts":["SchemaBot"]}`)
+			})
+
+			decision, err := ic.EvaluatePRTargetFresh(t.Context(), "octocat/hello-world", &PullRequestInfo{BaseRef: "release", DefaultBranch: "main"}, []string{"SchemaBot"})
+
+			assert.Equal(t, tc.wantReads, classicReads.Load())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.False(t, IsUnavailableError(err), "a refused query is not an outage: %v", err)
+				assert.False(t, decision.Eligible)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, PRTargetEligibility{Target: "release", Eligible: true}, decision)
+		})
+	}
+}

@@ -224,21 +224,7 @@ func (ic *InstallationClient) classicRequiredChecks(ctx context.Context, repo, b
 	if err != nil {
 		return nil, fmt.Errorf("encode branch protection query: %w", err)
 	}
-	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationGraphQLBranchProtection, repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("build branch protection query: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := ic.client.Client().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("read classic branch protection: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("read classic branch protection: %s", resp.Status)
-	}
-	var result struct {
+	type classicProtectionResponse struct {
 		Data struct {
 			Repository *struct {
 				Ref *struct {
@@ -252,8 +238,29 @@ func (ic *InstallationClient) classicRequiredChecks(ctx context.Context, repo, b
 		} `json:"data"`
 		Errors []graphQLError `json:"errors"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode classic branch protection: %w", err)
+	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationGraphQLBranchProtection, repo)
+	result, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationGraphQLBranchProtection, "read classic branch protection", []any{"repo", repo, "branch", branch}, func(ctx context.Context) (classicProtectionResponse, error) {
+		var result classicProtectionResponse
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+		if err != nil {
+			return result, fmt.Errorf("build branch protection query: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ic.client.Client().Do(req)
+		if err != nil {
+			return result, fmt.Errorf("read classic branch protection: %w", classifyGitHubAPIError(err))
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return result, fmt.Errorf("read classic branch protection: %w", graphQLEndpointStatusError(resp))
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			return result, fmt.Errorf("decode classic branch protection: %w", err)
+		}
+		return result, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if classicProtectionForbidden(result.Errors) {
 		return nil, fmt.Errorf("read classic branch protection: %w", errClassicProtectionUnreadable)

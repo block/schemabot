@@ -799,6 +799,17 @@ func (e *githubUnavailableError) Is(target error) bool {
 	return target == ErrGitHubUnavailable
 }
 
+// graphQLEndpointStatusError is the error for a non-200 answer from the
+// GraphQL endpoint. A 5xx or 429 is marked as GitHub being unavailable, as
+// classifyGitHubAPIError marks a REST answer, so a read retries it.
+func graphQLEndpointStatusError(resp *http.Response) error {
+	err := fmt.Errorf("GraphQL endpoint returned %s", resp.Status)
+	if resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode == http.StatusTooManyRequests {
+		return &githubUnavailableError{err: err}
+	}
+	return err
+}
+
 // IsUnavailableError returns true when the error chain contains a GitHub API
 // availability failure such as a network failure, timeout, or 5xx response.
 func IsUnavailableError(err error) bool {
@@ -1237,46 +1248,28 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 		if err != nil {
 			return nil, fmt.Errorf("encode merge queue query for branch %s: %w", base, err)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+		result, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationGraphQLMergeQueueEntries, "read merge queue entries", []any{"repo", repo, "branch", base, "after", cursor}, func(ctx context.Context) (mergeQueueEntriesResponse, error) {
+			var result mergeQueueEntriesResponse
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+			if err != nil {
+				return result, fmt.Errorf("build merge queue query for branch %s: %w", base, err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := ic.client.Client().Do(req)
+			if err != nil {
+				return result, fmt.Errorf("read merge queue for branch %s: %w", base, classifyGitHubAPIError(err))
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return result, fmt.Errorf("read merge queue for branch %s: %w", base, graphQLEndpointStatusError(resp))
+			}
+			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+				return result, fmt.Errorf("decode merge queue for branch %s: %w", base, err)
+			}
+			return result, nil
+		})
 		if err != nil {
-			return nil, fmt.Errorf("build merge queue query for branch %s: %w", base, err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := ic.client.Client().Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("read merge queue for branch %s: %w", base, err)
-		}
-		var result struct {
-			Data struct {
-				Repository *struct {
-					MergeQueue *struct {
-						Entries struct {
-							Nodes []struct {
-								HeadCommit *struct {
-									OID string `json:"oid"`
-								} `json:"headCommit"`
-							} `json:"nodes"`
-							PageInfo struct {
-								HasNextPage bool   `json:"hasNextPage"`
-								EndCursor   string `json:"endCursor"`
-							} `json:"pageInfo"`
-						} `json:"entries"`
-					} `json:"mergeQueue"`
-				} `json:"repository"`
-			} `json:"data"`
-			Errors []graphQLError `json:"errors"`
-		}
-		status := resp.StatusCode
-		decodeErr := json.NewDecoder(resp.Body).Decode(&result)
-		closeErr := resp.Body.Close()
-		if status != http.StatusOK {
-			return nil, fmt.Errorf("read merge queue for branch %s: GraphQL endpoint returned %d", base, status)
-		}
-		if decodeErr != nil {
-			return nil, fmt.Errorf("decode merge queue for branch %s: %w", base, decodeErr)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("close merge queue response for branch %s: %w", base, closeErr)
+			return nil, err
 		}
 		if len(result.Errors) > 0 {
 			return nil, fmt.Errorf("read merge queue for branch %s: %s", base, result.Errors[0].Message)
@@ -1301,6 +1294,29 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 		}
 		cursor = queue.Entries.PageInfo.EndCursor
 	}
+}
+
+// mergeQueueEntriesResponse is one page of GitHub's answer to the merge queue
+// entries query.
+type mergeQueueEntriesResponse struct {
+	Data struct {
+		Repository *struct {
+			MergeQueue *struct {
+				Entries struct {
+					Nodes []struct {
+						HeadCommit *struct {
+							OID string `json:"oid"`
+						} `json:"headCommit"`
+					} `json:"nodes"`
+					PageInfo struct {
+						HasNextPage bool   `json:"hasNextPage"`
+						EndCursor   string `json:"endCursor"`
+					} `json:"pageInfo"`
+				} `json:"entries"`
+			} `json:"mergeQueue"`
+		} `json:"repository"`
+	} `json:"data"`
+	Errors []graphQLError `json:"errors"`
 }
 
 // OpenPullRequestHeadedAt returns the number of an open pull request whose

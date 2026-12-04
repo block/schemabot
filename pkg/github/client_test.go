@@ -948,6 +948,56 @@ func TestListMergeQueueHeadsFailsWhenTheQueueCannotBeRead(t *testing.T) {
 	assert.Contains(t, err.Error(), "GitHub returned no merge queue for branch main")
 }
 
+// GitHub answering the merge queue query with a 502 is an outage, not an
+// answer about the queue: the page is read again, and the group it lists is
+// confirmed as if the first answer never happened. A queue that stays
+// unavailable fails the lookup with an error that says so.
+func TestListMergeQueueHeadsRetriesAQueueGitHubWasUnavailableFor(t *testing.T) {
+	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
+	for _, tc := range []struct {
+		name     string
+		failures int32
+		wantErr  bool
+	}{
+		{name: "one 502", failures: 1},
+		{name: "502 on every attempt", failures: githubUnavailableReadRetryMaxAttempts, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupRateLimitedTestGitHubServer(t)
+			mux.HandleFunc("GET /repos/octocat/hello-world/git/matching-refs/heads/gh-readonly-queue/", func(w http.ResponseWriter, _ *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode([]*gh.Reference{
+					{Ref: new("refs/heads/gh-readonly-queue/main/pr-412-0a1b2c3d"), Object: &gh.GitObject{SHA: new("group-412")}},
+				}))
+			})
+			var queueReads atomic.Int32
+			mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, _ *http.Request) {
+				if queueReads.Add(1) <= tc.failures {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_, err := io.WriteString(w, `{"data":{"repository":{"mergeQueue":{"entries":{"nodes":[{"headCommit":{"oid":"group-412"}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}`)
+				require.NoError(t, err)
+			})
+
+			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			heads, err := ic.ListMergeQueueHeads(t.Context(), "octocat/hello-world")
+
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.True(t, IsUnavailableError(err), "callers can tell GitHub was unavailable: %v", err)
+				assert.Contains(t, err.Error(), "502")
+				assert.Equal(t, int32(githubUnavailableReadRetryMaxAttempts), queueReads.Load())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, int32(2), queueReads.Load())
+			assert.Equal(t, []MergeQueueHead{
+				{Ref: "gh-readonly-queue/main/pr-412-0a1b2c3d", BaseRef: "main", PR: 412, HeadSHA: "group-412"},
+			}, heads)
+		})
+	}
+}
+
 // The lookup finds an open PR whose head is the commit, ignoring PRs that only
 // contain it or are closed, and reads every page before saying there is none.
 func TestOpenPullRequestHeadedAtMatchesOnlyAnOpenPRsHead(t *testing.T) {
