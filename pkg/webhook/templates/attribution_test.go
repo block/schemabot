@@ -345,6 +345,32 @@ func TestRenderPlanComment_AttributionDisclosureFitsEachKindOfNote(t *testing.T)
 	}
 }
 
+// A plan whose findings name a PR in this repository and a PR in another one
+// renders both remedies, each scoped to its own PRs: merging the base branch
+// is offered only for the PR in this repository.
+func TestRenderPlanComment_AttributionDisclosureScopesEachRemedyInAMixedPlan(t *testing.T) {
+	data := unsafeConsentPlan("staging")
+	data.Repository = "acme/orders"
+	data.Changes = []KeyspaceChangeData{{Keyspace: "orders", Statements: []string{
+		"ALTER TABLE `events` DROP COLUMN `payload`",
+		"ALTER TABLE `ledger` DROP COLUMN `memo`",
+	}}}
+	data.UnsafeChanges = []UnsafeChangeData{
+		{Table: "events", Reason: "DROP COLUMN discards the column's data", DDL: "ALTER TABLE `events` DROP COLUMN `payload`"},
+		{Table: "ledger", Reason: "DROP COLUMN discards the column's data", DDL: "ALTER TABLE `ledger` DROP COLUMN `memo`"},
+	}
+	data.AttributedChanges = []AttributedChangeData{
+		{Table: "events", Repository: "acme/orders", PullRequest: 190},
+		{Table: "ledger", Repository: "acme/billing", PullRequest: 7},
+	}
+	out := RenderPlanComment(*data)
+
+	assert.Equal(t, 1, strings.Count(out, "Each open PR from this repository named above applied its change"),
+		"the base-branch remedy names only this repository's PRs")
+	assert.Equal(t, 1, strings.Count(out, "A PR named above from another repository applied its change"))
+	assert.NotContains(t, out, "Each open PR named above", "no remedy claims every named PR")
+}
+
 // Two pull requests change the same table: an open one adds an index, and
 // this one renames a column and drops that index. Only the finding that undoes
 // the other pull request's index carries its attribution; the rename is this

@@ -4072,7 +4072,7 @@ func unsafeFindingsShown(total, drops int) int {
 func writeUnsafeAttributionDisclosure(sb *strings.Builder, changes []UnsafeChangeData, attributionNotes *unsafeAttribution) {
 	kinds := attributionNotes.noteKinds(changes)
 	if kinds.sameRepository {
-		sb.WriteString("\nEach open PR named above applied its change to that object before merging, and this PR's schema files differ from that change. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.\n")
+		sb.WriteString("\nEach open PR from this repository named above applied its change to that object before merging, and this PR's schema files differ from that change. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.\n")
 	}
 	if kinds.otherRepository {
 		sb.WriteString("\nA PR named above from another repository applied its change before merging, and this PR's schema files differ from that change. Merging the base branch does not bring that change in, so if this PR does not mean to change that work, add it to this PR's schema files and plan again.\n")
