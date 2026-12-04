@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // WatchModel is the Bubbletea model for watching apply progress.
@@ -478,14 +479,16 @@ func printExitContext(applyID, deployRequestURL, environment string) {
 }
 
 // formatExitContext builds the exit context message with apply ID, deploy
-// request URL, and resume command. Returns empty string if no apply ID.
+// request URL, and resume command. Returns empty string if no apply ID. Both
+// values can come from a server response, so their control runes are removed.
 func formatExitContext(applyID, deployRequestURL, environment string) string {
 	if applyID == "" {
 		return ""
 	}
+	deployRequestURL = ui.TerminalSafeLine(deployRequestURL)
 	var b strings.Builder
 	b.WriteString("\n")
-	fmt.Fprintf(&b, "  Apply ID:  %s\n", applyID)
+	fmt.Fprintf(&b, "  Apply ID:  %s\n", ui.TerminalSafeLine(applyID))
 	if deployRequestURL != "" {
 		fmt.Fprintf(&b, "  Deploy Request:  %s\n", deployRequestURL)
 	}

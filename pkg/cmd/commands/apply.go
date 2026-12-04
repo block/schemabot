@@ -692,7 +692,7 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 		// Show green completion bar
 		for _, tbl := range tables {
 			bar := ui.ProgressBarComplete()
-			fmt.Printf("%*s: %s ✓ Complete\n", maxTableNameLen, tbl.TableName, bar)
+			fmt.Printf("%*s: %s ✓ Complete\n", maxTableNameLen, ui.TerminalSafeLine(tbl.TableName), bar)
 		}
 		fmt.Printf("\n\n%s\n", templates.FormatApplyCompleteWithSummary(countProgressResponseChanges(tables).summary(), applyID))
 		return nil
