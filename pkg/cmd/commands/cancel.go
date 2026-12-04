@@ -227,6 +227,9 @@ func cancelNotCarriedOut() error {
 // only for an apply with at most one operation still running: the progress
 // response merges its operations' metadata, so with several running, one
 // operation's decline says nothing about whether the cancel can end another.
+// It also answers "" while any step has not started, or reports a status the
+// CLI does not recognize: a declined cancel then stays pending and ends the
+// schema change before the next step starts, so the cancel still acts.
 func cancelDeclinedNow(progress *apitypes.ProgressResponse) string {
 	reason := progress.Metadata[apitypes.CancelDeclineMetadataKey]
 	if reason == "" {
@@ -241,7 +244,24 @@ func cancelDeclinedNow(progress *apitypes.ProgressResponse) string {
 	if running > 1 {
 		return ""
 	}
+	if stepMayStillStart(progress.Tables) {
+		return ""
+	}
 	return reason
+}
+
+// stepMayStillStart reports whether any step has not started yet, or reports
+// a status the CLI cannot place, in which case it may not have.
+func stepMayStillStart(tables []*apitypes.TableProgressResponse) bool {
+	for _, table := range tables {
+		if !state.RecognizedTaskStatus(table.Status) {
+			return true
+		}
+		if state.NormalizeTaskStatus(table.Status) == state.Task.Pending {
+			return true
+		}
+	}
+	return false
 }
 
 // cancelOperation is the control operation name the progress API reports a

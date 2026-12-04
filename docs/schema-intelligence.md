@@ -1155,7 +1155,10 @@ While a PostgreSQL step runs that a cancel cannot interrupt, `metadata` carries
 step. A statement other than an index build commits or fails on its own, and a
 constraint validation ends within its bound. A step that holds no lock yet, and
 an index build, can be cancelled, so the key is absent while either runs. The
-CLI reads it to refuse a cancel before asking for confirmation:
+key describes the running step only: with a step still queued, a cancel waits
+for the running one and ends the change before the next starts. The CLI refuses
+a cancel before asking for confirmation only when the key is set and no table
+reports a step that has not started:
 
 ```json
 "metadata": {
