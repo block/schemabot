@@ -268,7 +268,7 @@ func undoesOwnerWork(a AttributedChangeData, planned *ddl.ObjectChanges, column 
 	if slices.ContainsFunc(destroyed, func(o ddl.SchemaObject) bool { return slices.Contains(owner.Unnamed, o.Kind) }) {
 		return true
 	}
-	ownerBuilt := slices.Concat(owner.Added, owner.Modified, owner.Referenced)
+	ownerBuilt := slices.Concat(owner.Added, owner.Modified, owner.Referenced, owner.Validated)
 	return sharesObject(destroyed, ownerBuilt) || sharesObject(change.Added, owner.Dropped)
 }
 

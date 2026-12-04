@@ -252,6 +252,13 @@ func TestUndoesAttributedWork(t *testing.T) {
 			want:    false,
 		},
 		{
+			name:    "postgres: dropping the constraint the owner only validated",
+			parser:  postgres,
+			owner:   []string{"ALTER TABLE orders VALIDATE CONSTRAINT orders_customer_fk"},
+			planned: "ALTER TABLE orders DROP CONSTRAINT orders_customer_fk",
+			want:    true,
+		},
+		{
 			name:    "postgres: dropping a constraint added by hand beside the owner's check",
 			parser:  postgres,
 			owner:   []string{"ALTER TABLE events ADD CONSTRAINT events_id_positive CHECK (id > 0)"},
