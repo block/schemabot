@@ -67,9 +67,38 @@ func WriteRollbackKeeps(plan *apitypes.PlanResponse, sourceApplyID string) {
 	for _, change := range plan.RollbackKeeps {
 		typeName := presentation.StripControlText(change.Namespace + "." + change.Name)
 		if change.Label == "" {
-			fmt.Printf("  - %s\n", presentation.RollbackKeptType(typeName))
+			fmt.Printf("  - %s\n", presentation.RollbackKeptTypeItem(typeName))
 			continue
 		}
-		fmt.Printf("  - %s\n", presentation.RollbackKeptLabel(change.Label, typeName))
+		fmt.Printf("  - %s\n", presentation.RollbackKeptLabelItem(change.Label, typeName))
 	}
+}
+
+// WriteRejectedRollbackLabels names the enum labels the apply of a rejected
+// rollback added, beneath the refusal, or prints nothing when it added none.
+// The refusal's fix is a PR that undoes the apply, and no PR can remove a
+// label. The apply's other kept changes are left out: whether such a PR
+// removes them depends on what it changes.
+func WriteRejectedRollbackLabels(plan *apitypes.PlanResponse) {
+	var labels []*apitypes.RollbackKeptChange
+	for _, change := range plan.RollbackKeeps {
+		if change.Label != "" {
+			labels = append(labels, change)
+		}
+	}
+	if len(labels) == 0 {
+		return
+	}
+	name := func(change *apitypes.RollbackKeptChange) string {
+		return presentation.StripControlText(change.Namespace + "." + change.Name)
+	}
+	if len(labels) == 1 {
+		fmt.Printf("%s  %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabel(labels[0].Label, name(labels[0])))
+		return
+	}
+	fmt.Printf("%s  %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabels)
+	for _, change := range labels {
+		fmt.Printf("  - %s\n", presentation.RollbackKeptLabel(change.Label, name(change)))
+	}
+	fmt.Println()
 }

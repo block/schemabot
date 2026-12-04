@@ -91,20 +91,23 @@ var dependentRefusalReasons = []planner.Reason{
 }
 
 // operationRefusalReason renders the refusal of a statement's operations as
-// one sentence: first the objects in the way of a column change, then each
-// other refused operation's reason as a clause, so the operator reads every
-// fix the statement needs at once rather than one per plan. A refused
+// one cause per blocker: first the objects in the way of a column change,
+// each with the steps of its fix, then each other refused operation's reason,
+// so the operator reads every fix the statement needs at once rather than one
+// per plan, and each fix on its own lines rather than chained into one
+// sentence. The first cause names the statement's table, and the last ends in
+// planning again unless its own steps say what comes after. A refused
 // operation whose reason has no clause here is returned as unknown, even
-// beside reasons that render, since a sentence naming only the known fixes
+// beside reasons that render, since a refusal naming only the known fixes
 // would tell the operator that following them is enough; the caller renders
 // the generic refusal and reports the reason as planner vocabulary that
 // moved. A manual path for the objects in the way that this build has no
 // sentence for is returned as unknown the same way. It reports false when
 // no operation names a cause this function renders.
 //
-// Dependent object names come from the catalog, so the composed reason is
-// collapsed to one line and its blocked-cause separator neutralized, as for
-// every other reason built from a database identifier.
+// Dependent object names come from the catalog, so every part of the
+// reason is collapsed to one line and its reserved separators neutralized,
+// as for every other reason built from a database identifier.
 func operationRefusalReason(decisions []planner.Decision, table string) (reason string, unknown *unrecognizedPlannerVocabulary, ok bool) {
 	clauses, unknownReason := plannerRefusalClauseList(decisions)
 	if unknownReason != "" {
@@ -114,12 +117,25 @@ func operationRefusalReason(decisions []planner.Decision, table string) (reason 
 	if unknown != nil {
 		return "", unknown, false
 	}
-	causes = append(causes, clauses...)
+	for _, clause := range clauses {
+		causes = append(causes, refusalCause{blocks: clause})
+	}
 	if len(causes) == 0 {
 		return "", nil, false
 	}
-	reason = fmt.Sprintf("statement for table %s is refused: %s, then plan again", quoteName(table), strings.Join(causes, "; and "))
-	return engine.SanitizeBlockedCause(singleLine(reason)), nil, true
+	causes[0].blocks = fmt.Sprintf("statement for table %s is refused: %s", quoteName(table), causes[0].blocks)
+	if last := &causes[len(causes)-1]; len(last.steps) == 0 {
+		last.blocks += ", then plan again"
+	}
+	encoded := make([]string, 0, len(causes))
+	for _, cause := range causes {
+		steps := make([]string, 0, len(cause.steps))
+		for _, step := range cause.steps {
+			steps = append(steps, singleLine(step))
+		}
+		encoded = append(encoded, engine.BlockedCauseWithSteps(singleLine(cause.blocks), steps))
+	}
+	return engine.JoinBlockedCauses(encoded), nil, true
 }
 
 // plannerRefusalClauseList returns the clause for each distinct reason the

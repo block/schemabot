@@ -58,10 +58,14 @@ type tableDropPlan struct {
 // blocked, since drops in different namespaces have no guaranteed order.
 func planTableDrops(namespace string, models map[string]schemadiff.Model, refused map[string][]string) tableDropPlan {
 	blocked := map[string][]string{}
+	hierarchy := map[string]bool{}
 	for name, m := range models {
 		blocked[name] = slices.Clone(refused[name])
 		if inTableHierarchy(m) {
-			blocked[name] = append(blocked[name], hierarchyDropReason)
+			// The hierarchy is the reason that decides the drop, so it leads,
+			// whatever else the target would refuse.
+			blocked[name] = append([]string{hierarchyDropReason(name, m)}, blocked[name]...)
+			hierarchy[name] = true
 		}
 		if len(blocked[name]) == 0 {
 			delete(blocked, name)
@@ -81,7 +85,9 @@ func planTableDrops(namespace string, models map[string]schemadiff.Model, refuse
 	}
 	for name, reasons := range blocked {
 		causes := slices.Clone(reasons)
-		causes[0] = undeclaredTablePreamble(namespace, name) + "; " + causes[0]
+		if !hierarchy[name] {
+			causes[0] = undeclaredTablePreamble(namespace, name) + "; " + causes[0]
+		}
 		plan.blocked[name] = causes
 	}
 	for _, name := range plan.order {
@@ -275,8 +281,25 @@ func undeclaredTablePreamble(namespace, table string) string {
 	return fmt.Sprintf("table %s exists on the target but no schema file in namespace %s declares it", quoteName(table), quoteName(namespace))
 }
 
-const hierarchyDropReason = "SchemaBot does not drop a partitioned table or a table in an inheritance hierarchy, because the drop reaches tables the plan does not show" +
-	" — declare the table in a schema file, or drop the table tree through a separately reviewed process"
+// hierarchyDropReason refuses the drop of a table in a partition or
+// inheritance hierarchy, whose drop reaches tables or rows the plan does not
+// show. It names what the drop would reach and nothing about why the plan
+// drops the table, since it reads the same whether a schema file was removed
+// or a rollback removes the table it created.
+func hierarchyDropReason(table string, m schemadiff.Model) string {
+	var reach string
+	switch {
+	case m.PartitionKey != "":
+		reach = "it is partitioned, and dropping it drops its partitions too"
+	case m.IsPartition:
+		reach = "it is a partition, and dropping it removes rows from its partitioned table"
+	case len(m.InheritanceChildren) > 0:
+		reach = "other tables inherit from it, and dropping it reaches them"
+	default:
+		reach = "it inherits from another table, and dropping it removes rows that table returns"
+	}
+	return fmt.Sprintf("SchemaBot does not drop table %s: %s. Drop it through a separately reviewed process.", quoteName(table), reach)
+}
 
 // keptReferenceDropReason refuses a drop that foreign keys of tables staying
 // in the plan's namespace reference. The words follow how many keys and how

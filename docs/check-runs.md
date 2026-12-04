@@ -222,7 +222,10 @@ aggregate checks) can and cannot affect in a later environment:
 The bound holds because of rules that future changes must preserve:
 
 - **Single consumer.** The prior-environment check feeds exactly one decision:
-  the promotion gate. It must never feed actor policy, plan content, lint
+  the promotion gate. After the gate blocks, the trusted check can also supply
+  database and tenant names for commands shown in the PR comment. SchemaBot
+  runs the usual authorization and apply checks when an operator submits one.
+  The prior check must never feed actor policy, plan content, lint
   decisions, or unsafe-change allowances.
 - **Identity, not names.** Gates trust check runs only from the GitHub App
   identities in `trusted-check-app-slugs`. Forging the sequencing signal
@@ -820,6 +823,7 @@ Run output remains human-readable and may change.
 | `schema_removed_after_apply_started` | Per-database row | A newer commit removed schema changes after an apply or rollback had already started. The check stays blocked until an operator reconciles the live schema and PR state. |
 | `rollback_completed` | Per-database row | A rollback succeeded, so the target environment no longer contains the PR's desired schema. |
 | `github_schema_config_discovery_unavailable` | Aggregate row | SchemaBot knew the PR head SHA, but GitHub was unavailable while SchemaBot inspected changed files or repository contents. |
+| `schema_config_discovery_timed_out` | Aggregate row | SchemaBot knew the PR head SHA, but inspecting changed files or repository contents took longer than the run allows. GitHub answered; the inspection did not finish in time. A retry re-runs it. |
 | `schema_config_discovery_failed` | Aggregate row | SchemaBot could reach GitHub, but could not determine the managed schema configuration or schema files. |
 | `github_quota_reserved` | Aggregate row | The installation's GitHub API quota is down to the reserve SchemaBot holds back for check runs (`github.quota-reserve`), so SchemaBot did not send the reads that discover the PR's schema changes. Nothing is wrong with the PR. The check names the time the quota resets. When the delivery that found the changes is retried after the reset, the check says so; otherwise it asks the author to re-run the check after that time. |
 | `pr_file_cap_exceeded` | Aggregate row | The PR changes more files than GitHub will report for a single pull request, so SchemaBot's changed-file list is incomplete. Unlike the reasons above this is a property of the PR itself, so it clears only when the PR is split — not by retrying. |
@@ -1688,7 +1692,7 @@ another SchemaBot deployment.
 | Prior environment state | Apply allowed? | Reason |
 | --- | --- | --- |
 | `success` on the PR head commit | Yes | Prior environment is clean for the commit being applied. |
-| `action_required` on the PR head commit | No | Apply the prior environment first. |
+| `action_required` on the PR head commit | No | Apply each verified pending database. If a remote check gives no verified list, open the linked check for details. |
 | `action_required` held by a stopped apply | No | Start the stopped apply in the prior environment again. |
 | `in_progress` | No | Wait for the prior environment to finish. |
 | `failure` on the PR head commit | No | Fix and re-apply the prior environment. |
@@ -1715,6 +1719,14 @@ environment:
   the apply is blocked; when it is `action_required` with a stopped-apply title
   such as "1 apply stopped", the blocked comment asks for the stopped apply to
   be started again instead of for a fresh apply.
+
+For a remote check with pending schema changes, the publishing deployment can
+put a versioned `schemabot:pending-databases:v1` marker on the first line of
+the check summary. It names the prior environment, the complete list of
+verified pending databases, and the tenant when configured. The blocked
+comment uses that list to show one scoped apply command per database. If the
+marker is missing, invalid, or for a different environment, the comment links
+to the exact blocking check for details. This also works with older publishers.
 
 The GitHub lookup verifies which App created the check run: only this
 deployment's own GitHub App and the sibling deployment Apps listed in

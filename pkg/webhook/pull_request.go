@@ -1045,13 +1045,22 @@ func (h *Handler) logConfigDiscoveryFailure(step, repo string, pr int, headSHA, 
 	h.logger.Error("auto-plan config discovery failed", attrs...)
 }
 
+// discoveryRanOutOfTime reports whether discovery failed because the run's
+// own deadline passed, as opposed to one GitHub request timing out on its own
+// while the run still had time.
+func discoveryRanOutOfTime(ctx context.Context, discoveryErr error) bool {
+	return errors.Is(discoveryErr, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
 // postConfigDiscoveryFailure fails the aggregate closed for a discovery that
 // could not finish. retriedAtReset reports whether the caller's durable
 // delivery re-runs this discovery when a quota reserve refusal lifts, which
 // decides whether the check says SchemaBot retries or asks for a re-run.
 func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, discoveryErr error, retriedAtReset bool) {
 	// The causes stay apart because operators triage them differently: GitHub
-	// being unavailable is an outage to wait out, the quota reserve lifts at a
+	// being unavailable is an outage to wait out, a discovery that ran out of
+	// the run's time points at a slow repository rather than an outage, the
+	// quota reserve lifts at a
 	// known reset time, a PR past GitHub's per-PR changed-file cap is a
 	// property of the PR that no retry can change, and anything else is a
 	// configuration problem to investigate.
@@ -1064,6 +1073,8 @@ func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclie
 		// keeps it out of the discovery-error signal.
 		block = prFileCapExceededBlock
 		discoveryStatus = "blocked"
+	case discoveryRanOutOfTime(ctx, discoveryErr):
+		block = configDiscoveryTimedOutBlock
 	case ghclient.IsUnavailableError(discoveryErr):
 		block = githubConfigDiscoveryUnavailableBlock
 	case errors.As(discoveryErr, &refusal):

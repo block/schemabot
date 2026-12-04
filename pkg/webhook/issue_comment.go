@@ -835,6 +835,9 @@ func (h *Handler) postAndTrackComment(
 // on the terminal rendering.
 func (h *Handler) postInitialProgressComment(ctx context.Context, repo string, pr int, installationID int64, apply *storage.Apply, body string) {
 	applyID := apply.ID
+	if h.settledSummaryAlreadyPosted(ctx, repo, pr, apply) {
+		return
+	}
 	h.postAndTrackComment(ctx, repo, pr, installationID, apply, state.Comment.Progress, body)
 
 	apply, err := h.service.Storage().Applies().Get(ctx, applyID)
@@ -1293,4 +1296,40 @@ func durableIssueCommentCommandReady(result CommandResult) bool {
 	default:
 		return false
 	}
+}
+
+// settledSummaryAlreadyPosted reports whether the apply settled and its
+// terminal summary reached the PR before the handler posted the apply's first
+// status comment, as a rollback that finishes in seconds can. The summary is
+// then the last word on the PR, and a status comment posted below it would
+// read as the apply's latest news. A failed lookup reports false, so the
+// status comment posts as it would have.
+//
+// The check suppresses the comment on a best-effort basis, not by ordering
+// the two writers: a summary that posts after this lookup and before the
+// status comment's own post still lands above it. The re-check after that
+// post finalizes the status comment on the apply's terminal rendering, so
+// the comment below the summary reads the same outcome, never a stale one.
+func (h *Handler) settledSummaryAlreadyPosted(ctx context.Context, repo string, pr int, apply *storage.Apply) bool {
+	current, err := h.service.Storage().Applies().Get(ctx, apply.ID)
+	if err != nil {
+		h.logger.Warn("failed to re-check apply state before its initial progress comment; posting the comment",
+			append(apply.LogAttrs(), "repo", repo, "pr", pr, "error", err)...)
+		return false
+	}
+	if current == nil || !state.IsState(current.State, state.SettledApplyStates...) {
+		return false
+	}
+	summary, err := h.service.Storage().ApplyComments().Get(ctx, apply.ID, state.Comment.Summary)
+	if err != nil {
+		h.logger.Warn("failed to look up the summary comment before the initial progress comment; posting the comment",
+			append(current.LogAttrs(), "repo", repo, "pr", pr, "error", err)...)
+		return false
+	}
+	if summary == nil || summary.GitHubCommentID == 0 {
+		return false
+	}
+	h.logger.Info("apply settled and its summary is on the PR before its initial progress comment; skipping the progress comment so the summary stays the last word",
+		append(current.LogAttrs(), "repo", repo, "pr", pr, "summary_comment_id", summary.GitHubCommentID)...)
+	return true
 }

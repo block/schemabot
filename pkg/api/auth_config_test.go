@@ -53,6 +53,54 @@ func TestAuthConfigValidate(t *testing.T) {
 		assert.Contains(t, err.Error(), "whitespace")
 	})
 
+	t.Run("token requires at least one token", func(t *testing.T) {
+		err := (&api.AuthConfig{Type: "token"}).Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "at least one entry in tokens")
+	})
+
+	t.Run("token with named entries is valid", func(t *testing.T) {
+		require.NoError(t, (&api.AuthConfig{Type: "token", Tokens: []api.APITokenConfig{
+			{Name: "laptop", Token: "env:SCHEMABOT_LAPTOP_TOKEN", Access: "write"},
+			{Name: "dashboard", Token: "secretsmanager:schemabot/api-tokens#dashboard"},
+		}}).Validate())
+	})
+
+	t.Run("tokens under another auth type are refused", func(t *testing.T) {
+		tokens := []api.APITokenConfig{{Name: "laptop", Token: "env:A", Access: "write"}}
+		for _, authType := range []string{"", "none", "oidc", "forward_auth"} {
+			err := (&api.AuthConfig{Type: authType, Issuer: "https://issuer.example.com", Audience: "schemabot", Tokens: tokens}).Validate()
+			require.Error(t, err, "auth type %q", authType)
+			assert.Contains(t, err.Error(), "set auth.type: token")
+		}
+	})
+
+	t.Run("token access defaults to read", func(t *testing.T) {
+		assert.True(t, api.APITokenConfig{Name: "ci", Token: "env:A"}.ReadOnly())
+		assert.True(t, api.APITokenConfig{Name: "ci", Token: "env:A", Access: "read"}.ReadOnly())
+		assert.False(t, api.APITokenConfig{Name: "ci", Token: "env:A", Access: "write"}.ReadOnly())
+	})
+
+	t.Run("token entries are checked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			tokens  []api.APITokenConfig
+			wantErr string
+		}{
+			{name: "missing name", tokens: []api.APITokenConfig{{Token: "env:A"}}, wantErr: "tokens[0] needs a name"},
+			{name: "padded name", tokens: []api.APITokenConfig{{Name: " ci", Token: "env:A"}}, wantErr: "leading or trailing whitespace"},
+			{name: "duplicate name", tokens: []api.APITokenConfig{{Name: "ci", Token: "env:A"}, {Name: "ci", Token: "env:B"}}, wantErr: `"ci" is used more than once`},
+			{name: "missing value", tokens: []api.APITokenConfig{{Name: "ci"}}, wantErr: `"ci" needs a token value`},
+			{name: "unknown access", tokens: []api.APITokenConfig{{Name: "ci", Token: "env:A", Access: "admin"}}, wantErr: `access "admin"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := (&api.AuthConfig{Type: "token", Tokens: tc.tokens}).Validate()
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+
 	t.Run("unknown type message lists forward_auth", func(t *testing.T) {
 		err := (&api.AuthConfig{Type: "ldap"}).Validate()
 		require.Error(t, err)

@@ -98,6 +98,15 @@ var githubConfigDiscoveryUnavailableBlock = checkBlockReason{
 	message:        "SchemaBot failed this check closed because GitHub was unavailable while inspecting the PR schema files. Retry the check.",
 }
 
+// configDiscoveryTimedOutBlock is used when discovering which managed schema
+// changes exist ran past the time a run allows it. GitHub answered, but not
+// within the run's budget, so the aggregate check fails closed until a retry
+// finishes the discovery.
+var configDiscoveryTimedOutBlock = checkBlockReason{
+	blockingReason: checkstate.BlockConfigDiscoveryTimedOut,
+	message:        "SchemaBot failed this check closed because it ran out of time while inspecting the PR schema files. Retry the check.",
+}
+
 // configDiscoveryFailedBlock is used when SchemaBot cannot inspect PR schema
 // files well enough to know which managed schema changes exist for a reason
 // other than GitHub availability. The aggregate check must fail closed until
@@ -292,6 +301,7 @@ var allCheckBlockReasons = []checkBlockReason{
 	applyCancelledBlock,
 	applyCancelledAfterTaskCompletedBlock,
 	githubConfigDiscoveryUnavailableBlock,
+	configDiscoveryTimedOutBlock,
 	configDiscoveryFailedBlock,
 	githubQuotaReservedBlock,
 	planPublishVerificationFailedBlock,

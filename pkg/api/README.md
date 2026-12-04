@@ -97,7 +97,7 @@ Stopped applies (user called `schemabot stop`) are **not** auto-resumed. The use
 
 ## Configuration
 
-Config is loaded from `SCHEMABOT_CONFIG_FILE` (YAML). Key sections:
+Config is YAML, loaded from the file named by `SCHEMABOT_CONFIG_FILE` or from `SCHEMABOT_CONFIG`, which holds the YAML itself. Key sections:
 
 - `storage.dsn` — SchemaBot's internal database connection
 - `databases` — database name → type + per-environment local DSNs or remote targets

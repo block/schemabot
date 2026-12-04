@@ -18,10 +18,18 @@ import (
 // in the database.
 func TestLeftOutIndexReason(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		ix   schemadiff.InvalidIndex
-		want string
+		name      string
+		ix        schemadiff.InvalidIndex
+		reindexOf string
+		want      string
 	}{
+		{
+			name:      "a cancelled reindex's copy is only dropped",
+			ix:        schemadiff.InvalidIndex{Name: "orders_status_idx_ccnew", Ready: true, BuilderObservable: true},
+			reindexOf: "orders_status_idx",
+			want: "invalid, a copy a cancelled REINDEX CONCURRENTLY of app.orders_status_idx left behind." +
+				" It only duplicates that index, so drop it with DROP INDEX CONCURRENTLY app.orders_status_idx_ccnew.",
+		},
 		{
 			name: "a build still running is waited for",
 			ix:   schemadiff.InvalidIndex{Name: "events_name_key", Unique: true, Ready: true, BuilderPID: 4242, BuilderObservable: true},
@@ -64,7 +72,7 @@ func TestLeftOutIndexReason(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, leftOutIndexReason("app", tc.ix))
+			assert.Equal(t, tc.want, leftOutIndexReason("app", tc.ix, tc.reindexOf))
 		})
 	}
 }
@@ -124,7 +132,7 @@ func TestLeftOutIndexesLeavesOutWhatThePullDoesNotDeliver(t *testing.T) {
 	}
 
 	var listed []string
-	for _, ix := range leftOutIndexes("app", invalid, scope) {
+	for _, ix := range leftOutIndexes("app", invalid, nil, scope) {
 		listed = append(listed, ix.GetTable()+"."+ix.GetIndex())
 	}
 	assert.Equal(t, []string{

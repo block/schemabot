@@ -76,6 +76,7 @@ const (
 	BlockApplyCancelled                   = "apply_cancelled"
 	BlockApplyCancelledAfterTaskCompleted = "apply_cancelled_after_task_completed"
 	BlockConfigDiscoveryUnavailable       = "github_schema_config_discovery_unavailable"
+	BlockConfigDiscoveryTimedOut          = "schema_config_discovery_timed_out"
 	BlockConfigDiscoveryFailed            = "schema_config_discovery_failed"
 	BlockGitHubQuotaReserved              = "github_quota_reserved"
 	BlockPlanPublishVerificationFailed    = "plan_publish_verification_failed"
@@ -136,6 +137,7 @@ var blockClasses = map[string]blockClass{
 	BlockReviewTimeDeploymentDrift:        blockGuard,
 	BlockNamespacePlacementRefused:        blockGuard,
 	BlockConfigDiscoveryUnavailable:       blockGuard,
+	BlockConfigDiscoveryTimedOut:          blockGuard,
 	BlockConfigDiscoveryFailed:            blockGuard,
 	BlockGitHubQuotaReserved:              blockGuard,
 	BlockPlanPublishVerificationFailed:    blockGuard,

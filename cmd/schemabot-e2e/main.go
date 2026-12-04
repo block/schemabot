@@ -10,8 +10,11 @@
 // inconclusive, because what it left behind may still hold the lock. Only a
 // run that passed exits 0, so -h exits 1.
 //
-// The GitHub token comes from GITHUB_TOKEN and the test database DSN from
-// SCHEMABOT_E2E_DSN.
+// The runner acts on GitHub as a GitHub App, never as a person: it signs in
+// with -github-app-id and the App's private key from -github-app-key-file,
+// through the App's installation on the test repository. SchemaBot accepts
+// that App's comments as commands only when the test database lists it in
+// command_apps. The test database DSN comes from SCHEMABOT_E2E_DSN.
 //
 // With -github-calls-namespaces, a run in a pod also counts the GitHub API
 // calls SchemaBot made during it, from every SchemaBot pod's metrics endpoint,
@@ -76,6 +79,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	fs.DurationVar(&cfg.PollInterval, "poll-interval", 5*time.Second, "how often to read the pull request")
 	fs.DurationVar(&cfg.WaitTimeout, "wait-timeout", 15*time.Minute, "how long to wait for SchemaBot to act on each command")
 	fs.DurationVar(&cfg.RunTimeout, "run-timeout", 2*time.Hour, "how long a whole run may take, opening the test database included; a sweep reaps the run once this and then the wait timeout have passed")
+	appID := fs.Int64("github-app-id", 0, "ID of the GitHub App the runner acts as; the test database must list it in command_apps")
+	appKeyFile := fs.String("github-app-key-file", "", "path of the PEM private key of the -github-app-id App")
 	callNamespaces := fs.String("github-calls-namespaces", "", "comma-separated namespaces of the SchemaBot pods whose GitHub calls the run counts; empty counts nothing")
 	callSelector := fs.String("github-calls-selector", "app.kubernetes.io/name=schemabot", "label selector for the SchemaBot pods whose GitHub calls the run counts")
 	metricsPort := fs.Int("github-calls-metrics-port", 9102, "port of each SchemaBot pod's Prometheus endpoint")
@@ -110,9 +115,18 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 	defer closeCounter()
 
-	gh, err := livee2e.NewGitHub(cfg.Repo, getenv("GITHUB_TOKEN"))
+	if *appKeyFile == "" {
+		logger.Error("invalid configuration", "error", "--github-app-key-file is required")
+		return exitFailed
+	}
+	appKey, err := os.ReadFile(*appKeyFile)
 	if err != nil {
-		logger.Error("cannot build the GitHub client", "error", err)
+		logger.Error("cannot read the GitHub App's private key", "github_app_id", *appID, "path", *appKeyFile, "error", err)
+		return exitFailed
+	}
+	app, err := livee2e.NewGitHubApp(cfg.Repo, *appID, appKey)
+	if err != nil {
+		logger.Error("invalid configuration", "github_app_id", *appID, "repo", cfg.Repo, "error", err)
 		return exitFailed
 	}
 	dsn := getenv("SCHEMABOT_E2E_DSN")
@@ -133,6 +147,15 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 			logger.Warn("closing the test database failed", "database", cfg.Database, "error", err)
 		}
 	}()
+	ghCtx, cancelGH := context.WithTimeout(runCtx, time.Minute)
+	gh, err := app.SignIn(ghCtx, cfg.AppSlug)
+	cancelGH()
+	if err != nil {
+		logger.Error("cannot sign in to GitHub as the App", "github_app_id", *appID, "repo", cfg.Repo, "error", err)
+		// A signal or a GitHub outage can land during the lookup, so this
+		// goes through report like a run's own outcome.
+		return report(logger, stdout, err, ctx.Err() != nil)
+	}
 	runner, err := livee2e.NewRunner(cfg, gh, target, logger)
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)

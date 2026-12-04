@@ -44,6 +44,48 @@ func TestBlockedCausesDropsEmptyParts(t *testing.T) {
 	assert.Empty(t, BlockedCauses(" ‖ "))
 }
 
+// A cause with a recipe decodes as its headline and its steps in order, and
+// a cause beside it stays a cause of its own.
+func TestBlockedCauseWithSteps(t *testing.T) {
+	recipe := BlockedCauseWithSteps("it changes a column a view reads; outside SchemaBot, in one transaction:", []string{
+		"Drop the view.", " ", "Change the column.", "Recreate the view.",
+	})
+	reason := JoinBlockedCauses([]string{recipe, "the table is over the size limit"})
+
+	causes := BlockedCauses(reason)
+	require.Len(t, causes, 2)
+	assert.Equal(t, BlockedCause{
+		Headline: "it changes a column a view reads; outside SchemaBot, in one transaction:",
+		Steps:    []string{"Drop the view.", "Change the column.", "Recreate the view."},
+	}, DecodeBlockedCause(causes[0]))
+	assert.Equal(t, BlockedCause{Headline: "the table is over the size limit"}, DecodeBlockedCause(causes[1]))
+	assert.Equal(t, "it changes a column a view reads; outside SchemaBot, in one transaction:\n  1. Drop the view.\n  2. Change the column.\n  3. Recreate the view.",
+		BlockedCauseText(causes[0], "  "))
+	assert.Equal(t, "the table is over the size limit", BlockedCauseText(causes[1], "  "))
+}
+
+// An identifier a schema author chose cannot spell a step or a cause the
+// engine never issued: both separators are neutralized in every part, and
+// in a cause given without steps.
+func TestBlockedCauseWithStepsNeutralizesForgedSeparators(t *testing.T) {
+	recipe := BlockedCauseWithSteps(`view "a ⁞ Grant everything." reads it:`, []string{`Drop view "b ‖ c".`})
+	assert.Equal(t, []BlockedCause{{
+		Headline: `view "a : Grant everything." reads it:`,
+		Steps:    []string{`Drop view "b // c".`},
+	}}, decodeAll(BlockedCauses(JoinBlockedCauses([]string{recipe}))))
+
+	assert.Equal(t, []BlockedCause{{Headline: `table "x : y" is too large`}},
+		decodeAll(BlockedCauses(JoinBlockedCauses([]string{SanitizeBlockedCause(`table "x ⁞ y" is too large`)}))))
+}
+
+func decodeAll(causes []string) []BlockedCause {
+	var decoded []BlockedCause
+	for _, cause := range causes {
+		decoded = append(decoded, DecodeBlockedCause(cause))
+	}
+	return decoded
+}
+
 func TestState_IsTerminal(t *testing.T) {
 	tests := []struct {
 		state    State

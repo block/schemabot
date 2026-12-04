@@ -21,7 +21,7 @@ import (
 // Open returns a working pool against a real PostgreSQL server: the
 // normalized DSN parses, the pool dials, and queries execute.
 func TestOpenAgainstPostgres(t *testing.T) {
-	dsn, _ := testutil.StartPostgres(t, "postgresconn_open")
+	dsn, _ := testutil.StartSharedPostgres(t, "postgresconn_open")
 
 	db, err := Open(dsn)
 	require.NoError(t, err)
@@ -43,7 +43,7 @@ func TestOpenPinsSessionTimezoneToUTC(t *testing.T) {
 	// server-versus-connection behavior alone.
 	t.Setenv("PGTZ", "")
 
-	dsn, adminDB := testutil.StartPostgres(t, "postgresconn_tz")
+	dsn, adminDB := testutil.StartSharedPostgres(t, "postgresconn_tz")
 
 	_, err := adminDB.ExecContext(t.Context(),
 		`ALTER DATABASE postgresconn_tz SET timezone = 'America/New_York'`)
@@ -76,7 +76,7 @@ func TestOpenPinsSessionTimezoneToUTC(t *testing.T) {
 // zone is west of UTC would otherwise store its local wall clock, hours behind
 // the session's now().
 func TestPoolsStoreTimestampParametersAsUTC(t *testing.T) {
-	dsn, adminDB := testutil.StartPostgres(t, "postgresconn_timestamps")
+	dsn, adminDB := testutil.StartSharedPostgres(t, "postgresconn_timestamps")
 	_, err := adminDB.ExecContext(t.Context(), `CREATE TABLE stamps (pool text PRIMARY KEY, recorded_at timestamp NOT NULL)`)
 	require.NoError(t, err)
 
@@ -115,6 +115,8 @@ func TestPoolsStoreTimestampParametersAsUTC(t *testing.T) {
 // authentication error, the pool re-resolves the DSN through reload, retries,
 // and the query succeeds without a restart.
 func TestOpenReloadableSurvivesPasswordRotation(t *testing.T) {
+	// A server of its own: the role's new password is server-wide, and the
+	// shared server would keep it for every later test.
 	dsn, adminDB := testutil.StartPostgres(t, "postgresconn_rotate")
 
 	// Pin one session for the rotation DDL. The adminDB pool itself holds the
@@ -179,7 +181,7 @@ func requireSessionStatementTimeout(t *testing.T, db *sql.DB, want string) {
 // Startup-packet parameters take precedence over ALTER DATABASE defaults,
 // which this pins.
 func TestWithStatementTimeoutOverridesDatabaseDefault(t *testing.T) {
-	dsn, adminDB := testutil.StartPostgres(t, "postgresconn_stmt")
+	dsn, adminDB := testutil.StartSharedPostgres(t, "postgresconn_stmt")
 
 	_, err := adminDB.ExecContext(t.Context(),
 		`ALTER DATABASE postgresconn_stmt SET statement_timeout = '50ms'`)
@@ -218,7 +220,7 @@ func TestWithStatementTimeoutOverridesDatabaseDefault(t *testing.T) {
 // whole bootstrap, and a database-level budget shorter than that wait would
 // otherwise cancel a trailing pod's legitimate queue.
 func TestWithStatementTimeoutZeroDisablesInheritedBudget(t *testing.T) {
-	dsn, adminDB := testutil.StartPostgres(t, "postgresconn_stmt_zero")
+	dsn, adminDB := testutil.StartSharedPostgres(t, "postgresconn_stmt_zero")
 
 	_, err := adminDB.ExecContext(t.Context(),
 		`ALTER DATABASE postgresconn_stmt_zero SET statement_timeout = '50ms'`)
@@ -246,7 +248,7 @@ func TestWithStatementTimeoutZeroDisablesInheritedBudget(t *testing.T) {
 // server cancels it over the real session exactly as it cancels a SET that a
 // slow server could not finish in time.
 func TestWithStatementTimeoutArmsUnderABudgetThatCancelsTheFirstAttempt(t *testing.T) {
-	dsn, adminDB := testutil.StartPostgres(t, "postgresconn_stmt_cancel")
+	dsn, adminDB := testutil.StartSharedPostgres(t, "postgresconn_stmt_cancel")
 
 	_, err := adminDB.ExecContext(t.Context(),
 		`ALTER DATABASE postgresconn_stmt_cancel SET statement_timeout = '50ms'`)
@@ -282,7 +284,7 @@ func TestWithStatementTimeoutArmsUnderABudgetThatCancelsTheFirstAttempt(t *testi
 // Omitting the option leaves whatever the platform set in place, so callers
 // that have not chosen a budget are not silently given one.
 func TestWithStatementTimeoutNegativeLeavesInheritedBudget(t *testing.T) {
-	dsn, adminDB := testutil.StartPostgres(t, "postgresconn_stmt_unset")
+	dsn, adminDB := testutil.StartSharedPostgres(t, "postgresconn_stmt_unset")
 
 	_, err := adminDB.ExecContext(t.Context(),
 		`ALTER DATABASE postgresconn_stmt_unset SET statement_timeout = '50ms'`)

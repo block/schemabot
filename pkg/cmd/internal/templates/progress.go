@@ -255,8 +255,11 @@ func shardFailureCallout(data ProgressData) string {
 	return ShardFailureCallout(data.State, data.Operations, data.Tables, data.Released)
 }
 
+// writeProgressStep prints the running statement's place in the engine's
+// step sequence, leaving out a sequence of one step as the PR comment does
+// (writeApplyStep).
 func writeProgressStep(data ProgressData) {
-	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 0 {
+	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 1 {
 		return
 	}
 	fmt.Printf("\nstep %d of %d", data.Step, data.StepsTotal)
@@ -666,8 +669,11 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 			// bar, as the PR comment's does.
 			writeTableLine(&b, t, glyph.Failed+" Failed%s", presentation.FailedReach(shardTaskStatuses(t), shardTotal(t)))
 		} else {
-			bar := ui.ProgressBarFailed(ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied))
-			writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+			if bar := ui.FailedRowCopyBar(t.PercentComplete, t.RowsCopied); bar != "" {
+				writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+			} else {
+				writeTableLine(&b, t, glyph.Failed+" Failed")
+			}
 		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))

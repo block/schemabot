@@ -93,6 +93,23 @@ func TestStopWithdrawsAQueuedStart(t *testing.T) {
 		assert.Equal(t, []string{"stop-withdraws-queued-start cli:bob"}, withdrawnCallers, "the PR is told once, with the stop's caller")
 	})
 
+	// The stop command's own path answers a finished apply before it reaches
+	// any engine, and a stopped apply is not finished, so a stop issued as a
+	// command still reaches the queued start and withdraws it.
+	t.Run("TheStopCommandStillWithdrawsTheStartOfAStoppedApply", func(t *testing.T) {
+		applyID := seedStoppedRollout(t, "stop-command-withdraws-queued-start", nil)
+		requestStart(t, applyID)
+
+		apply := getApply(t, ctx, stor, applyID)
+		resp, _, err := svc.stopApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob")
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusStartWithdrawn, resp.Status)
+
+		requireStatus(t, applyID, storage.ControlOperationStart, storage.ControlRequestCompleted)
+		assert.Equal(t, state.Apply.Stopped, getApply(t, ctx, stor, applyID).State, "the rollout stays stopped")
+	})
+
 	t.Run("LeavesTheStopToAClaimedOperation", func(t *testing.T) {
 		applyID := seedStoppedRollout(t, "stop-after-start-claimed", map[string]string{"eu": state.ApplyOperation.Resuming})
 		requestStart(t, applyID)

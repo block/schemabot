@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -216,4 +217,59 @@ type recordingFailedReleaser struct {
 func (r *recordingFailedReleaser) ReleaseFailedArtifacts(context.Context, *engine.ReleaseArtifactsRequest) (*engine.ReleaseArtifactsResult, error) {
 	r.calls++
 	return &engine.ReleaseArtifactsResult{}, nil
+}
+
+// A cancel lands while SET NOT NULL waits on a lock, after the helper's ADD
+// and VALIDATE completed. The cancel path reads the apply's tasks newest
+// first, so the helper's DROP comes before its ADD. The release reads them in
+// plan order, so the helper is the plan's own and the release drops it,
+// leaving the table to accept NULL as it did before the apply.
+func TestCancelledArtifactTablesReadsTasksInPlanOrder(t *testing.T) {
+	apply := &storage.Apply{ID: 8, ApplyIdentifier: "apply-8", Database: "shop"}
+	created := time.Date(2026, 12, 3, 19, 18, 11, 0, time.UTC)
+	step := func(id int64, ddl, taskState string) *storage.Task {
+		return &storage.Task{ID: id, CreatedAt: created, ApplyID: apply.ID, Namespace: "public", TableName: "nn_c", DDL: ddl, State: taskState}
+	}
+	newestFirst := []*storage.Task{
+		step(9, "ALTER TABLE public.nn_c DROP CONSTRAINT nn_c_v_not_null_check", state.Task.Cancelled),
+		step(8, "ALTER TABLE public.nn_c ALTER COLUMN v SET NOT NULL", state.Task.Cancelled),
+		step(7, "ALTER TABLE public.nn_c VALIDATE CONSTRAINT nn_c_v_not_null_check", state.Task.Completed),
+		step(6, "ALTER TABLE public.nn_c ADD CONSTRAINT nn_c_v_not_null_check CHECK (v IS NOT NULL) NOT VALID", state.Task.Completed),
+	}
+	c := &LocalClient{config: LocalConfig{Database: "shop", Type: storage.DatabaseTypePostgres}, logger: slog.Default()}
+
+	artifacts := c.cancelledArtifactTables(apply, newestFirst)["public"]
+
+	require.NotNil(t, artifacts)
+	assert.Equal(t, []string{"nn_c_v_not_null_check"}, artifacts.addedConstraints["nn_c"], "the helper is the plan's own, so the release may drop it")
+	assert.Empty(t, artifacts.droppedConstraints["nn_c"], "the plan drops no rule the table had")
+	assert.Empty(t, artifacts.heldConstraints["nn_c"])
+	assert.Equal(t, int64(9), newestFirst[0].ID, "the caller's slice is left as it was")
+}
+
+// A rule replaced under the same name in steps of its own: the plan drops
+// accounts_id_check, adds it back NOT VALID with a new rule, and the
+// validation fails. The cancel path reads the apply's tasks newest first, so
+// the ADD comes before the DROP. The release reads them in plan order, so it
+// sees the DROP of the rule the table had first, keeps the unvalidated rule
+// that is now the only one checking the table's writes, and records why.
+func TestCancelledArtifactTablesKeepsARuleReplacedUnderTheSameNameReadNewestFirst(t *testing.T) {
+	apply := &storage.Apply{ID: 9, ApplyIdentifier: "apply-9", Database: "shop"}
+	created := time.Date(2026, 12, 3, 19, 18, 11, 0, time.UTC)
+	step := func(id int64, ddl, taskState string) *storage.Task {
+		return &storage.Task{ID: id, CreatedAt: created, ApplyID: apply.ID, Namespace: "public", TableName: "accounts", DDL: ddl, State: taskState}
+	}
+	newestFirst := []*storage.Task{
+		step(12, "ALTER TABLE public.accounts VALIDATE CONSTRAINT accounts_id_check", state.Task.Failed),
+		step(11, "ALTER TABLE public.accounts ADD CONSTRAINT accounts_id_check CHECK (id > 50) NOT VALID", state.Task.Completed),
+		step(10, "ALTER TABLE public.accounts DROP CONSTRAINT accounts_id_check", state.Task.Completed),
+	}
+	c := &LocalClient{config: LocalConfig{Database: "shop", Type: storage.DatabaseTypePostgres}, logger: slog.Default()}
+
+	artifacts := c.cancelledArtifactTables(apply, newestFirst)["public"]
+
+	require.NotNil(t, artifacts)
+	assert.Empty(t, artifacts.addedConstraints["accounts"], "the replacement is the table's only rule, so the release keeps it")
+	assert.Equal(t, []string{"accounts_id_check"}, artifacts.droppedConstraints["accounts"], "the plan drops the rule the table had")
+	assert.Equal(t, map[string]string{"accounts_id_check": "its plan also drops a rule the table had"}, artifacts.heldConstraints["accounts"])
 }

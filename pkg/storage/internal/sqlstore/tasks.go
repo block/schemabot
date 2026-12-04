@@ -634,6 +634,7 @@ func (s *taskStore) GetByApplyID(ctx context.Context, applyID int64) ([]*storage
 					AND ao.operation_key = CONCAT(t.namespace, '/', t.shard, '/', COALESCE(t.table_name, ''))
 				)
 			)
+		-- Keep this order in sync with storage.CompareTasksInPlanOrder.
 		ORDER BY t.created_at, t.id
 	`, applyID, storage.ApplyOperationKindWork)
 	if err != nil {
@@ -875,9 +876,10 @@ func (s *taskStore) directTableOwners(ctx context.Context, ref storage.TableRef)
 
 // newObjectSetCandidateFilter selects the tasks that may hold a set of new
 // objects creating the table in a ref. The leading columns are the prefix of
-// the tasks index. A set is stored under a table, creates a type and a table,
-// and mentions the table's name, so a task that lacks any of these, such as a
-// standalone CREATE TYPE, is left out before its DDL is read. The text matches
+// the tasks index. A set is stored under a table, creates a table and either
+// a type or a second table, and mentions the table's name, so a task that
+// lacks any of these, such as a standalone CREATE TYPE or one table with its
+// indexes, is left out before its DDL is read. The text matches
 // are on the lowercased DDL, and the name's pattern spans a doubled quote, so
 // a name that has to be quoted in the DDL ("Refund""Items") still matches. A
 // match is only a candidate; parsing decides.
@@ -886,12 +888,12 @@ const newObjectSetCandidateFilter = `
 		  AND table_name != '' AND table_name != ?
 		  AND repository != '' AND pull_request > 0
 		  AND LOWER(ddl) LIKE ? ESCAPE '!'
-		  AND LOWER(ddl) LIKE ? ESCAPE '!'
+		  AND (LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!')
 		  AND LOWER(ddl) LIKE ? ESCAPE '!'`
 
 func newObjectSetCandidateArgs(ref storage.TableRef) []any {
 	return []any{ref.Database, ref.DatabaseType, ref.Environment, ref.TableName,
-		"%create type%", "%create table%", newObjectSetNamePattern(ref.TableName)}
+		"%create table%", "%create type%", "%create table%create table%", newObjectSetNamePattern(ref.TableName)}
 }
 
 // newObjectSetOwners returns the pull requests whose stored set of new

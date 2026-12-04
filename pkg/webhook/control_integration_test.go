@@ -575,6 +575,104 @@ func TestE2EStartCommandRejectsCompletedApply(t *testing.T) {
 	assertReactionEventually(t, reactions)
 }
 
+// An operator comments cancel or stop on a schema change that already
+// finished. The command has nothing to act on, so the reply is headed by that
+// outcome rather than as a failure, its line says how the schema change
+// finished, and no control request is recorded.
+func TestE2EControlCommandOnFinishedApplyIsHeadedByTheOutcome(t *testing.T) {
+	tests := []struct {
+		name            string
+		applyIdentifier string
+		database        string
+		finished        string
+		operation       storage.ControlOperation
+		post            func(t *testing.T, h *Handler, applyIdentifier, user string)
+		heading         string
+		want            string
+	}{
+		{
+			name:            "cancel of a completed schema change",
+			applyIdentifier: "apply_cfab3457",
+			database:        "cancel_pr_comments_completed_db",
+			finished:        state.Apply.Completed,
+			operation:       storage.ControlOperationCancel,
+			post:            postCancelCommand,
+			heading:         "## ℹ️ Nothing to Cancel",
+			want:            "Schema change already completed, so there is nothing to cancel.",
+		},
+		{
+			name:            "stop of a failed schema change",
+			applyIdentifier: "apply_cfab3458",
+			database:        "stop_pr_comments_failed_db",
+			finished:        state.Apply.Failed,
+			operation:       storage.ControlOperationStop,
+			post:            postStopCommand,
+			heading:         "## ℹ️ Nothing to Stop",
+			want:            "Schema change already failed, so there is nothing to stop.",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
+			require.NoError(t, err)
+			require.NoError(t, schemabotDB.PingContext(ctx))
+
+			store := mysqlstore.New(schemabotDB)
+			cleanupStopCommandTestRows(t, schemabotDB, tt.applyIdentifier, tt.database)
+			t.Cleanup(func() {
+				cleanupStopCommandTestRows(t, schemabotDB, tt.applyIdentifier, tt.database)
+				utils.CloseAndLog(schemabotDB)
+			})
+
+			applyID := createStopCommandApply(t, store, tt.applyIdentifier, tt.database)
+			storedApply, err := store.Applies().GetByApplyIdentifier(ctx, tt.applyIdentifier)
+			require.NoError(t, err)
+			require.NotNil(t, storedApply)
+			storedApply.State = tt.finished
+			storedApply.UpdatedAt = time.Now().UTC()
+			require.NoError(t, store.Applies().Update(ctx, storedApply))
+
+			client, mux := setupGitHubServer(t)
+			comments := make(chan string, 10)
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Body string `json:"body"`
+				}
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				comments <- body.Body
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+			})
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+			})
+
+			service := apiServiceForStopCommandTest(t, store, tt.database)
+			service.RegisterTernClient(tt.database, "staging", &stopCommandTernClient{})
+			h := &Handler{
+				insecureSkipSignatureVerification: true,
+				service:                           service,
+				ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+				logger:                            testLogger(),
+			}
+
+			tt.post(t, h, tt.applyIdentifier, "alice")
+			comment := readComment(t, comments)
+			assert.True(t, strings.HasPrefix(comment, tt.heading), "the heading names the outcome, got: %q", comment)
+			assert.Contains(t, comment, tt.want)
+			assert.Contains(t, comment, "@alice")
+			assert.NotContains(t, comment, "Failed")
+			assert.NotContains(t, comment, "### Error")
+
+			pending, err := store.ControlRequests().GetPending(ctx, applyID, tt.operation)
+			require.NoError(t, err)
+			assert.Nil(t, pending, "a command with nothing to act on records no request")
+		})
+	}
+}
+
 // TestE2ECutoverCommandRecordsDurableRequest verifies that a PR comment
 // cutover command records durable operator intent for the exact apply and
 // environment, then leaves the operator owner to perform the data-plane action.

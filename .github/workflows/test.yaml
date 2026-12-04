@@ -113,6 +113,12 @@ jobs:
             ~/.cache/go-build
           key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
           restore-keys: go-${{ runner.os }}-${{ runner.arch }}-
+      # This job saves the cache that every other job restores, starting from
+      # the newest saved one, so without pruning each save keeps everything
+      # every earlier save held. Marking the restored entries here lets the
+      # prune step below keep only what this job's builds used.
+      - name: "Mark the restored Go build cache"
+        run: scripts/ci/go-build-cache.sh mark
       - name: "Build"
         run: go build -v ./...
       - name: "Vet (all tags)"
@@ -131,6 +137,10 @@ jobs:
       # cover them. Compiling them here puts that build in the saved cache.
       - name: "Warm static-binary cache"
         run: CGO_ENABLED=0 GOOS=linux go build -o /dev/null ./pkg/cmd ./cmd/localscale
+      # Runs on every event, not only before a save, so a pull request's run
+      # shows how large the saved cache would be and exercises the prune.
+      - name: "Prune the Go build cache to what this job used"
+        run: scripts/ci/go-build-cache.sh prune
       # Only pushes to main save the cache. A cache saved from a pull request
       # or merge queue ref is readable only from that ref, so it helps no
       # run outside that ref, and at about a gigabyte each those copies fill the
