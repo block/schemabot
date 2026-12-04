@@ -721,8 +721,8 @@ func classifyRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarge
 // a table the copy process refuses the statement whatever else the apply runs,
 // so the engine's default path fails it. The judgement reads the target's
 // version, and the table's instant row versions when the statement adds or
-// drops a column, so it covers the clauses MySQL performs natively on some
-// versions and not others. A table that is refused only because other tables'
+// drops a column, so it covers a column change MySQL can no longer perform
+// natively once the table has used all its instant row versions. A table that is refused only because other tables'
 // foreign keys reference it, or because of its triggers, answers false: it can
 // be accepted by the time the engine runs, since a direct statement on a child
 // that drops its foreign key runs first. A false answer leaves the statement

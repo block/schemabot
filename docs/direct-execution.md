@@ -141,14 +141,12 @@ not one of them. MySQL 8.0.29 and later can move a column in the same statement
 that adds or drops one, so on those versions a move alone does not block such a
 statement.
 
-The judgement reads the target's version and, when the statement adds or drops
-a column, how many instant changes the table has used. Before MySQL 8.0.29,
-`DROP COLUMN`, an `ADD COLUMN` anywhere but after the table's existing columns,
-and any move also require a copy. From 8.0.29, adding or dropping a column
-requires one once the table has used all the instant changes its version allows
-(64 before MySQL 9.0, 255 from MySQL 9.1). Reading that count needs the
-`PROCESS` privilege, which direct execution also needs to end the sessions
-that block its statement.
+The judgement also reads, from the target, how many instant changes the table
+has used when the statement adds or drops a column. Once the table has used all
+the instant changes its MySQL version allows (64 from 8.0.29 until 9.0, 255
+from 9.1), adding or dropping a column other than a virtual generated one
+requires a copy. Reading that count needs the `PROCESS` privilege, which direct
+execution also needs to end the sessions that block its statement.
 
 A blocked verdict names the foreign key refusal, the clause that requires a
 copy, and the limit that kept the table off direct execution, for example:
