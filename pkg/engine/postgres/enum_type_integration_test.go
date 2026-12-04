@@ -756,6 +756,36 @@ func TestEngineApplyLeavesNoTypeWhenTheExistingTableRefusesItsColumn(t *testing.
 	assert.Zero(t, types, "the type's create rolled back with the column add")
 }
 
+// A change creates an enum type and adds a column of it to an existing table
+// larger than the engine's table size limit. Adding a nullable column is a
+// catalog-only change, so neither the plan nor the apply refuses the table
+// for its size, and the apply runs the type and the column together.
+func TestEngineApplyAddsAColumnOfANewTypeToATableOverTheSizeLimit(t *testing.T) {
+	const database = "apply_enum_new_type_large_table_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.customers (id bigint PRIMARY KEY);
+		INSERT INTO public.customers (id) SELECT generate_series(1, 1000)`)
+	require.NoError(t, err)
+	eng := NewWithTableSizeLimit(1)
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+	}}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	assert.Empty(t, plan.Changes[0].TableChanges[0].ExecutionMode, "a catalog-only column passes the size gate")
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	assert.Equal(t, []string{"new", "shipped"}, liveLabels(t, db))
+}
+
 // plannedStatements splits a planned change's DDL into its statements.
 func plannedStatements(t *testing.T, script string) []string {
 	t.Helper()

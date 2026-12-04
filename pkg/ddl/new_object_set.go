@@ -52,6 +52,23 @@ func (s NewObjectSet) TableStatements(table string) []string {
 	return statements
 }
 
+// AlterStatements returns the ALTER TABLE statements that add columns to the
+// existing table, in order, or nil when the set does not alter table.
+func (s NewObjectSet) AlterStatements(table string) []string {
+	var statements []string
+	alterIndex := -1
+	for i, stmt := range s.Statements {
+		if s.statementTypes[i] != StatementAlterTable {
+			continue
+		}
+		alterIndex++
+		if alterIndex < len(s.Alters) && s.Alters[alterIndex] == table {
+			statements = append(statements, stmt)
+		}
+	}
+	return statements
+}
+
 // ReadNewObjectSet reads script as a set of new objects when its first
 // statement is CREATE TYPE or it creates more than one table, the two shapes
 // only a set takes. For any other script it returns isSet false and no

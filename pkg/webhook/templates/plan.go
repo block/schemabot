@@ -2404,7 +2404,7 @@ func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.P
 						counts.AddOther()
 						continue
 					}
-					counts.AddNewObjects(ks.Keyspace, newObjects.Types, newObjects.Tables)
+					counts.AddNewObjects(ks.Keyspace, newObjects.Types, newObjects.Tables, newObjects.Alters)
 					continue
 				}
 				stmtType, table = createSet.Type, createSet.Table

@@ -235,6 +235,49 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NUL
 	assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), "**2** tables to create, **1** type to create")
 }
 
+// A PostgreSQL set that also adds columns of its new type to existing tables
+// counts each table it alters on both surfaces (UX-6). A set that creates no
+// table is stored under its first altered table as an alter, and the CLI
+// reads it as a set all the same.
+func TestPlanSummarySurfacesCountTheTablesASetAlters(t *testing.T) {
+	for name, tc := range map[string]struct {
+		changeType string
+		table      string
+		set        string
+		want       []string
+		wantPR     string
+	}{
+		"a type and an existing table": {
+			changeType: "CHANGE_TYPE_ALTER",
+			table:      "orders",
+			set: `CREATE TYPE app.order_status AS ENUM ('pending', 'paid');
+ALTER TABLE app.orders ADD COLUMN status app.order_status;`,
+			want:   []string{"1 table to alter", "1 type to create"},
+			wantPR: "**1** table to alter, **1** type to create",
+		},
+		"a type, a new table and an existing table": {
+			changeType: "CHANGE_TYPE_CREATE",
+			table:      "refunds",
+			set: `CREATE TYPE app.order_status AS ENUM ('pending', 'paid');
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+ALTER TABLE app.orders ADD COLUMN status app.order_status;`,
+			want:   []string{"1 table to create", "1 table to alter", "1 type to create"},
+			wantPR: "**1** table to create, **1** table to alter, **1** type to create",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cliChanges := []DDLChange{{ChangeType: tc.changeType, Namespace: "app", TableName: tc.table, DDL: tc.set}}
+			commentData := webhooktemplates.PlanCommentData{
+				DatabaseType: "postgres",
+				Changes:      []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{tc.set}}},
+			}
+
+			assert.Equal(t, tc.want, ddlSummaryParts(cliChanges))
+			assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), tc.wantPR)
+		})
+	}
+}
+
 // schemaFileAttack is text a schema file can carry into a plan: it plants a
 // hyperlink, clears the screen, returns to the start of the line, opens a
 // control sequence with a C1 rune and reverses the text after it.

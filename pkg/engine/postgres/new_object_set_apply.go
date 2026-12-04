@@ -94,7 +94,7 @@ func newObjectSetTables(set ddl.NewObjectSet) [][]string {
 // the columns to the existing tables, reads each new object back before it
 // commits, and rolls back the whole set if any statement fails, so a failure
 // leaves the schema as the plan found it.
-func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, tableOwner string, tableSizeLimit int64) error {
+func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, tableOwner string) error {
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {
 		return fmt.Errorf("select PostgreSQL statement parser: %w", err)
@@ -149,7 +149,12 @@ func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeA
 		if err != nil {
 			return fmt.Errorf("parse planned change of PostgreSQL table %q: %w", table, err)
 		}
-		live, err := preflight.CheckTable(ctx, pool, change.namespace, table, tableSizeLimit)
+		// The table is proven without a size limit: pg-sprite proves, before
+		// the set runs, that every column it adds is a catalog-only change,
+		// which costs the same on a table of any size, and refuses the set
+		// otherwise. The plan exempts the same proven additions from its size
+		// gate, so a plan that passed is not refused here for the table's size.
+		live, err := preflight.CheckTable(ctx, pool, change.namespace, table, preflight.NoSizeLimit)
 		if err != nil {
 			return fmt.Errorf("verify PostgreSQL table %q before adding its columns: %w", table, err)
 		}

@@ -875,11 +875,12 @@ func (s *taskStore) directTableOwners(ctx context.Context, ref storage.TableRef)
 }
 
 // newObjectSetCandidateFilter selects the tasks that may hold a set of new
-// objects creating the table in a ref. The leading columns are the prefix of
-// the tasks index. A set is stored under a table, creates a table and either
-// a type or a second table, and mentions the table's name, so a task that
-// lacks any of these, such as a standalone CREATE TYPE or one table with its
-// indexes, is left out before its DDL is read. The text matches
+// objects creating or adding columns to the table in a ref. The leading
+// columns are the prefix of the tasks index. A set is stored under a table,
+// either creates a type and then creates or alters a table, or creates two
+// tables, and mentions the table's name, so a task that lacks any of these,
+// such as a standalone CREATE TYPE or one table with its indexes, is left out
+// before its DDL is read. The text matches
 // are on the lowercased DDL, and the name's pattern spans a doubled quote, so
 // a name that has to be quoted in the DDL ("Refund""Items") still matches. A
 // match is only a candidate; parsing decides.
@@ -887,21 +888,21 @@ const newObjectSetCandidateFilter = `
 		database_name = ? AND database_type = ? AND environment = ?
 		  AND table_name != '' AND table_name != ?
 		  AND repository != '' AND pull_request > 0
-		  AND LOWER(ddl) LIKE ? ESCAPE '!'
-		  AND (LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!')
+		  AND (LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!')
 		  AND LOWER(ddl) LIKE ? ESCAPE '!'`
 
 func newObjectSetCandidateArgs(ref storage.TableRef) []any {
 	return []any{ref.Database, ref.DatabaseType, ref.Environment, ref.TableName,
-		"%create table%", "%create type%", "%create table%create table%", newObjectSetNamePattern(ref.TableName)}
+		"%create type%create table%", "%create type%alter table%", "%create table%create table%", newObjectSetNamePattern(ref.TableName)}
 }
 
 // newObjectSetOwners returns the pull requests whose stored set of new
-// objects creates the table in ref under another table's task.
+// objects creates the table in ref, or adds columns to it, under another
+// table's task.
 //
 // It reads the candidate tasks of the pull requests that stored one most
 // recently, within storage.NewObjectSetCandidateLimit, and parses each to
-// confirm it creates the table. A candidate that cannot be read as a set
+// confirm it creates or alters the table. A candidate that cannot be read as a set
 // counts as an owner, the direction that names a pull request rather than
 // missing the one that created the table.
 func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
@@ -948,7 +949,7 @@ func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef
 			owners = append(owners, owner)
 			continue
 		}
-		if slices.Contains(set.Tables, ref.TableName) {
+		if slices.Contains(set.Tables, ref.TableName) || slices.Contains(set.Alters, ref.TableName) {
 			owners = append(owners, owner)
 		}
 	}

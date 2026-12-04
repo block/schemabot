@@ -2840,7 +2840,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		return executeEnumTypeCreate(ctx, pool, change, tableOwner)
 	}
 	if change.newObjectSet {
-		return executeNewObjectSet(ctx, pool, change, tracker, tableOwner, tableSizeLimit)
+		return executeNewObjectSet(ctx, pool, change, tracker, tableOwner)
 	}
 	if change.droppedTable != "" {
 		return executeTableDrop(ctx, pool, change, tracker, logger)
