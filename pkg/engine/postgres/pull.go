@@ -153,10 +153,6 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 	return response, nil
 }
 
-// incompleteBaselineListed is how many refused tables an incomplete-baseline
-// refusal names before it counts the rest.
-const incompleteBaselineListed = 10
-
 // incompleteBaselineError answers a pull that would leave tables out of the
 // baseline it returns. When every left-out table has a shape a schema file
 // cannot describe, every retry meets the same tables, so it is a refusal: it
@@ -164,29 +160,16 @@ const incompleteBaselineListed = 10
 // rest. A renderer or parser failure, or any other error, is the engine's own
 // failure and stays one.
 func incompleteBaselineError(err error, refusals []error) error {
-	tables := make([]string, 0, len(refusals))
+	tables := make([]engine.UnrepresentableTable, 0, len(refusals))
 	for _, refused := range refusals {
 		var refusal *tableRefusal
 		if !errors.As(refused, &refusal) || !refusal.describesShape() {
 			return err
 		}
-		tables = append(tables, fmt.Sprintf("%s.%s (%s)", refusal.namespace, refusal.table, refusal.reason))
+		tables = append(tables, engine.UnrepresentableTable{Namespace: refusal.namespace, Table: refusal.table, Reason: refusal.reason})
 	}
-	slices.Sort(tables)
-	listed := tables
-	more := ""
-	if len(tables) > incompleteBaselineListed {
-		listed = tables[:incompleteBaselineListed]
-		more = fmt.Sprintf(", and %d more", len(tables)-incompleteBaselineListed)
-	}
-	subject := "1 table"
-	if len(tables) != 1 {
-		subject = fmt.Sprintf("%d tables", len(tables))
-	}
-	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(err,
-		"%s cannot be described by a schema file, so the pull returns nothing rather than part of the database: %s%s. "+
-			"Pull again with skip_unrepresentable_tables to get every other table, with these listed in skipped_tables",
-		subject, strings.Join(listed, "; "), more)}
+	unrepresentable := &engine.UnrepresentableTablesError{Tables: tables, Err: err}
+	return unrepresentable.Refusal(func(namespace string) string { return namespace })
 }
 
 // baselinePolicy says which live tables a rendered baseline must carry and

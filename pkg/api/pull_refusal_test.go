@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
+	"github.com/block/spirit/pkg/utils"
 )
 
 // Every 400 from POST /api/pull carries error_code invalid_request, so a client
@@ -177,4 +180,45 @@ func TestPullSchemaHandlerKeepsServerFailuresOutOfInvalidRequest(t *testing.T) {
 			assert.Empty(t, decodeErrorResponse(t, rec).ErrorCode, "a server-side pull failure carries no error code")
 		})
 	}
+}
+
+// A PostgreSQL target whose schema override maps one namespace serves only
+// that one, so a pull of any other namespace, such as a typo, is refused as
+// a request to correct: 400 invalid_request naming the namespace the target
+// serves, rather than an internal error the caller is told to retry.
+func TestPullSchemaHandlerRefusesANamespaceTheSchemaOverridesDoNotMap(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client, err := tern.NewLocalClient(tern.LocalConfig{
+		Database:        "orders",
+		Type:            storage.DatabaseTypePostgres,
+		TargetDSN:       "postgres://schemabot@127.0.0.1:1/orders",
+		SchemaOverrides: map[string]string{"app": "app_production"},
+	}, &mockStorage{}, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(client) })
+	cfg := &ServerConfig{
+		Databases: map[string]DatabaseConfig{
+			"orders": {
+				Type:         storage.DatabaseTypePostgres,
+				Environments: map[string]EnvironmentConfig{"production": {Target: "orders-production", Deployment: "primary"}},
+			},
+		},
+		TernDeployments: TernConfig{"primary": {"production": "tern.example.com:80"}},
+	}
+	svc := New(&mockStorage{}, cfg, map[string]tern.Client{"primary/production": client}, logger)
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull",
+		strings.NewReader(`{"database":"orders","environment":"production","namespaces":["appp"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
+	assert.Equal(t, `pull schema failed: namespace "appp" is not one this target serves. Pull "app" instead`, resp.Error)
+	assert.NotContains(t, resp.Error, "_production", "the physical schemas stay server configuration")
 }
