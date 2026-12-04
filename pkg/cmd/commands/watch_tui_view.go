@@ -219,7 +219,7 @@ func (m WatchModel) progressSections() (string, string) {
 		if m.applyID != "" {
 			f.WriteString(templates.FormatNextCommand(templates.ResumeLabel, templates.ControlCommand("start", m.applyID, m.environment)))
 		} else {
-			fmt.Fprintf(&f, "Use '%s' to find the apply ID.\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
+			fmt.Fprintf(&f, "Use '%s' to find the apply ID.\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
 		}
 	case isCuttingOver:
 		// During cutover, show minimal footer - no detach/stop allowed
@@ -247,7 +247,7 @@ func (m WatchModel) progressSections() (string, string) {
 			if m.applyID != "" {
 				fmt.Fprintf(&f, "To proceed: %s\n", templates.ControlCommand("start", m.applyID, m.environment))
 			} else {
-				fmt.Fprintf(&f, "To find the apply ID: %s\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
+				fmt.Fprintf(&f, "To find the apply ID: %s\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
 			}
 			f.WriteString("Watching for deploy... (ESC to detach)\n")
 		}
@@ -261,7 +261,7 @@ func (m WatchModel) progressSections() (string, string) {
 			if m.applyID != "" {
 				fmt.Fprintf(&f, "To proceed: %s\n", templates.ControlCommand("cutover", m.applyID, m.environment))
 			} else {
-				fmt.Fprintf(&f, "To find the apply ID: %s\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
+				fmt.Fprintf(&f, "To find the apply ID: %s\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
 			}
 			f.WriteString("Watching for cutover... (ESC to detach)\n")
 		}
@@ -448,7 +448,7 @@ func (m WatchModel) detachedView() string {
 			fmt.Fprintf(&b, "To cancel:   %s\n", templates.ControlCommand(command, m.applyID, m.environment))
 		}
 	} else {
-		fmt.Fprintf(&b, "Find apply:  %s\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
+		fmt.Fprintf(&b, "Find apply:  %s\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
 	}
 	return b.String()
 }

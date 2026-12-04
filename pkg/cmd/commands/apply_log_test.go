@@ -88,7 +88,7 @@ func TestLogfmtEscape(t *testing.T) {
 		{"carriage return", "line\rbreak", `line\rbreak`},
 		{"tab", "col\tcol", `col\tcol`},
 		{"mixed", "err: \"bad\"\ndetail\\end", `err: \"bad\"\ndetail\\end`},
-		{"terminal controls", hostileServerText, `refused]8;;evil by\r the\nserver today[2J`},
+		{"terminal controls", hostileRefusalText, `refused]8;;evil by\r the\nserver today[2J`},
 		{"non-ASCII text", "tábla ✓", "tábla ✓"},
 	}
 	for _, tt := range tests {

@@ -868,13 +868,13 @@ func TestWatchModel_EnterTriggersSkipRevert(t *testing.T) {
 	}
 }
 
-// hostileServerText is a server message carrying the control runes a terminal
+// hostileRefusalText is a server message carrying the control runes a terminal
 // acts on: a hyperlink, a clear screen, a carriage return, a line break, a C1
 // CSI and a right-to-left override.
-const hostileServerText = "refused\x1b]8;;evil\x07 by\r the\nserver\u009b\u202e today\x1b[2J"
+const hostileRefusalText = "refused\x1b]8;;evil\x07 by\r the\nserver\u009b\u202e today\x1b[2J"
 
-// hostileRunes are the runes of hostileServerText a terminal would act on.
-var hostileRunes = []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"}
+// hostileRefusalRunes are the runes of hostileRefusalText a terminal would act on.
+var hostileRefusalRunes = []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"}
 
 // A start, cutover, stop or skip-revert the server refuses shows the server's
 // message in the watch as plain text on one line, so the message cannot
@@ -882,7 +882,7 @@ var hostileRunes = []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"}
 func TestWatchModel_RefusedControlShowsServerMessageAsPlainLine(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ControlResponse{ErrorMessage: hostileServerText}))
+		assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ControlResponse{ErrorMessage: hostileRefusalText}))
 	}))
 	t.Cleanup(server.Close)
 

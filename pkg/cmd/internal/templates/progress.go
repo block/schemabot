@@ -376,14 +376,16 @@ func FormatNamespacedTablesWithActivity(tables []TableProgress, activityBar, act
 // keyspace surfaced on a progress response's display metadata that carries a
 // diff to show. Returns empty when no change does. A keyspace's diff is a
 // VSchema diff (not SQL), rendered with diff coloring via colorizeDiffLine.
+// The namespace, status and diff are decoded from JSON, whose escapes can carry
+// control runes, so those are removed before coloring.
 func FormatVSchemaStatus(changes []apitypes.VSchemaChange) string {
 	var b strings.Builder
 	for _, c := range changes {
 		if c.Diff == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "    ~ VSchema (%s): %s\n", c.Namespace, ui.VSchemaStatusLabel(c.Status))
-		b.WriteString(FormatVSchemaDiff(c.Diff, indentContent))
+		fmt.Fprintf(&b, "    ~ VSchema (%s): %s\n", ui.TerminalSafeLine(c.Namespace), ui.VSchemaStatusLabel(ui.TerminalSafeLine(c.Status)))
+		b.WriteString(FormatVSchemaDiff(ui.TerminalSafe(c.Diff), indentContent))
 	}
 	if b.Len() == 0 {
 		return ""
@@ -1135,8 +1137,11 @@ func WriteStartSuccess(data StartData) {
 // ProgressCommand is the command that watches an apply on the server and in
 // the environment this run addressed. A wrapper may route an omitted
 // environment to a default one, so the environment is named whenever this run
-// knew it, along with the routing flags the operator passed.
+// knew it, along with the routing flags the operator passed. Control runes
+// are dropped from the apply ID and environment, which can come from a server
+// response.
 func ProgressCommand(applyID, environment string) string {
+	applyID, environment = ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment)
 	if environment == "" {
 		return cliname.Command("progress", applyID)
 	}
