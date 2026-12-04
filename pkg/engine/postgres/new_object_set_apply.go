@@ -19,7 +19,8 @@ import (
 )
 
 // newObjectSetForApply admits a planned set of new objects: the enum types
-// and new tables a plan creates in one transaction. ok is false when the DDL
+// and new tables a plan creates in one transaction, and the columns of those
+// types it adds to existing tables. ok is false when the DDL
 // does not start with CREATE TYPE, so the caller admits it by its other
 // shapes. DDL that starts with CREATE TYPE and is not an admitted set is an
 // error naming why, since no other planned shape starts that way.
@@ -50,8 +51,16 @@ func newObjectSetForApply(req *engine.ApplyRequest, tc engine.TableChange) (chan
 			return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: %w", tc.Table, err)
 		}
 	}
+	for i, statement := range set.Statements {
+		if set.StatementType(i) != ddl.StatementAlterTable {
+			continue
+		}
+		if _, err := preflight.RequiredTier([]string{statement}); err != nil {
+			return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: SchemaBot's PostgreSQL support does not execute this statement shape yet", tc.Table)
+		}
+	}
 	slog.Info("PostgreSQL apply admits a set of new objects created in one transaction",
-		"database", req.Database, "namespace", namespace, "table", tc.Table, "enum_types", set.Types, "tables", set.Tables)
+		"database", req.Database, "namespace", namespace, "table", tc.Table, "enum_types", set.Types, "tables", set.Tables, "altered_tables", set.Alters)
 	return nativeApply{
 		database:     req.Database,
 		namespace:    namespace,
@@ -79,12 +88,13 @@ func newObjectSetTables(set ddl.NewObjectSet) [][]string {
 
 // executeNewObjectSet creates a set of new objects in one transaction. The
 // role's right to create in the schema, as the configured table owner when
-// there is one, and every name's absence are proven in the session that
-// executes, because what held at plan time proves nothing now. pg-sprite
-// then creates the types and tables in one transaction, reads each one back
-// before it commits, and rolls back the whole set if any statement fails, so
-// a failure leaves the schema as the plan found it.
-func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, tableOwner string) error {
+// there is one, every name's absence, and each existing table the set
+// alters are proven in the session that executes, because what held at plan
+// time proves nothing now. pg-sprite then creates the types and tables, adds
+// the columns to the existing tables, reads each new object back before it
+// commits, and rolls back the whole set if any statement fails, so a failure
+// leaves the schema as the plan found it.
+func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeApply, tracker *progress.Tracker, tableOwner string, tableSizeLimit int64) error {
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {
 		return fmt.Errorf("select PostgreSQL statement parser: %w", err)
@@ -130,6 +140,21 @@ func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeA
 		}
 		set.Tables = append(set.Tables, executor.CreateSetTable{Absent: absent, Desired: desired})
 	}
+	for i, statement := range parsed.Statements {
+		if parsed.StatementType(i) != ddl.StatementAlterTable {
+			continue
+		}
+		table := parsed.Alters[len(set.Alters)]
+		st, err := pgstatement.ParseOne(statement)
+		if err != nil {
+			return fmt.Errorf("parse planned change of PostgreSQL table %q: %w", table, err)
+		}
+		live, err := preflight.CheckTable(ctx, pool, change.namespace, table, tableSizeLimit)
+		if err != nil {
+			return fmt.Errorf("verify PostgreSQL table %q before adding its columns: %w", table, err)
+		}
+		set.Alters = append(set.Alters, executor.CreateSetAlter{Table: live, Statement: st})
+	}
 	reviewed, err := reviewedNewObjectSetStatements(change.namespace, set, parsed.Tables)
 	if err != nil {
 		return fmt.Errorf("create the new objects with table %q: %w", change.table, err)
@@ -145,14 +170,15 @@ func executeNewObjectSet(ctx context.Context, pool *pgxpool.Pool, change nativeA
 	if _, err := executor.ExecuteReviewedCreateSetWithProgress(ctx, pool, set, reviewed, executor.Budget{
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 	}, executor.DefaultRetryPolicy(), tracker); err != nil {
-		return fmt.Errorf("create enum types %v and tables %v in PostgreSQL schema %q in one transaction: %w", parsed.Types, parsed.Tables, change.namespace, err)
+		return fmt.Errorf("create enum types %v and tables %v and add columns to tables %v in PostgreSQL schema %q in one transaction: %w", parsed.Types, parsed.Tables, parsed.Alters, change.namespace, err)
 	}
 	return nil
 }
 
 // reviewedNewObjectSetStatements returns the statements set runs, in the
 // order the plan showed them. The plan lists the tables in the order
-// pg-sprite runs them, so a set whose tables pg-sprite would now run in
+// pg-sprite runs them, and the changes to existing tables after them in the
+// order it gave them, so a set whose tables pg-sprite would now run in
 // another order is refused before any DDL rather than run in an order no one
 // reviewed.
 func reviewedNewObjectSetStatements(namespace string, set executor.CreateSet, reviewedTables []string) ([]string, error) {
@@ -164,7 +190,11 @@ func reviewedNewObjectSetStatements(namespace string, set executor.CreateSet, re
 	for _, table := range set.Tables {
 		tables = append(tables, table.Desired)
 	}
-	planned, err := executor.PlanCreateSet(namespace, types, tables)
+	alters := make([]pgstatement.Statement, 0, len(set.Alters))
+	for _, alter := range set.Alters {
+		alters = append(alters, alter.Statement)
+	}
+	planned, err := executor.PlanCreateSetWithAlters(namespace, types, tables, alters)
 	if err != nil {
 		return nil, fmt.Errorf("order the set of new objects in schema %q: %w", namespace, err)
 	}

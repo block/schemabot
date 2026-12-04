@@ -12,11 +12,12 @@ import (
 )
 
 // newEnumTypeUseError refuses a table that uses an enum type the same plan
-// creates when the two cannot be created in one transaction: the table
-// already exists, declares row security, or does not plan as one create. The
-// apply commits those changes on their own, so a table change that failed
-// after the type's create would leave the type behind. The type is applied
-// first and the table follows in a later change.
+// creates when the two cannot run in one transaction: a new table that
+// declares row security or does not plan as one create, or an existing table
+// whose change does more than add plain columns of the new types. The apply
+// commits those changes on their own, so a table change that failed after the
+// type's create would leave the type behind. The type is applied first and
+// the table follows in a later change.
 type newEnumTypeUseError struct {
 	table string
 	types []string
@@ -76,8 +77,8 @@ func refuseNewEnumTypeUse(ctx context.Context, pool *pgxpool.Pool, database, nam
 	return &newEnumTypeUseError{table: definition.Table(), types: used}
 }
 
-// plannedWithNewEnumTypes is a new table planned with the enum types this
-// plan creates, which it uses.
+// plannedWithNewEnumTypes is a table planned with the enum types this plan
+// creates, which it uses.
 type plannedWithNewEnumTypes struct {
 	report pgplan.Report
 	table  string
@@ -85,26 +86,21 @@ type plannedWithNewEnumTypes struct {
 }
 
 // planWithNewEnumTypes plans a table file whose plan failed, with the enum
-// types this plan creates. A new table that uses some of them is planned with
-// them, so the plan creates the table and those types in one transaction. A
-// table that already exists is refused instead, naming the types to apply
-// first. It returns neither when the table uses none of the new types, so
+// types this plan creates. A table that uses some of them is planned with
+// them, so the plan can run the table's change and those types' creates in
+// one transaction: a new table's create, or an existing table's added
+// columns. It returns no plan when the table uses none of the new types, so
 // the caller refuses the file with its own planner error.
-func planWithNewEnumTypes(ctx context.Context, pool *pgxpool.Pool, database, namespace, filename string, definition statement.DesiredSchema, reach *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (*plannedWithNewEnumTypes, error, error) {
+func planWithNewEnumTypes(ctx context.Context, pool *pgxpool.Pool, database, namespace, filename string, definition statement.DesiredSchema, reach *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (*plannedWithNewEnumTypes, error) {
 	used := newEnumTypesUsed(ctx, pool, namespace, definition, reach, newEnumTypes, newTables)
 	if len(used) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	report, table, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, newEnumTypes, newTables)
 	if err != nil {
-		return nil, nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q with the enum types this plan creates: %w", definition.Table(), namespace, err)
+		return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q with the enum types this plan creates: %w", definition.Table(), namespace, err)
 	}
-	if !isGreenfieldTable(report) {
-		slog.Info("PostgreSQL plan refuses an existing table that uses an enum type the same plan creates; planning the other files to list every such table",
-			"database", database, "namespace", namespace, "file", filename, "table", table, "enum_types", used)
-		return nil, &newEnumTypeUseError{table: table, types: used}, nil
-	}
-	slog.Info("PostgreSQL plan creates a new table with the enum types it uses in one transaction",
-		"database", database, "namespace", namespace, "file", filename, "table", table, "enum_types", used)
-	return &plannedWithNewEnumTypes{report: report, table: table, types: used}, nil, nil
+	slog.Info("PostgreSQL plan changes a table with the enum types it uses in one transaction",
+		"database", database, "namespace", namespace, "file", filename, "table", table, "enum_types", used, "existing_table", !isGreenfieldTable(report))
+	return &plannedWithNewEnumTypes{report: report, table: table, types: used}, nil
 }

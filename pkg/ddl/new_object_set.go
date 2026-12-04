@@ -4,13 +4,17 @@ import "fmt"
 
 // NewObjectSet is a parsed set of new objects one transaction creates in one
 // schema: enum types first, then tables, each table followed only by its own
-// indexes. Statements preserves the order the set runs in.
+// indexes, then the changes that add columns of those types to live tables.
+// Statements preserves the order the set runs in.
 type NewObjectSet struct {
 	Statements []string
 	// Types and Tables name the set's enum types and tables, bare and in
 	// statement order.
 	Types  []string
 	Tables []string
+	// Alters names the live tables the set's ALTER TABLE statements change,
+	// bare and in statement order.
+	Alters []string
 	// Schema is the qualifier every statement writes on its object, or empty
 	// when none is qualified.
 	Schema         string
@@ -89,13 +93,16 @@ func createsSeveralTables(p StatementParser, statements []string) bool {
 }
 
 // ParseNewObjectSet splits and classifies a DDL script as a set of new
-// objects: zero or more CREATE TYPE ... AS ENUM statements, then one or more
-// CREATE TABLE statements, each followed only by CREATE INDEX statements on
-// that table. A set exists to create new objects that need each other in one
-// transaction: tables with the enum types they use, or tables whose foreign
-// keys reference each other. So it holds at least one type and one table, or
-// at least two tables. A table with only its indexes is a create set
-// (ParseCreateSet), and a type alone is one statement.
+// objects: zero or more CREATE TYPE ... AS ENUM statements, then CREATE TABLE
+// statements, each followed only by CREATE INDEX statements on that table,
+// then ALTER TABLE statements on live tables. A set exists to create new
+// objects that need each other in one transaction: tables with the enum types
+// they use, tables whose foreign keys reference each other, and the columns
+// live tables add of those types. So it holds at least one type and one table
+// or alter, or at least two tables, and an alter only with a type. A table
+// with only its indexes is a create set (ParseCreateSet), and a type alone is
+// one statement. Which changes an alter may make is pg-sprite's to decide when
+// it plans and runs the set.
 //
 // Every statement must qualify its object with the same schema, written the
 // same way, because the set is created in one schema and its names are never
@@ -121,7 +128,10 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 			return NewObjectSet{}, fmt.Errorf("classify statement %d of %d in a set of new objects: %w", i+1, len(statements), err)
 		}
 		if !newObjectSetStatement(stmtType) {
-			return NewObjectSet{}, fmt.Errorf("statement %d is %s; a set of new objects holds only CREATE TYPE, CREATE TABLE and CREATE INDEX statements", i+1, stmtType)
+			return NewObjectSet{}, fmt.Errorf("statement %d is %s; a set of new objects holds only CREATE TYPE, CREATE TABLE, CREATE INDEX and ALTER TABLE statements", i+1, stmtType)
+		}
+		if len(set.Alters) > 0 && stmtType != StatementAlterTable {
+			return NewObjectSet{}, fmt.Errorf("statement %d is %s after an ALTER TABLE; a set of new objects alters live tables last", i+1, stmtType)
 		}
 		target, err := createSetRelation(p, stmt, "")
 		if err != nil {
@@ -156,11 +166,19 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 			if target != table {
 				return NewObjectSet{}, fmt.Errorf("statement %d creates an index on %s, not on %s, the table before it; each index follows its own table", i+1, target, table)
 			}
+		case StatementAlterTable:
+			if names[target.Name] {
+				return NewObjectSet{}, fmt.Errorf("statement %d alters %s, which the set creates; a set alters only live tables", i+1, target)
+			}
+			set.Alters = append(set.Alters, target.Name)
 		}
 		set.statementTypes[i] = stmtType
 	}
-	if len(set.Tables) == 0 {
-		return NewObjectSet{}, fmt.Errorf("a set of new objects creates at least one table")
+	if len(set.Alters) > 0 && len(set.Types) == 0 {
+		return NewObjectSet{}, fmt.Errorf("a set of new objects alters a live table only to add a column of an enum type it creates, and this creates no type")
+	}
+	if len(set.Tables) == 0 && len(set.Alters) == 0 {
+		return NewObjectSet{}, fmt.Errorf("a set of new objects creates at least one table or alters a live table")
 	}
 	if len(set.Types) == 0 && len(set.Tables) < 2 {
 		return NewObjectSet{}, fmt.Errorf("a set of new objects creates an enum type or a second table, and this creates one table and no type; one table and its indexes is a create set")
@@ -172,7 +190,7 @@ func ParseNewObjectSet(p StatementParser, script string) (NewObjectSet, error) {
 // of new objects.
 func newObjectSetStatement(t StatementType) bool {
 	switch t {
-	case StatementCreateType, StatementCreateTable, StatementCreateIndex:
+	case StatementCreateType, StatementCreateTable, StatementCreateIndex, StatementAlterTable:
 		return true
 	default:
 		return false

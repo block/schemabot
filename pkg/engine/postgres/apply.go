@@ -2212,10 +2212,6 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "partitioned-key-parent-conflict",
 			cause:  fmt.Sprintf("partitioned table %s already has the key's name in use, or a primary key", quotedTable(table)),
 			remedy: "rename the key in the schema file, or free the name, then " + replanRemedy}, true
-	case executor.CodePartitionedKeySubPartitioned:
-		return &refusal{reason: "unsupported-statement-shape",
-			cause:  fmt.Sprintf("a partition of %s is itself partitioned, which the key build does not run", quotedTable(table)),
-			remedy: "add the key to that partition by hand, then " + replanRemedy}, true
 	case executor.CodePartitionedForeignKeyNameTaken:
 		// The build left the occupant alone, so only an operator freeing the
 		// name, or the schema file choosing another, changes the outcome.
@@ -2240,10 +2236,6 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "partitioned-foreign-key-parent-conflict",
 			cause:  fmt.Sprintf("partitioned table %s already uses the foreign key's name, or has it under another name", quotedTable(table)),
 			remedy: "rename the foreign key in the schema file, or free the name, then " + replanRemedy}, true
-	case executor.CodePartitionedForeignKeySubPartitioned:
-		return &refusal{reason: "unsupported-statement-shape",
-			cause:  fmt.Sprintf("a partition of %s is itself partitioned, which the foreign key build does not run", quotedTable(table)),
-			remedy: "add the foreign key to that partition by hand, then " + replanRemedy}, true
 	case executor.CodePartitionedForeignKeyNotValidSupported:
 		// The server accepts NOT VALID on the partitioned table, so a new
 		// plan routes the foreign key to the NOT VALID then VALIDATE steps.
@@ -2848,7 +2840,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		return executeEnumTypeCreate(ctx, pool, change, tableOwner)
 	}
 	if change.newObjectSet {
-		return executeNewObjectSet(ctx, pool, change, tracker, tableOwner)
+		return executeNewObjectSet(ctx, pool, change, tracker, tableOwner, tableSizeLimit)
 	}
 	if change.droppedTable != "" {
 		return executeTableDrop(ctx, pool, change, tracker, logger)
