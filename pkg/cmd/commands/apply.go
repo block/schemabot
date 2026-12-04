@@ -881,6 +881,9 @@ type logEmitter struct {
 	applyID          string
 	deployRequestURL string           // emitted once when first seen
 	nowFunc          func() time.Time // override for testing/preview; defaults to time.Now().UTC()
+	// replay is set when the apply had already finished at the first poll,
+	// so the log is rebuilt from recorded times rather than watched live.
+	replay bool
 }
 
 // msgColor returns the ANSI color for a log message based on its content.
@@ -1094,6 +1097,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		if firstRead {
 			firstRead = false
 			replay = state.IsTerminalApplyState(curState)
+			log.replay = replay
 		}
 		recorded := func(stamp string) time.Time {
 			if !replay {
@@ -1124,7 +1128,9 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 					applyStart = t
 				}
 			}
-			if applyStart.IsZero() {
+			// Watched live, an apply with no recorded start is timed from when
+			// it was first seen. A replay leaves the start unknown instead.
+			if applyStart.IsZero() && !replay {
 				applyStart = time.Now()
 			}
 		}
@@ -1301,15 +1307,28 @@ func parseRecordedTime(stamp string) time.Time {
 }
 
 // tableDuration is how long a table's step ran: from its recorded start to
-// its recorded end when both are known, and otherwise from when it started or
-// was first seen until now.
-func tableDuration(tbl *apitypes.TableProgressResponse, ts *tableLogState) time.Duration {
-	if end := parseRecordedTime(tbl.CompletedAt); !end.IsZero() {
-		if start := parseRecordedTime(tbl.StartedAt); !start.IsZero() {
-			return end.Sub(start)
-		}
+// its recorded end when both are known. Watched live, it is otherwise from
+// when the step started or was first seen until now. A replay that lacks
+// either recorded time reports no duration, since the time of the replay says
+// nothing about how long the step ran.
+func (e *logEmitter) tableDuration(tbl *apitypes.TableProgressResponse, ts *tableLogState) (time.Duration, bool) {
+	end, start := parseRecordedTime(tbl.CompletedAt), parseRecordedTime(tbl.StartedAt)
+	if !end.IsZero() && !start.IsZero() {
+		return end.Sub(start), true
 	}
-	return time.Since(ts.startedAt)
+	if e.replay {
+		slog.Debug("replayed step has no recorded start or end; its duration is left out", "table", tbl.TableName, "task_id", tbl.TaskID)
+		return 0, false
+	}
+	return time.Since(ts.startedAt), true
+}
+
+// withDuration appends the duration field when the duration is known.
+func withDuration(kvs []string, d time.Duration, known bool) []string {
+	if !known {
+		return kvs
+	}
+	return append(kvs, "duration", ui.FormatHumanDuration(d))
 }
 
 // tableKVs returns the common identity and provenance fields for a table log line.
@@ -1361,22 +1380,19 @@ func appendShardSummary(kvs []string, shards []*apitypes.ShardProgressResponse) 
 
 // emitTableStateChange emits a log line for a table state transition.
 func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, tblStatus string, ts *tableLogState, at time.Time) {
-	dur := ui.FormatHumanDuration(tableDuration(tbl, ts))
+	dur, known := e.tableDuration(tbl, ts)
 
 	switch tblStatus {
 	case state.Apply.Completed:
-		kvs := tableKVs("Table complete", tbl, ts)
-		kvs = append(kvs, "duration", dur)
+		kvs := withDuration(tableKVs("Table complete", tbl, ts), dur, known)
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
 	case state.Apply.RevertWindow:
-		kvs := tableKVs("Table deployed — revert window open", tbl, ts)
-		kvs = append(kvs, "duration", dur)
+		kvs := withDuration(tableKVs("Table deployed — revert window open", tbl, ts), dur, known)
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
 	case state.Apply.Failed:
-		kvs := tableKVs("Table failed", tbl, ts)
-		e.emitAt(at, append(kvs, "duration", dur)...)
+		e.emitAt(at, withDuration(tableKVs("Table failed", tbl, ts), dur, known)...)
 	case state.Apply.WaitingForCutover:
 		kvs := tableKVs("Waiting for cutover", tbl, ts)
 		kvs = appendShardSummary(kvs, tbl.Shards)
@@ -1463,18 +1479,17 @@ func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*ta
 		}
 	}
 
-	end := applyEnd
+	// A replay without a recorded end, or without a recorded start, leaves
+	// the duration out rather than measuring to the time of the replay.
+	end, known := applyEnd, !applyStart.IsZero()
 	if end.IsZero() {
 		end = time.Now()
+		known = known && !e.replay
 	}
-	dur := ui.FormatHumanDuration(end.Sub(applyStart))
 
 	total := succeeded + failed + stopped + cancelled + reverted
-	kvs := []string{
-		"msg", "Apply " + outcome,
-		"duration", dur,
-		"tables", fmt.Sprintf("%d/%d succeeded", succeeded, total),
-	}
+	kvs := withDuration([]string{"msg", "Apply " + outcome}, end.Sub(applyStart), known)
+	kvs = append(kvs, "tables", fmt.Sprintf("%d/%d succeeded", succeeded, total))
 	if failed > 0 {
 		kvs = append(kvs, "failed", fmt.Sprintf("%d", failed))
 	}

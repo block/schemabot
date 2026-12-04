@@ -776,3 +776,37 @@ func TestWatchApplyProgressLog_ReplaysTheDeployRequestAtTheRecordedStart(t *test
 		assert.Regexp(t, `^10:0[05]:00 `, line, "every replayed line carries a time the apply recorded")
 	}
 }
+
+// A replayed apply that recorded when it and its step started, but not when
+// they ended, reports no duration for either, rather than one measured to the
+// time of the replay.
+func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedEnd(t *testing.T) {
+	const started = "2026-12-04T10:00:00Z"
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-no-end", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		StartedAt: started,
+		Tables: []*apitypes.TableProgressResponse{{
+			TaskID: "task-001", TableName: "orders", Status: state.Apply.Completed, ChangeType: "alter",
+			StartedAt: started, DDL: "ALTER TABLE app.orders ADD COLUMN note text",
+		}},
+	})
+
+	assert.Contains(t, output, "Table complete table=orders", output)
+	assert.Contains(t, output, "Apply completed", output)
+	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded an end")
+}
+
+// A replayed apply that recorded no start reports no apply duration.
+func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *testing.T) {
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-no-start", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		CompletedAt: "2026-12-04T10:00:02Z",
+		Tables: []*apitypes.TableProgressResponse{{
+			TaskID: "task-001", TableName: "orders", Status: state.Apply.Completed, ChangeType: "alter",
+			CompletedAt: "2026-12-04T10:00:02Z", DDL: "ALTER TABLE app.orders ADD COLUMN note text",
+		}},
+	})
+
+	assert.Contains(t, output, "Apply completed", output)
+	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded a start")
+}
