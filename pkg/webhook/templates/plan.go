@@ -200,10 +200,11 @@ type AttributedChangeData struct {
 }
 
 // UndoesAttributedWork reports whether a planned change, as ReadPlannedChange
-// read its statement, would undo something the attributed pull request did to
-// its table. That is dropping or changing an object the owner added, changed,
-// or built an index or constraint on; putting back an object the owner
-// dropped; or dropping the table itself.
+// read its statement, would reverse part of what the attributed pull request's
+// statements did to its table. That is dropping or changing any object those
+// statements built on (ddl.ObjectChanges.Built, which covers every role a
+// statement gives an object other than removing it); putting back an object
+// they dropped; or dropping the table itself.
 //
 // A change that touches only objects the owner never touched belongs to this
 // pull request, so it is not attributed, even when the owner created the
@@ -262,19 +263,20 @@ func undoesOwnerWork(a AttributedChangeData, planned *ddl.ObjectChanges, column 
 	if slices.ContainsFunc(destroyed, isTableObject) {
 		return true
 	}
-	if len(destroyed) > 0 && ownerReachesUnnamedColumns(owner) {
+	if slices.ContainsFunc(destroyed, isColumnObject) && ownerReachesUnnamedColumns(owner) {
 		return true
 	}
 	if slices.ContainsFunc(destroyed, func(o ddl.SchemaObject) bool { return slices.Contains(owner.Unnamed, o.Kind) }) {
 		return true
 	}
-	ownerBuilt := slices.Concat(owner.Added, owner.Modified, owner.Referenced)
-	return sharesObject(destroyed, ownerBuilt) || sharesObject(change.Added, owner.Dropped)
+	return sharesObject(destroyed, owner.Built()) || sharesObject(change.Added, owner.Dropped)
 }
 
 // ownerReachesUnnamedColumns reports whether the owner's statements touched
 // columns they do not name: an index or check over an expression, or a change
 // to the table as a whole. Any column dropped or changed may be one of them.
+// An index or constraint the owner never named is not: dropping it leaves
+// every column the owner's expression reads in place.
 // A table the owner created is not one: its CREATE TABLE names every column
 // and key it built, so a later drop of a column it never had is not the
 // owner's work.
@@ -295,6 +297,11 @@ func narrowToColumn(change ddl.ObjectChanges, column string) (ddl.ObjectChanges,
 	}
 	found := len(narrowed.Added)+len(narrowed.Dropped)+len(narrowed.Modified) > 0
 	return narrowed, found
+}
+
+// isColumnObject reports whether an object is a column.
+func isColumnObject(o ddl.SchemaObject) bool {
+	return o.Kind == ddl.ObjectColumn
 }
 
 // isTableObject reports whether an object is a whole table, which covers
