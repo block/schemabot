@@ -1168,9 +1168,12 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		return false, nil
 	}
 
-	// The ready check above looked the command up in the same table, so the
-	// lookup cannot miss.
-	core := durableIssueCommentCores[result.Action]
+	core, ok := durableIssueCommentCores[result.Action]
+	if !ok {
+		// The ready check above reads the same table, so a miss means the two
+		// have drifted apart; fail the delivery rather than call a nil core.
+		return false, fmt.Errorf("durable issue_comment delivery %s has no command core for %q", event.DeliveryID, result.Action)
+	}
 	coreRetry, coreErr := core(ctx, h, durableCommand{
 		receivedAt:     event.ReceivedAt,
 		repo:           repo,

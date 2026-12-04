@@ -197,6 +197,21 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 	}
 }
 
+// Every PR comment command is either durably dispatched through a driver core
+// or deliberately handled in process, never neither: a command added to the
+// parser without a route in either place fails here rather than in review.
+func TestEveryCommentCommandHasOneDispatchRoute(t *testing.T) {
+	inProcess := []string{action.Plan, action.Help, action.Stop, action.Cancel, action.Start, action.FixLint}
+	for _, name := range CommandNames() {
+		_, durable := durableIssueCommentCores[name]
+		assert.NotEqual(t, durable, slices.Contains(inProcess, name),
+			"command %q must be in exactly one of durableIssueCommentCores and the in-process list", name)
+	}
+	for name := range durableIssueCommentCores {
+		assert.Contains(t, CommandNames(), name, "durableIssueCommentCores routes %q, which the parser does not know", name)
+	}
+}
+
 func TestIssueCommentWebhookCanonicalizesRepository(t *testing.T) {
 	events := newRecordingWebhookEventStore()
 	h := newDurableIssueCommentEnqueueHandler(t, events)
@@ -589,6 +604,27 @@ func TestDurableIssueCommentDriverAnswersApplyThroughCore(t *testing.T) {
 	}
 	require.Empty(t, store.failed)
 	body := requireComment(t, comments, "environment-not-configured apply answer")
+	require.Contains(t, body, "## ❌ Apply Failed")
+	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+}
+
+// A routed apply-confirm command must reach its own core, not apply's: the
+// driver takes the enqueued row to the apply-confirm answer, whose heading
+// names apply-confirm, and completes the delivery.
+func TestDurableIssueCommentDriverAnswersApplyConfirmThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot apply-confirm -e staging"))
+	h, comments := newDurableIssueCommentCoreHarness(t, store, durableIssueCommentCoreConfig(), nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven apply-confirm command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "environment-not-configured apply-confirm answer")
+	require.Contains(t, body, "## ❌ Apply-confirm Failed")
 	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
 }
 
