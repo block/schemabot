@@ -400,6 +400,15 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// so the rollback baseline declares their live row security too, even
 		// when the live table has none.
 		rowSecurityTables := make(map[string]bool)
+		// policies are the row security policies the namespace's files
+		// declare, so a refusal sends the operator to the file for those and
+		// outside SchemaBot for any other policy in the way.
+		policies := declaredPolicies{}
+		for _, filename := range files {
+			if rowSecurity, ok := parsed[filename].RowSecurity(); ok {
+				policies.add(namespace, rowSecurity.Table(), rowSecurity.Policies())
+			}
+		}
 		removedRowSecurity := newRemovedRowSecurityGate(req.Database, namespace, pool, req.AppliedSchemaFiles)
 		// Enum type changes lead the namespace's changes, whichever file
 		// sorts first. The apply runs the changes one at a time in this
@@ -646,7 +655,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 			}
 			desiredTables[table] = true
-			changes, tiers, unrecognized, err := tableChanges(report, parser)
+			changes, tiers, unrecognized, err := tableChanges(report, parser, policies)
 			if err != nil {
 				return nil, fmt.Errorf("render PostgreSQL plan for table %q in namespace %q: %w", table, namespace, err)
 			}
@@ -879,14 +888,14 @@ const tierUnderived preflight.Tier = -1
 // does not map, for the caller to log with the plan's identifiers.
 // tableChanges maps a table's planned statements to the changes the operator
 // reviews.
-func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
+func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies declaredPolicies) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
 	// Each statement's verdict is derived once and reused for both the
 	// greenfield decision and the rendering, so a placeholder verdict is
 	// reported once per statement.
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Schema, report.Table)
+		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Schema, report.Table, policies)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -1853,7 +1862,7 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string) stepVerdict {
+func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string, policies declaredPolicies) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1915,7 +1924,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
 			return blocked(generatedExpressionRefusalReason(table, serverVersion))
 		}
-		reason, unknown, ok := operationRefusalReason(statement.Decisions, table)
+		reason, unknown, ok := operationRefusalReason(statement.Decisions, table, policies)
 		if ok {
 			refusal := blocked(reason)
 			refusal.encoded = true
