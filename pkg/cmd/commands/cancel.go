@@ -78,8 +78,20 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 
 	// Cancellation is permanent and non-resumable; require explicit confirmation
 	// unless auto-approved. The server is the source of truth for which remaining
-	// (non-terminal, or stopped) states are cancellable.
+	// (non-terminal, or stopped) states are cancellable. A step the engine
+	// reports it cannot interrupt is refused before the question, since a
+	// "yes" would only get the same decline; an auto-approved cancel is still
+	// sent and gets the engine's answer when it arrives.
 	if !cmd.AutoApprove {
+		if reason := cancelDeclinedNow(result); reason != "" {
+			templates.WriteCancelNotSent(templates.CancelNotSentData{
+				Database:    cmd.Database,
+				Environment: cmd.Environment,
+				ApplyID:     cmd.ApplyID,
+				Reason:      reason,
+			})
+			return cancelNotCarriedOut()
+		}
 		fmt.Printf("About to permanently cancel the schema change for %s (state: %s).\n",
 			formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment), ui.TerminalSafeLine(curState))
 		confirmed, err := confirmAction(
@@ -209,6 +221,48 @@ func (cmd *CancelCmd) writeSettledAck(before string, settled cancelSettlement, l
 // cancelled one.
 func cancelNotCarriedOut() error {
 	return &ExitCodeError{Code: 1, Err: ErrSilent}
+}
+
+// cancelDeclinedNow returns the reason the engine gives for declining a
+// cancel of the step running now, or "" when a cancel could act. It answers
+// only for an apply with at most one operation still running: the progress
+// response merges its operations' metadata, so with several running, one
+// operation's decline says nothing about whether the cancel can end another.
+// It also answers "" while any step has not started, or reports a status the
+// CLI does not recognize: a declined cancel then stays pending and ends the
+// schema change before the next step starts, so the cancel still acts.
+func cancelDeclinedNow(progress *apitypes.ProgressResponse) string {
+	reason := progress.Metadata[apitypes.CancelDeclineMetadataKey]
+	if reason == "" {
+		return ""
+	}
+	running := 0
+	for _, op := range progress.Operations {
+		if !state.IsTerminalApplyState(op.State) {
+			running++
+		}
+	}
+	if running > 1 {
+		return ""
+	}
+	if stepMayStillStart(progress.Tables) {
+		return ""
+	}
+	return reason
+}
+
+// stepMayStillStart reports whether any step has not started yet, or reports
+// a status the CLI cannot place, in which case it may not have.
+func stepMayStillStart(tables []*apitypes.TableProgressResponse) bool {
+	for _, table := range tables {
+		if !state.RecognizedTaskStatus(table.Status) {
+			return true
+		}
+		if state.NormalizeTaskStatus(table.Status) == state.Task.Pending {
+			return true
+		}
+	}
+	return false
 }
 
 // cancelOperation is the control operation name the progress API reports a

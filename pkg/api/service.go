@@ -182,6 +182,10 @@ type Service struct {
 	// newLocalTernClientFn builds a local client. Nil means newLocalTernClient;
 	// tests replace it to control when a resolution finishes and how.
 	newLocalTernClientFn func(key, database, dbType string, envConfig EnvironmentConfig) (tern.Client, error)
+	// maxApplyRequestBytes is the largest apply request a plan's remote data
+	// plane is taken to accept. Zero means tern.DefaultMaxRecvMsgBytes; tests
+	// lower it so a plan can cross it without megabytes of schema.
+	maxApplyRequestBytes int
 	logger               *slog.Logger
 	// checkRunBackfiller replays the auto-plan flow for a PR to recreate
 	// missing Check Runs; wired from the webhook handler at serve startup,
