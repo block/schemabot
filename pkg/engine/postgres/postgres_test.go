@@ -2167,10 +2167,14 @@ func TestBaselineIntrospectionLimitIsBoundedByPoolAndCap(t *testing.T) {
 	}
 }
 
+// A reserved schema is refused before the target is read, as a refusal the
+// caller is answered with rather than an internal error to retry.
 func TestPullNamespacesRejectsReservedSchema(t *testing.T) {
 	_, err := pullNamespaces(t.Context(), nil, "pg_catalog")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `schema "pg_catalog" is reserved and cannot be pulled`)
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	require.True(t, ok, "a reserved schema is refused: %v", err)
+	text, _ := refusal.AuthoredText()
+	assert.Equal(t, `schema "pg_catalog" is reserved and cannot be pulled. Pull a schema of your own, or pull without a namespace to get every schema`, text)
 }
 
 func TestPullSchemaRequiresConfiguredCredentials(t *testing.T) {
@@ -2183,14 +2187,18 @@ func TestPullSchemaRequiresConfiguredCredentials(t *testing.T) {
 	assert.Contains(t, err.Error(), "DSN credentials are required")
 }
 
+// Detailed catalog detail is a MySQL feature, so a PostgreSQL pull that asks for
+// it is refused with what to ask for instead.
 func TestPullSchemaRejectsDetailedCatalog(t *testing.T) {
 	_, err := New().PullSchema(t.Context(), &ternv1.PullSchemaRequest{
 		Database:      "orders",
 		CatalogDetail: ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED,
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "catalog detail")
-	assert.Contains(t, err.Error(), "unsupported; use basic")
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	require.True(t, ok, "detailed catalog detail is refused, not retried: %v", err)
+	text, _ := refusal.AuthoredText()
+	assert.Equal(t, "PostgreSQL pulls support only basic catalog detail. Pull again with basic catalog detail, which is the default", text)
+	assert.Contains(t, err.Error(), `catalog detail "PULL_CATALOG_DETAIL_DETAILED" is unsupported`, "the log keeps the requested value")
 }
 
 // PostgreSQL does not honor drop_tables, so a plan that carries the list is

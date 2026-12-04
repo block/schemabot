@@ -147,6 +147,25 @@ target with the same text, answered as `422` with `error_code`
 `schema_refused`; see
 [Refused at plan time](apply-lifecycle.md#refused-at-plan-time).
 
+A PostgreSQL pull that every retry would meet the same way answers `400` with
+`invalid_request` too, and the message says what to change:
+
+- A namespace that does not exist. The message names the schemas the pull can
+  read.
+- `catalog_detail: detailed`. PostgreSQL pulls support only `basic`, the
+  default.
+- A namespace holding a table schema files cannot describe, without
+  `skip_unrepresentable_tables`. The message names each table with its reason
+  and the flag that returns every other table; see
+  [Skip tables schema files cannot describe](#skip-tables-schema-files-cannot-describe).
+
+```json
+{
+  "error": "pull schema failed: 1 table cannot be described by a schema file, so the pull returns nothing rather than part of the database: public.audit_log (unlogged tables cannot be rendered as a desired schema). Pull again with skip_unrepresentable_tables to get every other table, with these listed in skipped_tables",
+  "error_code": "invalid_request"
+}
+```
+
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
 failing, the server logs name the cause. A `501` means the database's engine
@@ -233,6 +252,8 @@ pull puts each table's SQL in `namespaces.<name>.tables`. On MySQL,
 with types and nullability, indexes with their parts and uniqueness, foreign
 keys, and estimated row counts and sizes. It also adds a `namespace_catalog`
 summary. Your tool reads JSON fields instead of interpreting `CREATE TABLE`.
+PostgreSQL pulls support only `basic` catalog detail, so `detailed` answers
+`400` there.
 
 Request it from the CLI:
 
@@ -430,8 +451,8 @@ Content-Type: application/json
 
 A caller that writes the files must add every skipped table to
 `ignore_tables`. A table with no schema file and no entry plans as
-`DROP TABLE`. Without the flag, the pull refuses as before, and so does a data
-plane too old to know the flag.
+`DROP TABLE`. Without the flag, the pull answers `400` naming each such table
+and the flag. A data plane too old to know the flag refuses even with it.
 
 On a database with several targets, a table that any target the pull reads
 skips is skipped for all of them, because every target is planned from the
