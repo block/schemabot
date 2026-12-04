@@ -166,6 +166,16 @@ func TestSameTableChange(t *testing.T) {
 			wantReason:   []string{"table variants", "but the head generates", "STATS_PERSISTENT=DEFAULT"},
 		},
 		{
+			// The diff acts on ENCRYPTION, so turning it off at the head drops
+			// the table rebuild the reviewer approved.
+			name:         "a head that turns off the ENCRYPTION option the PR sets",
+			approvedBase: base,
+			approved:     base + " ENCRYPTION='Y'",
+			headBase:     base,
+			head:         base + " ENCRYPTION='N'",
+			wantReason:   []string{"table variants", "but the head generates", "ENCRYPTION='Y'"},
+		},
+		{
 			// The diff does not act on the TEMPORARY modifier, so the head
 			// runs the approved statement.
 			name:         "a head that makes the table TEMPORARY",
@@ -549,13 +559,6 @@ func TestSameTableChange_ClausesOutsideTheDiff(t *testing.T) {
 		wantSame                               bool
 		wantReason                             string
 	}{
-		{
-			name:         "an ENCRYPTION option the head changes on a file both sides edited",
-			approvedBase: table, headBase: table,
-			approved:   "CREATE TABLE `t` (`id` bigint NOT NULL, `x` int, PRIMARY KEY (`id`)) ENGINE=InnoDB ENCRYPTION='Y'",
-			head:       "CREATE TABLE `t` (`id` bigint NOT NULL, `x` int, PRIMARY KEY (`id`)) ENGINE=InnoDB ENCRYPTION='N'",
-			wantReason: "table t: the approved commit generates [\"ALTER TABLE `t` ADD COLUMN `x` int NULL, ENCRYPTION='Y'\"] but the head generates [\"ALTER TABLE `t` ADD COLUMN `x` int NULL\"], and the head's base already runs []",
-		},
 		{
 			name:         "a COMPRESSION option the base set and the head drops",
 			approvedBase: table, approved: "CREATE TABLE `t` (`id` bigint NOT NULL, `x` int, PRIMARY KEY (`id`)) ENGINE=InnoDB",

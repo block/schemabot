@@ -41,11 +41,12 @@ const pullMemberConcurrency = 16
 const pullNamespaceConcurrency = 4
 
 // pullTargetConnections bounds how many connections one pull opens to a single
-// target. A wide environment is pulled by many callers every day, each pull
-// reaching every target, so the bound is per target rather than per call: the
-// namespaces read at once share it. It matches how many table reads the data
-// plane overlaps for one namespace, so a target with a single namespace gets
-// every read it can use.
+// target: the namespaces that pull reads at once share it, rather than each
+// namespace call taking a full budget of its own. The bound is per pull, not
+// global. N pulls of the same target at once hold up to N times this many
+// connections, and nothing reads the server's own connection limit. It matches
+// how many table reads the data plane overlaps for one namespace, so a target
+// with a single namespace gets every read it can use.
 const pullTargetConnections = 8
 
 // pullConnectionsPerNamespace splits a target's connection budget across the
