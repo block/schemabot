@@ -663,8 +663,8 @@ func watchAfterCutover(poller *progressPoller) error {
 		if len(tables) > 0 && !headerPrinted {
 			// Calculate max table name length for alignment
 			for _, tbl := range tables {
-				if len(tbl.TableName) > maxTableNameLen {
-					maxTableNameLen = len(tbl.TableName)
+				if name := ui.TerminalSafeLine(tbl.TableName); len(name) > maxTableNameLen {
+					maxTableNameLen = len(name)
 				}
 			}
 			headerPrinted = true
@@ -954,7 +954,9 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 		key, val := kvs[i], kvs[i+1]
 		line = append(line, ' ')
 		if key == "msg" {
-			// Message is rendered as just the value, with color
+			// Message is rendered as just the value, with color. It can carry
+			// engine text, so it is held to one line without control runes.
+			val = ui.TerminalSafeInline(val)
 			c := msgColor(val)
 			line = paint(line, c)
 			line = append(line, val...)
@@ -979,6 +981,8 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 }
 
 // logfmtNeedsQuoting returns true if the value needs quoting in logfmt output.
+// A value holding any rune the terminal would act on is quoted, so it goes
+// through logfmtEscape, which removes it.
 func logfmtNeedsQuoting(s string) bool {
 	if s == "" {
 		return true
@@ -988,7 +992,7 @@ func logfmtNeedsQuoting(s string) bool {
 			return true
 		}
 	}
-	return false
+	return ui.TerminalSafeLine(s) != s
 }
 
 // collapseDDL collapses a multi-line DDL statement into a single line for log output.
@@ -1074,7 +1078,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		}
 		// Emit deploy request URL once when it first appears
 		if log.deployRequestURL == "" {
-			if url := result.Metadata["deploy_request_url"]; url != "" {
+			if url := ui.TerminalSafeLine(result.Metadata["deploy_request_url"]); url != "" {
 				log.deployRequestURL = url
 				log.emit("msg", "Deploy request", "url", url)
 			}

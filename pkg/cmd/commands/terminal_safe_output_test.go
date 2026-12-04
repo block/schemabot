@@ -2,16 +2,23 @@ package commands
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/checkstate"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -85,8 +92,9 @@ func assertNoServerControlRunes(t *testing.T, output string) {
 // hostileProgressMetadata is progress display metadata with hostile text
 // under every key a renderer reads, so the rendering prints each of them: the
 // status detail, the deploy request URL, the existing branch, the revert
-// expiry, and the VSchema changes, whose JSON escapes decode to the hostile
-// text.
+// expiry, the statement in flight, and the VSchema changes, whose JSON
+// escapes decode to the hostile text. A key that is itself hostile text
+// covers metadata printed by key.
 func hostileProgressMetadata(t *testing.T) map[string]string {
 	t.Helper()
 	vschema, err := apitypes.EncodeVSchemaChanges([]apitypes.VSchemaChange{{
@@ -96,11 +104,15 @@ func hostileProgressMetadata(t *testing.T) map[string]string {
 	}})
 	require.NoError(t, err)
 	return map[string]string{
-		"status_detail":                    hostileServerText,
-		"deploy_request_url":               hostileServerText,
-		"existing_branch":                  hostileServerText,
-		"revert_expires_at":                hostileServerText,
-		apitypes.VSchemaChangesMetadataKey: vschema,
+		"status_detail":                        hostileServerText,
+		"deploy_request_url":                   hostileServerText,
+		"existing_branch":                      hostileServerText,
+		"revert_expires_at":                    hostileServerText,
+		apitypes.ProgressStepMetadataKey:       "1",
+		apitypes.ProgressStepsTotalMetadataKey: "2",
+		apitypes.ProgressStatementMetadataKey:  hostileServerText,
+		apitypes.VSchemaChangesMetadataKey:     vschema,
+		hostileServerText:                      hostileServerText,
 	}
 }
 
@@ -135,15 +147,22 @@ func hostileProgress(t *testing.T, applyState string, sharded bool, operations i
 // the operator's terminal without its control runes, whichever field it is
 // in: the only escapes left in the output are the CLI's own colors. The
 // responses are filled field by field by reflection, so a field added later is
-// checked without this test changing. It covers progress (the progress
-// command, status of one apply, and the watch view, which an apply or
+// checked without this test changing; the engine metadata progress prints, such
+// as the deploy request URL, is filled key by key. It covers progress (the
+// progress command, status of one apply, and the watch view, which an apply or
 // rollback starts with the server's apply ID already set), the status list in
 // each of its views, a database's history, the databases list, the refusal of
-// an apply while another is active, and a stored plan's header.
+// an apply while another is active, a stored plan's header, `checks show`, a
+// storage schema plan and convergence, and the source labels and warnings of
+// data-plane logs. Hyperlinks are on, so a server URL that would break out of
+// one is shown as plain text instead.
 func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
+	setHyperlinks(t, true)
 	applyStates := []string{
 		"", // every string hostile, the state included
 		state.Apply.PreparingBranch,
+		state.Apply.ApplyingBranchChanges,
+		state.Apply.CreatingDeployRequest,
 		state.Apply.WaitingForDeploy,
 		state.Apply.Running,
 		state.Apply.WaitingForCutover,
@@ -264,6 +283,204 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 		require.NotEmpty(t, output)
 		assertNoServerControlRunes(t, output)
 	})
+
+	checksViews := map[string]func(response *apitypes.ChecksInspectResponse){
+		"blocking rows": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.Rows[0].Blocking, response.Rows[0].SelfConverging = true, true
+			response.Rows[1].Blocking = true
+		},
+		"coverage unknown": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+		},
+		"missing check run": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.CoverageError = ""
+		},
+		"another app answers": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.CoverageError = ""
+			response.MissingCheckRunNames = nil
+		},
+		"check run holds the gate": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.CoverageError = ""
+			response.MissingCheckRunNames, response.UntrustedConflictNames = nil, nil
+		},
+		"nothing in the environment holds the gate": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.CoverageError = ""
+			response.CheckRunsOnHead = nil
+			response.MissingCheckRunNames, response.UntrustedConflictNames, response.UnreadableCheckRunNames = nil, nil, nil
+		},
+		"checks disabled": func(*apitypes.ChecksInspectResponse) {},
+		"no rows": func(response *apitypes.ChecksInspectResponse) {
+			response.Rows = nil
+		},
+	}
+	for name, view := range checksViews {
+		t.Run("checks show "+name, func(t *testing.T) {
+			response := hostile[apitypes.ChecksInspectResponse]()
+			view(response)
+			var output bytes.Buffer
+			require.NoError(t, renderChecksInspection(&output, response))
+			assertNoServerControlRunes(t, output.String())
+		})
+	}
+
+	hostileStorageReport := func() *apitypes.StorageSchemaReport {
+		report := hostile[apitypes.StorageSchemaReport]()
+		report.Dialect = string(schema.DialectMySQL)
+		for _, statements := range [][]apitypes.StorageSchemaStatement{report.Outstanding, report.Destructive, report.Manual} {
+			for i := range statements {
+				statements[i].Operation = "alter_table"
+			}
+		}
+		return report
+	}
+	storageViews := map[string]func() error{
+		"plan": func() error {
+			report := hostileStorageReport()
+			report.ConvergenceInFlight = true
+			return outputStorageSchemaPlan(report, false, nil, storageSchemaPlanHints(report))
+		},
+		"apply refused": func() error {
+			report := hostileStorageReport()
+			report.Manual = nil
+			return outputStorageSchemaPlan(report, true, []string{"storage", "apply", "--allow-unsafe"}, nil)
+		},
+		"apply allowed": func() error {
+			report := hostileStorageReport()
+			report.Manual = nil
+			report.DestructiveAllowed = true
+			return outputStorageSchemaPlan(report, true, nil, nil)
+		},
+		"convergence": func() error {
+			return outputStorageSchemaConvergence(hostileStorageReport(), hostileStorageReport(), false, nil)
+		},
+		"convergence with its plan": func() error {
+			return outputStorageSchemaConvergence(hostileStorageReport(), hostileStorageReport(), true, nil)
+		},
+	}
+	for name, view := range storageViews {
+		t.Run("storage schema "+name, func(t *testing.T) {
+			var err error
+			output := captureOutput(t, func() {
+				err = view()
+			})
+			require.NoError(t, err)
+			assertNoServerControlRunes(t, output)
+		})
+	}
+
+	t.Run("data-plane logs", func(t *testing.T) {
+		response := hostile[apitypes.DeploymentLogsResponse]()
+		for _, source := range response.Sources {
+			for _, entry := range source.Logs {
+				// Metadata is raw JSON, which the filler cannot make valid.
+				entry.Metadata = nil
+			}
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			assert.NoError(t, json.NewEncoder(w).Encode(response))
+		}))
+		t.Cleanup(server.Close)
+		var err error
+		output := captureOutput(t, func() {
+			err = showDeploymentLogs(t.Context(), server.URL, "apply-a", "region-a", client.LogScope{}, 10, false)
+		})
+		require.NoError(t, err)
+		assertNoServerControlRunes(t, output)
+	})
+}
+
+// The statement in flight keeps its line breaks but not a bidirectional
+// override, which would reverse the text after it on the progress line.
+func TestProgressStatementDropsBidiControls(t *testing.T) {
+	data := templates.ParseProgressResponse(&apitypes.ProgressResponse{
+		State: state.Apply.Running,
+		Metadata: map[string]string{
+			apitypes.ProgressStepMetadataKey:       "1",
+			apitypes.ProgressStepsTotalMetadataKey: "2",
+			apitypes.ProgressStatementMetadataKey:  "ALTER TABLE t\u202e\nADD c INT",
+		},
+	})
+	assert.Equal(t, "ALTER TABLE t\nADD c INT", data.Statement)
+}
+
+// A log-mode line is one line per event: the message the engine wrote and a
+// value with no space or quote in it, such as a table name, reach the
+// terminal without the runes it would act on.
+func TestLogfmtLineDropsControlRunesFromMessageAndUnquotedValues(t *testing.T) {
+	line := logfmtLine(time.Unix(0, 0).UTC(), false,
+		"msg", "building\x1b[2J\nnext",
+		"table", "t\u009b2J",
+		"target", "a\u202eb")
+	assert.Equal(t, `00:00:00 building[2J next table="t2J" target="ab"`, line)
+}
+
+// `checks show` decides what holds the gate from the values as sent, and
+// only cleans them where it prints them. A status that differs from
+// "completed" only by a control rune is not a completed run, and a missing
+// name that differs from a contested one only by a tab is not the same name.
+func TestChecksShowDecidesOnTheValuesAsSent(t *testing.T) {
+	response := func() *apitypes.ChecksInspectResponse {
+		return &apitypes.ChecksInspectResponse{
+			Repo: "octo/repo", PullRequest: 7, HeadSHA: "43da12bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", PRState: "open",
+			ChecksEnabled: true,
+			Rows: []apitypes.InspectedCheck{{
+				Environment: "staging", Database: "widgets", RecordedSHA: "43da12bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", CoversHead: true,
+				Status: checkstate.StatusCompleted, Conclusion: checkstate.ConclusionSuccess,
+			}},
+		}
+	}
+	render := func(response *apitypes.ChecksInspectResponse) string {
+		var out bytes.Buffer
+		require.NoError(t, renderChecksInspection(&out, response))
+		return out.String()
+	}
+
+	t.Run("a status that only looks completed holds the gate", func(t *testing.T) {
+		r := response()
+		r.CheckRunsOnHead = []apitypes.InspectedCheckRun{{Name: "SchemaBot", Status: checkstate.StatusCompleted + "\u202e", Conclusion: checkstate.ConclusionSuccess}}
+		rendered := render(r)
+		assert.Contains(t, rendered, "branch protection is, on 43da12bb")
+		assert.NotContains(t, rendered, "Nothing is holding the merge gate open.")
+		assert.NotContains(t, rendered, "\u202e")
+	})
+	t.Run("a contested name is not the missing name it looks like", func(t *testing.T) {
+		r := response()
+		r.CheckRunsOnHead = []apitypes.InspectedCheckRun{{Name: "gate", Status: checkstate.StatusCompleted, Conclusion: checkstate.ConclusionSuccess}}
+		r.MissingCheckRunNames = []string{"gate\t"}
+		r.UntrustedConflictNames = []string{"gate"}
+		rendered := render(r)
+		assert.Contains(t, rendered, "Answered by another app too on 43da12bb: gate.")
+		assert.NotContains(t, rendered, "Held by another app")
+	})
+}
+
+// A storage schema plan groups and combines its statements by table before
+// it prints them, so two tables whose names differ only by a control rune
+// stay two tables: two ALTERs and a summary that counts both.
+func TestStorageSchemaPlanKeepsTablesThatDifferOnlyByAControlRune(t *testing.T) {
+	report := &apitypes.StorageSchemaReport{
+		Dialect:  string(schema.DialectMySQL),
+		Database: "schemabot",
+		Outstanding: []apitypes.StorageSchemaStatement{
+			{Table: "orders", Operation: "alter_table", DDL: "ALTER TABLE `orders` ADD COLUMN `a` int"},
+			{Table: "ord\u202eers", Operation: "alter_table", DDL: "ALTER TABLE `ord\u202eers` ADD COLUMN `b` int"},
+		},
+	}
+	var err error
+	output := captureOutput(t, func() {
+		err = outputStorageSchemaPlan(report, false, nil, nil)
+	})
+	require.NoError(t, err)
+	plain := cliColorPattern.ReplaceAllString(output, "")
+	assert.Equal(t, 2, strings.Count(plain, "ALTER TABLE `orders`"), "each table keeps its own ALTER")
+	assert.Contains(t, plain, "📋 Plan: 2 tables to alter")
+	assert.NotContains(t, plain, "\u202e")
 }
 
 // The lines a watch prints as it ends name the apply, its deploy request and

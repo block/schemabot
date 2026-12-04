@@ -216,8 +216,9 @@ func terminalSafeMetadata(metadata map[string]string) map[string]string {
 // so this is where the text the server sends is made safe to print: control
 // runes are removed from the identifiers it echoes back (apply, database,
 // environment, engine, deployment, target, table, namespace, shard), from the
-// states it reports and from the DDL, and from the failure and throttle text
-// the engine and the database relay.
+// states it reports and from the DDL, from the failure and throttle text the
+// engine and the database relay, and from the engine's metadata, which carries
+// the deploy request URL, the latest setup event and the statement in flight.
 func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 	data := ProgressData{
 		ApplyID:        ui.TerminalSafeLine(result.ApplyID),
@@ -243,7 +244,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 	if step, err := apitypes.ParseProgressStep(result.Metadata); err != nil {
 		slog.Warn("progress output omits the statement position because the progress metadata is malformed", "apply_id", result.ApplyID, "error", err)
 	} else {
-		data.Step, data.StepsTotal, data.Statement = step.Step, step.StepsTotal, step.Statement
+		data.Step, data.StepsTotal, data.Statement = step.Step, step.StepsTotal, ui.TerminalSafe(step.Statement)
 	}
 	work, err := apitypes.ParseBuildWork(result.Metadata)
 	if err != nil {
