@@ -1527,9 +1527,11 @@ its inserts are refused. With none for `UPDATE` or `DELETE`, those succeed
 without changing any row. A new table holds no rows yet, so its create
 carries no such reason.
 
-SchemaBot does not manage RLS yet on some tables: one that has a foreign key
-or that a foreign key references, an unlogged table, and a few other
-shapes. The plan is refused with each such table and its
+SchemaBot does not manage RLS yet on some tables: one that another table's
+foreign key references, one whose own foreign key references its columns
+through a standalone unique index, an unlogged table, and a few other
+shapes. A table with RLS can declare its own foreign keys to other tables in
+its file. The plan is refused with each such table and its
 reason named, every such table in the schema at once, and the keys when a
 foreign key on an existing table is the reason. To plan the table's
 other changes, remove the RLS statements from its file. If the table already
@@ -1879,7 +1881,8 @@ bounds, and invalid indexes are described in their own words instead.
   consent like any policy change. A policy changed by hand after the plan is
   reverted too, and the rollback plan lists it.
 - A namespace cannot be rolled back when one of its managed tables has RLS
-  and a foreign key. A schema file cannot declare both on one table yet.
+  and another table's foreign key references it. A schema file cannot
+  declare RLS on a referenced table yet.
 - The originals carry foreign keys. Rolling back a plan that added a foreign
   key plans its `DROP CONSTRAINT`, which runs after you approve it with
   `--allow-unsafe`.

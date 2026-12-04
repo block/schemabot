@@ -795,8 +795,9 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 const stepCancelledDetail = "Cancelled before the statement committed; this step left the table unchanged"
 
 // applyFailure is the drive-facing disposition of an operational apply
-// failure: the operator detail and whether a retry can succeed. Refusals never
-// reach it — classifyRefusal consumes them first.
+// failure: the operator detail and whether a retry can succeed. classifyRefusal
+// consumes refusals first, except a refused row fault, which ends the apply
+// here as a data fault that no retry can clear.
 type applyFailure struct {
 	detail          string
 	retryable       bool

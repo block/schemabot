@@ -493,9 +493,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if refusal := newTables.rowSecurityReferrerRefusal(rowSecurity.TableDefinition()); refusal != nil {
 					slog.Info("PostgreSQL plan refuses a file with row security whose foreign key references a table this change creates; planning the other files to list every refusal",
 						"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", refusal)
-					if refusal := plannerRefusal(namespace, filename, refusal); !problems.add(file.Table(), refusal) {
-						return nil, refusal
-					}
+					typeRefusals = append(typeRefusals, refusal)
 					desiredTables[file.Table()] = true
 					continue
 				}

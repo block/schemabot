@@ -145,8 +145,8 @@ func PreviewCommentPlanRollbackBlockers() string {
 		RollbackBlockers: []RollbackBlockersData{{
 			Namespace: "app",
 			Tables: []RollbackBlockerData{{
-				Table:  "orders",
-				Reason: "foreign keys are not supported in desired row security",
+				Table:  "audit_log",
+				Reason: "unlogged tables cannot be rendered as a desired schema",
 			}},
 		}},
 	})
