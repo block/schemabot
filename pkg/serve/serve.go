@@ -71,6 +71,18 @@ type options struct {
 	// tunnel, when set, gives the webhook endpoint a public address and
 	// points the GitHub App at it.
 	tunnel *tunnel.Provider
+	// pollDeliveries reads GitHub's events from the App's delivery log
+	// instead of waiting for webhooks.
+	pollDeliveries bool
+}
+
+// WithDeliveryPolling makes the server read its GitHub App's events from the
+// App's webhook delivery log instead of waiting for GitHub to send them. It is
+// for a server GitHub cannot reach, such as one on a laptop: the server only
+// makes outbound requests to GitHub, with nothing in between. It refuses an
+// App whose webhook points at a server, which already acts on those events.
+func WithDeliveryPolling() Option {
+	return func(o *options) { o.pollDeliveries = true }
 }
 
 // WithWebhookTunnel serves the webhook endpoint through a tunnel from p, on a
@@ -189,6 +201,13 @@ func versionFromBuildInfo(info *debug.BuildInfo) string {
 
 type webhookRuntime struct {
 	handler http.Handler
+	// appName and appID name the App when the server runs as exactly one;
+	// appName is empty for a server configured with a single unnamed App.
+	appName string
+	appID   int64
+	// newDeliveryPoller builds a reader of an App's delivery log that hands
+	// each event to the webhook handler. It is nil when GitHub is off.
+	newDeliveryPoller func(appName string, appID int64) (*webhook.DeliveryPoller, error)
 	// appWebhook reads and sets the GitHub App's webhook URL. It is set only
 	// when the server runs as exactly one App.
 	appWebhook                     appWebhook
@@ -468,7 +487,7 @@ func (s *Server) listener() func(ctx context.Context, name, port string) (net.Li
 	switch {
 	case s.listen != nil:
 		return s.listen
-	case s.tunnel != nil:
+	case s.tunnel != nil, s.pollDeliveries:
 		return listenOnLoopback
 	default:
 		return listenForServe
@@ -561,6 +580,15 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 			return releaseBound(err)
 		}
 	}
+	// The delivery log is checked here for the same reason: an App that
+	// another server already acts on ends startup before any work is claimed.
+	var poller *webhook.DeliveryPoller
+	if srv.pollDeliveries {
+		poller, err = srv.openDeliveryPoller(runCtx)
+		if err != nil {
+			return releaseBound(err)
+		}
+	}
 
 	if grpcServer != nil {
 		go func() {
@@ -618,6 +646,9 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		tunnelDone = tun.done()
 		runErr = tun.takeDeliveries(runCtx)
 	}
+	if poller != nil {
+		poller.Start(backgroundCtx)
+	}
 	if runErr == nil {
 		select {
 		case <-runCtx.Done():
@@ -630,6 +661,12 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 			srv.logger.Error("webhook tunnel stopped; shutting the server down, since GitHub can no longer deliver to it",
 				"webhook_url", tun.webhookURL, "error", err)
 		}
+	}
+
+	// No delivery is read from the log once shutdown begins; one in hand
+	// finishes first.
+	if poller != nil {
+		poller.Stop()
 	}
 
 	// The drives keep running until Close, but new claims stop here: an idle
@@ -700,6 +737,8 @@ type Server struct {
 	localHosted bool
 	// tunnel is WithWebhookTunnel's opener, or nil.
 	tunnel *tunnel.Provider
+	// pollDeliveries is WithDeliveryPolling.
+	pollDeliveries bool
 	// version is the build's SchemaBot version as the logs carry it, which
 	// means it may be the unidentifiable-build sentinel. Storage schema
 	// reports attribute this binary's embedded files to it, and take it
@@ -952,6 +991,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		version:         version,
 		localHosted:     o.localHosted,
 		tunnel:          o.tunnel,
+		pollDeliveries:  o.pollDeliveries,
 	}
 
 	if err := srv.registerStorageSchema(svc); err != nil {
@@ -1714,6 +1754,8 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 		drainInProcessWebhookWork:      handler.DrainInProcessWebhookWork,
 		handler:                        handler,
 		appWebhook:                     ghClient,
+		appID:                          creds.AppID,
+		newDeliveryPoller:              handler.NewDeliveryPoller,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    []*ghclient.QuotaProbe{newQuotaProbe(serverConfig, ghClient, "default", logger)},
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
@@ -1778,6 +1820,8 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 	}
 	entries := make([]appEntry, 0, len(appsByID))
 	var soleApp appWebhook
+	var soleAppName string
+	var soleAppID int64
 	for id, app := range appsByID {
 		entries = append(entries, appEntry{id: id, name: app.Name, cfg: app.Config})
 	}
@@ -1819,6 +1863,8 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 			// serve --tunnel points the App's webhook, which is
 			// unambiguous only when the config names one App.
 			soleApp = appClient
+			soleAppName = e.name
+			soleAppID = e.id
 		}
 		quotaProbes = append(quotaProbes, newQuotaProbe(serverConfig, appClient, e.name, logger))
 		secretsByApp[e.name] = []byte(secret)
@@ -1862,6 +1908,9 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    quotaProbes,
 		appWebhook:                     soleApp,
+		appName:                        soleAppName,
+		appID:                          soleAppID,
+		newDeliveryPoller:              handler.NewDeliveryPoller,
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
 		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil
