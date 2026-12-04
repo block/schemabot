@@ -9439,7 +9439,7 @@ ALTER TABLE `users`
     DROP INDEX `idx_email`;
 ```
 
-⚠️ Not part of this rollback: `apply_8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
+⚠️ Not part of this rollback: `apply-8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
 
 - `testapp.orders`
 
@@ -9718,7 +9718,7 @@ The lock on `orders` could not be checked. If this PR still holds it, release it
 
 **Database**: `testapp` | **Environment**: `staging`
 
-⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**
+⚠️ **Rolling back `apply-8c2f4e1a` does not undo:**
 
 - the label `'meh'` on `app.mood`: PostgreSQL can't remove an enum label
 - the label `'happy'` on `app.mood`: PostgreSQL can't remove an enum label
@@ -9732,11 +9732,11 @@ Nothing else to roll back: every table the apply changed already matches its sta
 
 ## Rollback Not Allowed
 
-**Apply**: `apply_8c2f4e1a`
+**Apply**: `apply-8c2f4e1a`
 **Database**: `testapp`
 **Environment**: `staging`
 
-Apply_8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply_3b7d9e2f (block/schemabot#42). To undo apply_8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
+apply-8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply-3b7d9e2f (block/schemabot#42). To undo apply-8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
 </details>
 
 <details>

@@ -211,11 +211,22 @@ func RenderRollbackRejected(data RollbackRejectedData) string {
 	// stands alone. The general rule is the fallback for a refusal that
 	// carries no reason.
 	if reason := presentation.InlineError(data.Reason); reason != "" {
-		sb.WriteString(errorDetailMarkdown(capitalizeFirst(reason)))
+		// A reason that opens with the apply's identifier keeps it as
+		// written: capitalized, it would name a different apply.
+		if !opensWithApplyID(reason, data.ApplyID) {
+			reason = capitalizeFirst(reason)
+		}
+		sb.WriteString(errorDetailMarkdown(reason))
 		return sb.String()
 	}
 	sb.WriteString("Rollback is allowed only for the latest completed apply for this database and environment, and only when that apply stored the schema it started from. To undo this change, revert its schema files in a new pull request.")
 	return sb.String()
+}
+
+// opensWithApplyID reports whether reason opens with the apply identifier
+// applyID.
+func opensWithApplyID(reason, applyID string) bool {
+	return applyID != "" && strings.HasPrefix(reason, applyID)
 }
 
 // RollbackUndoRemedy is the way to undo apply applyID without a rollback, for

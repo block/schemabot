@@ -305,6 +305,46 @@ func TestUndoesAttributedWork(t *testing.T) {
 	})
 }
 
+// The note under an attributed finding ends in the remedy that fits whose
+// work it is. A PR in this repository reaches this branch once it merges, so
+// the note says to wait for it and merge the base branch in. A PR in another
+// repository never does, so the note says to bring its change into this
+// PR's schema files. A lookup that failed names no PR, so the note says to
+// plan again rather than wait for one.
+func TestRenderPlanComment_AttributionDisclosureFitsEachKindOfNote(t *testing.T) {
+	const (
+		sameRepository  = "wait for the named PR to merge, then merge the base branch into this branch"
+		otherRepository = "Merging the base branch does not bring that change in, so if this PR does not mean to change that work, add it to this PR's schema files and plan again"
+		unresolved      = "Where ownership could not be established, SchemaBot could not check whether another open PR applied that change. Plan again to retry the lookup"
+	)
+	for _, tt := range []struct {
+		name  string
+		owner AttributedChangeData
+		want  string
+	}{
+		{"a PR in this repository", AttributedChangeData{Table: "events", Repository: "acme/orders", PullRequest: 190}, sameRepository},
+		{"a PR in another repository", AttributedChangeData{Table: "events", Repository: "acme/billing", PullRequest: 7}, otherRepository},
+		{"an owner the lookup could not establish", AttributedChangeData{Table: "events", Unresolved: true}, unresolved},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := unsafeConsentPlan("staging")
+			data.Repository = "acme/orders"
+			data.Changes = []KeyspaceChangeData{{Keyspace: "orders", Statements: []string{"ALTER TABLE `events` DROP COLUMN `payload`"}}}
+			data.UnsafeChanges = []UnsafeChangeData{{Table: "events", Reason: "DROP COLUMN discards the column's data", DDL: "ALTER TABLE `events` DROP COLUMN `payload`"}}
+			data.AttributedChanges = []AttributedChangeData{tt.owner}
+			out := RenderPlanComment(*data)
+
+			for _, remedy := range []string{sameRepository, otherRepository, unresolved} {
+				if remedy == tt.want {
+					assert.Equal(t, 1, strings.Count(out, remedy), "the note's own remedy renders once")
+					continue
+				}
+				assert.NotContains(t, out, remedy, "a remedy for another kind of note stays out")
+			}
+		})
+	}
+}
+
 // Two pull requests change the same table: an open one adds an index, and
 // this one renames a column and drops that index. Only the finding that undoes
 // the other pull request's index carries its attribution; the rename is this

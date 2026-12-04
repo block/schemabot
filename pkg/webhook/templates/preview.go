@@ -4342,7 +4342,7 @@ func PreviewCommentRollbackSummaryFailed() string {
 // reply names them rather than saying the schema matches its state before
 // the apply.
 func PreviewCommentRollbackNothingElse() string {
-	return RenderRollbackNothingToDo("testapp", "staging", "apply_8c2f4e1a", "schemabot", RollbackKeptData{
+	return RenderRollbackNothingToDo("testapp", "staging", "apply-8c2f4e1a", "schemabot", RollbackKeptData{
 		Changes: []*apitypes.RollbackKeptChange{
 			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'", Label: "'meh'"},
 			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'happy'", Label: "'happy'"},
@@ -4356,11 +4356,11 @@ func PreviewCommentRollbackNothingElse() string {
 // from: the refusal names the later apply and the way to undo this one.
 func PreviewCommentRollbackNotLatestApply() string {
 	return RenderRollbackRejected(RollbackRejectedData{
-		ApplyID:     "apply_8c2f4e1a",
+		ApplyID:     "apply-8c2f4e1a",
 		Database:    "testapp",
 		Environment: "staging",
-		Reason: "apply_8c2f4e1a can't be rolled back: only the latest schema change on testapp in staging can be, and that is apply_3b7d9e2f (block/schemabot#42). " +
-			RollbackUndoRemedy("apply_8c2f4e1a", PRStateMerged),
+		Reason: "apply-8c2f4e1a can't be rolled back: only the latest schema change on testapp in staging can be, and that is apply-3b7d9e2f (block/schemabot#42). " +
+			RollbackUndoRemedy("apply-8c2f4e1a", PRStateMerged),
 	})
 }
 
@@ -4373,7 +4373,7 @@ func sampleRollbackPlanUnsafeData() PlanCommentData {
 		RequestedBy:  previewRequestedBy,
 		IsMySQL:      true,
 		DatabaseType: "mysql",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"DROP TABLE `audit_log`"},
@@ -4402,7 +4402,7 @@ func PreviewCommentRollbackPlanDirect() string {
 		RequestedBy:  previewRequestedBy,
 		IsMySQL:      true,
 		DatabaseType: "mysql",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)"},
@@ -4424,7 +4424,7 @@ func PreviewCommentRollbackPlanLeavesTablesAlone() string {
 		RequestedBy:  previewRequestedBy,
 		IsMySQL:      true,
 		DatabaseType: "mysql",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
@@ -4444,7 +4444,7 @@ func PreviewCommentRollbackBlockedRejected() string {
 		RequestedBy:  previewRequestedBy,
 		IsMySQL:      true,
 		DatabaseType: "mysql",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)"},
@@ -4465,7 +4465,7 @@ func PreviewCommentRollbackBlockedRejectedKeptLabel() string {
 		Environment:  "staging",
 		RequestedBy:  previewRequestedBy,
 		DatabaseType: "postgres",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "app",
 			Statements: []string{"DROP TABLE app.tickets", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer"},
