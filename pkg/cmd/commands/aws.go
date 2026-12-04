@@ -19,10 +19,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/filelock"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -89,6 +91,14 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	if err != nil {
 		return err
 	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	unlock, err := lockAWSSetup(dir, cmd.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	previous, err := readAWSSetup(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -285,7 +295,7 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 		return nil
 	}
 	_, _ = fmt.Fprintf(out, "Terraform folder: %s (state in s3://%s)\n", dir, setup.Bucket)
-	_, _ = fmt.Fprintf(out, "\nTo run it for real, `%s aws export` hands you the Terraform and a checklist for production.\n", cliname.Name())
+	_, _ = fmt.Fprintf(out, "\nTo run it for real, `%s aws export%s` hands you the Terraform and a checklist for production.\n", cliname.Name(), cmd.nameFlag())
 	return nil
 }
 
@@ -297,10 +307,11 @@ type AWSDestroyCmd struct {
 
 func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 	out := os.Stdout
-	dir, setup, err := loadAWSSetup(cmd.Name)
+	dir, setup, release, err := loadLockedAWSSetup(cmd.Name)
 	if err != nil {
 		return err
 	}
+	defer release()
 	if err := setup.refuseExported("destroy"); err != nil {
 		return err
 	}
@@ -371,10 +382,11 @@ type AWSExportCmd struct {
 
 func (cmd *AWSExportCmd) Run() error {
 	out := os.Stdout
-	dir, setup, err := loadAWSSetup(cmd.Name)
+	dir, setup, release, err := loadLockedAWSSetup(cmd.Name)
 	if err != nil {
 		return err
 	}
+	defer release()
 	if err := setup.refuseExported("export"); err != nil {
 		return err
 	}
@@ -434,6 +446,59 @@ func awsSetupDir(name string) (string, error) {
 
 const awsSetupFile = "schemabot-aws.json"
 
+// awsSetupLockFile is the file create, destroy and export lock while they
+// work on a setup.
+const awsSetupLockFile = ".schemabot-aws.lock"
+
+// defaultAWSSetupName is the name a setup gets when --name is not passed.
+const defaultAWSSetupName = "schemabot"
+
+// nameFlag is the --name flag that names this setup in a suggested command,
+// or nothing for the default setup.
+func (f awsSetupFlags) nameFlag() string {
+	if f.Name == defaultAWSSetupName {
+		return ""
+	}
+	return " --name " + shellQuoteArg(f.Name)
+}
+
+// lockAWSSetup holds the lock on the setup in dir until release runs. Create,
+// destroy and export each hold it from the moment they read the setup until
+// they finish, so none acts on what another is changing: a destroy waiting at
+// its prompt cannot delete a setup that export has just handed over, and a
+// create cannot take one back.
+func lockAWSSetup(dir, name string) (release func(), err error) {
+	lock, err := filelock.Lock(filepath.Join(dir, awsSetupLockFile))
+	if errors.Is(err, filelock.ErrBusy) {
+		return nil, fmt.Errorf("another `%s aws` command is working on %s; wait for it to finish", cliname.Name(), name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock setup %s: %w", name, err)
+	}
+	return func() { utils.CloseAndLog(lock) }, nil
+}
+
+// loadLockedAWSSetup locks the named setup, then reads it.
+func loadLockedAWSSetup(name string) (dir string, setup awsSetup, release func(), err error) {
+	dir, err = awsSetupDir(name)
+	if err != nil {
+		return "", awsSetup{}, nil, err
+	}
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return "", awsSetup{}, nil, noAWSSetupError(name)
+	}
+	release, err = lockAWSSetup(dir, name)
+	if err != nil {
+		return "", awsSetup{}, nil, err
+	}
+	dir, setup, err = loadAWSSetup(name)
+	if err != nil {
+		release()
+		return "", awsSetup{}, nil, err
+	}
+	return dir, setup, release, nil
+}
+
 func readAWSSetup(dir string) (*awsSetup, error) {
 	data, err := os.ReadFile(filepath.Join(dir, awsSetupFile))
 	if err != nil {
@@ -457,6 +522,10 @@ func writeAWSSetup(dir string, setup awsSetup) error {
 	return nil
 }
 
+func noAWSSetupError(name string) error {
+	return fmt.Errorf("no setup named %s on this machine; `%s aws create --name %s` makes one", name, cliname.Name(), name)
+}
+
 func loadAWSSetup(name string) (string, awsSetup, error) {
 	dir, err := awsSetupDir(name)
 	if err != nil {
@@ -464,7 +533,7 @@ func loadAWSSetup(name string) (string, awsSetup, error) {
 	}
 	setup, err := readAWSSetup(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", awsSetup{}, fmt.Errorf("no setup named %s on this machine; `%s aws create --name %s` makes one", name, cliname.Name(), name)
+		return "", awsSetup{}, noAWSSetupError(name)
 	}
 	if err != nil {
 		return "", awsSetup{}, err

@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -128,4 +129,46 @@ func TestAWSExportRecordsTheFolder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, target, read.ExportedTo)
 	assert.ErrorContains(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "schemabot"}, Dir: filepath.Join(t.TempDir(), "again")}).Run(), "managed there now")
+}
+
+// While one command works on a setup, create, destroy and export refuse to
+// start on it, so none can undo what another is doing: a destroy waiting at
+// its prompt cannot delete a setup export has just handed over.
+func TestAWSSetupCommandsWaitForEachOther(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir, err := awsSetupDir("trial")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, writeAWSSetup(dir, awsSetup{Settings: awsdeploy.Settings{Name: "trial", Region: "us-west-2", Engine: "postgres"}}))
+
+	unlock, err := lockAWSSetup(dir, "trial")
+	require.NoError(t, err)
+
+	_, _, _, err = loadLockedAWSSetup("trial")
+	require.ErrorContains(t, err, "another `schemabot aws` command is working on trial; wait for it to finish")
+	require.ErrorContains(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "trial"}}).Run(), "wait for it to finish")
+	require.ErrorContains(t, (&AWSDestroyCmd{awsSetupFlags: awsSetupFlags{Name: "trial"}}).Run(t.Context()), "wait for it to finish")
+
+	unlock()
+	_, setup, release, err := loadLockedAWSSetup("trial")
+	require.NoError(t, err)
+	defer release()
+	assert.Equal(t, "trial", setup.Name)
+}
+
+// Locking a setup that does not exist says so, and leaves no folder behind.
+func TestAWSSetupLockOfAMissingSetup(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	_, _, _, err := loadLockedAWSSetup("nope")
+	require.ErrorContains(t, err, "no setup named nope on this machine")
+	dir, err := awsSetupDir("nope")
+	require.NoError(t, err)
+	assert.NoDirExists(t, dir)
+}
+
+// A suggested command names the setup when it is not the default one, so
+// following it acts on the same setup.
+func TestAWSSetupNameFlag(t *testing.T) {
+	assert.Empty(t, awsSetupFlags{Name: defaultAWSSetupName}.nameFlag())
+	assert.Equal(t, " --name team", awsSetupFlags{Name: "team"}.nameFlag())
 }
