@@ -262,7 +262,7 @@ func undoesOwnerWork(a AttributedChangeData, planned *ddl.ObjectChanges, column 
 	if slices.ContainsFunc(destroyed, isTableObject) {
 		return true
 	}
-	if len(destroyed) > 0 && ownerReachesUnnamedColumns(owner) {
+	if slices.ContainsFunc(destroyed, isColumnObject) && ownerReachesUnnamedColumns(owner) {
 		return true
 	}
 	if slices.ContainsFunc(destroyed, func(o ddl.SchemaObject) bool { return slices.Contains(owner.Unnamed, o.Kind) }) {
@@ -275,6 +275,8 @@ func undoesOwnerWork(a AttributedChangeData, planned *ddl.ObjectChanges, column 
 // ownerReachesUnnamedColumns reports whether the owner's statements touched
 // columns they do not name: an index or check over an expression, or a change
 // to the table as a whole. Any column dropped or changed may be one of them.
+// An index or constraint the owner never named is not: dropping it leaves
+// every column the owner's expression reads in place.
 // A table the owner created is not one: its CREATE TABLE names every column
 // and key it built, so a later drop of a column it never had is not the
 // owner's work.
@@ -295,6 +297,11 @@ func narrowToColumn(change ddl.ObjectChanges, column string) (ddl.ObjectChanges,
 	}
 	found := len(narrowed.Added)+len(narrowed.Dropped)+len(narrowed.Modified) > 0
 	return narrowed, found
+}
+
+// isColumnObject reports whether an object is a column.
+func isColumnObject(o ddl.SchemaObject) bool {
+	return o.Kind == ddl.ObjectColumn
 }
 
 // isTableObject reports whether an object is a whole table, which covers

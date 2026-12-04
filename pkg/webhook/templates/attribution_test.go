@@ -238,6 +238,34 @@ func TestUndoesAttributedWork(t *testing.T) {
 			want:    false,
 		},
 		{
+			name: "postgres: dropping an index added by hand beside the owner's NOT NULL",
+			// SET NOT NULL runs through a CHECK helper, whose expression
+			// reads its column without naming it.
+			parser: postgres,
+			owner: []string{
+				"ALTER TABLE events ADD CONSTRAINT events_note_not_null CHECK (note IS NOT NULL) NOT VALID",
+				"ALTER TABLE events VALIDATE CONSTRAINT events_note_not_null",
+				"ALTER TABLE events ALTER COLUMN note SET NOT NULL",
+				"ALTER TABLE events DROP CONSTRAINT events_note_not_null",
+			},
+			planned: "DROP INDEX CONCURRENTLY events_note_idx",
+			want:    false,
+		},
+		{
+			name:    "postgres: dropping a constraint added by hand beside the owner's check",
+			parser:  postgres,
+			owner:   []string{"ALTER TABLE events ADD CONSTRAINT events_id_positive CHECK (id > 0)"},
+			planned: "ALTER TABLE events DROP CONSTRAINT events_note_short",
+			want:    false,
+		},
+		{
+			name:    "postgres: retyping a column beside the owner's check",
+			parser:  postgres,
+			owner:   []string{"ALTER TABLE events ADD CONSTRAINT events_id_positive CHECK (id > 0)"},
+			planned: "ALTER TABLE events ALTER COLUMN id TYPE numeric",
+			want:    true,
+		},
+		{
 			name:    "postgres: dropping the column the owner added",
 			parser:  postgres,
 			owner:   []string{"ALTER TABLE events ADD COLUMN payload jsonb"},
