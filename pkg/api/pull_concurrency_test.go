@@ -20,6 +20,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -225,6 +226,147 @@ func TestExecutePullSchema_SplitsTargetConnectionsAcrossNamespaces(t *testing.T)
 				"the reads in flight together stay inside the target's budget")
 		})
 	}
+}
+
+// A pull of one namespace reads only the members whose entries select it, and
+// says so once: each member it reads logs how long it took, the pull logs how
+// many members it routed to and which was slowest, and the members it skips
+// stay at debug, so a namespace pull of a wide environment does not write a
+// line per member it never reads.
+func TestExecutePullSchema_LogsEachReadMemberAndTheRouting(t *testing.T) {
+	client := newGatedPullClient(1)
+	svc := pullTargetService(t, EnvironmentConfig{Deployment: "eu", Targets: []TargetEntry{
+		{Target: "testapp-001", Namespaces: []string{"testapp_a"}},
+		{Target: "testapp-002", Namespaces: []string{"testapp_b"}},
+		{Target: "testapp-003", Namespaces: []string{"testapp_b"}},
+	}}, map[string]tern.Client{"eu/production": client})
+	logs := capturePullLogs(svc)
+
+	req := pullRequest()
+	req.Namespaces = []string{"testapp_a"}
+	_, err := svc.ExecutePullSchema(t.Context(), req)
+	require.NoError(t, err)
+
+	lines := strings.Split(logs.String(), "\n")
+	pulled := linesContaining(lines, "msg=\"ExecutePullSchema: target pulled\"")
+	require.Len(t, pulled, 1, logs.String())
+	assert.Contains(t, pulled[0], "target=testapp-001")
+	assert.Contains(t, pulled[0], "pull_call_count=1")
+	assert.Contains(t, pulled[0], "duration_ms=")
+
+	summary := linesContaining(lines, "msg=\"ExecutePullSchema: rollout members pulled\"")
+	require.Len(t, summary, 1, logs.String())
+	assert.Contains(t, summary[0], "member_count=3")
+	assert.Contains(t, summary[0], "members_routed=1")
+	assert.Contains(t, summary[0], "slowest_target=eu/testapp-001", "only a member the pull read can be the slowest")
+
+	assert.Len(t, linesContaining(lines, "msg=\"ExecutePullSchema: calling PullSchema\""), 1,
+		"only the member that holds the namespace is called")
+	for _, line := range linesContaining(lines, "skips a requested namespace") {
+		assert.Contains(t, line, "level=DEBUG", "a skipped member is traceable at debug only")
+	}
+	assert.Len(t, linesContaining(lines, "skips a requested namespace"), 2)
+}
+
+// A pull that stops part-way says how far the environment got: how many
+// members it routed to and how many finished, so an operator can tell a pull
+// that ran out of budget from one that failed on its first member.
+func TestExecutePullSchema_StoppedPullLogsHowFarItGot(t *testing.T) {
+	members := pullMemberConcurrency + 4
+	client := newGatedPullClient(pullMemberConcurrency)
+	client.hold = true
+	svc := pullTargetService(t, wideShardedPullEnv(members, "testapp_a"), map[string]tern.Client{"eu/production": client})
+	logs := capturePullLogs(svc)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client.onFull = cancel
+
+	_, err := svc.ExecutePullSchema(ctx, pullRequest())
+	require.ErrorIs(t, err, context.Canceled)
+
+	stopped := linesContaining(strings.Split(logs.String(), "\n"), "rollout member pull stopped before every member finished")
+	require.Len(t, stopped, 1, logs.String())
+	assert.Contains(t, stopped[0], fmt.Sprintf("member_count=%d", members))
+	assert.Contains(t, stopped[0], fmt.Sprintf("members_routed=%d", members))
+	assert.Contains(t, stopped[0], "members_finished=0")
+	assert.NotContains(t, logs.String(), "msg=\"ExecutePullSchema: rollout members pulled\"")
+}
+
+// A stopped pull counts only the members it routed to as finished: a member
+// whose entry selects none of the requested namespaces reads nothing, so it
+// never shows up as progress.
+func TestExecutePullSchema_StoppedPullCountsOnlyRoutedMembers(t *testing.T) {
+	client := namespacePullClient(map[string]map[string]map[string]string{
+		"testapp-001": {"testapp_a": {"users": pullUsersDDL}},
+	})
+	svc := pullTargetService(t, EnvironmentConfig{Deployment: "eu", Targets: []TargetEntry{
+		{Target: "testapp-001", Namespaces: []string{"testapp_a"}},
+		{Target: "testapp-002", Namespaces: []string{"testapp_b"}},
+		{Target: "testapp-003", Namespaces: []string{"testapp_b"}},
+		{Target: "testapp-004", Namespaces: []string{"testapp_a"}},
+	}}, map[string]tern.Client{"eu/production": client})
+	logs := capturePullLogs(svc)
+
+	req := pullRequest()
+	req.Namespaces = []string{"testapp_a"}
+	_, err := svc.ExecutePullSchema(t.Context(), req)
+	require.ErrorContains(t, err, "testapp-004")
+
+	stopped := linesContaining(strings.Split(logs.String(), "\n"), "rollout member pull stopped before every member finished")
+	require.Len(t, stopped, 1, logs.String())
+	assert.Contains(t, stopped[0], "member_count=4")
+	assert.Contains(t, stopped[0], "members_routed=2")
+	assert.Regexp(t, `members_finished=[01] `, stopped[0], "only the routed member that succeeded can have finished")
+}
+
+// A member whose entry selects none of the requested namespaces reads nothing,
+// so it never resolves its deployment's client: a deployment the pull does not
+// need cannot fail it.
+func TestPullTargetSchema_UnroutedMemberNeedsNoClient(t *testing.T) {
+	svc := pullTargetService(t, multiTargetPullEnv(), map[string]tern.Client{})
+	req := pullRequest()
+	req.Namespaces = []string{"testapp_a"}
+	target := routing.ExecutionTarget{
+		Deployment:   "not-configured",
+		Target:       "testapp-002",
+		DatabaseType: storage.DatabaseTypeMySQL,
+		Namespaces:   []string{"testapp_b"},
+	}
+
+	resp, err := svc.pullTargetSchema(t.Context(), req, target, req.Namespaces, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_BASIC)
+	require.NoError(t, err)
+	assert.Empty(t, resp.Namespaces)
+	assert.Equal(t, "testapp", resp.Database)
+}
+
+// The pull's counts and its reads follow one routing rule, for a pull of every
+// namespace, of named ones, and for a target that selects none.
+func TestMemberRoutedFollowsTheReadRouting(t *testing.T) {
+	pinned := routing.ExecutionTarget{Target: "testapp-001", Namespaces: []string{"testapp_a"}}
+	open := routing.ExecutionTarget{Target: "testapp-002"}
+	for _, tt := range []struct {
+		name       string
+		target     routing.ExecutionTarget
+		namespaces []string
+		want       bool
+	}{
+		{name: "every namespace, pinned target", target: pinned, namespaces: []string{""}, want: true},
+		{name: "a namespace the target selects", target: pinned, namespaces: []string{"testapp_a"}, want: true},
+		{name: "a namespace the target does not select", target: pinned, namespaces: []string{"testapp_b"}},
+		{name: "a target that selects none", target: open, namespaces: []string{"testapp_b"}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			selected, _ := routeMemberNamespaces(tt.target, tt.namespaces)
+			assert.Equal(t, tt.want, memberRouted(tt.target, tt.namespaces))
+			assert.Equal(t, tt.want, len(selected) > 0, "the count and the read agree")
+		})
+	}
+}
+
+// linesContaining returns the log lines that contain substr.
+func linesContaining(lines []string, substr string) []string {
+	return slices.DeleteFunc(slices.Clone(lines), func(line string) bool { return !strings.Contains(line, substr) })
 }
 
 // A caller that hangs up part-way through a wide pull stops every read, and the
