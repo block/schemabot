@@ -663,7 +663,8 @@ const (
 	tableRefused
 	// tableRefusedAndCopyRequired: the copy process refuses the table because
 	// the table holds a foreign key of its own (check.TableRefusal), and the
-	// statement requires a copy (check.RequiresCopy), so the engine's default
+	// statement requires a copy on the target (check.RequiresCopyOnServer), so
+	// the engine's default
 	// path fails it whatever else the apply runs. Only the statement itself
 	// could drop the table's own foreign key, and it is the statement the copy
 	// would run. It runs directly when the policy permits, and is blocked
@@ -702,9 +703,9 @@ func classifyRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarge
 	if !refused {
 		return "", notRefused, nil
 	}
-	requires, copyReason, err := copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable)
+	requires, copyReason, err := copyRequiredOnOwnForeignKeyTable(ctx, db, database, stmt, currentCreateTable)
 	if err != nil {
-		return "", notRefused, fmt.Errorf("judge whether the statement on table %q requires a copy: %w", table, err)
+		return "", notRefused, copyCheckReadError(table, err)
 	}
 	if requires {
 		logger.Info("the copy process refuses a table whose statement requires a copy",
@@ -714,16 +715,19 @@ func classifyRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarge
 	return reason, tableRefused, nil
 }
 
-// copyRequiredOnOwnForeignKeyTable reports whether stmt requires a copy
-// (check.RequiresCopy) on a table whose current definition declares a foreign
-// key of its own, and the clause that requires it. On such a table the copy
-// process refuses the statement whatever else the apply runs, so the engine's
-// default path fails it. A table that is refused only because other tables'
+// copyRequiredOnOwnForeignKeyTable reports whether stmt requires a copy on
+// the target (check.RequiresCopyOnServer) for a table whose current definition
+// declares a foreign key of its own, and the clause that requires it. On such
+// a table the copy process refuses the statement whatever else the apply runs,
+// so the engine's default path fails it. The judgement reads the target's
+// version, and the table's instant row versions when the statement adds or
+// drops a column, so it covers the clauses MySQL performs natively on some
+// versions and not others. A table that is refused only because other tables'
 // foreign keys reference it, or because of its triggers, answers false: it can
 // be accepted by the time the engine runs, since a direct statement on a child
-// that drops its foreign key runs first. A false answer from RequiresCopy
-// leaves the statement on the default path.
-func copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable string) (requires bool, reason string, err error) {
+// that drops its foreign key runs first. A false answer leaves the statement
+// on the default path.
+func copyRequiredOnOwnForeignKeyTable(ctx context.Context, db *sql.DB, database, stmt, currentCreateTable string) (requires bool, reason string, err error) {
 	if currentCreateTable == "" {
 		return false, "", nil
 	}
@@ -734,7 +738,14 @@ func copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable string) (requires
 	if !current.Constraints.HasForeignKeys() {
 		return false, "", nil
 	}
-	return check.RequiresCopy(stmt, currentCreateTable)
+	return check.RequiresCopyOnServer(ctx, db, database, stmt)
+}
+
+// copyCheckReadError is the failure of judging whether a statement on table
+// requires a copy on the target. The message is fixed so a pull request never
+// shows the target's own error text; cause keeps it for the server logs.
+func copyCheckReadError(table string, cause error) error {
+	return engine.OperatorErrorf(cause, "SchemaBot could not read the definition, version and instant row versions of table %q on the target to judge whether its statement requires a copy, so no statement ran; see the server logs for the reason.", table)
 }
 
 // tableCheckReadError is the failure of reading table's foreign keys and

@@ -260,6 +260,42 @@ func TestEngine_ForeignKeyChildMetadataChangeAboveBoundCompletesOnEngine(t *test
 	assert.Equal(t, 1, foreignKeyCount(t, db, database, "fk_owners"), "the foreign key is untouched")
 }
 
+// The same added column is blocked at plan time once the child has used all
+// its instant row versions: MySQL then needs a rebuild to add a column, the
+// copy process refuses the table, and direct execution cannot take a table
+// that large. The judgement reads the row versions from the target, so the plan
+// says so before the operator confirms, instead of the apply failing part-way
+// through.
+func TestEngine_Plan_ForeignKeyChildAddColumnAtRowVersionLimitBlocked(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	createForeignKeyPair(t, db)
+	var version string
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT VERSION()").Scan(&version))
+	if utils.CompareMySQLVersions(version, "8.0.29") < 0 || utils.CompareMySQLVersions(version, "9.0.0") >= 0 {
+		t.Skipf("MySQL %s does not have a 64 instant row version limit", version)
+	}
+	for range 32 {
+		for _, stmt := range []string{
+			"ALTER TABLE fk_owners ALGORITHM=INSTANT, ADD COLUMN burn INT",
+			"ALTER TABLE fk_owners ALGORITHM=INSTANT, DROP COLUMN burn",
+		} {
+			_, err := db.ExecContext(t.Context(), stmt)
+			require.NoError(t, err, stmt)
+		}
+	}
+
+	changes := planTables(t, dsn, byteBoundPolicyMetadata(1),
+		ownersWithColumns("group_id BIGINT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, note VARCHAR(20) DEFAULT NULL"))
+	require.Len(t, changes, 1, "the plan alters only the child")
+	change := changes["fk_owners"]
+	assert.Contains(t, change.DDL, "ADD COLUMN `note`")
+	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
+	assert.Equal(t, "tables with existing foreign key constraints are not supported, "+
+		"and the change cannot run as native MySQL DDL either because it adds or drops a column on a table that has used all 64 instant row versions MySQL "+version+" allows; "+
+		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
+		change.ModeReason)
+}
+
 // A parent refused only because a child's foreign key references it stays on
 // the default path even for a change that requires a copy: a direct
 // statement on the child in the same apply may drop that foreign key before
