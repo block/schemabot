@@ -141,7 +141,7 @@ func (m *initWizard) namespaceView() string {
 		return m.spinner.View() + " Connecting and finding your namespaces…\n\nYou can cancel while we connect.\n"
 	}
 	if len(m.names) == 0 {
-		return "enter try again · m enter namespaces manually · shift+tab back\n"
+		return m.styles.Keys("enter", "try again", "m", "enter namespaces manually", "shift+tab", "back") + "\n"
 	}
 	var b strings.Builder
 	b.WriteString(m.input.View() + "\n\n")
@@ -158,7 +158,7 @@ func (m *initWizard) namespaceView() string {
 		}
 		check := " "
 		if m.selected[names[i]] {
-			check = "✓"
+			check = m.styles.Success.Render("✓")
 		}
 		line := fmt.Sprintf("%s [%s] %s", cursor, check, initTerminalText(names[i]))
 		if i == m.cursor {
@@ -169,7 +169,7 @@ func (m *initWizard) namespaceView() string {
 	if len(names) > visible {
 		fmt.Fprintf(&b, "\n%d matches · use ↑/↓ to browse\n", len(names))
 	}
-	b.WriteString("\nspace select · enter continue · type to search\n")
+	b.WriteString("\n" + m.styles.Keys("space", "select", "enter", "continue", "type", "to search") + "\n")
 	return b.String()
 }
 func (m *initWizard) advance() tea.Cmd {

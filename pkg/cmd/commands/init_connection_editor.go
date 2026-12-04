@@ -11,7 +11,6 @@ import (
 	"github.com/block/mysql"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 type initConnectionEditor struct {
@@ -190,10 +189,8 @@ func (m *initWizard) connectionKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 
 func (m *initWizard) connectionEditorView() string {
 	e := m.connectionEditor
-	muted := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#59636E", Dark: "#9DA7B3"})
-	accent := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#0969DA", Dark: "#79C0FF"}).Bold(true)
-	success := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#7EE787"})
-	failure := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#CF222E", Dark: "#FF7B72"})
+	s := m.styles
+	accent, success, failure := s.Accent.Bold(true), s.Success, s.Danger
 	var b strings.Builder
 	switch e.mode {
 	case "menu":
@@ -221,7 +218,7 @@ func (m *initWizard) connectionEditorView() string {
 			}
 			b.WriteString(line + "\n")
 		}
-		b.WriteString("\n" + muted.Render("↑/↓ choose · enter continue · shift+tab back · esc cancel"))
+		b.WriteString("\n" + s.Hints("↑/↓ choose", "enter continue", "shift+tab back", "esc cancel"))
 	case "paste":
 		b.WriteString("Paste your connection string. Input is hidden.\n\n" + m.input.View())
 	case "details":
@@ -235,25 +232,25 @@ func (m *initWizard) connectionEditorView() string {
 	if e.mode == "menu" {
 		return b.String()
 	}
-	help := "enter continue · shift+tab back · esc cancel"
+	help := s.Hints("enter continue", "shift+tab back", "esc cancel")
 	if e.mode == "ready" || e.mode == "reference" {
 		switch {
 		case m.checkingConnection:
 			b.WriteString("\n\n" + m.spinner.View() + " Checking connection…")
-			help = "shift+tab back · esc cancel"
+			help = s.Hints("shift+tab back", "esc cancel")
 		case m.err != "":
 			b.WriteString("\n\n" + failure.Render(initConnectionFailure(m.err)))
-			help = "enter retry · shift+tab back · esc cancel"
+			help = s.Hints("enter retry", "shift+tab back", "esc cancel")
 		case m.connectionChecked:
 			b.WriteString("\n\n" + success.Render("✓ Connected"))
-			help = "shift+tab back · esc cancel"
+			help = s.Hints("shift+tab back", "esc cancel")
 		default:
-			help = "enter check connection · shift+tab back · esc cancel"
+			help = s.Keys("enter", "check connection", "shift+tab", "back", "esc", "cancel")
 		}
 	} else if m.err != "" {
 		b.WriteString("\n\n" + failure.Render(m.err))
 	}
-	b.WriteString("\n\n" + muted.Render(help))
+	b.WriteString("\n\n" + help)
 	return b.String()
 }
 
