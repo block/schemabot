@@ -4,6 +4,7 @@ package k8s
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -18,23 +19,31 @@ import (
 
 // TestK8s_DataPlaneFinishesSchemaChangeWhileControlPlaneIsDown verifies that a
 // data plane drives a schema change it has accepted to completion with no
-// control plane running. The control plane is scaled to zero while the data
-// plane is still copying rows, and the index lands on the target while no
-// control-plane pod exists. Once the control plane is back, it reads the
-// finished apply from the data plane and reports it as completed.
+// control plane running. The control plane goes down as soon as the data plane
+// has accepted the apply, before any row is known to be copied. While no
+// control-plane process exists, the index lands on the target and nothing
+// writes the control plane's record of the apply. Once the control plane is
+// back, it reads the finished apply from the data plane and reports it as
+// completed.
+//
+// The test fails rather than passes when the data plane finishes before the
+// outage starts, since the control plane would then report a completion it
+// watched happen.
 func TestK8s_DataPlaneFinishesSchemaChangeWhileControlPlaneIsDown(t *testing.T) {
-	fixture := startRunningIndexAddApply(t, "k8s_cp_down")
+	fixture := startIndexAddApply(t, "k8s_cp_down", false)
 
 	controlPlanePods := stopControlPlane(t)
+	writesAtOutage := controlPlaneApplyWrites(t, fixture.ApplyID)
 
-	// The index must not be on the target yet, or the rest of the test would
-	// prove nothing about the data plane running without a control plane.
+	// Spirit builds the index on a shadow table and moves it onto the target
+	// table only at cutover, so an index already present means the schema
+	// change finished while a control plane was still running.
 	require.False(t, indexExists(t, fixture.TargetDSN, fixture.TableName, "idx_account_created"),
 		"the schema change finished before the control plane went down; seed more rows")
 
-	waitForIndex(t, fixture.TargetDSN, fixture.TableName, "idx_account_created", 3*time.Minute)
-	require.Empty(t, podNamesForInstance(t, "control-plane"),
-		"the index must have landed while no control-plane pod existed")
+	waitForIndexWithoutControlPlane(t, fixture.TargetDSN, fixture.TableName, "idx_account_created", 3*time.Minute)
+	require.Equal(t, writesAtOutage, controlPlaneApplyWrites(t, fixture.ApplyID),
+		"a control-plane process wrote its record of the apply during the outage")
 
 	startControlPlane(t, controlPlanePods)
 
@@ -46,6 +55,38 @@ func TestK8s_DataPlaneFinishesSchemaChangeWhileControlPlaneIsDown(t *testing.T) 
 	testutil.WaitForState(t, recoveredEndpoint, fixture.ApplyID, state.Apply.Completed, 3*time.Minute)
 }
 
+// waitForIndexWithoutControlPlane waits for the index to land on the target
+// and fails the moment a control-plane pod exists, so the index cannot land
+// during a window the outage did not cover.
+func waitForIndexWithoutControlPlane(t *testing.T, dsn, tableName, indexName string, timeout time.Duration) {
+	t.Helper()
+	testutil.Poll(t, timeout, time.Second,
+		func() bool {
+			pods := podNamesForInstance(t, "control-plane")
+			require.Empty(t, pods, "a control-plane pod exists during the outage")
+			return indexExists(t, dsn, tableName, indexName)
+		},
+		func() string {
+			return fmt.Sprintf("timeout waiting for index %s on %s with the control plane down", indexName, tableName)
+		})
+}
+
+// controlPlaneApplyWrites returns when the control plane last wrote the apply,
+// its operations and its tasks. Whatever drives an apply heartbeats these
+// rows, so the value stays fixed only while no control-plane process acts on
+// the apply.
+func controlPlaneApplyWrites(t *testing.T, applyID string) string {
+	t.Helper()
+	db := testutil.OpenMySQL(t, testutil.SchemabotDSN(t))
+	var applyWrite, operationWrite, taskWrite sql.NullTime
+	err := db.QueryRowContext(t.Context(), `SELECT a.updated_at,
+			(SELECT MAX(ao.updated_at) FROM apply_operations ao WHERE ao.apply_id = a.id),
+			(SELECT MAX(tk.updated_at) FROM tasks tk WHERE tk.apply_id = a.id)
+		FROM applies a WHERE a.apply_identifier = ?`, applyID).Scan(&applyWrite, &operationWrite, &taskWrite)
+	require.NoError(t, err, "read control-plane writes for apply %s", applyID)
+	return fmt.Sprintf("apply=%v operations=%v tasks=%v", applyWrite.Time, operationWrite.Time, taskWrite.Time)
+}
+
 // controlPlaneScale records the control plane's replica count before a test
 // scales it to zero, so startControlPlane and the cleanup restore it.
 type controlPlaneScale struct {
@@ -53,8 +94,11 @@ type controlPlaneScale struct {
 	pods     []string
 }
 
-// stopControlPlane scales the control plane to zero and force-deletes its pods,
-// then waits until none is left. A cleanup restores the replica count if the
+// stopControlPlane scales the control plane to zero and deletes its pods, then
+// waits until none is left. The delete is graceful, with a short grace period:
+// Kubernetes removes a pod only once its container has stopped, so no pod left
+// means no control-plane process left. A forced delete would remove the pod
+// while its container could still be running. A cleanup restores the replica count if the
 // test ends before startControlPlane runs, so later tests still have a control
 // plane.
 func stopControlPlane(t *testing.T) controlPlaneScale {
@@ -69,10 +113,10 @@ func stopControlPlane(t *testing.T) controlPlaneScale {
 
 	runKubectl(t, "scale", "deployment", "-n", k8sNamespace, "-l", "app.kubernetes.io/instance=control-plane",
 		"--replicas=0")
-	// Force the delete so the outage starts now, not after a graceful drain.
-	// A pod the scale-down already removed is not an error.
+	// Shorten the scale-down's grace period so the outage starts now, not after
+	// a full drain. A pod the scale-down already removed is not an error.
 	deleteArgs := append([]string{"delete", "pod", "-n", k8sNamespace}, scale.pods...)
-	runKubectl(t, append(deleteArgs, "--grace-period=0", "--force", "--wait=false", "--ignore-not-found")...)
+	runKubectl(t, append(deleteArgs, "--grace-period=1", "--wait=true", "--ignore-not-found")...)
 
 	var remaining []string
 	testutil.Poll(t, testutil.PollDeadline, 500*time.Millisecond,
