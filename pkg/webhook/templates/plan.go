@@ -4068,7 +4068,7 @@ func unsafeFindingsShown(total, drops int) int {
 // what to do about it, when any finding carries one.
 func writeUnsafeAttributionDisclosure(sb *strings.Builder, changes []UnsafeChangeData, attributionNotes *unsafeAttribution) {
 	if slices.ContainsFunc(changes, attributionNotes.carriesNote) {
-		sb.WriteString("\nEach open PR named above applied its change to that object before merging, and this PR's schema files differ from it there. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.\n")
+		sb.WriteString("\nEach open PR named above applied its change to that object before merging, and this PR's schema files differ from that change. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.\n")
 	}
 }
 

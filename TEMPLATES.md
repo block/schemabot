@@ -1507,7 +1507,7 @@ DROP TABLE `reconcile_state`;
 1. `orders`: DROP COLUMN discards the column's data (changed by open PR [#4820](https://github.com/block/schemabot/pull/4820))
 2. `reconcile_state`: DROP TABLE removes all data (changed by open PR [#4821](https://github.com/block/schemabot/pull/4821))
 
-Each open PR named above applied its change to that object before merging, and this PR's schema files differ from it there. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.
+Each open PR named above applied its change to that object before merging, and this PR's schema files differ from that change. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.
 
 📋 **Plan**: **1** table to alter, **1** table to drop
 
