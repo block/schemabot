@@ -17,11 +17,11 @@ import (
 // created in psql and no schema file declares it, the refusal says to change
 // it outside SchemaBot. When another table's row security file declares it,
 // reading the column through a subquery, the refusal sends the operator to
-// that schema file instead.
+// that schema file instead, whichever namespace that file is in.
 func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 	for _, tt := range []struct {
 		name, live string
-		files      map[string]string
+		files      schema.SchemaFiles
 		table      string
 		want       string
 	}{
@@ -30,7 +30,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 			live: `CREATE TABLE public.orders (id bigint PRIMARY KEY, owner text, note text);
 				ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
 				CREATE POLICY owner_only ON public.orders USING (owner = current_user)`,
-			files: map[string]string{"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, note text);"},
+			files: schema.SchemaFiles{"public": {Files: map[string]string{"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, note text);"}}},
 			table: "orders",
 			want:  `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
 		},
@@ -40,14 +40,30 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 				CREATE TABLE public.invoices (id bigint PRIMARY KEY, account_id bigint);
 				ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
 				CREATE POLICY eu_only ON public.invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'))`,
-			files: map[string]string{
+			files: schema.SchemaFiles{"public": {Files: map[string]string{
 				"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);",
 				"invoices.sql": `CREATE TABLE invoices (id bigint PRIMARY KEY, account_id bigint);
 					ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
 					CREATE POLICY eu_only ON invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'));`,
-			},
+			}}},
 			table: "accounts",
 			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; first change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
+		},
+		{
+			name: "a policy another namespace's row security file declares",
+			live: `CREATE SCHEMA app;
+				CREATE TABLE public.accounts (id bigint PRIMARY KEY, region text);
+				CREATE TABLE app.invoices (id bigint PRIMARY KEY, account_id bigint);
+				ALTER TABLE app.invoices ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY eu_only ON app.invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'))`,
+			files: schema.SchemaFiles{
+				"public": {Files: map[string]string{"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);"}},
+				"app": {Files: map[string]string{"invoices.sql": `CREATE TABLE invoices (id bigint PRIMARY KEY, account_id bigint);
+					ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY eu_only ON invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'));`}},
+			},
+			table: "accounts",
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "app"."invoices" reads; first change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -57,7 +73,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 
 			result, err := New().Plan(t.Context(), &engine.PlanRequest{
 				Database:    "app",
-				SchemaFiles: schema.SchemaFiles{"public": {Files: tt.files}},
+				SchemaFiles: tt.files,
 				Credentials: &engine.Credentials{DSN: dsn},
 			})
 			require.NoError(t, err)

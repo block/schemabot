@@ -2325,7 +2325,7 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"tenant_only" ON "public"."orders"`}},
 			want: []string{
-				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."orders" read; first change the policy in the schema file that declares it and the policy outside SchemaBot so they no longer read the column, then plan again`,
+				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column, then plan again`,
 			},
 		},
 		{
@@ -2336,6 +2336,18 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 				`statement for table "orders" is refused: it changes the type of a column that row security policy "tenant_only" ON "public"."orders" and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
 				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
 				`  2. Change the policy outside SchemaBot and the trigger outside SchemaBot to read the new column.`,
+				`  3. Move the application's reads to the new column.`,
+				`  4. Drop the old column once nothing uses it.`,
+			},
+		},
+		{
+			name: "a type change that rewrites the table under a declared and an undeclared policy",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"tenant_only" ON "public"."orders"`}},
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot to read the new column.`,
 				`  3. Move the application's reads to the new column.`,
 				`  4. Drop the old column once nothing uses it.`,
 			},

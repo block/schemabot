@@ -377,6 +377,18 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		return nil, err
 	}
 	reach := newForeignKeyReachReader(pool, namespaces)
+	// policies are the row security policies the plan's files declare, in
+	// every namespace, so a refusal sends the operator to the file for those
+	// and outside SchemaBot for any other policy in the way. A policy on one
+	// namespace's table can read another's column through a subquery.
+	policies := declaredPolicies{}
+	for _, namespace := range namespaces {
+		for _, filename := range sortedKeys(req.SchemaFiles[namespace].Files) {
+			if rowSecurity, ok := parsedFiles[namespace][filename].RowSecurity(); ok {
+				policies.add(namespace, rowSecurity.Table(), rowSecurity.Policies())
+			}
+		}
+	}
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
@@ -400,15 +412,6 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// so the rollback baseline declares their live row security too, even
 		// when the live table has none.
 		rowSecurityTables := make(map[string]bool)
-		// policies are the row security policies the namespace's files
-		// declare, so a refusal sends the operator to the file for those and
-		// outside SchemaBot for any other policy in the way.
-		policies := declaredPolicies{}
-		for _, filename := range files {
-			if rowSecurity, ok := parsed[filename].RowSecurity(); ok {
-				policies.add(namespace, rowSecurity.Table(), rowSecurity.Policies())
-			}
-		}
 		removedRowSecurity := newRemovedRowSecurityGate(req.Database, namespace, pool, req.AppliedSchemaFiles)
 		// Enum type changes lead the namespace's changes, whichever file
 		// sorts first. The apply runs the changes one at a time in this
