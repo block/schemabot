@@ -169,9 +169,14 @@ func (ic *InstallationClient) fetchRequiredChecks(ctx context.Context, repo, bra
 	owner, name := splitRepo(repo)
 	var contexts []string
 	for page := 1; page != 0; {
-		rules, resp, err := ic.client.Repositories.GetRulesForBranch(ctx, owner, name, url.PathEscape(branch), &gh.ListOptions{Page: page, PerPage: 100})
+		var resp *gh.Response
+		rules, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchBranchRules, "read active branch rules", []any{"repo", repo, "branch", branch, "page", page}, func(ctx context.Context) (*gh.BranchRules, error) {
+			rules, rulesResp, err := ic.client.Repositories.GetRulesForBranch(ctx, owner, name, url.PathEscape(branch), &gh.ListOptions{Page: page, PerPage: 100})
+			resp = rulesResp
+			return rules, classifyGitHubAPIError(err)
+		})
 		if err != nil {
-			return branchPolicy{}, fmt.Errorf("read active branch rules: %w", classifyGitHubAPIError(err))
+			return branchPolicy{}, fmt.Errorf("read active branch rules: %w", err)
 		}
 		if rules == nil {
 			return branchPolicy{}, fmt.Errorf("active branch rules response is missing")
