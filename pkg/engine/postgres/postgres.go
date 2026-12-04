@@ -483,6 +483,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			var usedTypes []string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
+				for _, referenced := range rowSecurity.TableDefinition().ReferencedTables() {
+					declaredReferrers[referenced] = append(declaredReferrers[referenced], rowSecurity.Table())
+				}
 				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
