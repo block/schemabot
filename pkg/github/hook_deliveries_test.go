@@ -39,6 +39,8 @@ func deliveryLogClient(t *testing.T) (*Client, *[]*http.Request) {
 					header.Set("Link", `<https://api.github.com/app/hook/deliveries?per_page=100&cursor=older>; rel="next"`)
 				}
 				return respond(req, http.StatusOK, header, `[{"id":2,"guid":"b","event":"issue_comment"},{"id":1,"guid":"a","event":"push"}]`), nil
+			case "/app/hook/deliveries/4":
+				return respond(req, http.StatusOK, http.Header{}, `{"id":4,"guid":"d","event":"push"}`), nil
 			case "/app/hook/deliveries/2":
 				return respond(req, http.StatusOK, http.Header{}, `{"id":2,"guid":"b","event":"issue_comment","request":{"headers":{"X-GitHub-Event":"issue_comment"},"payload":{"action":"created"}}}`), nil
 			}
@@ -86,4 +88,16 @@ func TestHookDelivery_ReadsTheRecordedRequest(t *testing.T) {
 	_, err = client.HookDelivery(t.Context(), 3)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read delivery 3")
+	assert.NotErrorIs(t, err, ErrDeliveryNotRecorded, "a failed read may succeed when tried again")
+}
+
+// A delivery the log holds no request for says so with an error the caller
+// can tell apart from a read that failed, since reading it again returns the
+// same nothing.
+func TestHookDelivery_ReportsADeliveryWithNoRecordedRequest(t *testing.T) {
+	client, _ := deliveryLogClient(t)
+
+	_, err := client.HookDelivery(t.Context(), 4)
+	require.ErrorIs(t, err, ErrDeliveryNotRecorded)
+	assert.Contains(t, err.Error(), "delivery 4 in the webhook delivery log of GitHub App 1")
 }

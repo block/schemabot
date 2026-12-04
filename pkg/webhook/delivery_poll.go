@@ -381,6 +381,9 @@ var errNoRecordedRequest = errors.New("delivery has no recorded event type or pa
 // cannot fix.
 func (p *DeliveryPoller) handleOnce(ctx context.Context, d *gh.HookDelivery) (permanent bool, err error) {
 	full, err := p.log.HookDelivery(ctx, d.GetID())
+	if errors.Is(err, github.ErrDeliveryNotRecorded) {
+		return true, err
+	}
 	if err != nil {
 		return false, err
 	}

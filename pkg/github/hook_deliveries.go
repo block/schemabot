@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -62,6 +63,10 @@ func (c *Client) HookDeliveries(ctx context.Context, etag, cursor string) (HookD
 	}, nil
 }
 
+// ErrDeliveryNotRecorded means the delivery log holds no request for a
+// delivery, so reading it again returns the same nothing.
+var ErrDeliveryNotRecorded = errors.New("the delivery log holds no recorded request for it")
+
 // HookDelivery reads one delivery from the App's webhook delivery log,
 // including the headers and payload GitHub sent.
 func (c *Client) HookDelivery(ctx context.Context, deliveryID int64) (*gh.HookDelivery, error) {
@@ -74,7 +79,7 @@ func (c *Client) HookDelivery(ctx context.Context, deliveryID int64) (*gh.HookDe
 		return nil, fmt.Errorf("read delivery %d from the webhook delivery log of GitHub App %d: %w", deliveryID, c.appID, err)
 	}
 	if delivery == nil || delivery.Request == nil || delivery.Request.RawPayload == nil {
-		return nil, fmt.Errorf("delivery %d in the webhook delivery log of GitHub App %d has no recorded request", deliveryID, c.appID)
+		return nil, fmt.Errorf("delivery %d in the webhook delivery log of GitHub App %d: %w", deliveryID, c.appID, ErrDeliveryNotRecorded)
 	}
 	return delivery, nil
 }

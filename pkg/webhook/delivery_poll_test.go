@@ -2,11 +2,18 @@ package webhook
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,6 +125,15 @@ func (r *recordingDispatch) tryCount() int {
 
 // testRetryDelay keeps retry waits short in tests.
 const testRetryDelay = 5 * time.Millisecond
+
+// polledDeliveryTestDeadline bounds a wait for the poller's deliveries to be
+// handled.
+const polledDeliveryTestDeadline = 5 * time.Second
+
+// deliveryLogTransport answers the GitHub client's requests in a test.
+type deliveryLogTransport func(*http.Request) (*http.Response, error)
+
+func (f deliveryLogTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func newTestDeliveryPoller(t *testing.T, log *fakeDeliveryLog, rec *recordingDispatch) *DeliveryPoller {
 	t.Helper()
@@ -334,4 +350,66 @@ func TestDeliveryPoller_OpenRefusesAnAppAnotherServerReceives(t *testing.T) {
 			assert.Contains(t, err.Error(), "act on each event twice")
 		})
 	}
+}
+
+// A delivery the log holds no request for is not tried again, so it gives
+// its slot back and the deliveries after it still reach the handler. This
+// reads the log through the production GitHub client, with one slot, so a
+// delivery that kept its slot would hold up the next one for good.
+func TestDeliveryPoller_SkipsADeliveryWithNoRecordedRequest(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+
+	var logged atomic.Bool
+	respond := func(req *http.Request, header http.Header, body string) *http.Response {
+		header.Set("Content-Type", "application/json")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: header, Request: req}
+	}
+	transport := deliveryLogTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/app/hook/config":
+			return respond(req, http.Header{}, `{"url":"https://webhook-url-not-set.invalid/webhook"}`), nil
+		case "/app/hook/deliveries":
+			if !logged.Load() {
+				return respond(req, http.Header{"Etag": {`"v0"`}}, `[]`), nil
+			}
+			return respond(req, http.Header{"Etag": {`"v1"`}}, `[{"id":2,"guid":"recorded","event":"issue_comment"},{"id":1,"guid":"not-recorded","event":"issue_comment"}]`), nil
+		case "/app/hook/deliveries/1":
+			return respond(req, http.Header{}, `{"id":1,"guid":"not-recorded","event":"issue_comment"}`), nil
+		case "/app/hook/deliveries/2":
+			return respond(req, http.Header{}, `{"id":2,"guid":"recorded","event":"issue_comment","request":{"headers":{"X-GitHub-Event":"issue_comment"},"payload":{"action":"created"}}}`), nil
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}, Request: req}, nil
+	})
+	client := github.NewClient(42, keyPEM, slog.New(slog.DiscardHandler), github.WithAppTransport(transport))
+
+	rec := &recordingDispatch{}
+	p := &DeliveryPoller{
+		log:           client,
+		dispatch:      rec.dispatch,
+		appName:       defaultAppName,
+		appID:         42,
+		interval:      10 * time.Millisecond,
+		refresh:       deliveryLogRefreshInterval,
+		retryDelay:    testRetryDelay,
+		maxRetryDelay: 4 * testRetryDelay,
+		logger:        slog.New(slog.DiscardHandler),
+		slots:         make(chan struct{}, 1),
+	}
+	p.handlerCtx, p.cancelHandlers = context.WithCancel(t.Context())
+	t.Cleanup(p.cancelHandlers)
+	require.NoError(t, p.Open(t.Context()))
+
+	logged.Store(true)
+	p.poll(t.Context())
+	handled := make(chan struct{})
+	go func() { p.handling.Wait(); close(handled) }()
+	select {
+	case <-handled:
+	case <-time.After(polledDeliveryTestDeadline):
+		require.FailNow(t, "the delivery with no recorded request kept its slot")
+	}
+	assert.Equal(t, []string{"recorded"}, rec.handledIDs())
+	assert.Equal(t, 1, rec.tryCount(), "the delivery with no recorded request never reaches the handler")
 }
