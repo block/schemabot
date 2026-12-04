@@ -783,11 +783,12 @@ type PullSchemaRequest struct {
 	// those files applies. Empty means this call's namespaces are the whole
 	// import.
 	ImportNamespaces []string `protobuf:"bytes,8,rep,name=import_namespaces,json=importNamespaces,proto3" json:"import_namespaces,omitempty"`
-	// max_connections bounds how many connections this call opens to the target
+	// max_connections bounds how many connections this call holds to the target
 	// database at once. A caller that pulls several namespaces of one target
 	// concurrently splits its per-target budget across them, so the target sees
-	// no more than the budget however the namespaces overlap. Zero leaves the
-	// bound to the server.
+	// no more than the budget however the namespaces overlap. A limit below the
+	// fewest connections an engine's read can run on is raised to that minimum.
+	// Zero leaves the bound to the server.
 	MaxConnections uint32 `protobuf:"varint,9,opt,name=max_connections,json=maxConnections,proto3" json:"max_connections,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache

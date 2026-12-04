@@ -683,13 +683,11 @@ func (e *Engine) fetchVtgateSchema(ctx context.Context, dsn string, keyspaces []
 	for _, keyspace := range keyspaces {
 		ks := keyspace
 		g.Go(func() error {
-			db, err := e.getVtgateKeyspaceDB(gCtx, dsn, ks)
+			db, err := openVtgateKeyspaceSchemaDB(gCtx, dsn, ks, connections)
 			if err != nil {
 				return fmt.Errorf("get vtgate connection for keyspace %s: %w", ks, err)
 			}
-			// The keyspace's pool is cached and serves only schema reads, so
-			// capping it here bounds this load without touching other callers.
-			db.SetMaxOpenConns(connections)
+			defer utils.CloseAndLog(db)
 			tables, err := table.LoadSchemaFromDB(gCtx, db, table.WithoutUnderscoreTables)
 			if err != nil {
 				return fmt.Errorf("load schema for keyspace %s: %w", ks, err)

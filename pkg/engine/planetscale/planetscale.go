@@ -725,13 +725,34 @@ func (e *Engine) getVtgateDB(ctx context.Context, dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-func (e *Engine) getVtgateKeyspaceDB(ctx context.Context, dsn, keyspace string) (*sql.DB, error) {
+// openVtgateKeyspaceSchemaDB opens a pool for one schema load of one keyspace,
+// capped at connections and closed by the caller when the load ends. It is
+// deliberately not the cached pool getVtgateDB returns: loads run concurrently
+// with different budgets, and the cached pool for a DSN whose default database
+// is the keyspace also serves progress reads, so resizing it would move other
+// readers' limits with this load's.
+func openVtgateKeyspaceSchemaDB(ctx context.Context, dsn, keyspace string, connections int) (*sql.DB, error) {
 	mysqlCfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse vtgate DSN for keyspace %s: %w", keyspace, err)
 	}
 	mysqlCfg.DBName = keyspace
-	return e.getVtgateDB(ctx, mysqlCfg.FormatDSN())
+	if mtlsRegistered.Load() {
+		mysqlCfg.TLSConfig = mtlsConfigName
+	}
+	db, err := sql.Open("block-mysql", mysqlCfg.FormatDSN())
+	if err != nil {
+		return nil, fmt.Errorf("open vtgate for keyspace %s: %w", keyspace, err)
+	}
+	// The pool lives for this one load, so its connections stay open between
+	// table reads rather than being redialled.
+	db.SetMaxOpenConns(connections)
+	db.SetMaxIdleConns(connections)
+	if err := db.PingContext(ctx); err != nil {
+		utils.CloseAndLog(db)
+		return nil, fmt.Errorf("vtgate connection for keyspace %s failed (check DSN and network access): %w", keyspace, err)
+	}
+	return db, nil
 }
 
 // mainBranch returns the main branch name from credentials, defaulting to "main".
