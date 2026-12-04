@@ -689,8 +689,13 @@ func writeNarrowedTo(planResult *apitypes.PlanResponse) {
 // rollout-wide apply (apitypes.ApplyRequest.RendersRollout). Each caller
 // decides it for its own output, so a new caller has to decide it rather than
 // inherit it.
+//
+// lockID is the lock row the caller's acquire reported, sent with the apply
+// so the server refuses it when that lock is no longer held rather than
+// running it with no lock. It is zero under --no-lock and from a server that
+// does not report the row, and then names no lock.
 func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResponse, rendersRollout bool, database, environment, caller, override, operation string,
-	deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
+	lockID int64, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
 
 	if planResult.PlanID == "" {
 		return "", &notSubmittedError{err: fmt.Errorf("no plan_id in response")}
@@ -706,7 +711,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		var applyErr error
 		// A narrowed plan is applied to the member it was made for and nowhere
 		// else; the server refuses to run it rollout-wide.
-		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, options)
+		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, lockID, options)
 		return applyErr
 	})
 	err = reportChangeGate(err, environment, operation, strings.TrimSpace(override) != "", format == OutputFormatJSON)
