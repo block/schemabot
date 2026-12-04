@@ -21,7 +21,8 @@ import (
 // data plane drives a schema change it has accepted to completion with no
 // control plane running. The control plane goes down as soon as the data plane
 // has accepted the apply, before any row is known to be copied. While no
-// control-plane process exists, the index lands on the target and nothing
+// control-plane process exists, the index lands on the target, the data plane
+// records the apply and its task as completed in its own storage, and nothing
 // writes the control plane's record of the apply. Once the control plane is
 // back, it reads the finished apply from the data plane and reports it as
 // completed.
@@ -42,6 +43,7 @@ func TestK8s_DataPlaneFinishesSchemaChangeWhileControlPlaneIsDown(t *testing.T) 
 		"the schema change finished before the control plane went down; seed more rows")
 
 	waitForIndexWithoutControlPlane(t, fixture.TargetDSN, fixture.TableName, "idx_account_created", 3*time.Minute)
+	waitForDataPlaneCompletionWithoutControlPlane(t, fixture.DataPlaneApplyID)
 	require.Equal(t, writesAtOutage, controlPlaneApplyWrites(t, fixture.ApplyID),
 		"a control-plane process wrote its record of the apply during the outage")
 
@@ -68,6 +70,27 @@ func waitForIndexWithoutControlPlane(t *testing.T, dsn, tableName, indexName str
 		},
 		func() string {
 			return fmt.Sprintf("timeout waiting for index %s on %s with the control plane down", indexName, tableName)
+		})
+}
+
+// waitForDataPlaneCompletionWithoutControlPlane waits for the data plane to
+// record the apply and its task as completed in its own storage, and fails the
+// moment a control-plane pod exists. The control plane comes back only after
+// this, so the completion it later reports is one the data plane recorded on
+// its own.
+func waitForDataPlaneCompletionWithoutControlPlane(t *testing.T, dataPlaneApplyID string) {
+	t.Helper()
+	dataPlaneDB := testutil.OpenMySQL(t, storageDSNs(t)[0])
+	var applyState, taskState string
+	testutil.Poll(t, testutil.PollDeadline, time.Second,
+		func() bool {
+			require.Empty(t, podNamesForInstance(t, "control-plane"), "a control-plane pod exists during the outage")
+			applyState, taskState = storedApplyAndTaskStates(t, dataPlaneDB, dataPlaneApplyID)
+			return state.IsState(applyState, state.Apply.Completed) && state.IsState(taskState, state.Task.Completed)
+		},
+		func() string {
+			return fmt.Sprintf("timeout waiting for the data plane to record apply %s as completed with the control plane down: apply=%s task=%s",
+				dataPlaneApplyID, applyState, taskState)
 		})
 }
 
