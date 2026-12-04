@@ -1324,7 +1324,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusUnauthorized, "invalid webhook dispatch")
 		return
 	}
+	h.serveAuthenticated(w, r, body, appName, appID)
+}
 
+// serveAuthenticated handles a delivery whose origin is established: a
+// webhook whose signature verified, or a delivery the server read itself from
+// its App's delivery log.
+func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, body []byte, appName string, appID int64) {
+	eventType := r.Header.Get("X-GitHub-Event")
 	action, repo := webhookMetadata(body)
 
 	// Cross-check that the App that signed the webhook is the App that

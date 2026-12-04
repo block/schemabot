@@ -280,7 +280,8 @@ boundary in `pkg/panicsafe/panicsafe.go`, applied around webhook work units
 (`pkg/webhook/handler.go`, `pkg/webhook/durable_dispatch.go`), local drives
 (`pkg/tern/local_apply.go`), the startup target probe (`pkg/serve/serve.go`
 around enumeration, `pkg/targetprobe/targetprobe.go` around each target), and the GitHub quota
-probe (`pkg/github/quota_probe.go` around the installation list and each budget read); the contained drive
+probe (`pkg/github/quota_probe.go` around the installation list and each budget read), and each
+delivery read from a GitHub App's delivery log (`pkg/webhook/delivery_poll.go`); the contained drive
 panic becomes a permanent `failed` in `failClaimedApplyAfterDrivePanic` (`pkg/api/operator.go`).
 
 ### AV-6: Mixed versions are survivable by contract, not by guesswork
@@ -514,7 +515,8 @@ recovery is waiting on.
 *Breaks if violated:* a single goroutine that never returns holds the instance open indefinitely, so
 a routine restart becomes an interrupted schema change with no bound on how long the target stays
 locked. *Enforced:* the bounded waits on the close path (`pkg/drain`, used by `pkg/api/operator.go`,
-`pkg/api/shutdown.go`, `pkg/webhook/durable_dispatch.go`, and `pkg/serve/serve.go`) and the
+`pkg/api/shutdown.go`, `pkg/webhook/durable_dispatch.go`, `pkg/webhook/delivery_poll.go`, and
+`pkg/serve/serve.go`) and the
 signal-scoped startup context (`pkg/serve/serve.go`, `pkg/cmd/commands/serve.go`), which reaches an
 in-flight storage convergence as the deliberate stop AV-13 permits; binding every listener before
 any serves or `Server.Start` runs (`serveUntilShutdown` in `pkg/serve/serve.go`).
@@ -2575,15 +2577,22 @@ The start request records the override that admitted it in `startControlRequestM
 (`pkg/api/control_handlers.go`). `StoppedByFreeze` (`pkg/api/freeze_stopped_by.go`) names the freeze
 for the progress response and the pull request comments.
 
-### AZ-13: A webhook delivery is acted on only when its signature verifies
+### AZ-13: A delivery is acted on only when its origin is proven
 
 Every webhook delivery is verified against a secret configured for the App or repository webhook
 that sent it, before any handler runs. A delivery with no secret to verify against is refused,
-never accepted unsigned: nothing else can prove it came from the code host. Skipping verification
+never accepted unsigned: nothing else can prove it came from the code host. The one delivery
+acted on unsigned is one the server reads itself from its App's delivery log, which the code host
+answers only to a request signed with the App's private key; that read is the proof, and only the
+reader that made it can hand the handler an unsigned delivery. Skipping verification otherwise
 takes an explicit opt-in on the handler, for tests and local harnesses, and the server never sets
 it. *Enforced:* `authenticateWebhook` (`pkg/webhook/handler.go`), with the opt-in
 `WithInsecureSkipSignatureVerification` and the server's startup refusal of an empty secret in
-`pkg/serve/serve.go`; `TestUnsignedDeliveryWithoutSecret` (`pkg/webhook/unsigned_delivery_test.go`).
+`pkg/serve/serve.go`; for the delivery log, the unexported `handlePolledDelivery`
+(`pkg/webhook/polled_delivery.go`), reached only from `DeliveryPoller`, which reads through the
+handler's own App client (`pkg/webhook/delivery_poll.go`); `TestUnsignedDeliveryWithoutSecret`
+(`pkg/webhook/unsigned_delivery_test.go`), `TestHandlePolledDelivery_KeepsTheAppOwnershipCheck`
+(`pkg/webhook/polled_delivery_test.go`).
 
 ## Structural enforcement
 

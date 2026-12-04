@@ -1490,6 +1490,7 @@ var knownRecoveredPanicOperations = map[string]bool{
 	"grpc_handler":           true,
 	"target_probe":           true,
 	"quota_probe":            true,
+	"polled_delivery":        true,
 }
 
 // RecordRecoveredPanic increments the recovered-panic counter for a background
