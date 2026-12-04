@@ -416,7 +416,7 @@ requires an authorized actor (AZ-4) and a verified identity (AZ-3), and reaching
 changes who is asking, never what they are allowed to do. *Enforced:* the shared `Execute*`
 service methods behind both surfaces (`pkg/api/plan_handlers.go`, `pkg/api/control_handlers.go`),
 called by the comment-command dispatcher (`pkg/webhook`) and by the HTTP routes the CLI uses; and
-`TestEveryPRCommandHasACLIEquivalent` (`pkg/cmd/command_parity_test.go`), which walks the
+`TestEveryPRCommandHasACLIEquivalent` (`pkg/cmd/cli/command_parity_test.go`), which walks the
 registered comment commands and requires each one to have a CLI command of the same name or a
 justified exemption naming the CLI capability that covers it. That test mechanizes the spelling
 half only: a CLI command whose behavior drifted from its comment counterpart still passes, so the
@@ -1481,6 +1481,17 @@ lock (`ClaimNext`, `RecordRetry` and `Settle`,
 `pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
 `pkg/tern/local_artifact_release_retry.go`).
 
+### OW-11: An apply records only a lock that is held when it is stored
+
+An apply that records a database lock records a lock row that is still held when the apply row
+commits, so a release never lands between reading the lock and recording it. A caller that names
+the lock row it holds gets its apply recorded under that row or not at all: when the named row is
+no longer the one held, the apply is refused and nothing is stored, rather than recorded under no
+lock or under another holder's. *Enforced:* `refuseNamedLockNotHeld` in `createStoredApply`
+(`pkg/api/plan_handlers.go`), and `pinRecordedLock` and `verifyExpectedLockIntent` in
+`pkg/storage/internal/sqlstore/applies.go`, which lock the recorded row inside the transaction that
+inserts the apply.
+
 ## Control operations (CO)
 
 Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
@@ -1556,7 +1567,9 @@ drive resolves the request and records that outcome. And only settled outcomes a
 a remote state still in motion. *Enforced:* terminal-truth preflights on the control paths
 (`pkg/tern/local_control.go`, `pkg/tern/grpc_control_resend.go`); the drive's adoption of the
 engine's settled outcome onto the task rows before a pending command is consumed
-(`pkg/tern/local_control_reconcile.go`); the PlanetScale engine's reading of a deploy request
+(`pkg/tern/local_control_reconcile.go`); the drive's check that a failure an in-process engine
+refused a stop or cancel over is one it will not retry, so a retryable failure lets the command
+take effect instead (`resolveSettledOutcomeControl`, `pkg/tern/local_control.go`); the PlanetScale engine's reading of a deploy request
 still in motion, including an unconfirmed cancel, as running rather than settled
 (`deployStateToEngineState`, `pkg/engine/planetscale/planetscale.go`), and its typing of a
 cancel rejected over a deploy request that failed as a settled-outcome refusal
@@ -1927,9 +1940,9 @@ The SQL a plan shows, in the CLI and the PR comment, holds only the statements t
 What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
 fact an engine reports about running it, renders as text beneath the statement, never as a comment
 inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
-*Enforced:* the one derivation of a statement's callouts (`StatementCallouts` in
-`pkg/presentation/change_notes.go`), each surface printing them after the statement
-(`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
+*Enforced:* the one derivation of a change's callouts (`ChangeCallouts`, built on
+`StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
+the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
 `pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
 callout through both surfaces and fails when one lands inside the SQL
 (`TestPlanSQLHoldsOnlyStatements` in `pkg/cmd/internal/templates`).
@@ -2083,6 +2096,9 @@ An index drop runs `DROP INDEX CONCURRENTLY`, which holds no lock between its ch
 drop: the index is checked on the dropping session right before the drop, and an index another
 session renamed aside and replaced in that window is detected after the drop and refuses the
 apply (`indexDropForApply` and `executeIndexDrop` in `pkg/engine/postgres/index_drop.go`).
+The old index of a changed partitioned index takes the plain drop, the only one PostgreSQL has
+for it, and the check and the drop run under the table's lock
+(`executeReplacedPartitionedIndexDrop` in `pkg/engine/postgres/index_drop.go`).
 A constraint that takes over an index, and the drop of an index the plan built a replacement
 for, run only with the planner's record of that index, and the apply checks the live index
 against it before acting (`reviewedAdoptionForApply` and `indexReplacementForApply` in
@@ -2171,12 +2187,15 @@ belongs to the target that will run the statement: a deployment that applies a p
 plan itself re-plans against its own live schema and judges the apply on that verdict, not the
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
-table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
+table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals and
+the blocked changes recorded for files a planner refuses as written in
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
 blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
-plan blocked, the refusals of tables that cannot be created with a new enum type they use in
-`pkg/engine/postgres/new_enum_type_use.go` and `pkg/engine/postgres/new_object_set.go`, and the
+plan blocked, the refusals of tables that cannot be created with a new enum type they use or the
+new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
+`pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
+`pkg/engine/postgres/new_table_references.go`, and the
 apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
 `pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission
@@ -2342,7 +2361,9 @@ when the request names a granted environment for work stored in another. And a n
 endpoint cannot ship without a test proving it denies unauthorized callers. *Enforced:* the tier
 classification (`pkg/auth/tiers.go`), with structural sweep tests over the route table
 (`pkg/api/service.go`): `pkg/api/route_authorization_sweep_test.go` for the database scope and
-`pkg/api/route_environment_scope_sweep_test.go` for the environment scope.
+`pkg/api/route_environment_scope_sweep_test.go` for the environment scope. Auth config is
+validated by `AuthConfig.Validate` (`pkg/api/config.go`) both when the config loads and in
+`buildAuthorizer` (`pkg/serve/serve.go`) for a config an embedder passes the server directly.
 
 ### AZ-3: Identity comes from a verified lane
 

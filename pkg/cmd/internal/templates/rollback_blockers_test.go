@@ -16,21 +16,25 @@ const rowSecurityForeignKeyReason = "foreign keys are not supported in desired r
 
 // rollbackBlockersSurfaces renders the same plan, with one changed namespace
 // whose current schema could not be saved, through the CLI and the PR plan
-// comment.
-func rollbackBlockersSurfaces(t *testing.T, blockers []apitypes.SkippedTable) (cli, comment string) {
+// comment. blocked adds a change the engine refuses to the plan.
+func rollbackBlockersSurfaces(t *testing.T, blockers []apitypes.SkippedTable, blocked bool) (cli, comment string) {
 	t.Helper()
 	cli = captureStdout(t, func() {
-		WriteRollbackBlockers([]*apitypes.SchemaChangeResponse{{Namespace: "public", RollbackBlockers: blockers}})
+		WriteRollbackBlockers([]*apitypes.SchemaChangeResponse{{Namespace: "public", RollbackBlockers: blockers}}, !blocked)
 	})
 	tables := make([]webhooktemplates.RollbackBlockerData, 0, len(blockers))
 	for _, b := range blockers {
 		tables = append(tables, webhooktemplates.RollbackBlockerData{Table: b.Table, Reason: b.Reason})
 	}
-	comment = webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+	data := webhooktemplates.PlanCommentData{
 		Database: "testapp", Environment: "staging", DatabaseType: "postgres",
 		Changes:          []webhooktemplates.KeyspaceChangeData{{Keyspace: "public", Statements: []string{"ALTER TABLE users ADD COLUMN email text"}}},
 		RollbackBlockers: []webhooktemplates.RollbackBlockersData{{Namespace: "public", Tables: tables}},
-	})
+	}
+	if blocked {
+		data.BlockedChanges = []webhooktemplates.BlockedChangeData{{Namespace: "public", Table: "users", Reason: "the change needs a full copy of the table"}}
+	}
+	comment = webhooktemplates.RenderPlanComment(data)
 	return cli, comment
 }
 
@@ -38,11 +42,25 @@ func rollbackBlockersSurfaces(t *testing.T, blockers []apitypes.SkippedTable) (c
 // apply cannot be rolled back, with the same glyph, and name the same table
 // with the same reason (UX-5). Only the quoting differs.
 func TestRollbackBlockersSurfacesSaySameSentence(t *testing.T) {
-	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: rowSecurityForeignKeyReason}})
+	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: rowSecurityForeignKeyReason}}, false)
 
 	sentence := "No rollback for namespace public: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request."
 	assert.Contains(t, cli, "⚠️  "+sentence+"\n     - orders: "+rowSecurityForeignKeyReason+"\n")
 	assert.Contains(t, strings.ReplaceAll(comment, "`", ""), "⚠️ "+sentence+"\n\n- orders: "+rowSecurityForeignKeyReason+"\n")
+}
+
+// A plan with a change the engine refuses cannot apply, so the line about the
+// missing rollback says nothing about the apply running or how to undo it,
+// on either surface, and the plan's verdict is the only word on the apply.
+func TestRollbackBlockersOnABlockedPlanLeaveTheApplyToTheVerdict(t *testing.T) {
+	cli, comment := rollbackBlockersSurfaces(t, []apitypes.SkippedTable{{Table: "orders", Reason: rowSecurityForeignKeyReason}}, true)
+
+	sentence := "No rollback for namespace public: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below.\n"
+	assert.Contains(t, cli, "⚠️  "+sentence)
+	assert.Contains(t, strings.ReplaceAll(comment, "`", ""), "⚠️ "+sentence)
+	assert.NotContains(t, cli, "The apply still runs")
+	assert.NotContains(t, comment, "The apply still runs")
+	assert.Contains(t, comment, "Cannot apply")
 }
 
 // A namespace with more blockers than the limit names the same first tables
@@ -53,7 +71,7 @@ func TestManyRollbackBlockersSurfacesCountTheSameRest(t *testing.T) {
 		blockers = append(blockers, apitypes.SkippedTable{Table: fmt.Sprintf("events_%02d", i), Reason: rowSecurityForeignKeyReason})
 	}
 
-	cli, comment := rollbackBlockersSurfaces(t, blockers)
+	cli, comment := rollbackBlockersSurfaces(t, blockers, false)
 
 	assert.Contains(t, cli, "     - 2 more tables\n")
 	assert.Contains(t, comment, "- 2 more tables\n")
@@ -67,6 +85,6 @@ func TestManyRollbackBlockersSurfacesCountTheSameRest(t *testing.T) {
 // Nothing is written when every changed namespace's current schema was saved.
 func TestWriteRollbackBlockersWritesNothingWhenEveryNamespaceWasSaved(t *testing.T) {
 	assert.Empty(t, captureStdout(t, func() {
-		WriteRollbackBlockers([]*apitypes.SchemaChangeResponse{{Namespace: "public"}})
+		WriteRollbackBlockers([]*apitypes.SchemaChangeResponse{{Namespace: "public"}}, true)
 	}))
 }

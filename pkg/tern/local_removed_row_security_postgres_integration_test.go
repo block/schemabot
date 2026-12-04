@@ -31,7 +31,7 @@ func TestLocalClientPostgresPlanRefusesARevertOfAppliedRowSecurity(t *testing.T)
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `CREATE TABLE public.h_plain (id bigint PRIMARY KEY)`)
 	require.NoError(t, err)
 

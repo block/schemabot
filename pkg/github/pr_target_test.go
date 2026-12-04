@@ -484,6 +484,32 @@ func TestEvaluatePRTargetRetriesFailedSharedPolicyRead(t *testing.T) {
 	assert.Equal(t, int32(2), classicReads.Load())
 }
 
+// A 502 from GitHub's edge on the branch rules read does not fail the PR
+// target evaluation: the page is read again within the same evaluation, and
+// the required check it names decides eligibility.
+func TestEvaluatePRTargetRetriesBranchRulesGitHubWasUnavailableFor(t *testing.T) {
+	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var rulesReads atomic.Int32
+	mux.HandleFunc("GET /repos/octocat/hello-world/rules/branches/release", func(w http.ResponseWriter, _ *http.Request) {
+		if rulesReads.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, err := io.WriteString(w, `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"SchemaBot"}]}}]`)
+		require.NoError(t, err)
+	})
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		writePolicyClassicResponse(t, w, r, "null")
+	})
+
+	decision, err := ic.EvaluatePRTargetFresh(t.Context(), "octocat/hello-world", &PullRequestInfo{BaseRef: "release", DefaultBranch: "main"}, []string{"SchemaBot"})
+	require.NoError(t, err)
+	assert.Equal(t, PRTargetEligibility{Target: "release", Eligible: true}, decision)
+	assert.Equal(t, int32(2), rulesReads.Load())
+}
+
 func TestBranchPolicyCachesEmptyAndRejectsExpiredResultsOnError(t *testing.T) {
 	client, mux := setupRateLimitedTestGitHubServer(t)
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))

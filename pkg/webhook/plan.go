@@ -1815,6 +1815,36 @@ func markCatalogOnly(ks *templates.KeyspaceChangeData, statement string, labeled
 	ks.CatalogOnly[statement] = true
 }
 
+// shardRefusals names, per namespace, the statements a shard of the plan
+// refuses. A refusal one shard carries keeps the keyspace from applying, so
+// the summary counts the statement as refused even when the namespace-level
+// view does not mark it.
+func shardRefusals(shards []*apitypes.ShardPlanResponse) map[string][]string {
+	refused := make(map[string][]string)
+	for _, sp := range shards {
+		if sp == nil {
+			continue
+		}
+		for _, t := range sp.Changes {
+			if t != nil && t.DDL != "" && t.EngineBlocked() {
+				refused[sp.Namespace] = append(refused[sp.Namespace], t.DDL)
+			}
+		}
+	}
+	return refused
+}
+
+// markRefused records statement as refused on ks when its engine refuses it.
+func markRefused(ks *templates.KeyspaceChangeData, statement string, refused bool) {
+	if !refused {
+		return
+	}
+	if ks.Refused == nil {
+		ks.Refused = make(map[string]bool)
+	}
+	ks.Refused[statement] = true
+}
+
 // addChangeNotes records the engine's notes about statement on ks, for the
 // plan to show above the statement's SQL.
 func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []string) {
@@ -1825,6 +1855,18 @@ func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []
 		ks.Notes = make(map[string][]string)
 	}
 	ks.Notes[statement] = append(ks.Notes[statement], notes...)
+}
+
+// recordStatementTable records the table the engine planned statement under
+// on ks, so the plan groups it with the other steps of that table's change.
+func recordStatementTable(ks *templates.KeyspaceChangeData, statement, table string) {
+	if table == "" {
+		return
+	}
+	if ks.Tables == nil {
+		ks.Tables = make(map[string]string)
+	}
+	ks.Tables[statement] = table
 }
 
 // planCollationChanges lists the collation changes the engine reported for a
@@ -1957,6 +1999,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 	// Per-shard changes, grouped by keyspace, so a sharded keyspace can show what
 	// applies to which shard rather than the collapsed namespace-level view.
 	shardsByKeyspace := make(map[string][]templates.KeyspaceShardChange)
+	refusedOnShards := shardRefusals(planResp.Shards)
 	var malformedShardErrors []string
 	for _, sp := range planResp.Shards {
 		if sp == nil {
@@ -2002,9 +2045,17 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		}
 		ksData.CollationChanges = planCollationChanges(sc)
 		for _, t := range sc.TableChanges {
+			if !t.HasStatement() {
+				continue
+			}
 			ksData.Statements = append(ksData.Statements, t.DDL)
 			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
+			markRefused(&ksData, t.DDL, t.EngineBlocked())
 			addChangeNotes(&ksData, t.DDL, t.Notes)
+			recordStatementTable(&ksData, t.DDL, t.TableName)
+		}
+		for _, stmt := range refusedOnShards[sc.Namespace] {
+			markRefused(&ksData, stmt, true)
 		}
 		setNamespaceWork(&ksData, sc)
 		data.Changes = append(data.Changes, ksData)

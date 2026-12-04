@@ -465,7 +465,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 		CLIName:          h.cliName(),
 	}
 
-	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes)
+	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes, planResp.Shards)
 	commentData.RollbackKeeps = rollbackKept(planResp)
 	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
@@ -1555,15 +1555,26 @@ func planHasChanges(plan *storage.Plan) bool {
 
 // rollbackKeyspaceChanges maps a rollback plan's changes onto the comment's
 // per-keyspace sections: each keyspace's DDL plus the namespace-level work the
-// engine planned beside it.
-func rollbackKeyspaceChanges(changes []*apitypes.SchemaChangeResponse) []templates.KeyspaceChangeData {
+// engine planned beside it. A statement any of shards refuses is marked
+// refused, as the plan comment marks it. A plan carries a namespace-level
+// change for every namespace a shard changes, so each shard's refusals have
+// a section to land in.
+func rollbackKeyspaceChanges(changes []*apitypes.SchemaChangeResponse, shards []*apitypes.ShardPlanResponse) []templates.KeyspaceChangeData {
+	refusedOnShards := shardRefusals(shards)
 	var out []templates.KeyspaceChangeData
 	for _, sc := range changes {
 		nsData := templates.KeyspaceChangeData{
 			Keyspace: sc.Namespace,
 		}
 		for _, t := range sc.TableChanges {
+			if !t.HasStatement() {
+				continue
+			}
 			nsData.Statements = append(nsData.Statements, t.DDL)
+			markRefused(&nsData, t.DDL, t.EngineBlocked())
+		}
+		for _, stmt := range refusedOnShards[sc.Namespace] {
+			markRefused(&nsData, stmt, true)
 		}
 		setNamespaceWork(&nsData, sc)
 		out = append(out, nsData)

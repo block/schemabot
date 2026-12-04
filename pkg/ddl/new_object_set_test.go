@@ -38,6 +38,31 @@ func TestParseNewObjectSet(t *testing.T) {
 	assert.Equal(t, StatementCreateTable, set.StatementType(3))
 }
 
+// New tables whose foreign keys reference each other are a set with no enum
+// type, and ReadNewObjectSet reads them as one; a single table with its index
+// stays a create set.
+func TestReadNewObjectSetReadsTablesWithNoType(t *testing.T) {
+	parser, err := ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+
+	set, isSet, err := ReadNewObjectSet(parser, `
+		CREATE TABLE app.categories (id bigint PRIMARY KEY);
+		CREATE TABLE app.posts (
+			id bigint PRIMARY KEY,
+			category_id bigint REFERENCES app.categories (id)
+		);
+		CREATE INDEX posts_category_id_idx ON app.posts (category_id);`)
+	require.NoError(t, err)
+	require.True(t, isSet)
+	assert.Empty(t, set.Types)
+	assert.Equal(t, []string{"categories", "posts"}, set.Tables)
+	assert.Equal(t, []string{"CREATE INDEX posts_category_id_idx ON app.posts (category_id)"}, set.TableStatements("posts")[1:])
+
+	_, isSet, err = ReadNewObjectSet(parser, "CREATE TABLE app.t (id bigint); CREATE INDEX t_id_idx ON app.t (id);")
+	require.NoError(t, err)
+	assert.False(t, isSet)
+}
+
 // A script is refused as a set of new objects when it is not one: the shape a
 // set has, one schema written the same way, and a name created once.
 func TestParseNewObjectSetRefuses(t *testing.T) {
@@ -63,12 +88,6 @@ func TestParseNewObjectSetRefuses(t *testing.T) {
 			parser:  postgres,
 			script:  "CREATE TABLE app.t (id bigint); CREATE INDEX t_id_idx ON app.t (id);",
 			wantErr: "one table and its indexes is a create set",
-		},
-		{
-			name:    "tables with no type",
-			parser:  postgres,
-			script:  "CREATE TABLE app.a (id bigint); CREATE TABLE app.b (id bigint);",
-			wantErr: "creates its enum types first and has none",
 		},
 		{
 			name:    "types with no table",

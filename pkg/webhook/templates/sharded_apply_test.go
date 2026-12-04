@@ -10,6 +10,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -1375,20 +1376,42 @@ func TestShardedDDLFormatterFormatsEachStatementSetOnce(t *testing.T) {
 	formatter := newShardedDDLFormatter("apply-x")
 	statements := []string{"ALTER TABLE `mutes` ADD COLUMN `note` varchar(255);"}
 
-	first := formatter.format(statements)
+	first := formatter.format("mutes", statements)
 	require.Len(t, first, 1)
 	assert.Contains(t, first[0], "ALTER TABLE `mutes`")
 	assert.Contains(t, first[0], "`note`")
 
-	second := formatter.format(statements)
+	second := formatter.format("mutes", statements)
 	require.Len(t, second, 1)
 	assert.Same(t, &first[0], &second[0], "a later pass reuses the blocks already formatted")
 	assert.Len(t, formatter.blocks, 1)
 
-	other := formatter.format([]string{"ALTER TABLE `blocks` ADD INDEX `created_at`(`created_at`);"})
+	other := formatter.format("blocks", []string{"ALTER TABLE `blocks` ADD INDEX `created_at`(`created_at`);"})
 	require.Len(t, other, 1)
 	assert.Contains(t, other[0], "ALTER TABLE `blocks`")
 	assert.Len(t, formatter.blocks, 2)
+}
+
+// An index replaced by building the new definition, dropping the old index and
+// renaming the new one is one change of its table. The drop and the rename
+// name only indexes, so the formatter groups them by the table they were
+// planned for and renders all three steps in one block.
+func TestShardedDDLFormatterKeepsAnIndexReplacementInOneBlock(t *testing.T) {
+	formatter := &shardedDDLFormatter{dialect: schema.DialectPostgres, blocks: make(map[string][]string)}
+	statements := []string{
+		"CREATE UNIQUE INDEX CONCURRENTLY events_uq_new ON public.events (id) INCLUDE (kind)",
+		"DROP INDEX CONCURRENTLY public.events_uq",
+		"ALTER INDEX public.events_uq_new RENAME TO events_uq",
+	}
+
+	blocks := formatter.format("events", statements)
+	require.Len(t, blocks, 1, "the build, drop and rename are one change: %q", blocks)
+	build := strings.Index(blocks[0], "events_uq_new ON public.events")
+	drop := strings.Index(blocks[0], "DROP INDEX CONCURRENTLY public.events_uq")
+	rename := strings.Index(blocks[0], "RENAME TO events_uq")
+	require.NotEqual(t, -1, build, blocks[0])
+	assert.Less(t, build, drop, "the drop follows the build")
+	assert.Less(t, drop, rename, "the rename follows the drop")
 }
 
 // A table with one shard waiting for cutover, one checksumming, and one still

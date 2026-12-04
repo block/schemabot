@@ -11,13 +11,20 @@ const RollbackBlockersListLimit = 10
 
 // RollbackNotCaptured is the plan's line for a namespace whose current schema
 // the plan could not save as schema files, so an apply of the plan cannot be
-// rolled back. The plan still applies; the line says so before anyone applies
-// it and names the way to undo the change instead.
+// rolled back. A missing rollback does not stop the apply, so when the plan
+// can apply the line says so before anyone applies it and names the way to
+// undo the change instead. A plan with a change the engine refuses cannot
+// apply, so the line leaves out both rather than contradict the verdict the
+// plan closes on.
 //
 // namespace arrives already marked up for the surface, so the PR comment and
 // the CLI say the same sentence and differ only in how they quote.
-func RollbackNotCaptured(namespace string) string {
-	return fmt.Sprintf("No rollback for namespace %s: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request.", namespace)
+func RollbackNotCaptured(namespace string, applies bool) string {
+	line := fmt.Sprintf("No rollback for namespace %s: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below.", namespace)
+	if !applies {
+		return line
+	}
+	return line + " The apply still runs. To undo it, revert the schema files in a new pull request."
 }
 
 // RollbackBlockersShown returns how many of a namespace's blockers a plan

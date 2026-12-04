@@ -86,20 +86,25 @@ func assertNoServerControlRunes(t *testing.T, output string) {
 	}
 }
 
-// hostileProgressMetadata is progress metadata with every key progress
-// prints set to hostile text: the deploy request URL, the latest setup event,
-// the branch being refreshed, the statement in flight and the VSchema changes,
-// whose JSON carries the hostile text escaped.
+// hostileProgressMetadata is progress display metadata with hostile text
+// under every key a renderer reads, so the rendering prints each of them: the
+// status detail, the deploy request URL, the existing branch, the revert
+// expiry, the statement in flight, and the VSchema changes, whose JSON
+// escapes decode to the hostile text. A key that is itself hostile text
+// covers metadata printed by key.
 func hostileProgressMetadata(t *testing.T) map[string]string {
 	t.Helper()
 	vschema, err := apitypes.EncodeVSchemaChanges([]apitypes.VSchemaChange{{
-		Namespace: hostileServerText, Status: hostileServerText, Diff: hostileServerText,
+		Namespace: hostileServerText,
+		Status:    hostileServerText,
+		Diff:      hostileServerText,
 	}})
 	require.NoError(t, err)
 	return map[string]string{
-		"deploy_request_url":                   hostileServerText,
 		"status_detail":                        hostileServerText,
+		"deploy_request_url":                   hostileServerText,
 		"existing_branch":                      hostileServerText,
+		"revert_expires_at":                    hostileServerText,
 		apitypes.ProgressStepMetadataKey:       "1",
 		apitypes.ProgressStepsTotalMetadataKey: "1",
 		apitypes.ProgressStatementMetadataKey:  hostileServerText,
@@ -108,10 +113,12 @@ func hostileProgressMetadata(t *testing.T) map[string]string {
 	}
 }
 
-// hostileProgress is a progress response with every string hostile, in the
-// apply state given, with that state on each operation, table and shard, so
-// the rendering takes that state's branch.
+// hostileProgress is a progress response with every string hostile, its
+// metadata under the keys the renderers read, in the apply state given, with
+// that state on each operation, table and shard, so the rendering takes that
+// state's branch.
 func hostileProgress(t *testing.T, applyState string, sharded bool, operations int) *apitypes.ProgressResponse {
+	t.Helper()
 	result := hostile[apitypes.ProgressResponse]()
 	result.Metadata = hostileProgressMetadata(t)
 	result.Sharded = sharded
@@ -139,10 +146,11 @@ func hostileProgress(t *testing.T, applyState string, sharded bool, operations i
 // responses are filled field by field by reflection, so a field added later is
 // checked without this test changing; the engine metadata progress prints, such
 // as the deploy request URL, is filled key by key. It covers progress (the
-// progress command, status of one apply, and the watch view), the status list
-// in each of its views, a database's history, the databases list, the refusal
-// of an apply while another is active, a stored plan's header, `checks show`,
-// a storage schema plan and convergence, and the source labels and warnings of
+// progress command, status of one apply, and the watch view, which an apply or
+// rollback starts with the server's apply ID already set), the status list in
+// each of its views, a database's history, the databases list, the refusal of
+// an apply while another is active, a stored plan's header, `checks show`, a
+// storage schema plan and convergence, and the source labels and warnings of
 // data-plane logs. Hyperlinks are on, so a server URL that would break out of
 // one is shown as plain text instead.
 func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
@@ -182,6 +190,13 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 					m, _ := NewWatchModel("http://localhost:8080", "", "", false).Update(parseProgressResult(result))
 					assertNoServerControlRunes(t, m.View())
 				})
+				t.Run("watch with its apply ID "+name, func(t *testing.T) {
+					result := hostileProgress(t, applyState, sharded, operations)
+					model := NewWatchModel("http://localhost:8080", "", hostileServerText, false)
+					model.applyID = hostileServerText
+					m, _ := model.Update(parseProgressResult(result))
+					assertNoServerControlRunes(t, m.View())
+				})
 			}
 		}
 	}
@@ -201,9 +216,14 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			return data
 		},
 	}
+	statusCmds := map[string]*StatusCmd{
+		"":                            {},
+		" external id":                {ExternalID: true},
+		" external id and deployment": {ExternalID: true, Deployment: "eu"},
+	}
 	for name, view := range statusViews {
-		for _, cmd := range []*StatusCmd{{}, {ExternalID: true}, {ExternalID: true, Deployment: "eu"}} {
-			t.Run("status "+name, func(t *testing.T) {
+		for variant, cmd := range statusCmds {
+			t.Run("status "+name+variant, func(t *testing.T) {
 				result := hostile[apitypes.StatusResponse]()
 				result.ActiveCount = len(result.Applies)
 				result.Limit = len(result.Applies)
@@ -370,4 +390,66 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 		require.NoError(t, err)
 		assertNoServerControlRunes(t, output)
 	})
+}
+
+// The lines a watch prints as it ends name the apply, its deploy request and
+// the command that watches it again, each of which can come from the server,
+// so they reach the terminal without control runes.
+func TestWatchEndLinesDropTerminalEscapesFromServerText(t *testing.T) {
+	for name, output := range map[string]string{
+		"exit context":     formatExitContext(hostileServerText, hostileServerText, hostileServerText),
+		"give up":          progressGiveUpMessage(hostileServerText, hostileServerText, maxConsecutiveProgressFailures),
+		"stopped watching": progressStoppedMessage(hostileServerText, hostileServerText),
+		"no active change": noActiveChangeError(hostileServerText, hostileServerText).Error(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertNoServerControlRunes(t, output)
+		})
+	}
+}
+
+// The formatter decodes a literal's escapes into the characters themselves,
+// so a statement that holds only printable text as written, such as
+// PostgreSQL's E'\x1b[2J' or MySQL's '\b', would otherwise reach the progress
+// view holding the control rune it decodes to.
+func TestProgressDDLDropsControlsDecodedFromSQLEscapes(t *testing.T) {
+	cases := map[string]struct {
+		databaseType string
+		ddl          string
+		decoded      string
+	}{
+		"a PostgreSQL escape string": {
+			databaseType: "postgres",
+			ddl:          `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`,
+			decoded:      "\x1b",
+		},
+		"a MySQL backslash escape": {
+			databaseType: "mysql",
+			ddl:          "ALTER TABLE `orders` ADD COLUMN `note` varchar(8) DEFAULT 'a\\bb'",
+			decoded:      "\b",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			result := &apitypes.ProgressResponse{
+				ApplyID:      "apply-1",
+				Database:     "orders",
+				DatabaseType: tc.databaseType,
+				Environment:  "staging",
+				State:        state.Apply.Running,
+				Tables: []*apitypes.TableProgressResponse{{
+					TableName:  "orders",
+					ChangeType: "ALTER",
+					Status:     state.Apply.Running,
+					DDL:        tc.ddl,
+				}},
+			}
+			output := captureOutput(t, func() {
+				templates.WriteProgress(templates.ParseProgressResponse(result))
+			})
+			plain := cliColorPattern.ReplaceAllString(output, "")
+			assert.Contains(t, plain, "note", "the statement is shown")
+			assert.NotContains(t, plain, tc.decoded)
+		})
+	}
 }

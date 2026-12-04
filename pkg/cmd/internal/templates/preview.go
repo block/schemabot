@@ -10,10 +10,15 @@ import (
 // TEMPLATES.md doesn't produce diffs on every regeneration.
 var previewTime = time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
 
-// SetPreviewMode configures the package to use fixed timestamps for deterministic output.
-func SetPreviewMode() {
+// SetPreviewMode configures the package to use fixed timestamps for
+// deterministic output, and returns a function that puts the real clocks back.
+func SetPreviewMode() (restore func()) {
+	prevNow, prevUINow := nowFunc, ui.NowFunc
 	nowFunc = func() time.Time { return previewTime }
 	ui.NowFunc = func() time.Time { return previewTime }
+	return func() {
+		nowFunc, ui.NowFunc = prevNow, prevUINow
+	}
 }
 
 // PreviewType represents the type of preview to show.
@@ -121,6 +126,7 @@ const (
 	PreviewCommentPlanIgnoredNamespaces        PreviewType = "comment_plan_ignored_namespaces"         // Plan with namespaces withheld by ignore_namespaces
 	PreviewCommentPlanUnmanagedSchema          PreviewType = "comment_plan_unmanaged_schema"           // Environment-scoped plan naming schema directories it does not manage
 	PreviewCommentPlanExemptTables             PreviewType = "comment_plan_exempt_tables"              // Plan with ignored live tables disclosed
+	PreviewCommentPlanInvalidIndexUndeclared   PreviewType = "comment_plan_invalid_index_undeclared"   // PostgreSQL plan with nothing to run whose table carries an invalid index no file declares
 	PreviewCommentPlanEnumLabelKept            PreviewType = "comment_plan_enum_label_kept"            // PostgreSQL plan with nothing to run that keeps a dropped enum label
 	PreviewCommentPlanRollbackBlockers         PreviewType = "comment_plan_rollback_blockers"          // PostgreSQL plan whose apply cannot be rolled back, and why
 	PreviewCommentPlanIgnoreTables             PreviewType = "comment_plan_ignore_tables"              // Clean plan with a live table withheld by ignore_tables
@@ -195,6 +201,7 @@ const (
 	PreviewAggregateCheckSummary        PreviewType = "aggregate_check_summary"          // Aggregate check Details summary (own databases + tenant deployments)
 	PreviewAggregateCheckFileCapBlocked PreviewType = "aggregate_check_file_cap_blocked" // Failing aggregate when the PR exceeds GitHub's changed-file cap
 	PreviewAggregateCheckQuotaReserved  PreviewType = "aggregate_check_quota_reserved"   // Failing aggregate when the GitHub quota reserve refused discovery reads
+	PreviewCommentQuotaWait             PreviewType = "comment_quota_wait"               // PR comment command deferred until the GitHub quota resets
 	PreviewAggregateCheckStopped        PreviewType = "aggregate_check_stopped"          // Aggregate check while a stopped apply holds the PR
 	PreviewAggregateCheckPlanBlocked    PreviewType = "aggregate_check_plan_blocked"     // Aggregate check when the plan names a change the engine refuses to run
 	PreviewAggregateCheckRollout        PreviewType = "aggregate_check_rollout"          // Aggregate check naming the targets a multi-target rollout still needs
@@ -225,6 +232,8 @@ const (
 	PreviewCommentApplyActive           PreviewType = "comment_apply_active"                 // Apply already in progress
 	PreviewCommentApplyNoLock           PreviewType = "comment_apply_no_lock"                // No lock found
 	PreviewCommentBaseSchemaStale       PreviewType = "comment_base_schema_stale"            // Base schema changed after PR divergence
+	PreviewCommentPendingPriorTenant    PreviewType = "comment_pending_prior_tenant"         // One verified pending tenant database
+	PreviewCommentBlockedByPriorCheck   PreviewType = "comment_blocked_prior_check"          // Link to the blocking check
 	PreviewCommentBlockedByPriorEnv     PreviewType = "comment_blocked_prior_env"            // Blocked by staging (pending)
 	PreviewCommentBlockedByPriorFailed  PreviewType = "comment_blocked_prior_env_failed"     // Blocked by staging (failed)
 	PreviewCommentBlockedByPriorInProg  PreviewType = "comment_blocked_prior_env_inprogress" // Blocked by staging (in progress)

@@ -35,6 +35,22 @@ func (h *Handler) postCommandError(
 	h.postCommandErrorLanded(repo, pr, installationID, commandName, environment, requestedBy, errorDetail)
 }
 
+// postNothingToControl answers a stop or cancel that had nothing to act on,
+// headed by that outcome rather than by a failure.
+func (h *Handler) postNothingToControl(
+	repo string, pr int, installationID int64,
+	commandName, environment, requestedBy, message string,
+) {
+	h.postCommentBestEffortID(repo, pr, installationID, templates.RenderNothingToControl(templates.SchemaErrorData{
+		RequestedBy:  requestedBy,
+		Timestamp:    templates.NowFunc().UTC().Format("2006-01-02 15:04:05"),
+		Environment:  environment,
+		Environments: h.deploymentEnvironmentScope(environment),
+		CommandName:  commandName,
+		ErrorDetail:  message,
+	}))
+}
+
 // postPlanCommandError posts a failed plan command's error. A plan refused over
 // statements in the schema files lists each one with where it is, as the
 // multi-environment plan comment does, so the author can fix them all in one

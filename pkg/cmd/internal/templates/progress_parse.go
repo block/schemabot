@@ -193,6 +193,24 @@ const (
 	TaskCancelled = "cancelled" // Table was never executed due to earlier failure
 )
 
+// terminalSafeMetadata copies a progress response's display metadata with
+// the control runes removed from every value, since the renderers print the
+// values they recognize. A line break or tab can sit only between the tokens
+// of a JSON value, never inside one of its strings, so a JSON payload such as
+// the VSchema changes still decodes; the escapes it decodes are removed where
+// it is rendered. The statement position and build work are decoded from the
+// raw metadata.
+func terminalSafeMetadata(metadata map[string]string) map[string]string {
+	if metadata == nil {
+		return nil
+	}
+	cleaned := make(map[string]string, len(metadata))
+	for key, value := range metadata {
+		cleaned[key] = ui.TerminalSafeLine(value)
+	}
+	return cleaned
+}
+
 // ParseProgressResponse converts a typed ProgressResponse to ProgressData for
 // rendering. Every surface that shows an apply's progress reads it from here,
 // so this is where the text the server sends is made safe to print: control
@@ -272,13 +290,15 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 
 	for _, tbl := range result.Tables {
 		tp := TableProgress{
-			TableName:           ui.TerminalSafeLine(tbl.TableName),
-			Deployment:          ui.TerminalSafeLine(tbl.Deployment),
-			Target:              ui.TerminalSafeLine(tbl.Target),
-			Namespace:           ui.TerminalSafeLine(tbl.Keyspace),
-			Dialect:             dialect,
-			ChangeType:          ui.TerminalSafeLine(tbl.ChangeType),
-			DDL:                 ui.TerminalSafe(tbl.DDL),
+			TableName:  ui.TerminalSafeLine(tbl.TableName),
+			Deployment: ui.TerminalSafeLine(tbl.Deployment),
+			Target:     ui.TerminalSafeLine(tbl.Target),
+			Namespace:  ui.TerminalSafeLine(tbl.Keyspace),
+			Dialect:    dialect,
+			ChangeType: ui.TerminalSafeLine(tbl.ChangeType),
+			// Raw: formatProgressDDLForDialect drops control runes after the
+			// formatter, which decodes escapes in literals.
+			DDL:                 tbl.DDL,
 			Status:              state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)),
 			RowsCopied:          tbl.RowsCopied,
 			RowsTotal:           tbl.RowsTotal,
@@ -335,22 +355,6 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 	}
 
 	return data
-}
-
-// terminalSafeMetadata copies the engine's metadata with control runes removed
-// from every value, each of which progress prints on one line when it prints
-// it. The VSchema changes JSON stays decodable, since removing a rune from it
-// leaves valid JSON; a rune it carries escaped comes back when it is decoded,
-// so the decoded text is cleaned again where it is rendered.
-func terminalSafeMetadata(metadata map[string]string) map[string]string {
-	if metadata == nil {
-		return nil
-	}
-	safe := make(map[string]string, len(metadata))
-	for key, value := range metadata {
-		safe[key] = ui.TerminalSafeLine(value)
-	}
-	return safe
 }
 
 // tableBuildWork is the work in flight on the operation that runs tbl. The

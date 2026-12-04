@@ -22,7 +22,7 @@ func TestLocalClientAtomicRowSecurityPlanAndApply(t *testing.T) {
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	dsn, db := testutil.StartPostgres(t, "atomic_rls")
+	dsn, db := testutil.StartSharedPostgres(t, "atomic_rls")
 	_, err := db.ExecContext(t.Context(), `
   CREATE TABLE public.documents (id bigint PRIMARY KEY);
   ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
@@ -109,7 +109,7 @@ func TestLocalClientCreateTableWithRowSecurityPlanAndApply(t *testing.T) {
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	dsn, db := testutil.StartPostgres(t, "create_rls")
+	dsn, db := testutil.StartSharedPostgres(t, "create_rls")
 	stor := createStorage(t, storageDSN)
 	defer utils.CloseAndLog(stor)
 	client, err := NewLocalClient(LocalConfig{Database: "create_rls", Type: storage.DatabaseTypePostgres, TargetDSN: dsn, SchemaOverrides: map[string]string{"logical": "public"}}, stor, slog.Default())

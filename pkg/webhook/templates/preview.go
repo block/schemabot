@@ -152,14 +152,14 @@ func PreviewCommentPlanRollbackBlockers() string {
 	})
 }
 
-// PreviewCommentPlanCatalogOnly renders a PostgreSQL plan on a large table
-// where one statement only touches the catalog and the other builds an index.
-// The label above the first tells the reviewer its cost does not grow with
-// the table; the second carries no label, so the reviewer can see which one
-// is the expensive step.
+// PreviewCommentPlanCatalogOnly renders a PostgreSQL plan on two large
+// tables where the change to one only touches the catalog and the change to
+// the other builds an index. The label beneath the first tells the reviewer
+// its cost does not grow with the table; the second carries the build's note
+// instead, so the reviewer can see which one is the expensive change.
 func PreviewCommentPlanCatalogOnly() string {
 	add := "ALTER TABLE app.orders ADD COLUMN note text;"
-	index := "CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders (note);"
+	index := "CREATE INDEX CONCURRENTLY events_note_idx ON app.events (note);"
 	return RenderPlanComment(PlanCommentData{
 		Database: "testapp", SchemaName: "app", Environment: "staging",
 		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
@@ -168,6 +168,30 @@ func PreviewCommentPlanCatalogOnly() string {
 			Keyspace:    "app",
 			Statements:  []string{add, index},
 			CatalogOnly: map[string]bool{add: true},
+			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue; the table is not rewritten."}},
+		}},
+	})
+}
+
+// PreviewCommentPlanSetNotNull renders a PostgreSQL plan that makes a column
+// NOT NULL. The engine runs it in four steps: a CHECK added NOT VALID, its
+// validation, the SET NOT NULL the validated CHECK proves, and the CHECK's
+// drop. The steps show in one block, in the order the apply runs them, with
+// one line beneath saying what the change does to the table.
+func PreviewCommentPlanSetNotNull() string {
+	add := "ALTER TABLE app.orders ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;"
+	validate := "ALTER TABLE app.orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check;"
+	setNotNull := "ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;"
+	drop := "ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;"
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:    "app",
+			Statements:  []string{add, validate, setNotNull, drop},
+			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }
@@ -510,6 +534,10 @@ func PreviewCommentPlanBlocked() string {
 					"ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)",
 					"ALTER TABLE `orders` ADD COLUMN `notes` TEXT",
 				},
+				Refused: map[string]bool{
+					"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)":                              true,
+					"ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)": true,
+				},
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
@@ -519,10 +547,35 @@ func PreviewCommentPlanBlocked() string {
 	})
 }
 
+// PreviewCommentPlanRefusedSchemaFiles renders a sample PostgreSQL plan where
+// two schema files widen a serial key to bigserial, which the planner refuses
+// as written until each sequence is widened on the target, and a third adds a
+// column. Each refused file blocks its table under Cannot apply with its file
+// and fix, and the third file's statement still shows.
+func PreviewCommentPlanRefusedSchemaFiles() string {
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "public",
+			Statements: []string{"ALTER TABLE public.posts ADD COLUMN title text"},
+		}},
+		BlockedChanges: previewBlockedChanges(
+			previewBlockedChange("accounts", `public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.`),
+			previewBlockedChange("ledgers", `public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first, and the next plan retypes the column.`),
+		),
+	})
+}
+
 // PreviewCommentPlanBlockedPostgres renders a sample PostgreSQL plan whose
-// refused table carries two independent causes — a planner refusal and the
-// native-safe size ceiling — so the plan comment lists both at plan time,
-// before any apply is attempted.
+// refused table carries two independent causes — a planner refusal whose
+// remedy is a numbered recipe, and the native-safe size ceiling — so the
+// plan comment lists both at plan time, before any apply is attempted.
 func PreviewCommentPlanBlockedPostgres() string {
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
@@ -537,15 +590,51 @@ func PreviewCommentPlanBlockedPostgres() string {
 			{
 				Keyspace: "testapp",
 				Statements: []string{
-					"ALTER TABLE users ADD COLUMN order_ref text UNIQUE",
+					"ALTER TABLE users ALTER COLUMN email TYPE citext",
 					"ALTER TABLE orders ADD COLUMN notes text",
 				},
+				Refused: map[string]bool{"ALTER TABLE users ALTER COLUMN email TYPE citext": true},
 			},
 		},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
-			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
+			engine.BlockedCauseWithSteps(`statement for table "users" is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:`, []string{
+				"Drop the view.",
+				"Change the column.",
+				"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
+				"Commit, then plan again.",
+			}),
 			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
+	})
+}
+
+// PreviewCommentPlanBlockedOneOfSeveral renders a PostgreSQL plan that adds
+// three columns and an index to posts, where only the column with a volatile
+// default is refused. The refusal names that statement and says the table's
+// other statements apply once it is out of the plan.
+func PreviewCommentPlanBlockedOneOfSeveral() string {
+	statements := []string{
+		"ALTER TABLE public.posts ADD COLUMN extra hstore",
+		"ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()",
+		"CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)",
+	}
+	refused := previewBlockedChange("posts", `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; `+
+		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
+	refused.DDL = statements[1]
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "public",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		DatabaseType: "postgres",
+		Changes:      []KeyspaceChangeData{{Keyspace: "public", Statements: statements, Refused: map[string]bool{statements[1]: true}}},
+		BlockedChanges: previewBlockedChanges(
+			&apitypes.TableChangeResponse{TableName: "posts", DDL: statements[0]},
+			refused,
+			&apitypes.TableChangeResponse{TableName: "posts", DDL: statements[2]},
+		),
 	})
 }
 
@@ -941,6 +1030,7 @@ func PreviewCommentApplyBlockedRejected() string {
 					"ALTER TABLE users ADD COLUMN order_ref text UNIQUE",
 					"ALTER TABLE orders ADD COLUMN notes text",
 				},
+				Refused: map[string]bool{"ALTER TABLE users ADD COLUMN order_ref text UNIQUE": true},
 			},
 		},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
@@ -991,8 +1081,28 @@ func PreviewCommentPlanNoChangesEnumLabelKept() string {
 		DatabaseType: "postgres",
 		LintViolations: []LintViolationData{{
 			Table:      "order_status",
-			LinterName: "enum_label_kept",
+			LinterName: presentation.LinterEnumLabelKept,
 			Message:    `PostgreSQL cannot drop an enum label, so label 'paid' stays on enum type "public"."order_status", and rows can still hold it. Remove it from any code that still writes it`,
+		}},
+	})
+}
+
+// PreviewCommentPlanNoChangesInvalidIndexUndeclared renders a PostgreSQL plan
+// with nothing to run whose table carries an invalid index no schema file
+// declares: the old copy a cancelled REINDEX CONCURRENTLY left, which every
+// write still updates.
+func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		LintViolations: []LintViolationData{{
+			Table:      "orders",
+			LinterName: presentation.LinterInvalidIndexUndeclared,
+			Message: "Invalid index `public.orders_status_idx_ccold` is not in any schema file, so this plan leaves it in place. " +
+				"It is a copy a cancelled REINDEX CONCURRENTLY of `public.orders_status_idx` left behind. " +
+				"Every write to the table still updates it. " +
+				"It only duplicates that index, so drop it with DROP INDEX CONCURRENTLY public.orders_status_idx_ccold.",
 		}},
 	})
 }
@@ -1738,6 +1848,30 @@ func PreviewCommentErrorGenericAutoPlan() string {
 	})
 }
 
+// PreviewCommentNothingToCancel renders the reply to a cancel of a schema
+// change that already completed: nothing is left to cancel.
+func PreviewCommentNothingToCancel() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Cancel,
+		ErrorDetail: "Schema change already completed, so there is nothing to cancel.",
+	})
+}
+
+// PreviewCommentNothingToStop renders the reply to a stop of a schema change
+// that is already stopped, which names the start that resumes it.
+func PreviewCommentNothingToStop() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Stop,
+		ErrorDetail: "Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging`.",
+	})
+}
+
 // PreviewCommentMissingEnv renders the "missing -e flag" error comment.
 func PreviewCommentMissingEnv() string {
 	return RenderMissingEnv(action.Plan)
@@ -2058,7 +2192,17 @@ func PreviewCommentPRCommandDatabaseNotConfigured() string {
 
 // PreviewCommentApplyBlockedByPriorEnv renders a sample "production blocked by staging" comment.
 func PreviewCommentApplyBlockedByPriorEnv() string {
-	return RenderApplyBlockedByPriorEnv("testapp", "production", "staging", "has pending changes", "Apply staging first")
+	return RenderPendingPriorDatabases("testapp", "production", "staging", "", []string{"accounts", "ledger"})
+}
+
+// PreviewCommentPendingPriorTenant shows a scoped apply for one pending database.
+func PreviewCommentPendingPriorTenant() string {
+	return RenderPendingPriorDatabases("testapp", "production", "staging", "payments", []string{"accounts"})
+}
+
+// PreviewCommentBlockedByPriorCheck shows the fallback for incomplete evidence.
+func PreviewCommentBlockedByPriorCheck() string {
+	return RenderApplyBlockedByPriorCheck("testapp", "production", "staging", "https://github.com/example/app/runs/123")
 }
 
 // PreviewCommentApplyBlockedByPriorEnvFailed renders a sample "production blocked by failed staging" comment.
@@ -3320,7 +3464,7 @@ func PreviewCommentApplyFailedBeforeRowCopy() string {
 	tables[1].Status = state.Task.Cancelled
 	tables[2].Status = state.Task.Cancelled
 	data := sampleApplyData(state.Apply.Failed, tables)
-	data.ErrorMessage = fmt.Sprintf("table %s failed: %s", tables[0].TableName, PreviewErrorPreflightFailed)
+	data.ErrorMessage = presentation.TableFailedReason(tables[0].TableName, PreviewErrorPreflightFailed)
 	return RenderApplyStatusComment(data)
 }
 
@@ -4291,9 +4435,38 @@ func PreviewCommentRollbackBlockedRejected() string {
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)"},
+			Refused:    map[string]bool{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)": true},
 		}},
 		BlockedChanges: previewBlockedChanges(previewBlockedChange("users",
 			"Spirit cannot change a primary key, and the table has ~48,200 rows, over the 10,000 row bound for direct execution")),
+	})
+}
+
+// PreviewCommentRollbackBlockedRejectedKeptLabel renders the rejection of a
+// PostgreSQL rollback whose apply also added an enum label and created a
+// type. The rollback cannot run, and its fix is a PR that undoes the apply,
+// so the comment names the label, which no PR can remove.
+func PreviewCommentRollbackBlockedRejectedKeptLabel() string {
+	return RenderBlockedChangesRollbackRejected(PlanCommentData{
+		Database:     "testapp",
+		Environment:  "staging",
+		RequestedBy:  previewRequestedBy,
+		DatabaseType: "postgres",
+		ApplyID:      "apply_8c2f4e1a",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "app",
+			Statements: []string{"DROP TABLE app.tickets", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer"},
+			Refused:    map[string]bool{"ALTER TABLE app.metrics ALTER COLUMN value TYPE integer": true},
+		}},
+		BlockedChanges: previewBlockedChanges(previewBlockedChange("metrics",
+			"retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online")),
+		RollbackKeeps: RollbackKeptData{
+			Changes: []*apitypes.RollbackKeptChange{
+				{Namespace: "app", Name: "order_status", DDL: "ALTER TYPE app.order_status ADD VALUE 'on_hold'", Label: "'on_hold'"},
+				{Namespace: "app", Name: "ticket_state", DDL: "CREATE TYPE app.ticket_state AS ENUM ('open', 'closed')"},
+			},
+			PlanID: "plan_5d9e3b7c",
+		},
 	})
 }
 

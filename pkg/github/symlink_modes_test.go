@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
@@ -668,15 +670,41 @@ func TestSymlinkModesWithoutProbesSendsNoRequest(t *testing.T) {
 }
 
 // A diff GitHub fails to serve for any reason other than its size is an
-// error, so discovery fails closed instead of treating modes as unknown.
+// error, so discovery fails closed instead of treating modes as unknown. A
+// 5xx is retried first, and once the retries run out the error still says
+// GitHub was unavailable.
 func TestSymlinkModesReturnsDiffError(t *testing.T) {
+	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
 	s := newSymlinkModesServer(t)
 	s.diff = func(w http.ResponseWriter) { w.WriteHeader(http.StatusInternalServerError) }
 
 	_, err := s.ic.SymlinkModes(t.Context(), "octocat/hello-world", ChangeRange{PR: 7, Base: "base1", Head: "head1"}, []SymlinkProbe{{Path: "x/link", AtHead: true}}, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read the diff of octocat/hello-world")
+	assert.True(t, IsUnavailableError(err), "callers can tell GitHub was unavailable: %v", err)
+	assert.Equal(t, githubUnavailableReadRetryMaxAttempts, s.compareCount())
 	assert.Empty(t, s.graphQLQueries())
+}
+
+// A single 502 from GitHub's edge does not fail the read: the diff is asked
+// for again, and the modes come from it as if the first answer never happened.
+func TestSymlinkModesRetriesADiffGitHubWasUnavailableFor(t *testing.T) {
+	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
+	s := newSymlinkModesServer(t)
+	var answered atomic.Int32
+	s.diff = func(w http.ResponseWriter) {
+		if answered.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = io.WriteString(w, "diff --git a/orders/schema/staging b/orders/schema/staging\nindex 3333333..4444444 120000\n--- a/orders/schema/staging\n+++ b/orders/schema/staging\n@@ -1 +1 @@\n-production\n+base\n")
+	}
+
+	modes, err := s.ic.SymlinkModes(t.Context(), "octocat/hello-world", ChangeRange{PR: 7, Base: "base1", Head: "head1"}, []SymlinkProbe{{Path: "orders/schema/staging", AtHead: true, AtBase: true}}, false)
+	require.NoError(t, err)
+	assert.Equal(t, 2, s.compareCount())
+	assert.Empty(t, s.graphQLQueries(), "the retried diff names the mode, so nothing falls back")
+	assert.Equal(t, SymlinkMode{Base: true, Head: true}, modes["orders/schema/staging"])
 }
 
 func writeGraphQLErrors(t *testing.T, w http.ResponseWriter, message string) {

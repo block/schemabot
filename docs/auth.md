@@ -99,8 +99,13 @@ GitHub and API permissions decide who may ask it to act.
 
 ### Choose your setup
 
-For shared use, there are two ways to prove who is making a CLI or API
+For shared use, there are three ways to prove who is making a CLI or API
 request. The difference is **where that identity gets checked**:
+
+- **Named API tokens: SchemaBot checks a token it was given.** You list a few
+  named tokens in the server configuration, and each caller sends one. This
+  needs no identity provider or proxy, so it suits a small team or a server
+  you are trying out on a public URL.
 
 - **OIDC: SchemaBot checks a token from your login provider.** You sign in
   through your identity provider, which issues a signed token. The CLI sends
@@ -122,6 +127,7 @@ if its current alpha status fits your needs.
 |---|---|
 | Try SchemaBot on your machine | [Run locally](#run-locally) |
 | Use pull requests to manage schemas | [Connect GitHub](#connect-github) |
+| Protect a server without an identity provider | [Use named API tokens](#use-named-api-tokens) |
 | Let your team use its existing login | [Connect your identity provider](#oidc-bearer-tokens) |
 | Use a proxy that already checks who's signed in | [Use your existing proxy](#forward_auth-authenticating-proxy) |
 | Connect a dashboard, tool, or agent | [Give a tool read-only access](#calling-schemabot-as-a-service) |
@@ -135,13 +141,13 @@ The permission options differ too:
 
 | Setup | Who can read? | Who can run changes? |
 |---|---|---|
+| Named API tokens | Holders of any configured token | Holders of a token configured `access: write`, across all databases managed by the server |
 | OIDC | Anyone with a valid token for this server | Configured admin groups, across all databases managed by the server |
 | Forward-auth | Authenticated users, optionally limited by group | Admin groups, or teams granted specific databases and environments |
 
-If you do not have an identity provider or an authenticating proxy yet, you
-can still try SchemaBot locally without either. Sharing an authenticated
-server requires setting up one of those services first; SchemaBot does not
-provide its own user accounts or password login.
+If you do not have an identity provider or an authenticating proxy yet, use
+named API tokens. SchemaBot does not provide user accounts or password login:
+a token identifies the credential, not a person.
 
 ## Connect GitHub
 
@@ -573,6 +579,61 @@ which cannot be matched to an OIDC login.
 OIDC admins can operate across the deployment. If you need to limit a team to
 particular databases or environments, use the proxy option below. The
 `read_groups` and `operator_groups` settings apply only to that option.
+
+You can now [check your access](#verify-a-request).
+
+### Use named API tokens
+
+Give each caller its own named token: one for your laptop, one for CI, one for
+a dashboard. Removing an entry revokes that caller and nobody else. Logs and
+audit records name the token, as `token:laptop`, and never show its value.
+
+Generate a value of at least 32 characters for each token:
+
+```bash
+openssl rand -hex 32
+```
+
+Store each value as a secret, and reference it from the server configuration:
+
+```yaml
+auth:
+  type: token
+  tokens:
+    - name: laptop
+      token: secretsmanager:schemabot/api-tokens#laptop
+      access: write
+    - name: ci
+      token: env:SCHEMABOT_CI_TOKEN
+      access: write
+    - name: dashboard
+      token: file:/etc/schemabot/dashboard-token
+```
+
+`access` is `read` (the default) or `write`. A read token can view status,
+progress, logs, history and plans, but is refused a plan, an apply and every
+other [write](#what-read-and-write-access-include). A token can plan and apply
+only when its entry says `access: write`.
+
+The server refuses to start when a token is shorter than 32 characters,
+contains whitespace, has a secret reference that resolves to nothing, or shares
+its value with another name. `/webhook` and the health checks don't need a
+token: GitHub signs every webhook.
+
+On the CLI, save the token in your profile, or pass it with `--token` or
+`SCHEMABOT_TOKEN`:
+
+```yaml
+# ~/.schemabot/config.yaml
+default_profile: default
+profiles:
+  default:
+    endpoint: "https://schemabot.example.com"
+    token: "<the laptop token>"
+```
+
+To rotate a token, add the new value under a new name, move the caller to it,
+then remove the old entry and restart the server.
 
 You can now [check your access](#verify-a-request).
 

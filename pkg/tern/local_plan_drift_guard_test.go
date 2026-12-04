@@ -790,3 +790,24 @@ func TestCanonicalDDLForDrift_RowSecurity(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+// A deployment whose re-plan now refuses a schema file as written refuses the
+// dispatch with the file's reason and how to recover, as a re-plan that fails
+// does, rather than failing to compare a change that carries no statement.
+func TestDriftMultisetFromPlanResult_RefusedSchemaFileRefusesTheDispatch(t *testing.T) {
+	const reason = "public/accounts.sql: unsupported schema change: run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first"
+	c := &LocalClient{config: LocalConfig{Type: storage.DatabaseTypePostgres, Database: "orders"}}
+	_, _, err := c.driftMultisetFromPlanResult(&engine.PlanResult{Changes: []engine.SchemaChange{{
+		Namespace: "public",
+		TableChanges: []engine.TableChange{
+			{Table: "posts", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.posts ADD COLUMN title text"},
+			{Table: "accounts", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason},
+		},
+	}}}, false, "")
+	require.Error(t, err)
+	_, permanent := errors.AsType[*engine.PermanentError](err)
+	assert.True(t, permanent, "planning again against the same schema gets the same refusal: %v", err)
+	assert.Contains(t, err.Error(), `table "accounts"`)
+	assert.Contains(t, err.Error(), reason)
+	assert.Contains(t, err.Error(), driftRecoveryHint)
+}

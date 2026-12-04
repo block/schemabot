@@ -140,13 +140,13 @@ func (s leftOutScope) withholds(namespace, table string) bool {
 // table the pull skips or leaves out, or on a partition below one: the table
 // has no schema file, so the operator is told it is not managed and nothing
 // more.
-func leftOutIndexes(namespace string, invalid []schemadiff.InvalidIndex, scope leftOutScope) []*ternv1.LeftOutIndex {
+func leftOutIndexes(namespace string, invalid []schemadiff.InvalidIndex, reindexOf map[string]string, scope leftOutScope) []*ternv1.LeftOutIndex {
 	var leftOut []*ternv1.LeftOutIndex
 	for _, ix := range invalid {
 		if ix.Partitioned || scope.withholds(namespace, ix.Table) {
 			continue
 		}
-		leftOut = append(leftOut, &ternv1.LeftOutIndex{Table: ix.Table, Index: ix.Name, Reason: leftOutIndexReason(namespace, ix)})
+		leftOut = append(leftOut, &ternv1.LeftOutIndex{Table: ix.Table, Index: ix.Name, Reason: leftOutIndexReason(namespace, ix, reindexOf[indexKey(ix.Table, ix.Name)])})
 	}
 	return leftOut
 }
@@ -161,21 +161,52 @@ func leftOutIndexes(namespace string, invalid []schemadiff.InvalidIndex, scope l
 // keys exist, so a unique index's fix starts with them. A ready unique index
 // still rejects writes that repeat its key, which the operator hears before
 // anything else. The rebuild and the drop are offered outright only when
-// SchemaBot's role can see every index build in the database.
-func leftOutIndexReason(namespace string, ix schemadiff.InvalidIndex) string {
+// SchemaBot's role can see every index build in the database. A copy a
+// cancelled REINDEX CONCURRENTLY of reindexOf left behind is only dropped,
+// since keeping it would duplicate reindexOf, which the pulled file declares.
+func leftOutIndexReason(namespace string, ix schemadiff.InvalidIndex, reindexOf string) string {
 	if ix.BuilderPID != 0 {
 		return fmt.Sprintf("invalid while a concurrent build is still running on it (backend %d). Wait for the build to finish, then pull again.", ix.BuilderPID)
 	}
-	name := qualifiedName(namespace, ix.Name)
 	var b strings.Builder
-	if ix.Unique {
+	switch {
+	case reindexOf != "":
+		fmt.Fprintf(&b, "invalid, a copy a cancelled REINDEX CONCURRENTLY of %s left behind.", qualifiedName(namespace, reindexOf))
+		if ix.Unique && ix.Ready {
+			b.WriteString(" It still rejects writes that repeat its key.")
+		}
+	case ix.Unique:
 		b.WriteString("invalid, a unique index whose concurrent build did not finish.")
 		if ix.Ready {
 			b.WriteString(" It still rejects writes that repeat its key.")
 		}
-		b.WriteString(" To keep it, resolve the rows with duplicate keys, then ")
-	} else {
-		b.WriteString("invalid, a concurrent build that did not finish. To keep it, ")
+	default:
+		b.WriteString("invalid, a concurrent build that did not finish.")
+	}
+	b.WriteString(" ")
+	b.WriteString(invalidIndexFix(namespace, ix, reindexOf != ""))
+	return b.String()
+}
+
+// invalidIndexFix says how to keep or drop an invalid index no build is
+// running on, for a pull that left it out and a plan that leaves it in
+// place. A copy a cancelled REINDEX CONCURRENTLY left behind is only
+// dropped, since it duplicates the valid index the caller has already named.
+func invalidIndexFix(namespace string, ix schemadiff.InvalidIndex, reindexCopy bool) string {
+	name := qualifiedName(namespace, ix.Name)
+	var b strings.Builder
+	if reindexCopy {
+		fmt.Fprintf(&b, "It only duplicates that index, so drop it with DROP INDEX CONCURRENTLY %s", name)
+		if ix.BuilderObservable {
+			b.WriteString(".")
+		} else {
+			b.WriteString(" once no build is running on it. SchemaBot's role cannot see every index build here, so check pg_stat_progress_create_index as a role with pg_read_all_stats first.")
+		}
+		return b.String()
+	}
+	b.WriteString("To keep it, ")
+	if ix.Unique {
+		b.WriteString("resolve the rows with duplicate keys, then ")
 	}
 	if ix.Partition {
 		fmt.Fprintf(&b, "rebuild it with REINDEX INDEX CONCURRENTLY %s", name)

@@ -7282,6 +7282,18 @@ func TestRollbackPlanRequiresEnvironment(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "environment is required")
 }
 
+// A lock_id below 1 names no lock row an acquire could have reported, so the
+// apply is refused rather than read as an apply that names no lock.
+func TestApplyHandler_RefusesNonPositiveLockID(t *testing.T) {
+	for _, lockID := range []string{"0", "-3"} {
+		t.Run(lockID, func(t *testing.T) {
+			w := serveApplyRequest(t, newTestService(), `{"plan_id":"plan-1","environment":"staging","lock_id":`+lockID+`}`)
+			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), "lock_id must be the positive lock ID a lock acquire reported")
+		})
+	}
+}
+
 func TestRollbackPlanCanonicalizesEnvironment(t *testing.T) {
 	now := time.Now().UTC()
 	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)

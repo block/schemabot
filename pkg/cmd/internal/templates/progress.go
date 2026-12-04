@@ -36,11 +36,17 @@ func progressSymbol(changeType string) string {
 
 // formatProgressDDLForDialect renders a DDL statement under the dialect's own
 // grammar with syntax highlighting, indented under the table name.
+//
+// The DDL comes from the schema files, so control runes are removed from the
+// formatted statement: the formatter decodes a literal's escapes, such as
+// PostgreSQL's E'\x1b' or MySQL's '\b', into the characters themselves. They
+// are removed before the highlighting, so the CLI's own colors stay, and line
+// breaks are kept.
 func formatProgressDDLForDialect(dialect schema.Dialect, rawDDL string) string {
 	if rawDDL == "" {
 		return ""
 	}
-	return IndentSQL(ddl.FormatDDLForDialect(dialect, rawDDL), indentContent) + "\n"
+	return IndentSQL(ui.TerminalSafe(ddl.FormatDDLForDialect(dialect, rawDDL)), indentContent) + "\n"
 }
 
 // formatTableDDL renders a table's DDL under its name, headed by the targets
@@ -218,7 +224,7 @@ func WriteProgress(data ProgressData) {
 	// display metadata, rather than from a synthetic task in the table list.
 	if changes, err := apitypes.ParseVSchemaChanges(data.Metadata); err != nil {
 		slog.Warn("failed to parse VSchema changes from progress metadata", "error", err)
-	} else if vs := FormatVSchemaStatus(terminalSafeVSchemaChanges(changes)); vs != "" {
+	} else if vs := FormatVSchemaStatus(changes); vs != "" {
 		fmt.Print(vs)
 	}
 
@@ -255,8 +261,11 @@ func shardFailureCallout(data ProgressData) string {
 	return ShardFailureCallout(data.State, data.Operations, data.Tables, data.Released)
 }
 
+// writeProgressStep prints the running statement's place in the engine's
+// step sequence, leaving out a sequence of one step as the PR comment does
+// (writeApplyStep).
 func writeProgressStep(data ProgressData) {
-	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 0 {
+	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 1 {
 		return
 	}
 	fmt.Printf("\nstep %d of %d", data.Step, data.StepsTotal)
@@ -367,35 +376,22 @@ func FormatNamespacedTablesWithActivity(tables []TableProgress, activityBar, act
 // keyspace surfaced on a progress response's display metadata that carries a
 // diff to show. Returns empty when no change does. A keyspace's diff is a
 // VSchema diff (not SQL), rendered with diff coloring via colorizeDiffLine.
+// The namespace, status and diff are decoded from JSON, whose escapes can carry
+// control runes, so those are removed before coloring.
 func FormatVSchemaStatus(changes []apitypes.VSchemaChange) string {
 	var b strings.Builder
 	for _, c := range changes {
 		if c.Diff == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "    ~ VSchema (%s): %s\n", c.Namespace, ui.VSchemaStatusLabel(c.Status))
-		b.WriteString(FormatVSchemaDiff(c.Diff, indentContent))
+		fmt.Fprintf(&b, "    ~ VSchema (%s): %s\n", ui.TerminalSafeLine(c.Namespace), ui.VSchemaStatusLabel(ui.TerminalSafeLine(c.Status)))
+		b.WriteString(FormatVSchemaDiff(ui.TerminalSafe(c.Diff), indentContent))
 	}
 	if b.Len() == 0 {
 		return ""
 	}
 	b.WriteString("\n")
 	return b.String()
-}
-
-// terminalSafeVSchemaChanges removes control runes from the VSchema changes
-// decoded from progress metadata: the keyspace and the status, which print on
-// one line, and the diff, which keeps its line breaks.
-func terminalSafeVSchemaChanges(changes []apitypes.VSchemaChange) []apitypes.VSchemaChange {
-	safe := make([]apitypes.VSchemaChange, 0, len(changes))
-	for _, c := range changes {
-		safe = append(safe, apitypes.VSchemaChange{
-			Namespace: ui.TerminalSafeLine(c.Namespace),
-			Status:    ui.TerminalSafeLine(c.Status),
-			Diff:      ui.TerminalSafe(c.Diff),
-		})
-	}
-	return safe
 }
 
 // FormatVSchemaDiff returns a VSchema diff with colorized +/- lines as a string,
@@ -526,7 +522,7 @@ func isInstantAlter(t TableProgress) bool {
 // format renders it. A table rolled up across targets counts its targets in
 // the list under it, so the line carries only the table's own state.
 func writeTableLine(b *strings.Builder, t TableProgress, format string, args ...any) {
-	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", t.TableName)
+	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", ui.TerminalSafeLine(t.TableName))
 	fmt.Fprintf(b, format, args...)
 	b.WriteString("\n")
 }
@@ -681,8 +677,11 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 			// bar, as the PR comment's does.
 			writeTableLine(&b, t, glyph.Failed+" Failed%s", presentation.FailedReach(shardTaskStatuses(t), shardTotal(t)))
 		} else {
-			bar := ui.ProgressBarFailed(ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied))
-			writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+			if bar := ui.FailedRowCopyBar(t.PercentComplete, t.RowsCopied); bar != "" {
+				writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+			} else {
+				writeTableLine(&b, t, glyph.Failed+" Failed")
+			}
 		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
@@ -1138,8 +1137,11 @@ func WriteStartSuccess(data StartData) {
 // ProgressCommand is the command that watches an apply on the server and in
 // the environment this run addressed. A wrapper may route an omitted
 // environment to a default one, so the environment is named whenever this run
-// knew it, along with the routing flags the operator passed.
+// knew it, along with the routing flags the operator passed. Control runes
+// are dropped from the apply ID and environment, which can come from a server
+// response.
 func ProgressCommand(applyID, environment string) string {
+	applyID, environment = ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment)
 	if environment == "" {
 		return cliname.Command("progress", applyID)
 	}

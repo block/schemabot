@@ -75,8 +75,12 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		return nil
 	}
 	templates.WriteRollbackPlan(planResult, cmd.ApplyID)
-	templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
-	templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+	// A rollback the engine refuses does not run, so what it would leave in
+	// place is not listed; the refusal below names what no PR can undo.
+	if !planResult.HasBlockedChanges() {
+		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
+		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+	}
 
 	// A rollback plan gets the same execution verdicts as an apply plan, and
 	// the server refuses to submit a blocked one, so it is refused here,
@@ -87,6 +91,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 			return err
 		}
 		templates.WriteBlockedChanges(templates.BlockedChangeNotices(planResult), presentation.RollbackBlockedChangesHeading, presentation.RollbackBlockedChangesRemedy)
+		templates.WriteRejectedRollbackLabels(planResult)
 		return err
 	}
 
@@ -186,7 +191,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	// a rollout-wide rollback where members are planned on their own, since
 	// none of them has a rollback plan. So showing this plan shows what runs
 	// on every member, though not which members those are.
-	_, err = applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", cmd.DeferCutover, deferDeploy, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	_, err = applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", lockID, cmd.DeferCutover, deferDeploy, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil && lockCreated && neverSubmitted(err) {
 		return releaseUnsubmittedLock(ep, database, dbType, owner, lockID, err)
 	}

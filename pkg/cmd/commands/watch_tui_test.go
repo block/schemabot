@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -863,6 +864,58 @@ func TestWatchModel_EnterTriggersSkipRevert(t *testing.T) {
 			require.NotNil(t, cmd)
 			assert.True(t, model.skipRevertTriggered)
 			assert.False(t, model.skipRevertAt.IsZero())
+		})
+	}
+}
+
+// hostileRefusalText is a server message carrying the control runes a terminal
+// acts on: a hyperlink, a clear screen, a carriage return, a line break, a C1
+// CSI and a right-to-left override.
+const hostileRefusalText = "refused\x1b]8;;evil\x07 by\r the\nserver\u009b\u202e today\x1b[2J"
+
+// hostileRefusalRunes are the runes of hostileRefusalText a terminal would act on.
+var hostileRefusalRunes = []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"}
+
+// A start, cutover, stop or skip-revert the server refuses shows the server's
+// message in the watch as plain text on one line, so the message cannot
+// redraw, clear or break the watch's frame.
+func TestWatchModel_RefusedControlShowsServerMessageAsPlainLine(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ControlResponse{ErrorMessage: hostileRefusalText}))
+	}))
+	t.Cleanup(server.Close)
+
+	originalStart, originalCutover := callStartAPI, callCutoverAPI
+	t.Cleanup(func() { callStartAPI, callCutoverAPI = originalStart, originalCutover })
+	callStartAPI, callCutoverAPI = client.CallStartAPI, client.CallCutoverAPI
+
+	tests := []struct {
+		name    string
+		trigger func(WatchModel) tea.Cmd
+	}{
+		{name: "start", trigger: WatchModel.triggerDeploy},
+		{name: "cutover", trigger: WatchModel.triggerCutover},
+		{name: "stop", trigger: WatchModel.triggerStop},
+		{name: "skip-revert", trigger: WatchModel.triggerSkipRevert},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// A stopped apply's view prints the error it holds.
+			m := NewWatchModel(server.URL, "inventory2", "staging", true)
+			m.applyID = "apply-abc123"
+			m.state = state.Apply.Stopped
+			m.initialized = true
+
+			updated, _ := m.Update(tt.trigger(m)())
+			view := updated.(WatchModel).View()
+
+			// The view colors its own lines, so ESC is checked only where it
+			// would start the server's hyperlink or clear.
+			for _, r := range []string{"\x1b]", "\x1b[2J", "\x07", "\r", "\u009b", "\u202e"} {
+				assert.NotContains(t, view, r)
+			}
+			assert.Contains(t, view, "\nError: refused]8;;evil by the server today[2J\n")
 		})
 	}
 }
