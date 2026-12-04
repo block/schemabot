@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,4 +28,19 @@ func TestHandlePolledDelivery_KeepsTheAppOwnershipCheck(t *testing.T) {
 		"a delivery about a repository the App owns is handled")
 	assert.Equal(t, http.StatusUnauthorized, h.handlePolledDelivery(t.Context(), ping("org-b/repo-y")),
 		"a delivery about a repository another App owns is refused")
+}
+
+// A delivery read from an App's delivery log is held to the same size limit as
+// a webhook request, and one over it is refused before anything parses it.
+func TestHandlePolledDelivery_RefusesAPayloadOverTheWebhookLimit(t *testing.T) {
+	h, _ := newMultiAppTestHandler(t)
+	oversized := polledDelivery{
+		appName:    "app-a",
+		appID:      1001,
+		deliveryID: "polled-large",
+		event:      "ping",
+		payload:    []byte(`{"pad":"` + strings.Repeat("a", maxWebhookBodyBytes) + `"}`),
+	}
+
+	assert.Equal(t, http.StatusRequestEntityTooLarge, h.handlePolledDelivery(t.Context(), oversized))
 }

@@ -280,7 +280,8 @@ boundary in `pkg/panicsafe/panicsafe.go`, applied around webhook work units
 (`pkg/webhook/handler.go`, `pkg/webhook/durable_dispatch.go`), local drives
 (`pkg/tern/local_apply.go`), the startup target probe (`pkg/serve/serve.go`
 around enumeration, `pkg/targetprobe/targetprobe.go` around each target), and the GitHub quota
-probe (`pkg/github/quota_probe.go` around the installation list and each budget read); the contained drive
+probe (`pkg/github/quota_probe.go` around the installation list and each budget read), and each
+delivery read from a GitHub App's delivery log (`pkg/webhook/delivery_poll.go`); the contained drive
 panic becomes a permanent `failed` in `failClaimedApplyAfterDrivePanic` (`pkg/api/operator.go`).
 
 ### AV-6: Mixed versions are survivable by contract, not by guesswork
@@ -514,7 +515,8 @@ recovery is waiting on.
 *Breaks if violated:* a single goroutine that never returns holds the instance open indefinitely, so
 a routine restart becomes an interrupted schema change with no bound on how long the target stays
 locked. *Enforced:* the bounded waits on the close path (`pkg/drain`, used by `pkg/api/operator.go`,
-`pkg/api/shutdown.go`, `pkg/webhook/durable_dispatch.go`, and `pkg/serve/serve.go`) and the
+`pkg/api/shutdown.go`, `pkg/webhook/durable_dispatch.go`, `pkg/webhook/delivery_poll.go`, and
+`pkg/serve/serve.go`) and the
 signal-scoped startup context (`pkg/serve/serve.go`, `pkg/cmd/commands/serve.go`), which reaches an
 in-flight storage convergence as the deliberate stop AV-13 permits; binding every listener before
 any serves or `Server.Start` runs (`serveUntilShutdown` in `pkg/serve/serve.go`).

@@ -20,11 +20,17 @@ type polledDelivery struct {
 // handlePolledDelivery handles a delivery the DeliveryPoller read from the
 // App's delivery log and returns the HTTP status the webhook endpoint would
 // have answered. It skips only the signature check; its origin is proven by
-// how the poller read it (see NewDeliveryPoller). The check that the App owns
-// the repository, the repository allowlist, and every event handler run as
-// they do for a webhook. It is unexported so that nothing but the poller can
-// hand the handler an unsigned delivery.
+// how the poller read it (see NewDeliveryPoller). The body size limit, the
+// check that the App owns the repository, the repository allowlist, and every
+// event handler run as they do for a webhook. It is unexported so that nothing
+// but the poller can hand the handler an unsigned delivery.
 func (h *Handler) handlePolledDelivery(ctx context.Context, d polledDelivery) int {
+	if len(d.payload) > maxWebhookBodyBytes {
+		h.logger.Warn("rejected a delivery from the GitHub App's delivery log that is larger than the webhook endpoint accepts",
+			"app_name", d.appName, "delivery_id", d.deliveryID, "event", d.event,
+			"bytes", len(d.payload), "limit_bytes", maxWebhookBodyBytes)
+		return http.StatusRequestEntityTooLarge
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/webhook", bytes.NewReader(d.payload))
 	if err != nil {
 		h.logger.Error("failed to build the request for a delivery from the GitHub App's delivery log",

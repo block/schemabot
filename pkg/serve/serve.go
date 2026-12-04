@@ -663,21 +663,22 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		}
 	}
 
-	// No delivery is read from the log once shutdown begins; one in hand
-	// finishes first.
-	if poller != nil {
-		poller.Stop()
-	}
-
 	// The drives keep running until Close, but new claims stop here: an idle
-	// driver that claimed during the listener drains below would start an
-	// engine only for Close to halt it and hand the apply to a peer.
+	// driver that claimed during the drains below would start an engine only
+	// for Close to halt it and hand the apply to a peer.
 	srv.svc.StopClaiming()
 
-	// Graceful shutdown of both HTTP servers; Server.Close (deferred) releases
-	// the rest.
+	// Graceful shutdown of the delivery poller and both HTTP servers, within
+	// one budget; Server.Close (deferred) releases the rest.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	// No delivery is read from the log once shutdown begins; one in hand
+	// finishes first, as a webhook request in flight does.
+	if poller != nil {
+		deadline, _ := shutdownCtx.Deadline()
+		poller.Stop(time.Until(deadline))
+	}
 
 	srv.logger.Info("shutting down server")
 	shutdownErr := errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))

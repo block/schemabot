@@ -84,13 +84,17 @@ func (f *fakeDeliveryLog) add(id int64, guid string) {
 type recordingDispatch struct {
 	mu      sync.Mutex
 	handled []string
-	answer  func(d polledDelivery) int
+	tries   int
+	answer  func(ctx context.Context, d polledDelivery) int
 }
 
-func (r *recordingDispatch) dispatch(_ context.Context, d polledDelivery) int {
+func (r *recordingDispatch) dispatch(ctx context.Context, d polledDelivery) int {
+	r.mu.Lock()
+	r.tries++
+	r.mu.Unlock()
 	status := http.StatusOK
 	if r.answer != nil {
-		status = r.answer(d)
+		status = r.answer(ctx, d)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -106,18 +110,31 @@ func (r *recordingDispatch) handledIDs() []string {
 	return append([]string(nil), r.handled...)
 }
 
+func (r *recordingDispatch) tryCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tries
+}
+
+// testRetryDelay keeps retry waits short in tests.
+const testRetryDelay = 5 * time.Millisecond
+
 func newTestDeliveryPoller(t *testing.T, log *fakeDeliveryLog, rec *recordingDispatch) *DeliveryPoller {
 	t.Helper()
 	p := &DeliveryPoller{
-		log:      log,
-		dispatch: rec.dispatch,
-		appName:  defaultAppName,
-		appID:    42,
-		interval: deliveryPollInterval,
-		refresh:  deliveryLogRefreshInterval,
-		logger:   slog.New(slog.DiscardHandler),
-		slots:    make(chan struct{}, maxConcurrentPolledDeliveries),
+		log:           log,
+		dispatch:      rec.dispatch,
+		appName:       defaultAppName,
+		appID:         42,
+		interval:      10 * time.Millisecond,
+		refresh:       deliveryLogRefreshInterval,
+		retryDelay:    testRetryDelay,
+		maxRetryDelay: 4 * testRetryDelay,
+		logger:        slog.New(slog.DiscardHandler),
+		slots:         make(chan struct{}, maxConcurrentPolledDeliveries),
 	}
+	p.handlerCtx, p.cancelHandlers = context.WithCancel(t.Context())
+	t.Cleanup(p.cancelHandlers)
 	require.NoError(t, p.Open(t.Context()))
 	return p
 }
@@ -161,13 +178,14 @@ func TestDeliveryPoller_FollowsTheLogAcrossPages(t *testing.T) {
 	assert.ElementsMatch(t, []string{"a", "b", "c", "d", "e"}, rec.handledIDs())
 }
 
-// A delivery the handler fails with a server error is retried with a growing
-// delay until it succeeds.
-func TestDeliveryPoller_RetriesAFailedDelivery(t *testing.T) {
+// A delivery the handler fails with a server error, such as one it could not
+// write to storage, is retried with a growing delay for as long as it keeps
+// failing, and is handled once the failure clears.
+func TestDeliveryPoller_RetriesAFailedDeliveryUntilItSucceeds(t *testing.T) {
 	log := &fakeDeliveryLog{}
 	var mu sync.Mutex
-	failures := 2
-	rec := &recordingDispatch{answer: func(polledDelivery) int {
+	failures := 8
+	rec := &recordingDispatch{answer: func(context.Context, polledDelivery) int {
 		mu.Lock()
 		defer mu.Unlock()
 		if failures > 0 {
@@ -184,7 +202,85 @@ func TestDeliveryPoller_RetriesAFailedDelivery(t *testing.T) {
 	p.handling.Wait()
 
 	assert.Equal(t, []string{"flaky"}, rec.handledIDs())
-	assert.GreaterOrEqual(t, time.Since(start), polledDeliveryRetryDelay*3, "the second retry waits twice as long as the first")
+	assert.Equal(t, 9, rec.tryCount())
+	assert.GreaterOrEqual(t, time.Since(start), testRetryDelay*(1+2), "the second retry waits twice as long as the first")
+}
+
+// A delivery whose handling panics is contained: the panic is not retried,
+// since it would only panic again, and the deliveries after it are handled.
+func TestDeliveryPoller_ContainsAPanicAndMovesOn(t *testing.T) {
+	log := &fakeDeliveryLog{}
+	rec := &recordingDispatch{answer: func(_ context.Context, d polledDelivery) int {
+		if d.deliveryID == "poisoned" {
+			panic("bad payload")
+		}
+		return http.StatusOK
+	}}
+	p := newTestDeliveryPoller(t, log, rec)
+
+	log.add(1, "poisoned")
+	log.add(2, "next")
+	p.poll(t.Context())
+	p.handling.Wait()
+
+	assert.Equal(t, []string{"next"}, rec.handledIDs())
+	assert.Equal(t, 2, rec.tryCount(), "the poisoned delivery is tried once")
+}
+
+// When more deliveries arrived since the last read than one read follows, the
+// poller reads back across several reads before acting on any, so none of the
+// older ones is skipped.
+func TestDeliveryPoller_DrainsABacklogLongerThanOneRead(t *testing.T) {
+	log := &fakeDeliveryLog{pageSize: 2}
+	log.add(1, "before-open")
+	rec := &recordingDispatch{}
+	p := newTestDeliveryPoller(t, log, rec)
+
+	backlog := 2*maxDeliveryLogPages + 3
+	var want []string
+	for i := range backlog {
+		guid := "d" + strconv.Itoa(i)
+		log.add(int64(i+2), guid)
+		want = append(want, guid)
+	}
+	p.poll(t.Context())
+	p.handling.Wait()
+	assert.Empty(t, rec.handledIDs(), "nothing is handed over until the read reaches the last delivery handled")
+	assert.Equal(t, int64(1), p.lastID)
+
+	p.poll(t.Context())
+	p.poll(t.Context())
+	p.handling.Wait()
+	assert.ElementsMatch(t, want, rec.handledIDs())
+	assert.Equal(t, int64(backlog+1), p.lastID)
+}
+
+// Stopping the poller waits for a delivery in hand only as long as it is
+// told to. A handler that does not return in time is cancelled and left
+// behind, so shutdown is bounded.
+func TestDeliveryPoller_StopWaitsOnlyAsLongAsItIsTold(t *testing.T) {
+	log := &fakeDeliveryLog{}
+	started := make(chan struct{})
+	rec := &recordingDispatch{answer: func(ctx context.Context, _ polledDelivery) int {
+		close(started)
+		<-ctx.Done()
+		return http.StatusServiceUnavailable
+	}}
+	p := newTestDeliveryPoller(t, log, rec)
+	p.Start(t.Context())
+
+	log.add(1, "stuck")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the delivery was never handed to the handler")
+	}
+	start := time.Now()
+	p.Stop(50 * time.Millisecond)
+	assert.Less(t, time.Since(start), 5*time.Second, "Stop returns once its wait runs out")
+	assert.Eventually(t, func() bool {
+		return p.handlerCtx.Err() != nil
+	}, 5*time.Second, 10*time.Millisecond, "the handler left behind is cancelled")
 }
 
 // A delivery whose handler takes a while, such as a plan command, does not
@@ -192,7 +288,7 @@ func TestDeliveryPoller_RetriesAFailedDelivery(t *testing.T) {
 func TestDeliveryPoller_SlowDeliveryDoesNotHoldUpTheNext(t *testing.T) {
 	log := &fakeDeliveryLog{}
 	release := make(chan struct{})
-	rec := &recordingDispatch{answer: func(d polledDelivery) int {
+	rec := &recordingDispatch{answer: func(_ context.Context, d polledDelivery) int {
 		if d.deliveryID == "slow" {
 			<-release
 		}

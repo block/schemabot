@@ -15,7 +15,10 @@ import (
 
 	gh "github.com/google/go-github/v86/github"
 
+	"github.com/block/schemabot/pkg/drain"
 	"github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/panicsafe"
 )
 
 const (
@@ -30,22 +33,26 @@ const (
 	// that can hide a delivery.
 	deliveryLogRefreshInterval = 15 * time.Second
 
-	// maxDeliveryLogPages bounds how far back one read follows the log when
-	// more deliveries arrived than one page holds.
+	// maxDeliveryLogPages bounds how many pages of the log one read follows.
+	// When more deliveries arrived than that, the next read carries on from
+	// where this one stopped, and none is handed over until the poller has
+	// read back to the last delivery it handled, so none is skipped.
 	maxDeliveryLogPages = 10
 
-	// maxPolledDeliveryAttempts is how many times a delivery is tried before
-	// the poller logs it as dropped.
-	maxPolledDeliveryAttempts = 5
-
 	// polledDeliveryRetryDelay is the wait before a failed delivery's first
-	// retry; each later retry waits twice as long.
+	// retry; each later retry waits twice as long, up to
+	// maxPolledDeliveryRetryDelay.
 	polledDeliveryRetryDelay = time.Second
+
+	// maxPolledDeliveryRetryDelay caps the wait between retries. A delivery
+	// that keeps failing for a reason retrying can fix, such as storage being
+	// unreachable, is retried until it succeeds or the server stops.
+	maxPolledDeliveryRetryDelay = 30 * time.Second
 
 	// maxConcurrentPolledDeliveries bounds how many deliveries are handled at
 	// once. Each is handled as a webhook request would be, concurrently, so a
 	// command that takes a while, such as a plan, does not hold up the
-	// deliveries after it. At the limit, the poller waits before reading more.
+	// deliveries after it. At the limit, a delivery waits for a slot.
 	maxConcurrentPolledDeliveries = 8
 )
 
@@ -74,12 +81,21 @@ type DeliveryPoller struct {
 	appID    int64
 	interval time.Duration
 	refresh  time.Duration
-	logger   *slog.Logger
+	// retryDelay and maxRetryDelay are the first and the longest wait between
+	// tries of a failed delivery.
+	retryDelay    time.Duration
+	maxRetryDelay time.Duration
+	logger        *slog.Logger
 
 	etag string
 	// lastID is the newest delivery handed to the handler, or passed over
-	// when the poller opened.
+	// when the poller opened. Every delivery up to it has been handed over.
 	lastID int64
+	// backlog holds the deliveries newer than lastID that a read collected
+	// before stopping at maxDeliveryLogPages, and backlogCursor is where the
+	// next read carries on. Both are empty between complete reads.
+	backlog       []*gh.HookDelivery
+	backlogCursor string
 	// lastRefresh is when the log was last read without the ETag.
 	lastRefresh time.Time
 	// slots holds one entry per delivery being handled.
@@ -92,6 +108,11 @@ type DeliveryPoller struct {
 
 	cancel context.CancelFunc
 	done   chan struct{}
+	// handlerCtx is the context deliveries are handled with. Stopping the
+	// poller leaves it alone, so a delivery in hand finishes as a webhook
+	// request in flight does; Stop cancels it only once its wait runs out.
+	handlerCtx     context.Context
+	cancelHandlers context.CancelFunc
 }
 
 // NewDeliveryPoller returns a poller that reads the delivery log of the App
@@ -118,14 +139,16 @@ func (h *Handler) NewDeliveryPoller(appName string, appID int64) (*DeliveryPolle
 		return nil, fmt.Errorf("the GitHub client for App %q cannot read the App's delivery log", name)
 	}
 	return &DeliveryPoller{
-		log:      log,
-		dispatch: h.handlePolledDelivery,
-		appName:  name,
-		appID:    appID,
-		interval: deliveryPollInterval,
-		refresh:  deliveryLogRefreshInterval,
-		logger:   h.logger,
-		slots:    make(chan struct{}, maxConcurrentPolledDeliveries),
+		log:           log,
+		dispatch:      h.handlePolledDelivery,
+		appName:       name,
+		appID:         appID,
+		interval:      deliveryPollInterval,
+		refresh:       deliveryLogRefreshInterval,
+		retryDelay:    polledDeliveryRetryDelay,
+		maxRetryDelay: maxPolledDeliveryRetryDelay,
+		logger:        h.logger,
+		slots:         make(chan struct{}, maxConcurrentPolledDeliveries),
 	}, nil
 }
 
@@ -164,6 +187,7 @@ func webhookUnclaimed(current string) bool {
 
 // Start reads the log every interval until ctx ends or Stop is called.
 func (p *DeliveryPoller) Start(ctx context.Context) {
+	p.handlerCtx, p.cancelHandlers = context.WithCancel(context.WithoutCancel(ctx))
 	ctx, p.cancel = context.WithCancel(ctx)
 	p.done = make(chan struct{})
 	p.logger.Info("reading GitHub events from the App's delivery log",
@@ -183,14 +207,22 @@ func (p *DeliveryPoller) Start(ctx context.Context) {
 	}()
 }
 
-// Stop ends polling and waits for the deliveries being handled to finish.
-func (p *DeliveryPoller) Stop() {
+// Stop ends polling and waits up to timeout for the deliveries being handled
+// to finish. When the wait runs out it cancels them and returns without them,
+// so shutdown is bounded however long a handler takes (AV-14); they end when
+// the server does.
+func (p *DeliveryPoller) Stop(timeout time.Duration) {
 	if p.cancel == nil {
 		return
 	}
 	p.cancel()
 	<-p.done
-	p.handling.Wait()
+	if drain.Wait(&p.handling, timeout) {
+		return
+	}
+	p.cancelHandlers()
+	p.logger.Warn("stopped waiting for deliveries from the GitHub App's delivery log still being handled; they are cancelled and end when the server does",
+		"app_name", p.appName, "app_id", p.appID, "waited", timeout)
 }
 
 // poll reads the log once and hands every delivery newer than the last one
@@ -215,83 +247,104 @@ func (p *DeliveryPoller) poll(ctx context.Context) {
 		p.failing = false
 	}
 	for _, d := range fresh {
-		select {
-		case p.slots <- struct{}{}:
-		case <-ctx.Done():
-			p.logger.Info("stopped reading the GitHub App's delivery log with deliveries not yet handled; they are not acted on",
-				"app_name", p.appName, "app_id", p.appID, "next_log_id", d.GetID())
-			return
-		}
 		p.lastID = d.GetID()
-		p.handling.Go(func() {
-			defer func() { <-p.slots }()
-			p.handle(ctx, d)
-		})
+		p.handling.Go(func() { p.handle(ctx, d) })
 	}
 }
 
-// newDeliveries returns the deliveries newer than lastID, oldest first.
+// newDeliveries returns the deliveries newer than lastID, oldest first. It
+// reads at most maxDeliveryLogPages pages. When the deliveries since lastID
+// span more, it keeps what it read in the backlog and returns none: handing
+// over the newest would move lastID past the older ones still unread. The next
+// read carries on from where this one stopped.
 func (p *DeliveryPoller) newDeliveries(ctx context.Context) ([]*gh.HookDelivery, error) {
+	cursor := p.backlogCursor
+	for pages := 1; ; pages++ {
+		page, err := p.readLogPage(ctx, cursor)
+		if err != nil {
+			// A failed read is retried from the same place, so what the
+			// backlog holds is kept.
+			return nil, err
+		}
+		if page.NotModified {
+			return nil, nil
+		}
+		complete := page.NextCursor == ""
+		for _, d := range page.Deliveries {
+			if d.GetID() <= p.lastID {
+				complete = true
+				break
+			}
+			p.backlog = append(p.backlog, d)
+		}
+		if complete {
+			break
+		}
+		cursor = page.NextCursor
+		p.backlogCursor = cursor
+		if pages == maxDeliveryLogPages {
+			p.logger.Warn("more deliveries arrived than one read of the GitHub App's delivery log follows; reading the rest before acting on any",
+				"app_name", p.appName, "app_id", p.appID, "deliveries_read", len(p.backlog), "after_log_id", p.lastID)
+			return nil, nil
+		}
+	}
+	fresh := p.backlog
+	p.backlog, p.backlogCursor = nil, ""
+	slices.SortFunc(fresh, func(a, b *gh.HookDelivery) int { return cmp.Compare(a.GetID(), b.GetID()) })
+	return fresh, nil
+}
+
+// readLogPage reads the page of the log at cursor, or the newest page when
+// cursor is empty. Only a read of the newest page passes the ETag, and every
+// refresh interval it skips it.
+func (p *DeliveryPoller) readLogPage(ctx context.Context, cursor string) (github.HookDeliveryPage, error) {
+	if cursor != "" {
+		return p.log.HookDeliveries(ctx, "", cursor)
+	}
 	etag := p.etag
 	if time.Since(p.lastRefresh) >= p.refresh {
 		etag = ""
 	}
 	page, err := p.log.HookDeliveries(ctx, etag, "")
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	if etag == "" {
 		p.lastRefresh = time.Now()
 	}
-	if page.NotModified {
-		return nil, nil
+	if !page.NotModified {
+		p.etag = page.ETag
 	}
-	p.etag = page.ETag
-	var fresh []*gh.HookDelivery
-	for pages := 1; ; pages++ {
-		reachedHandled := false
-		for _, d := range page.Deliveries {
-			if d.GetID() <= p.lastID {
-				reachedHandled = true
-				break
-			}
-			fresh = append(fresh, d)
-		}
-		if reachedHandled || page.NextCursor == "" {
-			break
-		}
-		if pages == maxDeliveryLogPages {
-			p.logger.Error("more deliveries arrived than the poller reads at once; acting on the newest and skipping the older ones",
-				"app_name", p.appName, "app_id", p.appID, "pages", pages, "after_log_id", p.lastID)
-			break
-		}
-		page, err = p.log.HookDeliveries(ctx, "", page.NextCursor)
-		if err != nil {
-			return nil, err
-		}
-	}
-	slices.SortFunc(fresh, func(a, b *gh.HookDelivery) int { return cmp.Compare(a.GetID(), b.GetID()) })
-	return fresh, nil
+	return page, nil
 }
 
-// handle fetches one delivery's payload and hands it to the handler, retrying
-// a failure up to maxPolledDeliveryAttempts times. The handler runs to
+// handle fetches one delivery's payload and hands it to the handler. A failure
+// retrying can fix is retried, with a growing wait, until it succeeds or the
+// server stops; one it cannot fix, such as a panic or a delivery with no
+// recorded payload, is logged and not tried again. The handler runs to
 // completion even once polling stops, as a webhook request in flight does when
-// the server shuts down.
+// the server shuts down, unless Stop's wait runs out first.
 func (p *DeliveryPoller) handle(ctx context.Context, d *gh.HookDelivery) {
 	attrs := []any{"app_name", p.appName, "app_id", p.appID,
 		"delivery_id", d.GetGUID(), "log_id", d.GetID(), "event", d.GetEvent(), "action", d.GetAction()}
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	case <-ctx.Done():
+		p.logger.Warn("not acting on a delivery from the GitHub App's delivery log because the server is shutting down",
+			attrs...)
+		return
+	}
 	p.logger.Debug("picked up a delivery from the GitHub App's delivery log",
 		append(attrs, "since_github_delivered", time.Since(d.GetDeliveredAt().Time))...)
-	delay := polledDeliveryRetryDelay
+	delay := p.retryDelay
 	for attempt := 1; ; attempt++ {
-		err := p.handleOnce(context.WithoutCancel(ctx), d)
+		permanent, err := p.handleOnce(p.handlerCtx, d)
 		if err == nil {
 			return
 		}
-		if attempt >= maxPolledDeliveryAttempts {
-			p.logger.Error("dropping a delivery from the GitHub App's delivery log after repeated failures",
-				append(attrs, "attempts", attempt, "error", err)...)
+		if permanent {
+			p.logPermanentFailure(attrs, err)
 			return
 		}
 		p.logger.Warn("failed to handle a delivery from the GitHub App's delivery log; retrying",
@@ -303,34 +356,57 @@ func (p *DeliveryPoller) handle(ctx context.Context, d *gh.HookDelivery) {
 				append(attrs, "attempts", attempt, "error", err)...)
 			return
 		}
-		delay *= 2
+		delay = min(delay*2, p.maxRetryDelay)
 	}
+}
+
+// logPermanentFailure logs a delivery that is not tried again. A contained
+// panic is logged with its stack and counted (AV-5).
+func (p *DeliveryPoller) logPermanentFailure(attrs []any, err error) {
+	var recovered *panicsafe.Error
+	if errors.As(err, &recovered) {
+		p.logger.Error("handling a delivery from the GitHub App's delivery log panicked; it is not tried again",
+			append(attrs, "panic", fmt.Sprint(recovered.Value), "stack", string(recovered.Stack))...)
+		metrics.RecordRecoveredPanic(p.handlerCtx, "polled_delivery")
+		return
+	}
+	p.logger.Error("not acting on a delivery from the GitHub App's delivery log: retrying cannot fix it",
+		append(attrs, "error", err)...)
 }
 
 // errNoRecordedRequest reports a delivery the log holds no request for.
 var errNoRecordedRequest = errors.New("delivery has no recorded event type or payload")
 
-func (p *DeliveryPoller) handleOnce(ctx context.Context, d *gh.HookDelivery) error {
+// handleOnce tries a delivery once. permanent reports a failure that retrying
+// cannot fix.
+func (p *DeliveryPoller) handleOnce(ctx context.Context, d *gh.HookDelivery) (permanent bool, err error) {
 	full, err := p.log.HookDelivery(ctx, d.GetID())
 	if err != nil {
-		return err
+		return false, err
 	}
 	event := full.GetRequest().GetHeader("X-GitHub-Event")
 	if event == "" {
 		event = d.GetEvent()
 	}
 	if event == "" || d.GetGUID() == "" || full.GetRequest().RawPayload == nil {
-		return errNoRecordedRequest
+		return true, errNoRecordedRequest
 	}
-	status := p.dispatch(ctx, polledDelivery{
-		appName:    p.appName,
-		appID:      p.appID,
-		deliveryID: d.GetGUID(),
-		event:      event,
-		payload:    []byte(*full.GetRequest().RawPayload),
+	var status int
+	recovered, _ := panicsafe.Catch(func() error {
+		status = p.dispatch(ctx, polledDelivery{
+			appName:    p.appName,
+			appID:      p.appID,
+			deliveryID: d.GetGUID(),
+			event:      event,
+			payload:    []byte(*full.GetRequest().RawPayload),
+		})
+		return nil
 	})
-	if status >= http.StatusInternalServerError {
-		return fmt.Errorf("webhook handler answered %d", status)
+	if recovered != nil {
+		return true, recovered
 	}
-	return nil
+	if status >= http.StatusInternalServerError {
+		return false, fmt.Errorf("webhook handler answered %d", status)
+	}
+	return false, nil
 }
