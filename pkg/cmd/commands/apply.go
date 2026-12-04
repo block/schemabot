@@ -1009,10 +1009,11 @@ func collapseDDL(ddl string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// logfmtEscape appends val to b, escaping backslashes, quotes, and control characters.
+// logfmtEscape appends val to b, escaping backslashes, quotes, line breaks and
+// tabs. Values carry server text, so every other rune a terminal acts on (ESC,
+// C1 runes, bidirectional overrides) is dropped rather than printed.
 func logfmtEscape(b []byte, val string) []byte {
-	for i := range len(val) {
-		c := val[i]
+	for _, c := range val {
 		switch c {
 		case '\\':
 			b = append(b, '\\', '\\')
@@ -1025,7 +1026,7 @@ func logfmtEscape(b []byte, val string) []byte {
 		case '\t':
 			b = append(b, '\\', 't')
 		default:
-			b = append(b, c)
+			b = append(b, ui.TerminalSafe(string(c))...)
 		}
 	}
 	return b
