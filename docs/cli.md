@@ -474,7 +474,8 @@ $ schemabot plan -s ./schema -e staging
 
 Staging
      ~ orders
-       ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
 
 📋 Plan: 1 table to alter
 ```
@@ -777,7 +778,8 @@ $ schemabot progress apply-example-73
   ── shop ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-       ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
        • Rows: 6,000,000 / 10,000,000 · ETA: 8m
        • ℹ️ Throttled: commit-latency 120ms >= 100ms · backing off while database writes commit slowly
 
@@ -899,7 +901,8 @@ $ schemabot progress apply-example-84
   ── commerce ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 72.50%
-       ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
        • Rows: 2,900,000 / 4,000,000 · ETA: 2m 45s
        • Shards: 4 (3 copying, 1 complete)
            ✓ -40: 1,000,000 rows
@@ -992,7 +995,8 @@ $ schemabot status apply-example-73
   ── shop ──
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
 ```
 
 ### Review a rollback before running it
@@ -1021,7 +1025,8 @@ Rollback Plan
 The following changes will be applied to rollback:
 
   orders (alter):
-    ALTER TABLE `orders` DROP INDEX `idx_status`;
+    ALTER TABLE `orders`
+        DROP INDEX `idx_status`;
 ⛔ Apply blocked: 1 unsafe change(s) detected
   1. orders: Index "idx_status" should be made invisible before dropping to ensure it's not needed
 
@@ -1045,7 +1050,8 @@ Rollback Plan
 The following changes will be applied to rollback:
 
   orders (alter):
-    ALTER TABLE `orders` DROP INDEX `idx_status`;
+    ALTER TABLE `orders`
+        DROP INDEX `idx_status`;
 
 🚨 Unsafe Changes (--allow-unsafe enabled)
 
@@ -1077,7 +1083,8 @@ Rollback Plan
 The following changes will be applied to rollback:
 
   orders (alter):
-    ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+    ALTER TABLE `orders`
+        ADD INDEX `idx_status`(`status`);
 
 Do you want to apply this rollback? Only 'yes' will be accepted: yes
 🔒 Lock acquired for shop (mysql)
@@ -1524,13 +1531,15 @@ specific state. The bar is 20 squares wide; filled squares represent percent com
 **Copying rows** — blue bar with percent, row counts, and ETA while the estimate still holds:
 ```
   orders: 🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 32% (71,436/221,193 rows) ETA 5m 30s
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Copying rows after estimate exceeded** — full-width activity indicator with no percentage:
 ```
   orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Finalizing copy
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
        • Rows copied: 145,000 so far
        • ℹ️ More rows than initially estimated, copying is still active and will continue
 ```
@@ -1538,7 +1547,8 @@ specific state. The bar is 20 squares wide; filled squares represent percent com
 **Catching up** — blue bar at 100% with the first-drain label:
 ```
   orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Catching up on accumulated changes...
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
        • Rows copied: 1,466,232
 ```
 
@@ -1546,64 +1556,74 @@ specific state. The bar is 20 squares wide; filled squares represent percent com
 (indeterminate "Checksumming to verify data..." before that):
 ```
   orders: 🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 🔍 Checksumming to verify data (21%)
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
        • Rows verified: 321,450 / 1,466,232
 ```
 
 **Post-checksum** — blue bar at 100% with the second-drain label:
 ```
   orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Data verified, applying final changes...
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
        • Rows copied: 1,466,232
 ```
 
 **Queued** (pending, not yet started) — empty bar:
 ```
   products: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ queued
-            ALTER TABLE `products` ADD COLUMN `weight` decimal(10,2)
+            ALTER TABLE `products`
+                ADD COLUMN `weight` decimal(10,2)
 ```
 
 **Starting** (running but no row data yet):
 ```
   users: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ starting...
-         ALTER TABLE `users` ADD COLUMN `phone` varchar(20)
+         ALTER TABLE `users`
+             ADD COLUMN `phone` varchar(20)
 ```
 
 **Waiting for cutover** — yellow bar at 100%:
 ```
   orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Cutting over** — blue bar at 100% with spinner (the engine is working again, so the
 bar returns to blue):
 ```
   orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 🔄 Cutting over...
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Complete** — green bar at 100%:
 ```
   orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Stopped** — orange bar at the progress when stop occurred:
 ```
   orders: 🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 32%
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Failed** — red bar at the progress when failure occurred:
 ```
   orders: 🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Cancelled** (sequential mode — earlier table failed, this one never ran):
 ```
   products: ⊘ Cancelled (not started)
-            ALTER TABLE `products` ADD COLUMN `weight` decimal(10,2)
+            ALTER TABLE `products`
+                ADD COLUMN `weight` decimal(10,2)
 ```
 
 #### Status line (above tables)

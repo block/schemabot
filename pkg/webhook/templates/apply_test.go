@@ -2971,7 +2971,7 @@ func TestRenderApplySummaryComment_Rollback(t *testing.T) {
 	assert.NotContains(t, completed, "Schema Change Applied")
 	assert.Contains(t, completed, "<details><summary>Apply details (1 table)</summary>")
 	assert.Contains(t, completed, "_Apply ID: `apply-123`_")
-	assert.Contains(t, completed, "ALTER TABLE `users` DROP INDEX `idx_email`")
+	assert.Contains(t, completed, "ALTER TABLE `users`\n    DROP INDEX `idx_email`")
 
 	plural := data
 	plural.Tables = append(plural.Tables,

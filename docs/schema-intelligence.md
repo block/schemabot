@@ -920,7 +920,8 @@ Output excerpt:
 
 ```text
 ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-  ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32);
+  ALTER TABLE `orders`
+      ADD COLUMN `discount_code` varchar(32);
 ```
 
 <details>
@@ -1015,7 +1016,8 @@ live view:
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1545,7 +1547,8 @@ change shows its diff:
   ── shop_001 ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (1 of 4 shards)
-       ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_created_at`(`created_at`);
        • Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.00% · 620 / 1,000 rows · ETA: 3m 15s
@@ -1671,7 +1674,8 @@ Output excerpt:
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -2035,7 +2039,8 @@ plan-example-42
        DROP TABLE `old_order_events`;
 
      ~ orders
-       ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32);
+       ALTER TABLE `orders`
+           ADD COLUMN `discount_code` varchar(32);
 
 ⚠️ Unsafe Changes Detected:
   1. old_orders: Dropping a table permanently deletes its data
@@ -2081,7 +2086,8 @@ schemabot apply -s ./schema -e staging --allow-unsafe --yield
 
 Staging
      ~ users
-       ALTER TABLE `users` DROP PRIMARY KEY;
+       ALTER TABLE `users`
+           DROP PRIMARY KEY;
 
 📋 Plan: 1 change refused
 
@@ -2113,7 +2119,8 @@ carries it gets no size line. A change the engine refuses carries
 
 ```text
      ~ orders
-       ALTER TABLE public.orders ADD COLUMN note text;
+       ALTER TABLE public.orders
+           ADD COLUMN note text;
        ℹ️ Changes the catalog only; no table rewrite.
 ```
 

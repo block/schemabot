@@ -53,7 +53,7 @@ func TestIndexBuildProgressReadsTheSameOnEverySurface(t *testing.T) {
 
 	assert.Contains(t, cli, "users: "+want+"\n")
 	assert.Contains(t, pr, "**`users`**: "+want+"\n")
-	assert.Regexp(t, `CREATE INDEX CONCURRENTLY idx_users_email ON users USING btree \(email\);?\n\s+• `+counters+"\n", cli,
+	assert.Regexp(t, `CREATE INDEX CONCURRENTLY idx_users_email\n\s+ON users USING btree \(email\);?\n\s+• `+counters+"\n", cli,
 		"CLI: the counters follow the statement as a detail line")
 	assert.Regexp(t, "```\n- "+counters+"\n", pr, "PR comment: the counters follow the statement as a detail line")
 	assert.Equal(t, 1, strings.Count(cli, counters), "CLI shows the counters once")

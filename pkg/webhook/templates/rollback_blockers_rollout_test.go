@@ -29,6 +29,6 @@ func TestPlanComment_RolloutNamesNoRollbackBlockers(t *testing.T) {
 
 	comment := RenderPlanComment(data)
 
-	assert.Contains(t, comment, "ALTER TABLE users ADD COLUMN email text")
+	assert.Contains(t, comment, "ALTER TABLE users\n    ADD COLUMN email text")
 	assert.NotContains(t, comment, "No rollback")
 }

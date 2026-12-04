@@ -167,7 +167,7 @@ func TestRenderShardedApplyComment_ShowsEachTablesDDLOnce(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, 1, strings.Count(out, "```sql"), "a uniform table's DDL renders once:\n%s", out)
-			assert.Contains(t, out, "**`mutes`**: ⏳ Queued\n\n```sql\nALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)",
+			assert.Contains(t, out, "**`mutes`**: ⏳ Queued\n\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at`(`created_at`)",
 				"the DDL follows the table's rollup line")
 		})
 	}
@@ -234,7 +234,7 @@ func TestRenderShardedApplyComment_DivergentGroupsByVariant(t *testing.T) {
 	assert.Contains(t, out, "**shards `-40`, `80-c0`**", "shards sharing the standard change are one group")
 	assert.Contains(t, out, "**shard `40-80`**", "the drifted shard is its own group")
 	assert.Equal(t, 2, strings.Count(out, "```sql"), "each distinct statement renders once:\n%s", out)
-	assert.Contains(t, out, "**shards `-40`, `80-c0`**\n```sql\nALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)",
+	assert.Contains(t, out, "**shards `-40`, `80-c0`**\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at`(`created_at`)",
 		"the standard statement is headed by the shards that run it")
 	assert.Contains(t, out, "**shard `40-80`**\n```sql\nALTER TABLE `mutes`\n    ADD INDEX `created_at`(`created_at`),\n    ADD COLUMN `reason` varchar(255);\n```",
 		"the drifted statement is headed by its shard")
@@ -300,7 +300,7 @@ func TestRenderShardedApplyComment_UniformMultiTableIsOneGroup(t *testing.T) {
 	assert.Equal(t, 2, strings.Count(withRollups, "```sql"), "one DDL block per table:\n%s", withRollups)
 	assert.Less(t, strings.Index(withRollups, "ADD INDEX `created_at`(`created_at`)"), strings.Index(withRollups, "**`blocks`**"),
 		"the mutes DDL renders under the mutes line, before the blocks line")
-	assert.Contains(t, withRollups, "**`blocks`**: ⏳ Queued\n\n```sql\nALTER TABLE `blocks` ADD INDEX", "the blocks DDL renders under its line")
+	assert.Contains(t, withRollups, "**`blocks`**: ⏳ Queued\n\n```sql\nALTER TABLE `blocks`\n    ADD INDEX", "the blocks DDL renders under its line")
 }
 
 // An apply spanning several keyspaces renders one section per keyspace in
@@ -1360,7 +1360,7 @@ func TestRenderShardedApplyComment_CopyingTableReadsLikeVitess(t *testing.T) {
 	})
 
 	bar := strings.Index(out, "**`mutes`**: 🟦")
-	ddl := strings.Index(out, "```sql\nALTER TABLE `mutes` ADD INDEX")
+	ddl := strings.Index(out, "```sql\nALTER TABLE `mutes`\n    ADD INDEX")
 	rows := strings.Index(out, "- Rows: 500 / 1,000")
 	shards := strings.Index(out, "- Shards:")
 	require.NotEqual(t, -1, bar, "the aggregated progress bar renders:\n%s", out)
@@ -1406,7 +1406,7 @@ func TestShardedDDLFormatterKeepsAnIndexReplacementInOneBlock(t *testing.T) {
 
 	blocks := formatter.format("events", statements)
 	require.Len(t, blocks, 1, "the build, drop and rename are one change: %q", blocks)
-	build := strings.Index(blocks[0], "events_uq_new ON public.events")
+	build := strings.Index(blocks[0], "events_uq_new\n    ON public.events")
 	drop := strings.Index(blocks[0], "DROP INDEX CONCURRENTLY public.events_uq")
 	rename := strings.Index(blocks[0], "RENAME TO events_uq")
 	require.NotEqual(t, -1, build, blocks[0])

@@ -282,7 +282,7 @@ func TestInlineCode(t *testing.T) {
 
 func TestDDLBlocksContainHostileIdentifier(t *testing.T) {
 	const hostileDDL = "CREATE TABLE \"x\n```\n# injected\" (id int)"
-	const expectedBlock = "````sql\nCREATE TABLE \"x\n```\n# injected\" (id int);\n````\n"
+	const expectedBlock = "````sql\nCREATE TABLE \"x\n```\n# injected\" (\n    id int\n);\n````\n"
 
 	t.Run("plan", func(t *testing.T) {
 		var out strings.Builder

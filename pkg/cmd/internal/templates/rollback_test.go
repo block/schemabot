@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Preview and progress retain the same SQL while leaving the supplied plan intact.
@@ -23,9 +24,18 @@ func TestRollbackAndProgressPreservePlanSQL(t *testing.T) {
 			plan := &apitypes.PlanResponse{Database: "shop", DatabaseType: databaseType, Environment: "staging", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{table}}}}
 			preview := captureStdout(t, func() { WriteRollbackPlan(plan, "apply-example-85") })
 			assert.Equal(t, raw, table.DDL)
-			assert.Contains(t, ansi.Strip(preview), raw)
 			progress := FormatTableProgress(TableProgress{TableName: "INT", ChangeType: "alter", DDL: raw, Dialect: schema.DialectForDatabaseType(databaseType), Status: state.Apply.Running})
-			assert.Contains(t, ansi.Strip(progress), raw)
+			if databaseType == "custom" {
+				assert.Contains(t, ansi.Strip(preview), raw)
+				assert.Contains(t, ansi.Strip(progress), raw)
+			} else {
+				// A known dialect lays the clause out beneath the table name,
+				// each surface at its own indent.
+				name, clause, found := strings.Cut(raw, " ADD COLUMN ")
+				require.True(t, found)
+				assert.Contains(t, ansi.Strip(preview), name+"\n        ADD COLUMN "+clause)
+				assert.Contains(t, ansi.Strip(progress), name+"\n           ADD COLUMN "+clause)
+			}
 			assert.Equal(t, raw, table.DDL)
 		})
 	}

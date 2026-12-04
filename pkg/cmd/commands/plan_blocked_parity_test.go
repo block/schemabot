@@ -142,7 +142,7 @@ func refusedFilePlan(withOther bool) *apitypes.PlanResponse {
 // only of such files is not "no changes".
 func TestCLIPlanListsARefusedSchemaFileUnderCannotApply(t *testing.T) {
 	mixed := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(true), false) }))
-	assert.Contains(t, mixed, "ALTER TABLE public.posts ADD COLUMN title text", mixed)
+	assert.Contains(t, mixed, "ALTER TABLE public.posts\n           ADD COLUMN title text", mixed)
 	assert.Contains(t, mixed, "⛔ Cannot apply: 1 change the engine refuses to execute\n  - accounts: "+refusedFileReason+"\n", mixed)
 	assert.Contains(t, mixed, "📋 Plan: 1 table to alter\n", mixed)
 	assert.NotContains(t, mixed, "DDL statement", "the refused file is not counted as a statement")
