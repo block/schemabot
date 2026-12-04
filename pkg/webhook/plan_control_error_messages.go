@@ -3,6 +3,7 @@ package webhook
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -96,6 +97,38 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 	return fmt.Sprintf("SchemaBot could not complete the %s command for apply `%s`. "+
 		"It may already be recorded, so check the progress comment for this apply before running the command again; "+
 		"the SchemaBot server logs have the cause.", command, applyID)
+}
+
+// nothingToControlMessage is the PR comment line for a stop or cancel refused
+// because the schema change has nothing left for it to act on, from the
+// refusal's error code and text. A finished schema change needs nothing more,
+// and the refusal says how it finished; a stopped one names the start that
+// resumes it.
+func nothingToControlMessage(code, refusal, applyID, environment string) (string, bool) {
+	switch code {
+	case apitypes.ErrCodeAlreadyFinished:
+		if refusal == "" {
+			return "", false
+		}
+		return capitalizeSentence(refusal), true
+	case apitypes.ErrCodeAlreadyStopped:
+		return fmt.Sprintf("Apply `%s` is already stopped. To resume it, comment `schemabot start %s -e %s`.", applyID, applyID, environment), true
+	default:
+		return "", false
+	}
+}
+
+// capitalizeSentence makes a server refusal, written as a clause, read as a
+// sentence of its own.
+func capitalizeSentence(clause string) string {
+	if clause == "" {
+		return clause
+	}
+	sentence := strings.ToUpper(clause[:1]) + clause[1:]
+	if !strings.HasSuffix(sentence, ".") {
+		sentence += "."
+	}
+	return sentence
 }
 
 // stopUnsupportedMessage is the PR comment line for a stop refused because

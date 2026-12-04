@@ -263,6 +263,36 @@ func TestRenderReleaseCommandAlreadyHandled(t *testing.T) {
 	})
 }
 
+// A handled cutover command offers a retry only while the schema change still
+// waits for its cutover, and the retry carries the deployment's tenant.
+func TestRenderCutoverCommandAlreadyHandled(t *testing.T) {
+	t.Run("request failed, still waiting for cutover, tenanted deployment", func(t *testing.T) {
+		rendered := RenderCutoverCommandAlreadyHandled(CutoverCommandAlreadyHandledData{
+			ApplyID:           "apply_abc123",
+			Environment:       "staging",
+			RequestedBy:       "alice",
+			Tenant:            "alpha",
+			ApplyState:        "waiting_for_cutover",
+			WaitingForCutover: true,
+		})
+		assert.Contains(t, rendered, "## Cutover Already Handled")
+		assert.Contains(t, rendered, "@alice")
+		assert.Contains(t, rendered, "comment `schemabot cutover apply_abc123 -e staging --tenant alpha`", "the retry carries the tenant flag the deployment requires")
+	})
+
+	t.Run("ran, schema change still running", func(t *testing.T) {
+		rendered := RenderCutoverCommandAlreadyHandled(CutoverCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			CutoverRan:  true,
+			ApplyState:  "cutting_over",
+		})
+		assert.Contains(t, rendered, "the cutover ran. The PR progress comment shows where the schema change is now.")
+		assert.NotContains(t, rendered, "schemabot cutover", "a cutover that ran needs no retry")
+		assert.NotContains(t, rendered, "Requested by")
+	})
+}
+
 func TestRenderCutoverCommandAccepted(t *testing.T) {
 	rendered := RenderCutoverCommandAccepted(CutoverCommandAcceptedData{
 		ApplyID:     "apply_abc123",
@@ -386,4 +416,37 @@ func TestRenderRevertCommandAccepted(t *testing.T) {
 	assert.Contains(t, rendered, "`staging`")
 	assert.Contains(t, rendered, "@alice")
 	assert.Contains(t, rendered, "SchemaBot will undo this schema change")
+}
+
+// A handled revert or skip-revert command offers a retry only while the
+// schema change is still in its revert window, and the retry carries the
+// deployment's tenant.
+func TestRenderRevertWindowCommandAlreadyHandled(t *testing.T) {
+	t.Run("revert did not take effect, still in the revert window, tenanted deployment", func(t *testing.T) {
+		rendered := RenderRevertCommandAlreadyHandled(RevertWindowCommandAlreadyHandledData{
+			ApplyID:        "apply_abc123",
+			Environment:    "staging",
+			RequestedBy:    "alice",
+			Tenant:         "alpha",
+			ApplyState:     "revert_window",
+			InRevertWindow: true,
+		})
+		assert.Contains(t, rendered, "## Revert Already Handled")
+		assert.Contains(t, rendered, "@alice")
+		assert.Contains(t, rendered, "comment `schemabot revert apply_abc123 -e staging --tenant alpha`", "the retry carries the tenant flag the deployment requires")
+	})
+
+	t.Run("skip-revert ran, schema change ended", func(t *testing.T) {
+		rendered := RenderSkipRevertCommandAlreadyHandled(RevertWindowCommandAlreadyHandledData{
+			ApplyID:     "apply_abc123",
+			Environment: "staging",
+			Ran:         true,
+			ApplyState:  "completed",
+			Terminal:    true,
+		})
+		assert.Contains(t, rendered, "## Skip-Revert Already Handled")
+		assert.Contains(t, rendered, "SchemaBot already handled this skip-revert command, and the skip-revert ran. The schema change is now `completed`; the PR progress comment shows how it ended.")
+		assert.NotContains(t, rendered, "schemabot skip-revert", "a skip-revert that ran needs no retry")
+		assert.NotContains(t, rendered, "Requested by")
+	})
 }

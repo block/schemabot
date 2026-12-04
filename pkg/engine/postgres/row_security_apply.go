@@ -21,43 +21,48 @@ import (
 )
 
 // A policy replacement is one reviewed operation and one transaction. Never
-// split its statements into ordinary independently committed DDL tasks.
-func planRowSecurityOperation(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredWithRowSecurity, tableOwner string) ([]engine.TableChange, error) {
+// split its statements into ordinary independently committed DDL tasks. The
+// advisories are what the diff observed on the live table and left alone.
+func planRowSecurityOperation(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredWithRowSecurity, tableOwner string) ([]engine.TableChange, []schemadiff.Advisory, error) {
 	// Equality is a catalog comparison, not execution authority. Avoid taking
 	// an exclusive target lock or requiring table ownership for unchanged files.
 	live, err := schemadiff.Introspect(ctx, pool, namespace, desired.Table())
 	if errors.Is(err, schemadiff.ErrTableNotFound) {
-		return planCreateWithRowSecurity(ctx, pool, namespace, desired, tableOwner)
+		changes, err := planCreateWithRowSecurity(ctx, pool, namespace, desired, tableOwner)
+		return changes, nil, err
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	wanted, err := schemadiff.IntrospectDesiredWithRowSecurity(ctx, pool, namespace, desired)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	// The diff observes what it declines to change, such as an invalid index
+	// no schema file declares, whether or not the file changes the table.
+	advisories := schemadiff.Advisories(live, wanted)
 	if _, err := schemadiff.DiffWithRowSecurity(namespace, live, wanted); err == nil {
-		return nil, nil
+		return nil, advisories, nil
 	} else if !errors.Is(err, schemadiff.ErrUnsupportedChange) {
-		return nil, err
+		return nil, nil, err
 	}
 	if mixed, err := tableDefinitionDiffers(namespace, live, wanted); err != nil {
-		return nil, err
+		return nil, nil, err
 	} else if mixed {
-		return nil, &mixedRowSecurityChangeError{table: desired.Table()}
+		return nil, nil, &mixedRowSecurityChangeError{table: desired.Table()}
 	}
 	// A delta still needs the executor's locked admission and fresh comparison.
 	preview, err := executor.PreviewRowSecurity(ctx, pool, namespace, desired, executor.Budget{
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 	})
 	if refusal, ok := unsupportedRowSecurityShape(namespace, live, err); ok {
-		return nil, refusal
+		return nil, nil, refusal
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(preview.Statements) == 0 {
-		return nil, nil
+		return nil, advisories, nil
 	}
 	reason := "Row security changes alter who can access rows, so review the complete policy and settings replacement"
 	if denied := newlyDeniedCommands(live.RowSecurity, wanted.RowSecurity); len(denied) > 0 {
@@ -67,7 +72,7 @@ func planRowSecurityOperation(ctx context.Context, pool *pgxpool.Pool, namespace
 		Table: desired.Table(), Operation: ddl.StatementAlterTable,
 		DDL:      strings.Join(preview.Statements, ";\n"),
 		IsUnsafe: true, UnsafeReason: reason,
-	}}, nil
+	}}, advisories, nil
 }
 
 // policyGrant is a command a row security policy can grant, with what a role
@@ -215,7 +220,6 @@ var rowSecurityShapePhrases = []struct {
 	shape  error
 	phrase string
 }{
-	{schemadiff.ErrUnrenderableDefault, "it has a column whose default draws from a sequence other than the one a serial column declares"},
 	{schemadiff.ErrMultipleOwnedSequences, "it has a column whose default uses more than one sequence the column owns"},
 	{schemadiff.ErrUnrenderablePartition, "it is a partition of a partitioned table"},
 	{schemadiff.ErrUnrenderableInheritance, "it uses table inheritance"},

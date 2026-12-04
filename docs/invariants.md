@@ -318,8 +318,9 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 
 Error text SchemaBot did not author (dial failures, DSN fragments, hostnames, engine output) is
 never rendered into PR or check markdown as it arrived. Before reaching either surface it has
-control and bidi-format characters stripped, connection details redacted, and its length clamped,
-and it is escaped so it cannot inject markup or break out of the structure holding it. A message
+control and bidi-format characters stripped, connection details and the row values it quotes
+redacted, and its length clamped, and it is escaped so it cannot inject markup or break out of
+the structure holding it. A message
 that sanitizes away to nothing is never published as an empty one: a Check Run summary falls back
 to a fixed line, since a Check Run has to carry some summary, while a comment simply omits the
 error block rather than rendering an empty quote.
@@ -331,7 +332,8 @@ makes it hold: the callers that pass an error through to a comment do not indivi
 be careful. The unredacted error goes to the server log next to the repo, PR, environment,
 database, and command, so nothing is lost for triage. Inbound webhook payloads are size-bounded
 before decode. *Enforced:* the comment and table-cell sanitizers and the error-detail
-escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, applied by the error renderers themselves
+escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, over the redaction they
+share (`RedactError` and `RedactRowValues` in `pkg/presentation/error_redaction.go`), applied by the error renderers themselves
 (`pkg/webhook/templates/errors.go`); the code fences sized past any backtick run in their
 content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
@@ -414,7 +416,7 @@ requires an authorized actor (AZ-4) and a verified identity (AZ-3), and reaching
 changes who is asking, never what they are allowed to do. *Enforced:* the shared `Execute*`
 service methods behind both surfaces (`pkg/api/plan_handlers.go`, `pkg/api/control_handlers.go`),
 called by the comment-command dispatcher (`pkg/webhook`) and by the HTTP routes the CLI uses; and
-`TestEveryPRCommandHasACLIEquivalent` (`pkg/cmd/command_parity_test.go`), which walks the
+`TestEveryPRCommandHasACLIEquivalent` (`pkg/cmd/cli/command_parity_test.go`), which walks the
 registered comment commands and requires each one to have a CLI command of the same name or a
 justified exemption naming the CLI capability that covers it. That test mechanizes the spelling
 half only: a CLI command whose behavior drifted from its comment counterpart still passes, so the
@@ -734,7 +736,8 @@ since it answers about a later moment than the one the write was authorized unde
 would report a refusal that never happened, or hide one that did. *Enforced:* `apply_id` ownership
 markers on `checks` rows, with the ownership read and the conditional write in one transaction
 under a row lock, and the three release paths (`CompleteForApply`,
-`MarkActionRequiredForApply`, `RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
+`MarkActionRequiredForApply` with its held-only form `MarkActionRequiredForHeldApply`,
+`RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
 interface (`pkg/storage/storage.go`, `pkg/storage/internal/sqlstore/checks.go`,
 `pkg/webhook/apply_check_records.go`); refusals are counted.
 
@@ -746,7 +749,9 @@ operator reconciles the target. Closing and reopening the PR does not wash this 
 *Enforced:* stale-check cleanup and the plan that settles the rows a database left under an old
 type or in an environment it no longer has, both of which block a row a started apply owns instead
 of clearing it (`cleanupStaleChecks` and `settleLeftBehindChecks` in `pkg/webhook/pull_request.go`,
-the latter called from `handlePlanCommand` and `handleMultiEnvPlan` in `pkg/webhook/plan.go`, and
+the latter called from `handlePlanCommand` and `handleMultiEnvPlan` in `pkg/webhook/plan.go`, which
+also runs the former for the commented environment on an environment-wide plan comment
+(`settleStaleChecksForEnvironmentPlan`), and
 `checkHasStartedApply` in `pkg/webhook/check_aggregate.go`), and the storage writes that mark a stale plan successful,
 or remove one in an environment the database no longer has, only while no apply owns the row
 (`MarkStalePlanSuccessful` and `DeleteStalePlanOnly` in `pkg/storage/internal/sqlstore/checks.go`);
@@ -802,8 +807,10 @@ retry would spend the GitHub requests the bound exists to cap.
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
-`pkg/webhook/pull_request.go`), and the durable delivery retry that re-runs a plan refused by the
-GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`).
+`pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
+GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), and the merge gate
+request that publishes a completed apply's outcome on every environment's aggregate of the PR that
+ran it, retried under the request's attempt budget (`pkg/webhook/merge_gate_originating.go`).
 A concurrent stale publication can leave an obsolete blocker without arming these retries;
 that case requires another fold ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -1416,9 +1423,11 @@ and a read path that builds progress from stored rows without writing them
 ### OW-9: An advisory lock is only exclusion where the session holds still
 
 Every guarantee SchemaBot has across instances that is not a lease predicate is one advisory
-lock: the storage bootstrap, the apply target lock behind OW-5, reaper election, and the pending
-drops cleanup lock behind RV-5. All four are session-scoped, so all four are exclusion only while
-a connection keeps reaching the same server session.
+lock: the storage bootstrap, the apply target lock behind OW-5, reaper election, the pending
+drops cleanup lock behind RV-5, and, on a PostgreSQL target, the table lock a drive holds on the
+table it changes, which is the only one two instances with separate storage share. All five are
+session-scoped, so all five are exclusion only while a connection keeps reaching the same server
+session.
 
 That is a property of the connection and not of the lock. It holds against a database, and
 against a pooler that gives a client its own session for the connection's lifetime. It does not
@@ -1444,7 +1453,9 @@ each believing it holds the lock. *Enforced:* the session affinity probe
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
 lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
-`pkg/pendingdrops/cleaner.go`).
+`pkg/pendingdrops/cleaner.go`); for the target table lock, pg-sprite's own proof on the lock's
+dedicated session, confirmed from the work pool before any DDL (`lockApplyTable` and
+`confirmApplyTableLock`, `pkg/engine/postgres/table_lock.go`).
 
 ### OW-10: Only drivers and elected reapers write to the target database
 
@@ -1492,9 +1503,20 @@ lock (`ClaimNext`, `RecordRetry` and `Settle`,
 `pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
 `pkg/tern/local_artifact_release_retry.go`).
 
+### OW-11: An apply records only a lock that is held when it is stored
+
+An apply that records a database lock records a lock row that is still held when the apply row
+commits, so a release never lands between reading the lock and recording it. A caller that names
+the lock row it holds gets its apply recorded under that row or not at all: when the named row is
+no longer the one held, the apply is refused and nothing is stored, rather than recorded under no
+lock or under another holder's. *Enforced:* `refuseNamedLockNotHeld` in `createStoredApply`
+(`pkg/api/plan_handlers.go`), and `pinRecordedLock` and `verifyExpectedLockIntent` in
+`pkg/storage/internal/sqlstore/applies.go`, which lock the recorded row inside the transaction that
+inserts the apply.
+
 ## Control operations (CO)
 
-Full doctrine: [grpc-control-edge-cases.md](grpc-control-edge-cases.md) and the Control
+Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
 Operations section of [AGENTS.md](../AGENTS.md).
 
 ### CO-1: Durable before acknowledged
@@ -1548,9 +1570,9 @@ which answers them through the drive tail's own terminal sweep
 the once-per-command recording of a command its caller can send more than once, which answers a
 re-send of a command that already settled instead of re-arming it (`RequestPendingCommand`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from the cutover intake in
-`pkg/tern/local_control.go` and from the release intake in `pkg/api/control_handlers.go`, where a
-release PR comment arrives named by its apply and comment (`prControlCommandID`,
-`pkg/webhook/control.go`)),
+`pkg/tern/local_control.go` and from the release, cutover, revert and skip-revert intakes in
+`pkg/api/control_handlers.go`, where a release, cutover, revert or skip-revert PR comment arrives
+named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1567,7 +1589,9 @@ drive resolves the request and records that outcome. And only settled outcomes a
 a remote state still in motion. *Enforced:* terminal-truth preflights on the control paths
 (`pkg/tern/local_control.go`, `pkg/tern/grpc_control_resend.go`); the drive's adoption of the
 engine's settled outcome onto the task rows before a pending command is consumed
-(`pkg/tern/local_control_reconcile.go`); the PlanetScale engine's reading of a deploy request
+(`pkg/tern/local_control_reconcile.go`); the drive's check that a failure an in-process engine
+refused a stop or cancel over is one it will not retry, so a retryable failure lets the command
+take effect instead (`resolveSettledOutcomeControl`, `pkg/tern/local_control.go`); the PlanetScale engine's reading of a deploy request
 still in motion, including an unconfirmed cancel, as running rather than settled
 (`deployStateToEngineState`, `pkg/engine/planetscale/planetscale.go`), and its typing of a
 cancel rejected over a deploy request that failed as a settled-outcome refusal
@@ -1637,7 +1661,7 @@ Data-plane RPCs identify work by the operation's `external_id`, while every user
 (logs, comments, checks, CLI, HTTP) uses the string `apply_identifier`. Sending the user-facing ID
 to a data plane is a routing bug, and the internal numeric row ID appears on no surface at all.
 *Enforced:* the remote apply ID invariant
-([grpc-control-edge-cases.md](grpc-control-edge-cases.md)); ID resolution at the API boundary
+([grpc-control-edge-cases.md](design/grpc-control-edge-cases.md)); ID resolution at the API boundary
 (`pkg/api/control_handlers.go`); and the local client's resolution of a control request's apply
 identifier within its own database and environment scope (`resolveControlApply` and
 `activeTaskForControlApply`, `pkg/tern/local_control.go`).
@@ -1932,6 +1956,19 @@ differently (`TestShardFailureReasonsReadTheSameOnEverySurface`,
 `TestWatchModel_ShardedApplyGroupsFailedShards` in `pkg/cmd/commands` pinning the watch view to the same
 callout.
 
+### UX-10: A plan's SQL is only what the apply runs
+
+The SQL a plan shows, in the CLI and the PR comment, holds only the statements the apply will run.
+What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
+fact an engine reports about running it, renders as text beneath the statement, never as a comment
+inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
+*Enforced:* the one derivation of a change's callouts (`ChangeCallouts`, built on
+`StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
+the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
+`pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
+callout through both surfaces and fails when one lands inside the SQL
+(`TestPlanSQLHoldsOnlyStatements` in `pkg/cmd/internal/templates`).
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned
@@ -2081,6 +2118,9 @@ An index drop runs `DROP INDEX CONCURRENTLY`, which holds no lock between its ch
 drop: the index is checked on the dropping session right before the drop, and an index another
 session renamed aside and replaced in that window is detected after the drop and refuses the
 apply (`indexDropForApply` and `executeIndexDrop` in `pkg/engine/postgres/index_drop.go`).
+The old index of a changed partitioned index takes the plain drop, the only one PostgreSQL has
+for it, and the check and the drop run under the table's lock
+(`executeReplacedPartitionedIndexDrop` in `pkg/engine/postgres/index_drop.go`).
 A constraint that takes over an index, and the drop of an index the plan built a replacement
 for, run only with the planner's record of that index, and the apply checks the live index
 against it before acting (`reviewedAdoptionForApply` and `indexReplacementForApply` in
@@ -2090,6 +2130,13 @@ each statement the confirmed plan ran to the engine's record of the objects it a
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
 (`memberWorkDifference` and `objectsChangedSinceReview` in `pkg/webhook/apply_member_work.go`,
 called from `executeApply` in `pkg/webhook/apply_execute.go`).
+An automatic apply whose plan differs from the plan the PR last showed for the same head, or
+whose earlier plans cannot be read, waits for manual confirmation against a comment that names
+what changed. A plan comment's post is recorded before it is made, so a post whose outcome was
+not recorded also waits for confirmation (`planThisPRShowedBefore` and
+`planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from
+`applyCommandCore` in `pkg/webhook/apply_handlers.go`; `publishPlans` in
+`pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the
@@ -2131,7 +2178,9 @@ shard's included (`pkg/cmd/commands/apply.go`, `pkg/cmd/commands/rollback.go`, o
 `rollback-confirm`, which blocks without `--allow-unsafe` on every unsafe change the lock-pinned
 rollback plan carries, a divergent shard's included, and sends `allow_unsafe` only when the flag
 is passed (`blockRollbackUnsafeWithoutOptIn` and `rollbackPlanUnsafeChanges` in
-`pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
+`pkg/webhook/rollback.go`), and never confirms a rollback plan created after its comment was
+written, so a delivery that runs late carries neither its confirmation nor its opt-in to a plan
+pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
 (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
 `LockStore.ClearPendingPlanID`). On the data plane, apply admission requires the opt-in for the
@@ -2160,12 +2209,17 @@ belongs to the target that will run the statement: a deployment that applies a p
 plan itself re-plans against its own live schema and judges the apply on that verdict, not the
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
-table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals in
+table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals and
+the blocked changes recorded for files a planner refuses as written in
 `pkg/engine/postgres/desired_file_refusal.go`, RLS admission refusals
 in `pkg/engine/postgres/row_security.go` and enum type refusals, the type privilege gate, and
-blocked label additions in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
-plan blocked, and the apply-time gates in `pkg/engine/postgres/row_security_apply.go` and
-`pkg/engine/postgres/enum_type_apply.go`); the whole-plan
+blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan creation or mark the
+plan blocked, the refusals of tables that cannot be created with a new enum type they use or the
+new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
+`pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
+`pkg/engine/postgres/new_table_references.go`, and the
+apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
+`pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission
 path (`pkg/api/plan_handlers.go`, `pkg/tern/local_client.go`), and for a shard dispatch attaching
 to an existing apply or creating one from a stored plan row its re-planned scope
@@ -2249,7 +2303,7 @@ feed a plan end it on any table they cannot read (`fetchCurrentSchema` in
 They also end it on a VSchema reported missing for a keyspace the target still has
 (`fetchKeyspaceVSchema` in `pkg/engine/planetscale/branch.go`). A table declared by two
 desired schema files fails planning on every engine through one rule
-(`ddl.TableDeclarations` in `pkg/ddl/table_declarations.go`, applied by `pkg/engine/spirit/spirit.go`,
+(`engine.TableDeclarations` in `pkg/engine/table_declarations.go`, applied by `pkg/engine/spirit/spirit.go`,
 `pkg/engine/planetscale/plan.go` and `refuseTableDeclaredTwice` in `pkg/engine/postgres/postgres.go`).
 A namespace the plan withholds, through `ignore_namespaces` or a targets entry's selection, is
 refused on a target diffed as one unit rather than read as deleted (`planWithEngine` in
@@ -2329,7 +2383,9 @@ when the request names a granted environment for work stored in another. And a n
 endpoint cannot ship without a test proving it denies unauthorized callers. *Enforced:* the tier
 classification (`pkg/auth/tiers.go`), with structural sweep tests over the route table
 (`pkg/api/service.go`): `pkg/api/route_authorization_sweep_test.go` for the database scope and
-`pkg/api/route_environment_scope_sweep_test.go` for the environment scope.
+`pkg/api/route_environment_scope_sweep_test.go` for the environment scope. Auth config is
+validated by `AuthConfig.Validate` (`pkg/api/config.go`) both when the config loads and in
+`buildAuthorizer` (`pkg/serve/serve.go`) for a config an embedder passes the server directly.
 
 ### AZ-3: Identity comes from a verified lane
 
@@ -2537,6 +2593,16 @@ before the drive, which hands the claim back with `ReturnUnstartedClaim`
 The start request records the override that admitted it in `startControlRequestMetadata`
 (`pkg/api/control_handlers.go`). `StoppedByFreeze` (`pkg/api/freeze_stopped_by.go`) names the freeze
 for the progress response and the pull request comments.
+
+### AZ-13: A webhook delivery is acted on only when its signature verifies
+
+Every webhook delivery is verified against a secret configured for the App or repository webhook
+that sent it, before any handler runs. A delivery with no secret to verify against is refused,
+never accepted unsigned: nothing else can prove it came from the code host. Skipping verification
+takes an explicit opt-in on the handler, for tests and local harnesses, and the server never sets
+it. *Enforced:* `authenticateWebhook` (`pkg/webhook/handler.go`), with the opt-in
+`WithInsecureSkipSignatureVerification` and the server's startup refusal of an empty secret in
+`pkg/serve/serve.go`; `TestUnsignedDeliveryWithoutSecret` (`pkg/webhook/unsigned_delivery_test.go`).
 
 ## Structural enforcement
 

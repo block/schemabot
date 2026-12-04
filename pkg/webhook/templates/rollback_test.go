@@ -1,9 +1,11 @@
 package templates
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -384,7 +386,7 @@ func TestRenderRollbackBlockedByLock(t *testing.T) {
 }
 
 func TestRenderRollbackNothingToDo(t *testing.T) {
-	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz")
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{})
 	assert.Contains(t, rendered, "## Nothing to Rollback")
 	assert.Contains(t, rendered, "`testapp`")
 	assert.Contains(t, rendered, "`staging`")
@@ -507,7 +509,7 @@ func TestRollbackTemplates_NoStrayWhitespace(t *testing.T) {
 		"Rejected":                  RenderRollbackRejected(RollbackRejectedData{ApplyID: "a", Database: "d", Environment: "e", Reason: "r"}),
 		"BlockedByLockPR":           RenderRollbackBlockedByLock("d", "e", "o", "r", 1, "", LockedDatabaseApply{}),
 		"BlockedByLockOwner":        RenderRollbackBlockedByLock("d", "e", "o", "", 0, "", LockedDatabaseApply{}),
-		"NothingToDo":               RenderRollbackNothingToDo("d", "e", "a"),
+		"NothingToDo":               RenderRollbackNothingToDo("d", "e", "a", "schemabot", RollbackKeptData{}),
 		"LockNotOwned":              RenderRollbackLockNotOwned("d", "e", "o"),
 		"AlreadyRolledBack":         RenderRollbackAlreadyRolledBack("d", "e"),
 		"AlreadyRolledBackLockHeld": RenderRollbackAlreadyRolledBackLockHeld("d", "e", "o", ""),
@@ -628,4 +630,155 @@ func TestRenderRollbackOfRolloutUnsupported(t *testing.T) {
 		withTenant.Tenant = "payments"
 		assert.Contains(t, RenderRollbackOfRolloutUnsupported(withTenant), "```\nschemabot apply -e production -d payments --tenant payments\n```\n")
 	})
+}
+
+// A rollback of an apply that only added enum labels has nothing to undo, but
+// the labels stay. The reply names them instead of saying the schema matches
+// its state before the apply.
+func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'", Label: "'meh'"},
+			{Namespace: "app", Name: "status", DDL: "CREATE TYPE app.status AS ENUM ('new')"},
+		},
+		PlanID: "plan_source",
+	})
+	assert.Equal(t, "## Nothing Else to Roll Back\n\n"+
+		"**Database**: `testapp` | **Environment**: `staging`\n\n"+
+		"⚠️ **Rolling back `apply-xyz` does not undo:**\n\n"+
+		"- the label `'meh'` on `app.mood`: PostgreSQL can't remove an enum label\n"+
+		"- the type `app.status`: rollback reverses only table changes\n\n"+
+		"Nothing else to roll back: every table the apply changed already matches its state before the apply.", rendered)
+	assert.NotContains(t, rendered, "already matches the state before apply")
+}
+
+// A rollback plan that reverses a table change also names the type changes
+// of the same apply that it leaves in place, beneath the statements it runs,
+// as text rather than SQL, so the only SQL the comment shows is what the
+// rollback runs.
+func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
+	data := sampleRollbackPlanUnsafeData()
+	data.RollbackKeeps = RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{{Namespace: "app", Name: "mood", DDL: "CREATE TYPE app.mood AS ENUM ('sad', 'ok')"}},
+		PlanID:  "plan_source",
+	}
+	rendered := RenderRollbackPlanComment(data)
+	keeps := "⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**\n\n" +
+		"- the type `app.mood`: rollback reverses only table changes\n"
+	require.Contains(t, rendered, keeps)
+	assert.NotContains(t, rendered, "CREATE TYPE", "a kept change is named, not shown as SQL")
+	assert.Less(t, strings.Index(rendered, "DROP TABLE `audit_log`"), strings.Index(rendered, keeps),
+		"the kept changes follow the statements the rollback runs")
+	assert.NotContains(t, RenderRollbackPlanComment(sampleRollbackPlanUnsafeData()), "does not undo",
+		"a rollback that keeps nothing says nothing about it")
+}
+
+// A rollback rejected for a statement the engine refuses does not run, so it
+// does not list what it would leave in place. Its fix is a PR that undoes the
+// apply, and no PR can remove an enum label, so it names the label the apply
+// added, after the fix. A type the apply created is not named: whether that
+// PR removes it depends on what it changes.
+func TestRenderBlockedChangesRollbackRejectedNamesTheLabelNoPRRemoves(t *testing.T) {
+	rendered := PreviewCommentRollbackBlockedRejectedKeptLabel()
+	label := "\n⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.\n"
+	require.Contains(t, rendered, label)
+	assert.True(t, strings.HasSuffix(rendered, label), "the label follows the fix")
+	assert.NotContains(t, rendered, "does not undo", "a rollback that does not run lists nothing it leaves in place")
+	assert.NotContains(t, rendered, "ticket_state")
+
+	data := sampleRollbackPlanUnsafeData()
+	data.BlockedChanges = previewBlockedChanges(previewBlockedChange("audit_log", "refused"))
+	data.RollbackKeeps = RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", Label: "'meh'"},
+			{Namespace: "app", Name: "mood", Label: "'happy'"},
+		},
+		LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}},
+	}
+	rejected := RenderBlockedChangesRollbackRejected(data)
+	assert.Contains(t, rejected, "\n⚠️ A PR that undoes this apply can't drop these labels from their existing types, since PostgreSQL can't remove an enum label:\n\n"+
+		"- the label `'meh'` on `app.mood`\n"+
+		"- the label `'happy'` on `app.mood`\n")
+	assert.NotContains(t, rejected, "testapp.orders", "a rollback that does not run names no tables it leaves alone")
+	assert.NotContains(t, RenderBlockedChangesApplyRejected(data), "can't remove",
+		"an apply rejection is not a rollback and names no labels")
+	assert.NotContains(t, PreviewCommentRollbackBlockedRejected(), "can't remove", "an apply that added no label names none")
+}
+
+// A kept type name and label come from the PR's schema files, so a backtick
+// run or a line break in either cannot close its code span or start a block
+// of its own.
+func TestRenderRollbackKeepsQuotesSchemaAuthoredNames(t *testing.T) {
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mo`od\n```\n**bold**", Label: "E'ok\\n```'"},
+		},
+		PlanID: "plan_source",
+	})
+	assert.Contains(t, rendered, "- the label ```` E'ok\\n```' ```` on ```` app.mo`od ``` **bold** ````: PostgreSQL can't remove an enum label\n")
+	assert.NotContains(t, rendered, "\n```\n")
+}
+
+// A list of kept changes longer than the comment names one by one counts the
+// rest and names the stored plan the rolled-back apply ran, which holds every
+// change.
+func TestRenderRollbackKeepsCountsTheRestAndPointsAtTheSourcePlan(t *testing.T) {
+	var changes []*apitypes.RollbackKeptChange
+	for i := range maxRollbackKeptListed + 3 {
+		changes = append(changes, &apitypes.RollbackKeptChange{Namespace: "app", Name: "mood", Label: fmt.Sprintf("'label_%02d'", i)})
+	}
+	rendered := RenderRollbackNothingToDo("testapp", "staging", "apply-xyz", "schemabot", RollbackKeptData{Changes: changes, PlanID: "plan_source"})
+	assert.Equal(t, maxRollbackKeptListed, strings.Count(rendered, "- the label "))
+	assert.Contains(t, rendered, "- and 3 more, listed in the plan the apply ran: `schemabot list-plans -e staging plan_source`\n")
+}
+
+func TestRenderRollbackBlockedMergedPR(t *testing.T) {
+	tests := []struct {
+		name       string
+		lock       RollbackLockHint
+		tenant     string
+		wantUnlock string
+		wantIntro  string
+	}{
+		{name: "no lock hint", lock: RollbackLockHintNone},
+		{
+			name:       "lock held by this PR",
+			lock:       RollbackLockHintHeld,
+			wantUnlock: "`schemabot unlock` on this PR",
+			wantIntro:  "This PR still holds the lock on `orders`, which blocks applies from the new PR. Release it first by commenting `schemabot unlock` on this PR.",
+		},
+		{
+			name:       "lock lookup failed",
+			lock:       RollbackLockHintUnknown,
+			wantUnlock: "`schemabot unlock` on this PR",
+			wantIntro:  "The lock on `orders` could not be checked. If this PR still holds it, release it before applying from the new PR by commenting `schemabot unlock` on this PR.",
+		},
+		{
+			name:       "tenant flag",
+			lock:       RollbackLockHintHeld,
+			tenant:     "tenant-a",
+			wantUnlock: "`schemabot unlock --tenant tenant-a` on this PR",
+			wantIntro:  "This PR still holds the lock on `orders`",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered := RenderRollbackBlockedMergedPR("staging", "octocat", "orders", tc.tenant, tc.lock)
+
+			assert.Contains(t, rendered, "## "+glyph.Refused+" Rollback Blocked: PR Is Merged — Staging")
+			assert.Contains(t, rendered, "@octocat")
+			assert.Contains(t, rendered, "so its schema changes are now on the default branch")
+			assert.Contains(t, rendered, "open a new PR that reverts it in the schema files, then apply from there")
+			if tc.wantUnlock == "" {
+				assert.NotContains(t, rendered, "unlock")
+				assert.NotContains(t, rendered, "lock on")
+			} else {
+				assert.Contains(t, rendered, tc.wantUnlock)
+				assert.Contains(t, rendered, tc.wantIntro)
+			}
+			for line := range strings.SplitSeq(rendered, "\n") {
+				assert.False(t, strings.HasPrefix(strings.ToLower(line), "schemabot"), "a comment line starting with the bot name is read as a command: %q", line)
+			}
+		})
+	}
 }

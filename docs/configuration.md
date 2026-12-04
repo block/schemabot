@@ -45,7 +45,14 @@
 
 For guided local setup, start with [the initialization wizard](init.md).
 
-SchemaBot loads config from the `SCHEMABOT_CONFIG_FILE` environment variable.
+SchemaBot loads its config from one of two environment variables. Set exactly one; with both, the server refuses to start.
+
+| Variable | Holds | Use it when |
+|---|---|---|
+| `SCHEMABOT_CONFIG_FILE` | The path of a YAML file | You can mount or ship a file: a VM, Docker with a volume, Kubernetes with a ConfigMap |
+| `SCHEMABOT_CONFIG` | The YAML itself | The host sets environment variables but can't mount a file, such as AWS ECS Express Mode, Fly.io or Cloud Run |
+
+Either way the config goes through the same strict parse and validation. Keep secrets out of it: use `env:`, `file:` or `secretsmanager:` references, so the config can be stored and shown without exposing credentials. On AWS ECS, store the YAML in a Secrets Manager secret and inject it into `SCHEMABOT_CONFIG` with the container's `secrets` setting: the task definition then holds only the secret's ARN, which keeps it well under ECS's 64 KiB task definition limit. Values are read once at startup, so restart the service after changing the config.
 
 ## Local Mode
 
@@ -170,6 +177,42 @@ databases:
 host: orders.cluster-abc.us-west-2.rds.amazonaws.com
 dbname: orders
 ```
+
+### Rotating target credentials
+
+How SchemaBot picks up a rotated password depends on where the target is
+configured:
+
+- **A `databases` environment** (the `dsn` and `dsn_from` examples above)
+  resolves its DSN once, when SchemaBot first connects to it, and keeps that
+  connection. Restart the server after rotating its credentials.
+- **A [`target_resolver` target](#postgresql-dsn_from-targets) with
+  `dsn_from`** picks up rotated credentials on its own. SchemaBot assembles
+  the DSN on every request and replaces the cached connection when the DSN
+  changes.
+- **A `target_resolver` target with `dsn`** keeps the credentials it started
+  with. Restart the server after rotating them.
+
+On a `target_resolver` server, two more checks help with a rotation:
+
+- **At startup**, SchemaBot checks every MySQL and PostgreSQL target it can
+  list. It connects with the target's credentials, runs `SELECT 1`, and logs
+  and counts each failure (`schemabot.target.probe.total`), so a rotated
+  password or a revoked login shows up at deploy time rather than at the next
+  schema change. A passing check proves only that the credentials log in, not
+  that they hold the grants a plan or apply needs.
+- **When the database rejects the credentials** during a read (pulling a
+  schema, planning, or diffing), SchemaBot resolves the target again and
+  retries the read once on a fresh connection. If the target cannot be resolved
+  again, or the retry is rejected too, it stops retrying reads on that target
+  for 30 seconds. The pause only skips the retry: every request still
+  assembles the `dsn_from` DSN first, so a corrected secret takes effect on the
+  next request, even before the 30 seconds are up. Applies, resumes, and
+  control commands are never retried: a credential failure there is returned
+  as is, so rerun the command once the credentials are fixed.
+
+[Target credential self-heal](design/target-credential-self-heal.md) records
+the design.
 
 ### Per-target schema overrides
 
@@ -1278,12 +1321,15 @@ environments a pull request's configs cover. A plan that needs a refused read
 fails closed: the pull request's SchemaBot check does not pass until a plan
 succeeds after the reset. When a refused read stops SchemaBot from finding a
 pull request's configs, or from running an `apply` command, SchemaBot retries
-it when the quota resets, and for three hours after the event arrived that wait
-does not use up its retry attempts. After those three hours each refusal uses
-one of the event's five attempts, so an event the quota keeps refusing at every
-hourly reset stops being retried about eight hours after it arrived, and its
-check stays failing until the next push or check re-run. A read refused while one database is being
-planned still fails that plan until the next push or check re-run.
+it when the quota resets, plus up to one minute picked at random, so the events
+the reserve refused until the same reset do not all run again in the same
+second and spend the new quota down to the reserve. For three hours after the
+event arrived that wait does not use up its retry attempts. After those three
+hours each refusal uses one of the event's five attempts, so an event the quota
+keeps refusing at every hourly reset stops being retried about eight hours
+after it arrived, and its check stays failing until the next push or check
+re-run. A read refused while one database is being planned still fails that
+plan until the next push or check re-run.
 
 GitHub's own primary rate limit is handled the same way, whether or not
 `quota-reserve` is set. When GitHub refuses a request because the
@@ -1982,7 +2028,12 @@ The server fails startup validation when
 `concurrent_index_max_duration` is a Go duration string and defaults to `24h`.
 It is the build's server-side `statement_timeout`, and the engine's own
 deadline for the recovery of an abandoned leftover that a build runs before
-building. The server refuses zero, negative, and invalid durations at config
+building. A concurrent build on a table that runs past it is refused, not
+retried, since a retry would run past the same bound. SchemaBot tries to drop
+the invalid index the build left, and the refusal says whether it did; the
+operator raises the bound and applies again. A partitioned table's build that
+finished some partitions is the exception: it is retried, and the retry
+resumes from the partitions already built. The server refuses zero, negative, and invalid durations at config
 load, durations below one millisecond (the resolution of `statement_timeout`;
 a shorter value would round to zero on the server and switch the timer off),
 and durations above the largest `statement_timeout` PostgreSQL itself accepts
@@ -2587,7 +2638,24 @@ By default (`auth.type: none` or unset) the SchemaBot API is unauthenticated —
 - **Read tier** — visibility: `status`, `progress`, `logs`, `locks` (list), history, database discovery, and `pull` (read a live schema).
 - **Write tier** — anything that stages or makes a change: `plan`, `apply`, controls (`stop`/`start`/`cutover`/`revert`/`skip-revert`/`rollback`), `unlock`, and settings mutation. `plan` is a write because it stages a change against a database.
 
-Any unclassified `/api` route is treated as write (fail-closed). For the hosted server, `/webhook` and health endpoints are exempt — webhooks authenticate themselves via HMAC. The internal local host instead requires its private credential on every route, including probes; see [AZ-6](invariants.md#az-6-local-hosting-preserves-its-boundaries). Prometheus metrics are served on a dedicated listener (see [Metrics](#metrics)), not on the API port. Two authenticators are available.
+Any unclassified `/api` route is treated as write (fail-closed). For the hosted server, `/webhook` and health endpoints are exempt — webhooks authenticate themselves via HMAC. The internal local host instead requires its private credential on every route, including probes; see [AZ-6](invariants.md#az-6-local-hosting-preserves-its-boundaries). Prometheus metrics are served on a dedicated listener (see [Metrics](#metrics)), not on the API port. Three authenticators are available.
+
+### Named API tokens
+
+The server accepts a fixed set of named bearer tokens. Each caller sends `Authorization: Bearer <token>` and acts as `token:<name>`.
+
+```yaml
+auth:
+  type: token
+  tokens:
+    - name: laptop                                       # required, unique
+      token: secretsmanager:schemabot/api-tokens#laptop  # required: env:, file:, secretsmanager:, or a literal
+      access: write                                      # optional: read (default) or write
+    - name: dashboard
+      token: env:SCHEMABOT_DASHBOARD_TOKEN
+```
+
+A token configured `access: write` clears both tiers. Every other token is read-only: it clears the read tier and gets `403` on a write. A missing or unknown token gets `401`. Startup fails when an `access` value is not `read` or `write`, when a reference does not resolve or resolves to an empty value, when a value is shorter than 32 characters or contains whitespace, or when two names share a value.
 
 ### OIDC (Bearer tokens)
 

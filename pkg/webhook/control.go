@@ -316,6 +316,11 @@ func (h *Handler) answerControlExecuteError(repo string, pr int, installationID 
 		}
 		return true, wrapped
 	}
+	refusal, _ := api.AuthoredControlFailureMessage(err)
+	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment); ok {
+		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, message)
+		return false, nil
+	}
 	if api.IsTerminalControlError(err) {
 		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
 			controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))
@@ -657,13 +662,44 @@ func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
+	// A command that already ran is answered with how that run ended, which
+	// may be a cutover that failed. Its own reply says so; the refusal comment
+	// would quote the failure, whose text is internal.
 	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cutover,
 		h.service.ExecuteCutover,
-		func(r *apitypes.ControlResponse) bool { return r.Accepted },
+		func(r *apitypes.ControlResponse) bool {
+			return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
+		},
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
 	resp := outcome.resp
 	if resp == nil {
 		return outcome.retry, outcome.err
+	}
+	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		h.logger.Info("cutover PR command already ran; answering with its outcome instead of running the cutover again",
+			"repo", repo,
+			"pr", pr,
+			"apply_id", result.ApplyID,
+			"environment", result.Environment,
+			"requested_by", requestedBy,
+			"comment_id", result.CommentID,
+			"cutover_ran", resp.Accepted,
+			"apply_state", outcome.apply.State,
+			"error_message", resp.ErrorMessage)
+		// The apply as loaded for this command says whether cutover still
+		// applies, so the reply offers a retry only when one would be admitted.
+		applyState := state.NormalizeState(outcome.apply.State)
+		h.postComment(repo, pr, installationID, templates.RenderCutoverCommandAlreadyHandled(templates.CutoverCommandAlreadyHandledData{
+			ApplyID:           result.ApplyID,
+			Environment:       result.Environment,
+			RequestedBy:       requestedBy,
+			Tenant:            h.deploymentTenant(),
+			CutoverRan:        resp.Accepted,
+			ApplyState:        applyState,
+			Terminal:          state.IsTerminalApplyState(applyState),
+			WaitingForCutover: state.IsState(applyState, state.Apply.WaitingForCutover),
+		}))
+		return false, nil
 	}
 
 	h.logger.Info("cutover PR command accepted",
@@ -694,13 +730,21 @@ func (h *Handler) skipRevertCommandCore(parent context.Context, repo string, pr 
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
+	// A command that already ran is answered with how that run ended, which
+	// may be a skip-revert that did not take effect. Its own reply says so; the
+	// refusal comment would quote the failure, whose text is internal.
 	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.SkipRevert,
 		h.service.ExecuteSkipRevert,
-		func(r *apitypes.ControlResponse) bool { return r.Accepted },
+		acceptedOrAlreadyHandled,
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
 	resp := outcome.resp
 	if resp == nil {
 		return outcome.retry, outcome.err
+	}
+	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.SkipRevert, outcome.apply, resp,
+			templates.RenderSkipRevertCommandAlreadyHandled)
+		return false, nil
 	}
 
 	h.logger.Info("skip-revert PR command accepted",
@@ -729,13 +773,20 @@ func (h *Handler) revertCommandCore(parent context.Context, repo string, pr int,
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
+	// A command that already ran is answered with how that run ended, as
+	// skipRevertCommandCore describes.
 	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Revert,
 		h.service.ExecuteRevert,
-		func(r *apitypes.ControlResponse) bool { return r.Accepted },
+		acceptedOrAlreadyHandled,
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
 	resp := outcome.resp
 	if resp == nil {
 		return outcome.retry, outcome.err
+	}
+	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.Revert, outcome.apply, resp,
+			templates.RenderRevertCommandAlreadyHandled)
+		return false, nil
 	}
 
 	h.logger.Info("revert PR command accepted",
@@ -750,6 +801,41 @@ func (h *Handler) revertCommandCore(parent context.Context, repo string, pr int,
 		RequestedBy: requestedBy,
 	}))
 	return false, nil
+}
+
+// acceptedOrAlreadyHandled reports whether a control response is answered as
+// the command's own reply rather than as a refusal: the control was accepted,
+// or the command already ran and its reply says how that run ended.
+func acceptedOrAlreadyHandled(r *apitypes.ControlResponse) bool {
+	return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
+}
+
+// postRevertWindowCommandAlreadyHandled answers a revert or skip-revert command
+// that already ran with how that run ended. The apply as loaded for this
+// command says whether its revert window is still open, so the reply offers a
+// retry only when one would be admitted.
+func (h *Handler) postRevertWindowCommandAlreadyHandled(repo string, pr int, installationID int64, requestedBy string, result CommandResult, command string, apply *storage.Apply, resp *apitypes.ControlResponse, render func(templates.RevertWindowCommandAlreadyHandledData) string) {
+	h.logger.Info(command+" PR command already ran; answering with its outcome instead of sending it again",
+		"repo", repo,
+		"pr", pr,
+		"apply_id", result.ApplyID,
+		"environment", result.Environment,
+		"requested_by", requestedBy,
+		"comment_id", result.CommentID,
+		"ran", resp.Accepted,
+		"apply_state", apply.State,
+		"error_message", resp.ErrorMessage)
+	applyState := state.NormalizeState(apply.State)
+	h.postComment(repo, pr, installationID, render(templates.RevertWindowCommandAlreadyHandledData{
+		ApplyID:        result.ApplyID,
+		Environment:    result.Environment,
+		RequestedBy:    requestedBy,
+		Tenant:         h.deploymentTenant(),
+		Ran:            resp.Accepted,
+		ApplyState:     applyState,
+		Terminal:       state.IsTerminalApplyState(applyState),
+		InRevertWindow: state.IsState(applyState, state.Apply.RevertWindow),
+	}))
 }
 
 // reportQueuedStartWithdrawn tells an apply's PR that a stop withdrew the start

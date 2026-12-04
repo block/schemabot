@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -17,13 +16,13 @@ import (
 )
 
 // A schema file whose own statement the server rejects while the planner
-// builds the table on its scratch schema is a plan refusal, not an internal
-// error: the file is what needs fixing, and planning it again gets the same
-// answer. The refusal names the file, the server's reason, and the statement,
-// so the author knows which line to change. Two such files are a second
+// builds the table on its scratch schema blocks that table, and is not an
+// internal error: the file is what needs fixing, and planning it again gets
+// the same answer. The blocked change names the file, the statement, and the
+// server's reason, so the author knows which line to change. Two such files are a second
 // index declared under a name the file already uses, and a btree index left
 // on a column retyped to point, which has no btree operator class.
-func TestEnginePlanRefusesAStatementTheServerRejects(t *testing.T) {
+func TestEnginePlanBlocksATableWhoseStatementTheServerRejects(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "plan_desired_statement_rejected_test")
 	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.groups (id bigint PRIMARY KEY, area text NOT NULL);
 		CREATE INDEX groups_area_idx ON public.groups (area)`)
@@ -41,6 +40,11 @@ CREATE INDEX groups_area_idx ON groups (area);`,
 			reason:    `relation "groups_area_idx" already exists (SQLSTATE 42P07)`,
 			statement: "CREATE INDEX groups_area_idx",
 		},
+		"a default that calls a function that does not exist": {
+			file:      `CREATE TABLE groups (id bigint PRIMARY KEY, area text NOT NULL DEFAULT nosuch161());`,
+			reason:    `function nosuch161() does not exist (SQLSTATE 42883). No function matches the given name and argument types.`,
+			statement: "CREATE TABLE groups",
+		},
 		"a btree index on a column retyped to point": {
 			file: `CREATE TABLE groups (id bigint PRIMARY KEY, area point NOT NULL);
 CREATE INDEX groups_area_idx ON groups (area);`,
@@ -55,19 +59,22 @@ CREATE INDEX groups_area_idx ON groups (area);`,
 				Credentials: &engine.Credentials{DSN: dsn},
 			}
 
-			_, err := New().Plan(t.Context(), req)
-			require.Error(t, err)
-			assert.True(t, engine.IsPlanRefused(err), "a rejected statement of the file is a plan refusal: %v", err)
-			assert.ErrorIs(t, err, schemadiff.ErrDesiredStatementRejected)
-			assert.Contains(t, err.Error(), `plan PostgreSQL schema in "public"/"groups.sql"`)
-			assert.Contains(t, err.Error(), tc.reason)
-			assert.Contains(t, err.Error(), tc.statement)
-			refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
-			require.True(t, ok)
-			text, authored := refusal.AuthoredText()
-			assert.True(t, authored, "a rejection the server raised keeps the planner's own text")
-			assert.Contains(t, text, tc.reason)
-			assert.NotContains(t, text, "event trigger", "a rejection the server raised is never blamed on database code")
+			result, err := New().Plan(t.Context(), req)
+			require.NoError(t, err, "a rejected statement of the file blocks its table, not the plan")
+			require.Len(t, result.Changes, 1)
+			require.Len(t, result.Changes[0].TableChanges, 1, "the rejected statement is one blocked change on its file's table")
+			change := result.Changes[0].TableChanges[0]
+			assert.Equal(t, "groups", change.Table)
+			assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
+			assert.Empty(t, change.DDL)
+			reason := change.ModeReason
+			assert.True(t, strings.HasPrefix(reason, "public/groups.sql, at "+tc.statement),
+				"the reason names the file and the statement, so the author knows which line to change: %s", reason)
+			assert.Contains(t, reason, ": PostgreSQL rejects this statement: "+tc.reason)
+			assert.NotContains(t, reason, "pgsprite_scratch_", "the statement reads as the file declares it, not as it ran on the scratch schema")
+			assert.NotContains(t, reason, "plan PostgreSQL schema in")
+			assert.NotContains(t, reason, "the server rejected a statement of the desired file")
+			assert.NotContains(t, reason, "event trigger", "a rejection the server raised is never blamed on database code")
 		})
 	}
 }

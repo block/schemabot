@@ -1,6 +1,8 @@
 package templates
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -8,7 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/state"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -198,4 +202,139 @@ func TestWriteNamespaceChangesCollapsesFinalizedKeyspacesWithTheSameDDL(t *testi
 
 	listed := ansi.Strip(captureStdout(t, func() { WriteNamespaceChanges(finalizeOnly, false, "payments", schema.DialectMySQL) }))
 	assert.Equal(t, 6, strings.Count(listed, "~ Finalized by the engine once every shard's DDL has landed"), "%s", listed)
+}
+
+// A PostgreSQL set of new objects is one change stored under its first table,
+// and the summary names each type and each table it creates.
+func TestDDLSummaryParts_CountsEachObjectOfANewObjectSet(t *testing.T) {
+	changes := []DDLChange{
+		{ChangeType: "CREATE", Namespace: "public", TableName: "orders", DDL: "CREATE TYPE order_status AS ENUM ('new'); " +
+			"CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); " +
+			"CREATE TABLE refunds (id bigint, status order_status)"},
+		{ChangeType: "CREATE", Namespace: "public", TableName: "notes", DDL: "CREATE TABLE notes (id bigint)"},
+	}
+	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes))
+}
+
+// A PostgreSQL set of new objects, stored as one create under its first
+// table, counts each type and each table it creates on both surfaces (UX-6):
+// the CLI reads the set from the change record, and the PR comment from the
+// statement it shows.
+func TestPlanSummarySurfacesCountASetOfNewObjects(t *testing.T) {
+	const set = `CREATE TYPE app.order_status AS ENUM ('pending', 'paid');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+CREATE INDEX orders_status_idx ON app.orders (status);
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL);`
+	cliChanges := []DDLChange{{ChangeType: "CHANGE_TYPE_CREATE", Namespace: "app", TableName: "orders", DDL: set}}
+	commentData := webhooktemplates.PlanCommentData{
+		DatabaseType: "postgres",
+		Changes:      []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{set}}},
+	}
+
+	assert.Equal(t, []string{"2 tables to create", "1 type to create"}, ddlSummaryParts(cliChanges))
+	assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), "**2** tables to create, **1** type to create")
+}
+
+// schemaFileAttack is text a schema file can carry into a plan: it plants a
+// hyperlink, clears the screen, returns to the start of the line, opens a
+// control sequence with a C1 rune and reverses the text after it.
+// schemaFileAttackCleaned is what is left of it once the control runes are
+// removed.
+const (
+	schemaFileAttack        = "\x1b]8;;evil\x07\x1b[2J\r\u009b\u202e"
+	schemaFileAttackCleaned = "]8;;evil[2J"
+)
+
+// sgrPattern matches the color codes the CLI writes itself.
+var sgrPattern = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// A plan's table names, DDL, lint findings and errors come from the schema
+// files, which whoever opened the PR wrote, not the operator running plan.
+// None of them reach the operator's terminal with their control runes: the
+// only escapes left in the plan are the CLI's own colors around the DDL.
+func TestPlanOutputDropsTerminalEscapesFromSchemaFiles(t *testing.T) {
+	cases := map[string]struct {
+		render  func()
+		want    string
+		colored bool
+	}{
+		"a table name": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "CREATE", TableName: "orders" + schemaFileAttack, DDL: "CREATE TABLE `orders` (`id` bigint)"}}, schema.DialectMySQL)
+			},
+			want: "orders" + schemaFileAttackCleaned + "\n",
+		},
+		"a statement": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "CREATE", TableName: "orders", DDL: "CREATE TABLE `orders` (`id` bigint COMMENT 'x" + schemaFileAttack + "')"}}, schema.DialectMySQL)
+			},
+			// The MySQL formatter writes the carriage return back as the
+			// escape `\r`, which the terminal shows as text.
+			want:    "x" + schemaFileAttackCleaned + `\r'`,
+			colored: true,
+		},
+		// The formatters decode some of a literal's escapes, so text that is
+		// clean in the schema file becomes a control rune once formatted.
+		"a PostgreSQL escape string literal": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "ALTER", TableName: "orders", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`}}, schema.DialectPostgres)
+			},
+			want:    "[2Jb",
+			colored: true,
+		},
+		"a MySQL backslash escape": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `note` varchar(8) DEFAULT 'a\\bb'"}}, schema.DialectMySQL)
+			},
+			want:    "'ab'",
+			colored: true,
+		},
+		"a progress table and statement": {
+			render: func() {
+				fmt.Print(FormatTableProgress(TableProgress{TableName: "orders" + schemaFileAttack, ChangeType: "alter", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`, Dialect: schema.DialectPostgres, Status: state.Apply.Running}))
+			},
+			want: "orders" + schemaFileAttackCleaned,
+		},
+		"a rollback table and statement": {
+			render: func() {
+				WriteRollbackPlan(&apitypes.PlanResponse{Database: "shop", DatabaseType: "postgres", Environment: "staging", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
+					{TableName: "orders" + schemaFileAttack, ChangeType: "alter", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`},
+				}}}}, "apply-example-85")
+			},
+			want:    "orders" + schemaFileAttackCleaned + " (alter):",
+			colored: true,
+		},
+		"a lint finding's table": {
+			render: func() {
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders" + schemaFileAttack, Message: "has no primary key"}})
+			},
+			want: "  • orders" + schemaFileAttackCleaned + ": has no primary key\n",
+		},
+		"a lint finding's message": {
+			render: func() {
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders", Message: "column \"x" + schemaFileAttack + "\" is unused"}})
+			},
+			want: "  • orders: column \"x" + schemaFileAttackCleaned + "\" is unused\n",
+		},
+		"a plan error": {
+			render: func() {
+				WriteErrors([]string{"syntax error near 'x" + schemaFileAttack + "'"})
+			},
+			want: "  • syntax error near 'x" + schemaFileAttackCleaned + "'\n",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			output := captureStdout(t, tc.render)
+
+			assert.Contains(t, output, tc.want)
+			plain := sgrPattern.ReplaceAllString(output, "")
+			for _, control := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+				assert.NotContains(t, plain, control)
+			}
+			if tc.colored {
+				assert.Regexp(t, sgrPattern, output, "the DDL is colored after it is cleaned, so its colors are not removed with the escapes")
+			}
+		})
+	}
 }

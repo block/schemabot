@@ -582,6 +582,7 @@ func TestDurablePermanentFailureReasons(t *testing.T) {
 	}
 	cases := []failureCase{
 		{name: "file cap", processErr: fmt.Errorf("auto-plan: %w", ghclient.ErrPRFilesIncomplete), want: metrics.WebhookFailurePRFileCap},
+		{name: "invalid config", processErr: fmt.Errorf("auto-plan: %w at schema/schemabot.yaml", ghclient.ErrInvalidConfig), want: metrics.WebhookFailureInvalidConfig},
 		{name: "unknown", processErr: errors.New("decode durable invalid_payload pr_file_cap unresolved_route"), want: metrics.WebhookFailureOther},
 		{name: "missing tenant", tenant: "", want: metrics.WebhookFailureUnresolvedRoute},
 		{name: "invalid tenant", tenant: "garbage", want: metrics.WebhookFailureUnresolvedRoute},
@@ -703,11 +704,14 @@ func TestDurablePermanentFailureRequiresSuccessfulWrite(t *testing.T) {
 }
 
 // wantDeadLetterLevel is the log level a committed dead letter carries. A PR
-// over GitHub's file cap is fixed by reducing the PR, not by an operator, so
-// it warns; every other reason needs an operator.
+// over GitHub's file cap is fixed by reducing the PR, and an invalid
+// schemabot.yaml by correcting it, not by an operator, so both warn; every
+// other reason needs an operator.
 func wantDeadLetterLevel(reason metrics.WebhookFailureReason) string {
-	if reason == metrics.WebhookFailurePRFileCap {
+	switch reason {
+	case metrics.WebhookFailurePRFileCap, metrics.WebhookFailureInvalidConfig:
 		return "WARN"
+	default:
+		return "ERROR"
 	}
-	return "ERROR"
 }

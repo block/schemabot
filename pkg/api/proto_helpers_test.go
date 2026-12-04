@@ -571,3 +571,11 @@ func TestTableChangeResponseCarriesCatalogOnly(t *testing.T) {
 	assert.True(t, fromProto.CatalogOnly, "from proto")
 	assert.True(t, fromStorage.CatalogOnly, "from storage")
 }
+
+// A plan response carries the engine's notes whether it was planned just now
+// or read back from storage.
+func TestTableChangeResponseCarriesNotes(t *testing.T) {
+	notes := []string{"rebuilds invalid index"}
+	assert.Equal(t, notes, tableChangeResponseFromProto(&ternv1.TableChange{TableName: "events", Notes: notes}).Notes, "from proto")
+	assert.Equal(t, notes, tableChangeResponseFromStorage(storage.TableChange{Table: "events", Notes: notes}).Notes, "from storage")
+}

@@ -111,9 +111,10 @@ func TestE2EStopCommandRecordsDurableRequest(t *testing.T) {
 	service := apiServiceForStopCommandTest(t, store, database)
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{remote: true})
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postStopCommand(t, h, applyIdentifier, "alice")
@@ -185,9 +186,10 @@ func TestE2ECancelCommandRecordsDurableRequest(t *testing.T) {
 	service := apiServiceForStopCommandTest(t, store, database)
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{remote: true})
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postCancelCommand(t, h, applyIdentifier, "alice")
@@ -273,9 +275,10 @@ func TestE2EStopCommandQueuesDeferredCutoverLocalApplyWithoutRunner(t *testing.T
 	})
 	service.RegisterTernClient(database, "staging", localClient)
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postStopCommand(t, h, applyIdentifier, "alice")
@@ -356,9 +359,10 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 	service := apiServiceForStopCommandTest(t, store, database)
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{})
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postStartCommand(t, h, applyIdentifier, "alice")
@@ -473,9 +477,10 @@ func TestE2EStartAcknowledgementDelayedPastAWithdrawal(t *testing.T) {
 	})
 
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 	service.OnQueuedStartWithdrawn = h.reportQueuedStartWithdrawn
 
@@ -553,9 +558,10 @@ func TestE2EStartCommandRejectsCompletedApply(t *testing.T) {
 	service := apiServiceForStopCommandTest(t, store, database)
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{})
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postStartCommand(t, h, applyIdentifier, "alice")
@@ -567,6 +573,104 @@ func TestE2EStartCommandRejectsCompletedApply(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, pendingStart)
 	assertReactionEventually(t, reactions)
+}
+
+// An operator comments cancel or stop on a schema change that already
+// finished. The command has nothing to act on, so the reply is headed by that
+// outcome rather than as a failure, its line says how the schema change
+// finished, and no control request is recorded.
+func TestE2EControlCommandOnFinishedApplyIsHeadedByTheOutcome(t *testing.T) {
+	tests := []struct {
+		name            string
+		applyIdentifier string
+		database        string
+		finished        string
+		operation       storage.ControlOperation
+		post            func(t *testing.T, h *Handler, applyIdentifier, user string)
+		heading         string
+		want            string
+	}{
+		{
+			name:            "cancel of a completed schema change",
+			applyIdentifier: "apply_cfab3457",
+			database:        "cancel_pr_comments_completed_db",
+			finished:        state.Apply.Completed,
+			operation:       storage.ControlOperationCancel,
+			post:            postCancelCommand,
+			heading:         "## ℹ️ Nothing to Cancel",
+			want:            "Schema change already completed, so there is nothing to cancel.",
+		},
+		{
+			name:            "stop of a failed schema change",
+			applyIdentifier: "apply_cfab3458",
+			database:        "stop_pr_comments_failed_db",
+			finished:        state.Apply.Failed,
+			operation:       storage.ControlOperationStop,
+			post:            postStopCommand,
+			heading:         "## ℹ️ Nothing to Stop",
+			want:            "Schema change already failed, so there is nothing to stop.",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
+			require.NoError(t, err)
+			require.NoError(t, schemabotDB.PingContext(ctx))
+
+			store := mysqlstore.New(schemabotDB)
+			cleanupStopCommandTestRows(t, schemabotDB, tt.applyIdentifier, tt.database)
+			t.Cleanup(func() {
+				cleanupStopCommandTestRows(t, schemabotDB, tt.applyIdentifier, tt.database)
+				utils.CloseAndLog(schemabotDB)
+			})
+
+			applyID := createStopCommandApply(t, store, tt.applyIdentifier, tt.database)
+			storedApply, err := store.Applies().GetByApplyIdentifier(ctx, tt.applyIdentifier)
+			require.NoError(t, err)
+			require.NotNil(t, storedApply)
+			storedApply.State = tt.finished
+			storedApply.UpdatedAt = time.Now().UTC()
+			require.NoError(t, store.Applies().Update(ctx, storedApply))
+
+			client, mux := setupGitHubServer(t)
+			comments := make(chan string, 10)
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Body string `json:"body"`
+				}
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				comments <- body.Body
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+			})
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+			})
+
+			service := apiServiceForStopCommandTest(t, store, tt.database)
+			service.RegisterTernClient(tt.database, "staging", &stopCommandTernClient{})
+			h := &Handler{
+				insecureSkipSignatureVerification: true,
+				service:                           service,
+				ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+				logger:                            testLogger(),
+			}
+
+			tt.post(t, h, tt.applyIdentifier, "alice")
+			comment := readComment(t, comments)
+			assert.True(t, strings.HasPrefix(comment, tt.heading), "the heading names the outcome, got: %q", comment)
+			assert.Contains(t, comment, tt.want)
+			assert.Contains(t, comment, "@alice")
+			assert.NotContains(t, comment, "Failed")
+			assert.NotContains(t, comment, "### Error")
+
+			pending, err := store.ControlRequests().GetPending(ctx, applyID, tt.operation)
+			require.NoError(t, err)
+			assert.Nil(t, pending, "a command with nothing to act on records no request")
+		})
+	}
 }
 
 // TestE2ECutoverCommandRecordsDurableRequest verifies that a PR comment
@@ -626,9 +730,10 @@ func TestE2ECutoverCommandRecordsDurableRequest(t *testing.T) {
 	service := apiServiceForStopCommandTest(t, store, database)
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{remote: true})
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postCutoverCommand(t, h, applyIdentifier, "alice")
@@ -703,9 +808,10 @@ func TestE2ESkipRevertCommandAcceptsApplyID(t *testing.T) {
 	service := apiServiceForStopCommandTest(t, store, database)
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{remote: true})
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postSkipRevertCommand(t, h, applyIdentifier, "alice")
@@ -778,9 +884,10 @@ func TestE2ERevertCommandRevertsApply(t *testing.T) {
 	ternClient := &stopCommandTernClient{remote: true}
 	service.RegisterTernClient(database, "staging", ternClient)
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postRevertCommand(t, h, applyIdentifier, "alice")
@@ -868,9 +975,10 @@ func TestE2ECutoverCommandRejectsPendingStop(t *testing.T) {
 	ternClient := &stopCommandTernClient{remote: true}
 	service.RegisterTernClient(database, "staging", ternClient)
 	h := &Handler{
-		service:   service,
-		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
-		logger:    testLogger(),
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
 	}
 
 	postCutoverCommand(t, h, applyIdentifier, "cutter")

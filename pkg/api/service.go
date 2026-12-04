@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/block/spirit/pkg/utils"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/clock"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/ratelimit"
@@ -193,6 +195,10 @@ type Service struct {
 	// New and rebuilt by SetClock, so a test's fake clock drives them too.
 	pullPerCallerLimiter *ratelimit.Limiter
 	pullPerTargetLimiter *ratelimit.Limiter
+
+	// pullBudget bounds one POST /api/pull's reads. New sets it to
+	// apitypes.PullBudget; a test shortens it to watch the budget end a pull.
+	pullBudget time.Duration
 
 	// checksInspectLimiter bounds GET /api/checks/inspect per caller. Nil when
 	// the endpoint's rate limiting is disabled; built and rebuilt alongside
@@ -483,6 +489,7 @@ func New(st storage.Storage, config *ServerConfig, ternClients map[string]tern.C
 		logger:               logger,
 		clock:                clock.Real{},
 		operatorPollInterval: OperatorPollInterval,
+		pullBudget:           apitypes.PullBudget,
 		strandedReaperEvery:  StrandedReaperInterval,
 		retryableExpiryEvery: RetryableExpiryInterval,
 		remoteHealthInterval: RemoteDeploymentHealthCheckInterval,
@@ -641,6 +648,14 @@ func (s *Service) SetOperatorPollInterval(interval time.Duration) error {
 // resolution is remembered for ternClientFailureTTL so a broken secret does not
 // make every request repeat the slow lookup.
 func (s *Service) TernClient(deployment, environment string) (tern.Client, error) {
+	return s.ternClientContext(context.Background(), deployment, environment)
+}
+
+// ternClientContext is TernClient for a caller with a deadline. It stops
+// waiting for a first resolution when ctx ends, so a slow secrets lookup cannot
+// hold a bounded request past its budget. The resolution itself is shared and
+// keeps running, so the next caller still finds its client or its failure.
+func (s *Service) ternClientContext(ctx context.Context, deployment, environment string) (tern.Client, error) {
 	if deployment == "" {
 		deployment = DefaultDeployment
 	}
@@ -652,15 +667,32 @@ func (s *Service) TernClient(deployment, environment string) (tern.Client, error
 		return nil, failure
 	}
 
-	result, err, _ := s.ternFlight.Do(key, func() (any, error) {
+	resolved := s.ternFlight.DoChan(key, func() (client any, err error) {
+		// DoChan runs the resolution in its own goroutine and re-raises a panic
+		// there, where nothing recovers it. Turning a panic into an error keeps
+		// a bug in one deployment's config or secrets path to a failed request
+		// instead of a crashed server.
+		defer func() {
+			if r := recover(); r != nil {
+				s.logger.Error("tern client resolution panicked; the request fails and the server keeps serving",
+					"deployment", deployment, "environment", environment, "panic", r, "stack", string(debug.Stack()))
+				client, err = nil, fmt.Errorf("resolve tern client for %s: panicked: %v", key, r)
+			}
+		}()
 		return s.resolveTernClient(key, deployment, environment)
 	})
-	if err != nil {
-		return nil, err
+	var result singleflight.Result
+	select {
+	case result = <-resolved:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("wait for tern client %s: %w", key, ctx.Err())
 	}
-	client, ok := result.(tern.Client)
+	if result.Err != nil {
+		return nil, result.Err
+	}
+	client, ok := result.Val.(tern.Client)
 	if !ok {
-		return nil, fmt.Errorf("resolve tern client for %s: unexpected result type %T", key, result)
+		return nil, fmt.Errorf("resolve tern client for %s: unexpected result type %T", key, result.Val)
 	}
 	return client, nil
 }

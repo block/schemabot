@@ -362,6 +362,13 @@ type CheckStore interface {
 	// claimed the row.
 	MarkActionRequiredForApply(ctx context.Context, check *Check, apply *Apply) (bool, error)
 
+	// MarkActionRequiredForHeldApply is MarkActionRequiredForApply restricted to
+	// a row the apply still holds in progress. It is for a writer that publishes
+	// a terminal outcome after the fact: once the row is settled, whether by the
+	// apply's own terminal write or by a later plan that reconciled it, the
+	// outcome is already recorded or superseded, and the write changes nothing.
+	MarkActionRequiredForHeldApply(ctx context.Context, check *Check, apply *Apply) (bool, error)
+
 	// MarkCancelledApplyFailed marks stored check state as a terminal failure
 	// owned by a cancelled apply when a completed forward task proves that apply
 	// may have changed the target. The row may be owned by this apply, an older
@@ -855,6 +862,21 @@ type WebhookEventStore interface {
 	// Returns ErrWebhookEventLeaseLost when the lease token is stale.
 	MarkFailedUncharged(ctx context.Context, id int64, leaseToken string, errMsg string, retryAfter time.Time) error
 
+	// RecordQuotaWaitNote records an attempt to tell the pull request this
+	// delivery waits for the GitHub quota to reset, and reports whether this
+	// call recorded it. The record precedes the post, so it means a note was
+	// attempted, not that one reached the PR. It returns true at most once per
+	// delivery, so a driver that posts the note only when it returns true
+	// posts it once, however often the delivery is deferred and whichever pod
+	// defers it. The caller
+	// must hold the claim: the write is guarded by the lease token, which a
+	// deferring write keeps on the row until the next claim rotates it. It
+	// returns false with a nil error when the note was already recorded,
+	// ErrWebhookEventLeaseLost when the lease token is stale, and
+	// ErrWebhookEventNotFound when the row is gone. A Redeliver reopen clears
+	// the record, since the reopened delivery runs afresh.
+	RecordQuotaWaitNote(ctx context.Context, id int64, leaseToken string) (bool, error)
+
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the
 	// delivery can never succeed for its head, so no retry, reconciler
 	// synthesis, or attempt-budget reset may revive it. The row counts as head
@@ -1025,8 +1047,8 @@ type MergeGateRequestStore interface {
 	MarkFailed(ctx context.Context, id int64, leaseToken string, errMsg string, retryAfter *time.Time) error
 
 	// FindCompletedAppliesMissingRequest returns applies that reached the
-	// completed state within the lookback window but have no merge gate request
-	// row. The applies table is the outbox: a pod crash between an apply's
+	// completed state within the lookback window, and at or after floor, but
+	// have no merge gate request row. The applies table is the outbox: a pod crash between an apply's
 	// terminal write and its merge gate recording loses the in-line record, and
 	// this sweep is how the processor backfills it.
 	//
@@ -1037,10 +1059,16 @@ type MergeGateRequestStore interface {
 	// re-plan them. Recovering that case needs an operator to reconcile the
 	// environment, which is why it is deliberately not automated here.
 	//
+	// The floor is the time the merge gate first ran on this deployment. An
+	// apply that completed before it was never going to have a request: no
+	// drive tail recorded one, and every sibling PR planned since then already
+	// read the schema it left behind. Backfilling those would re-plan every
+	// sibling of every recent apply on the first boot.
+	//
 	// It returns at most limit applies, oldest completion first. The next
 	// sweep pass picks up the rest, since a backfilled apply no longer
 	// matches.
-	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, limit int) ([]*Apply, error)
+	FindCompletedAppliesMissingRequest(ctx context.Context, lookback time.Duration, floor time.Time, limit int) ([]*Apply, error)
 
 	// ListStuckProcessing returns every processing request whose lease has
 	// expired and whose attempts have reached MaxMergeGateAttempts: a driver
@@ -1126,6 +1154,21 @@ type PlanStore interface {
 	// is left unchanged and an error is returned. It changes nothing else on
 	// the row.
 	UpdateRoute(ctx context.Context, planIdentifier, deployment, target, narrowedTo string) error
+
+	// MarkPosting records that a PR comment rendering each of the plans is
+	// about to be posted, stamping PostingAt on those not yet shown. It runs
+	// before the post, so a comment that posts without ShownAt being recorded
+	// still leaves a record that it may have posted.
+	MarkPosting(ctx context.Context, planIdentifiers []string) error
+
+	// ClearPosting removes PostingAt from those of the plans not yet shown,
+	// after the comment rendering them failed to post.
+	ClearPosting(ctx context.Context, planIdentifiers []string) error
+
+	// MarkShown records that a PR comment rendering each of the plans was
+	// posted, stamping ShownAt on those not yet stamped. An identifier no plan
+	// carries is ignored, and a plan already stamped keeps its first time.
+	MarkShown(ctx context.Context, planIdentifiers []string) error
 
 	// List returns plans matching opts, newest first. Ordering is
 	// deterministic on created_at ties (see the sqlstore GetByPR ordering
@@ -2174,6 +2217,13 @@ type PlanCommentStore interface {
 // ApplyOperationStore manages per-(apply, deployment, operation_key) child rows
 // for multi-operation applies. One apply owns 1..N apply_operations rows.
 type ApplyOperationStore interface {
+	// CountInProgress returns how many apply operations are in progress,
+	// whatever their parent's state: started by a driver and not yet terminal,
+	// by the rule that keeps a rollout's targets reserved. A terminal parent
+	// can still have an operation copying, so a reader deciding whether any
+	// work is live reads this beside ApplyStore.GetUnsettled.
+	CountInProgress(ctx context.Context) (int, error)
+
 	// Insert stores a new apply_operations row and returns its ID.
 	// Fails with a uniqueness error if (apply_id, deployment, operation_key)
 	// already exists.
@@ -2597,7 +2647,9 @@ type ApplyLogStore interface {
 type ControlRequestStore interface {
 	// RequestPending records a pending request for an apply operation. If the
 	// same operation is already pending for the apply, the existing request is
-	// returned with alreadyPending=true.
+	// returned with alreadyPending=true. Re-arming a settled request keeps the
+	// operator command it carries (ApplyControlRequest.ControlCommandID), so a
+	// later re-send of that command still finds the request settled by it.
 	RequestPending(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingCommand records req as RequestPending does, for the
@@ -2605,8 +2657,11 @@ type ControlRequestStore interface {
 	// settled row that already carries that command is returned unchanged,
 	// with alreadyPending false: the command has run, and re-arming the row
 	// would retry it without the operator asking again. The caller tells that
-	// answer apart by the returned row's status. A req that carries no command
-	// is recorded as RequestPending records it.
+	// answer apart by the returned row's status. A command that joins a
+	// pending row is recorded on it when it is the latest to reach it
+	// (ApplyControlRequest.JoinedByControlCommand), so its own re-send finds the
+	// row settled once it settles. A req that carries no command is recorded as
+	// RequestPending records it.
 	RequestPendingCommand(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingSuperseding records req as RequestPending does and, in the

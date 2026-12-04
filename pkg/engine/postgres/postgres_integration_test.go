@@ -36,6 +36,9 @@ import (
 const (
 	postgresApplyDeadline               = 10 * time.Second
 	introspectionCapObservationDeadline = 250 * time.Millisecond
+	// postgresPollDeadline bounds a wait for the server to reach a state
+	// another session is driving, such as a build still running.
+	postgresPollDeadline = 30 * time.Second
 )
 
 // TestEnginePullSchema exports every ordinary table in a requested schema as
@@ -1441,7 +1444,7 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 	assert.Equal(t, []string{"audit_log_archive_2019"}, result.ExemptTables[0].Tables)
 	assert.Equal(t, "archive naming", result.ExemptTables[0].Reason)
 
-	const hierarchy = "SchemaBot does not drop a partitioned table or a table in an inheritance hierarchy"
+	const hierarchy = "SchemaBot does not drop table"
 	const cycle = "its foreign keys form a cycle with other tables the plan drops"
 	wants := []struct{ table, blockedBecause string }{
 		{"_settings", ""},
@@ -1475,9 +1478,14 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 			continue
 		}
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode, want.table)
-		assert.Contains(t, change.ModeReason, `table "`+want.table+`" exists on the target but no schema file in namespace "public" declares it`)
 		assert.Contains(t, change.ModeReason, want.blockedBecause)
 		assert.Empty(t, change.Metadata[reviewedTableDropMetadataKey], "a blocked drop records nothing to execute")
+		if want.blockedBecause == hierarchy {
+			assert.True(t, strings.HasPrefix(change.ModeReason, hierarchy+` "`+want.table+`": `), change.ModeReason)
+			assert.NotContains(t, change.ModeReason, "no schema file", "the hierarchy is the reason that decides the drop")
+			continue
+		}
+		assert.Contains(t, change.ModeReason, `table "`+want.table+`" exists on the target but no schema file in namespace "public" declares it`)
 	}
 	assert.NotContains(t, changes[7].Metadata[reviewedTableDropMetadataKey], "referenced by",
 		"regions is dropped after warehouses, so no foreign key references it by then")
@@ -2423,13 +2431,13 @@ func TestEngineCancelConcurrentIndexBuildWithoutABackendSignal(t *testing.T) {
 
 // TestEngineApplyConcurrentIndexBoundEndsTheBuild proves the configured
 // bound is what governs a concurrent build on the target: a build that
-// cannot finish inside it is ended by the server, the apply fails, and the
-// operator detail names the option and the bound the build ran past, so the
-// operator's next step is to raise it. Whether the cancelled build left its
-// own invalid index behind (retryable, the retry recovers it) or nothing at
-// all (refused, since retrying unchanged spends the same bound again)
-// depends on how far the build got before the timer fired; both surfaces
-// carry the option, so the assertion holds on either.
+// cannot finish inside it is ended by the server and the apply is refused,
+// since retrying unchanged would spend the same bound again. The operator
+// detail names the option and the bound the build ran past, so the
+// operator's next step is to raise it. Whether the build got far enough to
+// leave its own invalid index depends on when the timer fired; when it did,
+// the engine drops that leftover before it refuses, so the table carries no
+// invalid index either way.
 func TestEngineApplyConcurrentIndexBoundEndsTheBuild(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "index_bound_test")
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email text)")
@@ -2447,14 +2455,16 @@ func TestEngineApplyConcurrentIndexBoundEndsTheBuild(t *testing.T) {
 	require.NoError(t, err)
 	progress := awaitPostgresProgress(t, eng, "users")
 	require.Equal(t, engine.StateFailed, progress.State, "progress: %+v", progress)
+	assert.Equal(t, "refused", progress.Metadata["phase"])
+	assert.False(t, progress.Retryable, "a retry would run past the same bound")
 	assert.Contains(t, progress.ErrorMessage, "postgres.concurrent_index_max_duration (1ms)")
 	assert.Contains(t, progress.ErrorMessage, "raise postgres.concurrent_index_max_duration")
 
-	var valid bool
+	var indexes int
 	err = db.QueryRowContext(t.Context(),
-		`SELECT coalesce(bool_and(i.indisvalid), false) FROM pg_index i WHERE i.indexrelid = to_regclass('public.users_email_idx')`).Scan(&valid)
+		`SELECT count(*) FROM pg_index WHERE indrelid = 'public.users'::regclass AND indexrelid <> 'public.users_pkey'::regclass`).Scan(&indexes)
 	require.NoError(t, err)
-	assert.False(t, valid, "a build the bound ended must not leave a valid index the drive reported as failed")
+	assert.Zero(t, indexes, "a build the bound ended leaves no index, valid or invalid, on the table")
 }
 
 // TestEngineApplyPartitionedParentConcurrentIndexRefusal proves the
@@ -3125,10 +3135,10 @@ func TestEnginePullSchemaLintsRenderedTables(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []lint.Result{
 		{Table: "Events", Linter: "name_case", Severity: "warning", Message: `table name "Events" is not lowercase`},
-		{Table: "legacy_orders", Column: "id", Linter: "primary_key", Severity: "warning", Message: `Primary key column "id" in table "legacy_orders" uses "integer"; allowed types: bigint, uuid`},
+		{Table: "legacy_orders", Column: "id", Linter: "primary_key", Severity: "warning", Message: `Primary key column "id" in table "legacy_orders" uses "integer"`, Suggestion: `Change column "id" to a supported column type ("bigint", "uuid")`},
 		{Table: "legacy_orders", Column: "weight", Linter: "has_float", Severity: "warning", Message: `Column "weight" in table "legacy_orders" uses "real" data type`},
-		{Table: "sessions", Linter: "redundant_indexes", Severity: "warning", Message: `Index "sessions_account_idx" on column "account_id" is redundant - covered by index "sessions_account_seen_idx" on columns ("account_id", "seen_at")`},
-		{Table: "sessions", Column: "token", Linter: "primary_key", Severity: "warning", Message: `Primary key column "token" in table "sessions" uses "character(36)"; allowed types: bigint, uuid`},
+		{Table: "sessions", Linter: "redundant_indexes", Severity: "warning", Message: `Index "sessions_account_idx" on column "account_id" is redundant - covered by index "sessions_account_seen_idx" on columns ("account_id", "seen_at")`, Suggestion: `Consider dropping index "sessions_account_idx" as it is fully covered by "sessions_account_seen_idx". The longer index can satisfy all queries that would use the shorter index.`},
+		{Table: "sessions", Column: "token", Linter: "primary_key", Severity: "warning", Message: `Primary key column "token" in table "sessions" uses "character(36)"`, Suggestion: `Change column "token" to a supported column type ("bigint", "uuid")`},
 	}, results)
 }
 
@@ -3289,11 +3299,11 @@ func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
 }
 
 // Two files that turn on row security for tables the row security path
-// cannot manage, one in a foreign key relationship and one whose default
-// draws from a shared sequence, are refused together with a partitioned
-// table the target lacks: the refusal names every table, so the author
-// fixes every file before planning again, and the new table's refusal is a
-// plan refusal rather than an error the plan retries.
+// cannot manage, one in a foreign key relationship and one unlogged, are
+// refused together with a partitioned table the target lacks: the refusal
+// names every table, so the author fixes every file before planning again,
+// and the new table's refusal is a plan refusal rather than an error the
+// plan retries.
 func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 	const database = "rls_every_refusal"
 	dsn, db := testutil.StartSharedPostgres(t, database)
@@ -3302,8 +3312,7 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 	_, err := db.ExecContext(ctx, `
   CREATE TABLE public.kinds (id bigint PRIMARY KEY);
   CREATE TABLE public.cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES public.kinds (id));
-  CREATE SEQUENCE public.shared_ids;
-  CREATE TABLE public.words (id bigint PRIMARY KEY DEFAULT nextval('public.shared_ids'));
+  CREATE UNLOGGED TABLE public.words (id bigint PRIMARY KEY);
  `)
 	require.NoError(t, err)
 
@@ -3314,7 +3323,7 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 				"ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON kinds FOR SELECT USING (true);\n",
 			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
-			"words.sql": "CREATE TABLE words (id bigint PRIMARY KEY DEFAULT nextval('shared_ids'));\n" +
+			"words.sql": "CREATE UNLOGGED TABLE words (id bigint PRIMARY KEY);\n" +
 				"ALTER TABLE words ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON words FOR SELECT USING (true);\n",
 			"labels.sql": "CREATE TABLE labels (id bigint PRIMARY KEY) PARTITION BY RANGE (id);\n" +
@@ -3326,7 +3335,7 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 	require.ErrorAs(t, err, &refused)
 	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again
 SchemaBot does not manage row security on table "labels" yet, because it is a partitioned table; remove the row security statements from its schema file, then plan again
-SchemaBot does not manage row security on table "words" yet, because it has a column whose default draws from a sequence other than the one a serial column declares; remove the row security statements from its schema file, then plan again`, refused.Error())
+SchemaBot does not manage row security on table "words" yet, because it is unlogged; remove the row security statements from its schema file, then plan again`, refused.Error())
 }
 
 // A table that already has row security and gains a foreign key later

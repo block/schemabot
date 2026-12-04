@@ -1,0 +1,83 @@
+//go:build integration
+
+package postgres
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/testutil"
+)
+
+// Three table files each ask for something the planner refuses as written:
+// two widen a serial key to bigserial, which leaves the sequence integer
+// until it is widened on the target, and one gives a column a default that
+// calls a function that does not exist. A fourth file adds a column. Each
+// refused file is fixed in its own file or on the target, so the plan blocks
+// each refused table with its file and the refusal's own words, rather than
+// failing as a whole, and still plans the fourth file. No refused table is
+// dropped, since its file still declares it.
+func TestEnginePlanBlocksEveryTableWhoseFileItRefusesAsWritten(t *testing.T) {
+	const database = "plan_every_file_refusal_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.accounts (id serial PRIMARY KEY, name text);
+		CREATE TABLE public.ledgers (id serial PRIMARY KEY, name text);
+		CREATE TABLE public.notes (id bigint PRIMARY KEY, body text);
+		CREATE TABLE public.posts (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	result, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database: database,
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+			"accounts.sql": `CREATE TABLE accounts (id bigserial PRIMARY KEY, name text);`,
+			"ledgers.sql":  `CREATE TABLE ledgers (id bigserial PRIMARY KEY, name text);`,
+			"notes.sql":    `CREATE TABLE notes (id bigint PRIMARY KEY, body text DEFAULT nosuch279());`,
+			"posts.sql":    `CREATE TABLE posts (id bigint PRIMARY KEY, title text);`,
+		}}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.NoError(t, err, "files the planner refuses as written block their tables, not the plan")
+	require.Len(t, result.Changes, 1)
+
+	blocked := map[string]string{}
+	var planned []string
+	for _, change := range result.Changes[0].TableChanges {
+		if change.ExecutionMode == engine.ExecutionModeBlocked {
+			assert.Empty(t, change.DDL, "the planner produced no statement for a refused file")
+			blocked[change.Table] = change.ModeReason
+			continue
+		}
+		planned = append(planned, change.DDL)
+	}
+	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, planned, "the file the planner accepts still plans, and no refused table is dropped")
+	require.Len(t, blocked, 3, "every refused file blocks its own table")
+	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.",
+		blocked["accounts"])
+	assert.Contains(t, blocked["ledgers"], "run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first")
+	assert.True(t, strings.HasPrefix(blocked["notes"], "public/notes.sql, at CREATE TABLE notes"), "a problem located by its statement names it: %s", blocked["notes"])
+	assert.Contains(t, blocked["notes"], "PostgreSQL rejects this statement: function nosuch279() does not exist")
+	for table, reason := range blocked {
+		assert.NotContains(t, reason, "plan PostgreSQL schema in", "%s reads in the file's terms, not the planner's wraps", table)
+		assert.NotContains(t, reason, "plan PostgreSQL table")
+	}
+}
+
+// blockedReasons is each blocked table in the plan with its reason, every
+// namespace together.
+func blockedReasons(t *testing.T, plan *engine.PlanResult) map[string]string {
+	t.Helper()
+	blocked := map[string]string{}
+	for _, change := range plan.Changes {
+		for _, tc := range change.TableChanges {
+			if tc.ExecutionMode == engine.ExecutionModeBlocked {
+				blocked[tc.Table] = tc.ModeReason
+			}
+		}
+	}
+	return blocked
+}

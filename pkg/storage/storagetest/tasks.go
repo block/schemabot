@@ -1,6 +1,7 @@
 package storagetest
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -63,6 +64,179 @@ func TestTasks(t *testing.T, h Harness) {
 		require.Len(t, owners, 1)
 		assert.Equal(t, "mixedcase/sample-repo", owners[0].Repository)
 		assert.Equal(t, 813, owners[0].PullRequest)
+	})
+
+	// A PostgreSQL set of new objects is stored as one task under its first
+	// table, so the lookup for a later table of the set finds the pull request
+	// that created it as well as the ones that changed it directly. A task that
+	// only mentions the table, such as a foreign key to it, is not an owner,
+	// and neither is a set stored in another environment.
+	t.Run("FindTableOwners_FindsATableCreatedInASetOfNewObjects", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_owner_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_owner", 830)
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+
+		createOwned := func(identifier, table, environment string, pr int, ddl string, createdAt time.Time) {
+			task := newTask(apply, identifier, table, createdAt)
+			task.Repository = "octocat/hello-world"
+			task.PullRequest = pr
+			task.Environment = environment
+			task.State = state.Task.Completed
+			task.DDL = ddl
+			task.DDLAction = "create"
+			_, err := store.Tasks().Create(ctx, task)
+			require.NoError(t, err)
+		}
+		const set = `CREATE TYPE app.order_status AS ENUM ('new', 'paid');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+CREATE INDEX orders_status_idx ON app.orders (status);
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL);`
+		createOwned("task_set_owner_set", "orders", "staging", 831, set, base)
+		createOwned("task_set_owner_other_env", "orders", "production", 832, set, base.Add(time.Minute))
+		createOwned("task_set_owner_reference", "refund_notes", "staging", 833,
+			"CREATE TABLE app.refund_notes (id bigint PRIMARY KEY, refund_id bigint REFERENCES app.refunds (id))", base.Add(2*time.Minute))
+		createOwned("task_set_owner_direct", "refunds", "staging", 834,
+			"ALTER TABLE app.refunds ADD COLUMN note text", base.Add(3*time.Minute))
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "refunds",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 2)
+		assert.Equal(t, 834, owners[0].PullRequest, "the pull request seen most recently comes first")
+		assert.WithinDuration(t, base.Add(3*time.Minute), owners[0].LastSeen, time.Second)
+		assert.Equal(t, 831, owners[1].PullRequest, "the set that created the table owns it")
+		assert.WithinDuration(t, base, owners[1].LastSeen, time.Second)
+
+		owners, err = store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "orders",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1, "the set's first table is found by its own name, once")
+		assert.Equal(t, 831, owners[0].PullRequest)
+	})
+
+	// New tables a foreign key connects are stored as one set with no enum
+	// type, under the first table. The lookup for a later table of the set
+	// finds the pull request that created it.
+	t.Run("FindTableOwners_FindsATableCreatedInASetWithNoType", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_no_type_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_no_type", 860)
+		task := newTask(apply, "task_set_no_type", "categories", time.Now().UTC().Truncate(time.Second))
+		task.Repository = "octocat/hello-world"
+		task.PullRequest = 861
+		task.Environment = "staging"
+		task.DDL = `CREATE TABLE app.categories (id bigint PRIMARY KEY);
+CREATE TABLE app.posts (id bigint PRIMARY KEY, category_id bigint REFERENCES app.categories (id));
+CREATE INDEX posts_category_id_idx ON app.posts (category_id);`
+		_, err := store.Tasks().Create(ctx, task)
+		require.NoError(t, err)
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "posts",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1)
+		assert.Equal(t, 861, owners[0].PullRequest)
+	})
+
+	// A table whose name has to be quoted in the DDL, with a capital letter and
+	// a double quote in it, is found in the set that created it.
+	t.Run("FindTableOwners_FindsAQuotedTableCreatedInASetOfNewObjects", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_quoted_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_quoted", 850)
+		task := newTask(apply, "task_set_quoted", "orders", time.Now().UTC().Truncate(time.Second))
+		task.Repository = "octocat/hello-world"
+		task.PullRequest = 851
+		task.Environment = "staging"
+		task.DDL = `CREATE TYPE app.order_status AS ENUM ('new');
+CREATE TABLE app.orders (id bigint PRIMARY KEY, status app.order_status);
+CREATE TABLE app."Refund""Items" (id bigint PRIMARY KEY, status app.order_status);`
+		_, err := store.Tasks().Create(ctx, task)
+		require.NoError(t, err)
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: `Refund"Items`,
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1)
+		assert.Equal(t, 851, owners[0].PullRequest)
+	})
+
+	// The candidate bound counts pull requests, and only tasks that create a
+	// type and a table: re-applies of one pull request whose set only holds a
+	// foreign key to the table, and a standalone CREATE TYPE that names it, do
+	// not crowd out the set that created it.
+	t.Run("FindTableOwners_BoundsCandidateSetsByPullRequest", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_bound_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_bound", 860)
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+		createSet(t, store, apply, "task_set_bound_creator", 862, base, `CREATE TYPE app.refund_kind AS ENUM ('new');
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
+		createSet(t, store, apply, "task_set_bound_type", 863, base.Add(time.Second),
+			"CREATE TYPE app.refunds_kind AS ENUM ('new')")
+		for i := range storage.NewObjectSetCandidateLimit + 1 {
+			createSet(t, store, apply, fmt.Sprintf("task_set_bound_%d", i), 861, base.Add(time.Duration(i+2)*time.Second),
+				referencingSet(i))
+		}
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "refunds",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1)
+		assert.Equal(t, 862, owners[0].PullRequest)
+	})
+
+	// More pull requests with a candidate set than the lookup reads is not an
+	// error: it reads the most recent ones, so a busy table's later plans still
+	// resolve its owners.
+	t.Run("FindTableOwners_ReadsTheMostRecentCandidatePullRequests", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_window_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_window", 865)
+		base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+		for i := range storage.NewObjectSetCandidateLimit + 1 {
+			createSet(t, store, apply, fmt.Sprintf("task_set_window_%d", i), 1000+i, base.Add(time.Duration(i)*time.Second),
+				referencingSet(i))
+		}
+		createSet(t, store, apply, "task_set_window_creator", 866, base.Add(time.Hour), `CREATE TYPE app.refund_kind AS ENUM ('new');
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "refunds",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1)
+		assert.Equal(t, 866, owners[0].PullRequest)
+	})
+
+	// A stored DDL that creates a type and a table and cannot be read as a set
+	// of new objects counts its pull request as an owner, rather than missing
+	// the pull request that created the table or failing every later lookup.
+	t.Run("FindTableOwners_CountsAnUnreadableSetAsAnOwner", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_owner_bad_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_owner_bad", 840)
+		createSet(t, store, apply, "task_set_owner_bad", 841, time.Now().UTC().Truncate(time.Second),
+			"CREATE TYPE app.order_status AS ENUM ('new'); CREATE TABLE billing.refunds (id bigint PRIMARY KEY);")
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "refunds",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1)
+		assert.Equal(t, 841, owners[0].PullRequest)
 	})
 
 	// GetNonTerminalByDatabase returns every task of the database whose stored
@@ -994,4 +1168,26 @@ func taskIdentifiers(tasks []*storage.Task) []string {
 		identifiers[i] = task.TaskIdentifier
 	}
 	return identifiers
+}
+
+// createSet stores a completed staging task of pull request pr under the
+// table "orders", holding ddl.
+func createSet(t *testing.T, store storage.Storage, apply *storage.Apply, identifier string, pr int, createdAt time.Time, ddl string) {
+	t.Helper()
+	task := newTask(apply, identifier, "orders", createdAt)
+	task.Repository = "octocat/hello-world"
+	task.PullRequest = pr
+	task.Environment = "staging"
+	task.State = state.Task.Completed
+	task.DDL = ddl
+	task.DDLAction = "create"
+	_, err := store.Tasks().Create(t.Context(), task)
+	require.NoError(t, err)
+}
+
+// referencingSet returns a set of new objects whose table holds a foreign key
+// to app.refunds without creating it.
+func referencingSet(i int) string {
+	return fmt.Sprintf(`CREATE TYPE app.note_kind_%d AS ENUM ('new');
+CREATE TABLE app.notes_%d (id bigint PRIMARY KEY, kind app.note_kind_%d, refund_id bigint REFERENCES app.refunds (id));`, i, i, i)
 }

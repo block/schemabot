@@ -60,13 +60,13 @@ func runControlJSON(t *testing.T, operation, endpoint string) (string, error) {
 			runErr = cmd.Run(t.Context(), g)
 		case "start":
 			cmd := StartCmd{ControlFlags: flags, Watch: true, JSON: true}
-			runErr = cmd.Run(g)
+			runErr = cmd.Run(t.Context(), g)
 		case "stop":
 			cmd := StopCmd{ControlFlags: flags, JSON: true}
 			runErr = cmd.Run(g)
 		case "release":
 			cmd := ReleaseCmd{ControlFlags: flags, Watch: true, JSON: true}
-			runErr = cmd.Run(g)
+			runErr = cmd.Run(t.Context(), g)
 		case "revert":
 			cmd := RevertCmd{ControlFlags: flags, JSON: true}
 			runErr = cmd.Run(g)
@@ -240,7 +240,12 @@ func TestCancelAcknowledgesHowTheCancelSettledInJSON(t *testing.T) {
 			var runErr error
 			out := captureOutput(t, func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
 
-			require.NoError(t, runErr)
+			if tc.want.Outcome == controlOutcomeDeclined {
+				require.ErrorIs(t, runErr, ErrSilent, "the acknowledgement already says the cancel was declined")
+				assert.Equal(t, 1, ExitCodeFor(runErr), "a declined cancel leaves the schema change running, so the command fails")
+			} else {
+				require.NoError(t, runErr)
+			}
 			assertSentOnce(t, *requests)
 			want := tc.want
 			want.Operation = "cancel"

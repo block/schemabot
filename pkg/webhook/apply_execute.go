@@ -122,7 +122,9 @@ func (h *Handler) executeApply(
 
 	if err != nil {
 		h.logger.Error("plan execution failed on confirm", "repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", err)
-		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, userFacingError(err))
+		// The confirm plans again first, so a plan it cannot produce answers
+		// as the plan command would. Nothing was applied.
+		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, dbType, err)
 		return
 	}
 
@@ -1377,16 +1379,9 @@ func planDriftCause(planResp *apitypes.PlanResponse, storedPlan *storage.Plan, c
 	started := planDriftStatements(storedPlanIdentities(storedPlan))
 
 	entries := append(planDriftEntries(now, started, ""), changedObjectEntries(changedTables, "")...)
-
-	if len(entries) > planDriftEntryCap {
-		remaining := len(entries) - planDriftEntryCap
-		entries = append(entries[:planDriftEntryCap:planDriftEntryCap],
-			fmt.Sprintf("and %d more %s", remaining, ui.PluralizeLabel("change", "changes", remaining)))
-	}
-
 	return &templates.PausedApplyCauseData{
 		Heading: "Schema changes differ from the plan this apply was started from",
-		Entries: entries,
+		Entries: capPlanDriftEntries(entries),
 	}
 }
 
@@ -1687,7 +1682,7 @@ func normalizePlanNamespace(namespace string) string {
 
 // markAutoApplyCommentRefused edits the comment an automatic apply posted
 // before a change gate refused it, so its footer says the apply did not run
-// instead of "Applying automatically". It is best effort: a failed edit leaves
+// instead of "Applying now". It is best effort: a failed edit leaves
 // the refusal comment, which is posted either way, as the correct record. A
 // nil comment, the apply-confirm path, has nothing to edit. The edit claims only
 // what happened: the lock released only when this refusal released it, and the

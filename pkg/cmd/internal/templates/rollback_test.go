@@ -104,3 +104,46 @@ func TestRollbackPlanListsADivergentShardsStatement(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(preview, "ADD INDEX `idx_status`"))
 	assert.Equal(t, 2, strings.Count(preview, "  orders (alter):\n"))
 }
+
+// The CLI names the type changes of the apply being rolled back that the
+// rollback leaves in place, as text rather than SQL, and prints nothing when
+// there are none.
+func TestWriteRollbackKeeps(t *testing.T) {
+	plan := &apitypes.PlanResponse{
+		DatabaseType: "postgres",
+		RollbackKeeps: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'happy'", Label: "'happy'"},
+			{Namespace: "app", Name: "status", DDL: "CREATE TYPE app.status AS ENUM ('new')"},
+		},
+	}
+	output := ansi.Strip(captureStdout(t, func() { WriteRollbackKeeps(plan, "apply-xyz") }))
+	assert.Equal(t, "\n⚠️  Rolling back apply-xyz does not undo:\n\n"+
+		"  - the label 'happy' on app.mood: PostgreSQL can't remove an enum label\n"+
+		"  - the type app.status: rollback reverses only table changes\n", output)
+
+	assert.Empty(t, captureStdout(t, func() { WriteRollbackKeeps(&apitypes.PlanResponse{}, "apply-xyz") }))
+}
+
+// A rejected rollback's fix is a PR that undoes the apply, which cannot
+// remove an enum label, so the CLI names the label beneath the refusal and
+// leaves out a type the apply created.
+func TestWriteRejectedRollbackLabels(t *testing.T) {
+	plan := &apitypes.PlanResponse{
+		RollbackKeeps: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", Label: "'happy'"},
+			{Namespace: "app", Name: "status"},
+		},
+	}
+	output := ansi.Strip(captureStdout(t, func() { WriteRejectedRollbackLabels(plan) }))
+	assert.Equal(t, "⚠️  A PR that undoes this apply can't drop the label 'happy' from the existing type app.mood, since PostgreSQL can't remove an enum label.\n\n", output)
+
+	plan.RollbackKeeps = append(plan.RollbackKeeps, &apitypes.RollbackKeptChange{Namespace: "app", Name: "mood", Label: "'sad'"})
+	output = ansi.Strip(captureStdout(t, func() { WriteRejectedRollbackLabels(plan) }))
+	assert.Equal(t, "⚠️  A PR that undoes this apply can't drop these labels from their existing types, since PostgreSQL can't remove an enum label:\n\n"+
+		"  - the label 'happy' on app.mood\n"+
+		"  - the label 'sad' on app.mood\n\n", output)
+
+	assert.Empty(t, captureStdout(t, func() {
+		WriteRejectedRollbackLabels(&apitypes.PlanResponse{RollbackKeeps: []*apitypes.RollbackKeptChange{{Namespace: "app", Name: "status"}}})
+	}))
+}

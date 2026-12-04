@@ -45,6 +45,10 @@ type ApplyCmd struct {
 
 // Run executes the apply command.
 func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
+	// Read from the format the operator chose, before the watch resolves it
+	// for the terminal, so redirecting output never changes the deploy.
+	deferDeploy := reviewsDeploy(cmd.DeferDeploy, cmd.Watch, cmd.Output)
+	cmd.Output = cmd.Output.forTerminal(watchTerminal())
 	if cmd.NoLock && cmd.Force {
 		return fmt.Errorf("--force requires locking to break an existing lock; remove --no-lock to use it")
 	}
@@ -56,6 +60,14 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	cfg, err := LoadCLIConfig(cmd.SchemaDir)
 	if err != nil {
 		return err
+	}
+
+	fromProject, err := g.applyProjectProfile(cfg)
+	if err != nil {
+		return err
+	}
+	if fromProject && cmd.Output != OutputFormatJSON {
+		writeProjectProfile(os.Stdout, g.Profile)
 	}
 
 	ep, err := resolveEndpoint(g.Endpoint, g.Profile)
@@ -388,7 +400,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// what each runs. Members the server listed as refused were turned away
 	// before the prompt; a member whose own plan apply creation refuses
 	// without having listed it is refused by POST /api/apply instead.
-	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, cmd.DeferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", lockID, cmd.DeferCutover, deferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil {
 		if lockCreated && neverSubmitted(err) {
 			return releaseUnsubmittedLock(ep, cfg.Database, cfg.Type, owner, lockID, err)
@@ -450,7 +462,9 @@ func childWorkSettled(progress *apitypes.ProgressResponse) bool {
 // This command's own apply has settled by then, so the condition keeps the
 // lock only for an apply another command of the same owner started under the
 // same row, and a row taken again since is left alone. A server that reported
-// no row ID leaves no safe release, so the lock is kept.
+// no row ID leaves no safe release, so the lock is kept. A release whose
+// result is unknown (see lockReleaseOutcomeUnknown) may have removed the lock,
+// so the operator is told it may still be held instead of that it was kept.
 func yieldLock(ep, database, dbType, owner, environment, applyID string, lockID int64) error {
 	if applyID == "" {
 		templates.WriteLockKept(database, dbType, "the server returned no apply ID to check")
@@ -488,6 +502,10 @@ func yieldLock(ep, database, dbType, owner, environment, applyID string, lockID 
 	if errors.Is(err, client.ErrLockNotOwned) {
 		templates.WriteLockHeldByAnotherOwner(database, dbType)
 		return nil
+	}
+	if lockReleaseOutcomeUnknown(err) {
+		templates.WriteLockReleaseUnknown(database, dbType)
+		return fmt.Errorf("release lock for %s: %w", database, err)
 	}
 	if err != nil {
 		templates.WriteLockKept(database, dbType, fmt.Sprintf("the server did not release it (%v)", err))
@@ -534,7 +552,8 @@ func lockKeptReason(applyID, environment string, progress *apitypes.ProgressResp
 // Three modes are available:
 //
 //   - interactive (default): Full-screen TUI with progress bars, spinners, and
-//     keyboard controls (stop, cutover). Requires a TTY. Provides a
+//     keyboard controls (stop, cutover). Requires a TTY; without one on
+//     stdin and stdout, the command uses log instead. Provides a
 //     rich, real-time view of progress. Best when a human is watching — local
 //     development, production operations, etc.
 //
@@ -569,6 +588,39 @@ const (
 // with the apply read a format the same way.
 func (f OutputFormat) interactive() bool {
 	return f != OutputFormatLog && f != OutputFormatJSON
+}
+
+// watchTerminal reports whether a person is at a terminal to drive the
+// interactive watcher, which reads keys from stdin and redraws stdout. It is
+// a variable that tests can stand in for.
+var watchTerminal = func() bool { return ui.IsTerminal(os.Stdin) && ui.IsTerminal(os.Stdout) }
+
+// forTerminal is the format a command follows progress in. The interactive
+// watcher needs a terminal on stdin and stdout, so without one, as under an
+// agent, in CI, or with output sent to a file, progress follows as log lines,
+// as -o log does, rather than failing once the change has started.
+func (f OutputFormat) forTerminal(hasTerminal bool) OutputFormat {
+	if f.interactive() && !hasTerminal {
+		return OutputFormatLog
+	}
+	return f
+}
+
+// reviewsDeploy reports whether a PlanetScale apply holds its deploy request
+// for review: when the operator asks with --defer-deploy, or watches in the
+// interactive watcher, which shows the deploy request and deploys on a key.
+// It reads the format the operator chose, not the one the watch falls back to
+// without a terminal, so a redirected stdout still holds the deploy for
+// review. Deploying without review is an explicit choice: -o log, -o json, or
+// --no-watch.
+func reviewsDeploy(deferDeploy, watch bool, chosen OutputFormat) bool {
+	return deferDeploy || (watch && chosen.interactive())
+}
+
+// followControlledApply follows the apply a control command acted on: in the
+// interactive watcher at a terminal, or as log lines without one.
+func followControlledApply(ctx context.Context, endpoint, applyID, environment string) error {
+	return WatchApplyProgressWithFormat(ctx, endpoint, applyID, environment, true, OutputFormatInteractive.forTerminal(watchTerminal()), 0)
 }
 
 // WatchApplyProgressWithFormat polls the progress API by apply ID with the
@@ -617,8 +669,8 @@ func watchAfterCutover(poller *progressPoller) error {
 		if len(tables) > 0 && !headerPrinted {
 			// Calculate max table name length for alignment
 			for _, tbl := range tables {
-				if len(tbl.TableName) > maxTableNameLen {
-					maxTableNameLen = len(tbl.TableName)
+				if name := ui.TerminalSafeLine(tbl.TableName); len(name) > maxTableNameLen {
+					maxTableNameLen = len(name)
 				}
 			}
 			headerPrinted = true
@@ -646,7 +698,7 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 		// Show green completion bar
 		for _, tbl := range tables {
 			bar := ui.ProgressBarComplete()
-			fmt.Printf("%*s: %s ✓ Complete\n", maxTableNameLen, tbl.TableName, bar)
+			fmt.Printf("%*s: %s ✓ Complete\n", maxTableNameLen, ui.TerminalSafeLine(tbl.TableName), bar)
 		}
 		fmt.Printf("\n\n%s\n", templates.FormatApplyCompleteWithSummary(countProgressResponseChanges(tables).summary(), applyID))
 		return nil
@@ -908,7 +960,9 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 		key, val := kvs[i], kvs[i+1]
 		line = append(line, ' ')
 		if key == "msg" {
-			// Message is rendered as just the value, with color
+			// Message is rendered as just the value, with color. It can carry
+			// engine text, so it is held to one line without control runes.
+			val = ui.TerminalSafeInline(val)
 			c := msgColor(val)
 			line = paint(line, c)
 			line = append(line, val...)
@@ -933,6 +987,8 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 }
 
 // logfmtNeedsQuoting returns true if the value needs quoting in logfmt output.
+// A value holding any rune the terminal would act on is quoted, so it goes
+// through logfmtEscape, which removes it.
 func logfmtNeedsQuoting(s string) bool {
 	if s == "" {
 		return true
@@ -942,7 +998,7 @@ func logfmtNeedsQuoting(s string) bool {
 			return true
 		}
 	}
-	return false
+	return ui.TerminalSafeLine(s) != s
 }
 
 // collapseDDL collapses a multi-line DDL statement into a single line for log output.
@@ -963,10 +1019,11 @@ func collapseDDL(ddl string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// logfmtEscape appends val to b, escaping backslashes, quotes, and control characters.
+// logfmtEscape appends val to b, escaping backslashes, quotes, line breaks and
+// tabs. Values carry server text, so every other rune a terminal acts on (ESC,
+// C1 runes, bidirectional overrides) is dropped rather than printed.
 func logfmtEscape(b []byte, val string) []byte {
-	for i := range len(val) {
-		c := val[i]
+	for _, c := range val {
 		switch c {
 		case '\\':
 			b = append(b, '\\', '\\')
@@ -979,7 +1036,7 @@ func logfmtEscape(b []byte, val string) []byte {
 		case '\t':
 			b = append(b, '\\', 't')
 		default:
-			b = append(b, c)
+			b = append(b, ui.TerminalSafe(string(c))...)
 		}
 	}
 	return b
@@ -1027,7 +1084,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		}
 		// Emit deploy request URL once when it first appears
 		if log.deployRequestURL == "" {
-			if url := result.Metadata["deploy_request_url"]; url != "" {
+			if url := ui.TerminalSafeLine(result.Metadata["deploy_request_url"]); url != "" {
 				log.deployRequestURL = url
 				log.emit("msg", "Deploy request", "url", url)
 			}
@@ -1123,8 +1180,9 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		if globalNorm != lastGlobalState {
 			// Emit global state changes that aren't covered by per-table events
 			switch {
-			case state.IsState(curState, state.Apply.WaitingForDeploy) && lastGlobalState != "":
-				log.emit("msg", "Deploy request ready — waiting for deploy")
+			case state.IsState(curState, state.Apply.WaitingForDeploy):
+				log.emit("msg", fmt.Sprintf("Deploy request ready — review it, then run '%s' to deploy",
+					templates.ControlCommand("start", poller.applyID, poller.environment)))
 			case state.IsState(curState, state.Apply.WaitingForCutover) && lastGlobalState != "":
 				log.emit("msg", "Waiting for cutover")
 			case state.IsState(curState, state.Apply.Recovering) && lastGlobalState != "":

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // ANSI styling codes
@@ -167,6 +168,9 @@ func FormatApplyComplete() string {
 	return fmt.Sprintf("%s%s✓ Apply complete!%s", ANSIBold, ANSIGreen, ANSIReset)
 }
 
+// FormatApplyCompleteWithSummary returns the "Apply complete" message with the
+// change summary and the apply ID, whose control runes are removed since it
+// can come from a server response.
 func FormatApplyCompleteWithSummary(summary, applyID string) string {
 	msg := FormatApplyComplete()
 	if summary != "" {
@@ -175,11 +179,16 @@ func FormatApplyCompleteWithSummary(summary, applyID string) string {
 	if applyID == "" {
 		return msg
 	}
-	return fmt.Sprintf("%s Apply ID: %s", msg, applyID)
+	return fmt.Sprintf("%s Apply ID: %s", msg, ui.TerminalSafeLine(applyID))
 }
 
-// FormatApplyFailed returns the styled "Apply failed" message with recovery guidance.
-func FormatApplyFailed() string {
+// FormatApplyFailed returns the styled failure message with recovery
+// guidance. A failed rollback is named as one, and its guidance finishes the
+// undo rather than offering a new apply, which would plan the change again.
+func FormatApplyFailed(rollback bool) string {
+	if rollback {
+		return fmt.Sprintf("%s%s✗ Rollback failed%s", ANSIBold, ANSIRed, ANSIReset) + "\n\n" + presentation.RollbackFailedRecovery
+	}
 	return FormatApplyFailedHeadline() + "\n\nFix the issue above, then run a new apply.\nThe new apply " + presentation.NewApplyRunsWhatRemains + "."
 }
 

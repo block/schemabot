@@ -823,6 +823,18 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 // Cancelled forward applies additionally require that no completed forward
 // task exists under this or an earlier apply for the target.
 func (s *checkStore) MarkActionRequiredForApply(ctx context.Context, check *storage.Check, apply *storage.Apply) (bool, error) {
+	return s.markActionRequiredForApply(ctx, check, apply, false)
+}
+
+// MarkActionRequiredForHeldApply is MarkActionRequiredForApply with one more
+// predicate: the row must still be in progress and owned by this apply. The
+// predicate sits in the same UPDATE, so a plan that settles the row between
+// the caller's read and this write is never overwritten.
+func (s *checkStore) MarkActionRequiredForHeldApply(ctx context.Context, check *storage.Check, apply *storage.Apply) (bool, error) {
+	return s.markActionRequiredForApply(ctx, check, apply, true)
+}
+
+func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *storage.Check, apply *storage.Apply, heldOnly bool) (bool, error) {
 	canonicalizeCheck(check)
 	targets, withWork, refused := rolloutTargetsKeptWithSummary(check)
 	var checkRunID any
@@ -837,6 +849,12 @@ func (s *checkStore) MarkActionRequiredForApply(ctx context.Context, check *stor
 	if state.IsState(apply.State, state.Apply.Cancelled) && !apply.IsRollback() {
 		completedTaskPredicate = s.completedForwardTaskPredicate(false)
 		args = append(args, apply.ID, state.Task.Completed)
+	}
+	heldPredicate := ""
+	if heldOnly {
+		heldPredicate = `
+		  AND status = ? AND apply_id = ?`
+		args = append(args, checkStatusInProgress, apply.ID)
 	}
 	lease := apply.Lease()
 	if lease.Valid() {
@@ -868,7 +886,7 @@ func (s *checkStore) MarkActionRequiredForApply(ctx context.Context, check *stor
 		      AND newer.database_type = checks.database_type
 		      AND newer.database_name = checks.database_name
 		      AND newer.id > ?
-		  )`+completedTaskPredicate+leasePredicate+`
+		  )`+completedTaskPredicate+heldPredicate+leasePredicate+`
 	`, args...)
 	if err != nil {
 		return false, err

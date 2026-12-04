@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -2151,6 +2152,12 @@ func (c *LocalClient) stopEngineForTasks(ctx context.Context, eng engine.Engine,
 			if err := c.resolveFailedEngineStop(ctx, eng, task, creds, req.ResumeState, stopErr); err != nil {
 				return endSweep(task, err)
 			}
+			if eachTarget && refusalTookEffect(stopErr) {
+				c.logger.Info("the stop took effect on this target's retryable failure; the stop continues to the remaining targets",
+					task.LogAttrs()...)
+				stopped = append(stopped, task)
+				continue
+			}
 			if eachTarget {
 				c.logger.Info("engine has no live work for this target; the stop continues to the remaining targets",
 					append(task.LogAttrs(), "error", stopErr)...)
@@ -2276,6 +2283,12 @@ func (c *LocalClient) cancelEngineForTasks(ctx context.Context, eng engine.Engin
 			if err := c.resolveFailedEngineCancel(ctx, eng, task, creds, req.ResumeState, cancelErr); err != nil {
 				return endSweep(task, err)
 			}
+			if refusalTookEffect(cancelErr) {
+				c.logger.Info("the cancel took effect on this target's retryable failure; the cancel continues to the remaining targets",
+					task.LogAttrs()...)
+				cancelled = append(cancelled, task)
+				continue
+			}
 			c.logger.Info("engine has no live work for this target; the cancel continues to the remaining targets",
 				append(task.LogAttrs(), "error", cancelErr)...)
 			continue
@@ -2322,9 +2335,12 @@ func (c *LocalClient) resolveFailedEngineCancel(ctx context.Context, eng engine.
 	}
 	// A settled-outcome refusal means the change already settled on an outcome
 	// a cancel must not replace; it surfaces so the pending-request path
-	// resolves the request and the drive records the engine's own outcome.
+	// resolves the request and the drive records the engine's own outcome. A
+	// failure the drive will retry has not settled, so it is read first.
 	if engine.IsSettledOutcome(cancelErr) {
-		return fmt.Errorf("cancel engine for task %s: %w", task.TaskIdentifier, cancelErr)
+		return c.resolveSettledOutcomeControl(ctx, eng, task, creds, resumeState, "cancel", cancelErr, func(err error) error {
+			return fmt.Errorf("cancel engine for task %s: %w", task.TaskIdentifier, err)
+		})
 	}
 	progress, probeErr := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
 		Database:    c.config.Database,
@@ -2363,6 +2379,67 @@ func (c *LocalClient) resolveFailedEngineCancel(ctx context.Context, eng engine.
 	return nil
 }
 
+// resolveSettledOutcomeControl decides a stop or cancel an engine refused
+// because the change failed. A failure the engine marks retryable is not a
+// settled outcome: the drive is about to run the failed step again, and
+// nothing is running until it does. A command that arrived while that step
+// ran waits for exactly this point, so it takes effect: it resolves to nil and
+// the caller records the tasks stopped or cancelled, which keeps the failed
+// step from running again. A cancel then removes what the change left on the
+// target, and a stop keeps it as the point a start resumes from. A failure the
+// engine does not mark retryable stands, and the refusal surfaces through wrap
+// unchanged. When the probe cannot tell which, the refusal surfaces without
+// its settled-outcome type, so the request stays pending and a later claim
+// asks again, rather than either replacing a failure that stands or dropping
+// a command the drive would then run past.
+//
+// Only an engine that runs the change in this process is read this way. A
+// provider that reports a retryable failure retries the change itself, which
+// is live work the provider's own control answers for.
+func (c *LocalClient) resolveSettledOutcomeControl(ctx context.Context, eng engine.Engine, task *storage.Task, creds *engine.Credentials, resumeState *engine.ResumeState, operation string, controlErr error, wrap func(error) error) error {
+	if engine.ProgressIsExternallyAuthoritative(eng) {
+		return wrap(controlErr)
+	}
+	progress, probeErr := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
+		Database:    c.config.Database,
+		Credentials: creds,
+		ResumeState: resumeState,
+	})
+	if probeErr != nil {
+		c.logger.Warn("engine refused the "+operation+" over a failure, and the probe that tells whether the drive will retry it failed; the "+operation+" stays pending for a later claim",
+			append(task.LogAttrs(), "probe_error", probeErr, "error", controlErr)...)
+		return fmt.Errorf("%s engine for task %s: the engine refused over a failure and whether it is retryable could not be read (%w): %s", operation, task.TaskIdentifier, probeErr, controlErr.Error())
+	}
+	if !failureIsRetried(progress) {
+		engineState := ""
+		if progress != nil {
+			engineState = string(progress.State)
+		}
+		c.logger.Info("engine refused the "+operation+" over a failure that stands; the request resolves and the failure is recorded",
+			append(task.LogAttrs(), "engine_state", engineState, "error", controlErr)...)
+		return wrap(controlErr)
+	}
+	c.logger.Info(operation+" takes effect after the running step failed retryably: the step is not run again",
+		append(task.LogAttrs(), "engine_state", string(progress.State), "failure", progress.ErrorMessage)...)
+	return nil
+}
+
+// failureIsRetried reports whether a probe shows a failure the drive runs
+// again rather than one the change settled on.
+// refusalTookEffect reports whether a stop or cancel the engine refused, and
+// that resolveFailedEngineStop or resolveFailedEngineCancel then resolved
+// without an error, took effect on its target. A settled-outcome refusal
+// resolves without an error only over a failure the drive would retry, which
+// the command ends (resolveSettledOutcomeControl); every other refusal that
+// resolves found no live work on the target.
+func refusalTookEffect(controlErr error) bool {
+	return engine.IsSettledOutcome(controlErr)
+}
+
+func failureIsRetried(progress *engine.ProgressResult) bool {
+	return progress != nil && progress.State == engine.StateFailed && progress.Retryable
+}
+
 // resolveFailedEngineStop decides whether a failed engine stop may still
 // complete durably. A stop that cannot reach any running work has nothing left
 // to pause — the persisted checkpoint is already the resume point a stop
@@ -2395,9 +2472,12 @@ func (c *LocalClient) resolveFailedEngineStop(ctx context.Context, eng engine.En
 	// A settled-outcome refusal means the change already settled on an outcome
 	// a stop must not relabel as a resumable pause; it surfaces so the
 	// pending-request path resolves the request and the drive records the
-	// engine's own outcome.
+	// engine's own outcome. A failure the drive will retry has not settled, so
+	// it is read first.
 	if engine.IsSettledOutcome(stopErr) {
-		return c.wrapFailedEngineStop(task, stopErr)
+		return c.resolveSettledOutcomeControl(ctx, eng, task, creds, resumeState, "stop", stopErr, func(err error) error {
+			return c.wrapFailedEngineStop(task, err)
+		})
 	}
 	progress, probeErr := c.progressWithEngine(ctx, eng, &engine.ProgressRequest{
 		Database:    c.config.Database,
@@ -2594,7 +2674,7 @@ func firstFailedTaskError(tasks []*storage.Task) string {
 	for _, failedState := range []string{state.Task.Failed, state.Task.FailedRetryable} {
 		for _, task := range tasks {
 			if state.IsState(task.State, failedState) && task.ErrorMessage != "" {
-				return fmt.Sprintf("table %s failed: %s", task.TableName, task.ErrorMessage)
+				return presentation.TableFailedReason(task.TableName, task.ErrorMessage)
 			}
 		}
 	}

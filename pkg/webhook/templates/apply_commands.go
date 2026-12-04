@@ -315,6 +315,10 @@ type blockedRejection struct {
 	title   string
 	heading string
 	fix     string
+	// rollback marks a rejected rollback. Its fix is a PR that undoes the
+	// apply, so it names the enum labels the apply added, which no PR can
+	// remove.
+	rollback bool
 }
 
 var (
@@ -324,9 +328,10 @@ var (
 		fix:     presentation.BlockedChangesFix,
 	}
 	blockedRollbackRejection = blockedRejection{
-		title:   "Schema Rollback Plan",
-		heading: "Rollback rejected",
-		fix:     "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		title:    "Schema Rollback Plan",
+		heading:  "Rollback rejected",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		rollback: true,
 	}
 )
 
@@ -360,9 +365,12 @@ func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejecti
 	n := blockedStatementCount(data.BlockedChanges)
 	fmt.Fprintf(&sb, "**"+glyph.Refused+" %s**: %d planned %s the engine refuses to execute\n", words.heading, n, pluralize("change", n))
 	for _, c := range data.BlockedChanges {
-		writeEngineReasonItem(&sb, blockedChangeLabel(c), c.Reason)
+		writeBlockedChangeItem(&sb, c, blockedChangeLabel(c))
 	}
 	sb.WriteString("\n" + words.fix + "\n")
+	if words.rollback {
+		writeRejectedRollbackLabels(&sb, data.RollbackKeeps.Changes)
+	}
 
 	return appendAgentHint(sb.String(), data.AgentHint)
 }
@@ -834,6 +842,36 @@ func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, actio
 	fmt.Fprintf(&sb, "%s %s. %s before applying to %s.\n\n", capitalizeFirst(priorEnv), status, action, environment)
 	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", priorEnv)
 
+	return offerSupportChannel(sb.String())
+}
+
+// RenderApplyBlockedByPriorCheck links to the authoritative check when its remedy is unknown.
+func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL string) string {
+	var sb strings.Builder
+	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
+	fmt.Fprintf(&sb, "The %s check is blocking this apply. [Open the %s check](%s) for details.\n", priorEnv, priorEnv, checkURL)
+	return offerSupportChannel(sb.String())
+}
+
+// RenderPendingPriorDatabases names the requested database and the earlier environment's blockers.
+func RenderPendingPriorDatabases(database, environment, priorEnv, tenant string, pending []string) string {
+	var sb strings.Builder
+	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
+	command := func(name string) string {
+		return AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s -d %s", priorEnv, name), tenant)
+	}
+	if len(pending) == 1 {
+		fmt.Fprintf(&sb, "**%s database with pending schema changes**: `%s`\n\n", capitalizeFirst(priorEnv), pending[0])
+		fmt.Fprintf(&sb, "Apply `%s` in %s before retrying the %s apply.\n\n```\n%s\n```\n", pending[0], priorEnv, environment, command(pending[0]))
+	} else {
+		fmt.Fprintf(&sb, "**%d %s databases have pending schema changes.** Apply each in %s before retrying the %s apply.\n\n", len(pending), priorEnv, priorEnv, environment)
+		fmt.Fprintf(&sb, "| %s database | Apply command |\n|---|---|\n", capitalizeFirst(priorEnv))
+		for _, name := range pending {
+			fmt.Fprintf(&sb, "| `%s` | `%s` |\n", name, command(name))
+		}
+	}
 	return offerSupportChannel(sb.String())
 }
 

@@ -344,21 +344,29 @@ func TestWriteTableErrorLine(t *testing.T) {
 
 func TestTaskErrorAddsDetail(t *testing.T) {
 	t.Run("identical after sanitization is suppressed", func(t *testing.T) {
-		assert.False(t, taskErrorAddsDetail("copy failed\r\n", "copy failed"))
+		assert.False(t, taskErrorAddsDetail("users", "copy failed\r\n", "copy failed"))
 	})
 
 	t.Run("errors differing only in redacted endpoints are suppressed", func(t *testing.T) {
-		assert.False(t, taskErrorAddsDetail(
+		assert.False(t, taskErrorAddsDetail("users",
 			"dial tcp 10.0.0.5:3306: i/o timeout",
 			"dial tcp 10.0.0.9:3306: i/o timeout"))
 	})
 
+	t.Run("apply error prefixed with the table name is suppressed", func(t *testing.T) {
+		assert.False(t, taskErrorAddsDetail("users", "copy failed", "table users failed: copy failed"))
+	})
+
+	t.Run("apply error naming another table still adds detail", func(t *testing.T) {
+		assert.True(t, taskErrorAddsDetail("users", "copy failed", "table orders failed: copy failed"))
+	})
+
 	t.Run("distinct errors still add detail", func(t *testing.T) {
-		assert.True(t, taskErrorAddsDetail("checksum mismatch on chunk 42", "copy failed"))
+		assert.True(t, taskErrorAddsDetail("users", "checksum mismatch on chunk 42", "copy failed"))
 	})
 
 	t.Run("whitespace-only task error adds nothing", func(t *testing.T) {
-		assert.False(t, taskErrorAddsDetail("  \n", "copy failed"))
+		assert.False(t, taskErrorAddsDetail("users", "  \n", "copy failed"))
 	})
 }
 

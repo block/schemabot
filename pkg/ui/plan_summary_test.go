@@ -86,6 +86,24 @@ func TestPlanSummaryPartsNamesOtherStatementsOnlyBesideTypedCounts(t *testing.T)
 	assert.Empty(t, PlanSummaryParts(PlanCounts{}, 0, false))
 }
 
+// A refused statement is counted in its own closing clause and in no other:
+// it does not run, so a plan made only of refusals never reads as a table to
+// alter or as raw DDL statements, and the raw fallback counts only the
+// statements that are not refused.
+func TestPlanSummaryPartsCountsRefusedStatementsApart(t *testing.T) {
+	var counts PlanCounts
+	counts.AddTable("public", "alter", "posts")
+	counts.AddRefused()
+	counts.AddRefused()
+	assert.Equal(t, []string{"1 table to alter", "2 changes refused"}, PlanSummaryParts(counts, 3, false))
+	assert.Equal(t, []string{"**1** table to alter", "**2** changes refused"}, PlanSummaryParts(counts, 3, true))
+
+	var refusedOnly PlanCounts
+	refusedOnly.AddRefused()
+	assert.Equal(t, []string{"1 change refused"}, PlanSummaryParts(refusedOnly, 1, false))
+	assert.Equal(t, []string{"2 DDL statements", "1 change refused"}, PlanSummaryParts(refusedOnly, 3, false), "an unclassified plan reports only the statements that are not refused as DDL")
+}
+
 // Labels added to an enum type are counted once per type, beside the table
 // work, however many labels the plan adds to it, and equal type names in two
 // namespaces are two types.
@@ -101,4 +119,17 @@ func TestPlanCountsCountsATypeOncePerType(t *testing.T) {
 	assert.Zero(t, counts.Other)
 	assert.Equal(t, []string{"1 table to alter", "2 types to alter"}, PlanSummaryParts(counts, 4, false))
 	assert.Equal(t, []string{"**1** type to alter"}, PlanSummaryParts(PlanCounts{TypesAltered: 1}, 1, true))
+}
+
+// A type the plan creates is counted once, apart from the types it alters.
+func TestPlanCountsCountsACreatedType(t *testing.T) {
+	var counts PlanCounts
+	counts.AddTable("app", "create_type", "order_status")
+	counts.AddTable("app", "create_type", "order_status")
+	counts.AddTable("app", "alter_type", "payment_state")
+
+	assert.Equal(t, 1, counts.TypesCreated)
+	assert.Equal(t, 1, counts.TypesAltered)
+	assert.Zero(t, counts.Other)
+	assert.Equal(t, []string{"1 type to create", "1 type to alter"}, PlanSummaryParts(counts, 3, false))
 }

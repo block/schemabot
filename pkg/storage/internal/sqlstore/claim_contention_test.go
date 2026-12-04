@@ -39,7 +39,7 @@ func TestMySQLOperationClaimContention(t *testing.T) {
 }
 
 func TestPostgresOperationClaimContention(t *testing.T) {
-	_, db := testutil.StartPostgres(t, "operation_claim_contention")
+	_, db := testutil.StartSharedPostgres(t, "operation_claim_contention")
 	applyPostgresTestSchema(t, db)
 	testOperationClaimContention(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

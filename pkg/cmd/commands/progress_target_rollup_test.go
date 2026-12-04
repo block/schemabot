@@ -73,7 +73,7 @@ func TestProgressCmd_MultiTargetDeploymentsRenderAsRollups(t *testing.T) {
 	var runErr error
 	output := captureStdout(func() {
 		cmd := ProgressCmd{ControlFlags: ControlFlags{ApplyID: applyID}, Watch: false}
-		runErr = cmd.Run(&Globals{Endpoint: server.URL})
+		runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL})
 	})
 	require.NoError(t, runErr)
 	out := stripAnsi(output)

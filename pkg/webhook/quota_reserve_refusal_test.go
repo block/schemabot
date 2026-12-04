@@ -37,7 +37,7 @@ func TestConfigDiscoveryRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 		{
 			name:           "retried at the reset",
 			retriedAtReset: true,
-			summary:        "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry when the quota resets at 04:05 UTC.",
+			summary:        "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 04:05 UTC.",
 		},
 		{
 			name:           "not retried",
@@ -100,7 +100,7 @@ func TestAutoPlanDiscoveryRefusedByQuotaReserveSaysWhoRetries(t *testing.T) {
 		exception bool
 		want      string
 	}{
-		{name: "durable delivery retried at the reset", durable: true, want: "It will retry when the quota resets at "},
+		{name: "durable delivery retried at the reset", durable: true, want: "It will retry after the quota resets at "},
 		{name: "request path", durable: false, want: "Re-run this check after the quota resets at "},
 		{name: "durable schema exception delivery", durable: true, exception: true, want: "Re-run this check after the quota resets at "},
 	} {
@@ -184,6 +184,7 @@ func TestDurableDriverKeepsTheRetryPromiseWhenARunCrossesTheUnchargedWindow(t *t
 	event.ReceivedAt = time.Now().Add(-unchargedRefusalWindow + time.Hour)
 	store := newScriptedWebhookEventStore(event)
 	h := newDurableDriverHandler(t, store, nil, nil)
+	pinQuotaReserveJitter(h)
 	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
 	var marked atomic.Bool
 	h.durableWebhookProcessOverride = func(ctx context.Context, claimed *storage.WebhookEvent) (bool, error) {
@@ -201,7 +202,7 @@ func TestDurableDriverKeepsTheRetryPromiseWhenARunCrossesTheUnchargedWindow(t *t
 	require.Len(t, store.failedUncharged, 1)
 	failure := <-store.failedUncharged
 	require.NotNil(t, failure.retryAfter)
-	assert.True(t, resetAt.Equal(*failure.retryAfter), "retry at the quota reset %s, got %s", resetAt, failure.retryAfter)
+	assert.True(t, resetAt.Add(reserveJitter).Equal(*failure.retryAfter), "retry at the quota reset %s plus the jitter, got %s", resetAt, failure.retryAfter)
 }
 
 // A stored aggregate blocked by the quota reserve keeps blocking: a fold over
@@ -318,4 +319,127 @@ func TestDurableWebhookDriverAnswersQuotaReserveRefusalAtAttemptCapWithFixedLine
 	assert.NotContains(t, body, "requests remain")
 	assert.NotContains(t, body, "reserve of 100")
 	assert.NotContains(t, body, "fetch_file_content")
+}
+
+// quotaWaitNoteDriver is a durable driver whose every claim of a PR comment
+// command is refused by the quota reserve until the reset the test sets
+// before each claim, and whose PR comments land on the returned channel.
+func quotaWaitNoteDriver(t *testing.T, store *scriptedWebhookEventStore, commentStatus int) (*Handler, chan string, *time.Time) {
+	t.Helper()
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 16)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Body string `json:"body"`
+		}
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		comments <- body.Body
+		w.WriteHeader(commentStatus)
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 99}))
+	})
+	h := newDurableDriverHandler(t, store, nil, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())})
+	pinQuotaReserveJitter(h)
+	resetAt := new(time.Time)
+	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+		return true, quotaReserveRefusalError(*resetAt)
+	}
+	return h, comments, resetAt
+}
+
+// An apply comment whose reads the quota reserve refuses waits for the reset
+// without spending an attempt, and the PR is told so once: one SchemaBot line
+// naming the reset and saying there is nothing to do. A second deferral of the
+// same delivery, at a later reset, posts nothing more. The note is built from
+// the reset time alone, so the installation's remaining quota and reserve in
+// the refusal's text stay off the PR.
+func TestDurableCommandWaitingForQuotaResetIsNotedOncePerDelivery(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot apply -e production")
+	event.ID = 41
+	store := newScriptedWebhookEventStore(event, event)
+	h, comments, resetAt := quotaWaitNoteDriver(t, store, http.StatusCreated)
+
+	*resetAt = time.Date(2026, 11, 22, 15, 4, 30, 0, time.UTC)
+	require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+	*resetAt = time.Date(2026, 11, 22, 16, 4, 30, 0, time.UTC)
+	require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/2/webhook-driver-0"))
+
+	require.Len(t, store.failedUncharged, 2, "both claims wait for the reset without spending an attempt")
+	require.Empty(t, store.failed)
+	require.Len(t, comments, 1, "the wait is noted once per delivery, not once per deferral")
+	body := <-comments
+	assert.Equal(t, "ℹ️ `apply` for `production` is waiting: SchemaBot is holding back its remaining GitHub API quota for check runs. "+
+		"It will retry after the quota resets at 15:05 UTC, so there is nothing to do.", body)
+	for _, raw := range []string{"40 requests", "requests remain", "reserve of 100", "fetch_file_content", "api.github.com", ghclient.ErrGitHubQuotaReserved.Error()} {
+		assert.NotContains(t, body, raw, "the note never carries the refusal's own text")
+	}
+}
+
+// A refusal that spends an attempt, past the uncharged window, still waits for
+// the reset, so it is noted too. A refusal that ends the delivery is not: its
+// terminal answer already tells the author to comment again.
+func TestDurableCommandQuotaWaitNoteFollowsTheRetry(t *testing.T) {
+	t.Run("a charged refusal that retries at the reset", func(t *testing.T) {
+		event := durableIssueCommentEvent("schemabot apply -e production")
+		event.ReceivedAt = time.Now().Add(-unchargedRefusalWindow - time.Minute)
+		store := newScriptedWebhookEventStore(event)
+		h, comments, resetAt := quotaWaitNoteDriver(t, store, http.StatusCreated)
+		*resetAt = time.Date(2026, 11, 22, 15, 4, 30, 0, time.UTC)
+
+		require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+
+		failure := <-store.failed
+		require.NotNil(t, failure.retryAfter)
+		require.Len(t, comments, 1)
+		assert.Contains(t, <-comments, "It will retry after the quota resets at 15:05 UTC")
+	})
+
+	t.Run("a refusal that ends the delivery", func(t *testing.T) {
+		event := durableIssueCommentEvent("schemabot apply -e production")
+		event.ReceivedAt = time.Now().Add(-unchargedRefusalWindow - time.Minute)
+		event.Attempts = maxDurableWebhookAttempts - 1
+		store := newScriptedWebhookEventStore(event)
+		h, comments, resetAt := quotaWaitNoteDriver(t, store, http.StatusCreated)
+		*resetAt = time.Date(2026, 11, 22, 15, 4, 30, 0, time.UTC)
+
+		require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+
+		failure := <-store.failed
+		require.Nil(t, failure.retryAfter)
+		require.Len(t, comments, 1, "only the terminal answer is posted")
+		assert.Contains(t, <-comments, "Comment the command again after the quota resets at 15:05 UTC.")
+	})
+}
+
+// A note that does not reach the PR is not retried and does not change how
+// the delivery waits: it is deferred for the reset either way, and its later
+// deferrals post nothing.
+func TestDurableCommandQuotaWaitNoteThatFailsKeepsTheDeferral(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot apply -e production")
+	event.ID = 41
+	store := newScriptedWebhookEventStore(event, event)
+	h, comments, resetAt := quotaWaitNoteDriver(t, store, http.StatusInternalServerError)
+	*resetAt = time.Date(2026, 11, 22, 15, 4, 30, 0, time.UTC)
+
+	require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+	attempted := len(comments)
+	require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+
+	require.Len(t, store.failedUncharged, 2, "both claims are deferred for the reset")
+	require.Empty(t, store.failed)
+	assert.Positive(t, attempted, "the first deferral tried to post the note")
+	assert.Len(t, comments, attempted, "the second deferral does not try again")
+}
+
+// Only a PR comment command is told about the wait. An auto-plan delivery the
+// reserve refuses answers on its Check Run, so the PR gets no comment.
+func TestDurableAutoPlanWaitingForQuotaResetPostsNoComment(t *testing.T) {
+	store := newScriptedWebhookEventStore(durablePullRequestEvent(t))
+	h, comments, resetAt := quotaWaitNoteDriver(t, store, http.StatusCreated)
+	*resetAt = time.Date(2026, 11, 22, 15, 4, 30, 0, time.UTC)
+
+	require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+
+	require.Len(t, store.failedUncharged, 1)
+	assert.Empty(t, comments)
+	assert.Empty(t, store.quotaWaitNoted, "no note is recorded for a delivery that posts none")
 }

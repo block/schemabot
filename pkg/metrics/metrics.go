@@ -1916,6 +1916,7 @@ type WebhookFailureReason string
 
 const (
 	WebhookFailurePRFileCap       WebhookFailureReason = "pr_file_cap"
+	WebhookFailureInvalidConfig   WebhookFailureReason = "invalid_config"
 	WebhookFailureInvalidPayload  WebhookFailureReason = "invalid_payload"
 	WebhookFailureUnresolvedRoute WebhookFailureReason = "unresolved_route"
 	WebhookFailureOther           WebhookFailureReason = "other"
@@ -1927,7 +1928,7 @@ const (
 // in logs, not additional metric dimensions.
 func RecordWebhookPermanentFailure(ctx context.Context, appName, eventType, action, repo string, reason WebhookFailureReason) {
 	switch reason {
-	case WebhookFailurePRFileCap, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
+	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
 	default:
 		reason = WebhookFailureOther
 	}

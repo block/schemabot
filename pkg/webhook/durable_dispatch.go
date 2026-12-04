@@ -16,6 +16,8 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 const (
@@ -62,6 +64,13 @@ const (
 	// so the extra spreads them out, and it keeps a retry from landing on a
 	// reset that GitHub's clock has not reached yet.
 	primaryRateLimitRetryJitter = 30 * time.Second
+
+	// quotaReserveRetryJitter is the most a delivery the GitHub quota reserve
+	// refused adds to the reset time before it retries. Every delivery the
+	// reserve refused for an installation waits for the same reset, so without
+	// the extra they would all replay their reads in the same second and drain
+	// the fresh quota down to the reserve again.
+	quotaReserveRetryJitter = time.Minute
 )
 
 // durableWebhookRetryDelay returns how long to wait before retrying a delivery
@@ -456,6 +465,10 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			rateLimitResetAt, rateLimited = ghclient.PrimaryRateLimitResetAt(processErr)
 		}
 		resetWaitedOut := rateLimited && primaryRateLimitResetWaitedOut(event, rateLimitResetAt, now)
+		jitter := durableWebhookRetryJitter
+		if h.durableWebhookRetryJitterOverride != nil {
+			jitter = h.durableWebhookRetryJitterOverride
+		}
 		switch {
 		case !retry:
 			failureReason = durableFailureReason(processErr)
@@ -475,7 +488,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		case refusedByQuotaReserve && refusalUncharged:
 			// Every retry before the reset would be refused the same way, so
 			// the delivery waits for the reset, and the wait costs no attempt.
-			retryAt = quotaReserveRetryAt(refusal.ResetAt, now)
+			retryAt = quotaReserveRetryAt(refusal.ResetAt, now, jitter)
 			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
 			outcome = "quota_reserve_deferred"
 		case rateLimited && refusalIsUncharged(event, now):
@@ -489,16 +502,12 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			// event.Attempts already counts this claim, so the first failure
 			// waits the base delay and each later one waits twice as long,
 			// plus a random spread.
-			jitter := durableWebhookRetryJitter
-			if h.durableWebhookRetryJitterOverride != nil {
-				jitter = h.durableWebhookRetryJitterOverride
-			}
 			retryAt = now.Add(durableWebhookRetryWait(event.Attempts, jitter))
 			if refusedByQuotaReserve {
 				// Past the uncharged window the delivery still waits for the
 				// reset, but the refusal spends an attempt (see
 				// unchargedRefusalWindow).
-				retryAt = quotaReserveRetryAt(refusal.ResetAt, now)
+				retryAt = quotaReserveRetryAt(refusal.ResetAt, now, jitter)
 			} else if rateLimited {
 				// Past the uncharged window the delivery still waits for the
 				// reset, but the rate limit spends an attempt (see
@@ -546,13 +555,20 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 				"action", event.Action, "repo", event.Repository, "pr", event.PullRequest,
 				"attempts", event.Attempts, "failure_reason", string(failureReason), "origin", origin, "error", processErr,
 			}
-			if failureReason == metrics.WebhookFailurePRFileCap {
+			switch failureReason {
+			case metrics.WebhookFailurePRFileCap:
 				// The PR itself is the cause. A redelivery replays the same
 				// truncated file list, so the fix is a smaller PR, not an
 				// operator retry.
 				h.logger.Warn("durable webhook delivery is dead-lettered because the pull request changes more files than GitHub lists; reduce the PR so SchemaBot can read its full diff",
 					deadLetterAttrs...)
-			} else {
+			case metrics.WebhookFailureInvalidConfig:
+				// The PR's own schemabot.yaml is the cause. A redelivery reads
+				// the same file at the same commit, so the fix is a push that
+				// corrects it, not an operator retry.
+				h.logger.Warn("durable webhook delivery is dead-lettered because a schemabot.yaml at the pull request's head is not valid; the author fixes the file and pushes a commit",
+					append(deadLetterAttrs, "head_sha", event.HeadSHA)...)
+			default:
 				h.logger.Error("durable webhook delivery failed permanently and is dead-lettered; re-run it with GitHub Redeliver for an organic delivery, or a new head push / SchemaBot check re-run for a synthesized one",
 					deadLetterAttrs...)
 			}
@@ -564,6 +580,12 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		}
 		if refusedByQuotaReserve {
 			h.logQuotaReserveRetry(driverID, event, refusal, retryAt, outcome)
+		}
+		// A retry time means the refused delivery waits for the reset, charged
+		// or not; a refusal that ended the delivery already got its terminal
+		// answer above.
+		if refusedByQuotaReserve && !retryAt.IsZero() {
+			h.postDurableCommandQuotaWaitNote(finishCtx, driverID, store, event, refusal)
 		}
 		if rateLimited {
 			h.logPrimaryRateLimitRetry(driverID, event, rateLimitResetAt, retryAt, outcome)
@@ -783,12 +805,13 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 			"pr", event.PullRequest, "error", err)
 		return
 	}
+	commandName := durableTerminalCommandName(result)
 	// A quota reserve refusal's text carries the installation's remaining
 	// quota and reserve, which belong in the server log (the retry budget
 	// exhaustion is logged with it) and not on the PR. What the author needs
 	// is when the reads go out again.
 	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](processErr); ok {
-		h.postCommandError(repo, pr, installationID, result.Action, result.Environment, requestedBy,
+		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
 			"SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. "+
 				"Comment the command again after the quota resets at "+quotaResetTime(refusal.ResetAt)+".")
 		return
@@ -798,16 +821,103 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 	// transport error is in the server log with the retry budget exhaustion.
 	if remoteErr, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](processErr); ok {
 		service, healthy := remoteServiceName(remoteErr.Deployment, remoteErr.Target)
-		h.postCommandError(repo, pr, installationID, result.Action, result.Environment, requestedBy,
+		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
 			"SchemaBot could not complete this command after retrying, because it could not reach the "+service+". "+
 				"Comment the command again once "+healthy+" is healthy; the SchemaBot server logs have the cause.")
+		return
+	}
+	// A rollback-confirm that had nothing to roll back but could not release
+	// the lock leaves applies on the database blocked, so the answer names the
+	// held lock and how to release it, as the synchronous path does.
+	if held, ok := errors.AsType[*rollbackConfirmLockHeldError](processErr); ok {
+		h.postComment(repo, pr, installationID,
+			templates.RenderRollbackAlreadyRolledBackLockHeld(held.database, held.environment, held.lockOwner, h.deploymentTenant()))
+		return
+	}
+	// A freeze approve whose approver teams could not be read on any attempt
+	// gets the answer the synchronous path gives, which names the check that
+	// failed, so an operator knows to look at the App's access to the teams.
+	if errors.Is(processErr, api.ErrPullRequestApproverUnchecked) {
+		h.postComment(repo, pr, installationID, freezeApproverUncheckedComment(requestedBy))
 		return
 	}
 	// The answer is the line SchemaBot shows for the error, never the wrapped
 	// chain, whose text can carry transport or storage detail. The retry budget
 	// exhaustion is logged with the chain and the delivery's identifiers.
-	h.postCommandError(repo, pr, installationID, result.Action, result.Environment, requestedBy,
+	h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
 		userFacingError(processErr))
+}
+
+// postDurableCommandQuotaWaitNote tells the PR, once per delivery, that a
+// command the quota reserve refused waits for the quota reset and runs again
+// then. A durable command posts nothing for a retryable failure, so without
+// the note the PR shows nothing until the retry, which can be an hour later.
+//
+// Only a PR comment command gets the note, because only there is someone
+// waiting on an answer in the conversation. The other deliveries the driver
+// runs (auto-plan, check re-runs, merge queue and push events) answer on Check
+// Runs, and the config discovery check already names the reset when the
+// reserve refuses its reads.
+//
+// The note is recorded on the inbox row before it is posted, under the
+// claim's lease token, so later deferrals of the same delivery and other pods
+// never post it again. A note that does not land is logged and not retried:
+// the delivery still waits for the reset either way. The reserve always sends
+// comments, so the note itself is not refused by it. The text is built from
+// the reset time alone; the refusal's own text, with the installation's
+// remaining quota and reserve, stays in the stored error and the server log.
+func (h *Handler) postDurableCommandQuotaWaitNote(ctx context.Context, driverID int, store storage.WebhookEventStore, event *storage.WebhookEvent, refusal *ghclient.QuotaReservedError) {
+	attrs := []any{
+		"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
+		"repo", event.Repository, "pr", event.PullRequest, "installation_id", event.TenantID,
+		"reset_time", refusal.ResetAt.UTC().Format(time.RFC3339),
+	}
+	if event.Event != "issue_comment" {
+		h.logger.Debug("durable webhook driver posted no quota wait note because the deferred delivery is not a PR comment command; its Check Run carries the wait", attrs...)
+		return
+	}
+	result, repo, pr, installationID, _, err := durableIssueCommentCommand(event)
+	if err != nil {
+		h.logger.Warn("durable webhook driver could not prepare the quota wait note, so the PR is not told the command waits for the quota reset; the delivery still retries then",
+			append(attrs, "error", err)...)
+		return
+	}
+	recorded, err := store.RecordQuotaWaitNote(ctx, event.ID, event.LeaseToken)
+	switch {
+	case errors.Is(err, storage.ErrWebhookEventLeaseLost), errors.Is(err, storage.ErrWebhookEventNotFound):
+		h.logger.Warn("durable webhook driver posted no quota wait note because it no longer holds the delivery; another driver owns it or the row is gone",
+			append(attrs, "error", err)...)
+		return
+	case err != nil:
+		h.logger.Warn("durable webhook driver could not record the quota wait note, so it posts none; the delivery still retries after the quota reset",
+			append(attrs, "error", err)...)
+		return
+	case !recorded:
+		h.logger.Debug("durable webhook driver posted no quota wait note because an earlier deferral of this delivery already attempted one; whether that post reached the PR is in that deferral's log", attrs...)
+		return
+	}
+	body := templates.RenderCommandWaitingForQuotaReset(durableTerminalCommandName(result), result.Environment, quotaResetTime(refusal.ResetAt))
+	if _, err := h.postCommentReportingID(repo, pr, installationID, body); err != nil {
+		if errors.Is(err, ghclient.ErrListenOnlyRepository) {
+			h.logger.Info("quota wait note not posted: repository is listen-only", attrs...)
+			return
+		}
+		h.logger.Warn("durable webhook driver could not post the quota wait note and will not post it again for this delivery; the delivery still retries after the quota reset",
+			append(attrs, "error", err)...)
+		return
+	}
+	h.logger.Info("durable webhook driver told the PR the command waits for the GitHub quota reset", attrs...)
+}
+
+// durableTerminalCommandName names an exhausted command in its terminal
+// comment the way the commenter typed it. "freeze" alone is no command: the
+// one the driver runs is its approve subcommand, and a heading of "Freeze
+// Failed" would read as a freeze that did not take effect.
+func durableTerminalCommandName(result CommandResult) string {
+	if result.Action == action.Freeze {
+		return "freeze approve"
+	}
+	return result.Action
 }
 
 // safeProcessDurableWebhookEvent runs process with panic recovery. The legacy
@@ -1066,18 +1176,32 @@ var errAutoPlanHeadMoved = errors.New("the pull request's head moved past the de
 // deterministic for the delivery's head, so retrying the same head cannot
 // succeed and the delivery must dead-letter instead of burning its retry
 // budget. Discovery failures default to retryable — they are typically
-// transient GitHub API errors. The permanent class is GitHub's per-PR
-// file-listing cap (ErrPRFilesIncomplete): every retry repeats the identical
-// truncated listing, and the head already carries a failing config discovery
-// check telling the author the change is too large to review. The outcome is
-// near-deterministic rather than strictly so: the listing is computed against
-// the merge base, which can move without a new push (for example when a
-// stacked base PR merges) and drop the head back under the cap — but no
-// covered pull_request event fires for that, so recovering such a head still
-// takes a new push, a check re-run, or an explicit redelivery. That is an
-// accepted cost of not burning retry budget on the common case.
+// transient GitHub API errors. The permanent causes below are each fixed by
+// the PR's author, and the auto-plan posts its failing config discovery check
+// on the head before it returns the error that dead-letters the delivery. When
+// that check is not posted, the auto-plan returns an error that matches
+// neither cause, so the delivery stays retryable until the check lands.
 func autoPlanFailureIsPermanent(err error) bool {
-	return errors.Is(err, ghclient.ErrPRFilesIncomplete)
+	switch {
+	case errors.Is(err, ghclient.ErrPRFilesIncomplete):
+		// GitHub's per-PR file-listing cap: every retry repeats the identical
+		// truncated listing. The outcome is near-deterministic rather than
+		// strictly so: the listing is computed against the merge base, which
+		// can move without a new push (for example when a stacked base PR
+		// merges) and drop the head back under the cap — but no covered
+		// pull_request event fires for that, so recovering such a head still
+		// takes a new push, a check re-run, or an explicit redelivery. That is
+		// an accepted cost of not burning retry budget on the common case.
+		return true
+	case errors.Is(err, ghclient.ErrInvalidConfig):
+		// A schemabot.yaml at the head that was read and does not parse or
+		// validate. A file's content at a commit never changes, so every retry
+		// reads the same invalid file; the author fixes it with a new push.
+		// A config GitHub could not return is a read failure, not this.
+		return true
+	default:
+		return false
+	}
 }
 
 // refusalIsUncharged reports whether a refusal by the quota reserve or by
@@ -1119,11 +1243,23 @@ func durableRetryAtQuotaReset(ctx context.Context) bool {
 }
 
 // quotaReserveRetryAt returns when to retry a delivery the quota reserve
-// refused until resetAt. A reset that has passed, or is about to, is retried
-// after quotaReserveRetryFloor. A reset further out than GitHub's hourly
-// window can put it is a garbled reading, so the wait is capped at the same
-// horizon the reserve uses to discard such readings.
-func quotaReserveRetryAt(resetAt, now time.Time) time.Time {
+// refused until resetAt: the reset as boundedQuotaReset bounds it, plus a
+// random extra of up to quotaReserveRetryJitter, which jitter picks given its
+// limit. The extra spreads out the deliveries refused until the same reset, so
+// they do not all replay their reads in the same second. It never carries the
+// retry past ghclient.QuotaResetHorizon.
+func quotaReserveRetryAt(resetAt, now time.Time, jitter func(limit time.Duration) time.Duration) time.Time {
+	retryAt := boundedQuotaReset(resetAt, now)
+	limit := min(quotaReserveRetryJitter, now.Add(ghclient.QuotaResetHorizon).Sub(retryAt))
+	return retryAt.Add(jitter(limit))
+}
+
+// boundedQuotaReset returns when a delivery refused until resetAt can first be
+// retried. A reset that has passed, or is about to, is retried after
+// quotaReserveRetryFloor. A reset further out than GitHub's hourly window can
+// put it is a garbled reading, so the wait is capped at the same horizon the
+// reserve uses to discard such readings.
+func boundedQuotaReset(resetAt, now time.Time) time.Time {
 	if earliest := now.Add(quotaReserveRetryFloor); resetAt.Before(earliest) {
 		return earliest
 	}
@@ -1148,10 +1284,10 @@ func (h *Handler) logQuotaReserveRetry(driverID int, event *storage.WebhookEvent
 	}
 	switch outcome {
 	case "quota_reserve_deferred":
-		h.logger.Info("durable webhook delivery was refused by the GitHub quota reserve; it will be retried when the quota resets without spending an attempt",
+		h.logger.Info("durable webhook delivery was refused by the GitHub quota reserve; it will be retried after the quota resets without spending an attempt",
 			append(attrs, "attempts", event.Attempts-1)...)
 	case "retrying":
-		h.logger.Warn("durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried when the quota resets and this refusal spent an attempt",
+		h.logger.Warn("durable webhook delivery was refused by the GitHub quota reserve more than the uncharged window after it was received; it will be retried after the quota resets and this refusal spent an attempt",
 			append(attrs, "attempts", event.Attempts, "uncharged_window", unchargedRefusalWindow)...)
 	default:
 		h.logger.Debug("durable webhook delivery refused by the GitHub quota reserve was not rescheduled",
@@ -1176,7 +1312,7 @@ func primaryRateLimitResetWaitedOut(event *storage.WebhookEvent, resetAt, now ti
 }
 
 // primaryRateLimitRetryAt returns when to retry a delivery GitHub's primary
-// rate limit refused until resetAt: the reset as quotaReserveRetryAt bounds
+// rate limit refused until resetAt: the reset as boundedQuotaReset bounds
 // it, plus up to primaryRateLimitRetryJitter. The bound on the reset applies
 // before the extra is added, so the longest wait is that much more than
 // ghclient.QuotaResetHorizon.
@@ -1193,7 +1329,7 @@ func (h *Handler) primaryRateLimitRetryAt(resetAt, now time.Time, resetWaitedOut
 	if h.durableWebhookRetryJitterOverride != nil {
 		jitter = h.durableWebhookRetryJitterOverride
 	}
-	retryAt := quotaReserveRetryAt(resetAt, now)
+	retryAt := boundedQuotaReset(resetAt, now)
 	if resetWaitedOut {
 		retryAt = now.Add(min(max(now.Sub(resetAt), quotaReserveRetryFloor), durableWebhookRetryMaxDelay))
 	}

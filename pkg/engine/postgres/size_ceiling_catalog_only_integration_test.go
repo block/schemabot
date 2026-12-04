@@ -92,3 +92,39 @@ func assertStepLabel(t *testing.T, labelled map[string]bool, fragment string, wa
 	require.Len(t, matches, 1, "one planned step contains %q; planned: %v", fragment, labelled)
 	assert.Equal(t, want, labelled[matches[0]], "catalog-only label of %s", matches[0])
 }
+
+// A table past the size ceiling already carries a validated CHECK (note IS NOT
+// NULL) under a name of its own, and the file declares the column NOT NULL. A
+// bare SET NOT NULL would read no row, but the plan runs the online sequence,
+// which adds a helper of its own and validates it against every row. Every
+// step runs, the validation online, and the plan labels the steps around the
+// validation catalog-only but never the validation itself.
+func TestEnginePlanDoesNotLabelASetNotNullsOwnValidationCatalogOnly(t *testing.T) {
+	const database = "size_ceiling_set_not_null_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.notes (id bigint PRIMARY KEY, note text CONSTRAINT notes_note_present CHECK (note IS NOT NULL));
+		INSERT INTO public.notes SELECT g, 'n' FROM generate_series(1, 1000) g`)
+	require.NoError(t, err)
+	files := map[string]string{
+		"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, note text NOT NULL CONSTRAINT notes_note_present CHECK (note IS NOT NULL))",
+	}
+	eng := NewWithTableSizeLimit(1)
+
+	plan := planForeignKeyFiles(t, eng, database, dsn, files)
+	require.Len(t, plan.Changes, 1)
+	labelled := map[string]bool{}
+	modes := map[string]string{}
+	for _, step := range plan.Changes[0].TableChanges {
+		labelled[step.DDL] = step.CatalogOnly
+		modes[step.DDL] = step.ExecutionMode
+	}
+	require.Len(t, labelled, 4, "helper, validate, SET NOT NULL, drop helper: %v", labelled)
+	assertStepLabel(t, labelled, `ADD CONSTRAINT "notes_note_not_null_check"`, true)
+	assertStepLabel(t, labelled, `VALIDATE CONSTRAINT "notes_note_not_null_check"`, false)
+	assertStepLabel(t, labelled, "SET NOT NULL", true)
+	assertStepLabel(t, labelled, `DROP CONSTRAINT "notes_note_not_null_check"`, true)
+	for ddl, mode := range modes {
+		assert.Empty(t, mode, "%s runs: the validation is online, so the ceiling admits it", ddl)
+	}
+}

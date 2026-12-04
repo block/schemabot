@@ -120,13 +120,14 @@ const (
 	ErrCodePlanBlocked             = "plan_blocked"              // Plan carries a change the engine refuses; no retry or option can apply it
 	ErrCodeSchemaRefused           = "schema_refused"            // Plan refused for the declared schema as written; follow the remedy the error names, then plan again, since an immediate retry gets the same answer
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
+	ErrCodeAlreadyFinished         = "already_finished"          // Stop or cancel refused: the schema change already finished, so the command has nothing to act on
 	ErrCodeStopUnsupportedCancel   = "stop_unsupported_cancel"   // Stop refused: the engine can't pause this schema change; cancel ends it
 	ErrCodeStopUnsupportedFinishes = "stop_unsupported_finishes" // Stop refused: the engine can't pause this schema change, which finishes on its own; follow its progress
 	ErrCodeStopUnsupported         = "stop_unsupported"          // Stop refused: the engine can't pause this schema change; cancel ends it, and progress follows it if it finishes on its own
 	ErrCodeDeferredCutoverCapacity = "deferred_cutover_capacity" // --defer-cutover refused: the apply would hold more drivers at its cutover than are left for deferred work; apply without the flag
 	ErrCodeChangeGateRefused       = "change_gate_refused"       // Apply, start or cutover refused by a change gate, such as a freeze; the blockers say why
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
-	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record was released, or released and taken again, while it was queued; nothing was stored
+	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
 )
 
 var retryableErrorCodes = map[string]bool{
@@ -733,6 +734,35 @@ type PulledNamespace struct {
 	// cannot be created without it. An engine whose enums live only in column
 	// definitions leaves it empty.
 	EnumTypes map[string]string `json:"enum_types,omitempty"`
+	// LeftOutIndexes are the live indexes the pull left out of their tables'
+	// files because the table does not deliver them, such as a concurrent
+	// build that did not finish, in table and index order.
+	LeftOutIndexes []LeftOutIndex `json:"left_out_indexes,omitempty"`
+	// UnmanagedObjects are the namespace's schema objects that schema files do
+	// not declare and SchemaBot does not change, such as views, functions,
+	// triggers and partitions, in kind and name order. A database built from
+	// the pulled files lacks them.
+	UnmanagedObjects []UnmanagedObject `json:"unmanaged_objects,omitempty"`
+}
+
+// UnmanagedObject is a live schema object a pull reports but does not write,
+// because schema files do not declare objects of its kind.
+type UnmanagedObject struct {
+	// Kind is the object's kind, such as "view", "function" or "partition".
+	Kind string `json:"kind"`
+	// Name is the object's name within its namespace. A name an engine can
+	// overload, such as a function's, carries its argument types.
+	Name string `json:"name"`
+}
+
+// LeftOutIndex is a live index a pull left out of its table's file because
+// the table does not deliver it, and how the operator clears it.
+type LeftOutIndex struct {
+	Table string `json:"table"`
+	Index string `json:"index"`
+	// Reason says why the index is left out and gives the statements that
+	// clear it.
+	Reason string `json:"reason"`
 }
 
 // SkippedTable is a live table a pull, or a plan's rollback capture, left
@@ -794,6 +824,14 @@ type ForeignKeyCatalog struct {
 	OnUpdate          string   `json:"on_update,omitempty"`
 	OnDelete          string   `json:"on_delete,omitempty"`
 }
+
+// PullBudget bounds how long POST /api/pull may spend reading a database's live
+// schema. It sits below the 30-second request timeout both the server and the
+// CLI hold every request to, so a pull that cannot finish stops reading and
+// answers in time to be delivered, instead of having its connection cut under
+// it. Members and namespaces are read concurrently, so a pull that needs longer
+// than this is stuck on a slow target rather than wide.
+const PullBudget = 28 * time.Second
 
 // PullSchemaRequest is the HTTP request body for POST /api/pull.
 type PullSchemaRequest struct {
@@ -1009,6 +1047,13 @@ type ApplyRequest struct {
 	// Override is the reason to ask for a freeze override when a freeze
 	// refuses the apply. At most 500 characters after trimming.
 	Override string `json:"override,omitempty"`
+	// LockID names the database lock row the caller holds for this apply, as
+	// a lock acquire reported it. The server refuses the apply with
+	// ErrCodeLockChanged, and stores nothing, when that row is no longer the
+	// lock held on the plan's database. Without it the apply records whatever
+	// lock is held, or none. A supplied ID below 1 is refused rather than read
+	// as absent.
+	LockID *int64 `json:"lock_id,omitempty"`
 }
 
 // ControlRequest is the HTTP request body for control operations
@@ -1104,6 +1149,28 @@ type PlanResponse struct {
 	// request only. Empty when no freeze covers the change, or when SchemaBot
 	// could not read the freezes.
 	Freezes []Freeze `json:"freezes,omitempty"`
+	// RollbackKeeps lists, on a rollback plan only, the changes the apply
+	// being rolled back made that the rollback leaves in place, in the order
+	// the apply ran them. A rollback restores the namespace's tables, so a
+	// type the apply created and a label it added stay. Empty on every other
+	// plan, and on a rollback whose source apply changed no type.
+	RollbackKeeps []*RollbackKeptChange `json:"rollback_keeps,omitempty"`
+	// RollbackKeepsPlanID is the stored plan the rolled-back apply ran, which
+	// holds every statement RollbackKeeps lists. Empty when RollbackKeeps is.
+	RollbackKeepsPlanID string `json:"rollback_keeps_plan_id,omitempty"`
+	// RollbackLeavesAlone lists, on a rollback plan only, the tables that
+	// differ from the schema the rolled-back apply started from although the
+	// apply did not change them, such as a table altered outside SchemaBot
+	// since. A rollback runs only the inverse of its apply, so it leaves these
+	// tables as they are and plans nothing for them. Empty on every other plan.
+	RollbackLeavesAlone []*RollbackLeftTable `json:"rollback_leaves_alone,omitempty"`
+}
+
+// RollbackLeftTable is a table a rollback leaves as it is
+// (PlanResponse.RollbackLeavesAlone).
+type RollbackLeftTable struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
 }
 
 // PlanRolloutResponse is the plan of every member of a rollout.
@@ -1145,6 +1212,12 @@ type PlanRolloutResponse struct {
 	// lists can still drop a table on another member. Empty when a member
 	// could not be planned, since what its target holds is unknown.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
+	// LintResults are the advisory lint findings of every planned member, each
+	// once, sorted by table, when each member was planned against its own live
+	// schema. A finding names the members that raised it in Targets when only
+	// some of the members with changes did. Empty for a mirrored rollout,
+	// whose lint is the response's own.
+	LintResults []*LintViolationResponse `json:"lint_results,omitempty"`
 }
 
 // PlanMemberTableSizeResponse is one rollout member's plan-time size estimate
@@ -1313,6 +1386,20 @@ func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 		})
 	}
 	return result
+}
+
+// RollbackKeptChange is one change of a rolled-back apply that the rollback
+// leaves in place.
+type RollbackKeptChange struct {
+	Namespace string `json:"namespace"`
+	// Name is the object the change made or altered, such as an enum type.
+	Name string `json:"name"`
+	// DDL is the statement the apply ran.
+	DDL string `json:"ddl"`
+	// Label is the enum label the change added, as the string constant SQL
+	// writes it ('paid', or E'...' for a label holding a character that does
+	// not print). Empty for a change that created a type.
+	Label string `json:"label,omitempty"`
 }
 
 // ExemptTablesResponse describes live tables in one namespace that no schema
@@ -1594,6 +1681,15 @@ type BlockedChange struct {
 	// "all shards".
 	Shards      []string
 	TotalShards int
+	// Statements are the statements the reason refuses, each once, set when
+	// the table plans more than one statement, so the reader can tell which
+	// of the table's statements are refused. A table whose only statement is
+	// refused names none: the table says which statement it is.
+	Statements []string
+	// Unrefused is how many of the table's statements no engine refuses, set
+	// on the last of the table's changes when the table's statements are
+	// named.
+	Unrefused int
 }
 
 // BlockedChanges returns the plan's changes that carry the blocked verdict, in
@@ -1633,14 +1729,17 @@ func (r *PlanResponse) BlockedChanges() []BlockedChange {
 		// the apply gate refuses it, so the list names it beside the shards'.
 		// A namespace listed twice is read each time.
 		for _, t := range sc.TableChanges {
+			namespace := cmp.Or(sc.Namespace, t.Namespace, r.Database)
 			if !t.EngineBlocked() {
+				grouped.countUnrefused(namespace, t)
 				continue
 			}
-			namespace := cmp.Or(sc.Namespace, t.Namespace, r.Database)
 			if sharded && grouped.carriedByShards(namespace, t) {
 				continue
 			}
-			grouped.add(namespace, t).Steps++
+			bc := grouped.add(namespace, t)
+			bc.Steps++
+			grouped.statements[bc] = appendStatement(grouped.statements[bc], t.DDL)
 		}
 	}
 	// Shard rows for a namespace the namespace-level changes do not list are
@@ -1658,6 +1757,22 @@ func (r *PlanResponse) BlockedChanges() []BlockedChange {
 type blockedChangeGroups struct {
 	order []*BlockedChange
 	byKey map[[3]string]*BlockedChange
+	// statements are the distinct statements each group refuses, and
+	// unrefused the namespace-level statements no engine refuses on each
+	// namespace and table, so a table that plans several statements can name
+	// the refused ones.
+	statements map[*BlockedChange][]string
+	unrefused  map[[2]string][]string
+}
+
+// countUnrefused records a namespace-level statement no engine refuses on its
+// table.
+func (g *blockedChangeGroups) countUnrefused(namespace string, t *TableChangeResponse) {
+	if g.unrefused == nil {
+		g.unrefused = make(map[[2]string][]string)
+	}
+	key := [2]string{namespace, t.TableName}
+	g.unrefused[key] = append(g.unrefused[key], t.DDL)
 }
 
 // add returns the group for the change's namespace, table and reason,
@@ -1669,6 +1784,7 @@ func (g *blockedChangeGroups) add(namespace string, t *TableChangeResponse) *Blo
 	}
 	if g.byKey == nil {
 		g.byKey = make(map[[3]string]*BlockedChange)
+		g.statements = make(map[*BlockedChange][]string)
 	}
 	bc := &BlockedChange{Namespace: namespace, Table: t.TableName, Reason: withoutTableSubject(t.TableName, t.ModeReason)}
 	g.byKey[k] = bc
@@ -1705,6 +1821,7 @@ func (g *blockedChangeGroups) addShards(namespace string, shards []*ShardPlanRes
 				continue
 			}
 			bc := g.add(namespace, t)
+			g.statements[bc] = appendStatement(g.statements[bc], t.DDL)
 			bc.TotalShards = len(shards)
 			if stepsOnShard[bc] == 0 {
 				bc.Shards = append(bc.Shards, sp.Shard)
@@ -1725,15 +1842,63 @@ func (g *blockedChangeGroups) list() []BlockedChange {
 	for _, bc := range g.order {
 		namespaces[bc.Namespace] = true
 	}
+	refusedStatements := make(map[[2]string][]string)
+	last := make(map[[2]string]*BlockedChange)
+	for _, bc := range g.order {
+		key := [2]string{bc.Namespace, bc.Table}
+		for _, statement := range g.statements[bc] {
+			refusedStatements[key] = appendStatement(refusedStatements[key], statement)
+		}
+		last[key] = bc
+	}
+	refused := make(map[[2]string]int)
+	for key, statements := range refusedStatements {
+		refused[key] = len(statements)
+	}
 	out := make([]BlockedChange, 0, len(g.order))
 	for _, bc := range g.order {
 		change := *bc
+		key := [2]string{bc.Namespace, bc.Table}
+		unrefused := g.unrefusedCount(key, refusedStatements[key])
+		// A table that plans more than one statement names each one its
+		// reasons refuse, and its last change says how many of the rest no
+		// engine refuses.
+		if refused[key]+unrefused > 1 {
+			change.Statements = slices.Clone(g.statements[bc])
+			if bc == last[key] {
+				change.Unrefused = unrefused
+			}
+		}
 		if len(namespaces) > 1 && change.Namespace != "" {
 			change.Table = change.Namespace + "." + change.Table
 		}
 		out = append(out, change)
 	}
 	return out
+}
+
+// unrefusedCount is how many of a table's namespace-level statements no
+// engine refuses, leaving out one a shard refuses: the namespace accepting it
+// does not make it run.
+func (g *blockedChangeGroups) unrefusedCount(key [2]string, refused []string) int {
+	n := 0
+	for _, ddl := range g.unrefused[key] {
+		if ddl == "" || !slices.Contains(refused, ddl) {
+			n++
+		}
+	}
+	return n
+}
+
+// appendStatement adds a refused statement to a change's list, once: a
+// statement refused on several shards is the same statement. A change with
+// no statement of its own, such as a schema file the planner refused, adds
+// nothing.
+func appendStatement(statements []string, ddl string) []string {
+	if ddl == "" || slices.Contains(statements, ddl) {
+		return statements
+	}
+	return append(statements, ddl)
 }
 
 // FirstBlockedChange returns the first planned change carrying the blocked
@@ -1919,8 +2084,9 @@ func (r *PlanResponse) FlatTables() []*TableChangeResponse {
 // renders once. A namespace without shard rows contributes its namespace-level
 // changes as received. A shard-row change that omits its namespace is returned
 // with the namespace filled in, so a shard's change is never attributed to the
-// plan's default database. A shard change with no DDL is not rendered because
-// both UX-6 selections must count only statements their surface can show.
+// plan's default database. A change with no DDL, on a shard or in a namespace,
+// is not rendered because both UX-6 selections must count only statements
+// their surface can show.
 // Results mix aliases and copies; callers must not mutate them.
 //
 // The PR plan comment walks the same set from its rendered data
@@ -1945,7 +2111,11 @@ func (r *PlanResponse) RenderedTables() []*TableChangeResponse {
 		}
 		shards, sharded := shardsByNamespace[sc.Namespace]
 		if !sharded {
-			tables = append(tables, sc.TableChanges...)
+			for _, t := range sc.TableChanges {
+				if t.HasStatement() {
+					tables = append(tables, t)
+				}
+			}
 			continue
 		}
 		seen := make(map[string]struct{})
@@ -2062,6 +2232,11 @@ type TableChangeResponse struct {
 	// moves, with how each move changes the way values compare. Empty when
 	// the change re-collates no column, or the engine does not report it.
 	CollationChanges []CollationChange `json:"collation_changes,omitempty"`
+	// Notes are facts about running this change that its DDL does not show,
+	// for a reviewer to read beside it. Each note's first line is its
+	// heading, and each later line, after a line feed, is a detail of it.
+	// Display only.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // CollationChange is one existing column a planned change moves onto another
@@ -2102,6 +2277,14 @@ const (
 // engine deterministically refuses this change: an apply will fail on it.
 func (t *TableChangeResponse) EngineBlocked() bool {
 	return t != nil && strings.EqualFold(t.ExecutionMode, executionModeBlocked)
+}
+
+// HasStatement reports whether the change carries a statement to show and
+// count. A blocked change for a schema file the engine could not plan as
+// written carries none: it is listed under Cannot apply with its reason, not
+// in the plan's SQL or its statement totals (UX-6).
+func (t *TableChangeResponse) HasStatement() bool {
+	return t != nil && strings.TrimSpace(t.DDL) != ""
 }
 
 // LabeledCatalogOnly reports whether the change is labelled catalog-only
@@ -2173,6 +2356,19 @@ type LintViolationResponse struct {
 	Linter   string `json:"linter,omitempty"`
 	Severity string `json:"severity,omitempty"` // "error", "warning", or "info"
 	FixType  string `json:"fix_type,omitempty"`
+	// Suggestion is what the linter advises changing, empty when it offers
+	// none. The message says what is wrong; this says what to do about it.
+	Suggestion string `json:"suggestion,omitempty"`
+	// Context holds the linter's structured facts about the finding, keyed by
+	// the linter's own names, such as the values a column takes across
+	// tables. A list value is joined with commas.
+	Context map[string]string `json:"context,omitempty"`
+	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
+	// finding was raised in, set when the plan covers more than one.
+	Namespace string `json:"namespace,omitempty"`
+	// Targets names the rollout members that raised the finding, set only in
+	// a rollout's lint results when some members with changes did not.
+	Targets []string `json:"targets,omitempty"`
 }
 
 // ApplyResponse is the HTTP response for POST /api/apply.

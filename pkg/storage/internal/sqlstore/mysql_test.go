@@ -69,7 +69,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	code := m.Run()
+	code := testutil.RunWithSharedPostgres(m)
 
 	_ = testDB.Close()
 	_ = container.Terminate(ctx)

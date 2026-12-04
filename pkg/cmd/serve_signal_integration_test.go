@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,8 +58,15 @@ func TestServeExitsWhenSignalledDuringFailingStartup(t *testing.T) {
 	configPath := writeServeConfig(t, storageAddr)
 
 	cmd := exec.CommandContext(t.Context(), binary, "serve")
-	cmd.Env = append(os.Environ(),
+	// The server reads its config from the file alone, whatever config the
+	// shell running the test exports.
+	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "SCHEMABOT_CONFIG=")
+	}),
 		"SCHEMABOT_CONFIG_FILE="+configPath,
+		// A home of its own keeps GitHub Apps saved on the machine running the
+		// test out of the server's startup.
+		"HOME="+t.TempDir(),
 		// A port of 0 keeps a failed test from colliding with anything else on
 		// the machine; startup never reaches the listener either way.
 		"PORT=0",

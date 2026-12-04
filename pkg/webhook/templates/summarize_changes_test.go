@@ -13,6 +13,32 @@ import (
 // read as "no changes" on a safety-critical surface — and its create/alter/drop
 // and vschema counts must match the plan comment's summary.
 func TestSummarizeChanges(t *testing.T) {
+	t.Run("counts a refused statement apart from the work", func(t *testing.T) {
+		const refused = "ALTER TABLE users ALTER COLUMN email TYPE citext"
+		data := PlanCommentData{
+			DatabaseType: "postgres",
+			Changes: []KeyspaceChangeData{{
+				Keyspace:   "public",
+				Statements: []string{"ALTER TABLE orders ADD COLUMN note text", refused},
+				Refused:    map[string]bool{refused: true},
+			}},
+		}
+		assert.Equal(t, "1 alter, 1 refused", SummarizeChanges(data))
+	})
+
+	t.Run("counts refusals for a database type with no parser", func(t *testing.T) {
+		const refused = "ALTER TABLE users ADD COLUMN email text"
+		data := PlanCommentData{
+			DatabaseType: "unknown",
+			Changes: []KeyspaceChangeData{{
+				Keyspace:   "app",
+				Statements: []string{"ALTER TABLE orders ADD COLUMN note text", refused},
+				Refused:    map[string]bool{refused: true},
+			}},
+		}
+		assert.Equal(t, "1 DDL statement, 1 refused", SummarizeChanges(data))
+	})
+
 	t.Run("counts create, alter, drop", func(t *testing.T) {
 		data := PlanCommentData{
 			DatabaseType: "mysql",
@@ -138,6 +164,39 @@ func TestSummarizeChanges(t *testing.T) {
 		assert.Zero(t, counts.Other)
 	})
 
+	t.Run("counts each type and table a PostgreSQL set of new objects creates", func(t *testing.T) {
+		// The set is one change, but a reviewer reads it as one type and two
+		// tables to create; the index ships with its new table.
+		changes := []KeyspaceChangeData{{
+			Keyspace:   "public",
+			Statements: []string{"CREATE TYPE order_status AS ENUM ('new', 'paid'); CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); CREATE TABLE refunds (id bigint, status order_status)"},
+		}}
+		counts := countStatementTypes(changes, "postgres")
+		assert.Equal(t, 2, counts.Created)
+		assert.Equal(t, 1, counts.TypesCreated)
+		assert.Zero(t, counts.IndexesCreated)
+		assert.Zero(t, counts.Other)
+	})
+
+	t.Run("counts a PostgreSQL table created with its row security as a table to create", func(t *testing.T) {
+		// The create and its row security run as one change. A reviewer reads
+		// it as one table to create, as the CLI counts it, not as another DDL
+		// statement.
+		changes := []KeyspaceChangeData{{
+			Keyspace: "app",
+			Statements: []string{
+				"CREATE TABLE app.categories (id bigint PRIMARY KEY, name text NOT NULL)",
+				"CREATE TABLE app.notes (id bigint PRIMARY KEY, owner text NOT NULL);\n" +
+					"ALTER TABLE \"app\".\"notes\" ENABLE ROW LEVEL SECURITY;\n" +
+					"ALTER TABLE \"app\".\"notes\" NO FORCE ROW LEVEL SECURITY;\n" +
+					"CREATE POLICY \"notes_owner\" ON \"app\".\"notes\" AS PERMISSIVE FOR ALL TO PUBLIC USING ((owner = CURRENT_USER))",
+			},
+		}}
+		counts := countStatementTypes(changes, "postgres")
+		assert.Equal(t, 2, counts.Created)
+		assert.Zero(t, counts.Other)
+	})
+
 	t.Run("counts a PostgreSQL index on an existing table beside a create set", func(t *testing.T) {
 		// A greenfield create set is one table to create however many indexes
 		// it carries; each concurrent index build on an existing table is one
@@ -189,7 +248,7 @@ func TestSummarizeChanges(t *testing.T) {
 			name: "mixed table and other statements",
 			statements: []string{
 				"ALTER TABLE orders ADD COLUMN state text",
-				"CREATE TYPE order_state AS ENUM ('new', 'paid')",
+				"CREATE EXTENSION IF NOT EXISTS citext",
 				"COMMENT ON TABLE orders IS 'customer orders'",
 			},
 			wantSummary:     "1 alter, 2 other DDL statements",
@@ -197,15 +256,21 @@ func TestSummarizeChanges(t *testing.T) {
 		},
 		{
 			name:            "one table change and one other statement",
-			statements:      []string{"ALTER TABLE orders ADD COLUMN state text", "CREATE TYPE order_state AS ENUM ('new', 'paid')"},
+			statements:      []string{"ALTER TABLE orders ADD COLUMN state text", "CREATE EXTENSION IF NOT EXISTS citext"},
 			wantSummary:     "1 alter, 1 other DDL statement",
 			wantPlanSummary: "📋 **Plan**: **1** table to alter, 1 other DDL statement\n\n",
 		},
 		{
 			name:            "only unbucketed statements keep the raw total",
-			statements:      []string{"CREATE TYPE order_state AS ENUM ('new', 'paid')", "COMMENT ON TABLE orders IS 'customer orders'"},
+			statements:      []string{"CREATE EXTENSION IF NOT EXISTS citext", "COMMENT ON TABLE orders IS 'customer orders'"},
 			wantSummary:     "2 DDL statements",
 			wantPlanSummary: "📋 **Plan**: 2 DDL statements\n\n",
+		},
+		{
+			name:            "a created type is counted as a type",
+			statements:      []string{"ALTER TABLE orders ADD COLUMN state order_state", "CREATE TYPE order_state AS ENUM ('new', 'paid')"},
+			wantSummary:     "1 alter, 1 type create",
+			wantPlanSummary: "📋 **Plan**: **1** table to alter, **1** type to create\n\n",
 		},
 		{
 			name:            "bucketed statements stay unchanged",

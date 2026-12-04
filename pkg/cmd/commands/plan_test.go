@@ -22,6 +22,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
@@ -233,6 +234,33 @@ func TestPlanFingerprint_RefusalSetsPlansApart(t *testing.T) {
 
 	assert.NotEqual(t, staging, production, "a refusal on one environment only sets the plans apart")
 	assert.NotEqual(t, production, otherReason, "refusals for different reasons set the plans apart")
+
+	// Two environments that plan the same statements but refuse a different
+	// one on the same table, for the same reason, name different statements.
+	kind := &apitypes.TableChangeResponse{DDL: "ALTER TABLE events ADD COLUMN kind text", ChangeType: "ALTER", TableName: "events"}
+	note := &apitypes.TableChangeResponse{DDL: "ALTER TABLE events ADD COLUMN note text", ChangeType: "ALTER", TableName: "events"}
+	refuse := func(tc *apitypes.TableChangeResponse) *apitypes.TableChangeResponse {
+		blocked := *tc
+		blocked.ExecutionMode, blocked.ModeReason = "blocked", "the change needs a full copy of the table"
+		return &blocked
+	}
+	refusesKind := planFingerprint(planWithTables(refuse(kind), note))
+	refusesNote := planFingerprint(planWithTables(kind, refuse(note)))
+	assert.NotEqual(t, refusesKind, refusesNote, "refusing different statements sets the plans apart")
+}
+
+// A plan that only refuses schema files runs no statement, yet it is not a
+// plan with no changes: environments that refuse different files, or the
+// same file for different reasons, render apart.
+func TestPlanFingerprint_RefusedOnlyPlansAreNotNoChanges(t *testing.T) {
+	refused := func(reason string) *apitypes.PlanResponse {
+		return planWithTables(&apitypes.TableChangeResponse{TableName: "accounts", ExecutionMode: "blocked", ModeReason: reason})
+	}
+	staging := planFingerprint(refused("public/accounts.sql: run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first"))
+	production := planFingerprint(refused("public/accounts.sql, line 3: function public.next_id() does not exist"))
+
+	assert.NotEqual(t, "no-changes", staging)
+	assert.NotEqual(t, staging, production, "different fixes for the same file set the plans apart")
 }
 
 // Each environment proves a change catalog-only against its own catalog, and
@@ -711,7 +739,7 @@ func TestWriteSQLChanges(t *testing.T) {
 }
 
 // The CLI plan labels a change the engine proved touches only the catalog
-// with the words the plan comment uses, above its DDL, and leaves the rest
+// with the words the plan comment uses, beneath its DDL, and leaves the rest
 // unlabelled.
 func TestWriteSQLChangesLabelsCatalogOnly(t *testing.T) {
 	changes := []templates.DDLChange{
@@ -722,8 +750,8 @@ func TestWriteSQLChangesLabelsCatalogOnly(t *testing.T) {
 		templates.WriteSQLChanges(changes, schema.DialectPostgres)
 	}))
 
-	assert.Contains(t, output, "     ~ orders\n       -- changes the catalog only; no table rewrite\n       ALTER TABLE orders")
-	assert.Equal(t, 1, strings.Count(output, "-- changes the catalog only"), output)
+	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only; no table rewrite.\n")
+	assert.Equal(t, 1, strings.Count(output, "Changes the catalog only"), output)
 }
 
 // The plan summary counts tables, not statements: the rows here name distinct
@@ -1172,4 +1200,37 @@ func refusedAndUnsafePlan() *apitypes.PlanResponse {
 				IsUnsafe: true, UnsafeReason: `statement drops column "legacy" from table "items"`},
 		}}},
 	}
+}
+
+// The CLI plan prints the engine's notes about a change beneath its DDL, in
+// the words the plan comment uses, outside the SQL (UX-10): an ℹ️ line, with
+// each detail as a bullet beneath its text.
+func TestWriteSQLChangesPrintsNotes(t *testing.T) {
+	changes := []templates.DDLChange{{
+		ChangeType: "ALTER", TableName: "events",
+		DDL: "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events (name)",
+		Notes: []string{
+			"Rebuilds invalid index `public.events_name_key`:\n" +
+				"Once no build is running on it, the apply drops the invalid copy and builds it again.",
+		},
+	}}
+	output := stripAnsi(captureStdout(func() {
+		templates.WriteSQLChanges(changes, schema.DialectPostgres)
+	}))
+
+	assert.Contains(t, output, "     ~ events\n       CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);\n       "+glyph.Info+" Rebuilds invalid index `public.events_name_key`:\n"+
+		"          - Once no build is running on it, the apply drops the invalid copy and builds it again.\n")
+}
+
+// Two environments that run the same DDL but note different things about it
+// render apart, so neither is shown under the other's note.
+func TestPlanFingerprint_NotesSetPlansApart(t *testing.T) {
+	change := func(notes ...string) *apitypes.TableChangeResponse {
+		return &apitypes.TableChangeResponse{
+			DDL: "CREATE INDEX CONCURRENTLY events_name_idx ON public.events (name)", ChangeType: "ALTER", TableName: "events",
+			Notes: notes,
+		}
+	}
+	assert.NotEqual(t, planFingerprint(planWithTables(change())), planFingerprint(planWithTables(change("rebuilds invalid index"))))
+	assert.Equal(t, planFingerprint(planWithTables(change("rebuilds invalid index"))), planFingerprint(planWithTables(change("rebuilds invalid index"))))
 }

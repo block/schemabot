@@ -3,11 +3,16 @@
 # Triggers:
 #   - Pull request: build Docker image (multi-arch, not pushed) + lint Helm chart
 #   - Push to main: build + push Docker image (multi-arch, latest + sha)
-#   - Tag v*:       build + push Docker image (multi-arch) + package + push Helm chart (if changed)
+#   - Tag v*:       build + push Docker image (multi-arch) + package + push Helm chart
 #
 # Published to:
 #   - Docker: ghcr.io/block/schemabot:<tag>
-#   - Helm:   oci://ghcr.io/block/charts/schemabot:<version>
+#   - Helm:   oci://ghcr.io/block/charts/schemabot:<tag without the v>
+#
+# Every release publishes the chart, versioned as the release with appVersion
+# set to the tag, so an install that leaves image.tag unset runs the release
+# whose templates it rendered. Chart.yaml's own version and appVersion are
+# placeholders for local renders and are never published.
 
 name: Docker & Helm
 
@@ -98,29 +103,33 @@ jobs:
       - name: Run chart-testing lint
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: ct lint --target-branch "$BASE_REF" --charts charts/schemabot
+        # The release sets the chart version from its tag, so a chart change
+        # needs no version bump in Chart.yaml.
+        run: ct lint --target-branch "$BASE_REF" --charts charts/schemabot --check-version-increment=false
 
-      - name: Check chart version bump
+      - name: Render the chart as a release would package it
         run: |
-          # If any chart files changed, Chart.yaml version must be bumped.
-          CHANGED=$(git diff --name-only origin/${{ github.event.pull_request.base.ref }}...HEAD -- 'charts/schemabot/')
-          if [ -z "$CHANGED" ]; then
-            echo "No chart changes detected, skipping version check."
-            exit 0
-          fi
-
-          BASE_VERSION=$(git show origin/${{ github.event.pull_request.base.ref }}:charts/schemabot/Chart.yaml 2>/dev/null | grep '^version:' | awk '{print $2}')
-          HEAD_VERSION=$(grep '^version:' charts/schemabot/Chart.yaml | awk '{print $2}')
-
-          if [ "$BASE_VERSION" = "$HEAD_VERSION" ]; then
-            echo "::error::Chart files changed but charts/schemabot/Chart.yaml version was not bumped (still ${HEAD_VERSION}). Bump the version before merging."
+          # Package with a release-shaped version, then render the package with
+          # image.tag unset and only the config the chart requires: the image
+          # must come from the packaged appVersion.
+          helm package charts/schemabot --version 0.0.0-ci --app-version v0.0.0-ci --destination ./build
+          RENDERED=$(helm template smoke ./build/schemabot-0.0.0-ci.tgz \
+            --set config.storage.dsn=example --set config.databases.shop.type=mysql)
+          if ! grep -q 'image: "ghcr.io/block/schemabot:v0.0.0-ci"' <<<"$RENDERED"; then
+            echo "::error::With image.tag unset, the packaged chart must run the image named by its appVersion."
             exit 1
           fi
-          echo "Chart version bumped: ${BASE_VERSION} → ${HEAD_VERSION}"
 
   build-and-push:
     needs: changes
     runs-on: ubuntu-latest
+    # Two runs for one release tag, as when a tag is deleted and pushed again
+    # while its first build runs, take turns, so the later run's release check
+    # sees what the earlier one published. Every other run has a group of its
+    # own and never waits.
+    concurrency:
+      group: ${{ startsWith(github.ref, 'refs/tags/v') && format('release-image-{0}', github.ref) || format('image-{0}', github.run_id) }}
+      cancel-in-progress: false
     # Skip on PRs that touch only markdown. Pushes (main and tags) always run
     # so latest and tagged images are published regardless of diff content.
     if: >-
@@ -164,11 +173,23 @@ jobs:
         id: meta
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # latest means the newest build of main, never a release tag.
+          flavor: latest=false
           tags: |
             type=sha,prefix=
-            type=semver,pattern=v{{version}}
+            type=semver,pattern={{version}},prefix=v
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
+
+      # A release image is published once and never replaced; the script says
+      # why and what it checks. A rerun whose images are already published
+      # from this commit skips the push.
+      - name: Check whether the release image is already published
+        id: release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: scripts/ci/release-image-published.sh
 
       - name: Create config files from examples
         run: |
@@ -179,6 +200,7 @@ jobs:
           done
 
       - name: Build and push Docker image
+        if: steps.release.outputs.published != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # docker/build-push-action@v6
         with:
           context: .
@@ -231,16 +253,26 @@ jobs:
         id: localscale-meta
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/localscale
+          flavor: latest=false
           # The release tag matters here as well as on the server image: a CLI
           # that provisions a Vitess sample pins the image to its own release,
           # so the API the engine speaks moves on both sides at once.
           tags: |
             type=sha,prefix=
-            type=semver,pattern=v{{version}}
+            type=semver,pattern={{version}},prefix=v
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
 
+      # The LocalScale image's version tags are release images too.
+      - name: "Check whether the release's LocalScale image is already published"
+        id: localscale-release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAGS: ${{ steps.localscale-meta.outputs.tags }}
+        run: scripts/ci/release-image-published.sh
+
       - name: "Build and push LocalScale image"
+        if: steps.localscale-release.outputs.published != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # docker/build-push-action@v6
         with:
           context: .
@@ -252,33 +284,22 @@ jobs:
           tags: ${{ steps.localscale-meta.outputs.tags }}
           labels: ${{ steps.localscale-meta.outputs.labels }}
 
-      # Helm chart publishing — only on tags and only if chart files changed
-      - name: Check for chart changes
-        if: startsWith(github.ref, 'refs/tags/v')
-        id: chart-changes
-        run: |
-          PREV_TAG=$(git tag --sort=-v:refname | grep '^v' | sed -n '2p')
-          if [ -z "$PREV_TAG" ]; then
-            echo "First tag — publishing chart"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if git diff --quiet "$PREV_TAG" -- charts/; then
-            echo "No chart changes since $PREV_TAG — skipping Helm publish"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Chart changes detected since $PREV_TAG — publishing"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
+      # Helm chart publishing: every release tag publishes the chart as that
+      # release, so the newest chart's default image is the newest release.
       - name: Install Helm
-        if: startsWith(github.ref, 'refs/tags/v') && steps.chart-changes.outputs.changed == 'true'
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # azure/setup-helm@v4
 
       - name: Package and push Helm chart
-        if: startsWith(github.ref, 'refs/tags/v') && steps.chart-changes.outputs.changed == 'true'
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          CHART_VERSION=$(grep '^version:' charts/schemabot/Chart.yaml | awk '{print $2}')
-          helm package charts/schemabot --destination ./build
+          CHART_VERSION="${TAG#v}"
+          if ! [[ "$CHART_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag ${TAG} is not vMAJOR.MINOR.PATCH; the chart version must be semver."
+            exit 1
+          fi
+          helm package charts/schemabot --version "$CHART_VERSION" --app-version "$TAG" --destination ./build
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
-          helm push ./build/schemabot-${CHART_VERSION}.tgz oci://ghcr.io/block/charts
+          helm push "./build/schemabot-${CHART_VERSION}.tgz" oci://ghcr.io/block/charts

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -59,6 +60,26 @@ func refusedApproval(cause error, format string, args ...any) error {
 // checked before any storage call so that a stray word never reaches a query.
 var overrideIDPattern = regexp.MustCompile(`^ovr-[0-9a-z]{1,64}$`)
 
+// approvalAlreadyLanded returns the override request when the approval storage
+// refused as already given is identity's own and has not expired, so a second
+// delivery of the same approval, such as a durable re-drive after the first
+// attempt's write committed, answers with the approval rather than a refusal.
+// It returns nil when someone else approved the request or the approval has
+// expired, which stays a refusal.
+func approvalAlreadyLanded(ctx context.Context, overrides storage.FreezeOverrideStore, id, identity string, now time.Time) (*storage.FreezeOverrideRequest, error) {
+	request, err := overrides.Get(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("re-read override request %s after storage reported it already approved: %w", id, err)
+	}
+	if request.ApprovedAt == nil || storage.CanonicalKey(request.ApprovedBy) != storage.CanonicalKey(identity) {
+		return nil, nil
+	}
+	if !request.ExpiresAt.After(now) {
+		return nil, nil
+	}
+	return request, nil
+}
+
 // ApprovePullRequestOverride approves the override request a pull request
 // comment names, as "github:<login>", and returns the approved request.
 //
@@ -73,7 +94,10 @@ var overrideIDPattern = regexp.MustCompile(`^ovr-[0-9a-z]{1,64}$`)
 //     approval route, which takes only API and CLI requests;
 //   - that pull request is this one, in this repository;
 //   - storage refuses the requester and the pull request's author, a request
-//     already approved and one that expired.
+//     already approved and one that expired. A request this commenter already
+//     approved, and whose approval has not expired, answers with that
+//     approval, so a second delivery of the same comment does not read as a
+//     refusal.
 func (s *Service) ApprovePullRequestOverride(ctx context.Context, in PullRequestApproval) (*storage.FreezeOverrideRequest, error) {
 	login := strings.TrimSpace(in.Login)
 	if login == "" || in.Login != login {
@@ -120,6 +144,16 @@ func (s *Service) ApprovePullRequestOverride(ctx context.Context, in PullRequest
 	case errors.Is(err, storage.ErrFreezeOverrideSelfApproval):
 		return nil, refusedApproval(nil, "An override needs an approver other than the person who asked for it and the pull request's author.")
 	case errors.Is(err, storage.ErrFreezeOverrideAlreadyApproved):
+		landed, readErr := approvalAlreadyLanded(ctx, overrides, in.ID, identity, s.clock.Now())
+		if readErr != nil {
+			return nil, readErr
+		}
+		if landed != nil {
+			s.logger.Info("freeze override request was already approved by this approver; answering with that approval",
+				"override_request", landed.Identifier, "approver", identity, "approved_at", landed.ApprovedAt,
+				"repository", landed.Repository, "pull_request", landed.PullRequest)
+			return landed, nil
+		}
 		return nil, refusedApproval(nil, "Override request `%s` is already approved.", in.ID)
 	case errors.Is(err, storage.ErrFreezeOverrideExpired):
 		return nil, refusedApproval(nil, "Override request `%s` expired. The requester can ask again.", in.ID)

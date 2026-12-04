@@ -68,7 +68,7 @@ func freezeDatabase(t *testing.T, svc *api.Service, dbName, environment, reason 
 	})
 }
 
-// An automatic apply posts its "Applying automatically" comment before the
+// An automatic apply posts its "Applying now" comment before the
 // change gates run, so a freeze that refuses the apply afterwards leaves that
 // comment promising a run that never happens. The refusal comment still posts,
 // the lock is released, and the earlier comment is edited to say it did not run.
@@ -87,18 +87,18 @@ func TestE2EAutomaticApplyRefusedByAFreezeEditsItsComment(t *testing.T) {
 			edits = recordCommentEdits(mux, result, http.StatusOK)
 		})
 
-	announced := awaitCommentContaining(t, apply, "**Applying automatically**")
+	announced := awaitCommentContaining(t, apply, "**Applying now**")
 	assert.Contains(t, announced, "🔒 **Lock acquired by**")
 	awaitCommentContaining(t, apply, "## ❄️ Apply Blocked by a Freeze\n")
 
 	edit := awaitCapture(t, edits, "the announcing comment to be edited", func(gateRefusalEdit) bool { return true })
-	announcementID := apply.PostedCommentID(t, "**Applying automatically**")
+	announcementID := apply.PostedCommentID(t, "**Applying now**")
 	refusalID := apply.PostedCommentID(t, "## ❄️ Apply Blocked by a Freeze\n")
 	require.NotEqual(t, announcementID, refusalID, "the fake answers each comment with its own ID")
 	assert.Equal(t, strconv.FormatInt(announcementID, 10), edit.ID, "the edit targets the comment the apply posted, not the refusal")
 	assert.Contains(t, edit.Body, "**Not applied** — see the comment below for why.\n")
 	assert.Contains(t, edit.Body, "🔓 **Lock released**")
-	assert.NotContains(t, edit.Body, "Applying automatically")
+	assert.NotContains(t, edit.Body, "Applying now")
 	assert.NotContains(t, edit.Body, "Lock acquired")
 	assert.Contains(t, edit.Body, "ALTER TABLE", "the edited comment still shows the plan it was posted with")
 
@@ -126,17 +126,17 @@ func TestE2EAutomaticApplyRefusedByAFreezeNamesTheNextStepWhenTheRefusalDoesNotP
 			result.FailCommentPostContaining.Store(&refusalHeading)
 		})
 
-	awaitCommentContaining(t, apply, "**Applying automatically**")
+	awaitCommentContaining(t, apply, "**Applying now**")
 	awaitCommentContaining(t, apply, "## ❄️ Apply Blocked by a Freeze\n")
 
 	edit := awaitCapture(t, edits, "the announcing comment to be edited", func(gateRefusalEdit) bool { return true })
-	assert.Equal(t, strconv.FormatInt(apply.PostedCommentID(t, "**Applying automatically**"), 10), edit.ID)
+	assert.Equal(t, strconv.FormatInt(apply.PostedCommentID(t, "**Applying now**"), 10), edit.ID)
 	assert.Contains(t, edit.Body, "**Not applied** — a change gate refused this apply, and SchemaBot could not post why.\n")
 	assert.Contains(t, edit.Body, "If the gate now allows it, **the apply starts**.", "the retry is labeled as one that can start the apply")
 	assert.Contains(t, edit.Body, "To retry, comment:\n```\nschemabot apply -e "+driftEnv+"\n```\n")
 	assert.NotContains(t, edit.Body, "see the comment below", "no refusal comment exists to point at")
 	assert.Contains(t, edit.Body, "🔓 **Lock released**", "the lock was released, so the claim stays")
-	assert.NotContains(t, edit.Body, "Applying automatically")
+	assert.NotContains(t, edit.Body, "Applying now")
 
 	requireNoApplies(t, svc, dbName)
 	requireNoApplyLock(t, svc, dbName)

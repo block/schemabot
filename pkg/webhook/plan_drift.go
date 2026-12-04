@@ -224,10 +224,18 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 			continue
 		}
 		i := slices.IndexFunc(group, func(f templates.LintViolationData) bool {
-			return f.Table == v.GetTable() && f.Message == v.GetMessage()
+			return f.Namespace == v.GetNamespace() && f.Table == v.GetTable() && f.Message == v.GetMessage()
 		})
 		if i < 0 {
-			group = append(group, templates.LintViolationData{Message: v.GetMessage(), Table: v.GetTable()})
+			group = append(group, templates.LintViolationData{
+				Message:    v.GetMessage(),
+				Table:      v.GetTable(),
+				Column:     v.GetColumn(),
+				LinterName: v.GetLinter(),
+				Suggestion: v.GetSuggestion(),
+				Context:    v.GetContext(),
+				Namespace:  v.GetNamespace(),
+			})
 			i = len(group) - 1
 		}
 		if !slices.Contains(group[i].Targets, target) {
@@ -240,10 +248,10 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 // deploymentPlanGroups groups the rollout's members by the plan each would run,
 // one entry per distinct plan.
 //
-// Members are grouped on api.CatalogOnlyKey: the plan fingerprint, which two
+// Members are grouped on api.ChangeLabelsKey: the plan fingerprint, which two
 // members share exactly when their plans are the same work, together with the
-// catalog-only label of each change, which each member proves against its own
-// catalog — so a group can be described once and attributed to all of its
+// catalog-only label and the notes of each change, which each member derives
+// from its own catalog — so a group can be described once and attributed to all of its
 // members without comparing every pair. Groups come out
 // in the rollout order of their first member, with the primary's group first:
 // the primary plan is the one an operator has already seen, and a fixed order
@@ -260,9 +268,9 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// rollup that did not pass has to key the members itself.
 	byPlan := make(map[string]int, len(rollup.Entries))
 	for i, e := range rollup.Entries {
-		// A group renders its first member's catalog-only labels, so members
-		// whose labels differ are kept apart.
-		key := api.CatalogOnlyKey(e)
+		// A group renders its first member's catalog-only labels and notes, so
+		// members whose labels or notes differ are kept apart.
+		key := api.ChangeLabelsKey(e)
 		at, ok := byPlan[key]
 		if !ok {
 			groups = append(groups, templates.DeploymentPlanGroup{
@@ -272,6 +280,11 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 			})
 			at = len(groups) - 1
 			byPlan[key] = at
+		} else {
+			// The group renders its first member's DDL, and a later member
+			// can refuse a statement the first runs, so the summary counts
+			// it as refused for the whole group.
+			groups[at].Changes = templates.WithRefusals(groups[at].Changes, memberPlanChanges(e.ChangeSet))
 		}
 		groups[at].Members = append(groups[at].Members, names[i])
 		for _, bc := range memberBlockedChanges(e.ChangeSet) {
@@ -413,6 +426,7 @@ func memberBlockedChanges(cs tern.ChangeSet) []templates.BlockedChangeData {
 			out = append(out, &apitypes.TableChangeResponse{
 				TableName:     tc.GetTableName(),
 				Namespace:     tc.GetNamespace(),
+				DDL:           tc.GetDdl(),
 				ExecutionMode: tc.GetExecutionMode(),
 				ModeReason:    tc.GetModeReason(),
 			})
@@ -492,7 +506,9 @@ func sameModeVerdict(a, b templates.BlockedChangeData) bool {
 		a.Table == b.Table &&
 		a.Reason == b.Reason &&
 		max(a.Steps, 1) == max(b.Steps, 1) &&
-		slices.Equal(a.Shards, b.Shards)
+		slices.Equal(a.Shards, b.Shards) &&
+		slices.Equal(a.Statements, b.Statements) &&
+		a.Unrefused == b.Unrefused
 }
 
 // bareModeTable is the disclosure's table without the namespace qualifier its
@@ -648,6 +664,7 @@ func addUnsafeTarget(list *[]templates.UnsafeChangeData, change templates.Unsafe
 // renderer should not be the thing that decides a shape is impossible.
 func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 	shardsByNamespace := make(map[string][]templates.KeyspaceShardChange, len(cs.Shards))
+	refusedOnShards := make(map[string][]string)
 	var shardedNamespaces []string
 	for _, sp := range cs.Shards {
 		if sp == nil {
@@ -659,6 +676,9 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 				continue
 			}
 			shard.Statements = append(shard.Statements, tc.GetDdl())
+			if strings.EqualFold(tc.GetExecutionMode(), engine.ExecutionModeBlocked) {
+				refusedOnShards[sp.GetNamespace()] = append(refusedOnShards[sp.GetNamespace()], tc.GetDdl())
+			}
 		}
 		// A shard with nothing to run already matches the desired schema while
 		// its siblings change. It is carried as a satisfied group rather than
@@ -695,6 +715,12 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 			}
 			ks.Statements = append(ks.Statements, tc.GetDdl())
 			markCatalogOnly(&ks, tc.GetDdl(), apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()))
+			markRefused(&ks, tc.GetDdl(), strings.EqualFold(tc.GetExecutionMode(), engine.ExecutionModeBlocked))
+			addChangeNotes(&ks, tc.GetDdl(), tc.GetNotes())
+			recordStatementTable(&ks, tc.GetDdl(), tc.GetTableName())
+		}
+		for _, stmt := range refusedOnShards[sc.GetNamespace()] {
+			markRefused(&ks, stmt, true)
 		}
 		setNamespaceWork(&ks, &apitypes.SchemaChangeResponse{Namespace: sc.GetNamespace(), Metadata: sc.GetMetadata()})
 		changes = append(changes, ks)
@@ -703,7 +729,11 @@ func memberPlanChanges(cs tern.ChangeSet) []templates.KeyspaceChangeData {
 		if named[ns] {
 			continue
 		}
-		changes = append(changes, templates.KeyspaceChangeData{Keyspace: ns, Shards: shardsByNamespace[ns]})
+		ks := templates.KeyspaceChangeData{Keyspace: ns, Shards: shardsByNamespace[ns]}
+		for _, stmt := range refusedOnShards[ns] {
+			markRefused(&ks, stmt, true)
+		}
+		changes = append(changes, ks)
 	}
 	return changes
 }

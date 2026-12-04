@@ -29,7 +29,7 @@ import (
 // for assertions.
 func startPostgresStorage(t *testing.T) (string, *sql.DB) {
 	t.Helper()
-	return testutil.StartPostgres(t, "schemabot")
+	return testutil.StartSharedPostgres(t, "schemabot")
 }
 
 // requireStorageTables asserts that every embedded PostgreSQL schema file's

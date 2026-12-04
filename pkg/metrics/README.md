@@ -22,6 +22,7 @@ counter with `status="durable_dispatch_failed_permanent"` and `failure_reason`:
 | Reason | Meaning |
 | --- | --- |
 | `pr_file_cap` | Typed incomplete PR-file listing; split the PR to make discovery complete |
+| `invalid_config` | An auto-plan found a `schemabot.yaml` at the PR's head that does not parse or validate; the author fixes the file and pushes a commit |
 | `invalid_payload` | Stored delivery could not be decoded |
 | `unresolved_route` | Stored installation identity is permanently unresolvable |
 | `other` | Any unclassified permanent processing failure |
@@ -30,7 +31,8 @@ The reason is emitted only after the lease-guarded permanent-failure write
 succeeds, replacing the prior event increment. Failed writes, lease loss, and
 retries emit no permanent event. Aggregate consumers retain the same metric and
 status; reason labels add no dimensions to the dispatch-duration histogram.
-Exclude only `pr_file_cap` from actionable alerts. Unknown and legacy unlabeled
+Exclude only `pr_file_cap` and `invalid_config` from actionable alerts: the PR's
+author fixes both, not an operator. Unknown and legacy unlabeled
 failures remain actionable during mixed-version rollout. Metrics are best-effort:
 a crash after persistence can miss a sample; stored deliveries remain authoritative.
 
@@ -556,7 +558,8 @@ the two named allow reasons are the ones an operator should watch:
 |---|---|---|
 | `auth_disabled` | allow | `auth.type` is `none`. A non-zero `tier=write` rate here is unauthenticated mutation. |
 | `loopback_source` | allow | A forward-auth request whose trust anchor was satisfied from a loopback address, so the identity headers were caller-supplied. The break-glass path. |
-| `unauthenticated` | deny | No usable credential (OIDC: missing or invalid token). |
+| `unauthenticated` | deny | No usable credential (OIDC: missing or invalid token; named API tokens: missing token, or one that matches no configured token). |
+| `read_only_token` | deny | Write-tier request with a named API token that is read-only (any token not configured `access: write`). |
 | `not_admin` | deny | Write-tier request whose groups grant no write access: under OIDC no admin team, under forward-auth neither `write_groups` nor any database's `operator_groups`. |
 | `untrusted_proxy` | deny | Forward-auth request that did not arrive through a trusted proxy. |
 | `no_identity` | deny | Trusted proxy, but the user header was empty. |

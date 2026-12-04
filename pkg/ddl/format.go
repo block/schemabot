@@ -166,6 +166,19 @@ func postgresSchemaFileStatements(content string) ([]string, error) {
 	return result, nil
 }
 
+// PostgresDesiredFileTable returns the unqualified table a PostgreSQL desired
+// schema file declares, as the engine admits the file: the table together
+// with its indexes, row security and comments. A file that declares an enum
+// type declares no table and returns "". A file the engine would refuse is an
+// error.
+func PostgresDesiredFileTable(content string) (string, error) {
+	file, err := pgstatement.ParseDesiredFile(content)
+	if err != nil {
+		return "", fmt.Errorf("parse desired schema file: %w", err)
+	}
+	return file.Table(), nil
+}
+
 // layoutDDLWithOptions applies the ordinary display layout and can force even
 // a one-column CREATE TABLE onto multiple lines for checked-in schema files.
 // The layout is plain string splitting on the statement's canonical text, so
@@ -1062,4 +1075,32 @@ func isClauseKeyword(s string) bool {
 // Returns the original statement if parsing fails.
 func Canonicalize(ddl string) string {
 	return defaultParser.Canonicalize(ddl)
+}
+
+// WrapLongAlterClause puts the one clause of a formatted ALTER TABLE on an
+// indented line beneath its table name when the statement runs past width on
+// its one line, the way formatAlterTable lays out a statement with several
+// clauses. A statement already on several lines, one within width, or one
+// whose table name is not the next word after ALTER TABLE is returned as it
+// is, as is a wrap the dialect's parser does not read as the same statement.
+func WrapLongAlterClause(dialect schema.Dialect, formatted string, width int) string {
+	if len(formatted) <= width || strings.Contains(formatted, "\n") {
+		return formatted
+	}
+	upper := strings.ToUpper(formatted)
+	if !strings.HasPrefix(upper, "ALTER TABLE ") ||
+		strings.HasPrefix(upper, "ALTER TABLE ONLY ") || strings.HasPrefix(upper, "ALTER TABLE IF ") {
+		return formatted
+	}
+	end := findTableNameEnd(formatted)
+	if end >= len(formatted) {
+		return formatted
+	}
+	parser, err := ParserForDialect(dialect)
+	if err != nil {
+		slog.Debug("DDL display wrapping has no parser for this dialect; preserving unwrapped SQL", "dialect", dialect, "error", err)
+		return formatted
+	}
+	wrapped := strings.TrimSpace(formatted[:end]) + "\n    " + strings.TrimSpace(formatted[end:])
+	return keepEquivalentWrap(dialect, parser, formatted, wrapped, "alter-clause")
 }

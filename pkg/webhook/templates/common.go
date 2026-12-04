@@ -245,9 +245,9 @@ func writeVSchemaDiffFence(sb *strings.Builder, diff string, budget int) {
 // sanitizeCommentError makes an untrusted engine or task error safe to render
 // in a public PR comment: it normalizes line endings, strips control and
 // format characters (including bidi overrides usable for visual spoofing),
-// drops gRPC status prefixes, redacts connection details that leak
-// credentials, identifiers, or internal infrastructure, trims surrounding
-// whitespace, and clamps the length by rune count. The raw error remains
+// drops gRPC status prefixes, redacts the row values it quotes and connection
+// details that leak credentials, identifiers, or internal infrastructure, trims
+// surrounding whitespace, and clamps the length by rune count. The raw error remains
 // available server-side in the apply logs, so nothing is lost for triage.
 func sanitizeCommentError(msg string) string {
 	return presentation.RedactError(msg, maxCommentErrorLen)
@@ -279,7 +279,7 @@ const maxCellErrorLen = 255
 func sanitizeCellError(msg string) string {
 	msg = strings.ReplaceAll(presentation.InlineError(msg), "|", "/")
 	if runes := []rune(msg); len(runes) > maxCellErrorLen {
-		msg = string(runes[:maxCellErrorLen-1]) + "…"
+		msg = presentation.TrimPartialRedactionMarker(string(runes[:maxCellErrorLen-1])) + "…"
 	}
 	return msg
 }
@@ -360,13 +360,18 @@ func writeTableErrorLine(sb *strings.Builder, severity, msg string) {
 // taskErrorAddsDetail reports whether a failed table's own error message adds
 // information beyond the apply-level error block rendered elsewhere in the
 // comment. The apply's failure reason is promoted from its first failed task,
-// so for the common single-table failure the two messages are identical and
-// repeating the text below the row would only add noise. Both messages are
-// compared in their sanitized form — the representation actually rendered —
-// so differences that sanitization erases cannot defeat the suppression.
-func taskErrorAddsDetail(taskError, applyError string) bool {
+// either verbatim or prefixed with the table's name, so for the common
+// single-table failure repeating the text below the row would only say it
+// twice. The messages are compared in their sanitized form — the
+// representation actually rendered — so differences that sanitization erases
+// cannot defeat the suppression.
+func taskErrorAddsDetail(tableName, taskError, applyError string) bool {
 	sanitized := sanitizeCommentError(taskError)
-	return sanitized != "" && sanitized != sanitizeCommentError(applyError)
+	if sanitized == "" {
+		return false
+	}
+	shown := sanitizeCommentError(applyError)
+	return shown != sanitized && shown != sanitizeCommentError(presentation.TableFailedReason(tableName, taskError))
 }
 
 // writeSuccessBlock writes a success message as a blockquote.

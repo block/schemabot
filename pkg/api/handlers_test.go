@@ -170,6 +170,9 @@ func (m *mockPlanLookupStore) List(context.Context, storage.ListPlansOptions) ([
 func (m *mockPlanLookupStore) UpdateRoute(context.Context, string, string, string, string) error {
 	return nil
 }
+func (m *mockPlanLookupStore) MarkShown(context.Context, []string) error     { return nil }
+func (m *mockPlanLookupStore) MarkPosting(context.Context, []string) error   { return nil }
+func (m *mockPlanLookupStore) ClearPosting(context.Context, []string) error  { return nil }
 func (m *mockPlanLookupStore) Delete(context.Context, int64) error           { return nil }
 func (m *mockPlanLookupStore) DeleteByPR(context.Context, string, int) error { return nil }
 
@@ -411,8 +414,16 @@ func (s *staticApplyStore) GetByApplyIdentifier(_ context.Context, applyIdentifi
 	}
 	return nil, nil
 }
-func (s *staticApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
-	return s.apply, s.err
+func (s *staticApplyStore) Get(_ context.Context, id int64) (*storage.Apply, error) {
+	if s.err != nil || len(s.applies) == 0 {
+		return s.apply, s.err
+	}
+	for _, apply := range s.applies {
+		if apply.ID == id {
+			return apply, nil
+		}
+	}
+	return nil, nil
 }
 
 // finishedAfterReadApplyStore hands a lookup a copy of the apply in readState
@@ -1302,7 +1313,23 @@ func (m *mockTernClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) 
 	if m.planDiffResp != nil {
 		return m.planDiffResp, m.planDiffErr
 	}
-	return nil, m.planDiffErr
+	if m.planDiffErr != nil {
+		return nil, m.planDiffErr
+	}
+	// A client given only a plan answers a diff with the same changes, as an
+	// engine plans one request the same way through either call.
+	if m.planErr != nil {
+		return nil, m.planErr
+	}
+	if m.planResp != nil {
+		return &ternv1.PlanDiffResponse{
+			Engine: m.planResp.GetEngine(), Changes: m.planResp.GetChanges(), Shards: m.planResp.GetShards(),
+			LintViolations: m.planResp.GetLintViolations(), Errors: m.planResp.GetErrors(),
+			ExistingCopies: m.planResp.GetExistingCopies(), ExemptTables: m.planResp.GetExemptTables(),
+			UnmatchedDropTables: m.planResp.GetUnmatchedDropTables(),
+		}, nil
+	}
+	return nil, nil
 }
 func (m *mockTernClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ternv1.ApplyResponse, error) {
 	m.applyReq = req
@@ -2647,12 +2674,16 @@ func TestExecutePullSchemaPullsRequestedNamespaces(t *testing.T) {
 	assert.Equal(t, int32(2), resp.TableCount)
 	assert.Contains(t, resp.Namespaces, "orders_production")
 	assert.Contains(t, resp.Namespaces, "orders_audit_production")
+	// A target's namespaces are read concurrently, so which namespaces were
+	// asked for is the property, not the order the calls arrived in.
 	require.Len(t, mockClient.pullSchemaReqs, 2)
-	assert.Equal(t, "orders-logical", mockClient.pullSchemaReqs[0].Database)
-	assert.Equal(t, "orders_production", mockClient.pullSchemaReqs[0].Namespace)
-	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[0].CatalogDetail)
-	assert.Equal(t, "orders_audit_production", mockClient.pullSchemaReqs[1].Namespace)
-	assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, mockClient.pullSchemaReqs[1].CatalogDetail)
+	pulledNamespaces := make([]string, 0, len(mockClient.pullSchemaReqs))
+	for _, req := range mockClient.pullSchemaReqs {
+		pulledNamespaces = append(pulledNamespaces, req.Namespace)
+		assert.Equal(t, "orders-logical", req.Database)
+		assert.Equal(t, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_DETAILED, req.CatalogDetail)
+	}
+	assert.ElementsMatch(t, []string{"orders_production", "orders_audit_production"}, pulledNamespaces)
 	for _, req := range mockClient.pullSchemaReqs {
 		assert.Equal(t, []string{"orders_production", "orders_audit_production"}, req.ImportNamespaces,
 			"every call names the whole import, so a reference between its namespaces meets the plan's rules")
@@ -2764,9 +2795,9 @@ func TestExecutePullSchemaLintsPostgresNamespaces(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.Equal(t, []*apitypes.LintViolationResponse{
-		{Table: "events", Linter: "primary_key", Severity: "warning", Message: "No primary key defined"},
+		{Table: "events", Linter: "primary_key", Severity: "warning", Message: "No primary key defined", Suggestion: "Every table should have an explicit primary key"},
 		{Table: "events", Column: "weight", Linter: "has_float", Severity: "warning", Message: `Column "weight" in table "events" uses "real" data type`},
-		{Table: "orders", Column: "id", Linter: "primary_key", Severity: "warning", Message: `Primary key column "id" in table "orders" uses "integer"; allowed types: bigint, uuid`},
+		{Table: "orders", Column: "id", Linter: "primary_key", Severity: "warning", Message: `Primary key column "id" in table "orders" uses "integer"`, Suggestion: `Change column "id" to a supported column type ("bigint", "uuid")`},
 	}, resp.Namespaces["public"].Lint)
 	require.NotNil(t, resp.Namespaces["billing"].Lint)
 	assert.Empty(t, resp.Namespaces["billing"].Lint)
@@ -3940,11 +3971,16 @@ func TestEnqueueAuthorizedApplyWakesOperatorForQueuedApply(t *testing.T) {
 // by padding the schema file content, so tests can probe either side of the
 // API request body limit.
 func planBodyOfSize(t *testing.T, totalSize int) string {
-	const envelope = `{"database":"testdb","environment":"staging","type":"mysql","schema_files":{"testdb":{"files":{"big.sql":"%s"}}}}`
-	overhead := len(envelope) - len("%s")
-	require.Greater(t, totalSize, overhead)
-	return fmt.Sprintf(envelope, strings.Repeat("a", totalSize-overhead))
+	require.Greater(t, totalSize, planBodyOverhead)
+	return fmt.Sprintf(planBodyEnvelope, strings.Repeat("a", totalSize-planBodyOverhead))
 }
+
+// planBodyEnvelope is the /api/plan payload planBodyOfSize pads, and
+// planBodyOverhead is its length without the schema file content.
+const (
+	planBodyEnvelope = `{"database":"testdb","environment":"staging","type":"mysql","schema_files":{"testdb":{"files":{"big.sql":"%s"}}}}`
+	planBodyOverhead = len(planBodyEnvelope) - len("%s")
+)
 
 // A request body over the API limit is rejected with 413 and an error that
 // tells the caller the limit, instead of being buffered into server memory.
@@ -3968,10 +4004,15 @@ func TestAPIRoutesRejectOversizedRequestBody(t *testing.T) {
 }
 
 // A request body just under the API limit passes the size check and reaches
-// normal request handling. The request can still fail validation downstream,
-// but never with the body-size error.
+// normal request handling: the plan reaches the data plane with the whole
+// schema file intact. The data plane here refuses the plan at once, so the
+// request fails downstream, but never with the body-size error.
 func TestAPIRoutesAcceptBodyUnderSizeLimit(t *testing.T) {
-	svc := newTestService()
+	dataPlane := &mockTernClient{planErr: errors.New("plan refused by the test data plane")}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	svc := New(&mockStorage{}, testServerConfig(), map[string]tern.Client{
+		DefaultDeployment + "/staging": dataPlane,
+	}, logger)
 	mux := http.NewServeMux()
 	svc.ConfigureRoutes(mux)
 
@@ -3984,6 +4025,10 @@ func TestAPIRoutesAcceptBodyUnderSizeLimit(t *testing.T) {
 
 	assert.NotEqual(t, http.StatusRequestEntityTooLarge, w.Code)
 	assert.NotContains(t, w.Body.String(), "request body exceeds")
+	require.NotNil(t, dataPlane.planReq, "the plan should reach the data plane")
+	schemaFile := dataPlane.planReq.GetSchemaFiles()["testdb"].GetFiles()["big.sql"]
+	assert.Equal(t, maxAPIRequestBodyBytes-1-planBodyOverhead, len(schemaFile),
+		"the data plane should receive the whole schema file")
 }
 
 func TestPlanHandlerRejectsClientSuppliedSchemaPath(t *testing.T) {
@@ -6004,6 +6049,7 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 	now := time.Now().UTC()
 	older := rollbackGuardrailApply("apply_older", 1, 10, now.Add(-time.Minute))
 	newer := rollbackGuardrailApply("apply_newer", 2, 20, now)
+	newer.PullRequest = 2
 	svc := newRollbackGuardrailServiceWithApplies([]*storage.Apply{older, newer}, map[int64]*storage.Plan{
 		10: rollbackGuardrailPlan(10, true),
 		20: rollbackGuardrailPlan(20, true),
@@ -6020,7 +6066,35 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 	})
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "current rollback planner would select")
+	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_newer (org/repo#2). "+
+		"To undo apply apply_older, revert its schema files in a new pull request.", err.Error())
+}
+
+// When the latest schema change is itself a rollback, the refusal says so: a
+// rollback of it would redo the change it undid, not undo the apply asked for.
+func TestValidateRollbackSourceApplyNamesALatestRollbackAsOne(t *testing.T) {
+	now := time.Now().UTC()
+	older := rollbackGuardrailApply("apply_older", 1, 10, now.Add(-time.Minute))
+	rollback := rollbackGuardrailApply("apply_rollback", 2, 20, now)
+	rollback.Options = []byte(`{"rollback":true}`)
+	svc := newRollbackGuardrailServiceWithApplies([]*storage.Apply{older, rollback}, map[int64]*storage.Plan{
+		10: rollbackGuardrailPlan(10, true),
+		20: rollbackGuardrailPlan(20, true),
+	}, []*storage.Task{
+		rollbackGuardrailTask(1, 10, now.Add(-time.Minute)),
+		rollbackGuardrailTask(2, 20, now),
+	})
+
+	_, _, err := svc.ValidateRollbackSourceApply(t.Context(), RollbackSourceRequest{
+		ApplyIdentifier: "apply_older",
+		Environment:     "staging",
+		Repository:      "org/repo",
+		PullRequest:     1,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_rollback (org/repo#1), a rollback; "+
+		"rolling it back redoes the change it undid. To undo apply apply_older, revert its schema files in a new pull request.", err.Error())
 }
 
 // A rollout whose targets are each planned against their own schema runs every
@@ -7208,6 +7282,18 @@ func TestRollbackPlanRequiresEnvironment(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "environment is required")
 }
 
+// A lock_id below 1 names no lock row an acquire could have reported, so the
+// apply is refused rather than read as an apply that names no lock.
+func TestApplyHandler_RefusesNonPositiveLockID(t *testing.T) {
+	for _, lockID := range []string{"0", "-3"} {
+		t.Run(lockID, func(t *testing.T) {
+			w := serveApplyRequest(t, newTestService(), `{"plan_id":"plan-1","environment":"staging","lock_id":`+lockID+`}`)
+			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			assert.Contains(t, w.Body.String(), "lock_id must be the positive lock ID a lock acquire reported")
+		})
+	}
+}
+
 func TestRollbackPlanCanonicalizesEnvironment(t *testing.T) {
 	now := time.Now().UTC()
 	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
@@ -7391,7 +7477,7 @@ func TestRequestHandlersRefuseDataAfterTheJSONValue(t *testing.T) {
 					applies: &staticApplyStore{applies: []*storage.Apply{apply}},
 					tasks:   &capturingTaskStore{tasks: []*storage.Task{rollbackGuardrailTask(1, 10, now)}},
 				}, testServerConfig(), map[string]tern.Client{DefaultDeployment + "/staging": client}, logger)
-				return svc, func() bool { return client.planReq != nil }
+				return svc, func() bool { return client.planDiffReq != nil }
 			},
 		},
 	}

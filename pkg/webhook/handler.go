@@ -81,6 +81,12 @@ type Handler struct {
 	ghClients       github.ClientSet
 	prPlanDiscovery prPlanDiscoveryCache
 
+	// terminalReplans holds the re-plans after a terminal apply that this
+	// server is running, so the apply's terminal refresh and its merge gate
+	// request do not both start one for the same head.
+	terminalReplansMu sync.Mutex
+	terminalReplans   map[terminalReplanKey]struct{}
+
 	// shardedPlans is the sharded plan cache every comment render this
 	// handler starts shares; see shardedPlanCache. Nil (a Handler built
 	// without its constructor) reads storage on every render.
@@ -148,10 +154,6 @@ type Handler struct {
 	// unsigned deliveries in single-App mode when no webhook secret is
 	// configured. Set by WithInsecureSkipSignatureVerification.
 	insecureSkipSignatureVerification bool
-
-	// unsignedDeliveryWarnOnce limits the "signature verification skipped"
-	// warning to one log line per Handler rather than one per delivery.
-	unsignedDeliveryWarnOnce sync.Once
 
 	durableWebhookDispatch      bool
 	durableWebhookDriverCount   int
@@ -228,10 +230,15 @@ type Handler struct {
 	mergeGatePollInterval  time.Duration
 	mergeGateLeaseDuration time.Duration
 	mergeGateSweepLookback time.Duration
-	mergeGateMu            sync.Mutex
-	mergeGateStop          chan struct{}
-	mergeGateCancel        context.CancelFunc
-	mergeGateWg            sync.WaitGroup
+	// mergeGateSweepFloorCandidate is the sweep floor this server stores when
+	// it finds none: the time the handler was built. The server builds the
+	// handler before its operator starts, so every apply this server completes
+	// completes at or after it, however many passes it takes to store it.
+	mergeGateSweepFloorCandidate time.Time
+	mergeGateMu                  sync.Mutex
+	mergeGateStop                chan struct{}
+	mergeGateCancel              context.CancelFunc
+	mergeGateWg                  sync.WaitGroup
 	// mergeGateKick wakes the driver to run a pass now instead of waiting
 	// for the next poll tick; buffered so one pending kick coalesces any
 	// number of concurrent recordings.
@@ -299,8 +306,7 @@ func WithPreviousRepoWebhookSecret(secret []byte) HandlerOption {
 // accept unsigned deliveries when no webhook secret is configured. It is for
 // tests and local harnesses only; a deployment that receives deliveries from
 // GitHub must configure a webhook secret instead. Without a secret and without
-// this option, the handler still accepts unsigned deliveries today and logs a
-// warning, and a future release will refuse them.
+// this option, the handler refuses every delivery.
 func WithInsecureSkipSignatureVerification() HandlerOption {
 	return func(h *Handler) {
 		h.insecureSkipSignatureVerification = true
@@ -427,27 +433,28 @@ func NewHandlerWithClientSet(service *api.Service, ghClients github.ClientSet, w
 // for legacy single-secret behavior (used internally by NewHandler).
 func NewHandlerWithDispatch(service *api.Service, ghClients github.ClientSet, webhookSecretsByApp map[string][]byte, webhookAppByID map[int64]string, logger *slog.Logger, opts ...HandlerOption) *Handler {
 	h := &Handler{
-		service:                     service,
-		ghClients:                   ghClients,
-		webhookSecretsByApp:         maps.Clone(webhookSecretsByApp),
-		webhookAppByID:              maps.Clone(webhookAppByID),
-		logger:                      logger,
-		durableWebhookPollInterval:  defaultDurableWebhookPollInterval,
-		durableWebhookLeaseDuration: defaultDurableWebhookLeaseDuration,
-		webhookReconcileInterval:    defaultWebhookReconcileInterval,
-		webhookReconcileLookback:    defaultWebhookReconcileLookback,
-		webhookReconcileGrace:       defaultWebhookReconcileGrace,
-		webhookReconcileMaxPages:    defaultWebhookReconcileMaxPages,
-		mergeGatePollInterval:       defaultMergeGatePollInterval,
-		mergeGateLeaseDuration:      defaultMergeGateLeaseDuration,
-		mergeGateSweepLookback:      defaultMergeGateSweepLookback,
-		mergeGateKick:               make(chan struct{}, 1),
-		mergeGatePRChanges:          newPRChangesCache(),
-		webhookReconcileScanClaim:   defaultWebhookReconcileScanClaim,
-		checkSuiteRecoveryGrace:     defaultCheckSuiteRecoveryGrace,
-		priorEnvCheckMaxAttempts:    defaultPriorEnvCheckMaxAttempts,
-		priorEnvCheckRetryInterval:  defaultPriorEnvCheckRetryInterval,
-		shardedPlans:                newShardedPlanCache(),
+		service:                      service,
+		ghClients:                    ghClients,
+		webhookSecretsByApp:          maps.Clone(webhookSecretsByApp),
+		webhookAppByID:               maps.Clone(webhookAppByID),
+		logger:                       logger,
+		durableWebhookPollInterval:   defaultDurableWebhookPollInterval,
+		durableWebhookLeaseDuration:  defaultDurableWebhookLeaseDuration,
+		webhookReconcileInterval:     defaultWebhookReconcileInterval,
+		webhookReconcileLookback:     defaultWebhookReconcileLookback,
+		webhookReconcileGrace:        defaultWebhookReconcileGrace,
+		webhookReconcileMaxPages:     defaultWebhookReconcileMaxPages,
+		mergeGatePollInterval:        defaultMergeGatePollInterval,
+		mergeGateLeaseDuration:       defaultMergeGateLeaseDuration,
+		mergeGateSweepLookback:       defaultMergeGateSweepLookback,
+		mergeGateSweepFloorCandidate: time.Now().UTC().Truncate(time.Second),
+		mergeGateKick:                make(chan struct{}, 1),
+		mergeGatePRChanges:           newPRChangesCache(),
+		webhookReconcileScanClaim:    defaultWebhookReconcileScanClaim,
+		checkSuiteRecoveryGrace:      defaultCheckSuiteRecoveryGrace,
+		priorEnvCheckMaxAttempts:     defaultPriorEnvCheckMaxAttempts,
+		priorEnvCheckRetryInterval:   defaultPriorEnvCheckRetryInterval,
+		shardedPlans:                 newShardedPlanCache(),
 	}
 	for _, opt := range opts {
 		opt(h)
@@ -801,6 +808,20 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 			logFields...)
 		return
 	}
+	release, claimed := h.claimTerminalReplan(terminalReplanKey{
+		repo: a.Repository, pr: a.PullRequest, database: a.Database, headSHA: prInfo.HeadSHA,
+	})
+	if !claimed {
+		h.logger.Info("no re-plan after terminal apply: this server is already re-planning the database on the PR head",
+			logFields...)
+		return
+	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 
 	var expected prPlanDiscoveryKey
 	if h.config().PRSchemaCapForRepo(a.Repository).Limit > 0 {
@@ -820,7 +841,9 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 	}
 	h.logger.Info("re-planning after a terminal apply: the PR head moved while the apply held its check, so no plan result covers the current commit",
 		logFields...)
+	started = true
 	h.goSafe(a.Repository, a.PullRequest, a.InstallationID, "", func() {
+		defer release()
 		// System-triggered: no actor to authorize. The stored check state it
 		// writes is the whole point, and the plan comment posts only when the
 		// push changed what the PR plans. It re-plans the one database the
@@ -828,6 +851,39 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 		postPlanComment := h.replanPostsPlanComment(context.Background(), a, prInfo.HeadSHA)
 		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", true, 1, postPlanComment, 0, nil, admission)
 	})
+}
+
+// terminalReplanKey names one re-plan after a terminal apply: the database it
+// re-plans and the PR head it plans.
+type terminalReplanKey struct {
+	repo     string
+	pr       int
+	database string
+	headSHA  string
+}
+
+// claimTerminalReplan claims the re-plan key for this server. It returns false
+// when a re-plan with the same key is already running here; otherwise it
+// returns the func that releases the claim once the re-plan finishes.
+//
+// The claim is per server. A re-plan on another server can still run for the
+// same head. That costs one more plan for the apply, still a fixed cost per
+// apply, and at worst a second plan comment for the same head.
+func (h *Handler) claimTerminalReplan(key terminalReplanKey) (func(), bool) {
+	h.terminalReplansMu.Lock()
+	defer h.terminalReplansMu.Unlock()
+	if _, running := h.terminalReplans[key]; running {
+		return nil, false
+	}
+	if h.terminalReplans == nil {
+		h.terminalReplans = map[terminalReplanKey]struct{}{}
+	}
+	h.terminalReplans[key] = struct{}{}
+	return func() {
+		h.terminalReplansMu.Lock()
+		defer h.terminalReplansMu.Unlock()
+		delete(h.terminalReplans, key)
+	}, true
 }
 
 // replanPostsPlanComment reports whether the re-plan after a terminal apply
@@ -1041,7 +1097,8 @@ const summaryReconcileBatch = 25
 // still records as undelivered: a summary with no recorded comment, and stored
 // check state still in progress. A GitHub Check Run write that fails after
 // stored check state completed is not visible to this scan; its retry is the
-// aggregate fold's bounded re-fold.
+// aggregate fold's bounded re-fold and, for a completed apply, the merge gate
+// request, which publishes the outcome on the PR that ran it.
 func (h *Handler) ReconcileTerminalApplyOutcomes(ctx context.Context) {
 	h.ReconcileMissingSummaryComments(ctx)
 	h.ReconcileTerminalApplyChecks(ctx)
@@ -1456,18 +1513,12 @@ func (h *Handler) authenticateWebhook(r *http.Request, body []byte) (appName str
 	// Legacy single-App mode.
 	secret := h.webhookSecretsByApp[defaultAppName]
 	if len(secret) == 0 {
-		// No secret configured — preserve historical behaviour and skip
-		// signature verification entirely. The explicit opt-in skips silently;
-		// without it the handler warns once, since an embedder that built the
-		// handler with an unset secret is accepting forged deliveries.
+		// Without a secret nothing can prove a delivery came from GitHub, so
+		// the delivery is refused (AZ-13), the same answer multi-App mode gives
+		// an App with no secret. Only an explicit opt-in, for tests and local
+		// harnesses, accepts deliveries unsigned.
 		if !h.insecureSkipSignatureVerification {
-			h.unsignedDeliveryWarnOnce.Do(func() {
-				h.logger.Warn("webhook signature verification is skipped because no webhook secret is configured; "+
-					"set the webhook secret or pass WithInsecureSkipSignatureVerification to the webhook handler, "+
-					"as a future release will refuse unsigned deliveries",
-					"delivery_id", r.Header.Get(headerDeliveryID),
-					"event", r.Header.Get("X-GitHub-Event"))
-			})
+			return defaultAppName, 0, "missing_webhook_secret", false
 		}
 		return defaultAppName, 0, "", true
 	}

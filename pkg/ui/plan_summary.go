@@ -16,6 +16,9 @@ import "fmt"
 // counted once per type however many labels the plan adds to it. Statements
 // outside every named bucket (extensions, comments) are counted as other so a
 // mixed plan still names them.
+//
+// A statement an engine refuses is counted as refused and in no other bucket:
+// it does not run, so it never reads as a table to alter or an index to build.
 type PlanCounts struct {
 	Created        int
 	Altered        int
@@ -23,7 +26,9 @@ type PlanCounts struct {
 	IndexesCreated int
 	IndexesDropped int
 	TypesAltered   int
+	TypesCreated   int
 	Other          int
+	Refused        int
 
 	countedTables map[planTableKey]struct{}
 }
@@ -37,10 +42,22 @@ type planTableKey struct {
 	table     string
 }
 
+// AddNewObjects counts each enum type and each table a set of new objects
+// creates in one transaction. A new table's indexes are part of its create, so
+// they are not counted on their own.
+func (c *PlanCounts) AddNewObjects(namespace string, types, tables []string) {
+	for _, name := range types {
+		c.AddTable(namespace, "create_type", name)
+	}
+	for _, name := range tables {
+		c.AddTable(namespace, "create", name)
+	}
+}
+
 // AddTable counts a classified statement. op is the lowercase operation
-// ("create", "alter", "drop", "create_index", "drop_index", "alter_type"). A
-// table-level op is counted once per (namespace, op, table), and "alter_type"
-// once per (namespace, type), with the type's name passed as table; an index
+// ("create", "alter", "drop", "create_index", "drop_index", "alter_type",
+// "create_type"). A table-level op is counted once per (namespace, op, table),
+// and a type op once per (namespace, op, type), with the type's name passed as table; an index
 // op is counted once per statement, since each names a distinct index and the
 // table it belongs to is not what the count reports. Any other op is counted
 // as an other statement.
@@ -50,7 +67,7 @@ type planTableKey struct {
 // into one would under-report on the surface that received it.
 func (c *PlanCounts) AddTable(namespace, op, table string) {
 	switch op {
-	case "create", "alter", "drop", "alter_type":
+	case "create", "alter", "drop", "alter_type", "create_type":
 	case "create_index":
 		c.IndexesCreated++
 		return
@@ -80,12 +97,20 @@ func (c *PlanCounts) AddTable(namespace, op, table string) {
 		c.Dropped++
 	case "alter_type":
 		c.TypesAltered++
+	case "create_type":
+		c.TypesCreated++
 	}
 }
 
 // AddOther counts a statement outside the named buckets.
 func (c *PlanCounts) AddOther() {
 	c.Other++
+}
+
+// AddRefused counts a statement an engine refuses, one per statement, as the
+// plan's Cannot apply section counts its steps.
+func (c *PlanCounts) AddRefused() {
+	c.Refused++
 }
 
 // PlanSummaryParts renders the shared summary clauses ("2 tables to alter",
@@ -96,8 +121,9 @@ func (c *PlanCounts) AddOther() {
 // Other statements are named only next to typed counts, so the typed counts
 // never imply they are all there is. A plan with no typed count at all — only
 // unbucketed DDL, or a dialect with no parser to classify it — reports
-// rawTotal, the caller's raw statement count, so it never reads as
-// "no changes".
+// rawTotal, the caller's raw statement count less the refused statements, so
+// it never reads as "no changes". Refused statements close the summary in
+// their own clause ("1 change refused").
 func PlanSummaryParts(counts PlanCounts, rawTotal int, bold bool) []string {
 	countedClause := func(count int, noun, op string) string {
 		formattedCount := fmt.Sprintf("%d", count)
@@ -113,7 +139,14 @@ func PlanSummaryParts(counts PlanCounts, rawTotal int, bold bool) []string {
 		}
 		return fmt.Sprintf("%d %sDDL %s", count, prefix, Pluralize("statement", count))
 	}
-	return AssemblePlanSummary(counts, rawTotal, countedClause, ddlClause)
+	refusedClause := func(count int) string {
+		formattedCount := fmt.Sprintf("%d", count)
+		if bold {
+			formattedCount = "**" + formattedCount + "**"
+		}
+		return fmt.Sprintf("%s %s refused", formattedCount, Pluralize("change", count))
+	}
+	return AssemblePlanSummary(counts, rawTotal, countedClause, ddlClause, refusedClause)
 }
 
 // PluralizeNoun pluralizes the nouns the plan summary counts. "index" takes
@@ -129,8 +162,11 @@ func PluralizeNoun(noun string, count int) string {
 // while allowing each surface to supply its own wording. countedClause
 // renders one typed bucket from its count, its noun ("table", "index" or "type") and
 // its operation ("create", "alter", "drop"); ddlClause renders the other
-// statements, or the raw total when nothing was typed.
-func AssemblePlanSummary(counts PlanCounts, rawTotal int, countedClause func(count int, noun, op string) string, ddlClause func(int, bool) string) []string {
+// statements, or the raw total when nothing was typed; refusedClause renders
+// the statements an engine refuses. rawTotal counts every planned statement,
+// refused ones included, and the fallback leaves the refused ones out, since
+// their own clause names them.
+func AssemblePlanSummary(counts PlanCounts, rawTotal int, countedClause func(count int, noun, op string) string, ddlClause func(int, bool) string, refusedClause func(int) string) []string {
 	var parts []string
 	for _, item := range []struct {
 		count int
@@ -142,6 +178,7 @@ func AssemblePlanSummary(counts PlanCounts, rawTotal int, countedClause func(cou
 		{counts.Dropped, "table", "drop"},
 		{counts.IndexesCreated, "index", "create"},
 		{counts.IndexesDropped, "index", "drop"},
+		{counts.TypesCreated, "type", "create"},
 		{counts.TypesAltered, "type", "alter"},
 	} {
 		if item.count > 0 {
@@ -151,8 +188,11 @@ func AssemblePlanSummary(counts PlanCounts, rawTotal int, countedClause func(cou
 	if counts.Other > 0 && len(parts) > 0 {
 		parts = append(parts, ddlClause(counts.Other, true))
 	}
-	if len(parts) == 0 && rawTotal > 0 {
-		parts = append(parts, ddlClause(rawTotal, false))
+	if runs := rawTotal - counts.Refused; len(parts) == 0 && runs > 0 {
+		parts = append(parts, ddlClause(runs, false))
+	}
+	if counts.Refused > 0 {
+		parts = append(parts, refusedClause(counts.Refused))
 	}
 	return parts
 }

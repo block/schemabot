@@ -109,9 +109,9 @@ func TestPlanTableDropsBlocksHierarchiesAndCycles(t *testing.T) {
 		"colors": {Table: "colors", IncomingForeignKeys: []schemadiff.IncomingForeignKey{fk("ping", "ping_color_fkey")}},
 	}, nil)
 	assert.Empty(t, plan.order)
-	for _, table := range []string{"events", "base", "derived"} {
-		assert.Contains(t, plan.blocked[table][0], "does not drop a partitioned table or a table in an inheritance hierarchy", table)
-	}
+	assert.Equal(t, `SchemaBot does not drop table "events": it is partitioned, and dropping it drops its partitions too. Drop it through a separately reviewed process.`, plan.blocked["events"][0])
+	assert.Equal(t, `SchemaBot does not drop table "base": other tables inherit from it, and dropping it reaches them. Drop it through a separately reviewed process.`, plan.blocked["base"][0])
+	assert.Equal(t, `SchemaBot does not drop table "derived": it inherits from another table, and dropping it removes rows that table returns. Drop it through a separately reviewed process.`, plan.blocked["derived"][0])
 	for _, table := range []string{"ping", "pong"} {
 		assert.Contains(t, plan.blocked[table][0], "its foreign keys form a cycle", table)
 	}

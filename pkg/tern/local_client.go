@@ -1698,6 +1698,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			// An entry that names no table drops nothing, so a clean plan
 			// is also where it has to be reported.
 			UnmatchedDropTables: result.UnmatchedDropTables,
+			// A plan with nothing to run can still carry a finding, such as
+			// an enum label the file dropped that stays on the type.
+			LintViolations: protoLintViolations(result.LintViolations),
 		}, nil
 	}
 
@@ -1957,6 +1960,7 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// The caller reports a rollout's entry as naming no table only when
 		// every member's diff says so, so each member reports its own.
 		UnmatchedDropTables: result.UnmatchedDropTables,
+		ExemptTables:        protoExemptTables(result.ExemptTables),
 	}, nil
 }
 
@@ -2058,18 +2062,25 @@ func (c *LocalClient) planResultToProtoChanges(result *engine.PlanResult) (chang
 		delete(protoByNS[ns].Metadata, engine.MetadataVSchemaGeneratedOnly)
 	}
 
-	violations = make([]*ternv1.LintViolation, len(result.LintViolations))
-	for i, w := range result.LintViolations {
+	return changes, protoLintViolations(result.LintViolations), shards
+}
+
+// protoLintViolations converts the engine's lint findings to the response's.
+func protoLintViolations(findings []engine.LintViolation) []*ternv1.LintViolation {
+	violations := make([]*ternv1.LintViolation, len(findings))
+	for i, w := range findings {
 		violations[i] = &ternv1.LintViolation{
-			Table:    w.Table,
-			Column:   w.Column,
-			Linter:   w.Linter,
-			Message:  w.Message,
-			Severity: w.Severity,
+			Table:      w.Table,
+			Column:     w.Column,
+			Linter:     w.Linter,
+			Message:    w.Message,
+			Severity:   w.Severity,
+			Suggestion: w.Suggestion,
+			Context:    w.Context,
+			Namespace:  w.Namespace,
 		}
 	}
-
-	return changes, violations, shards
+	return violations
 }
 
 // reportsVSchemaWorkWithoutGeneratedOnly reports whether an engine change
@@ -2379,7 +2390,10 @@ func (c *LocalClient) planMySQLNamespacesWithEngine(ctx context.Context, eng eng
 			return nil, fmt.Errorf("plan MySQL namespace %q: %w", namespace, err)
 		}
 		result.Changes = append(result.Changes, nsResult.Changes...)
-		result.LintViolations = append(result.LintViolations, nsResult.LintViolations...)
+		for _, v := range nsResult.LintViolations {
+			v.Namespace = namespace
+			result.LintViolations = append(result.LintViolations, v)
+		}
 		result.ExistingCopies = append(result.ExistingCopies, nsResult.ExistingCopies...)
 		result.ExistingCopiesChecked = result.ExistingCopiesChecked && nsResult.ExistingCopiesChecked
 		result.ExemptTables = append(result.ExemptTables, nsResult.ExemptTables...)
@@ -2970,7 +2984,12 @@ func materializedTableChangeOperation(parser ddl.StatementParser, ch *ternv1.Tab
 	if classifyErr != nil {
 		createSet, err := ddl.ParseCreateSet(parser, ch.Ddl)
 		if err != nil {
-			return "", fmt.Errorf("parse DDL for table %q as a create set: %w", ch.TableName, err)
+			// A set of new objects is stored under its first table, so its
+			// operation is that table's create.
+			if _, setErr := ddl.ParseNewObjectSet(parser, ch.Ddl); setErr != nil {
+				return "", fmt.Errorf("parse DDL for table %q as a create set: %w; as a set of new objects: %w", ch.TableName, err, setErr)
+			}
+			return ddl.StatementTypeToOp(ddl.StatementCreateTable), nil
 		}
 		statementType = createSet.Type
 	}

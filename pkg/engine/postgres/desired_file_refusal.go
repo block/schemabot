@@ -7,9 +7,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // desiredFileHolds is what a PostgreSQL schema file may declare, the fact
@@ -180,10 +182,14 @@ func disallowedStatementMessage(object statement.DeclaredObject) string {
 		return fmt.Sprintf("%s Move this %s to the file of the table it belongs to.", desiredFileHolds, object)
 	case statement.DeclaredGrant:
 		return "SchemaBot doesn't manage privileges. Remove this statement from the file, and grant privileges outside SchemaBot."
+	case statement.DeclaredExtension:
+		return "SchemaBot doesn't install extensions. Install this extension on the database outside SchemaBot, in public or a schema on the database's search_path, and remove the statement from the file. Tables can then use its types."
+	case statement.DeclaredSchema:
+		return "SchemaBot doesn't create schemas. Create this schema on the database outside SchemaBot, and remove the statement from the file."
 	case statement.DeclaredComment, statement.DeclaredTrigger, statement.DeclaredFunction,
 		statement.DeclaredView, statement.DeclaredMaterializedView, statement.DeclaredDomain,
 		statement.DeclaredStatistics, statement.DeclaredSequence, statement.DeclaredType,
-		statement.DeclaredExtension, statement.DeclaredSchema, statement.DeclaredRule:
+		statement.DeclaredRule:
 		return fmt.Sprintf("SchemaBot doesn't manage this %s. Remove the statement from the file, and manage the %s outside SchemaBot.", object, object)
 	default:
 		return undeclaredStatementMessage(statement.KindOther)
@@ -233,4 +239,117 @@ func sentence(text string) string {
 		text += "."
 	}
 	return text
+}
+
+// unsupportedChangeProblem lists a change the diff does not derive as a
+// problem of the file that asks for it. pg-sprite's refusal names the
+// difference and what to run or declare instead. It follows the file's name
+// mid-sentence, so it keeps pg-sprite's lower case and only gains a period.
+func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedChangeError) engine.PlanProblem {
+	message := strings.TrimSpace(unsupported.Error())
+	if !strings.HasSuffix(message, ".") {
+		message += "."
+	}
+	return engine.PlanProblem{File: file, Message: message}
+}
+
+// fileProblems collects the table files of one namespace that a planner
+// refused as written, so a plan lists every such file of the namespace rather
+// than stopping at the first. Each is fixed in its own file or on the target,
+// and none changes how another file plans.
+//
+// A namespace whose only refusals are file problems plans its other files as
+// usual, and each problem is a blocked change on the table its file declares,
+// so the plan shows the other tables' statements and lists the problem under
+// Cannot apply with the other refusals (RV-4). When the namespace also has a
+// refusal of another kind, the problems are the plan's refusal instead, so
+// the files are listed first. A failure that is not a file problem, such as a
+// lost connection, is returned at once in place of what was collected.
+type fileProblems struct {
+	problems []engine.PlanProblem
+	tables   []string
+	causes   []error
+}
+
+// add reports whether refusal, from plannerRefusal, refuses table's file as
+// written, and collects it when it does. Any other refusal or failure is the
+// caller's to return. A rejection that code in the database raised is not a
+// problem of the file: its message is the target owners' text, which a
+// blocked change would carry onto the pull request, so it fails the plan and
+// databaseCodeRefusal answers it with SchemaBot's own text.
+func (f *fileProblems) add(table string, refusal error) bool {
+	if _, raised := raisedWhilePlanning(refusal); raised {
+		return false
+	}
+	refused := &engine.PlanRefusedError{}
+	ok := errors.As(refusal, &refused)
+	if !ok || len(refused.Problems) == 0 {
+		return false
+	}
+	f.problems = append(f.problems, refused.Problems...)
+	for range refused.Problems {
+		f.tables = append(f.tables, table)
+	}
+	f.causes = append(f.causes, refused.Err)
+	return true
+}
+
+// refusal is the plan's refusal naming every collected file, or nil when no
+// file was refused.
+func (f *fileProblems) refusal() error {
+	if len(f.problems) == 0 {
+		return nil
+	}
+	return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: f.problems, Causes: f.causes}, Problems: f.problems}
+}
+
+// blockedChanges is each collected problem as a blocked change on the table
+// its file declares. The change carries no statement, since the planner
+// produced none for the file; its reason locates the problem in the file and
+// says what to change.
+func (f *fileProblems) blockedChanges() []engine.TableChange {
+	changes := make([]engine.TableChange, 0, len(f.problems))
+	for i, problem := range f.problems {
+		changes = append(changes, engine.TableChange{
+			Table:         f.tables[i],
+			ExecutionMode: engine.ExecutionModeBlocked,
+			ModeReason:    engine.JoinBlockedCauses([]string{engine.SanitizeBlockedCause(fileProblemReason(problem))}),
+		})
+	}
+	return changes
+}
+
+// fileProblemReason is a problem as one line: where it is, as its author
+// would look for it, then what to change. A problem located by line names the
+// line; one located only by its statement names the statement's first line, so
+// a message about "this statement" says which one. The location is plain text,
+// since a surface writes the reason as prose.
+func fileProblemReason(problem engine.PlanProblem) string {
+	location := problem.File
+	switch excerpt := presentation.StatementExcerpt(problem.Statement); {
+	case problem.Line > 0:
+		location += fmt.Sprintf(", line %d", problem.Line)
+	case excerpt != "":
+		location += ", at " + excerpt
+	}
+	return location + ": " + singleLine(problem.Message)
+}
+
+// rejectedStatementProblem is a statement of the file that the server
+// rejected while the planner built the declared table on its scratch schema:
+// a function, column, type, or role that does not exist, two names that
+// collide once the server truncates them, and the like. The server's message,
+// SQLSTATE, and hint name the fault, so the problem says them as the server
+// does and asks for the edit. The statement is the one that ran, which is the
+// file's statement as the planner wrote it out.
+func rejectedStatementProblem(file string, rejected *schemadiff.DesiredStatementError) engine.PlanProblem {
+	message := fmt.Sprintf("PostgreSQL rejects this statement: %s (SQLSTATE %s).", rejected.Err.Message, rejected.Err.Code)
+	if rejected.Err.Hint != "" {
+		message += " " + sentence(rejected.Err.Hint)
+	}
+	return engine.PlanProblem{
+		File:      file,
+		Message:   message + " Correct it in this file, then plan again.",
+		Statement: rejected.Statement,
+	}
 }

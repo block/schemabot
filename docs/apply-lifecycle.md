@@ -158,7 +158,10 @@ When the apply belongs to a PR, the PR is told: a `stop` command on the PR says
 so in its reply, and a `stop` sent from anywhere else gets a "Start Withdrawn"
 comment on the PR.
 A `stop` on a `stopped` apply with no `start` waiting is refused with
-`409 already_stopped`.
+`409 already_stopped`, and a `stop` or `cancel` on an apply that already
+finished is refused with `409 already_finished`. Neither is a failure: the
+command has nothing to act on, so the PR reply is headed "Nothing to Stop" or
+"Nothing to Cancel".
 A `stop` on an apply whose engine has no paused phase, such as PostgreSQL, is
 refused with `400` before anything is recorded. The error code names the next
 step: `stop_unsupported_cancel` when `cancel` ends it, `stop_unsupported_finishes`
@@ -267,7 +270,8 @@ schema files as written, a schema file does not parse, or the target refuses
 what planning needs, such as a PostgreSQL DSN that points at a
 transaction-mode connection pooler. The `error` names the remedy: usually a
 change to the files, sometimes a condition to wait for, such as a table to
-drop going quiet, and for a target refusal a change to the target's
+drop going quiet. For a target refusal it names the change the target needs:
+a grant SchemaBot's role lacks, such as `USAGE` on a schema, or a different
 connection. Follow it, then plan again; repeating the
 request before then gets the same answer. A `5xx` is a server fault, and a
 retry may succeed.
@@ -318,6 +322,12 @@ change that the plan the caller reviewed never disclosed is refused as
 `400 invalid_request` instead, because no opt-in covers a change the caller
 was not shown: review that member's own plan and apply it in an apply narrowed
 to that member.
+
+A caller that holds the database lock sends its row ID as `"lock_id"`, the
+`id` its lock acquire reported. `409 lock_changed` means that lock was
+released, or released and taken again, before the apply was recorded, so
+nothing was queued. Take the lock again and resend the request with the new
+ID. A request without `lock_id` records whatever lock is held, or none.
 
 An apply started with `--defer-cutover` that would keep more drivers waiting
 at its cutover than `max_drivers_per_apply` gives one apply, or than the

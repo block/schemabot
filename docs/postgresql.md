@@ -73,7 +73,7 @@ early release.
   `--allow-unsafe`. See [Foreign keys](#foreign-keys).
 - Dropping a table whose schema file was deleted, after you approve the drop
   with `--allow-unsafe`. See [Tables with no schema file](#tables-with-no-schema-file).
-- Adding labels to an existing enum type. See [Enum types](#enum-types).
+- Creating an enum type, and adding labels to an existing one. See [Enum types](#enum-types).
 - Row-level security policies on an existing table, or on a new table.
 - `schemabot init` and `schemabot pull` for an existing database.
 - PostgreSQL as the database that stores SchemaBot's own state.
@@ -85,7 +85,7 @@ early release.
 | Rewriting a table, such as changing a column's type | Blocked. It needs pg-sprite's copy-and-swap, which is still in preview |
 | `ALTER TABLE` on a table larger than the size limit, unless it only changes the catalog | Blocked, for the same reason |
 | Dropping a foreign key a schema file cannot declare, or one the plan would drop before its replacement is in place | Blocked. See [Foreign keys](#foreign-keys) |
-| Creating an enum type, or removing or reordering its labels | Blocked |
+| Removing or reordering an enum type's labels | Blocked |
 | `stop`, `start`, `cutover`, deferred cutover, `revert`, `skip-revert` | Not available. `cancel` is, within the limits in [Control operations](#control-operations). See [Unsupported workflow features](#unsupported-workflow-features) |
 | Some changes to a partitioned table's parent | Refused when the apply runs. See [Partitioned tables](#partitioned-tables) |
 | Row-level security changes and structural changes to one existing table in the same plan | Blocked. See [Row-level security](#row-level-security) |
@@ -214,7 +214,7 @@ If your tables belong to a dedicated owner role, read
 | Changing an index's definition | Replaced in three steps: the new definition is built concurrently as `<name>_new`, the old index is dropped, and the new one takes its name. The old index keeps serving until the new one is valid. The drop needs `--allow-unsafe`. See [Changing an index](#changing-an-index) |
 | Changing a constraint's definition | Replaced so the old rule keeps enforcing until the new one is in place. A primary key or unique constraint builds its new index concurrently, then swaps it in. A `CHECK` or foreign key is swapped to the new rule `NOT VALID`, then validated. The swap needs `--allow-unsafe`. See [Changing a constraint](#changing-a-constraint) |
 | A new table, with its indexes | Runs together: the table, then its indexes, built without `CONCURRENTLY` because nothing reads the table yet. See [Greenfield tables](#greenfield-tables) |
-| A new label on an existing enum type | Runs as `ALTER TYPE ... ADD VALUE`, one label per step, before the table changes. Creating a type or removing a label fails the plan. See [Enum types](#enum-types) |
+| A new enum type, or a new label on an existing one | A new type runs as one `CREATE TYPE ... AS ENUM`. Each new label runs as `ALTER TYPE ... ADD VALUE`, one per step. Both run before the table changes. A new type and the new tables that use it run as one transaction; an existing table that starts using a new type is refused until the type is applied. Removing a label fails the plan. See [Enum types](#enum-types) |
 | Row-level security policies on an existing table | Run in one transaction, after you explicitly approve them, because they change who can read rows. See [Row-level security](#row-level-security) |
 | A new table with row-level security | Runs in one transaction: the table, its RLS setting, and its policies, so the table never exists without them. It holds no rows, so it needs no approval. See [Row-level security](#row-level-security) |
 | Adding a foreign key | Runs in two steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT`, which checks existing rows while writes continue. See [Foreign keys](#foreign-keys) |
@@ -246,12 +246,22 @@ any size, so the size limit does not apply to them.
 | `ADD COLUMN` | pg-sprite proves against the live table that it neither rewrites nor scans the rows, its default is absent or runs only built-in code, and its type is built in or an enum |
 | `ALTER COLUMN ... SET DEFAULT` | The new default runs only built-in code |
 | `ALTER COLUMN ... TYPE` | The new type is binary-coercible from the old one, such as a wider `varchar` or a larger `numeric` precision at the same scale, and no index, key, or `CHECK` reads the column |
-| `ALTER COLUMN ... SET NOT NULL` | A validated `CHECK (col IS NOT NULL)` already covers every row, on every partition |
 | `ADD CONSTRAINT ... NOT VALID` | A `CHECK` that runs only built-in code, or any `FOREIGN KEY` |
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
-The plan comment and `schemabot plan` mark each of these with
-`-- changes the catalog only; no table rewrite` above the statement.
+The plan comment and `schemabot plan` mark a change made only of these with
+`ℹ️ Changes the catalog only; no table rewrite.` beneath it.
+
+A change SchemaBot runs in several steps, such as a `NOT NULL` or a foreign
+key added through a validation, shows as one SQL block holding every step in
+the order the apply runs them. The line beneath it names the step that does
+the work on the rows: `VALIDATE CONSTRAINT` scans the table while reads
+and writes continue, and `CREATE INDEX CONCURRENTLY` builds while they
+continue. Neither rewrites the table, so the change is not labelled
+catalog-only. A `SET NOT NULL` always runs this way, even when a validated
+`CHECK (col IS NOT NULL)` already covers every row: its steps add and
+validate a check of their own, and only the steps around that validation
+are catalog-only.
 
 Everything else that runs in place counts against the size limit. That
 includes a default, type, or `CHECK` that runs a user's function or a
@@ -262,6 +272,15 @@ any other change.
 A change that rewrites every row, such as a volatile default like
 `clock_timestamp()`, narrowing a `varchar`, or changing a `numeric` scale,
 needs a full copy of the table. SchemaBot refuses it at any size.
+
+A type change to a type that bounds its values, such as `varchar(4)`,
+`numeric(6,2)`, or `integer` from `bigint`, also fails on any existing value
+the new type cannot hold. The refusal names the column and the new type, and
+gives a query that lists those rows. When the query does not fit in the PR
+comment, the refusal leaves it out and tells you to check the column for
+values outside the new type's limits instead, such as values longer than four
+characters for `varchar(4)`. Change them so they fit before you make the
+change another way.
 
 A catalog-only change still takes a lock for a moment: `ACCESS EXCLUSIVE` on
 the table, or `SHARE ROW EXCLUSIVE` on both tables for a `NOT VALID` foreign
@@ -502,7 +521,9 @@ all.
 | `DROP INDEX` | Remove the index's `CREATE INDEX` from the file, and remove the `DROP INDEX` |
 | A data change, such as `INSERT` | Remove it, and load the data outside SchemaBot |
 | `GRANT` | Remove it, and grant privileges outside SchemaBot |
-| A function, trigger, view, materialized view, domain, sequence, statistics object, rule, extension, schema, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
+| `CREATE EXTENSION` | Install the extension on the database outside SchemaBot, in `public` or a schema on the database's `search_path`, and remove the statement. Tables can then use its types. See [Extension schemas](#extension-schemas) |
+| `CREATE SCHEMA` | Create the schema on the database outside SchemaBot, and remove the statement |
+| A function, trigger, view, materialized view, domain, sequence, statistics object, rule, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
 
 To drop a table, delete its file. See
 [Tables with no schema file](#tables-with-no-schema-file).
@@ -534,9 +555,8 @@ applying the same plan again meets the same refusal.
 | What happened | Result | What to do |
 |---|---|---|
 | The build failed part-way and left an invalid index | Retryable. The failure names the index | Nothing. The next drive removes the invalid index and builds again |
-| The duration bound ended the build | Retryable. The failure names `postgres.concurrent_index_max_duration` | Raise the setting before the retry, or it meets the same bound |
-| The duration bound ended the build, and it left nothing behind | Refused. The failure names the setting | Raise the setting, then apply again |
-| The build failed on the table's rows, such as duplicates under a unique index | Refused. The failure names the index and the SQLSTATE, such as `23505` for a duplicate key, and says what became of the invalid index the build left: dropped, already gone, held by another build, or still in place under a name the failure gives, because PostgreSQL refused to drop it | Fix the rows, then apply again. When the failure names an invalid index that is left, drop it first, since it still checks every write. On a partitioned table, the partition's invalid index stays until you drop it or the rerun builds it |
+| The duration bound ended the build | Refused. The failure names `postgres.concurrent_index_max_duration` and says what became of the invalid index the build left: dropped, already gone, held by another build, or still in place under a name the failure gives. A partitioned table's build that finished some partitions is retryable instead, and the retry resumes from them | Raise the setting, then apply again. When the failure asks you to drop an invalid index, drop it first, since it still checks every write. When another build holds the name, leave that index alone and apply again once that build ends |
+| The build failed on the table's rows, such as duplicates under a unique index | Refused. The failure names the index and the SQLSTATE, such as `23505` for a duplicate key, and says what became of the invalid index the build left: dropped, already gone, held by another build, or still in place under a name the failure gives, because PostgreSQL refused to drop it | Fix the rows, then apply again. When the failure asks you to drop an invalid index, drop it first, since it still checks every write. When another build holds the name, leave that index alone and apply again once that build ends. On a partitioned table, the partition's invalid index stays until you drop it or the rerun builds it |
 | A trigger or function in the database raised during the build (SQLSTATE `P0001` or `P0004`) | Failed. The failure names the SQLSTATE | Change or disable that code, then apply again. The next apply removes the invalid index and builds again |
 | Another backend still holds the index or the table | Retryable. The failure names the index and the backend | Nothing. SchemaBot retries once that build ends |
 | An invalid index has the name but cannot be cleared by this change: it is on another table, backs a constraint, or belongs to a partitioned table | Refused. The failure names the index | Remove the index yourself, then apply again |
@@ -569,7 +589,10 @@ All three steps run under one deadline of the same duration bound. The
 recovery needs one more connection than the build alone.
 
 Leave an invalid index in place for SchemaBot to recover. Dropping it by hand
-can race a build the server is still running.
+can race a build the server is still running. When a schema file declares an
+index whose live copy is invalid, the plan says so beneath the index's create,
+so a reviewer knows the apply replaces the invalid copy once no build is
+running on it.
 
 A build that fails on the table's rows is the exception: SchemaBot drops its
 invalid index right away, through the same lock and drop. PostgreSQL keeps
@@ -579,14 +602,28 @@ succeed before the rows are fixed, so waiting for it would only block those
 writes. If the drop fails, the failure says the index still rejects such
 writes.
 
+An invalid index already on a table when it is pulled, onboarded, or set up
+with `schemabot init` is left out of the table's schema file, and listed with
+its fix (see [indexes a pull leaves out](schema-intelligence.md#indexes-a-pull-leaves-out)).
+Declaring it in the file builds it again through the recovery above.
+
+A plan never builds or drops an invalid index that no schema file declares.
+It warns about each one on a table a schema file declares instead, even when
+it has no changes to run. The warning says whether writes still update the
+index and ends with how to keep it or drop it. A copy a `REINDEX CONCURRENTLY`
+left beside a valid index (`<index>_ccnew` or `<index>_ccold`) is offered only
+as one to drop, or, while the reindex runs, as one it removes itself. An index pg-sprite set aside after an abandoned build is
+not listed, because pg-sprite drops it itself.
+
 ### Partitioned index builds
 
 PostgreSQL cannot build an index on a partitioned table's parent
 concurrently, and a plain `CREATE INDEX` on the parent blocks writes to every
 partition until it finishes. So when a schema file adds an index to a
 partitioned table, the plan shows the parent's statement, such as
-`CREATE INDEX events_kind_idx ON ONLY public.events USING btree (kind)`, and
-the apply runs it through pg-sprite's partitioned index build:
+`CREATE INDEX events_kind_idx ON ONLY public.events USING btree (kind)`, with
+a note that it builds on each partition, and the apply runs it through
+pg-sprite's partitioned index build:
 
 1. Create the index on the parent only. It starts invalid.
 2. For each partition, build its index concurrently and attach it to the
@@ -757,6 +794,15 @@ reason, even when the plan shows them as native:
 Before PostgreSQL 18, the plan itself blocks a `NOT VALID` foreign key on a
 parent.
 
+A schema file declares the parent only, so a new partitioned table has no
+partitions. It holds no rows itself, so every insert into it fails until a
+partition exists. The plan creates it and warns
+(`partitioned_table_without_partitions`), and a later plan that changes the
+table repeats the warning while it still has no partitions. Create its partitions outside
+SchemaBot, with `CREATE TABLE ... PARTITION OF`, before the application writes
+to it. The partitions stay out of the schema files, and SchemaBot never plans
+to drop them.
+
 ### Enum types
 
 A schema file can declare one enum type and nothing else: an unqualified
@@ -770,11 +816,37 @@ The plan compares the file with the live type of that name:
 
 | The file | Plan |
 |---|---|
+| Declares a type the schema does not have | One `CREATE TYPE ... AS ENUM` with the file's labels in order |
 | Lists every label the type has | No change |
 | Lists a label the type does not have | One `ALTER TYPE ... ADD VALUE` per label, placed `BEFORE` the next live label when the file lists it ahead of one |
 | Leaves out a live label, or reorders labels | Fails. PostgreSQL cannot drop or move a label. Keep the label in the file, or rename it with `ALTER TYPE ... RENAME VALUE` |
-| Declares a type that does not exist, or a name that holds another kind of type | Fails. Create the type outside SchemaBot |
+| Declares a name that holds another kind of type | Fails. A plan never replaces a type |
 | Declares a type that another file in the namespace also declares | Fails |
+| Declares a new type under the name of a table another file declares | Fails, naming both files. A table's row type takes the table's name |
+| Declares a new type whose name a type in `public` or an extension schema already holds | Fails. The new type would change which type that name means in the namespace's table files. Rename the new type |
+
+**How a type is created.** The create runs before the namespace's table
+changes and locks no table. It runs as `table_owner` when one is set, as a
+new table does, and as the connected role otherwise. That role owns the type
+and needs `CREATE` on the schema. Without it the plan blocks the step and
+names the grant, and the apply checks again before it creates the type.
+
+**A new type and the new tables that use it are created together.** When a
+plan creates a type and new tables in the same schema use it, the type and
+those tables are one change: the type first, then each table with its
+indexes, in one transaction. Either all of them exist afterwards or none do.
+Tables that share a type, directly or through another type, land in the same
+change, and so do the new tables their foreign keys connect them to. Some tables that use the new type cannot join it, and the plan refuses
+each one and names the type to apply first:
+
+- a table that already exists;
+- a new table with row-level security;
+- a new table whose create the plan blocks or flags as unsafe.
+
+The same refusal names every table that uses a type whose create the plan
+blocks. Once the type is applied, the table plans in the next change. A table
+in another schema that uses the new type is not refused this way: its plan
+fails because the type does not exist yet. Apply the type first there too.
 
 **How labels are added.** Each label is its own step, committed before the
 next one starts. Label steps run before the namespace's table changes and lock
@@ -789,12 +861,20 @@ plan adds the label. Apply the label first, then the table change.
 **If the type changed after the plan,** the step is refused, names the labels
 involved, and asks you to plan again. Nothing is added. This covers another
 change adding the same label, renaming or removing the label the step places
-it next to, or the type's name now pointing to a different type.
+it next to, or the type's name now pointing to a different type. A create is
+refused the same way when another change took the type's name first, and
+nothing is created.
 
 An enum type is not a table, so it never counts as an undeclared table to
 drop.
 
 ### Extension schemas
+
+SchemaBot does not install extensions or create schemas, and a file that
+declares either is refused. Install the extension on the database outside
+SchemaBot and leave its `CREATE EXTENSION` out of the file. Once it is
+installed, a table can use its types, functions and operator classes, such as
+`citext` or `gin_trgm_ops`.
 
 Many databases install their extensions in a schema of their own and put it on
 the search path, as in `search_path = "$user", public, extensions`. A table
@@ -826,7 +906,7 @@ A plan is blocked when any of its statements cannot run as native DDL. That
 covers changes that need a copy of the table, changes pg-sprite refuses, and
 verdicts SchemaBot does not recognize. A native statement is also blocked when
 it is not an `ALTER TABLE`, `CREATE TABLE`, `CREATE INDEX`, or the `DROP TABLE`
-of a table with no schema file. Enum labels are checked separately; see
+of a table with no schema file. Enum types are checked separately; see
 [Enum types](#enum-types), and for table drops see
 [Tables with no schema file](#tables-with-no-schema-file).
 
@@ -843,12 +923,15 @@ they would break the table. The plan comment names the fix:
 | Drops with `CASCADE` | Drop each dependent object as its own change, and remove `CASCADE`. |
 | Retypes or drops a column that a view reads | Drop or redefine the view outside SchemaBot, then plan again. |
 | Drops a column that a policy or trigger reads | Change those objects so they no longer read the column, then plan the drop again: a policy in the schema file that declares it, which for a policy reading the column through a subquery is its own table's file, and a trigger outside SchemaBot. |
-| Retypes a column that a policy or trigger reads | A retype that rewrites nothing: outside SchemaBot, drop the objects, retype the column, and recreate them in one transaction. A retype that rewrites the table: add a column of the new type, have the application write to both and backfill it, change the objects to read it (a policy in its schema file, a trigger outside SchemaBot) and switch reads to it, then drop the old column once nothing uses it. Never drop a policy in one change and recreate it in a later one: in between, the table runs without it, and with no other permissive policy every row is denied. |
+| Retypes a column that a policy or trigger reads | A retype that rewrites nothing: outside SchemaBot, drop the objects, retype the column, and recreate them in one transaction. In the same transaction, set each recreated trigger back to the firing mode it had (disabled, replica or always) with `ALTER TABLE`, since a recreated trigger fires in the default mode. A retype that rewrites the table: add a column of the new type, have the application write to both and backfill it, change the objects to read it (a policy in its schema file, a trigger outside SchemaBot) and switch reads to it, then drop the old column once nothing uses it. Never drop a policy in one change and recreate it in a later one: in between, the table runs without it, and with no other permissive policy every row is denied. |
+| Retypes or drops a column that a rule on the table reads | Outside SchemaBot, drop the rule, change the column, and recreate the rule in one transaction, then set it back to the firing mode it had with `ALTER TABLE`. For a drop, recreate the rule without the column. |
 | Retypes a column that a generated column reads | Outside SchemaBot, drop the generated column, retype the column, and add the generated column back in one transaction. If a policy or trigger reads the column too, drop and recreate it in the same transaction. The transaction blocks reads and writes until it commits. Adding a stored generated column back rewrites the table, which SchemaBot does not run, so dropping it in a change of its own loses it; adding a virtual one back changes only the catalog. |
 | Drops a column that a generated column reads | If the generated column goes too, remove it from the file and apply that first. To keep it, make the change outside SchemaBot. |
 | Retypes or drops a column that a publication names in a column list or row filter | Take the column out of the publication with `ALTER PUBLICATION ... SET TABLE` outside SchemaBot, then plan again. For a retype, put it back once the change has run. Until then, a publication whose column list named the column does not send it, and one whose row filter named it sends the rows the filter held back. |
 | Adds a column to a table that has used all 1,600 of PostgreSQL's column numbers | A dropped column keeps its number until its table is rebuilt. Copy the table, or the partition or inheritance child the plan names, into a new one, and put the copy in its place. If the table has numbers left, add no more columns than that. |
 | Retypes or drops a column in a partition key | PostgreSQL never allows it. Create a new partitioned table with the new key and move the rows into it. |
+| Sets a partitioned table's tablespace to one the server does not have | Create the tablespace, or name one that exists. |
+| Sets a partitioned table's tablespace to one the connected role cannot create in | Grant `CREATE` on the tablespace to the role, or name the database's default tablespace, which needs no grant. |
 | Uses an operation with no safe path, such as an `EXCLUDE` constraint | Make the change outside SchemaBot. |
 
 When a plan is blocked:
@@ -886,9 +969,11 @@ gives its name to a new one in that moment, the new one is dropped. The apply
 detects this and fails. Inspect the table's indexes and recreate the dropped
 one if it should stay.
 
-An index of a partitioned table is blocked, because PostgreSQL cannot drop it
-concurrently. Drop it outside SchemaBot when a lock on every partition is
-acceptable, then plan again.
+An index of a partitioned table that the schema file removes is blocked,
+because PostgreSQL cannot drop it concurrently. Drop it outside SchemaBot when
+a lock on every partition is acceptable, then plan again. A partitioned
+table's index whose definition changes is replaced instead: see
+[Changing an index](#changing-an-index).
 
 ### Changing an index
 
@@ -917,8 +1002,26 @@ already gone, the plan is the rename alone. If another index or a
 constraint already holds `<name>_new`, the plan is refused: rename that
 object first.
 
-An index on a partitioned table, and an index on a table whose plan also
-drops or changes the type of a column, is still dropped and built again.
+**On a partitioned table**, the same three steps run with the forms
+PostgreSQL has for a partitioned index:
+
+1. `CREATE INDEX <name>_new ON ONLY` runs through the
+   [partitioned index build](#partitioned-index-builds): the new definition is
+   built on each partition concurrently and attached. The old index keeps
+   enforcing every partition until the new one is valid on all of them.
+2. `DROP INDEX <name>` is a plain drop, since PostgreSQL cannot drop a
+   partitioned index concurrently. It changes only the catalog, but it locks
+   the table and every partition, so it runs under the 3-second
+   `lock_timeout` and drops nothing if it cannot take the lock in time. Under
+   that lock, before dropping, the apply checks that `<name>_new` is still
+   valid with the definition it built. If it is not, the old index is kept
+   and the apply stops: plan again.
+3. The rename, as on any table. It also renames each partition index whose
+   name the build derived from `<name>_new`, so the next change to the index
+   can build under those names again.
+
+An index on a table whose plan also drops or changes the type of a column is
+still dropped and built again.
 
 A unique index that a foreign key references is refused, whether the plan
 would change it or drop it. The refusal names the foreign key: drop or change
@@ -1122,12 +1225,24 @@ plan: a namespace that `ignore_namespaces` leaves out of a plan counts as
 unmanaged in it, so the same key can plan in one environment and be refused in
 another, and onboarding a namespace later turns keys into it into refusals.
 
-A key into `public` is refused too, whether the file is in `public` or another
-namespace, because every plan reads `public` on its search path. Keep the
-referenced table in the file's own namespace.
+A key into `public` from another namespace is refused too, and so is one
+written as `public.<table>` from a file in `public`, because every plan reads
+`public` on its search path. Keep the referenced table in the file's own
+namespace, and in a file in `public` reference it unqualified.
 
-The referenced table must already exist on the target. A table the same plan
-creates does not count: create the referenced table first, then add the key.
+The referenced table must already exist on the target, or be a new table
+another file of the same namespace declares. New tables whose keys reference
+each other are one change: each table is created after the tables it
+references, in one transaction, so either all of them exist afterwards or none
+do. An existing table can gain a key to a new table in the same plan, because
+the new table is created first. Two exceptions:
+
+- New tables whose keys form a cycle, such as `teams` and `users` that each
+  reference the other, have no order to be created in. The plan refuses them
+  and names every table of the cycle. Leave one of the keys out, apply, then
+  add that key in a later change.
+- A new table with row-level security is created in a change of its own, so a
+  key to it from another table is refused, naming the table to apply first.
 
 **How an added key runs.** Each step commits on its own:
 
@@ -1174,8 +1289,9 @@ only the validation.
 - A table that owns foreign keys is declared with them.
 - A table that other tables reference is declared without them, since the
   constraints belong to the referencing tables.
-- A foreign key added `NOT VALID` is written as an enforced one. The next plan
-  shows its `VALIDATE CONSTRAINT`, which runs like an added key's second step.
+- A foreign key added `NOT VALID` is written `NOT VALID`, so the next plan
+  leaves it as it is. Remove `NOT VALID` from the file to plan its
+  `VALIDATE CONSTRAINT`, which runs like an added key's second step.
 
 `pull` skips the tables a foreign key it cannot write would leave incomplete.
 Which tables depends on the case:
@@ -1212,6 +1328,7 @@ applying the same plan again meets the same refusal.
 | The table is gone, or is no longer an ordinary or partitioned table | Refused |
 | The role lacks a privilege the statement needs | Refused before any DDL runs. The failure includes the `GRANT` that fixes it |
 | A statement waited past its 3-second lock budget | Retryable once the lock contention clears |
+| The server waits for synchronous standbys on every commit and fewer are connected than it needs, for a step whose lock blocks the table's reads | The step does not run, because its commit would hold that lock until a standby confirms it. The standbys are checked just before the step takes its lock, so one that disconnects after the check still leaves the commit waiting. SchemaBot retries the step a limited number of times; if the standbys are still missing when the retries run out, apply again once they return. A role that cannot see whether its standbys are synchronous gets the same result until it is granted `pg_monitor` |
 | A statement ran past its 30-second budget | Refused. The statement is rolled back |
 | A `VALIDATE CONSTRAINT` ran past `postgres.validate_max_duration` | Refused. The constraint stays `NOT VALID` and checks new writes. Raise the setting, then apply again |
 | An apply ran past the 5-minute ceiling | Retryable |
@@ -1522,6 +1639,12 @@ refused, because the bundle would never be used.
 [Configuration](configuration.md#postgresql-dsn_from-targets) covers
 `dsn_from`.
 
+**One writer per DSN.** An apply holds a lock on the table it changes, on its
+own session, and runs its statements on separate connections from the same
+DSN. Every host in a multi-host `dsn` must reach the same writer. Before any
+DDL, SchemaBot asks the server its work pool reaches whether it shows that
+lock, and stops the apply if it does not.
+
 **Physical schema names.** Per-target `schema_overrides` map a namespace
 directory to a PostgreSQL schema with a different name, so plans, tasks, and
 pulls use the same names on every target. See
@@ -1774,12 +1897,11 @@ bounds, and invalid indexes are described in their own words instead.
   foreign key into another namespace that has schema files, is referenced
   from another schema, or is referenced by a table the plan does not manage.
   A key into a schema without schema files is carried like any other.
-- A namespace cannot be rolled back when one of its managed tables holds a
-  foreign key added `NOT VALID`. A schema file declares every key as
-  validated, so rolling back would run a `VALIDATE` the forward apply never
-  ran.
-- Rollback never removes an enum label, since PostgreSQL cannot drop one. The
-  plan's table changes are reversed, and the label stays.
+- Rollback never removes an enum type the plan created, or a label it added,
+  since PostgreSQL cannot drop a label. The plan's table changes are reversed,
+  and the type and its labels stay. The plan says so beneath each type step,
+  and the rollback lists the type changes it keeps. When those are all the
+  apply changed, the rollback says nothing else needs rolling back.
 - [RV-7](invariants.md#rv-7-rollback-needs-the-originals) requires complete
   originals. SchemaBot never rebuilds a missing original from the current
   database.

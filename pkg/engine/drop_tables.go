@@ -98,21 +98,27 @@ func (d DroppedTables) Unmatched(live []string) []string {
 // RefuseDropTables refuses a plan that carries drop_tables on an engine that
 // does not honor the list. Planning as if the list were empty would leave the
 // tables the repository asked to drop in place while the plan looked clean.
+// The refusal is a PlanRefusedError.
 func RefuseDropTables(engineName string, entries []string) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	return fmt.Errorf("drop_tables is supported only on MySQL, and this is a %s target. Remove drop_tables from schemabot.yaml", engineName)
+	return &PlanRefusedError{Err: fmt.Errorf("drop_tables is supported only on MySQL, and this is a %s target. Remove drop_tables from schemabot.yaml", engineName)}
 }
 
 // RefuseIgnored refuses an entry ignore_tables also withholds: the repository
 // would be both hiding the table from the planner and asking the planner to
 // drop it, and neither reading of that is safe to guess.
+//
+// The refusal is a PlanRefusedError carrying SchemaBot's own message: the
+// remedy is a change to schemabot.yaml, and both the engine and the control
+// plane, which refuses the overlap before any data plane is asked to plan,
+// report it as a refusal rather than as a failure.
 func (d DroppedTables) RefuseIgnored(ignored IgnoredTables) error {
 	for _, entry := range d.order {
 		if ignored.Withholds(entry) {
-			return OperatorErrorf(nil, "drop_tables entry %s is also withheld by ignore_tables. Remove it from one of the two lists",
-				schema.QuoteIgnoreTablesEntry(entry))
+			return &PlanRefusedError{Err: OperatorErrorf(nil, "drop_tables entry %s is also withheld by ignore_tables. Remove it from one of the two lists",
+				schema.QuoteIgnoreTablesEntry(entry))}
 		}
 	}
 	return nil
@@ -123,7 +129,8 @@ func (d DroppedTables) RefuseIgnored(ignored IgnoredTables) error {
 // compared ignoring case, the same way IgnoredTables.RefuseDeclared compares
 // them, because whether two spellings are one table is the target's answer.
 //
-// declared is the tables the namespace's schema files declare.
+// declared is the tables the namespace's schema files declare. The refusal is
+// a PlanRefusedError.
 func (d DroppedTables) RefuseDeclared(namespace string, declared []string) error {
 	if d.Empty() {
 		return nil
@@ -141,8 +148,8 @@ func (d DroppedTables) RefuseDeclared(namespace string, declared []string) error
 		if table != entry {
 			spelling = fmt.Sprintf(" (the file spells it %q)", table)
 		}
-		return fmt.Errorf("drop_tables entry %s%s is also declared by a schema file in namespace %q. Remove the entry or the schema file",
-			schema.QuoteIgnoreTablesEntry(entry), spelling, namespace)
+		return &PlanRefusedError{Err: fmt.Errorf("drop_tables entry %s%s is also declared by a schema file in namespace %q. Remove the entry or the schema file",
+			schema.QuoteIgnoreTablesEntry(entry), spelling, namespace)}
 	}
 	return nil
 }

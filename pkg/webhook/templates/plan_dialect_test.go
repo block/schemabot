@@ -50,6 +50,21 @@ func TestWritePlanDDLBlocks_PostgresCreateSet(t *testing.T) {
 	assert.Equal(t, "```sql\nCREATE TABLE t (\n    id bigint,\n    v text\n);\nCREATE INDEX t_v_idx ON t USING btree (v);\n```\n\n", out.String())
 }
 
+// A new enum type created together with the new tables that use it is one
+// change, so it renders as one block: the type, then each table with its
+// indexes, in the order the apply runs them.
+func TestWritePlanDDLBlocks_PostgresNewObjectSet(t *testing.T) {
+	var out strings.Builder
+	writePlanDDLBlocks(&out, []string{
+		"CREATE TYPE order_status AS ENUM ('new', 'paid'); CREATE TABLE orders (id bigint, status order_status); CREATE INDEX orders_status_idx ON orders (status); CREATE TABLE refunds (id bigint, status order_status)",
+	}, schema.DialectPostgres, newDDLBlockBudget(1, commentBodyLimit))
+
+	assert.Equal(t, "```sql\nCREATE TYPE order_status AS ENUM ('new', 'paid');\n"+
+		"CREATE TABLE orders (\n    id bigint,\n    status order_status\n);\n"+
+		"CREATE INDEX orders_status_idx ON orders USING btree (status);\n"+
+		"CREATE TABLE refunds (\n    id bigint,\n    status order_status\n);\n```\n\n", out.String())
+}
+
 // Each statement in a plan is one unit of work the apply runs, so the plan
 // renders each as its own SQL block, in plan order: a reviewer reads one
 // table's change at a time instead of picking it out of a single run of

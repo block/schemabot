@@ -558,6 +558,7 @@ func writeKeyspaceVSchema(sb *strings.Builder, c apitypes.VSchemaChange, budget 
 // shardedDDLGroup is a set of a keyspace's shards that run the same statements
 // for one table.
 type shardedDDLGroup struct {
+	table      string
 	shards     []string
 	statements []string
 }
@@ -575,7 +576,7 @@ func shardedTableDDLGroups(ks ShardedKeyspace, table string) []shardedDDLGroup {
 		sig := strings.Join(c.Statements, "\x00")
 		g := bySig[sig]
 		if g == nil {
-			g = &shardedDDLGroup{statements: c.Statements}
+			g = &shardedDDLGroup{table: table, statements: c.Statements}
 			bySig[sig] = g
 			order = append(order, sig)
 		}
@@ -596,12 +597,12 @@ func shardedTableDDLGroups(ks ShardedKeyspace, table string) []shardedDDLGroup {
 func writeShardedTableDDL(sb *strings.Builder, groups []shardedDDLGroup, totalShards int, formatter *shardedDDLFormatter, budget *ddlBlockBudget) {
 	if len(groups) == 1 && len(groups[0].shards) == totalShards {
 		sb.WriteString("\n")
-		writeSQLFencedBlocks(sb, formatter.format(groups[0].statements), budget)
+		writeSQLFencedBlocks(sb, formatter.format(groups[0].table, groups[0].statements), budget)
 		return
 	}
 	for _, g := range groups {
 		fmt.Fprintf(sb, "\n**%s**\n", planShardList(g.shards, totalShards))
-		writeSQLFencedBlocks(sb, formatter.format(g.statements), budget)
+		writeSQLFencedBlocks(sb, formatter.format(g.table, g.statements), budget)
 	}
 }
 
@@ -621,14 +622,20 @@ func newShardedDDLFormatter(applyID string) *shardedDDLFormatter {
 	}
 }
 
-// format returns the statements' SQL block contents, as formatDDLBlocks
-// renders them.
-func (f *shardedDDLFormatter) format(statements []string) []string {
-	key := strings.Join(statements, "\x00")
+// format returns the SQL block contents of a table's statements, as
+// formatDDLBlocks renders them. Every statement is grouped under the table it
+// was planned for, so a step that does not name its table, such as an index
+// drop, stays in the table's block.
+func (f *shardedDDLFormatter) format(table string, statements []string) []string {
+	key := table + "\x00" + strings.Join(statements, "\x00")
 	if blocks, ok := f.blocks[key]; ok {
 		return blocks
 	}
-	blocks := formatDDLBlocks(statements, f.dialect)
+	tables := make(map[string]string, len(statements))
+	for _, stmt := range statements {
+		tables[stmt] = table
+	}
+	blocks := formatDDLBlocks(planChangeStatements(statements, tables, f.dialect), f.dialect)
 	f.blocks[key] = blocks
 	return blocks
 }
@@ -1251,7 +1258,8 @@ func shardStatusCell(s ShardStatus) string {
 // writeShardedFooter renders the single next operator action, matching the
 // single-deployment footer vocabulary: a running apply is stopped, and while
 // a failed shard waits on the rest to settle the footer says when a retry
-// opens up, as a rollout's does; a failed apply is retried, an
+// opens up, as a rollout's does; a failed apply is retried and a failed
+// rollback finishes its undo through the schema files, an
 // auto-retrying (failed_retryable) apply offers the stop-retrying command, a
 // stopped apply is resumed, and a cancelled apply — permanent, unlike stopped —
 // directs the operator to open a new schema change.
@@ -1265,7 +1273,7 @@ func writeShardedFooter(sb *strings.Builder, data ShardedApplyData) {
 			fmt.Fprintf(sb, "\n%s\n", presentation.RetryOnceSettledNote)
 		}
 	case state.IsState(data.State, state.Apply.Failed):
-		writeFooterAction(sb, presentation.RetryLabel+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
+		writeFooterAction(sb, failedFooterLabel(data.Rollback), AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
 	case state.IsState(data.State, state.Apply.FailedRetryable):
 		writeFooterAction(sb, "An error interrupted this schema change. SchemaBot retries automatically and marks it failed if retries are exhausted. To stop retrying:", AppendTenantFlag(fmt.Sprintf("schemabot stop %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 	case state.IsState(data.State, state.Apply.Stopped):

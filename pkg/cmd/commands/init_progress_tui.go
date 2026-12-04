@@ -14,7 +14,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -177,9 +180,9 @@ func runInitProgressProgram(ctx context.Context, initialize initProgressSetup, n
 
 // initCompletion prints the next command with only the flags it needs: the
 // profile is named when the CLI would not resolve to it on its own.
-func initCompletion(result *initResult, environment, defaultProfile, invocation string) string {
+func initCompletion(result *initResult, environment, nextPlanProfile, invocation string) string {
 	next := fmt.Sprintf("%s plan -s %s -e %s", invocation, initShellArg(result.SchemaDir), initShellArg(environment))
-	if result.Profile != defaultProfile {
+	if result.Profile != nextPlanProfile {
 		next += " --profile " + initShellArg(result.Profile)
 	}
 	if initManagesNoTable(result) {
@@ -190,7 +193,15 @@ func initCompletion(result *initResult, environment, defaultProfile, invocation 
 		noun = "table"
 	}
 	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#3FB950"}).Render("✓ Your schema is ready")
-	return fmt.Sprintf("\n  %s\n\n  %d %s · Baseline plan: no changes.\n\n%s\n%s  Make your first edit, then review the plan:\n\n    %s\n\n", heading, result.Tables, noun, initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), next)
+	if skipped := len(result.SkippedTables); skipped > 0 {
+		// A partial import leads with the tables it left out, so success is
+		// never the first thing an operator reads about a table SchemaBot
+		// will not manage.
+		found := int(result.Tables) + skipped
+		heading = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render(
+			fmt.Sprintf("Schema ready for %d of %d %s", result.Tables, found, ui.PluralizeLabel("table", "tables", found)))
+	}
+	return fmt.Sprintf("\n  %s\n\n  %d %s · Baseline plan: no changes.\n\n%s\n%s%s%s  Make your first edit, then review the plan:\n\n    %s\n\n", heading, result.Tables, noun, initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes)+initUnmanagedSummary(result.UnmanagedObjects), initProfileNotice(result), next)
 }
 
 // initManagesNoTable reports whether the import left out every table it
@@ -207,9 +218,65 @@ func initManagesNoTable(result *initResult) bool {
 func initNoneManaged(result *initResult, next string) string {
 	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render("No tables imported")
 	found := len(result.SkippedTables)
-	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s\n%s  SchemaBot leaves %s alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n    %s\n\n",
-		heading, found, ui.PluralizeLabel("table", "tables", found), initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables),
+	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s\n%s%s%s  SchemaBot leaves %s alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n    %s\n\n",
+		heading, found, ui.PluralizeLabel("table", "tables", found), initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes)+initUnmanagedSummary(result.UnmanagedObjects), initProfileNotice(result),
 		ui.PluralizeLabel("it", "them", found), next)
+}
+
+// initProfileNotice says that setup replaced the profile a reused
+// schemabot.yaml named, so plan and apply in that directory no longer reach
+// the server they reached before without the operator being told.
+func initProfileNotice(result *initResult) string {
+	if result.PreviousProfile == "" {
+		return ""
+	}
+	return fmt.Sprintf("  %s  schemabot.yaml named profile %s. It now names %s, the profile setup saved. Pass --profile %s to reach the old one.\n\n",
+		glyph.Attention, initShellArg(result.PreviousProfile), initShellArg(result.Profile), initShellArg(result.PreviousProfile))
+}
+
+// initLeftOutSummary lists the indexes the schema files leave out because
+// the table does not deliver them, each with the statements that clear it.
+func initLeftOutSummary(leftOut []initLeftOutIndex) string {
+	if len(leftOut) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "  %s  Left out: %d invalid %s, not in the schema files:\n",
+		glyph.Attention, len(leftOut), ui.PluralizeLabel("index", "indexes", len(leftOut)))
+	for _, ix := range leftOut {
+		fmt.Fprintf(&b, "    %s.%s.%s: %s\n", ix.Namespace, ix.Table, ix.Index, ix.Reason)
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+// initUnmanagedSummary names the live objects the schema files do not
+// declare, grouped by namespace and kind. SchemaBot neither changes nor drops
+// them, but a database built from the files lacks them, so the operator
+// learns at setup that a new environment needs them created another way.
+func initUnmanagedSummary(objects []initUnmanagedObject) string {
+	if len(objects) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "  %s  Not in the schema files: %d %s SchemaBot doesn't manage. It leaves %s as %s, but a database built from these files won't have %s:\n",
+		glyph.Attention, len(objects), ui.PluralizeLabel("object", "objects", len(objects)),
+		ui.PluralizeLabel("it", "them", len(objects)), ui.PluralizeLabel("it is", "they are", len(objects)), ui.PluralizeLabel("it", "them", len(objects)))
+	var namespaces []string
+	byNamespace := make(map[string][]apitypes.UnmanagedObject)
+	for _, object := range objects {
+		if _, seen := byNamespace[object.Namespace]; !seen {
+			namespaces = append(namespaces, object.Namespace)
+		}
+		byNamespace[object.Namespace] = append(byNamespace[object.Namespace], apitypes.UnmanagedObject{Kind: object.Kind, Name: object.Name})
+	}
+	for _, namespace := range namespaces {
+		for _, line := range templates.UnmanagedObjectLines(byNamespace[namespace]) {
+			fmt.Fprintf(&b, "    %s: %s\n", presentation.StripControlText(namespace), line)
+		}
+	}
+	b.WriteString("\n")
+	return b.String()
 }
 
 // initSkippedSummary names the tables the import left out, one per line, so
@@ -222,7 +289,7 @@ func initSkippedSummary(skipped []initSkippedTable) string {
 	fmt.Fprintf(&b, "  %s  Not managed: %d %s no schema file, so schemabot.yaml lists %s in ignore_tables:\n",
 		glyph.Attention, len(skipped), ui.PluralizeLabel("table has", "tables have", len(skipped)), ui.PluralizeLabel("it", "them", len(skipped)))
 	for _, table := range skipped {
-		fmt.Fprintf(&b, "    %s.%s: %s\n", table.Namespace, table.Table, table.Reason)
+		fmt.Fprintf(&b, "    %s.%s: %s\n", presentation.StripControlText(table.Namespace), presentation.StripControlText(table.Table), table.Reason)
 	}
 	b.WriteString("\n")
 	return b.String()

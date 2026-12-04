@@ -40,6 +40,10 @@ type Globals struct {
 	// kong's own usage text.
 	CLIName string `name:"cli-name" hidden:"" help:"Tool name rendered in command hints (for CLI wrappers)"`
 
+	// ProfileFromProject reports that the schemabot.yaml of the command's
+	// schema directory picked Profile (see SelectProjectProfile).
+	ProfileFromProject bool `kong:"-"`
+
 	// Build info (set by main.go from ldflags)
 	Version string `kong:"-"`
 	Commit  string `kong:"-"`
@@ -140,6 +144,12 @@ func (e *reportedError) InJSONResponse() bool { return true }
 type CLIConfig struct {
 	Database string `yaml:"database"`
 	Type     string `yaml:"type"`
+	// Profile names the CLI profile plan and apply use for this directory
+	// when neither --profile nor SCHEMABOT_PROFILE selects one. Only
+	// init --sample writes it: a sample project is tied to the machine that
+	// runs its sample, so the next plan reaches that sample rather than
+	// whatever profile is the default. The server does not read it.
+	Profile string `yaml:"profile,omitempty"`
 	// IgnoreNamespaces lists namespace subdirectories of the schema root that
 	// SchemaBot must not reconcile against the live database.
 	IgnoreNamespaces []string `yaml:"ignore_namespaces"`
@@ -206,6 +216,142 @@ func LoadCLIConfig(dir string) (*CLIConfig, error) {
 	}
 
 	return &cfg, nil
+}
+
+// projectProfile returns the profile a command run against cfg's directory
+// uses: --profile, then SCHEMABOT_PROFILE, then the profile schemabot.yaml
+// names. fromConfig reports the last case, so the command can say which
+// profile it picked up from the directory. An empty name leaves the choice to
+// the CLI's configured default (see client.ResolveProfile).
+func projectProfile(flag string, cfg *CLIConfig) (name string, fromConfig bool) {
+	if flag != "" {
+		return flag, false
+	}
+	if env := os.Getenv("SCHEMABOT_PROFILE"); env != "" {
+		return env, false
+	}
+	if cfg != nil && cfg.Profile != "" {
+		return cfg.Profile, true
+	}
+	return "", false
+}
+
+// writeProjectProfile names the profile a command picked up from
+// schemabot.yaml when it is not the one the CLI would otherwise select, so an
+// operator sees that the command reached a different server than a bare
+// invocation elsewhere would. When the CLI configuration cannot be read the
+// line is written anyway, since it is true either way.
+func writeProjectProfile(w io.Writer, profile string) {
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		slog.Warn("could not read the CLI configuration to compare the schemabot.yaml profile with the default; naming the profile", "profile", profile, "error", err)
+	} else if client.ResolveProfileName(cfg, "") == profile {
+		slog.Debug("schemabot.yaml names the default profile; not naming it", "profile", profile)
+		return
+	}
+	_, _ = fmt.Fprintf(w, "Profile: %s (from schemabot.yaml)\n\n", profile)
+}
+
+// SelectProjectProfile records on g the profile a command run against
+// schemaDir uses (see projectProfile). main calls it before it resolves the
+// local runtime, the token, and the endpoint, so all three come from that one
+// profile. A schemabot.yaml that cannot be read leaves g as it is: the command
+// reports that error when it loads the file itself. A schemabot.yaml that
+// names a profile this machine does not have is an error.
+func (g *Globals) SelectProjectProfile(schemaDir string) error {
+	cfg, err := LoadCLIConfig(schemaDir)
+	if err != nil {
+		slog.Debug("could not read schemabot.yaml to select its profile; the command reports the error when it loads the file", "schema_dir", schemaDir, "error", err)
+		return nil
+	}
+	_, err = g.applyProjectProfile(cfg)
+	return err
+}
+
+// applyProjectProfile records on g the profile cfg's directory selects and
+// reports whether schemabot.yaml picked it. A profile schemabot.yaml names
+// that the CLI configuration does not have is an error, never a fall back to
+// another profile: the default profile may reach a different database than
+// the one the directory was set up for. An explicit --endpoint or
+// SCHEMABOT_ENDPOINT already names the server, so the missing profile is not
+// needed and the command runs against that endpoint; a profile's token is
+// never sent to an endpoint override.
+func (g *Globals) applyProjectProfile(cfg *CLIConfig) (bool, error) {
+	if g.ProfileFromProject {
+		return true, nil
+	}
+	name, fromConfig := projectProfile(g.Profile, cfg)
+	if fromConfig {
+		found, err := hasProjectProfile(name, cfg)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			if explicitEndpoint(g.Endpoint) {
+				return false, nil
+			}
+			return false, missingProjectProfileError(name, cfg)
+		}
+	}
+	g.Profile, g.ProfileFromProject = name, fromConfig
+	return fromConfig, nil
+}
+
+// explicitEndpoint reports whether the operator named the server with
+// --endpoint or SCHEMABOT_ENDPOINT, either of which wins over every profile.
+func explicitEndpoint(flag string) bool {
+	return flag != "" || os.Getenv("SCHEMABOT_ENDPOINT") != ""
+}
+
+// hasProjectProfile reports whether the CLI configuration has a profile with
+// the name schemabot.yaml gives.
+func hasProjectProfile(name string, project *CLIConfig) (bool, error) {
+	cfg, err := client.LoadConfig()
+	if err != nil {
+		return false, fmt.Errorf("load the CLI configuration to find profile %q named by %s: %w", name, projectConfigPath(project.SchemaDir), err)
+	}
+	_, ok := cfg.Profiles[name]
+	return ok, nil
+}
+
+// missingProjectProfileError is the error for a profile schemabot.yaml names
+// that the CLI configuration does not have. The key is written for a sample
+// project, which belongs to the machine that ran its sample, so a copy of the
+// directory on another machine names a profile that machine does not have.
+// The fix names the project's engine, since init --sample sets up MySQL
+// unless told otherwise and refuses a directory set up for another engine.
+func missingProjectProfileError(name string, project *CLIConfig) error {
+	return fmt.Errorf("%s names profile %q, which is not in your CLI configuration. Pass --profile to use one you have, or rerun `%s` to set up the sample here", projectConfigPath(project.SchemaDir), name, sampleInitCommand(project))
+}
+
+// sampleInitCommand is the init that sets up project's sample again on this
+// machine.
+func sampleInitCommand(project *CLIConfig) string {
+	command := cliname.Name() + " init --sample"
+	if project.Type != "" {
+		command += " --type " + project.Type
+	}
+	return command + " -s " + schemaDirArg(project.SchemaDir)
+}
+
+// projectConfigPath is the schemabot.yaml of a schema directory, as an
+// absolute path when the working directory can be resolved.
+func projectConfigPath(schemaDir string) string {
+	path := filepath.Join(schemaDir, "schemabot.yaml")
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		slog.Debug("could not resolve the absolute path of schemabot.yaml; naming it as given", "path", path, "error", err)
+		return path
+	}
+	return abs
+}
+
+// schemaDirArg is the schema directory as a shell argument.
+func schemaDirArg(schemaDir string) string {
+	if schemaDir == "" {
+		return "."
+	}
+	return initShellArg(schemaDir)
 }
 
 // resolveEndpoint resolves the API endpoint from explicit flag or profile config.
@@ -498,11 +644,15 @@ func populateControlDisplayFields(database *string, progressResult *apitypes.Pro
 		return
 	}
 	if *database == "" {
+		// Kept as the server sent it, because the --json acknowledgement
+		// reports it to scripts; every human-readable print removes its
+		// control runes.
 		*database = progressResult.Database
 	}
 }
 
 func formatControlTarget(applyID, database, environment string) string {
+	database = ui.TerminalSafeLine(database)
 	if database != "" {
 		return fmt.Sprintf("%s/%s (apply %s)", database, environment, applyID)
 	}
@@ -543,8 +693,13 @@ func writeNarrowedTo(planResult *apitypes.PlanResponse) {
 // rollout-wide apply (apitypes.ApplyRequest.RendersRollout). Each caller
 // decides it for its own output, so a new caller has to decide it rather than
 // inherit it.
+//
+// lockID is the lock row the caller's acquire reported, sent with the apply
+// so the server refuses it when that lock is no longer held rather than
+// running it with no lock. It is zero under --no-lock and from a server that
+// does not report the row, and then names no lock.
 func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResponse, rendersRollout bool, database, environment, caller, override, operation string,
-	deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
+	lockID int64, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
 
 	if planResult.PlanID == "" {
 		return "", &notSubmittedError{err: fmt.Errorf("no plan_id in response")}
@@ -553,14 +708,14 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		return "", &notSubmittedError{err: stoppedBeforeSubmit(ctx, operation)}
 	}
 
-	options := buildApplyOptions(planResult, deferCutover, deferDeploy, skipRevert, allowUnsafe, branch, watch, format)
+	options := buildApplyOptions(planResult, deferCutover, deferDeploy, skipRevert, allowUnsafe, branch)
 
 	var applyResult *apitypes.ApplyResponse
 	err := withLoading("Submitting schema change...", format != OutputFormatJSON, func() error {
 		var applyErr error
 		// A narrowed plan is applied to the member it was made for and nowhere
 		// else; the server refuses to run it rollout-wide.
-		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, options)
+		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, lockID, options)
 		return applyErr
 	})
 	err = reportChangeGate(err, environment, operation, strings.TrimSpace(override) != "", format == OutputFormatJSON)
@@ -593,7 +748,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 
 	label := strings.ToUpper(operation[:1]) + operation[1:]
 	if applyID != "" {
-		fmt.Printf("\n%s started: %s\n", label, applyID)
+		fmt.Printf("\n%s started: %s\n", label, ui.TerminalSafeLine(applyID))
 	} else {
 		fmt.Printf("\n%s started successfully.\n", label)
 	}
@@ -676,8 +831,8 @@ func submitRefusedByServer(err error) bool {
 // command holds nothing it could release, so cause is returned alone and no
 // unlock command is offered.
 //
-// A release the server may have received without answering leaves it unknown
-// whether the lock is still held, so the operator is told that instead of
+// A release whose result is unknown (see lockReleaseOutcomeUnknown) may have
+// removed the lock, so the operator is told it may still be held instead of
 // being told the lock was kept.
 func releaseUnsubmittedLock(ep, database, dbType, owner string, lockID int64, cause error) error {
 	if lockID == 0 {
@@ -702,13 +857,28 @@ func releaseUnsubmittedLock(ep, database, dbType, owner string, lockID int64, ca
 	case errors.Is(err, client.ErrLockNotOwned):
 		templates.WriteUnsubmittedLockHeldByAnotherOwner(database, dbType)
 		return cause
-	case client.ServerMayHaveActed(err):
+	case lockReleaseOutcomeUnknown(err):
 		templates.WriteUnsubmittedLockReleaseUnknown(database, dbType)
 		return errors.Join(cause, fmt.Errorf("release lock for %s: %w", database, err))
 	default:
 		templates.WriteUnsubmittedLockKept(database, dbType, err)
 		return errors.Join(cause, fmt.Errorf("release lock for %s: %w", database, err))
 	}
+}
+
+// lockReleaseOutcomeUnknown reports whether a failed lock release leaves it
+// unknown whether the lock is still held. The server may have received the
+// release without answering, or it may have answered with a server error. Any
+// 5xx counts: a gateway in front of the server can answer 502, 503 or 504
+// after the server released the lock, and the server answers 500 for a
+// storage error that can follow a delete that committed. A 4xx is the server
+// refusing the release before it deleted anything, so the lock was kept.
+func lockReleaseOutcomeUnknown(err error) bool {
+	if client.ServerMayHaveActed(err) {
+		return true
+	}
+	apiErr, ok := errors.AsType[*client.APIError](err)
+	return ok && apiErr.Status >= 500
 }
 
 // reportUnansweredLockAcquire is called when the request to take the database
@@ -767,27 +937,30 @@ func sameLockHeldBefore(before, lock *client.LockInfo) bool {
 // planErrorsRefusal refuses a plan the server reported errors for. Under JSON
 // output the error itself names each plan error, as the other refusals do
 // there; otherwise the errors are listed on stdout and the error says only
-// that the plan has errors. what names the plan, such as "rollback plan".
+// that the plan has errors. what names the plan, such as "rollback plan". A
+// plan error can quote the schema files, so the listed errors have their
+// control runes removed and keep their line breaks.
 func planErrorsRefusal(what string, planErrors []string, format OutputFormat) error {
 	if format == OutputFormatJSON {
 		return fmt.Errorf("%s has errors: %s", what, strings.Join(planErrors, "; "))
 	}
 	fmt.Println("Errors:")
 	for _, e := range planErrors {
-		fmt.Printf("  - %s\n", e)
+		fmt.Printf("  - %s\n", ui.TerminalSafe(e))
 	}
 	return fmt.Errorf("%s has errors", what)
 }
 
-func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat) map[string]string {
+// buildApplyOptions is the options map sent with an apply. deferDeploy is
+// whether the deploy is held for review (see reviewsDeploy); only a
+// PlanetScale apply has a deploy request to hold.
+func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string) map[string]string {
 	options := make(map[string]string)
 	isPlanetScale := planResult != nil && state.IsPlanetScaleEngine(planResult.Engine)
 	if deferCutover {
 		options["defer_cutover"] = "true"
 	}
-	// TUI mode: defer deploy so the user can review the deploy request diff
-	// on PlanetScale before triggering. Non-interactive modes auto-deploy.
-	if isPlanetScale && (deferDeploy || (watch && format.interactive())) {
+	if isPlanetScale && deferDeploy {
 		options["defer_deploy"] = "true"
 	}
 	if skipRevert {
@@ -802,12 +975,13 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 	return options
 }
 
-// printWatchInstructions prints the "To watch and manage" hint.
+// printWatchInstructions prints the "To watch and manage" hint. The apply ID
+// is the one the server answered with, so control runes are removed from it.
 func printWatchInstructions(applyID, database, environment string) {
 	if applyID != "" {
-		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(applyID, environment))
+		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(ui.TerminalSafeLine(applyID), environment))
 	} else {
-		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
+		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", ui.TerminalSafeLine(database), "-e", environment))
 	}
 }
 

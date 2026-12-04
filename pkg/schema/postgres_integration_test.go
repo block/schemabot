@@ -25,7 +25,7 @@ import (
 func TestPostgresSchemaFilesExecuteAndMirrorMySQL(t *testing.T) {
 	ctx := t.Context()
 
-	_, db := testutil.StartPostgres(t, "schemabot_test")
+	_, db := testutil.StartSharedPostgres(t, "schemabot_test")
 
 	for name, content := range readSchemaDir(t, "postgres") {
 		for stmt := range strings.SplitSeq(content, ";") {

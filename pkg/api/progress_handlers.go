@@ -1585,6 +1585,9 @@ func overlayApplyOptions(resp *apitypes.ProgressResponse, apply *storage.Apply) 
 	if opts.AllowUnsafe {
 		optMap["allow_unsafe"] = "true"
 	}
+	if opts.Rollback {
+		optMap["rollback"] = "true"
+	}
 	if len(optMap) > 0 {
 		resp.Options = optMap
 	}

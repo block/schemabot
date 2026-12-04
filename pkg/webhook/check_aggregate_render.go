@@ -132,6 +132,12 @@ func (r aggregateRender) text() (title, summary string) {
 	if r.AwaitingCurrentCommit {
 		title = awaitingCurrentCommitTitle
 	}
+	if r.Conclusion == checkConclusionActionRequired && !r.AwaitingCurrentCommit && r.PrerequisiteNotice == "" {
+		marker := pendingDatabaseMarker(r.Contributions, r.Tenant)
+		if len(marker)+len(summary) <= maxCheckRunTextLength {
+			summary = marker + summary
+		}
+	}
 	return title, summary
 }
 

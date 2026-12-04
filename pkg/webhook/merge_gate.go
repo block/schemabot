@@ -107,6 +107,13 @@ func (h *Handler) StartMergeGateProcessor(ctx context.Context) {
 		h.logger.Warn("merge gate processor not started: storage is unavailable; sibling PR checks will go stale after applies until it recovers")
 		return
 	}
+	// Store the sweep floor before the operator starts completing applies.
+	// A failure here does not stop the processor: each sweep pass retries with
+	// the same candidate, so the floor still lands before every apply this
+	// server completes.
+	if _, err := h.mergeGateSweepFloor(ctx); err != nil {
+		h.logger.Error("merge gate sweep floor not stored at startup; each sweep pass retries it with this server's start time", "error", err)
+	}
 
 	h.mergeGateMu.Lock()
 	if h.mergeGateStop != nil {
@@ -204,9 +211,17 @@ func (h *Handler) runMergeGatePass(ctx context.Context, owner string) {
 // sweepMergeGateRequests backfills merge gate requests for completed applies
 // that have none — the applies table is the outbox, so a pod crash between an
 // apply's terminal write and its drive-tail recording cannot lose the fan-out.
+// It looks back no further than the sweep floor, the time the merge gate first
+// ran on this deployment, so the first boot does not re-plan the siblings of
+// applies that finished before any drive tail could record them.
 func (h *Handler) sweepMergeGateRequests(ctx context.Context) {
+	floor, err := h.mergeGateSweepFloor(ctx)
+	if err != nil {
+		h.logger.Error("merge gate sweep skipped this pass: cannot read or set the sweep floor; drive-tail gaps stay unbackfilled until the next pass", "error", err)
+		return
+	}
 	store := h.mergeGateStore()
-	applies, err := store.FindCompletedAppliesMissingRequest(ctx, h.mergeGateSweepLookback, mergeGateSweepBatchSize)
+	applies, err := store.FindCompletedAppliesMissingRequest(ctx, h.mergeGateSweepLookback, floor, mergeGateSweepBatchSize)
 	if err != nil {
 		h.logger.Error("merge gate sweep failed to find completed applies missing a merge gate request; drive-tail gaps stay unbackfilled until the next pass", "error", err)
 		return
@@ -240,6 +255,75 @@ func (h *Handler) sweepMergeGateRequests(ctx context.Context) {
 			apply.LogAttrs()...)
 		metrics.RecordMergeGateRecorded(ctx, apply.Database, apply.Environment, metrics.MergeGateSourceSweep)
 	}
+}
+
+// mergeGateSweepFloorWriteAttempts bounds how often mergeGateSweepFloor
+// re-reads the floor after another server changed it between a read and a
+// write. Each such change only sets or lowers the floor, so it settles fast.
+const mergeGateSweepFloorWriteAttempts = 3
+
+// mergeGateSweepFloor returns the sweep floor: the earliest start time of any
+// server that has run the merge gate on this deployment. It stores this
+// server's start time when no floor is stored, and lowers a stored floor that
+// is later than it. A server whose writes failed at first therefore still gets
+// its start time stored once one succeeds, even after a server that started
+// later stored its own, so no apply an earlier server completed falls below
+// the floor. Using the start time rather than the time of the first successful
+// write keeps a failing write from raising the floor past an apply this server
+// completed meanwhile.
+//
+// It is stored to the second, rounded down, so an apply that completed in the
+// same second as a server started is still backfilled: being re-planned
+// needlessly is the safe side of that boundary.
+func (h *Handler) mergeGateSweepFloor(ctx context.Context) (time.Time, error) {
+	settings := h.service.Storage().Settings()
+	key := storage.MergeGateSweepFloorSettingKey
+	candidate := h.mergeGateSweepFloorCandidate
+	for attempt := 1; attempt <= mergeGateSweepFloorWriteAttempts; attempt++ {
+		existing, err := settings.Get(ctx, key)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("read merge gate sweep floor setting %q: %w", key, err)
+		}
+		if existing != nil {
+			stored, err := parseMergeGateSweepFloor(existing.Value)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if !candidate.Before(stored) {
+				return stored, nil
+			}
+		}
+
+		written, err := settings.CompareAndSet(ctx, key, existing, candidate.Format(time.RFC3339))
+		if err != nil {
+			return time.Time{}, fmt.Errorf("set merge gate sweep floor setting %q: %w", key, err)
+		}
+		if !written {
+			h.logger.Debug("merge gate sweep floor changed by another server between the read and the write; reading it again",
+				"attempt", attempt)
+			continue
+		}
+		if existing == nil {
+			h.logger.Info("merge gate sweep floor set; applies that completed before it are never backfilled, so sibling PRs are not re-planned for them",
+				"floor", candidate.Format(time.RFC3339))
+		} else {
+			h.logger.Warn("merge gate sweep floor lowered to this server's earlier start time; the sweep now also backfills applies this server completed before the previous floor",
+				"floor", candidate.Format(time.RFC3339), "previous_floor", existing.Value)
+		}
+		return candidate, nil
+	}
+	return time.Time{}, fmt.Errorf("merge gate sweep floor setting %q changed under each of %d write attempts", key, mergeGateSweepFloorWriteAttempts)
+}
+
+// parseMergeGateSweepFloor reads a stored sweep floor. A value that does not
+// parse is an error rather than a missing floor: treating it as missing would
+// set a new, later floor and skip applies the old one still covered.
+func parseMergeGateSweepFloor(value string) (time.Time, error) {
+	floor, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse merge gate sweep floor setting %q value %q: %w", storage.MergeGateSweepFloorSettingKey, value, err)
+	}
+	return floor, nil
 }
 
 // stuckMergeGateReason is the terminal error recorded on a request whose
@@ -405,7 +489,7 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	stopHeartbeat := h.startMergeGateHeartbeat(runCtx, req, cancelRun)
-	fanErr := h.safeFanOutMergeGate(runCtx, req, req.Attempts >= maxMergeGateAttempts)
+	fanErr := h.safeFanOutMergeGate(runCtx, req, siblings, req.Attempts >= maxMergeGateAttempts)
 	heartbeatErr := stopHeartbeat()
 	cancelRun()
 
@@ -506,12 +590,15 @@ func (h *Handler) driveClaimedMergeGate(ctx context.Context, store storage.Merge
 	}
 }
 
-// safeFanOutMergeGate runs the fan-out with panic recovery: the row stays
+// safeFanOutMergeGate publishes each covered apply's outcome on the PR that
+// ran it, then runs the sibling fan-out, with panic recovery: the row stays
 // processing until its lease expires and is then claimable again, so a driver
 // panic would otherwise crash-loop every replica on the same poison request. A
 // recovered panic is a retryable failure, so the attempt cap makes a
-// deterministic panic terminal instead.
-func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest, finalAttempt bool) (err error) {
+// deterministic panic terminal instead. covered lists the pending requests
+// this one completes on success, whose originating PRs get no fan-out of their
+// own.
+func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGateRequest, covered []*storage.MergeGateRequest, finalAttempt bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			h.logger.Error("merge gate driver recovered from panic during fan-out",
@@ -521,7 +608,12 @@ func (h *Handler) safeFanOutMergeGate(ctx context.Context, req *storage.MergeGat
 			err = fmt.Errorf("panic during merge gate fan-out for apply %s: %v", req.ApplyIdentifier, r)
 		}
 	}()
-	return h.fanOutMergeGate(ctx, req, finalAttempt)
+	var errs []error
+	for _, origin := range slices.Concat([]*storage.MergeGateRequest{req}, covered) {
+		errs = append(errs, h.publishOriginatingApplyOutcome(ctx, origin))
+	}
+	errs = append(errs, h.fanOutMergeGate(ctx, req, finalAttempt))
+	return errors.Join(errs...)
 }
 
 // listTargetChecks reads every stored check row for the request's target,
@@ -565,9 +657,11 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 	var targets []*storage.Check
 	for _, check := range checks {
 		if isOriginatingChange(check, req) {
-			// The originating PR's own apply lifecycle already updated its
-			// stored check state; re-planning it here would be redundant.
-			h.logger.Debug("merge gate skipping the originating PR",
+			// The originating PR ran the apply, so its stored check state
+			// records that apply's outcome rather than a plan the schema
+			// change made stale. safeFanOutMergeGate publishes that outcome;
+			// a re-plan here would race the apply's own result.
+			h.logger.Debug("merge gate not re-planning the originating PR",
 				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 				"environment", req.Environment, "database_type", req.DatabaseType,
 				"database", req.DatabaseName)

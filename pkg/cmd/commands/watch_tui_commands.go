@@ -181,16 +181,19 @@ func parseProgressResult(result *apitypes.ProgressResponse) progressMsg {
 		sharded:      data.Sharded,
 		atOnce:       data.MaxOperationsAtOnce,
 		deferCutover: data.Options["defer_cutover"] == "true",
+		rollback:     data.IsRollback(),
 		stoppedBy:    data.StoppedByFreeze,
 		left:         data.LeftConstraints,
 		errorMsg:     data.ErrorMessage,
-		applyID:      result.ApplyID,
-		database:     result.Database,
-		environment:  result.Environment,
-		engine:       result.Engine,
-		metadata:     result.Metadata,
-		buildWork:    data.BuildWork,
-		stepsTotal:   data.StepsTotal,
+		// Raw: the model sends the apply ID and environment back to the
+		// server, and cleans them where it prints them.
+		applyID:     result.ApplyID,
+		database:    data.Database,
+		environment: result.Environment,
+		engine:      data.Engine,
+		metadata:    data.Metadata,
+		buildWork:   data.BuildWork,
+		stepsTotal:  data.StepsTotal,
 	}
 }
 

@@ -315,15 +315,19 @@ func blockedPlan(c *storage.Check) bool {
 
 // failedAggregateTitle names what failed in a failing aggregate. A failed
 // apply means a schema change ran against a database, so it names the Check
-// Run whenever one is present. When every failing row is a plan, the title
-// says what happened to the plan: "Apply failed" would tell the reader their
-// database was changed when nothing ran. A plan error outranks a blocked plan,
-// since it is the one the reader has to investigate. Any other mix keeps
+// Run whenever one is present. An apply cancelled after part of it ran also
+// changed the database, so it comes next, named as the cancel it was rather
+// than as a failure. When every failing row is a plan, the title says what
+// happened to the plan: "Apply failed" would tell the reader their database
+// was changed when nothing ran. A plan error outranks a blocked plan, since
+// it is the one the reader has to investigate. Any other mix keeps
 // "Apply failed".
 func failedAggregateTitle(checks []*storage.Check) string {
-	planFailures, planBlocks := 0, 0
+	planFailures, planBlocks, partlyCancelled := 0, 0, 0
 	for _, c := range checks {
 		switch {
+		case cancelledAfterPartRan(c):
+			partlyCancelled++
 		case settledApplyFailure(c):
 			return "Apply failed"
 		case blockedPlan(c):
@@ -334,6 +338,9 @@ func failedAggregateTitle(checks []*storage.Check) string {
 			return "Apply failed"
 		}
 	}
+	if partlyCancelled > 0 {
+		return cancelledAfterPartRanCheckText
+	}
 	if planFailures > 0 {
 		return planFailedCheckText
 	}
@@ -341,6 +348,19 @@ func failedAggregateTitle(checks []*storage.Check) string {
 		return planBlockedCheckText
 	}
 	return "Apply failed"
+}
+
+// cancelledAfterPartRanCheckText is the aggregate title when an apply was
+// cancelled after part of its schema change had already run. The check still
+// fails, since the PR and the live schema disagree until someone reconciles
+// them, but nothing failed: an operator cancelled the apply.
+const cancelledAfterPartRanCheckText = "Apply cancelled after part of it ran"
+
+// cancelledAfterPartRan reports whether c records an apply that was cancelled
+// after part of its schema change completed, the one cancel that keeps the
+// check failing (setCancelledApplyRetainedFailure).
+func cancelledAfterPartRan(c *storage.Check) bool {
+	return settledApplyFailure(c) && c.BlockingReason == applyCancelledAfterTaskCompletedBlock.blockingReason
 }
 
 // blockedPlanRemedy says what clears a blocked plan, or returns "" when no
@@ -368,18 +388,19 @@ const failedApplyRemedyBudget = maxCheckRunTextLength / 8
 // deployment, and `checks show` names the same command for the same row
 // (checkstate.PlanCommand). When any failed row's change was rolled back or
 // is no longer in the pull request, the remedy does not offer to apply it
-// again. The commands stop at failedApplyRemedyBudget; the rest are counted,
-// and the table above still lists every failed database.
+// again and names the plan of each environment, not of each database. Otherwise
+// the commands stop at failedApplyRemedyBudget; the rest are counted, and the
+// table above still lists every failed database.
 func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 	type target struct{ environment, database string }
 	var failed []target
-	remedy := checkstate.ReconciliationRemedy
+	matchTarget := false
 	for _, c := range checks {
 		if !settledApplyFailure(c) {
 			continue
 		}
 		if checkstate.ReapplyIsNotTheRemedy(c.BlockingReason) {
-			remedy = checkstate.MatchTargetRemedy
+			matchTarget = true
 		}
 		t := target{c.Environment, c.DatabaseName}
 		if !slices.Contains(failed, t) {
@@ -392,6 +413,21 @@ func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 	slices.SortFunc(failed, func(a, b target) int {
 		return cmp.Or(cmp.Compare(a.environment, b.environment), cmp.Compare(a.database, b.database))
 	})
+	if matchTarget {
+		// A pull request that stopped changing a database has no schema files
+		// for a plan to find that database by, so the plan names each
+		// environment instead. It plans every database the pull request still
+		// changes there, so it covers the other failed rows too. Environments
+		// are few, so the list needs no budget.
+		var commands []string
+		for _, t := range failed {
+			command := checkstate.PlanEnvironmentCommand(t.environment, tenant)
+			if !slices.Contains(commands, command) {
+				commands = append(commands, command)
+			}
+		}
+		return "\n**To clear this:** " + checkstate.MatchTargetRemedy(commands...) + "\n"
+	}
 	var commands []string
 	size := 0
 	for _, t := range failed {
@@ -402,7 +438,7 @@ func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 		commands = append(commands, command)
 		size += len(command)
 	}
-	return "\n**To clear this:** " + remedy(commands...) + otherFailedDatabases(len(failed)-len(commands)) + "\n"
+	return "\n**To clear this:** " + checkstate.ReconciliationRemedy(commands...) + otherFailedDatabases(len(failed)-len(commands)) + "\n"
 }
 
 // otherFailedDatabases points at the failed databases the remedy had no room
@@ -836,6 +872,9 @@ func checkStatusLabel(c *storage.Check, stopped stoppedApplyIDs, progress rollou
 	}
 	if blockedPlan(c) {
 		return "Blocked"
+	}
+	if cancelledAfterPartRan(c) {
+		return "Cancelled after part ran"
 	}
 	return conclusionEmoji(c.Status, c.Conclusion)
 }

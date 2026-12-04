@@ -678,7 +678,7 @@ func TestAggregateSummary_FailedApplyNamesThePlanThatClearsIt(t *testing.T) {
 				BlockingReason: storage.SchemaRemovedAfterApplyStartedBlockingReason},
 		}
 		_, summary := aggregateSummary(removed, checkConclusionFailure, nil, nil, "")
-		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging -d orders")+"\n")
+		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging")+"\n")
 		assert.NotContains(t, summary, "apply the change again")
 		assert.NotContains(t, summary, "rollback")
 	})
@@ -690,7 +690,7 @@ func TestAggregateSummary_FailedApplyNamesThePlanThatClearsIt(t *testing.T) {
 				BlockingReason: checkstate.BlockRollbackCompleted},
 		}
 		_, summary := aggregateSummary(mixed, checkConclusionFailure, nil, nil, "")
-		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging -d orders", "schemabot plan -e staging -d users")+"\n")
+		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging")+"\n")
 		assert.NotContains(t, summary, "apply the change again")
 	})
 
@@ -780,4 +780,23 @@ func TestAggregateSummary_FailureTitleNamesWhatFailed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An apply cancelled after part of its schema change ran keeps the aggregate
+// failing, and the title names the cancel instead of calling it a failure. A
+// real apply failure on another database still names the failure.
+func TestFailedAggregateTitleNamesACancelAfterPartRan(t *testing.T) {
+	partlyCancelled := &storage.Check{
+		ApplyID: 7, Status: checkStatusCompleted, Conclusion: checkConclusionFailure,
+		BlockingReason: checkstate.BlockApplyCancelledAfterTaskCompleted,
+	}
+	failed := &storage.Check{ApplyID: 8, Status: checkStatusCompleted, Conclusion: checkConclusionFailure}
+	failedPlanRow := &storage.Check{Status: checkStatusCompleted, Conclusion: checkConclusionFailure}
+
+	assert.Equal(t, "Apply cancelled after part of it ran", failedAggregateTitle([]*storage.Check{partlyCancelled}))
+	assert.Equal(t, "Apply cancelled after part of it ran", failedAggregateTitle([]*storage.Check{failedPlanRow, partlyCancelled}),
+		"a cancel that changed the database outranks a plan that changed nothing")
+	assert.Equal(t, "Apply failed", failedAggregateTitle([]*storage.Check{partlyCancelled, failed}))
+	assert.Equal(t, "Cancelled after part ran", checkStatusLabel(partlyCancelled, stoppedApplyIDs{}, rolloutProgress{}),
+		"the database's row names the cancel too")
 }

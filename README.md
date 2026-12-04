@@ -96,31 +96,23 @@ Follow progress, choose cutover timing, and pause, resume, cancel, or roll back 
 
 ## Docs
 
-Guides and reference:
+Start here:
 
-- [Vision](./docs/vision.md): See what we’re building toward
 - [Quick start](#quick-start): Try it on your machine
-- [Initialize a database](./docs/init.md): Connect a database you already have and start from its live schema
-- [Local examples](./examples/README.md): Run the demo and [connect to its MySQL databases](./examples/README.md#connect-to-mysql)
+- [Initialize a database](./docs/init.md): Start from a database you already have
 - [Pre-merge workflow](./docs/pre-merge-workflow.md): Take a schema change from your first edit to a merged PR
-- [CLI guide](./docs/cli.md): Set up the CLI, inspect your databases, and run changes
-- [Schema intelligence](./docs/schema-intelligence.md): Get to know your fleet and what’s changing
-- [Engines](./docs/engines.md): See how changes run on your database engine
-- [MySQL](./docs/mysql.md): Understand online copies, direct execution, and primary key choices
-- [PostgreSQL](./docs/postgresql.md): Find out what’s supported today
-- [Vitess on PlanetScale](./docs/vitess.md): Run sharded changes through branches and deploy requests
+- [GitHub App setup](./docs/github-app-setup.md): Connect SchemaBot to your repositories
+- [CLI guide](./docs/cli.md): Inspect your databases and run changes
+- [Roll back a schema change](./docs/rollback.md): Undo an apply on an open PR, or reverse a merged one
+- [AI agents](./docs/ai-agents.md): Give your agent the schema, the plan, and clear boundaries, or drop in the ready-made [agent skill](./skills/schemabot/SKILL.md)
+- [Engines](./docs/engines.md): See how changes run on [MySQL](./docs/mysql.md), [PostgreSQL](./docs/postgresql.md), and [Vitess](./docs/vitess.md)
 - [Configuration](./docs/configuration.md): Set things up for your environment
-- [Storage schema](./docs/storage-schema.md): Keep SchemaBot’s own bookkeeping database converged across deploys
 - [Authentication](./docs/auth.md): Choose who can read and change your databases
-- [Freeze an environment](./docs/freeze.md): Hold schema changes during a code freeze or an incident
-- [AI agents](./docs/ai-agents.md): Give your agent the schema, the plan, and clear boundaries
-- [Agent skill](./skills/schemabot/SKILL.md): Drop a ready-made SchemaBot skill into Claude Code, Codex, or goose
-- [Safety invariants](./docs/invariants.md): Understand the guardrails behind each change
-- [Architecture](./docs/architecture.md): Follow a change from start to finish
-- [Target credential self-heal](./docs/target-credential-self-heal.md): Understand target probes and credential rotation recovery
-- [Partition-aware index builds](./docs/partitioned-parent-index-flow.md): See the decision for online indexes on partitioned PostgreSQL tables
-- [Ideas behind SchemaBot](./docs/inspiration.md): The projects that helped shape it
-- [Contributing](./CONTRIBUTING.md): Come build with us
+
+Every other guide is in [docs/](./docs/). For the bigger picture, read the
+[vision](./docs/vision.md), the [safety invariants](./docs/invariants.md)
+behind each change, and the [architecture](./docs/architecture.md). To help
+build SchemaBot, see [Contributing](./CONTRIBUTING.md).
 
 ## Releases
 

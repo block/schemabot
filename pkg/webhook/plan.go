@@ -129,6 +129,14 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		return
 	}
 
+	// An environment-wide plan speaks for every database the PR changes in that
+	// environment, so it settles the rows of databases the PR no longer plans
+	// the way a push does. It runs before the plan stores its result, so the
+	// plan's own fold sees the settled rows.
+	if databaseName == "" && environment != "" {
+		h.settleStaleChecksForEnvironmentPlan(ctx, repo, pr, installationID, schemaResult.HeadSHA, environment, schemaResult)
+	}
+
 	// Build PlanRequest in the format expected by the API service
 	prNumber := int32(pr)
 	deployment := ""
@@ -266,6 +274,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 			Plans:        map[string]*templates.PlanCommentData{environment: &commentData},
 		}, drift.work.pending > 0),
 		BaseSchemaNotice: commentData.BaseSchema.HasNotice(),
+		PlanIDs:          []string{commentData.PlanID},
 	}, templates.RenderPlanComment(commentData))
 
 	// When drift blocked the check, or any rollout member has work (the primary
@@ -321,6 +330,7 @@ func (h *Handler) postNarrowedPlan(ctx context.Context, client *ghclient.Install
 		Environments:     []string{environment},
 		HeadSHA:          schemaResult.HeadSHA,
 		BaseSchemaNotice: commentData.BaseSchema.HasNotice(),
+		PlanIDs:          []string{commentData.PlanID},
 	}, templates.RenderPlanComment(commentData))
 	h.writeJSON(w, http.StatusOK, map[string]string{
 		"message": "plan generated successfully",
@@ -1111,6 +1121,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		HeadSHA:          multiEnvData.HeadSHA,
 		UpToDate:         planCommentUpToDate(multiEnvData, rolloutHasWork),
 		BaseSchemaNotice: templates.AnyEnvHasBaseSchemaNotice(multiEnvData),
+		PlanIDs:          multiEnvPlanIDs(multiEnvData),
 	}
 
 	// The caller asked not to re-post: no schema input changed since the
@@ -1170,9 +1181,11 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 // even when every primary plan is a clean no-op, so neither is up to date. A
 // branch missing newer base-branch schema changes, or one that could not be
 // checked, has a merge to make or an apply refusal ahead, so it is not up to
-// date either.
+// date either. Nor is a plan with a lint finding: the finding never blocks the
+// apply, but it asks the reader to act, such as on an enum label the file
+// dropped that stays on the type.
 func planCommentUpToDate(data templates.MultiEnvPlanCommentData, rolloutHasWork bool) bool {
-	if rolloutHasWork || len(data.Errors) > 0 || templates.AnyEnvHasDriftToShow(data) || templates.AnyEnvHasBaseSchemaNotice(data) {
+	if rolloutHasWork || len(data.Errors) > 0 || templates.AnyEnvHasDriftToShow(data) || templates.AnyEnvHasBaseSchemaNotice(data) || templates.AnyEnvHasLintFindings(data) {
 		return false
 	}
 	for _, plan := range data.Plans {
@@ -1802,6 +1815,60 @@ func markCatalogOnly(ks *templates.KeyspaceChangeData, statement string, labeled
 	ks.CatalogOnly[statement] = true
 }
 
+// shardRefusals names, per namespace, the statements a shard of the plan
+// refuses. A refusal one shard carries keeps the keyspace from applying, so
+// the summary counts the statement as refused even when the namespace-level
+// view does not mark it.
+func shardRefusals(shards []*apitypes.ShardPlanResponse) map[string][]string {
+	refused := make(map[string][]string)
+	for _, sp := range shards {
+		if sp == nil {
+			continue
+		}
+		for _, t := range sp.Changes {
+			if t != nil && t.DDL != "" && t.EngineBlocked() {
+				refused[sp.Namespace] = append(refused[sp.Namespace], t.DDL)
+			}
+		}
+	}
+	return refused
+}
+
+// markRefused records statement as refused on ks when its engine refuses it.
+func markRefused(ks *templates.KeyspaceChangeData, statement string, refused bool) {
+	if !refused {
+		return
+	}
+	if ks.Refused == nil {
+		ks.Refused = make(map[string]bool)
+	}
+	ks.Refused[statement] = true
+}
+
+// addChangeNotes records the engine's notes about statement on ks, for the
+// plan to show above the statement's SQL.
+func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []string) {
+	if len(notes) == 0 {
+		return
+	}
+	if ks.Notes == nil {
+		ks.Notes = make(map[string][]string)
+	}
+	ks.Notes[statement] = append(ks.Notes[statement], notes...)
+}
+
+// recordStatementTable records the table the engine planned statement under
+// on ks, so the plan groups it with the other steps of that table's change.
+func recordStatementTable(ks *templates.KeyspaceChangeData, statement, table string) {
+	if table == "" {
+		return
+	}
+	if ks.Tables == nil {
+		ks.Tables = make(map[string]string)
+	}
+	ks.Tables[statement] = table
+}
+
 // planCollationChanges lists the collation changes the engine reported for a
 // namespace's table changes, in plan order.
 func planCollationChanges(sc *apitypes.SchemaChangeResponse) []templates.CollationChangeData {
@@ -1932,6 +1999,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 	// Per-shard changes, grouped by keyspace, so a sharded keyspace can show what
 	// applies to which shard rather than the collapsed namespace-level view.
 	shardsByKeyspace := make(map[string][]templates.KeyspaceShardChange)
+	refusedOnShards := shardRefusals(planResp.Shards)
 	var malformedShardErrors []string
 	for _, sp := range planResp.Shards {
 		if sp == nil {
@@ -1977,8 +2045,17 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		}
 		ksData.CollationChanges = planCollationChanges(sc)
 		for _, t := range sc.TableChanges {
+			if !t.HasStatement() {
+				continue
+			}
 			ksData.Statements = append(ksData.Statements, t.DDL)
 			markCatalogOnly(&ksData, t.DDL, t.LabeledCatalogOnly())
+			markRefused(&ksData, t.DDL, t.EngineBlocked())
+			addChangeNotes(&ksData, t.DDL, t.Notes)
+			recordStatementTable(&ksData, t.DDL, t.TableName)
+		}
+		for _, stmt := range refusedOnShards[sc.Namespace] {
+			markRefused(&ksData, stmt, true)
 		}
 		setNamespaceWork(&ksData, sc)
 		data.Changes = append(data.Changes, ksData)
@@ -2010,7 +2087,11 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		data.LintViolations = append(data.LintViolations, templates.LintViolationData{
 			Message:    w.Message,
 			Table:      w.Table,
+			Column:     w.Column,
 			LinterName: w.Linter,
+			Suggestion: w.Suggestion,
+			Context:    w.Context,
+			Namespace:  w.Namespace,
 		})
 	}
 
@@ -2033,4 +2114,55 @@ func (h *Handler) settleLeftBehindChecksBeforeFold(ctx context.Context, client *
 			"repo", repo, "pr", pr, "head_sha", headSHA,
 			"database", databaseName, "database_type", databaseType, "error", err)
 	}
+}
+
+// settleStaleChecksForEnvironmentPlan runs the stale-check cleanup a push runs
+// for the commented environment, for a `plan -e <environment>` with no -d. The
+// planned set is the database the plan resolved and is about to store a result
+// for, so the cleanup leaves the aggregate to that plan's fold. The cleanup is
+// the one a push runs, so rows a started apply owns keep blocking and only
+// plan-only rows of databases the PR no longer plans settle. Its head-SHA
+// guard keeps a plan comment for a superseded head from settling rows for a
+// newer one. It reads GitHub only when a row of the environment belongs to a
+// database the plan does not cover.
+func (h *Handler) settleStaleChecksForEnvironmentPlan(ctx context.Context, repo string, pr int, installationID int64, headSHA, environment string, schemaResult *ghclient.SchemaRequestResult) {
+	planned := map[checkDatabaseKey]bool{newCheckDatabaseKey(schemaResult.Database, schemaResult.Type): true}
+	checks, err := h.service.Storage().Checks().GetByPR(ctx, repo, pr)
+	if err != nil {
+		h.logger.Error("failed to read stored checks before the environment plan's stale-check cleanup; rows of databases the PR no longer plans keep their state",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment, "database", schemaResult.Database, "error", err)
+		return
+	}
+	var candidates []string
+	for _, check := range checks {
+		if isAggregateCheck(check) || storage.CanonicalKey(check.Environment) != storage.CanonicalKey(environment) {
+			continue
+		}
+		if planned[checkDatabaseKeyForCheck(check)] || storage.CanonicalKey(check.DatabaseName) == storage.CanonicalKey(schemaResult.Database) {
+			continue
+		}
+		candidates = append(candidates, check.DatabaseName+"/"+check.DatabaseType)
+	}
+	if len(candidates) == 0 {
+		h.logger.Debug("environment plan found no rows of databases outside the plan; no stale-check cleanup",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment)
+		return
+	}
+	slices.Sort(candidates)
+	h.logger.Info("environment plan runs the stale-check cleanup a push runs, for databases the PR no longer plans",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
+		"planned_databases", checkDatabaseKeyStrings(planned), "candidate_rows", candidates)
+	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, environment)
+}
+
+// multiEnvPlanIDs names the stored plan each environment of a combined plan
+// comment renders, in environment order.
+func multiEnvPlanIDs(data templates.MultiEnvPlanCommentData) []string {
+	ids := make([]string, 0, len(data.Environments))
+	for _, env := range data.Environments {
+		if plan := data.Plans[env]; plan != nil {
+			ids = append(ids, plan.PlanID)
+		}
+	}
+	return ids
 }

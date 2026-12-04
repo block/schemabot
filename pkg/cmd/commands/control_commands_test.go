@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -48,8 +49,13 @@ type controlTestStub struct {
 	// progressDelayAfterControl, when set, holds every progress lookup made
 	// after the control request has arrived for that long before answering.
 	progressDelayAfterControl time.Duration
+	// database is the database name the progress lookup reports; empty
+	// reports "orders".
+	database string
 	// databaseType is the database type the progress lookup reports.
 	databaseType string
+	// tables are the tables the progress lookup reports.
+	tables []*apitypes.TableProgressResponse
 }
 
 // controlTestServer serves a schema change in the given state and answers the
@@ -74,6 +80,10 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 	currentState := stub.applyState
 	progressStatus := stub.progressStatus
 	controlRequests := stub.controlRequests
+	database := stub.database
+	if database == "" {
+		database = "orders"
+	}
 	var progressDelay time.Duration
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -98,10 +108,11 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 			}
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
 				State:           currentState,
-				Database:        "orders",
+				Database:        database,
 				DatabaseType:    stub.databaseType,
 				ApplyID:         controlTestApplyID,
 				ControlRequests: controlRequests,
+				Tables:          stub.tables,
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == stub.controlPath:
 			var req apitypes.ControlRequest
@@ -165,11 +176,88 @@ type controlCmdCase struct {
 
 // controlCmdCases returns each control command run against a schema change in
 // a state it acts on.
-func controlCmdCases() map[string]controlCmdCase {
+func controlCmdCases(t *testing.T) map[string]controlCmdCase {
+	t.Helper()
 	return map[string]controlCmdCase{
 		"cancel":  {state.Apply.Running, "/api/cancel", (&CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true}).Run, "Schema change cancelled"},
-		"start":   {state.Apply.Stopped, "/api/start", (&StartCmd{ControlFlags: controlTestFlags()}).Run, "Schema change resumed"},
-		"release": {state.Apply.Paused, "/api/release", (&ReleaseCmd{ControlFlags: controlTestFlags()}).Run, "Paused rollout released"},
+		"start":   {state.Apply.Stopped, "/api/start", withCommandContext(t, (&StartCmd{ControlFlags: controlTestFlags()}).Run), "Schema change resumed"},
+		"release": {state.Apply.Paused, "/api/release", withCommandContext(t, (&ReleaseCmd{ControlFlags: controlTestFlags()}).Run), "Paused rollout released"},
+	}
+}
+
+// The database name a control command prints comes from the server, so a
+// name carrying terminal escapes is printed without them.
+func TestCancelCmdDropsTerminalEscapesFromTheServerDatabaseName(t *testing.T) {
+	cases := map[string]struct {
+		applyState string
+		body       apitypes.CancelResponse
+	}{
+		"no active schema change": {applyState: state.NoActiveChange, body: apitypes.CancelResponse{Accepted: true}},
+		"cancel accepted":         {applyState: state.Apply.Running, body: apitypes.CancelResponse{Accepted: true}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			stub := controlTestStub{
+				applyState:  tc.applyState,
+				controlPath: "/api/cancel",
+				controlBody: tc.body,
+				database:    "orders" + terminalAttack,
+			}
+			if tc.body.Accepted {
+				stub.stateAfterControl = state.Apply.Cancelled
+			}
+			server, _ := serveControlTestStub(t, stub)
+
+			cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true}
+			out, err := runControlCmd(server.URL, cmd.Run)
+			require.NoError(t, err)
+			assert.Contains(t, out, "orders"+terminalAttackCleaned)
+			for _, r := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+				assert.NotContains(t, out, r)
+			}
+		})
+	}
+}
+
+// The --json acknowledgement reports the database name to scripts, so it keeps
+// the name exactly as the server sent it. JSON encoding already escapes its
+// control runes without changing the decoded value.
+func TestCancelJSONAckKeepsTheServerDatabaseName(t *testing.T) {
+	server, _ := serveControlTestStub(t, controlTestStub{
+		applyState:        state.Apply.Running,
+		controlPath:       "/api/cancel",
+		controlBody:       apitypes.CancelResponse{Accepted: true},
+		stateAfterControl: state.Apply.Cancelled,
+		database:          "orders\tarchive" + terminalAttack,
+	})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, JSON: true}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.NoError(t, err)
+
+	var ack controlAck
+	require.NoError(t, json.Unmarshal([]byte(out), &ack))
+	assert.Equal(t, "orders\tarchive"+terminalAttack, ack.Database)
+}
+
+// The reason an engine gives for declining a cancel is free text from the
+// server, so it is printed on one line and without its control runes.
+func TestCancelCmdDropsTerminalEscapesFromADeclinedReason(t *testing.T) {
+	server, _ := serveControlTestStub(t, controlTestStub{
+		applyState:  state.Apply.Running,
+		controlPath: "/api/cancel",
+		controlBody: apitypes.CancelResponse{Accepted: true, CancelledCount: 1},
+		controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+			{Operation: "cancel", Status: "failed", ErrorMessage: "cannot be cancelled" + terminalAttack + "\nThe schema change was cancelled."},
+		},
+	})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: time.Second, settlePollInterval: 10 * time.Millisecond}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.ErrorIs(t, err, ErrSilent)
+	assert.Contains(t, out, "\ncannot be cancelled"+terminalAttackCleaned+" The schema change was cancelled.\n")
+	for _, r := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+		assert.NotContains(t, out, r)
 	}
 }
 
@@ -186,15 +274,15 @@ func TestCancelCmdSendsNothingWhenThereIsNothingToCancel(t *testing.T) {
 		},
 		"completed": {
 			applyState: state.Apply.Completed,
-			want:       "Schema change already terminal (state: completed) - nothing to cancel\n",
+			want:       "Schema change already finished (completed), so there is nothing to cancel.\n",
 		},
 		"failed": {
 			applyState: state.Apply.Failed,
-			want:       "Schema change already terminal (state: failed) - nothing to cancel\n",
+			want:       "Schema change already finished (failed), so there is nothing to cancel.\n",
 		},
 		"already cancelled": {
 			applyState: state.Apply.Cancelled,
-			want:       "Schema change already terminal (state: cancelled) - nothing to cancel\n",
+			want:       "Schema change already finished (cancelled), so there is nothing to cancel.\n",
 		},
 	}
 	for name, tc := range cases {
@@ -211,7 +299,8 @@ func TestCancelCmdSendsNothingWhenThereIsNothingToCancel(t *testing.T) {
 }
 
 // Cancelling is permanent, so the CLI asks first. An operator who answers
-// anything but "yes" leaves the schema change untouched; "yes" sends the cancel.
+// anything but "yes" leaves the schema change untouched, and the command
+// exits non-zero since nothing was cancelled; "yes" sends the cancel.
 func TestCancelCmdAsksBeforeCancelling(t *testing.T) {
 	t.Run("declined", func(t *testing.T) {
 		server, requests := controlTestServer(t, state.Apply.Running, "/api/cancel", apitypes.CancelResponse{Accepted: true})
@@ -219,7 +308,8 @@ func TestCancelCmdAsksBeforeCancelling(t *testing.T) {
 
 		cmd := CancelCmd{ControlFlags: controlTestFlags()}
 		out, err := runControlCmd(server.URL, cmd.Run)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, ErrSilent, "the output already says the cancel was aborted")
+		assert.Equal(t, 1, ExitCodeFor(err), "an unconfirmed cancel leaves the schema change running, so the command fails")
 		assert.Contains(t, out, "About to permanently cancel the schema change for orders/staging (apply "+controlTestApplyID+") (state: running).")
 		assert.Contains(t, out, "This cannot be resumed. Only 'yes' will be accepted: ")
 		assert.Contains(t, out, "Cancel aborted.")
@@ -383,7 +473,8 @@ func TestCancelCmdReportsASchemaChangeThatEndedFirst(t *testing.T) {
 // step that commits or fails on its own. The schema change runs on, so the
 // output says the cancel did not take effect, gives the engine's reason, and
 // names the command that watches the change finish, rather than claiming a
-// cancel or leaving the operator waiting for one.
+// cancel or leaving the operator waiting for one. The command exits non-zero,
+// so a script never takes the running schema change for a cancelled one.
 func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
 	const reason = "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
 	server, requests := serveControlTestStub(t, controlTestStub{
@@ -397,7 +488,8 @@ func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
 
 	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: time.Second, settlePollInterval: 10 * time.Millisecond}
 	out, err := runControlCmd(server.URL, cmd.Run)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrSilent, "the output already says the cancel did not take effect")
+	assert.Equal(t, 1, ExitCodeFor(err), "a declined cancel leaves the schema change running, so the command fails")
 	assertSentOnce(t, *requests)
 	assert.Equal(t, "⛔ Cancel did not take effect\n\n"+
 		"Database:    orders\n"+
@@ -526,7 +618,7 @@ func TestControlCmdsReturnARefusalAsAnError(t *testing.T) {
 			applyState: state.Apply.Stopped,
 			path:       "/api/start",
 			body:       apitypes.StartResponse{ErrorMessage: reason},
-			run:        (&StartCmd{ControlFlags: controlTestFlags()}).Run,
+			run:        withCommandContext(t, (&StartCmd{ControlFlags: controlTestFlags()}).Run),
 			wantErr:    "start not accepted: " + reason,
 			success:    "Schema change resumed",
 		},
@@ -534,7 +626,7 @@ func TestControlCmdsReturnARefusalAsAnError(t *testing.T) {
 			applyState: state.Apply.Paused,
 			path:       "/api/release",
 			body:       apitypes.ReleaseResponse{ErrorMessage: reason},
-			run:        (&ReleaseCmd{ControlFlags: controlTestFlags()}).Run,
+			run:        withCommandContext(t, (&ReleaseCmd{ControlFlags: controlTestFlags()}).Run),
 			wantErr:    "release not accepted: " + reason,
 			success:    "Paused rollout released",
 		},
@@ -560,7 +652,7 @@ func TestControlCmdsReturnARefusalAsAnError(t *testing.T) {
 // done.
 func TestControlCmdsReturnAnHTTPRejectionAsAnError(t *testing.T) {
 	const reason = "schema change is already terminal"
-	for name, tc := range controlCmdCases() {
+	for name, tc := range controlCmdCases(t) {
 		for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusConflict} {
 			t.Run(name+"/"+http.StatusText(status), func(t *testing.T) {
 				server, requests := serveControlTestStub(t, controlTestStub{
@@ -584,7 +676,7 @@ func TestControlCmdsReturnAnHTTPRejectionAsAnError(t *testing.T) {
 // When the CLI cannot read the schema change it was asked to act on, it stops
 // with the server's reason and sends no control request.
 func TestControlCmdsStopWhenProgressCannotBeRead(t *testing.T) {
-	for name, tc := range controlCmdCases() {
+	for name, tc := range controlCmdCases(t) {
 		t.Run(name, func(t *testing.T) {
 			server, requests := serveControlTestStub(t, controlTestStub{
 				controlPath:    tc.path,
@@ -620,12 +712,38 @@ func TestStartCmdSendsNothingWhenThereIsNothingToStart(t *testing.T) {
 			server, requests := controlTestServer(t, tc.applyState, "/api/start", apitypes.StartResponse{Accepted: true})
 
 			cmd := StartCmd{ControlFlags: controlTestFlags()}
-			out, err := runControlCmd(server.URL, cmd.Run)
+			out, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, out)
 			assert.Empty(t, *requests, "a schema change with nothing to start must not be sent a start")
 		})
 	}
+}
+
+// A cutover on a schema change that is already complete lists its tables and
+// their DDL. Both come from the schema files, which whoever opened the PR
+// wrote, so they reach the operator's terminal with their control runes
+// removed, and the table name stays on its line.
+func TestCutoverCmdOnACompleteSchemaChangeDropsTerminalEscapes(t *testing.T) {
+	const attack = "\x1b]8;;evil\x07" + terminalAttack
+	const cleaned = "]8;;evil" + terminalAttackCleaned
+	server, requests := serveControlTestStub(t, controlTestStub{
+		applyState:  state.Apply.Completed,
+		controlPath: "/api/cutover",
+		controlBody: apitypes.ControlResponse{Accepted: true},
+		tables: []*apitypes.TableProgressResponse{{
+			TableName: "orders" + attack + "\n",
+			DDL:       "ALTER TABLE `orders` ADD COLUMN `note` text COMMENT 'x" + attack + "'",
+		}},
+	})
+
+	cmd := CutoverCmd{ControlFlags: controlTestFlags()}
+	var runErr error
+	out := captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) })
+	require.NoError(t, runErr)
+	assert.Empty(t, *requests, "a complete schema change is not sent a cutover")
+	assert.Equal(t, "✓ Schema change already complete\nTables:\n"+
+		"  orders"+cleaned+": ALTER TABLE `orders` ADD COLUMN `note` text COMMENT 'x"+cleaned+"'\n", out)
 }
 
 // Only a stopped schema change, or one waiting for its deploy, can be started.
@@ -636,7 +754,7 @@ func TestStartCmdRefusesAStateItCannotStart(t *testing.T) {
 			server, requests := controlTestServer(t, applyState, "/api/start", apitypes.StartResponse{Accepted: true})
 
 			cmd := StartCmd{ControlFlags: controlTestFlags()}
-			_, err := runControlCmd(server.URL, cmd.Run)
+			_, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
 			require.Error(t, err)
 			assert.Equal(t, "cannot start schema change in state: "+applyState, err.Error())
 			assert.Empty(t, *requests)
@@ -652,7 +770,7 @@ func TestStartCmdStartsAStartableSchemaChange(t *testing.T) {
 			server, requests := controlTestServer(t, applyState, "/api/start", apitypes.StartResponse{Accepted: true, StartedCount: 1})
 
 			cmd := StartCmd{ControlFlags: controlTestFlags()}
-			out, err := runControlCmd(server.URL, cmd.Run)
+			out, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
 			require.NoError(t, err)
 			assertSentOnce(t, *requests)
 			assert.Equal(t, "▶️  Schema change resumed\n\n"+
@@ -669,7 +787,7 @@ func TestReleaseCmdRefusesARolloutThatIsNotPaused(t *testing.T) {
 			server, requests := controlTestServer(t, applyState, "/api/release", apitypes.ReleaseResponse{Accepted: true})
 
 			cmd := ReleaseCmd{ControlFlags: controlTestFlags()}
-			_, err := runControlCmd(server.URL, cmd.Run)
+			_, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
 			require.Error(t, err)
 			assert.Equal(t, "cannot release schema change in state: "+applyState+
 				" (release only applies to a paused rollout)", err.Error())
@@ -684,7 +802,7 @@ func TestReleaseCmdReleasesAPausedRollout(t *testing.T) {
 	server, requests := controlTestServer(t, state.Apply.Paused, "/api/release", apitypes.ReleaseResponse{Accepted: true})
 
 	cmd := ReleaseCmd{ControlFlags: controlTestFlags()}
-	out, err := runControlCmd(server.URL, cmd.Run)
+	out, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
 	require.NoError(t, err)
 	assertSentOnce(t, *requests)
 	assert.Equal(t, "▶️  Paused rollout released\n\n"+
@@ -708,9 +826,19 @@ const controlWatchMarker = "[watching]\n"
 // stubControlWatch stands in for the interactive watch that apply, rollback,
 // start and release open. It records every watch entered and prints
 // controlWatchMarker in place of the progress display.
+// withCommandContext adapts a command whose Run takes the command's context
+// to the runners these tests share, giving it the test's context.
+func withCommandContext(t *testing.T, run func(context.Context, *Globals) error) func(*Globals) error {
+	t.Helper()
+	return func(g *Globals) error { return run(t.Context(), g) }
+}
+
 func stubControlWatch(t *testing.T) *[]controlWatch {
 	t.Helper()
 	var watches []controlWatch
+	previousTerminal := watchTerminal
+	watchTerminal = func() bool { return true }
+	t.Cleanup(func() { watchTerminal = previousTerminal })
 	previous := watchControlledApply
 	watchControlledApply = func(endpoint, applyID, environment string, allowControlActions bool) error {
 		watches = append(watches, controlWatch{endpoint, applyID, environment, allowControlActions})
@@ -737,7 +865,7 @@ func TestStartCmdWatchesTheSchemaChangeItStarts(t *testing.T) {
 		apitypes.StartResponse{Accepted: true, StartedCount: 3, SkippedCount: 1})
 
 	cmd := StartCmd{ControlFlags: controlTestFlags(), Watch: true}
-	out, err := runControlCmd(server.URL, cmd.Run)
+	out, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
 	require.NoError(t, err)
 	assertSentOnce(t, *requests)
 	assert.Equal(t, "▶️  Schema change resumed\n\n"+
@@ -757,7 +885,7 @@ func TestStartCmdWatchesASchemaChangeThatIsAlreadyRunning(t *testing.T) {
 	server, requests := controlTestServer(t, state.Apply.Running, "/api/start", apitypes.StartResponse{Accepted: true})
 
 	cmd := StartCmd{ControlFlags: controlTestFlags(), Watch: true}
-	out, err := runControlCmd(server.URL, cmd.Run)
+	out, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
 	require.NoError(t, err)
 	assert.Empty(t, *requests, "a schema change that is already running must not be sent a start")
 	assert.Equal(t, "Schema change already running\n"+controlWatchMarker, out)
@@ -771,7 +899,7 @@ func TestReleaseCmdWatchesTheRolloutItReleases(t *testing.T) {
 	server, requests := controlTestServer(t, state.Apply.Paused, "/api/release", apitypes.ReleaseResponse{Accepted: true})
 
 	cmd := ReleaseCmd{ControlFlags: controlTestFlags(), Watch: true}
-	out, err := runControlCmd(server.URL, cmd.Run)
+	out, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
 	require.NoError(t, err)
 	assertSentOnce(t, *requests)
 	assert.Equal(t, "▶️  Paused rollout released\n\n"+
@@ -814,4 +942,34 @@ func TestStartAndReleaseWatchByDefault(t *testing.T) {
 			assert.Equal(t, tc.wantWatch, watch)
 		})
 	}
+}
+
+// stubNoTerminal stands in for a command run without a terminal, as under an
+// agent, in CI, or with its output sent to a file.
+func stubNoTerminal(t *testing.T) {
+	t.Helper()
+	previous := watchTerminal
+	watchTerminal = func() bool { return false }
+	t.Cleanup(func() { watchTerminal = previous })
+}
+
+// A start run without a terminal follows the schema change as log lines
+// instead of opening the interactive watcher, and exits cleanly once the
+// schema change completes.
+func TestStartCmdFollowsAsLogLinesWithoutATerminal(t *testing.T) {
+	watches := stubControlWatch(t)
+	stubNoTerminal(t)
+	server, requests := serveControlTestStub(t, controlTestStub{
+		applyState: state.Apply.Stopped, controlPath: "/api/start",
+		controlBody:       apitypes.StartResponse{Accepted: true, StartedCount: 1},
+		stateAfterControl: state.Apply.Completed,
+	})
+
+	cmd := StartCmd{ControlFlags: controlTestFlags(), Watch: true}
+	out, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
+	require.NoError(t, err)
+	assertSentOnce(t, *requests)
+	assert.Empty(t, *watches, "the interactive watcher needs a terminal")
+	assert.Contains(t, out, "Apply started apply_id="+controlTestApplyID+"\n")
+	assert.Contains(t, out, `Apply completed duration="< 1s" tables="0/0 succeeded"`)
 }

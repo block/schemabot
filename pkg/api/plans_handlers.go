@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -363,6 +364,7 @@ func tableChangeResponseFromStorage(change storage.TableChange) *apitypes.TableC
 		EstimatedBytes:   change.EstimatedBytes,
 		CatalogOnly:      change.CatalogOnly,
 		CollationChanges: collationChangesFromStorage(change.CollationChanges),
+		Notes:            slices.Clone(change.Notes),
 	}
 }
 

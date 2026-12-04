@@ -36,10 +36,25 @@ $ schemabot init --sample --type mysql --non-interactive --json
 {"database":"shop","environment":"development","profile":"schemabot-sample-example","schema_dir":"/project/schema","plan_id":"plan-example","tables":2,"verified":true}
 ```
 
-Use `--type postgres` for PostgreSQL, or `--type vitess` for a sharded Vitess cluster; `init --sample --type vitess` is how you set up a Vitess target. Names and paths vary by project. The completion screen
-prints your next command, including a profile flag when needed. Each project gets its own sample and runtime;
+Use `--type postgres` for PostgreSQL, or `--type vitess` for a sharded Vitess cluster; `init --sample --type vitess` is how you set up a Vitess target. Names and paths vary by project. A sample's setup records its
+profile in the schema directory's `schemabot.yaml` (`schema/schemabot.yaml` above), so `plan -s schema`
+and `apply -s schema` reach that sample without `--profile`, whatever your default profile is. The key belongs to the machine that runs the
+sample; a real project's `init` writes none, so its `schemabot.yaml` stays shareable. Each project gets its own sample and runtime;
 retrying setup keeps your data and never overwrites schema edits. Initialization only succeeds
 when the files match the live database; use `plan` to review edits you have not applied yet. Samples listen only on `127.0.0.1`.
+
+Each table is a `.sql` file under the schema directory, so a first edit is a change to one of them. In the MySQL sample, add a column to `schema/shop/customers.sql`:
+
+```sql
+CREATE TABLE `customers` (
+  `id` bigint unsigned NOT NULL,
+  `email` varchar(255) NOT NULL,
+  `nickname` varchar(64) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+```
+
+Then `schemabot plan -s schema -e development` shows the `ALTER TABLE`, and `schemabot apply -s schema -e development` runs it.
 
 Docker retains sample data across restarts. To stop the database, run `docker stop` with the
 container name printed during setup. Start it again with `docker start <container-name>`,
@@ -131,10 +146,15 @@ the files. A successful setup ends with:
 ```
 
 The command names the profile with `--profile` only when the connection was saved under a
-profile that is not your default, so the next step works as printed.
+profile that is not your default, so the next step works as printed. A sample project needs
+no flag: setup records its profile in `schemabot.yaml`, and `--profile` or `SCHEMABOT_PROFILE`
+still selects another one. When a reused sample `schemabot.yaml` named a different profile,
+setup says which one it replaced.
 
 A table its schema file cannot describe is left out and listed in `ignore_tables`, so
-SchemaBot leaves it alone. When that is every table setup found, it says so instead of
+SchemaBot leaves it alone. The headline then counts what setup imported, such as
+`Schema ready for 3 of 5 tables`, and the tables left out are listed with their reasons.
+When that is every table setup found, it says so instead of
 reporting success:
 
 ```text
@@ -153,6 +173,21 @@ reporting success:
   SchemaBot leaves them alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:
 
     schemabot plan -s schema -e development
+```
+
+A PostgreSQL index whose concurrent build did not finish is invalid, and its
+table does not deliver it. Setup leaves it out of the table's schema file and lists it
+under `Left out:` with its fix. To keep it, declare it in the file once any rows with
+duplicate keys are resolved, and the apply builds it again.
+
+Views, functions, triggers, partitions and the other objects a schema file
+cannot declare stay in the database as they are. Setup lists them so you know
+a database built from the files won't have them:
+
+```
+  ⚠️  Not in the schema files: 2 objects SchemaBot doesn't manage. It leaves them as they are, but a database built from these files won't have them:
+    public: 1 trigger: orders_touch on orders
+    public: 1 view: open_orders
 ```
 
 An empty namespace gets an explicit marker in `schema.sql` that preserves its scope. Keep that

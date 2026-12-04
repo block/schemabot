@@ -170,9 +170,10 @@ func TestWebhookEnvironmentFiltering(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		// Plan targeting production should be ignored by this instance because
@@ -209,9 +210,10 @@ func TestWebhookEnvironmentFiltering(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		// Plan for staging should proceed past the environment filter. It will fail
@@ -250,9 +252,10 @@ func TestWebhookEnvironmentFiltering(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		// Plan for production with no allowed_environments config should proceed
@@ -278,8 +281,9 @@ func TestTenantScopedWorkCommandRouting(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -301,8 +305,9 @@ func TestTenantScopedWorkCommandRouting(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -337,9 +342,10 @@ func TestTenantScopedWorkCommandRouting(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -371,9 +377,10 @@ func TestTenantScopedWorkCommandRouting(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -416,9 +423,10 @@ func TestTenantScopedWorkCommandRouting(t *testing.T) {
 			}, nil, testLogger())
 
 			h := &Handler{
-				service:   service,
-				ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-				logger:    testLogger(),
+				insecureSkipSignatureVerification: true,
+				service:                           service,
+				ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+				logger:                            testLogger(),
 			}
 
 			req := buildWebhookRequest(t, webhookPayloadOpts{comment: tc.comment, isPR: true}, nil)
@@ -444,8 +452,9 @@ func TestTenantScopedWorkCommandRouting(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot rollback -e staging", isPR: true}, nil)
@@ -468,8 +477,9 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -491,8 +501,9 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -514,8 +525,9 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -537,8 +549,9 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -561,8 +574,9 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -585,8 +599,9 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -609,8 +624,9 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service: service,
-			logger:  testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -646,9 +662,10 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -684,9 +701,10 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -722,9 +740,10 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -759,9 +778,10 @@ func TestRespondToUnscoped(t *testing.T) {
 		}, nil, testLogger())
 
 		h := &Handler{
-			service:   service,
-			ghClients: ghclient.NewSingleClientSet(defaultAppName, factory),
-			logger:    testLogger(),
+			insecureSkipSignatureVerification: true,
+			service:                           service,
+			ghClients:                         ghclient.NewSingleClientSet(defaultAppName, factory),
+			logger:                            testLogger(),
 		}
 
 		req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -780,4 +800,17 @@ func TestRespondToUnscoped(t *testing.T) {
 // httpResponseRecorder creates an httptest.ResponseRecorder.
 func httpResponseRecorder() *httptest.ResponseRecorder {
 	return httptest.NewRecorder()
+}
+
+// The message stored on a check a rollback left blocking says what happened
+// and points at changing the PR to match the target, the same direction the
+// block's remedy gives. It never suggests applying the PR's change again, which
+// would undo the rollback.
+func TestRollbackCompletedBlockMessagePointsAtChangingThePR(t *testing.T) {
+	message := rollbackCompletedBlock.message
+
+	assert.Contains(t, message, "Schema changes were rolled back in this environment, so the target no longer has what this PR asks for.")
+	assert.Contains(t, message, "Change the PR to match the target before this check can pass.")
+	assert.NotContains(t, message, "apply the PR schema changes again")
+	assert.NotContains(t, message, "schemabot plan", "the plan command is the remedy's to give")
 }

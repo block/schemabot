@@ -171,8 +171,8 @@ func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 			assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed: %v", err)
 			assert.ErrorIs(t, err, tt.sentinel)
 			assert.Contains(t, err.Error(), tt.wantErr)
-			assert.NotContains(t, err.Error(), "apply the referenced table first",
-				"the referenced table exists, so creating it first is not the remedy")
+			assert.NotContains(t, err.Error(), "add a schema file for the referenced table",
+				"the referenced table exists, so declaring it is not the remedy")
 		})
 	}
 }

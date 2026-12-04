@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -493,6 +494,10 @@ func TestMemberPlanChanges_CarriesNamespaceStatements(t *testing.T) {
 			"ALTER TABLE users ADD COLUMN email VARCHAR(255)",
 			"ALTER TABLE orders ADD COLUMN total BIGINT",
 		},
+		Tables: map[string]string{
+			"ALTER TABLE users ADD COLUMN email VARCHAR(255)": "users",
+			"ALTER TABLE orders ADD COLUMN total BIGINT":      "orders",
+		},
 	}}, changes)
 }
 
@@ -940,4 +945,77 @@ func TestMemberUnsafeChanges_ListsVSchemaChanges(t *testing.T) {
 		{Table: "commerce/vschema.json", Reason: "removes vindex orders_lookup, which routes queries on orders", ChangeType: apitypes.VSchemaChangeType},
 		{Table: "customers/vschema.json", Reason: "VSchema deletions were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe", ChangeType: apitypes.VSchemaChangeType},
 	}, memberUnsafeChanges(cs))
+}
+
+// Each target notes what it found on its own tables. Targets that run the
+// same DDL but carry different notes are separate groups, so no target's
+// change is shown under a note that is not true of it.
+func TestDeploymentPlanGroups_DifferentNotesSplit(t *testing.T) {
+	email := "ALTER TABLE users ADD COLUMN email VARCHAR(255)"
+	noted := plannedMember("primary", "testapp_2", email)
+	noted.ChangeSet.Changes[0].TableChanges[0].Notes = []string{"rebuilds invalid index"}
+	rollup := api.PlanRollup{
+		Clean:    true,
+		Planning: api.PlanIndependent,
+		Entries: []api.DeploymentRollupEntry{
+			plannedMember("primary", "testapp_1", email),
+			noted,
+			plannedMember("primary", "testapp_3", email),
+		},
+	}
+
+	groups := deploymentPlanGroups(rollup)
+	assert.Equal(t, [][]string{
+		{"primary/testapp_1", "primary/testapp_3"},
+		{"primary/testapp_2"},
+	}, groupMembers(groups))
+}
+
+// A target whose schemas each split a column evenly between two collations,
+// with the same tables and the same messages in both, keeps one finding per
+// schema: gathering the target's findings never takes one schema's finding
+// for a repeat of another's, so the PR comment folds each schema's tie on its
+// own and lists both.
+func TestAddMemberLint_KeepsIdenticalFindingsOfDifferentNamespacesApart(t *testing.T) {
+	tie := func(namespace, table, collation string) *ternv1.LintViolation {
+		return &ternv1.LintViolation{
+			Namespace: namespace,
+			Table:     table,
+			Column:    "email",
+			Linter:    "type_pedantic",
+			Severity:  "warning",
+			Message: fmt.Sprintf(`Column "email" in table %q uses collation %q; inconsistent across schema (collations in use: "utf8mb4_bin", "utf8mb4_general_ci") `+
+				`— comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)`, table, collation),
+			Suggestion: `Pick one canonical collation for column "email" across all tables`,
+			Context: map[string]string{
+				"rule":                   "same_name_collation",
+				"current_collation":      collation,
+				"conflicting_collations": "utf8mb4_bin,utf8mb4_general_ci",
+			},
+		}
+	}
+	member := []*ternv1.LintViolation{
+		tie("shop", "users", "utf8mb4_bin"),
+		tie("shop", "orders", "utf8mb4_general_ci"),
+		tie("shop_archive", "users", "utf8mb4_bin"),
+		tie("shop_archive", "orders", "utf8mb4_general_ci"),
+	}
+
+	group := addMemberLint(nil, member, "primary/testapp_1")
+
+	require.Len(t, group, 4)
+	var namespaces []string
+	for _, f := range group {
+		namespaces = append(namespaces, f.Namespace)
+		assert.Equal(t, []string{"primary/testapp_1"}, f.Targets)
+	}
+	assert.Equal(t, []string{"shop", "shop", "shop_archive", "shop_archive"}, namespaces)
+
+	comment := templates.RenderPlanComment(templates.PlanCommentData{
+		Database: "shop", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
+		Changes:        []templates.KeyspaceChangeData{{Keyspace: "shop", Statements: []string{"ALTER TABLE `orders` ADD COLUMN `note` varchar(255)"}}},
+		LintViolations: group,
+	})
+	assert.Equal(t, 2, strings.Count(comment, "`users` uses `utf8mb4_bin`; `orders` uses `utf8mb4_general_ci`"), "%s", comment)
+	assert.Equal(t, 2, strings.Count(comment, "ERROR 1267"), "each schema's tie is its own finding")
 }

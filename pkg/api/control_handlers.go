@@ -273,7 +273,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return apply, plan, controlConflictf("no completed schema change task found for database %s environment %s", apply.Database, apply.Environment)
 	}
 	if latestTask.ApplyID != apply.ID {
-		return apply, plan, controlConflictf("apply %s is not the schema change that the current rollback planner would select for database %s environment %s", apply.ApplyIdentifier, apply.Database, apply.Environment)
+		return apply, plan, s.notLatestApplyConflict(ctx, applyStore, apply, latestTask)
 	}
 	if latestTask.PlanID != apply.PlanID {
 		memberOfRound, err := taskPlanIsMemberOfRound(ctx, planStore, latestTask, plan)
@@ -288,6 +288,44 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 	}
 
 	return apply, plan, nil
+}
+
+// notLatestApplyConflict refuses a rollback of an apply a later schema change
+// on the same database and environment has superseded. Only the latest
+// completed schema change can be rolled back, so the refusal names that one,
+// and says so when it is itself a rollback, since rolling it back redoes the
+// change it undid. A failure to load the latest apply is logged and the
+// refusal leaves it unnamed rather than failing the request.
+func (s *Service) notLatestApplyConflict(ctx context.Context, applyStore storage.ApplyStore, apply *storage.Apply, latestTask *storage.Task) error {
+	undo := fmt.Sprintf("To undo apply %s, revert its schema files in a new pull request.", apply.ApplyIdentifier)
+	latest, err := applyStore.Get(ctx, latestTask.ApplyID)
+	if err != nil {
+		s.logger.Warn("failed to load the latest apply to name it in a rollback refusal",
+			append(apply.LogAttrs(), "latest_task_id", latestTask.TaskIdentifier, "error", err)...)
+	}
+	if err == nil && latest == nil {
+		s.logger.Warn("latest completed task names an apply that is not stored; the rollback refusal leaves it unnamed",
+			append(apply.LogAttrs(), "latest_task_id", latestTask.TaskIdentifier)...)
+	}
+	if latest == nil {
+		return controlConflictf("apply %s can't be rolled back: a later schema change completed on %s in %s, and only the latest one can be rolled back. %s",
+			apply.ApplyIdentifier, apply.Database, apply.Environment, undo)
+	}
+	if latest.IsRollback() {
+		return controlConflictf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s, a rollback; rolling it back redoes the change it undid. %s",
+			apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest), undo)
+	}
+	return controlConflictf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s. %s",
+		apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest), undo)
+}
+
+// applyPullRequestRef names the pull request an apply came from, as
+// " (owner/repo#123)", or nothing for an apply that came from none.
+func applyPullRequestRef(apply *storage.Apply) string {
+	if apply.Repository == "" || apply.PullRequest <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%s#%d)", apply.Repository, apply.PullRequest)
 }
 
 // taskPlanIsMemberOfRound reports whether task ran a member plan stored for
@@ -815,13 +853,7 @@ func (s *Service) handleCutover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.rejectControlIfStopPending(r.Context(), "cutover", apply); err != nil {
-		metrics.RecordControlOperation(r.Context(), "cutover", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
-		s.writeControlError(w, "cutover", apply, err)
-		return
-	}
-
-	resp, httpStatus, err := s.executeCutoverForApply(r.Context(), client, apply, ternApplyID, req.Caller, override)
+	resp, httpStatus, err := s.executeCutoverForApply(r.Context(), client, apply, ternApplyID, req.Caller, override, "")
 	if err != nil {
 		s.writeControlError(w, "cutover", apply, err)
 		return
@@ -836,11 +868,7 @@ func (s *Service) ExecuteCutover(ctx context.Context, req apitypes.ControlReques
 	if err != nil {
 		return nil, err
 	}
-	if err := s.rejectControlIfStopPending(ctx, "cutover", apply); err != nil {
-		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, err
-	}
-	resp, _, err := s.executeCutoverForApply(ctx, client, apply, ternApplyID, req.Caller, strings.TrimSpace(req.Override))
+	resp, _, err := s.executeCutoverForApply(ctx, client, apply, ternApplyID, req.Caller, strings.TrimSpace(req.Override), req.CommandID)
 	return resp, err
 }
 
@@ -848,12 +876,36 @@ func (s *Service) ExecuteCutover(ctx context.Context, req apitypes.ControlReques
 // returned HTTP status is meaningful only when err == nil; every error path
 // returns a zero status, and callers must derive the response status from the
 // error (e.g. via writeControlError).
-func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, override string) (*apitypes.ControlResponse, int, error) {
+//
+// A non-empty commandID names the operator command the cutover carries. A
+// re-send of a command that already settled the cutover answers with that
+// outcome and records nothing, and a re-send while its cutover is still
+// pending answers as already requested. Both are answered before any check of
+// the apply's current state, since that state can be the command's own effect,
+// so a failed cutover is never retried without the operator asking again. That
+// holds while the request still names the command: a cutover recorded without
+// a command, such as one sent over the HTTP route, replaces the name, and a
+// later re-send of the command then reads as a new one.
+func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, override, commandID string) (*apitypes.ControlResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
 		err := fmt.Errorf("control request store is not available")
 		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
+		return nil, 0, err
+	}
+	if commandID != "" {
+		resp, httpStatus, err := s.repeatedCutoverCommandResponse(ctx, controlStore, apply, caller, commandID)
+		if err != nil {
+			metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
+			return nil, 0, err
+		}
+		if resp != nil {
+			return resp, httpStatus, nil
+		}
+	}
+	if err := s.rejectControlIfStopPending(ctx, "cutover", apply); err != nil {
+		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
 	controlReq, err := controlStore.GetPending(ctx, apply.ID, storage.ControlOperationCutover)
@@ -972,18 +1024,28 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 		}
 		cutoverReq.Metadata = metadata
 	}
-	recorded, alreadyPending, err := controlStore.RequestPending(admitCtx, cutoverReq)
+	recorded, alreadyPending, err := s.recordCutoverRequest(admitCtx, controlStore, apply, cutoverReq, commandID)
 	if isFreezeAdmissionRefusal(err) {
 		err := s.changeGateAdmissionError(ctx, changeGateCheckpointCutover, apply.Environment, err)
 		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
 		return nil, 0, err
 	}
 	if err != nil {
-		err := fmt.Errorf("record cutover control request for apply %s: %w", apply.ApplyIdentifier, err)
 		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
 		return nil, 0, err
 	}
-	if alreadyPending {
+	// The command settled its cutover between the reads above and the write.
+	if !alreadyPending && recorded.Status != storage.ControlRequestPending {
+		resp, httpStatus := s.settledCutoverResponse(apply, recorded, commandID)
+		return resp, httpStatus, nil
+	}
+	ownPending, err := recorded.PendingForControlCommand(commandID)
+	if err != nil {
+		err := fmt.Errorf("check whether command %s holds the pending cutover for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
+		return nil, 0, err
+	}
+	if alreadyPending && !ownPending {
 		// Another command was recorded first, bound to the members free when
 		// it was issued. This one is acknowledged by it only if it covers
 		// every member free now.
@@ -1006,6 +1068,83 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 		return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 	}
 	return &apitypes.ControlResponse{Accepted: true}, http.StatusOK, nil
+}
+
+// repeatedCutoverCommandResponse answers a re-send of the cutover command
+// commandID, or returns a nil response when the command has not been recorded.
+// A command that settled the cutover is answered with that outcome. One whose
+// cutover is still pending is answered as already requested, without the
+// member check a different command's pending cutover gets: the members it is
+// bound to are the ones this command chose.
+func (s *Service) repeatedCutoverCommandResponse(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, caller, commandID string) (*apitypes.ControlResponse, int, error) {
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, storage.ControlOperationCutover)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load cutover control request for apply %s to check command %s: %w", apply.ApplyIdentifier, commandID, err)
+	}
+	settled, err := existing.SettledByControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s settled the cutover control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if settled {
+		resp, httpStatus := s.settledCutoverResponse(apply, existing, commandID)
+		return resp, httpStatus, nil
+	}
+	pending, err := existing.PendingForControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s holds the pending cutover for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if !pending {
+		s.logger.Debug("cutover command has not been recorded; handling it as a new command",
+			append(apply.LogAttrs(), "command_id", commandID)...)
+		return nil, 0, nil
+	}
+	metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "success")
+	s.logger.Info("cutover command re-sent while its cutover request is pending; answering as already requested",
+		append(apply.LogAttrs(), "command_id", commandID, "requested_by", caller, "original_requested_by", existing.RequestedBy)...)
+	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
+	return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
+}
+
+// recordCutoverRequest records a pending cutover request. A non-empty
+// commandID is recorded on the request, which is then recorded once per
+// command (storage.ControlRequestStore.RequestPendingCommand): when the
+// command already settled the row, the settled row is returned as it is.
+func (s *Service) recordCutoverRequest(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, cutoverReq *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, bool, error) {
+	if commandID == "" {
+		recorded, alreadyPending, err := controlStore.RequestPending(ctx, cutoverReq)
+		if err != nil {
+			return nil, false, fmt.Errorf("record cutover control request for apply %s: %w", apply.ApplyIdentifier, err)
+		}
+		return recorded, alreadyPending, nil
+	}
+	metadata, err := storage.WithControlCommandID(cutoverReq.Metadata, commandID)
+	if err != nil {
+		return nil, false, fmt.Errorf("record command %s on cutover control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	cutoverReq.Metadata = metadata
+	recorded, alreadyPending, err := controlStore.RequestPendingCommand(ctx, cutoverReq)
+	if err != nil {
+		return nil, false, fmt.Errorf("record cutover control request for command %s on apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	return recorded, alreadyPending, nil
+}
+
+// settledCutoverResponse answers a re-send of a cutover command that already
+// settled the cutover with that outcome. It records no control event and wakes
+// no driver, since the operator asked once and that request already ran. A
+// cutover that failed is answered as not accepted, so the re-send reads as the
+// failure it was rather than as a cutover that will run.
+func (s *Service) settledCutoverResponse(apply *storage.Apply, settled *storage.ApplyControlRequest, commandID string) (*apitypes.ControlResponse, int) {
+	s.logger.Info("cutover command already settled; answering with its outcome instead of running the cutover again",
+		append(apply.LogAttrs(), "command_id", commandID, "request_status", settled.Status)...)
+	resp := &apitypes.ControlResponse{
+		Accepted: settled.Status != storage.ControlRequestFailed,
+		Status:   apitypes.ControlStatusAlreadyHandled,
+	}
+	if settled.Status == storage.ControlRequestFailed {
+		resp.ErrorMessage = settled.ErrorMessage
+	}
+	return resp, http.StatusAccepted
 }
 
 // rejectPendingCutoverMissingMembers refuses a cutover that a pending cutover
@@ -1505,6 +1644,17 @@ func (s *Service) storedStopCommand(ctx context.Context, apply *storage.Apply) (
 // resolved and checked, and attempts an immediate local stop. Its returns are
 // those of executeStopForApply.
 func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
+	// A finished schema change has nothing to stop on any engine, so that is
+	// the answer, rather than an engine's reason it could not pause one that
+	// is running. A stopped apply is not finished: a stop still withdraws a
+	// start queued behind it (CO-4), so only the settled states answer here.
+	if state.IsState(apply.State, state.SettledApplyStates...) {
+		s.logger.Info("operator: refused a stop because the apply already finished",
+			append(apply.LogAttrs(), "requested_by", caller)...)
+		err := alreadyFinishedConflict(apply.State, "stop")
+		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
+		return nil, 0, err
+	}
 	if code, refusal, refused := s.stopRefusalForEngine(ctx, apply); refused {
 		s.logger.Info("operator: refused a stop because the apply's engine has no stopped phase",
 			append(apply.LogAttrs(), "requested_by", caller)...)
@@ -1753,7 +1903,7 @@ func (s *Service) executeCancelForApply(ctx context.Context, client tern.Client,
 	caller = resolveCaller(ctx, caller)
 	if state.IsTerminalApplyState(apply.State) && !state.IsState(apply.State, state.Apply.Stopped) {
 		metrics.RecordControlOperation(ctx, "cancel", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlConflictf("schema change is already terminal (current state: %s)", apply.State)
+		return nil, 0, alreadyFinishedConflict(apply.State, "cancel")
 	}
 	resp, responseStatus, revision, err := s.queueCancelForApplyOwner(ctx, apply, caller)
 	if err != nil {
@@ -1961,7 +2111,7 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 		apply = resumed
 	}
 	if state.IsTerminalApplyState(apply.State) {
-		return nil, "", controlConflictf("schema change is already terminal (current state: %s)", apply.State)
+		return nil, "", alreadyFinishedConflict(apply.State, "stop")
 	}
 	if stoppedCount == 0 && skippedCount == 0 {
 		// The apply owns no task rows: it was queued before its first drive
@@ -3121,7 +3271,7 @@ func (s *Service) handleRevert(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	resp, httpStatus, err := s.executeRevertForApply(r.Context(), client, apply, ternApplyID, req.Caller)
+	resp, httpStatus, err := s.executeRevertForApply(r.Context(), client, apply, ternApplyID, req.Caller, "")
 	if err != nil {
 		s.writeControlError(w, "revert", apply, err)
 		return
@@ -3137,15 +3287,16 @@ func (s *Service) ExecuteRevert(ctx context.Context, req apitypes.ControlRequest
 	if err != nil {
 		return nil, err
 	}
-	resp, _, err := s.executeRevertForApply(ctx, client, apply, ternApplyID, req.Caller)
+	resp, _, err := s.executeRevertForApply(ctx, client, apply, ternApplyID, req.Caller, req.CommandID)
 	return resp, err
 }
 
 // executeRevertForApply records durable revert intent and attempts an immediate
 // revert. The returned HTTP status is meaningful only when err == nil; error
-// paths return a zero status and callers derive it from the error.
-func (s *Service) executeRevertForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.ControlResponse, int, error) {
-	return s.executeRevertWindowControl(ctx, client, apply, ternApplyID, caller, revertControl)
+// paths return a zero status and callers derive it from the error. commandID
+// is as executeRevertWindowControl describes.
+func (s *Service) executeRevertForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, commandID string) (*apitypes.ControlResponse, int, error) {
+	return s.executeRevertWindowControl(ctx, client, apply, ternApplyID, caller, commandID, revertControl)
 }
 
 // revertWindowControl holds what differs between the two controls an operator
@@ -3247,7 +3398,15 @@ var skipRevertControl = revertWindowControl{
 // and attempts it immediately. The returned HTTP status is meaningful only when
 // err == nil; error paths return a zero status and callers derive it from the
 // error.
-func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string, control revertWindowControl) (*apitypes.ControlResponse, int, error) {
+//
+// A non-empty commandID names the operator command the control carries. A
+// re-send of a command that already settled the control answers with that
+// outcome and records nothing, and a re-send while its request is still
+// pending answers as already requested. Both are answered before the revert
+// window and contradicting-control checks, since the apply having left its
+// window can be the command's own effect, so a control the data plane refused
+// is never retried without the operator asking again.
+func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, commandID string, control revertWindowControl) (*apitypes.ControlResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
 	recordMetric := func(status string) {
 		metrics.RecordControlOperation(ctx, control.metricOperation, apply.Database, apply.Deployment, apply.Environment, status)
@@ -3260,17 +3419,27 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 		recordMetric("rejected")
 		return nil, 0, controlConflictf("%s is only supported for PlanetScale schema changes", control.name)
 	}
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		recordMetric("error")
+		return nil, 0, fmt.Errorf("control request store is not available")
+	}
+	if commandID != "" {
+		resp, httpStatus, err := s.repeatedRevertWindowCommandResponse(ctx, controlStore, apply, caller, commandID, control)
+		if err != nil {
+			recordMetric("error")
+			return nil, 0, err
+		}
+		if resp != nil {
+			return resp, httpStatus, nil
+		}
+	}
 	// Both controls are only meaningful while the apply is in its revert window;
 	// gating here keeps a non-revert-window apply from accumulating a
 	// permanently-pending request.
 	if !state.IsState(apply.State, state.Apply.RevertWindow) {
 		recordMetric("rejected")
 		return nil, 0, controlConflictf("schema change is not in its revert window (current state: %s)", apply.State)
-	}
-	controlStore := s.storage.ControlRequests()
-	if controlStore == nil {
-		recordMetric("error")
-		return nil, 0, fmt.Errorf("control request store is not available")
 	}
 
 	// Revert and skip-revert are mutually exclusive intents: one undoes the
@@ -3292,15 +3461,15 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 	// survives the API process dying before the call lands, and so the apply
 	// owner (the data-plane operator for a remote apply, not the webhook pod) can
 	// drive it to completion.
-	_, alreadyPending, err := controlStore.RequestPending(ctx, &storage.ApplyControlRequest{
-		ApplyID:     apply.ID,
-		Operation:   control.operation,
-		Status:      storage.ControlRequestPending,
-		RequestedBy: caller,
-	})
+	recorded, alreadyPending, err := s.recordRevertWindowRequest(ctx, controlStore, apply, caller, commandID, control)
 	if err != nil {
 		recordMetric("error")
-		return nil, 0, fmt.Errorf("record %s control request for apply %s: %w", control.name, apply.ApplyIdentifier, err)
+		return nil, 0, err
+	}
+	// The command settled its request between the read above and the write.
+	if !alreadyPending && recorded.Status != storage.ControlRequestPending {
+		resp, httpStatus := s.settledRevertWindowResponse(apply, recorded, commandID, control)
+		return resp, httpStatus, nil
 	}
 	if alreadyPending {
 		// A prior request of the same kind is already queued; do not re-drive the
@@ -3359,6 +3528,88 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 	return &apitypes.ControlResponse{Accepted: result.accepted, ErrorMessage: apply.OperatorFacingMessage(result.errorMessage)}, http.StatusOK, nil
 }
 
+// repeatedRevertWindowCommandResponse answers a re-send of the revert-window
+// command commandID, or returns a nil response when the command has not been
+// recorded. A command that settled its request is answered with that outcome,
+// and one whose request is still pending is answered as already requested.
+func (s *Service) repeatedRevertWindowCommandResponse(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, caller, commandID string, control revertWindowControl) (*apitypes.ControlResponse, int, error) {
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, control.operation)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load %s control request for apply %s to check command %s: %w", control.name, apply.ApplyIdentifier, commandID, err)
+	}
+	settled, err := existing.SettledByControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s settled the %s control request for apply %s: %w", commandID, control.name, apply.ApplyIdentifier, err)
+	}
+	if settled {
+		resp, httpStatus := s.settledRevertWindowResponse(apply, existing, commandID, control)
+		return resp, httpStatus, nil
+	}
+	pending, err := existing.PendingForControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s holds the pending %s for apply %s: %w", commandID, control.name, apply.ApplyIdentifier, err)
+	}
+	if !pending {
+		s.logger.Debug(control.name+" command has not been recorded; handling it as a new command",
+			append(apply.LogAttrs(), "command_id", commandID)...)
+		return nil, 0, nil
+	}
+	metrics.RecordControlOperation(ctx, control.metricOperation, apply.Database, apply.Deployment, apply.Environment, "success")
+	s.logger.Info(control.name+" command re-sent while its request is pending; answering as already requested",
+		append(apply.LogAttrs(), "command_id", commandID, "requested_by", caller, "original_requested_by", existing.RequestedBy)...)
+	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
+	return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
+}
+
+// recordRevertWindowRequest records a pending request for a revert-window
+// control. A non-empty commandID is recorded on the request, which is then
+// recorded once per command (storage.ControlRequestStore.RequestPendingCommand):
+// when the command already settled the row, the settled row is returned as it
+// is.
+func (s *Service) recordRevertWindowRequest(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, caller, commandID string, control revertWindowControl) (*storage.ApplyControlRequest, bool, error) {
+	req := &storage.ApplyControlRequest{
+		ApplyID:     apply.ID,
+		Operation:   control.operation,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: caller,
+	}
+	if commandID == "" {
+		recorded, alreadyPending, err := controlStore.RequestPending(ctx, req)
+		if err != nil {
+			return nil, false, fmt.Errorf("record %s control request for apply %s: %w", control.name, apply.ApplyIdentifier, err)
+		}
+		return recorded, alreadyPending, nil
+	}
+	metadata, err := storage.WithControlCommandID(nil, commandID)
+	if err != nil {
+		return nil, false, fmt.Errorf("record command %s on %s control request for apply %s: %w", commandID, control.name, apply.ApplyIdentifier, err)
+	}
+	req.Metadata = metadata
+	recorded, alreadyPending, err := controlStore.RequestPendingCommand(ctx, req)
+	if err != nil {
+		return nil, false, fmt.Errorf("record %s control request for command %s on apply %s: %w", control.name, commandID, apply.ApplyIdentifier, err)
+	}
+	return recorded, alreadyPending, nil
+}
+
+// settledRevertWindowResponse answers a re-send of a revert-window command that
+// already settled its request with that outcome. It records no control event
+// and wakes no driver, since the operator asked once and that request already
+// ran. A request that failed is answered as not accepted, so the re-send reads
+// as the failure it was rather than as a control that will run.
+func (s *Service) settledRevertWindowResponse(apply *storage.Apply, settled *storage.ApplyControlRequest, commandID string, control revertWindowControl) (*apitypes.ControlResponse, int) {
+	s.logger.Info(control.name+" command already settled; answering with its outcome instead of sending it again",
+		append(apply.LogAttrs(), "command_id", commandID, "request_status", settled.Status)...)
+	resp := &apitypes.ControlResponse{
+		Accepted: settled.Status != storage.ControlRequestFailed,
+		Status:   apitypes.ControlStatusAlreadyHandled,
+	}
+	if settled.Status == storage.ControlRequestFailed {
+		resp.ErrorMessage = settled.ErrorMessage
+	}
+	return resp, http.StatusAccepted
+}
+
 // immediateControlSkippedForMultiOperationApply reports whether the immediate
 // engine attempt of a revert-window control must be skipped because the apply
 // spans several operations. Each operation drives against its own deployment
@@ -3395,7 +3646,7 @@ func (s *Service) handleSkipRevert(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	resp, httpStatus, err := s.executeSkipRevertForApply(r.Context(), client, apply, ternApplyID, req.Caller)
+	resp, httpStatus, err := s.executeSkipRevertForApply(r.Context(), client, apply, ternApplyID, req.Caller, "")
 	if err != nil {
 		s.writeControlError(w, "skip-revert", apply, err)
 		return
@@ -3411,15 +3662,16 @@ func (s *Service) ExecuteSkipRevert(ctx context.Context, req apitypes.ControlReq
 	if err != nil {
 		return nil, err
 	}
-	resp, _, err := s.executeSkipRevertForApply(ctx, client, apply, ternApplyID, req.Caller)
+	resp, _, err := s.executeSkipRevertForApply(ctx, client, apply, ternApplyID, req.Caller, req.CommandID)
 	return resp, err
 }
 
 // executeSkipRevertForApply records durable skip-revert intent and attempts an
 // immediate skip. The returned HTTP status is meaningful only when err == nil;
 // error paths return a zero status and callers derive it from the error.
-func (s *Service) executeSkipRevertForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.ControlResponse, int, error) {
-	return s.executeRevertWindowControl(ctx, client, apply, ternApplyID, caller, skipRevertControl)
+// commandID is as executeRevertWindowControl describes.
+func (s *Service) executeSkipRevertForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, commandID string) (*apitypes.ControlResponse, int, error) {
+	return s.executeRevertWindowControl(ctx, client, apply, ternApplyID, caller, commandID, skipRevertControl)
 }
 
 // RollbackPlanRequest is the HTTP request body for POST /api/rollback/plan.
@@ -3473,4 +3725,26 @@ func (s *Service) handleRollbackPlan(w http.ResponseWriter, r *http.Request) {
 	resp.Environment = apply.Environment
 
 	s.writeJSON(w, http.StatusOK, resp)
+}
+
+// alreadyFinishedConflict refuses a stop or cancel of a schema change that
+// already finished, saying how it finished and that the command has nothing
+// left to act on.
+func alreadyFinishedConflict(applyState, operation string) error {
+	var finished string
+	switch {
+	case state.IsState(applyState, state.Apply.Completed):
+		finished = "already completed"
+	case state.IsState(applyState, state.Apply.Failed):
+		finished = "already failed"
+	case state.IsState(applyState, state.Apply.Cancelled):
+		finished = "was already cancelled"
+	case state.IsState(applyState, state.Apply.Reverted):
+		finished = "was already reverted"
+	case state.IsState(applyState, state.Apply.Stopped):
+		finished = "is already stopped"
+	default:
+		finished = "already finished as " + state.NormalizeState(applyState)
+	}
+	return controlConflictCodef(apitypes.ErrCodeAlreadyFinished, "schema change %s, so there is nothing to %s", finished, operation)
 }

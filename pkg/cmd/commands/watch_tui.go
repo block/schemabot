@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // WatchModel is the Bubbletea model for watching apply progress.
@@ -48,6 +49,9 @@ type WatchModel struct {
 	maxOperationsAtOnce int
 	// deferCutover is whether the apply waits for an operator at each cutover.
 	deferCutover bool
+	// rollback is whether the apply is a rollback of an earlier one, so a
+	// failure names the rollback and how to finish the undo.
+	rollback bool
 	// stoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	stoppedByFreeze *apitypes.FreezeStopRef
@@ -105,6 +109,7 @@ type progressMsg struct {
 	sharded      bool                      // one change fanned out across its keyspaces' shards
 	atOnce       int                       // how many of the apply's operations the server runs at once
 	deferCutover bool                      // the apply waits for an operator at each cutover
+	rollback     bool                      // the apply is a rollback of an earlier one
 	stoppedBy    *apitypes.FreezeStopRef   // the freeze that stopped the apply, nil when none did
 	left         []apitypes.LeftConstraint // constraints a cancelled schema change could not remove
 	errorMsg     string                    // Human-readable error message
@@ -239,6 +244,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sharded = msg.sharded
 		m.maxOperationsAtOnce = msg.atOnce
 		m.deferCutover = msg.deferCutover
+		m.rollback = msg.rollback
 		m.stoppedByFreeze = msg.stoppedBy
 		m.leftConstraints = msg.left
 		m.errorMsg = msg.errorMsg
@@ -294,7 +300,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.changeGateAnswer = lines
 			m.cutoverTriggered = false
 		} else if msg.err != nil {
-			m.errorMsg = msg.err.Error()
+			m.errorMsg = controlErrorText(msg.err)
 		}
 		// Continue polling - next tick will fetch updated state
 
@@ -302,7 +308,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if lines, ok := m.changeGateLines("start", msg.err); ok {
 			m.changeGateAnswer = lines
 		} else if msg.err != nil {
-			m.errorMsg = msg.err.Error()
+			m.errorMsg = controlErrorText(msg.err)
 		}
 		if msg.err != nil {
 			m.deployTriggered = false // Allow retry
@@ -311,7 +317,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case stopResultMsg:
 		if msg.err != nil {
-			m.errorMsg = msg.err.Error()
+			m.errorMsg = controlErrorText(msg.err)
 			m.stopTriggered = false       // Allow retry
 			m.skipRevertTriggered = false // Allow retry
 		} else if msg.message != "" {
@@ -329,6 +335,15 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+// controlErrorText is the error a refused start, cutover, stop, cancel or
+// skip-revert shows in the watch. The text is the server's, and the view prints
+// it inside one styled line, so its control runes are removed and its line
+// breaks collapsed: they would otherwise reach the terminal and redraw or
+// break the frame.
+func controlErrorText(err error) string {
+	return ui.TerminalSafeInline(err.Error())
 }
 
 // cuttingOver reports whether a cutover is underway or was requested from this
@@ -473,14 +488,16 @@ func printExitContext(applyID, deployRequestURL, environment string) {
 }
 
 // formatExitContext builds the exit context message with apply ID, deploy
-// request URL, and resume command. Returns empty string if no apply ID.
+// request URL, and resume command. Returns empty string if no apply ID. Both
+// values can come from a server response, so their control runes are removed.
 func formatExitContext(applyID, deployRequestURL, environment string) string {
 	if applyID == "" {
 		return ""
 	}
+	deployRequestURL = ui.TerminalSafeLine(deployRequestURL)
 	var b strings.Builder
 	b.WriteString("\n")
-	fmt.Fprintf(&b, "  Apply ID:  %s\n", applyID)
+	fmt.Fprintf(&b, "  Apply ID:  %s\n", ui.TerminalSafeLine(applyID))
 	if deployRequestURL != "" {
 		fmt.Fprintf(&b, "  Deploy Request:  %s\n", deployRequestURL)
 	}

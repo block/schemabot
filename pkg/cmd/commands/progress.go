@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -18,7 +19,7 @@ type ProgressCmd struct {
 }
 
 // Run executes the progress command.
-func (cmd *ProgressCmd) Run(g *Globals) error {
+func (cmd *ProgressCmd) Run(ctx context.Context, g *Globals) error {
 	if cmd.ApplyID == "" {
 		return fmt.Errorf("apply_id is required (use '%s' to find active applies)", cliname.Command("status", "-d", "<database>"))
 	}
@@ -29,9 +30,11 @@ func (cmd *ProgressCmd) Run(g *Globals) error {
 	}
 
 	// JSON is for a caller that reads the output, so it takes one snapshot.
-	// The watcher is interactive, and its keys can stop the apply or run its cutover.
+	// The watcher is interactive, and its keys can stop the apply or run its
+	// cutover. Without a terminal, as under an agent or in CI, the schema
+	// change is followed as log lines until it settles instead.
 	if cmd.Watch && !cmd.JSON {
-		return watchApplyProgressByApplyIDWithEnvironment(ep, cmd.ApplyID, cmd.Environment, true)
+		return followControlledApply(ctx, ep, cmd.ApplyID, cmd.Environment)
 	}
 
 	var result *apitypes.ProgressResponse

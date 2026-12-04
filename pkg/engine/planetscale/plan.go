@@ -158,7 +158,9 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		return nil, err
 	}
 
-	// Collect results in deterministic keyspace order, deduplicating lint violations.
+	// Collect results in deterministic keyspace order, deduplicating lint
+	// violations within each keyspace. A finding in one keyspace never stands
+	// for the same finding in another: each names the keyspace it was raised in.
 	var changes []engine.SchemaChange
 	var lintViolations []engine.LintViolation
 	seenLint := make(map[string]bool)
@@ -168,7 +170,8 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 			continue
 		}
 		for _, v := range r.violations {
-			key := v.Table + "\x00" + v.Message
+			v.Namespace = ks
+			key := v.Namespace + "\x00" + v.Table + "\x00" + v.Message
 			if !seenLint[key] {
 				seenLint[key] = true
 				lintViolations = append(lintViolations, v)
@@ -290,7 +293,7 @@ func (e *Engine) withholdIgnoredTables(ignored engine.IgnoredTables, req *engine
 			names[i] = ts.Name
 		}
 		if err := ignored.RefuseDeclared(ks, names); err != nil {
-			return nil, &engine.PlanRefusedError{Err: err}
+			return nil, err
 		}
 
 		live, ok := currentSchema[ks]
@@ -327,7 +330,7 @@ func (e *Engine) withholdIgnoredTables(ignored engine.IgnoredTables, req *engine
 // the same pair on every run.
 func parseDesiredSchemas(keyspace string, ns *schema.Namespace) ([]table.TableSchema, error) {
 	var schemas []table.TableSchema
-	var declared ddl.TableDeclarations
+	var declared engine.TableDeclarations
 	for _, filename := range slices.Sorted(maps.Keys(ns.Files)) {
 		content := ns.Files[filename]
 		if filename == "vschema.json" || !strings.HasSuffix(filename, ".sql") {
@@ -346,7 +349,7 @@ func parseDesiredSchemas(keyspace string, ns *schema.Namespace) ([]table.TableSc
 				return nil, &engine.PlanRefusedError{Err: fmt.Errorf("SQL usage error in keyspace %s/%s: %w", keyspace, filename, err)}
 			}
 			if err := declared.Declare(keyspace+"/"+filename, ct.TableName); err != nil {
-				return nil, &engine.PlanRefusedError{Err: err}
+				return nil, err
 			}
 			schemas = append(schemas, table.TableSchema{
 				Name:   ct.TableName,

@@ -781,7 +781,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		return nil, fmt.Errorf("plan database %s: %w", database, err)
 	}
 	if err := drops.RefuseIgnored(ignored); err != nil {
-		return nil, &engine.PlanRefusedError{Err: fmt.Errorf("plan database %s: %w", database, err)}
+		return nil, fmt.Errorf("plan database %s: %w", database, err)
 	}
 	current, err := e.fetchCurrentSchema(ctx, req.Credentials.DSN, database, ignored, drops)
 	if err != nil {
@@ -804,7 +804,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	// Declarations compare table names the way the target does, so a pair the
 	// target treats as one table is refused here with both files named,
 	// rather than by the differ, which sees table names only.
-	declared := ddl.TableDeclarations{LowerCaseTableNames: lowerCaseTableNames}
+	declared := engine.TableDeclarations{LowerCaseTableNames: lowerCaseTableNames}
 	declaredByNamespace := make(map[string][]string, len(req.SchemaFiles))
 	namespaceByTable := make(map[string]string)
 	liveName := liveTableNameResolver(currentSchema, lowerCaseTableNames)
@@ -817,7 +817,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 			}
 			for _, desired := range tables {
 				if err := declared.Declare(namespace+"/"+filename, desired.table); err != nil {
-					return nil, &engine.PlanRefusedError{Err: err}
+					return nil, err
 				}
 				// The diff names a live table the way it exists, so every
 				// lookup below keys the declaration by that spelling.
@@ -1053,10 +1053,10 @@ func exemptLiveTables(ignored engine.IgnoredTables, req *engine.PlanRequest, dat
 // request can plan.
 func refuseDeclaredTables(namespace string, declared []string, ignored engine.IgnoredTables, drops engine.DroppedTables, live *liveSchema) error {
 	if err := ignored.RefuseDeclared(namespace, declared); err != nil {
-		return &engine.PlanRefusedError{Err: err}
+		return err
 	}
 	if err := drops.RefuseDeclared(namespace, declared); err != nil {
-		return &engine.PlanRefusedError{Err: err}
+		return err
 	}
 	return refuseDeclaredSkippedTables(namespace, declared, live)
 }

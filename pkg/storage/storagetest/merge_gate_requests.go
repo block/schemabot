@@ -547,8 +547,9 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 
 	// A pod crashes between an apply's terminal write and the drive tail's
 	// recording. The applies table is the outbox: the sweep finds completed
-	// applies in the lookback window with no request, and only those —
-	// recorded, non-completed, and out-of-window applies stay out.
+	// applies in the lookback window and at or after the floor with no
+	// request, and only those — recorded, non-completed, out-of-window, and
+	// before-the-floor applies stay out.
 	t.Run("FindCompletedAppliesMissingRequest", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -575,7 +576,9 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		failedLock := CreateLockWithPR(t, store, "db_sweep_4", storage.DatabaseTypeMySQL, "org/repo", 84)
 		CreateApplyWithStateAndEnv(t, store, failedLock, "apply_sweep_failed", 0, state.Apply.Failed, "staging")
 
-		applies, err := store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, 10)
+		// A floor older than the lookback leaves the window to decide.
+		openFloor := time.Now().UTC().Add(-24 * time.Hour)
+		applies, err := store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, openFloor, 10)
 		require.NoError(t, err)
 		require.Len(t, applies, 1)
 		assert.Equal(t, missing.ApplyIdentifier, applies[0].ApplyIdentifier)
@@ -584,13 +587,30 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		// A batch returns the oldest completions first, so a backlog drains
 		// in order across sweep passes.
 		older := completeApply("apply_sweep_older", "db_sweep_5", 85, time.Now().UTC().Add(-10*time.Minute))
-		applies, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, 1)
+		applies, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, openFloor, 1)
 		require.NoError(t, err)
 		require.Len(t, applies, 1)
 		assert.Equal(t, older.ApplyIdentifier, applies[0].ApplyIdentifier)
 
-		_, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, 0)
+		// The floor is the time the merge gate first ran here: an apply that
+		// completed before it is left out even inside the lookback window,
+		// and one that completed exactly at it is kept.
+		floor := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+		applies, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, floor, 10)
+		require.NoError(t, err)
+		require.Len(t, applies, 1, "the apply that completed ten minutes ago predates the floor")
+		assert.Equal(t, missing.ApplyIdentifier, applies[0].ApplyIdentifier)
+		atFloor := completeApply("apply_sweep_at_floor", "db_sweep_6", 86, floor)
+		applies, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, floor, 10)
+		require.NoError(t, err)
+		require.Len(t, applies, 2)
+		assert.Equal(t, atFloor.ApplyIdentifier, applies[0].ApplyIdentifier, "an apply completed at the floor is backfilled")
+		assert.Equal(t, missing.ApplyIdentifier, applies[1].ApplyIdentifier)
+
+		_, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, openFloor, 0)
 		require.Error(t, err, "a batch size of zero is refused rather than read as unbounded")
+		_, err = store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, time.Time{}, 10)
+		require.Error(t, err, "a missing floor is refused rather than read as no floor")
 	})
 
 	// A driver is hard-killed on the request's final attempt, leaving it
@@ -740,7 +760,7 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 	})
 
 	t.Run("FindCompletedAppliesMissingRequest_DBError", func(t *testing.T) {
-		_, err := h.NewUnreachableStorage(t).MergeGateRequests().FindCompletedAppliesMissingRequest(t.Context(), time.Hour, 10)
+		_, err := h.NewUnreachableStorage(t).MergeGateRequests().FindCompletedAppliesMissingRequest(t.Context(), time.Hour, time.Now().Add(-time.Hour), 10)
 		require.Error(t, err)
 	})
 

@@ -38,11 +38,14 @@ func ValidateLocalConfig(cfg *api.ServerConfig) error {
 // LocalOptions controls the foreground host. Ready runs after storage and the
 // operator are initialized; its endpoint contains the actual allocated port.
 // RegisterConfig runs synchronously before Ready and before the operator starts.
+// IdleTimeout, when set, stops the host once it has served no request for that
+// long and holds no unsettled apply; zero keeps it running until canceled.
 type LocalOptions struct {
 	Address        string
 	Token          string
 	Ready          func(endpoint string) error
 	RegisterConfig func(localruntime.PrepareConfig)
+	IdleTimeout    time.Duration
 }
 
 // RunLocal hosts the normal API and operator on an authenticated loopback
@@ -118,8 +121,14 @@ func RunLocal(ctx context.Context, config api.ServerConfig, local LocalOptions, 
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("local startup canceled: %w", err)
 	}
+	handler := srv.Handler()
+	var gate *idleGate
+	if local.IdleTimeout > 0 {
+		gate = newIdleGate(time.Now)
+		handler = gate.wrap(handler)
+	}
 	server := &http.Server{
-		Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second,
+		Handler: handler, ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 	srv.Start(runtimeCtx)
@@ -139,11 +148,20 @@ func RunLocal(ctx context.Context, config api.ServerConfig, local LocalOptions, 
 			return fmt.Errorf("report local runtime readiness: %w", err)
 		}
 	}
+	var idle <-chan struct{}
+	if gate != nil {
+		idle = watchIdle(runtimeCtx, gate, func(ctx context.Context) (liveWork, error) { return readLiveWork(ctx, srv.svc) }, local.IdleTimeout, localIdleCheckInterval, o.logger)
+	}
 	select {
 	case <-ctx.Done():
 		o.logger.Info("local runtime shutting down")
 		// In-flight drives run until Close; new claims stop now, so the HTTP
 		// drain below cannot hand a freshly started engine straight to Close.
+		srv.svc.StopClaiming()
+		return nil
+	case <-idle:
+		// The gate refuses new requests, and no apply is unsettled, so there
+		// is nothing to claim; stop claiming anyway so none starts.
 		srv.svc.StopClaiming()
 		return nil
 	case err := <-serveErr:

@@ -45,7 +45,8 @@ const DefaultGitHubCheckName = "SchemaBot"
 var configIdentifierPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // ServerConfig holds the server-side SchemaBot configuration.
-// This is loaded from a YAML file specified by SCHEMABOT_CONFIG_FILE.
+// It is loaded from the YAML in SCHEMABOT_CONFIG, or from the file named by
+// SCHEMABOT_CONFIG_FILE.
 type ServerConfig struct {
 	// ChangeEvents asynchronously reports selected operation and apply lifecycle events.
 	ChangeEvents    []changeevents.Destination `yaml:"change_events,omitempty"`
@@ -1768,8 +1769,13 @@ type EnvironmentConfig struct {
 	// member has completed. "barrier" lets later members run their copy phase
 	// once earlier members reach the cutover barrier, while cutover itself
 	// stays ordered. "parallel" starts every member's copy without waiting on
-	// earlier members, up to the server's max_drivers_per_apply at once, and
-	// still cuts over one member at a time in order. Left unset, an environment
+	// earlier members, up to the server's max_drivers_per_apply at once. Under
+	// "barrier" and "parallel", deployments cut over strictly in order, each
+	// once every earlier deployment has completed. The targets of one
+	// deployment each become eligible to cut over as soon as their own copy is
+	// ready, bounded by the server's max_drivers_per_apply. An earlier target
+	// holds a later one only while it has failed, is retrying, or was stopped,
+	// cancelled or reverted. Left unset, an environment
 	// whose every member comes from a Targets list uses "parallel", and any
 	// other, including a Deployments map that mixes Targets lists with single
 	// targets, uses "rolling". Only meaningful alongside a Deployments map or a
@@ -2591,15 +2597,41 @@ func validateTargetNamespaces(what string, namespaces []string) error {
 
 var defaultEnvironmentOrder = []string{"staging", "production"}
 
-// LoadServerConfig loads the server configuration from the file specified
-// by the SCHEMABOT_CONFIG_FILE environment variable.
-func LoadServerConfig() (*ServerConfig, error) {
-	path := os.Getenv("SCHEMABOT_CONFIG_FILE")
-	if path == "" {
-		return nil, fmt.Errorf("SCHEMABOT_CONFIG_FILE environment variable not set")
-	}
+// Environment variables that hand the server its configuration.
+const (
+	// ConfigEnvVar holds the configuration YAML itself, for platforms that
+	// can set environment variables but cannot mount a file.
+	ConfigEnvVar = "SCHEMABOT_CONFIG"
+	// ConfigFileEnvVar holds the path of a configuration file.
+	ConfigFileEnvVar = "SCHEMABOT_CONFIG_FILE"
+)
 
-	return LoadServerConfigFromFile(path)
+// LoadServerConfig loads the server configuration from SCHEMABOT_CONFIG, which
+// holds the YAML itself, or from the file named by SCHEMABOT_CONFIG_FILE.
+// Exactly one must be set: with both, which one is in force would be a guess.
+func LoadServerConfig() (*ServerConfig, error) {
+	inline, inlineSet := os.LookupEnv(ConfigEnvVar)
+	path := os.Getenv(ConfigFileEnvVar)
+	switch {
+	case inlineSet && path != "":
+		return nil, fmt.Errorf("both %s and %s are set; set only one", ConfigEnvVar, ConfigFileEnvVar)
+	case inlineSet:
+		if strings.TrimSpace(inline) == "" {
+			return nil, fmt.Errorf("%s is set but empty", ConfigEnvVar)
+		}
+		config, err := ParseServerConfig([]byte(inline))
+		if err != nil {
+			// The inline config is a secret as a whole, so its error leaves out
+			// every value it quotes.
+			message := "config from " + ConfigEnvVar + ": " + redactConfigValues(err.Error(), []byte(inline))
+			return nil, &configError{message: message, err: err}
+		}
+		return config, nil
+	case path != "":
+		return LoadServerConfigFromFile(path)
+	default:
+		return nil, fmt.Errorf("no server config: set %s to a config file path, or %s to the config YAML", ConfigFileEnvVar, ConfigEnvVar)
+	}
 }
 
 // LoadServerConfigFromFile loads the server configuration from the specified file path.
@@ -2622,7 +2654,7 @@ func ParseServerConfig(data []byte) (*ServerConfig, error) {
 		if key, ok := removedSpiritKey(data); ok {
 			return nil, fmt.Errorf("invalid config: spirit.%s was removed: Spirit now chooses this itself; delete the key from the spirit block: %w", key, err)
 		}
-		return nil, fmt.Errorf("parse config file: %w", err)
+		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
 	var extra any
@@ -3065,8 +3097,8 @@ func validateIdentifiers(field string, values []string) error {
 // When Type is empty or "none" (the default), authentication is disabled and
 // all requests are allowed — unchanged from deployments without this config.
 type AuthConfig struct {
-	// Type selects the authenticator: "none" (or "", the default), "oidc", or
-	// "forward_auth".
+	// Type selects the authenticator: "none" (or "", the default), "oidc",
+	// "forward_auth", or "token".
 	Type string `yaml:"type"`
 
 	// Issuer is the OIDC provider's issuer URL. Required when Type is "oidc".
@@ -3085,6 +3117,39 @@ type AuthConfig struct {
 	// SchemaBot runs behind an authenticating reverse proxy that forwards the
 	// verified identity as HTTP headers.
 	ForwardAuth ForwardAuthSettings `yaml:"forward_auth,omitempty"`
+
+	// Tokens lists the named bearer tokens the "token" authenticator accepts.
+	// Required, with at least one entry, when Type is "token".
+	Tokens []APITokenConfig `yaml:"tokens,omitempty"`
+}
+
+// APITokenConfig is one named API token. Callers present the token as
+// "Authorization: Bearer <token>" and act as "token:<name>", so removing an
+// entry revokes exactly that holder.
+type APITokenConfig struct {
+	// Name identifies the token in logs and audit records. Never the value.
+	Name string `yaml:"name"`
+
+	// Token is a secret reference to the token's value: "env:VAR",
+	// "file:/path", "secretsmanager:name#key", or a literal.
+	Token string `yaml:"token"`
+
+	// Access is "read" (the default) or "write". A read token is refused
+	// planning, applies and every other write, so a write grant is always
+	// stated explicitly.
+	Access string `yaml:"access,omitempty"`
+}
+
+// API token access levels.
+const (
+	APITokenAccessRead  = "read"
+	APITokenAccessWrite = "write"
+)
+
+// ReadOnly reports whether the token is limited to reads: every token except
+// one configured with write access.
+func (t APITokenConfig) ReadOnly() bool {
+	return t.Access != APITokenAccessWrite
 }
 
 // ForwardAuthSettings configures the forward-auth authenticator. The proxy's
@@ -3168,6 +3233,11 @@ func (a *AuthConfig) Enabled() bool {
 // Validate checks the auth configuration. Unknown types are rejected so a
 // typo fails closed at startup rather than silently disabling auth.
 func (a *AuthConfig) Validate() error {
+	// Tokens under another type would be ignored, leaving the API to that
+	// type's rules, which for "none" means open to every caller.
+	if len(a.Tokens) > 0 && a.Type != "token" {
+		return fmt.Errorf("auth.tokens is set but auth.type is %q; set auth.type: token to use the tokens, or remove them", a.Type)
+	}
 	switch a.Type {
 	case "", "none":
 		return nil
@@ -3184,9 +3254,43 @@ func (a *AuthConfig) Validate() error {
 		return nil
 	case "forward_auth":
 		return a.ForwardAuth.validate()
+	case "token":
+		return validateAPITokens(a.Tokens)
 	default:
-		return fmt.Errorf("unknown auth type %q (supported: none, oidc, forward_auth)", a.Type)
+		return fmt.Errorf("unknown auth type %q (supported: none, oidc, forward_auth, token)", a.Type)
 	}
+}
+
+// validateAPITokens checks the token list's shape at startup. The values are
+// secret references resolved later, so their length and uniqueness are
+// checked once resolved, by the authenticator.
+func validateAPITokens(tokens []APITokenConfig) error {
+	if len(tokens) == 0 {
+		return fmt.Errorf("auth type token requires at least one entry in tokens")
+	}
+	names := make(map[string]bool, len(tokens))
+	for i, token := range tokens {
+		name := strings.TrimSpace(token.Name)
+		if name == "" {
+			return fmt.Errorf("tokens[%d] needs a name", i)
+		}
+		if name != token.Name {
+			return fmt.Errorf("token name %q must not have leading or trailing whitespace", token.Name)
+		}
+		if names[name] {
+			return fmt.Errorf("token name %q is used more than once", name)
+		}
+		names[name] = true
+		if strings.TrimSpace(token.Token) == "" {
+			return fmt.Errorf("token %q needs a token value or secret reference", name)
+		}
+		switch token.Access {
+		case "", APITokenAccessWrite, APITokenAccessRead:
+		default:
+			return fmt.Errorf("token %q has access %q (supported: read, write)", name, token.Access)
+		}
+	}
+	return nil
 }
 
 // validate checks the forward-auth settings so a misconfigured trust anchor
@@ -3674,9 +3778,11 @@ func (c *ServerConfig) DatabaseEnvironment(database, environment string) *Enviro
 // An explicit cutover_policy always wins. Left unset, an environment whose
 // every member comes from a targets list (routesOnlyThroughTargetsLists)
 // defaults to CutoverPolicyParallel: those targets each hold their own schema,
-// so their copies run side by side while cutover stays one target at a time
-// in list order. Every other environment, and an unconfigured one, defaults to
-// CutoverPolicyRolling, the fully serial rollout.
+// so their copies run side by side and each target becomes eligible to cut over
+// as soon as its own copy is ready, bounded by the server's max_drivers_per_apply.
+// An earlier target holds a later one's cutover only while it has failed, is
+// retrying, or was stopped, cancelled or reverted. Every other environment, and
+// an unconfigured one, defaults to CutoverPolicyRolling, the fully serial rollout.
 func (c *ServerConfig) CutoverPolicyFor(database, environment string) string {
 	env := c.DatabaseEnvironment(database, environment)
 	if env == nil {
