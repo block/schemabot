@@ -1145,7 +1145,7 @@ var createIndexClauses = []string{" INCLUDE ", " NULLS ", " WITH ", " TABLESPACE
 func formatCreateIndex(ddl string) string {
 	var lines []string
 	start, depth := 0, 0
-	sawOn := false
+	sawOn, keyClosed := false, false
 	for i := 0; i < len(ddl); i++ {
 		c := ddl[i]
 		if isQuote(c) {
@@ -1162,6 +1162,9 @@ func formatCreateIndex(ddl string) string {
 			continue
 		case ')':
 			depth--
+			// The clauses after the key column list only begin once it
+			// closes, so a table named like one of them stays on the ON line.
+			keyClosed = keyClosed || (sawOn && depth == 0)
 			continue
 		}
 		if depth != 0 || c != ' ' {
@@ -1172,7 +1175,7 @@ func formatCreateIndex(ddl string) string {
 		if !sawOn {
 			breaks = hasKeywordPrefix(rest, " ON ")
 			sawOn = breaks
-		} else {
+		} else if keyClosed {
 			for _, clause := range createIndexClauses {
 				if hasKeywordPrefix(rest, clause) {
 					breaks = true
