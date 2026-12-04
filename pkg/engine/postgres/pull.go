@@ -54,7 +54,9 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		return nil, fmt.Errorf("pull PostgreSQL schema: request is required")
 	}
 	if req.GetCatalogDetail() != ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_BASIC {
-		return nil, fmt.Errorf("pull PostgreSQL database %q: catalog detail %q is unsupported; use basic", e.pullDatabase, req.GetCatalogDetail())
+		return nil, &engine.PlanRefusedError{Err: engine.OperatorErrorf(
+			fmt.Errorf("pull PostgreSQL database %q: catalog detail %q is unsupported", e.pullDatabase, req.GetCatalogDetail()),
+			"PostgreSQL pulls support only basic catalog detail. Pull again with basic catalog detail, which is the default")}
 	}
 	if e.pullCredentials == nil || e.pullCredentials.DSN == "" {
 		return nil, fmt.Errorf("pull PostgreSQL database %q: DSN credentials are required", e.pullDatabase)
@@ -146,9 +148,44 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		response.TableCount += int32(len(pulled.Tables))
 	}
 	if err := errors.Join(renderErrors...); err != nil {
-		return nil, fmt.Errorf("pull PostgreSQL database %q refused incomplete baseline: %w", e.pullDatabase, err)
+		return nil, incompleteBaselineError(fmt.Errorf("pull PostgreSQL database %q refused incomplete baseline: %w", e.pullDatabase, err), renderErrors)
 	}
 	return response, nil
+}
+
+// incompleteBaselineListed is how many refused tables an incomplete-baseline
+// refusal names before it counts the rest.
+const incompleteBaselineListed = 10
+
+// incompleteBaselineError answers a pull that would leave tables out of the
+// baseline it returns. When every left-out table is one a schema file cannot
+// describe, every retry meets the same tables, so it is a refusal: it names
+// each table with its reason and the request field that returns the rest. Any
+// other error is the engine's own failure and stays one.
+func incompleteBaselineError(err error, refusals []error) error {
+	tables := make([]string, 0, len(refusals))
+	for _, refused := range refusals {
+		var refusal *tableRefusal
+		if !errors.As(refused, &refusal) {
+			return err
+		}
+		tables = append(tables, fmt.Sprintf("%s.%s (%s)", refusal.namespace, refusal.table, refusal.reason))
+	}
+	slices.Sort(tables)
+	listed := tables
+	more := ""
+	if len(tables) > incompleteBaselineListed {
+		listed = tables[:incompleteBaselineListed]
+		more = fmt.Sprintf(", and %d more", len(tables)-incompleteBaselineListed)
+	}
+	subject := "1 table"
+	if len(tables) != 1 {
+		subject = fmt.Sprintf("%d tables", len(tables))
+	}
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(err,
+		"%s cannot be described by a schema file, so the pull returns nothing rather than part of the database: %s%s. "+
+			"Pull again with skip_unrepresentable_tables to get every other table, with these listed in skipped_tables",
+		subject, strings.Join(listed, "; "), more)}
 }
 
 // baselinePolicy says which live tables a rendered baseline must carry and
@@ -522,14 +559,16 @@ func renderPostgresTable(ctx context.Context, pool *pgxpool.Pool, namespace, tab
 func pullNamespaces(ctx context.Context, pool *pgxpool.Pool, requested string) ([]string, error) {
 	if requested != "" {
 		if schema.IsReservedPullNamespaceForDialect(schema.DialectPostgres, requested) {
-			return nil, fmt.Errorf("schema %q is reserved and cannot be pulled", requested)
+			cause := fmt.Errorf("schema %q is reserved and cannot be pulled", requested)
+			return nil, &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+				"%s. Pull a schema of your own, or pull without a namespace to get every schema", cause)}
 		}
 		var exists bool
 		if err := pool.QueryRow(ctx, postgresSchemaExists, requested).Scan(&exists); err != nil {
 			return nil, fmt.Errorf("check PostgreSQL schema %q exists: %w", requested, err)
 		}
 		if !exists {
-			return nil, fmt.Errorf("schema %q does not exist", requested)
+			return nil, unpullableNamespaceError(ctx, pool, fmt.Errorf("schema %q does not exist", requested))
 		}
 		return []string{requested}, nil
 	}
@@ -552,6 +591,35 @@ func pullNamespaces(ctx context.Context, pool *pgxpool.Pool, requested string) (
 		return nil, fmt.Errorf("iterate PostgreSQL schemas: %w", err)
 	}
 	return namespaces, nil
+}
+
+// unpullableNamespaceListed is how many schemas a refusal of a requested
+// namespace names before it counts the rest.
+const unpullableNamespaceListed = 10
+
+// unpullableNamespaceError refuses a requested namespace that does not exist
+// and names the schemas the pull can read, so the caller picks one rather than
+// retrying a name that is refused every time.
+func unpullableNamespaceError(ctx context.Context, pool *pgxpool.Pool, cause error) error {
+	available, err := pullNamespaces(ctx, pool, "")
+	if err != nil {
+		slog.Warn("PostgreSQL pull could not list the schemas it can pull; the refusal of the requested namespace will not name them",
+			"refusal", cause, "error", err)
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+			"%s. Pull again without a namespace to get every schema", cause)}
+	}
+	if len(available) == 0 {
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+			"%s, and the database has no schema SchemaBot can pull", cause)}
+	}
+	listed := available
+	more := ""
+	if len(available) > unpullableNamespaceListed {
+		listed = available[:unpullableNamespaceListed]
+		more = fmt.Sprintf(", and %d more", len(available)-unpullableNamespaceListed)
+	}
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+		"%s. Pull one of %s%s, or pull without a namespace to get every schema", cause, strings.Join(listed, ", "), more)}
 }
 
 // inheritsFromAParent reports whether the table is a child of classic table
