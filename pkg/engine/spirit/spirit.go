@@ -1569,6 +1569,11 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, dsn, database string, i
 		return nil, fmt.Errorf("open target database: %w", err)
 	}
 	defer utils.CloseAndLog(db)
+	// The loader overlaps its table reads up to SchemaLoadConcurrency. The pool
+	// lives for this one load, so it is capped there and keeps its connections
+	// open between reads rather than redialling a distant target for each one.
+	db.SetMaxOpenConns(table.SchemaLoadConcurrency)
+	db.SetMaxIdleConns(table.SchemaLoadConcurrency)
 
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.

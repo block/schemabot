@@ -56,6 +56,10 @@ type controlTestStub struct {
 	databaseType string
 	// tables are the tables the progress lookup reports.
 	tables []*apitypes.TableProgressResponse
+	// metadata and operations are the metadata and operations the progress
+	// lookup reports.
+	metadata   map[string]string
+	operations []*apitypes.ProgressOperationResponse
 }
 
 // controlTestServer serves a schema change in the given state and answers the
@@ -113,6 +117,8 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 				ApplyID:         controlTestApplyID,
 				ControlRequests: controlRequests,
 				Tables:          stub.tables,
+				Metadata:        stub.metadata,
+				Operations:      stub.operations,
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == stub.controlPath:
 			var req apitypes.ControlRequest
@@ -498,6 +504,127 @@ func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
 		"The schema change keeps running and finishes on its own.\n\n"+
 		"To watch it finish:\n"+
 		"  schemabot progress "+controlTestApplyID+" -e staging\n", out)
+}
+
+// While the engine reports that the running step cannot be interrupted, a
+// cancel would only be declined, so the CLI says so instead of asking for
+// "yes", sends nothing, and exits non-zero. An auto-approved cancel is still
+// sent, since the engine decides when it arrives, and a rollout with several
+// operations running is still asked about, since one operation's decline
+// does not mean the cancel cannot end another. A step that has not started
+// also keeps the question, since the declined cancel stays pending and ends
+// the schema change before that step starts.
+func TestCancelCmdRefusesBeforeAskingWhenTheRunningStepCannotBeCancelled(t *testing.T) {
+	const reason = "a running constraint validation cannot be cancelled: it ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish"
+	declining := map[string]string{apitypes.CancelDeclineMetadataKey: reason}
+
+	t.Run("refused before the prompt", func(t *testing.T) {
+		server, requests := serveControlTestStub(t, controlTestStub{
+			applyState: state.Apply.Running, controlPath: "/api/cancel",
+			controlBody: apitypes.CancelResponse{Accepted: true}, metadata: declining,
+			tables: []*apitypes.TableProgressResponse{
+				{TableName: "orders", Status: state.Task.Completed},
+				{TableName: "invoices", Status: state.Task.Running},
+			},
+		})
+		cmd := CancelCmd{ControlFlags: controlTestFlags()}
+		out, err := runControlCmd(server.URL, cmd.Run)
+		require.ErrorIs(t, err, ErrSilent, "the output already says the cancel cannot act")
+		assert.Equal(t, 1, ExitCodeFor(err), "the schema change keeps running, so the command fails")
+		assert.Empty(t, *requests, "a cancel the running step would decline is not sent")
+		assert.Equal(t, "⛔ Cancel not sent\n\n"+
+			"Database:    orders\n"+
+			"Environment: staging\n\n"+
+			reason+"\n"+
+			"Nothing was sent. The schema change keeps running and finishes on its own.\n\n"+
+			"To send the cancel anyway, if the step has moved on since the last progress update:\n"+
+			"  schemabot cancel "+controlTestApplyID+" -e staging -y\n\n"+
+			"To watch it finish:\n"+
+			"  schemabot progress "+controlTestApplyID+" -e staging\n", out)
+	})
+
+	t.Run("a rollout with one operation still running is refused", func(t *testing.T) {
+		server, requests := serveControlTestStub(t, controlTestStub{
+			applyState: state.Apply.Running, controlPath: "/api/cancel",
+			controlBody: apitypes.CancelResponse{Accepted: true}, metadata: declining,
+			operations: []*apitypes.ProgressOperationResponse{
+				{Deployment: "us-east", State: state.Apply.Completed},
+				{Deployment: "us-west", State: state.Apply.Running},
+			},
+		})
+		cmd := CancelCmd{ControlFlags: controlTestFlags()}
+		out, err := runControlCmd(server.URL, cmd.Run)
+		assert.Equal(t, 1, ExitCodeFor(err))
+		assert.Empty(t, *requests, "the one running operation would decline the cancel")
+		assert.Contains(t, out, "⛔ Cancel not sent")
+		assert.NotContains(t, out, "Only 'yes' will be accepted")
+	})
+
+	t.Run("a table status the CLI does not recognize is still asked about", func(t *testing.T) {
+		server, requests := serveControlTestStub(t, controlTestStub{
+			applyState: state.Apply.Running, controlPath: "/api/cancel",
+			controlBody: apitypes.CancelResponse{Accepted: true}, metadata: declining,
+			tables: []*apitypes.TableProgressResponse{
+				{TableName: "orders", Status: state.Task.Running},
+				{TableName: "invoices", Status: "rebalancing"},
+			},
+		})
+		answerPrompt(t, "no")
+		cmd := CancelCmd{ControlFlags: controlTestFlags()}
+		out, err := runControlCmd(server.URL, cmd.Run)
+		assert.Equal(t, 1, ExitCodeFor(err))
+		assert.Contains(t, out, "This cannot be resumed. Only 'yes' will be accepted: ")
+		assert.NotContains(t, out, "Cancel not sent")
+		assert.Empty(t, *requests, "the operator answered no")
+	})
+
+	t.Run("auto-approved is still sent", func(t *testing.T) {
+		server, requests := serveControlTestStub(t, controlTestStub{
+			applyState: state.Apply.Running, controlPath: "/api/cancel",
+			controlBody: apitypes.CancelResponse{Accepted: true}, metadata: declining,
+			controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+				{Operation: "cancel", Status: "failed", ErrorMessage: reason},
+			},
+		})
+		cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: time.Second, settlePollInterval: 10 * time.Millisecond}
+		_, err := runControlCmd(server.URL, cmd.Run)
+		assert.Equal(t, 1, ExitCodeFor(err), "the engine still declines the cancel")
+		assertSentOnce(t, *requests)
+	})
+
+	t.Run("a step that has not started is still asked about", func(t *testing.T) {
+		server, requests := serveControlTestStub(t, controlTestStub{
+			applyState: state.Apply.Running, controlPath: "/api/cancel",
+			controlBody: apitypes.CancelResponse{Accepted: true}, metadata: declining,
+			tables: []*apitypes.TableProgressResponse{
+				{TableName: "orders", Status: state.Task.Running},
+				{TableName: "invoices", Status: state.Task.Pending},
+			},
+		})
+		answerPrompt(t, "no")
+		cmd := CancelCmd{ControlFlags: controlTestFlags()}
+		out, err := runControlCmd(server.URL, cmd.Run)
+		assert.Equal(t, 1, ExitCodeFor(err))
+		assert.Contains(t, out, "This cannot be resumed. Only 'yes' will be accepted: ")
+		assert.Empty(t, *requests, "the operator answered no")
+	})
+
+	t.Run("a rollout with several operations running is still asked about", func(t *testing.T) {
+		server, requests := serveControlTestStub(t, controlTestStub{
+			applyState: state.Apply.Running, controlPath: "/api/cancel",
+			controlBody: apitypes.CancelResponse{Accepted: true}, metadata: declining,
+			operations: []*apitypes.ProgressOperationResponse{
+				{Deployment: "us-east", State: state.Apply.Running},
+				{Deployment: "us-west", State: state.Apply.Running},
+			},
+		})
+		answerPrompt(t, "no")
+		cmd := CancelCmd{ControlFlags: controlTestFlags()}
+		out, err := runControlCmd(server.URL, cmd.Run)
+		assert.Equal(t, 1, ExitCodeFor(err))
+		assert.Contains(t, out, "This cannot be resumed. Only 'yes' will be accepted: ")
+		assert.Empty(t, *requests, "the operator answered no")
+	})
 }
 
 // A cancel that failed before this one was sent is not this cancel's answer.

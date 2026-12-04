@@ -863,6 +863,81 @@ func TestLocalClient_PullSchemaDiscoversNonReservedNamespaces(t *testing.T) {
 	assert.NotContains(t, resp.Namespaces, "schemabot")
 }
 
+// A namespace read sent a connection limit holds no more than that many
+// connections to the target. The pull runs as an account the server allows
+// only that many sessions, so a read that opened one more would be refused by
+// the server and fail the pull, however its table reads happened to overlap.
+func TestLocalClient_PullSchemaHoldsItsConnectionLimit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	const (
+		limit      = 2
+		tableCount = 24
+		namespace  = "pull_conn_limit"
+	)
+	_, dsn := setupMySQLContainer(t)
+	db, err := sql.Open("block-mysql", dsn)
+	require.NoError(t, err, "open database")
+	defer utils.CloseAndLog(db)
+
+	stmts := []string{
+		"DROP DATABASE IF EXISTS `" + namespace + "`",
+		"CREATE DATABASE `" + namespace + "`",
+		"DROP USER IF EXISTS 'pull_limited'@'%'",
+		fmt.Sprintf("CREATE USER 'pull_limited'@'%%' IDENTIFIED BY 'pull-limited-test' WITH MAX_USER_CONNECTIONS %d", limit),
+		"GRANT SELECT ON `" + namespace + "`.* TO 'pull_limited'@'%'",
+	}
+	for i := range tableCount {
+		stmts = append(stmts, fmt.Sprintf("CREATE TABLE `%s`.`limit_%02d` (`id` bigint unsigned NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", namespace, i))
+	}
+	for _, stmt := range stmts {
+		_, err = db.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, "prepare connection limit fixture: %s", stmt)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+		defer cancel()
+		cleanupDB, cleanupErr := sql.Open("block-mysql", dsn)
+		require.NoError(t, cleanupErr, "open database for connection limit cleanup")
+		defer utils.CloseAndLog(cleanupDB)
+		for _, stmt := range []string{"DROP DATABASE IF EXISTS `" + namespace + "`", "DROP USER IF EXISTS 'pull_limited'@'%'"} {
+			_, cleanupErr = cleanupDB.ExecContext(cleanupCtx, stmt)
+			assert.NoError(t, cleanupErr, "cleanup connection limit fixture: %s", stmt)
+		}
+	})
+
+	cfg, err := drivermysql.ParseDSN(dsn)
+	require.NoError(t, err)
+	cfg.User = "pull_limited"
+	cfg.Passwd = "pull-limited-test"
+	cfg.DBName = namespace
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	client, err := NewLocalClient(LocalConfig{
+		Database:  "limitdb",
+		Type:      storage.DatabaseTypeMySQL,
+		TargetDSN: cfg.FormatDSN(),
+	}, nil, logger)
+	require.NoError(t, err, "create client")
+	defer utils.CloseAndLog(client)
+
+	resp, err := client.PullSchema(t.Context(), &ternv1.PullSchemaRequest{
+		Database:       "limitdb",
+		Type:           storage.DatabaseTypeMySQL,
+		Environment:    localClientTestEnvironment,
+		Namespace:      namespace,
+		MaxConnections: limit,
+	})
+
+	require.NoError(t, err, "a pull inside its connection limit is never refused a session")
+	require.Contains(t, resp.Namespaces, namespace)
+	assert.Len(t, resp.Namespaces[namespace].Tables, tableCount)
+	assert.Contains(t, resp.Namespaces[namespace].Tables, "limit_00")
+	assert.Contains(t, resp.Namespaces[namespace].Tables, fmt.Sprintf("limit_%02d", tableCount-1))
+}
+
 func dsnWithoutDatabase(t *testing.T, dsn string) string {
 	t.Helper()
 	cfg, err := drivermysql.ParseDSN(dsn)
