@@ -13,7 +13,7 @@ import (
 )
 
 // hookConfigClient is a Client whose App-JWT requests reach a fake of GitHub's
-// App webhook config, which starts out pointing at url.
+// App webhook config, which points at url.
 func hookConfigClient(t *testing.T, url string) (*Client, *[]string) {
 	t.Helper()
 	var calls []string
@@ -26,15 +26,6 @@ func hookConfigClient(t *testing.T, url string) (*Client, *[]string) {
 			if req.URL.Path != "/app/hook/config" || !strings.HasPrefix(req.Header.Get("Authorization"), "Bearer ") {
 				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}, Request: req}, nil
 			}
-			if req.Method == http.MethodPatch {
-				var body struct {
-					URL string `json:"url"`
-				}
-				data, err := io.ReadAll(req.Body)
-				require.NoError(t, err)
-				require.NoError(t, json.Unmarshal(data, &body))
-				url = body.URL
-			}
 			data, err := json.Marshal(map[string]string{"url": url, "content_type": "json"})
 			require.NoError(t, err)
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(data))), Header: http.Header{"Content-Type": {"application/json"}}, Request: req}, nil
@@ -43,16 +34,11 @@ func hookConfigClient(t *testing.T, url string) (*Client, *[]string) {
 	return client, &calls
 }
 
-// A server reads where its App sends webhooks, then points it at itself.
-func TestWebhookURLReadsAndSetsTheApp(t *testing.T) {
-	client, calls := hookConfigClient(t, "https://old.trycloudflare.com/webhook")
+// A server reads where its App sends webhooks, signed as the App.
+func TestWebhookURLReadsTheApp(t *testing.T) {
+	client, calls := hookConfigClient(t, "https://webhook-url-not-set.invalid/webhook")
 	url, err := client.WebhookURL(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, "https://old.trycloudflare.com/webhook", url)
-
-	require.NoError(t, client.SetWebhookURL(t.Context(), "https://new.trycloudflare.com/webhook"))
-	url, err = client.WebhookURL(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, "https://new.trycloudflare.com/webhook", url)
-	assert.Equal(t, []string{"GET /app/hook/config", "PATCH /app/hook/config", "GET /app/hook/config"}, *calls)
+	assert.Equal(t, "https://webhook-url-not-set.invalid/webhook", url)
+	assert.Equal(t, []string{"GET /app/hook/config"}, *calls)
 }
