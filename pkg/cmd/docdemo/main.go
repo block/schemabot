@@ -341,7 +341,7 @@ func freezeDemo() Demo {
 		{4, "", "The freeze refuses it; nothing starts", confirm + "yes\n" + refused},
 		{4, `schemabot unfreeze freeze-abc --reason "Holidays are over"`, "The holidays are over: lift the freeze", lifted},
 	}
-	return Demo{Name: "cli-freeze", Title: "Freeze production for a code freeze or an incident", Height: 740, Bar: "shop · production", Frames: frames}
+	return Demo{Name: "cli-freeze", Title: "Freeze production for a code freeze or an incident", Height: 820, Bar: "shop · production", Frames: frames}
 }
 
 // followLogView uses the actual logs command, API client, and colored formatter.
@@ -996,7 +996,7 @@ func main() {
 	}
 	plan := renderPlan(false)
 	confirm := renderPlan(true) + t.ApplyPrompt
-	demos := []Demo{{Name: "cli-plan-apply", Title: "Review the plan. Follow the change.", Frames: []Frame{
+	demos := []Demo{{Name: "cli-plan-apply", Title: "Review the plan. Follow the change.", Height: 740, Frames: []Frame{
 		{4, "schemabot plan -s ./schema -e staging", "See the DDL before running it", plan},
 		{2, "schemabot apply -s ./schema -e staging", "Review the plan and type yes to confirm", confirm + "▌"},
 		{0.3, "", "", confirm + "y▌"},
