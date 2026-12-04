@@ -1098,5 +1098,5 @@ func TestStartCmdFollowsAsLogLinesWithoutATerminal(t *testing.T) {
 	assertSentOnce(t, *requests)
 	assert.Empty(t, *watches, "the interactive watcher needs a terminal")
 	assert.Contains(t, out, "Apply started apply_id="+controlTestApplyID+"\n")
-	assert.Contains(t, out, `Apply completed duration="< 1s" tables="0/0 succeeded"`)
+	assert.Contains(t, out, `Apply completed tables="0/0 succeeded"`, "an apply already finished at the first poll recorded no times, so no duration is measured")
 }

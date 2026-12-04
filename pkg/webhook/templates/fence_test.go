@@ -300,11 +300,13 @@ func TestDDLBlocksContainHostileIdentifier(t *testing.T) {
 
 	t.Run("apply summary", func(t *testing.T) {
 		var out strings.Builder
-		writeSummaryTableEntry(&out, schema.DialectPostgres, TableProgressData{
+		row := TableProgressData{
 			TableName: "x\n```\n# injected",
 			Status:    state.Task.Completed,
 			DDL:       hostileDDL,
-		}, false, false, newDDLBlockBudget(1, commentBodyLimit))
+		}
+		out.WriteString(summaryTableHeading(row, false, false))
+		writeSummaryTableDDL(&out, schema.DialectPostgres, row, newDDLBlockBudget(1, commentBodyLimit))
 
 		assert.Equal(t, "**```` x ``` # injected ````**\n"+expectedBlock+"\n", out.String())
 	})

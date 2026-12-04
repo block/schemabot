@@ -1031,7 +1031,12 @@ without choosing another dialect.
 
 While an apply runs, `GET /api/progress/apply/{apply_id}` is the live view.
 `schemabot progress <apply_id> --json` prints one snapshot of the same
-document and never opens the interactive watcher.
+document and never opens the interactive watcher. On PostgreSQL, a step that
+creates an enum type with the tables that use it runs as one transaction, and
+the API reports it as one entry on the step's table. The CLI's JSON splits it
+into one entry per statement, as the terminal view does: the type, each
+table, and each index. Every entry carries the step's `task_id`, `status` and
+times, and only the entry on the step's own table carries its progress.
 Table entries identify the DDL and task state. Available metrics depend on the
 engine and execution phase: copying can report rows and percent complete;
 `eta_seconds` is an estimate and may be omitted. Do not interpret an absent ETA

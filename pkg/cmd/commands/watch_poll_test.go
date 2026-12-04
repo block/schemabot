@@ -141,7 +141,7 @@ func TestLogEmitter_EmitApplySummaryCountsCancelledAndReverted(t *testing.T) {
 	}
 
 	plain := stripANSI(captureOutput(t, func() {
-		e.emitApplySummary(state.Apply.Cancelled, tableStates, time.Now(), "")
+		e.emitApplySummary(state.Apply.Cancelled, tableStates, time.Now(), time.Time{}, time.Time{}, "")
 	}))
 
 	assert.Contains(t, plain, "Apply cancelled")
