@@ -660,7 +660,8 @@ func (s *webhookEventStore) MarkFailedUncharged(ctx context.Context, id int64, l
 // once per delivery across pods: only one write can move the column from NULL,
 // and only the claimant can make it. A write that matched nothing is told
 // apart by checkWebhookEventLeaseResult: a matching token means the note was
-// already recorded.
+// already recorded. The column records an attempted note; the caller writes it
+// before posting, so a crash or failed post leaves it set with no comment.
 func (s *webhookEventStore) RecordQuotaWaitNote(ctx context.Context, id int64, leaseToken string) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events

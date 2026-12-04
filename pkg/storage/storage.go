@@ -862,11 +862,13 @@ type WebhookEventStore interface {
 	// Returns ErrWebhookEventLeaseLost when the lease token is stale.
 	MarkFailedUncharged(ctx context.Context, id int64, leaseToken string, errMsg string, retryAfter time.Time) error
 
-	// RecordQuotaWaitNote records that the pull request is being told this
+	// RecordQuotaWaitNote records an attempt to tell the pull request this
 	// delivery waits for the GitHub quota to reset, and reports whether this
-	// call recorded it. It returns true at most once per delivery, so a driver
-	// that posts the note only when it returns true posts it once, however
-	// often the delivery is deferred and whichever pod defers it. The caller
+	// call recorded it. The record precedes the post, so it means a note was
+	// attempted, not that one reached the PR. It returns true at most once per
+	// delivery, so a driver that posts the note only when it returns true
+	// posts it once, however often the delivery is deferred and whichever pod
+	// defers it. The caller
 	// must hold the claim: the write is guarded by the lease token, which a
 	// deferring write keeps on the row until the next claim rotates it. It
 	// returns false with a nil error when the note was already recorded,

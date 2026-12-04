@@ -886,7 +886,7 @@ func (h *Handler) postDurableCommandQuotaWaitNote(ctx context.Context, driverID 
 			append(attrs, "error", err)...)
 		return
 	case !recorded:
-		h.logger.Debug("durable webhook driver posted no quota wait note because this delivery already posted one", attrs...)
+		h.logger.Debug("durable webhook driver posted no quota wait note because an earlier deferral of this delivery already attempted one; whether that post reached the PR is in that deferral's log", attrs...)
 		return
 	}
 	body := templates.RenderCommandWaitingForQuotaReset(durableTerminalCommandName(result), result.Environment, quotaResetTime(refusal.ResetAt))
