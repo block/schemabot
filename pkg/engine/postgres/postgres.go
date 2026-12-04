@@ -422,8 +422,8 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// created in one transaction with the types it uses and the new
 		// tables its foreign keys connect it to.
 		var setMembers []newObjectSetMember
-		// problems are this namespace's table files a planner refused as
-		// written. Each is fixed in its own file, so the plan lists every one
+		// problems are this namespace's enum type and table files a planner
+		// refused as written. Each is fixed in its own file, so the plan lists every one
 		// of them, and returns before it plans the next namespace.
 		var problems fileProblems
 		// newTables are the tables the files declare that the target does

@@ -272,13 +272,13 @@ type fileProblems struct {
 	causes   []error
 }
 
-// add reports whether refusal, from plannerRefusal, refuses table's file as
-// written, and collects it when it does. Any other refusal or failure is the
+// add reports whether refusal, from plannerRefusal, refuses the file that
+// declares object, a table or an enum type, as written, and collects it when it does. Any other refusal or failure is the
 // caller's to return. A rejection that code in the database raised is not a
 // problem of the file: its message is the target owners' text, which a
 // blocked change would carry onto the pull request, so it fails the plan and
 // databaseCodeRefusal answers it with SchemaBot's own text.
-func (f *fileProblems) add(table string, refusal error) bool {
+func (f *fileProblems) add(object string, refusal error) bool {
 	if _, raised := raisedWhilePlanning(refusal); raised {
 		return false
 	}
@@ -289,7 +289,7 @@ func (f *fileProblems) add(table string, refusal error) bool {
 	}
 	f.problems = append(f.problems, refused.Problems...)
 	for range refused.Problems {
-		f.tables = append(f.tables, table)
+		f.tables = append(f.tables, object)
 	}
 	f.causes = append(f.causes, refused.Err)
 	return true
