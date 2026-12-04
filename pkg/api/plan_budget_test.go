@@ -1,8 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -13,6 +18,8 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // budgetedPlanClient records the deadline each plan arrives with. When stall
@@ -79,4 +86,73 @@ func TestHandlePlanAnswers504WhenThePlanOutlastsItsBudget(t *testing.T) {
 			assert.Equal(t, "octo/payments", line["repository"])
 		})
 	}
+}
+
+// The 504 reaches the caller over a real connection whose server-wide write
+// timeout is shorter than the plan budget: the write deadline outlasts the
+// budget, so the answer that the plan ran out of time is delivered rather
+// than cut off with the connection.
+func TestHandlePlanDeliversTheBudget504OverARealConnection(t *testing.T) {
+	client := &budgetedPlanClient{mockTernClient: mockTernClient{isRemote: true}, stall: true}
+	svc := withheldDropService(&capturingPlanStore{}, client)
+	svc.planBudget = 100 * time.Millisecond
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Config.WriteTimeout = 20 * time.Millisecond
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	body, err := json.Marshal(redactionPlanRequest())
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/plan", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err, "the answer arrives instead of a dropped connection")
+	defer resp.Body.Close()
+	answer, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusGatewayTimeout, resp.StatusCode, string(answer))
+	var decoded apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(answer, &decoded))
+	assert.Contains(t, decoded.Error, "did not finish within 100ms, the longest a plan may take")
+}
+
+// stallingMemberClient answers the primary's plan at once and holds every
+// other member's plan until its context ends, the way a member on a slow
+// target runs out the budget the primary left.
+type stallingMemberClient struct {
+	*mockTernClient
+}
+
+func (c *stallingMemberClient) PlanDiff(ctx context.Context, _ *ternv1.PlanRequest) (*ternv1.PlanDiffResponse, error) {
+	<-ctx.Done()
+	return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+}
+
+// A rollout whose primary finishes planning while another member runs out the
+// budget answers 504, not a 200 that lists the member for attention: the plan
+// did not finish.
+func TestHandlePlanAnswers504WhenARolloutMemberOutlastsTheBudget(t *testing.T) {
+	client := &stallingMemberClient{mockTernClient: &mockTernClient{isRemote: true, planResp: &ternv1.PlanResponse{PlanId: "plan-primary", Engine: ternv1.Engine_ENGINE_SPIRIT}}}
+	svc := New(&mockStorageWithPlanLookup{plans: &recordingPlanStore{}}, narrowingServerConfig(), map[string]tern.Client{
+		DefaultDeployment + "/production": client,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.planBudget = 50 * time.Millisecond
+	body, err := json.Marshal(apitypes.PlanRequest{
+		Database: "payments", Environment: "production", Type: storage.DatabaseTypeMySQL,
+		SchemaFiles:    map[string]*apitypes.SchemaFiles{"payments": {Files: map[string]string{"users.sql": "CREATE TABLE users (id bigint primary key)"}}},
+		RendersRollout: true,
+	})
+	require.NoError(t, err)
+
+	w := serveNarrowing(t, svc, "/api/plan", string(body))
+
+	require.Equal(t, http.StatusGatewayTimeout, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, `plan for database "payments" in environment "production" did not finish within 50ms, the longest a plan may take. `+
+		"Retry it, and if it runs out again, contact your SchemaBot operators.", resp.Error)
 }

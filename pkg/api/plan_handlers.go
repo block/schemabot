@@ -827,6 +827,13 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, planRolloutFailureMessage(req.Database, req.Environment, err))
 		return
 	}
+	// A member whose plan ran out of budget is reported inside the rollout
+	// rather than as an error, so the budget is checked on its own: the plan
+	// did not finish, whatever the rollout says.
+	if planBudgetExceeded(ctx) {
+		s.writePlanBudgetExceeded(w, req, ctx.Err())
+		return
+	}
 	resp.Rollout = rollout
 	resp.Freezes = s.planResponseFreezes(r.Context(), req.Database, req.Environment, req.Repository, resp)
 
