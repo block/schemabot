@@ -1826,30 +1826,54 @@ func TestClassifyApplyFailureSynchronousStandbyMissing(t *testing.T) {
 	assert.NotContains(t, failure.detail, "replica_a")
 }
 
-// A session that holds its lock for the whole wait ends the step before it
-// requests its own lock, and the drive retries it. Every attempt's detail
-// names that session and what pg_stat_activity showed of it, says the step
-// left the table's reads and writes alone, and says when it runs, instead of
-// pointing at the server log. The session's application name, which its
-// client sets, stays out of the detail.
+// A step whose wait for a conflicting lock runs out never requests its own
+// lock, and the drive retries it. Every attempt's detail leads with what to do
+// if the retries run out, conditioned on every conflicting lock clearing, and
+// then names the session that still held one when the wait ended and what
+// pg_stat_activity showed of it. It never presents that session's time as the
+// whole wait, since another session may have held a lock earlier in the same
+// wait. The session's application name, which its client sets, stays out of
+// the detail.
 func TestClassifyApplyFailureLingeringHolder(t *testing.T) {
 	idle := fmt.Errorf("run step: %w", &executor.LingeringHolderError{
 		PID: 72617, Table: "public.accounts", Watched: 30 * time.Second,
 		State: "idle in transaction", TransactionAge: 40 * time.Second, ApplicationName: "report_job",
 	})
 	failure := classifyApplyFailure(idle, failedStep{table: "accounts"})
-	assert.True(t, failure.retryable, "the step runs once the session finishes")
+	assert.True(t, failure.retryable, "the step runs once the conflicting locks clear")
 	assert.True(t, failure.lockBudget, "the drive logs it as a lost lock budget")
-	assert.Equal(t, "session 72617 (idle in transaction, transaction open for 40s) held a lock on public.accounts for the whole 30s the step waited, "+
-		"so the step did not run and did not block the table's reads or writes; an idle transaction keeps its lock until its client commits or rolls back. "+
-		"SchemaBot retries the step a limited number of times, and it runs once session 72617 commits or rolls back. If the retries run out first, apply again once it does", failure.detail)
+	assert.Equal(t, "The step did not run and did not block the table's reads or writes. "+
+		"SchemaBot retries it, and if the retries run out, apply again once no session holds a conflicting lock on public.accounts. "+
+		"Session 72617 (idle in transaction, transaction open for 40s) still held one when the step's wait ended; "+
+		"an idle transaction keeps its lock until its client commits or rolls back", failure.detail)
 	assert.NotContains(t, failure.detail, "report_job")
 
-	unseen := &executor.LingeringHolderError{PID: 30338, Table: "public.orders", Watched: 30 * time.Second}
-	failure = classifyApplyFailure(unseen, failedStep{table: "orders"})
+	// A second session took over the conflicting lock 4 seconds before the
+	// wait ended, so the error watched it for 4 seconds of the 30.
+	overlapping := &executor.LingeringHolderError{PID: 30338, Table: "public.orders", Watched: 4 * time.Second}
+	failure = classifyApplyFailure(overlapping, failedStep{table: "orders"})
 	assert.True(t, failure.retryable)
-	assert.Equal(t, "session 30338 held a lock on public.orders for the whole 30s the step waited, so the step did not run and did not block the table's reads or writes. "+
-		"SchemaBot retries the step a limited number of times, and it runs once session 30338 commits or rolls back. If the retries run out first, apply again once it does", failure.detail)
+	assert.Equal(t, "The step did not run and did not block the table's reads or writes. "+
+		"SchemaBot retries it, and if the retries run out, apply again once no session holds a conflicting lock on public.orders. "+
+		"Session 30338 still held one when the step's wait ended", failure.detail)
+	assert.NotContains(t, failure.detail, "4s")
+}
+
+// The status listing clamps a failure reason from the tail, so the remedy of
+// a step whose wait ran out leads the detail and survives the clamp for a
+// table name of any legal length.
+func TestLingeringHolderRemedySurvivesStatusReasonClamp(t *testing.T) {
+	longest := strings.Repeat("a", maxIdentifierLength)
+	err := &executor.LingeringHolderError{
+		PID: 2147483647, Table: longest + "." + longest, Watched: 30 * time.Second,
+		State: "idle in transaction", TransactionAge: 26 * time.Hour,
+	}
+	detail := classifyApplyFailure(err, failedStep{table: longest}).detail
+	require.Greater(t, len(detail), statusReasonColumnWidth, "the clamp has to cut this detail for the test to mean anything")
+	const remedy = "apply again once no session holds a conflicting lock"
+	at := strings.Index(detail, remedy)
+	require.GreaterOrEqual(t, at, 0, detail)
+	assert.LessOrEqual(t, at+len(remedy), statusReasonKeptWidth, detail)
 }
 
 func TestClassifyApplyFailureCommittedCreatePrefix(t *testing.T) {

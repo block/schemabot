@@ -966,12 +966,13 @@ func unclassifiedFailureDetail(err error) string {
 	return "PostgreSQL schema change failed; see server logs"
 }
 
-// lingeringHolderDetail names the session whose lock outlasted the step's
-// wait, what pg_stat_activity showed of it, and when the step runs. It leaves
+// lingeringHolderDetail says the step did not run, what to do if its retries
+// run out, and which session still held a conflicting lock when its wait
+// ended, with what pg_stat_activity showed of that session. It leaves
 // out the session's application_name, which its client sets, and any error
 // from describing the session, which can quote the server.
 func lingeringHolderDetail(e *executor.LingeringHolderError) string {
-	session := fmt.Sprintf("session %d", e.PID)
+	session := fmt.Sprintf("Session %d", e.PID)
 	if e.State != "" {
 		described := []string{e.State}
 		if e.TransactionAge > 0 {
@@ -979,14 +980,22 @@ func lingeringHolderDetail(e *executor.LingeringHolderError) string {
 		}
 		session += " (" + strings.Join(described, ", ") + ")"
 	}
-	detail := fmt.Sprintf("%s held a lock on %s for the whole %s the step waited, so the step did not run and did not block the table's reads or writes",
-		session, e.Table, ui.FormatHumanDuration(e.Watched))
+	// The remedy leads so the status listing's clamp keeps it whatever the
+	// table's name. It waits on every conflicting lock clearing, not on the
+	// named session alone: the session is the holder present when the wait
+	// ended, and another may have held a lock earlier in the same wait.
+	detail := fmt.Sprintf("%s %s. %s still held one when the step's wait ended",
+		lingeringHolderRemedyLead, e.Table, session)
 	if e.State == pgStateIdleInTransaction {
 		detail += "; an idle transaction keeps its lock until its client commits or rolls back"
 	}
-	detail += fmt.Sprintf(". SchemaBot retries the step a limited number of times, and it runs once session %d commits or rolls back. If the retries run out first, apply again once it does", e.PID)
 	return sanitizeReasonText(detail)
 }
+
+// lingeringHolderRemedyLead opens the detail of a step whose wait for a
+// conflicting lock ran out, up to the table's name.
+const lingeringHolderRemedyLead = "The step did not run and did not block the table's reads or writes. " +
+	"SchemaBot retries it, and if the retries run out, apply again once no session holds a conflicting lock on"
 
 // pgStateIdleInTransaction is the pg_stat_activity state of a session inside
 // a transaction that is waiting on its client.
