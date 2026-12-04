@@ -420,14 +420,85 @@ func RenderApplyStopped(data ApplyStatusCommentData) string {
 	return RenderApplyStatusComment(data)
 }
 
-// RenderUnlockSuccess renders a confirmation when a lock is released.
-func RenderUnlockSuccess(database, environment, releasedBy string) string {
+// UnlockedAppliedChange is the schema changes the released lock's holding PR
+// applied and still has on the database. The lock kept other PRs from
+// applying while those changes were not on the default branch; without it,
+// their plans undo them.
+type UnlockedAppliedChange struct {
+	// Applies names the latest standing apply in each environment.
+	Applies []StandingApply
+	// HolderPR is the pull request that held the lock and applied the changes.
+	HolderPR int
+	// ThisPR reports whether the holder is the pull request the unlock was
+	// issued on.
+	ThisPR bool
+	// MergeUnknown reports that the holder's merge state could not be read,
+	// so the confirmation cannot say the holder has not merged.
+	MergeUnknown bool
+}
+
+// StandingApply is one environment's latest apply whose change is still on
+// the database.
+type StandingApply struct {
+	ApplyID     string
+	Environment string
+	// RollbackKept reports that the apply was rolled back and the rollback
+	// kept the PostgreSQL types the apply created or changed, since a
+	// rollback reverses table changes only.
+	RollbackKept bool
+	// RollbackUnchecked reports that the apply was rolled back and what the
+	// rollback kept could not be read, so the change may still be there.
+	RollbackUnchecked bool
+}
+
+// standingApplyName names a standing apply for the unlock confirmation, with
+// what its rollback kept when one ran.
+func standingApplyName(a StandingApply) string {
+	name := fmt.Sprintf("`%s`", a.ApplyID)
+	if a.Environment != "" {
+		name += " in " + a.Environment
+	}
+	switch {
+	case a.RollbackKept:
+		name += " (its rollback kept the PostgreSQL types it changed)"
+	case a.RollbackUnchecked:
+		name += " (SchemaBot could not read what its rollback kept)"
+	}
+	return name
+}
+
+// RenderUnlockSuccess renders a confirmation when a lock is released. When
+// the holding PR applied changes that are not on the default branch, the
+// confirmation says what releasing the lock means for them instead of calling
+// the database free.
+func RenderUnlockSuccess(database, environment, releasedBy string, applied *UnlockedAppliedChange) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "🔓 Lock Released", environment)
 	writeDBLine(&sb, database)
 	fmt.Fprintf(&sb, "\n*Released by @%s at %s*\n", releasedBy, currentTimestamp())
-	sb.WriteString("\nThe database is now available for schema changes.\n")
+	if applied == nil || len(applied.Applies) == 0 {
+		sb.WriteString("\nThe database is now available for schema changes.\n")
+		return sb.String()
+	}
+	holder, it := fmt.Sprintf("#%d", applied.HolderPR), fmt.Sprintf("#%d", applied.HolderPR)
+	if applied.ThisPR {
+		holder, it = "This PR", "it"
+	}
+	names := make([]string, 0, len(applied.Applies))
+	for _, a := range applied.Applies {
+		names = append(names, standingApplyName(a))
+	}
+	change := "that change"
+	if len(names) > 1 {
+		change = "those changes"
+	}
+	fmt.Fprintf(&sb, "\n%s %s applied %s to this database. ", glyph.Attention, holder, joinWithAnd(names))
+	if applied.MergeUnknown {
+		fmt.Fprintf(&sb, "If %s has not merged, other PRs plan to undo %s until it does, so merge %s before another PR applies here.\n", it, change, it)
+	} else {
+		fmt.Fprintf(&sb, "Until %s merges, other PRs plan to undo %s, so merge %s before another PR applies here.\n", it, change, it)
+	}
 
 	return sb.String()
 }
