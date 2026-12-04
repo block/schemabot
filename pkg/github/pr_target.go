@@ -1,12 +1,10 @@
 package github
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -169,9 +167,14 @@ func (ic *InstallationClient) fetchRequiredChecks(ctx context.Context, repo, bra
 	owner, name := splitRepo(repo)
 	var contexts []string
 	for page := 1; page != 0; {
-		rules, resp, err := ic.client.Repositories.GetRulesForBranch(ctx, owner, name, url.PathEscape(branch), &gh.ListOptions{Page: page, PerPage: 100})
+		var resp *gh.Response
+		rules, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchBranchRules, "read active branch rules", []any{"repo", repo, "branch", branch, "page", page}, func(ctx context.Context) (*gh.BranchRules, error) {
+			rules, rulesResp, err := ic.client.Repositories.GetRulesForBranch(ctx, owner, name, url.PathEscape(branch), &gh.ListOptions{Page: page, PerPage: 100})
+			resp = rulesResp
+			return rules, classifyGitHubAPIError(err)
+		})
 		if err != nil {
-			return branchPolicy{}, fmt.Errorf("read active branch rules: %w", classifyGitHubAPIError(err))
+			return branchPolicy{}, fmt.Errorf("read active branch rules: %w", err)
 		}
 		if rules == nil {
 			return branchPolicy{}, fmt.Errorf("active branch rules response is missing")
@@ -241,21 +244,8 @@ func (ic *InstallationClient) classicRequiredChecks(ctx context.Context, repo, b
 	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationGraphQLBranchProtection, repo)
 	result, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationGraphQLBranchProtection, "read classic branch protection", []any{"repo", repo, "branch", branch}, func(ctx context.Context) (classicProtectionResponse, error) {
 		var result classicProtectionResponse
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
-		if err != nil {
-			return result, fmt.Errorf("build branch protection query: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := ic.client.Client().Do(req)
-		if err != nil {
-			return result, fmt.Errorf("read classic branch protection: %w", classifyGitHubAPIError(err))
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return result, fmt.Errorf("read classic branch protection: %w", graphQLEndpointStatusError(resp))
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			return result, fmt.Errorf("decode classic branch protection: %w", err)
+		if err := ic.readGraphQL(ctx, payload, &result); err != nil {
+			return result, fmt.Errorf("read classic branch protection: %w", err)
 		}
 		return result, nil
 	})

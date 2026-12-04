@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // WriteRollbackPlan presents the source apply and the newly planned SQL before
@@ -27,8 +28,11 @@ func WriteRollbackPlan(plan *apitypes.PlanResponse, sourceApplyID string) {
 	fmt.Println()
 	dialect := schema.DialectForDatabaseType(plan.DatabaseType)
 	for _, table := range plan.RenderedTables() {
-		fmt.Printf("  %s (%s):\n", table.TableName, table.ChangeType)
-		fmt.Println(IndentSQL(ddl.FormatDDLForDialect(dialect, table.DDL), "    "))
+		// The table name and the DDL come from the schema files, so their
+		// control runes are removed: the DDL's after formatting decodes its
+		// literals' escapes, and before highlighting adds the CLI's colors.
+		fmt.Printf("  %s (%s):\n", ui.TerminalSafeLine(table.TableName), table.ChangeType)
+		fmt.Println(IndentSQL(ui.TerminalSafe(ddl.FormatDDLForDialect(dialect, table.DDL)), "    "))
 	}
 	for _, change := range plan.Changes {
 		switch {

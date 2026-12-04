@@ -120,6 +120,12 @@ func TestGitHubReadRetryDelay(t *testing.T) {
 		{name: "retry-after hint raises the wait", attempt: 1, err: &gh.AbuseRateLimitError{RetryAfter: &longHint}, want: 5 * time.Second},
 		{name: "retry-after hint survives error classification", attempt: 1, err: classifyGitHubAPIError(&gh.AbuseRateLimitError{RetryAfter: &longHint}), want: 5 * time.Second},
 		{name: "schedule wins over a shorter hint", attempt: 3, err: &gh.AbuseRateLimitError{RetryAfter: &shortHint}, want: 2 * time.Second},
+		{name: "a GraphQL 429 waits as long as its Retry-After header asks", attempt: 1, err: fmt.Errorf("read merge queue: %w", graphQLEndpointStatusError(&http.Response{
+			Status: "429 Too Many Requests", StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"5"}}, Body: http.NoBody,
+		})), want: 5 * time.Second},
+		{name: "a GraphQL 429 without Retry-After keeps the schedule", attempt: 1, err: graphQLEndpointStatusError(&http.Response{
+			Status: "429 Too Many Requests", StatusCode: http.StatusTooManyRequests, Header: http.Header{}, Body: http.NoBody,
+		}), want: 500 * time.Millisecond},
 	}
 
 	for _, tt := range tests {

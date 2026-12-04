@@ -400,7 +400,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// what each runs. Members the server listed as refused were turned away
 	// before the prompt; a member whose own plan apply creation refuses
 	// without having listed it is refused by POST /api/apply instead.
-	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, deferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", lockID, cmd.DeferCutover, deferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil {
 		if lockCreated && neverSubmitted(err) {
 			return releaseUnsubmittedLock(ep, cfg.Database, cfg.Type, owner, lockID, err)
@@ -692,7 +692,7 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 		// Show green completion bar
 		for _, tbl := range tables {
 			bar := ui.ProgressBarComplete()
-			fmt.Printf("%*s: %s ✓ Complete\n", maxTableNameLen, tbl.TableName, bar)
+			fmt.Printf("%*s: %s ✓ Complete\n", maxTableNameLen, ui.TerminalSafeLine(tbl.TableName), bar)
 		}
 		fmt.Printf("\n\n%s\n", templates.FormatApplyCompleteWithSummary(countProgressResponseChanges(tables).summary(), applyID))
 		return nil
@@ -1009,10 +1009,11 @@ func collapseDDL(ddl string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// logfmtEscape appends val to b, escaping backslashes, quotes, and control characters.
+// logfmtEscape appends val to b, escaping backslashes, quotes, line breaks and
+// tabs. Values carry server text, so every other rune a terminal acts on (ESC,
+// C1 runes, bidirectional overrides) is dropped rather than printed.
 func logfmtEscape(b []byte, val string) []byte {
-	for i := range len(val) {
-		c := val[i]
+	for _, c := range val {
 		switch c {
 		case '\\':
 			b = append(b, '\\', '\\')
@@ -1025,7 +1026,7 @@ func logfmtEscape(b []byte, val string) []byte {
 		case '\t':
 			b = append(b, '\\', 't')
 		default:
-			b = append(b, c)
+			b = append(b, ui.TerminalSafe(string(c))...)
 		}
 	}
 	return b

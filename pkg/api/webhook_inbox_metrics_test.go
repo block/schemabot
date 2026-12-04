@@ -61,6 +61,10 @@ func (f *fakeWebhookEventStore) MarkFailedUncharged(context.Context, int64, stri
 	return errors.New("unused")
 }
 
+func (f *fakeWebhookEventStore) RecordQuotaWaitNote(context.Context, int64, string) (bool, error) {
+	return false, errors.New("unused")
+}
+
 func (f *fakeWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
 	return errors.New("unused")
 }

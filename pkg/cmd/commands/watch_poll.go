@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // maxConsecutiveProgressFailures bounds how many progress polls in a row any
@@ -116,7 +117,7 @@ func (p *progressPoller) next(onRetry func(progressRetry)) (*apitypes.ProgressRe
 			return nil, p.watchStopped()
 		}
 		if !isRetryableFetchError(err) {
-			return nil, fmt.Errorf("fetch progress for apply %s: %w", p.applyID, err)
+			return nil, fmt.Errorf("fetch progress for apply %s: %w", ui.TerminalSafeLine(p.applyID), err)
 		}
 		if failures >= maxConsecutiveProgressFailures {
 			return nil, fmt.Errorf("%s: %w", progressGiveUpMessage(p.applyID, p.environment, failures), err)
@@ -135,14 +136,14 @@ func (p *progressPoller) next(onRetry func(progressRetry)) (*apitypes.ProgressRe
 // points at the commands that will show it.
 func progressGiveUpMessage(applyID, environment string, failures int) string {
 	return fmt.Sprintf("fetch progress for apply %s: %d consecutive attempts failed; this watch does not affect the apply; %s",
-		applyID, failures, resumeWatchHint(applyID, environment))
+		ui.TerminalSafeLine(applyID), failures, resumeWatchHint(applyID, environment))
 }
 
 // progressStoppedMessage is what every non-interactive watch reports when the
 // operator stops it with Ctrl-C. Only the watch ends; the apply carries on.
 func progressStoppedMessage(applyID, environment string) string {
 	return fmt.Sprintf("Stopped watching apply %s; stopping the watch does not affect the apply; %s",
-		applyID, resumeWatchHint(applyID, environment))
+		ui.TerminalSafeLine(applyID), resumeWatchHint(applyID, environment))
 }
 
 // resumeWatchHint names the command that watches an apply this watch can no
@@ -261,8 +262,10 @@ func printProgressRetry(r progressRetry) {
 	if r.cappedFrom > 0 {
 		wait += fmt.Sprintf(" (server asked for %s, capped)", formatCappedRetryDelay(r.cappedFrom))
 	}
-	fmt.Fprintf(os.Stderr, "Progress unavailable (attempt %d/%d), retrying in %s: %v\n",
-		r.attempt, maxConsecutiveProgressFailures, wait, r.err)
+	// The cause can carry the server's text and ends the line, so its control
+	// runes are removed and its line breaks collapsed.
+	fmt.Fprintf(os.Stderr, "Progress unavailable (attempt %d/%d), retrying in %s: %s\n",
+		r.attempt, maxConsecutiveProgressFailures, wait, ui.TerminalSafeInline(r.err.Error()))
 }
 
 // applyEndExit is the exit every watch, interactive or not, reports once it has
@@ -305,5 +308,5 @@ func startCommand(applyID, environment string) string {
 // than guessing, and points at a command that will show the apply.
 func noActiveChangeError(applyID, environment string) error {
 	return fmt.Errorf("progress for apply %s reported no active schema change, so this watch cannot tell how the apply ended; check '%s'",
-		applyID, templates.ProgressCommand(applyID, environment))
+		ui.TerminalSafeLine(applyID), templates.ProgressCommand(applyID, environment))
 }

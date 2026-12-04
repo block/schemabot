@@ -484,6 +484,32 @@ func TestEvaluatePRTargetRetriesFailedSharedPolicyRead(t *testing.T) {
 	assert.Equal(t, int32(2), classicReads.Load())
 }
 
+// A 502 from GitHub's edge on the branch rules read does not fail the PR
+// target evaluation: the page is read again within the same evaluation, and
+// the required check it names decides eligibility.
+func TestEvaluatePRTargetRetriesBranchRulesGitHubWasUnavailableFor(t *testing.T) {
+	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var rulesReads atomic.Int32
+	mux.HandleFunc("GET /repos/octocat/hello-world/rules/branches/release", func(w http.ResponseWriter, _ *http.Request) {
+		if rulesReads.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, err := io.WriteString(w, `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"SchemaBot"}]}}]`)
+		require.NoError(t, err)
+	})
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		writePolicyClassicResponse(t, w, r, "null")
+	})
+
+	decision, err := ic.EvaluatePRTargetFresh(t.Context(), "octocat/hello-world", &PullRequestInfo{BaseRef: "release", DefaultBranch: "main"}, []string{"SchemaBot"})
+	require.NoError(t, err)
+	assert.Equal(t, PRTargetEligibility{Target: "release", Eligible: true}, decision)
+	assert.Equal(t, int32(2), rulesReads.Load())
+}
+
 func TestBranchPolicyCachesEmptyAndRejectsExpiredResultsOnError(t *testing.T) {
 	client, mux := setupRateLimitedTestGitHubServer(t)
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -649,19 +675,25 @@ func TestCachedPRTargetWarnsOncePerPolicyRead(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(logs.String(), "lacks Administration: read"))
 }
 
-// The classic branch protection query is retried when GitHub's GraphQL
-// endpoint answers with a 5xx, and is not when it answers with a 4xx, which
-// says the request itself was refused and would be refused again.
+// The classic branch protection query is retried while GitHub is unavailable:
+// a 5xx, an empty-body 400, a connection dropped before the answer, or an
+// answer cut off partway through. It is not retried when GitHub answers: a 400
+// that says what was wrong, or a whole body that is not JSON, would come back
+// the same way.
 func TestEvaluatePRTargetRetriesClassicProtectionOnlyWhileGitHubIsUnavailable(t *testing.T) {
 	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
 	for _, tc := range []struct {
-		name        string
-		firstStatus int
-		wantReads   int32
-		wantErr     string
+		name      string
+		first     func(t *testing.T, w http.ResponseWriter)
+		wantReads int32
+		wantErr   string
 	}{
-		{name: "502 then answer", firstStatus: http.StatusBadGateway, wantReads: 2},
-		{name: "400 is final", firstStatus: http.StatusBadRequest, wantReads: 1, wantErr: "400 Bad Request"},
+		{name: "502 then answer", first: writeStatus(http.StatusBadGateway, ""), wantReads: 2},
+		{name: "empty-body 400 then answer", first: writeStatus(http.StatusBadRequest, ""), wantReads: 2},
+		{name: "connection dropped before the answer", first: dropConnection(""), wantReads: 2},
+		{name: "answer cut off partway", first: dropConnection(`{"data":{"repository":`), wantReads: 2},
+		{name: "400 that says what was wrong is final", first: writeStatus(http.StatusBadRequest, `{"message":"Problems parsing JSON"}`), wantReads: 1, wantErr: "400 Bad Request"},
+		{name: "a whole answer that is not JSON is final", first: writeStatus(http.StatusOK, "<html>not json</html>"), wantReads: 1, wantErr: "decode response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, mux := setupRateLimitedTestGitHubServer(t)
@@ -673,7 +705,7 @@ func TestEvaluatePRTargetRetriesClassicProtectionOnlyWhileGitHubIsUnavailable(t 
 			var classicReads atomic.Int32
 			mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
 				if classicReads.Add(1) == 1 {
-					w.WriteHeader(tc.firstStatus)
+					tc.first(t, w)
 					return
 				}
 				writePolicyClassicResponse(t, w, r, `{"requiresStatusChecks":true,"requiredStatusCheckContexts":["SchemaBot"]}`)
@@ -691,5 +723,58 @@ func TestEvaluatePRTargetRetriesClassicProtectionOnlyWhileGitHubIsUnavailable(t 
 			require.NoError(t, err)
 			assert.Equal(t, PRTargetEligibility{Target: "release", Eligible: true}, decision)
 		})
+	}
+}
+
+// Every attempt at the classic protection read hitting a 502 is an outage the
+// evaluation cannot answer through: it fails, names GitHub as unavailable, and
+// never reports the branch as eligible.
+func TestEvaluatePRTargetFailsClosedWhenClassicProtectionStaysUnavailable(t *testing.T) {
+	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	mux.HandleFunc("GET /repos/octocat/hello-world/rules/branches/release", func(w http.ResponseWriter, _ *http.Request) {
+		_, err := io.WriteString(w, `[]`)
+		require.NoError(t, err)
+	})
+	var classicReads atomic.Int32
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, _ *http.Request) {
+		classicReads.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	})
+
+	decision, err := ic.EvaluatePRTargetFresh(t.Context(), "octocat/hello-world", &PullRequestInfo{BaseRef: "release", DefaultBranch: "main"}, []string{"SchemaBot"})
+
+	require.Error(t, err)
+	assert.True(t, IsUnavailableError(err), "callers can tell GitHub was unavailable: %v", err)
+	assert.Contains(t, err.Error(), "502")
+	assert.Equal(t, int32(githubUnavailableReadRetryMaxAttempts), classicReads.Load())
+	assert.False(t, decision.Eligible)
+}
+
+// writeStatus answers with a status and an optional body.
+func writeStatus(status int, body string) func(t *testing.T, w http.ResponseWriter) {
+	return func(t *testing.T, w http.ResponseWriter) {
+		w.WriteHeader(status)
+		_, err := io.WriteString(w, body)
+		assert.NoError(t, err)
+	}
+}
+
+// dropConnection closes the connection mid-request. With an empty partial it
+// closes before any response; otherwise it promises a longer 200 body than it
+// sends, so the client reads a body cut off partway.
+func dropConnection(partial string) func(t *testing.T, w http.ResponseWriter) {
+	return func(t *testing.T, w http.ResponseWriter) {
+		hijacker, ok := w.(http.Hijacker)
+		require.True(t, ok, "the test server must allow taking over the connection")
+		conn, buf, err := hijacker.Hijack()
+		require.NoError(t, err)
+		if partial != "" {
+			_, err = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(partial)+100, partial)
+			assert.NoError(t, err)
+			assert.NoError(t, buf.Flush())
+		}
+		assert.NoError(t, conn.Close())
 	}
 }
