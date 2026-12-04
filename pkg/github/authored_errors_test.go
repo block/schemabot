@@ -220,6 +220,7 @@ var unmarkedErrorTypes = map[string]string{
 	"ConfigReadError":                "Error embeds the GitHub API error that stopped the read, and its own words, a bare \"fetch config at <path>\", say nothing without it",
 	"githubUnavailableError":         "Error is the GitHub API failure itself: a network error, a timeout, or a 5xx response",
 	"graphQLStatusError":             "Error is the status line of a GitHub endpoint answer, an internal detail",
+	"invalidConfigError":             "Error carries the YAML parser's or a validator's own message, which can quote the file; it matches ErrInvalidConfig, for which callers show a line SchemaBot wrote",
 	"QuotaReservedError":             "Error names the internal request budget, its reserve, and the reset time, which an author cannot act on",
 	"UnmatchableCodeownersRuleError": "the review gate replaces it with its own sentence before anything is shown, and Unwrap holds the recovered panic",
 }
