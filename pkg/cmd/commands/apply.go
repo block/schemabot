@@ -462,7 +462,9 @@ func childWorkSettled(progress *apitypes.ProgressResponse) bool {
 // This command's own apply has settled by then, so the condition keeps the
 // lock only for an apply another command of the same owner started under the
 // same row, and a row taken again since is left alone. A server that reported
-// no row ID leaves no safe release, so the lock is kept.
+// no row ID leaves no safe release, so the lock is kept. A release whose
+// result is unknown (see lockReleaseOutcomeUnknown) may have removed the lock,
+// so the operator is told it may still be held instead of that it was kept.
 func yieldLock(ep, database, dbType, owner, environment, applyID string, lockID int64) error {
 	if applyID == "" {
 		templates.WriteLockKept(database, dbType, "the server returned no apply ID to check")
@@ -500,6 +502,10 @@ func yieldLock(ep, database, dbType, owner, environment, applyID string, lockID 
 	if errors.Is(err, client.ErrLockNotOwned) {
 		templates.WriteLockHeldByAnotherOwner(database, dbType)
 		return nil
+	}
+	if lockReleaseOutcomeUnknown(err) {
+		templates.WriteLockReleaseUnknown(database, dbType)
+		return fmt.Errorf("release lock for %s: %w", database, err)
 	}
 	if err != nil {
 		templates.WriteLockKept(database, dbType, fmt.Sprintf("the server did not release it (%v)", err))

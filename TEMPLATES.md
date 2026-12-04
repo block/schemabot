@@ -5094,18 +5094,29 @@ Do you want to apply these changes and take over that lock? Only 'yes' will be a
 </details>
 
 <details>
+<summary><a name="yield-release-result-unknown"></a><strong>Yield, Release Result Unknown</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) may still be held: the release request failed, so its result is unknown.
+   Release it once nothing is left to run, if it is still held: schemabot unlock -d testapp -t mysql
+
+```
+</details>
+
+<details>
 <summary><a name="lock-kept-nothing-submitted"></a><strong>Lock Kept (Nothing Submitted)</strong></summary>
 
 ```
 
-🔒 Lock kept for testapp (mysql): the server did not release it (API error (500): internal error).
+🔒 Lock kept for testapp (mysql): the server did not release it (forbidden).
    Nothing was submitted, so release it now: schemabot unlock -d testapp -t mysql
 
 ```
 </details>
 
 <details>
-<summary><a name="nothing-submitted-release-request-got-no-answer"></a><strong>Nothing Submitted, Release Request Got No Answer</strong></summary>
+<summary><a name="nothing-submitted-release-result-unknown"></a><strong>Nothing Submitted, Release Result Unknown</strong></summary>
 
 ```
 
