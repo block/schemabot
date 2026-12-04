@@ -903,3 +903,101 @@ func TestEnginePlanRefusesAnEnumTypeThatShadowsAPublicType(t *testing.T) {
 	require.ErrorAs(t, err, &refused)
 	assert.Equal(t, "`order_status` already names a type in schema `public`, which this namespace's files also resolve names against. Creating `app.order_status` would change which type `order_status` means in a table file. Rename the new type.", err.Error())
 }
+
+// A change creates an enum type and adds a column of it to two existing
+// tables, and another session holds a lock on the table altered last. The
+// lock is one a maintenance command takes, which the set does not wait out
+// before its transaction the way it waits out long-lived reads and writes. The
+// first table's exclusive lock is held while the second alter waits, since
+// the set runs in one transaction. When the wait runs out, the transaction
+// rolls back: the first table has no new column and the type does not exist,
+// and the step fails as lock contention the drive retries. Once the lock is
+// released, applying again completes.
+func TestEngineApplyRollsBackTheFirstAlterWhenALaterTablesLockWaitRunsOut(t *testing.T) {
+	const database = "apply_enum_new_type_second_table_locked_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
+		CREATE TABLE public.customers (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+		"accounts.sql": `CREATE TABLE accounts (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+	}}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	statements := splitStatements(t, plan.Changes[0].TableChanges[0].DDL)
+	require.Len(t, statements, 3)
+	assert.Equal(t, "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')", statements[0])
+	first, second := alteredTable(t, statements[1]), alteredTable(t, statements[2])
+	require.ElementsMatch(t, []string{"accounts", "customers"}, []string{first, second})
+
+	holder, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(holder)
+	tx, err := holder.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	released := false
+	defer func() {
+		if !released {
+			_ = tx.Rollback()
+		}
+	}()
+	_, err = tx.ExecContext(t.Context(), "LOCK TABLE public."+second+" IN SHARE UPDATE EXCLUSIVE MODE")
+	require.NoError(t, err)
+
+	done := make(chan []*engine.ProgressResult, 1)
+	go func() { done <- applyPlannedSteps(t, eng, dsn, plan) }()
+	require.Eventually(t, func() bool {
+		var held bool
+		err := db.QueryRowContext(t.Context(), `
+			SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+			WHERE c.relname = $1 AND l.mode = 'AccessExclusiveLock' AND l.granted)`, first).Scan(&held)
+		return err == nil && held
+	}, 30*time.Second, 20*time.Millisecond, "the first table's lock is held while the second alter waits")
+
+	var outcomes []*engine.ProgressResult
+	select {
+	case outcomes = <-done:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the apply did not end after its lock waits ran out")
+	}
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateFailed, outcomes[0].State)
+	assert.True(t, outcomes[0].Retryable, "lock contention is retried: %s", outcomes[0].ErrorMessage)
+	var types, columns int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_type WHERE typname = 'order_status'`).Scan(&types))
+	assert.Zero(t, types, "the type's create rolled back with the alters")
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'last_status'`).Scan(&columns))
+	assert.Zero(t, columns, "the first table's column add rolled back with the second's lock wait")
+
+	require.NoError(t, tx.Rollback())
+	released = true
+	outcomes = applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'last_status'`).Scan(&columns))
+	assert.Equal(t, 2, columns)
+}
+
+// alteredTable returns the unqualified table an ALTER TABLE statement on the
+// public schema names.
+func alteredTable(t *testing.T, statement string) string {
+	t.Helper()
+	rest, ok := strings.CutPrefix(statement, "ALTER TABLE public.")
+	require.True(t, ok, "an ALTER TABLE on the public schema: %s", statement)
+	table, _, ok := strings.Cut(rest, " ")
+	require.True(t, ok, statement)
+	return table
+}

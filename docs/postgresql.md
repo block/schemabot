@@ -840,8 +840,14 @@ change, and so do the new tables their foreign keys connect them to.
 
 An existing table that only adds columns of the new type joins the same
 change. Its `ALTER TABLE ... ADD COLUMN` runs last in the transaction, after
-every create, and takes the table's lock only for that metadata change. If
-the alter fails, the type and the new tables are rolled back with it.
+every create. Each alter takes its table's exclusive lock, and PostgreSQL
+holds that lock until the transaction commits or rolls back, including while
+a later alter waits for another table's lock. Each wait for a lock is bounded
+by the step's lock timeout, so a change that adds columns to several tables
+holds the first table's lock for at most that bound per table after it. If
+an alter fails or its lock wait runs out, the whole transaction rolls back:
+the type, the new tables, and every column added before it. A lock wait that
+runs out is retried.
 
 Some tables that use the new type cannot join it, and the plan refuses
 each one and names the type to apply first:
