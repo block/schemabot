@@ -17,25 +17,31 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 )
 
-// EnsureStateBucket creates the state bucket when it does not exist: private,
-// versioned so an earlier state can be recovered, and encrypted. It reports
-// whether it created the bucket.
+// EnsureStateBucket creates the state bucket when it does not exist, and
+// makes sure it is private and versioned, so an earlier state can be
+// recovered, whether it created it or found it. The state holds database
+// passwords and API tokens, so a bucket found from an earlier run, or one that
+// a run stopped part-way through setting up, gets the same protections as a
+// new one. S3 encrypts every bucket by default. It reports whether it created
+// the bucket.
 func EnsureStateBucket(ctx context.Context, client *s3.Client, bucket, region string) (bool, error) {
+	created := false
 	_, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)})
-	if err == nil {
-		return false, nil
-	}
 	var notFound *s3types.NotFound
-	if !errors.As(err, &notFound) {
+	switch {
+	case err == nil:
+	case errors.As(err, &notFound):
+		input := &s3.CreateBucketInput{Bucket: aws.String(bucket)}
+		// us-east-1 is the default location and refuses an explicit constraint.
+		if region != "us-east-1" {
+			input.CreateBucketConfiguration = &s3types.CreateBucketConfiguration{LocationConstraint: s3types.BucketLocationConstraint(region)}
+		}
+		if _, err := client.CreateBucket(ctx, input); err != nil {
+			return false, fmt.Errorf("create state bucket %s in %s: %w", bucket, region, err)
+		}
+		created = true
+	default:
 		return false, fmt.Errorf("check state bucket %s: %w", bucket, err)
-	}
-	input := &s3.CreateBucketInput{Bucket: aws.String(bucket)}
-	// us-east-1 is the default location and refuses an explicit constraint.
-	if region != "us-east-1" {
-		input.CreateBucketConfiguration = &s3types.CreateBucketConfiguration{LocationConstraint: s3types.BucketLocationConstraint(region)}
-	}
-	if _, err := client.CreateBucket(ctx, input); err != nil {
-		return false, fmt.Errorf("create state bucket %s in %s: %w", bucket, region, err)
 	}
 	if _, err := client.PutPublicAccessBlock(ctx, &s3.PutPublicAccessBlockInput{
 		Bucket: aws.String(bucket),
@@ -44,15 +50,15 @@ func EnsureStateBucket(ctx context.Context, client *s3.Client, bucket, region st
 			IgnorePublicAcls: aws.Bool(true), RestrictPublicBuckets: aws.Bool(true),
 		},
 	}); err != nil {
-		return true, fmt.Errorf("block public access to state bucket %s: %w", bucket, err)
+		return created, fmt.Errorf("block public access to state bucket %s: %w", bucket, err)
 	}
 	if _, err := client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
 		Bucket:                  aws.String(bucket),
 		VersioningConfiguration: &s3types.VersioningConfiguration{Status: s3types.BucketVersioningStatusEnabled},
 	}); err != nil {
-		return true, fmt.Errorf("turn on versioning for state bucket %s: %w", bucket, err)
+		return created, fmt.Errorf("turn on versioning for state bucket %s: %w", bucket, err)
 	}
-	return true, nil
+	return created, nil
 }
 
 // seedMarkerKey records that the shop sample was created, so a later create

@@ -28,9 +28,13 @@ const imageRepository = "ghcr.io/block/schemabot"
 // the module and the image.
 var releaseVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
-// validName is a name every resource the module creates accepts: RDS
-// identifiers are the strictest, with lower-case letters, digits and hyphens.
-var validName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}[a-z0-9]$`)
+// validName is a name every resource the module creates accepts. RDS
+// identifiers are the strictest: lower-case letters, digits and hyphens,
+// starting with a letter, with no hyphen at the end or two in a row.
+var validName = regexp.MustCompile(`^[a-z](-?[a-z0-9])*$`)
+
+// maxNameLength is the longest name every resource accepts.
+const maxNameLength = 32
 
 // Settings describe one SchemaBot setup on AWS.
 type Settings struct {
@@ -53,8 +57,8 @@ type Settings struct {
 
 // Validate reports the first setting the module would refuse.
 func (s Settings) Validate() error {
-	if !validName.MatchString(s.Name) {
-		return fmt.Errorf("name %q: use 2 to 32 lower-case letters, digits and hyphens, starting with a letter", s.Name)
+	if len(s.Name) < 2 || len(s.Name) > maxNameLength || !validName.MatchString(s.Name) {
+		return fmt.Errorf("name %q: use 2 to %d lower-case letters, digits and hyphens, starting with a letter, with no hyphen at the end or two in a row", s.Name, maxNameLength)
 	}
 	if s.Engine != "mysql" && s.Engine != "postgres" {
 		return fmt.Errorf("database type %q: use mysql or postgres", s.Engine)

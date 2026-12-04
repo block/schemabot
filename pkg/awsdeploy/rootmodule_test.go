@@ -72,6 +72,9 @@ func TestSettingsValidate(t *testing.T) {
 		{"upper-case name", func(s *Settings) { s.Name = "SchemaBot" }, `name "SchemaBot"`},
 		{"name ending in a hyphen", func(s *Settings) { s.Name = "schemabot-" }, `name "schemabot-"`},
 		{"name too long", func(s *Settings) { s.Name = "a123456789012345678901234567890123" }, "2 to 32"},
+		{"name too short", func(s *Settings) { s.Name = "a" }, "2 to 32"},
+		{"two hyphens in a row", func(s *Settings) { s.Name = "demo--shop" }, "two in a row"},
+		{"name starting with a digit", func(s *Settings) { s.Name = "1schemabot" }, `name "1schemabot"`},
 		{"unknown engine", func(s *Settings) { s.Engine = "oracle" }, `database type "oracle"`},
 		{"no region", func(s *Settings) { s.Region = "" }, "no AWS region"},
 	} {
@@ -83,6 +86,11 @@ func TestSettingsValidate(t *testing.T) {
 		})
 	}
 	require.NoError(t, testSettings("mysql").Validate())
+	for _, name := range []string{"ab", "demo-shop-2", "a1234567890123456789012345678901"} {
+		settings := testSettings("mysql")
+		settings.Name = name
+		assert.NoError(t, settings.Validate(), name)
+	}
 }
 
 // A release pins the module and the image to its own tag; any other build
