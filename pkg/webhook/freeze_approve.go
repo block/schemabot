@@ -33,8 +33,10 @@ func (h *Handler) handleFreezeApproveCommand(repo string, pr int, installationID
 //   - retry=false, err=nil — a terminal outcome that is the command's answer:
 //     an approval, a refusal SchemaBot words for the commenter (not an
 //     approver, an unknown or malformed ID, a request already approved or
-//     expired, one asked for elsewhere), a deployment with no service, or the
-//     silence of a fan-out deployment that does not store the request.
+//     expired, one asked for elsewhere), a deployment with no service or no
+//     freeze override storage, a comment whose author login could not be
+//     read, or the silence of a fan-out deployment that does not store the
+//     request.
 //   - retry=false, err!=nil — a GitHub App resolution failure while reading
 //     the approver teams: a re-drive reproduces it and no PR comment could be
 //     posted, so the error is recorded on the delivery as its only triage
@@ -134,6 +136,21 @@ func (h *Handler) answerFreezeApproveFailure(repo string, pr int, installationID
 		}
 		h.postFreezeApproveRetryableFailure(repo, pr, installationID, result, body)
 		return true, wrapped
+	case errors.Is(err, api.ErrPullRequestCommenterUnknown):
+		// The login comes from this delivery's payload, so every re-drive
+		// reads the same one; a new comment brings a new payload.
+		h.logger.Warn("freeze approve PR command stopped: the comment has no usable author login",
+			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy, "error", err)
+		h.postComment(repo, pr, installationID, templates.RenderFreezeOverrideApprovalUnavailable(
+			"SchemaBot could not read who wrote this comment. Comment the command again."))
+		return false, nil
+	case errors.Is(err, api.ErrFreezeOverrideStorageUnavailable):
+		// Storage is fixed when the server starts, so no re-drive finds it.
+		h.logger.Error("freeze approve PR command stopped: this server has no freeze override storage",
+			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy, "error", err)
+		h.postComment(repo, pr, installationID, templates.RenderFreezeOverrideApprovalUnavailable(
+			"This SchemaBot server has no freeze override storage. An operator must configure it on the server, then you can comment the command again."))
+		return false, nil
 	default:
 		h.logger.Error("freeze approve PR command failed",
 			"repo", repo, "pr", pr, "override_request", result.OverrideID, "requested_by", requestedBy, "error", err)

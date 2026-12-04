@@ -40,6 +40,16 @@ var ErrNotPullRequestApprover = errors.New("the commenter is not a freeze approv
 // commenter's standing could not be read. Nothing was approved.
 var ErrPullRequestApproverUnchecked = errors.New("could not check whether the commenter is a freeze approver")
 
+// ErrPullRequestCommenterUnknown is the cause of a failure because the
+// comment carried no usable login for its author. Nothing was approved, and
+// the same comment fails the same way on every attempt.
+var ErrPullRequestCommenterUnknown = errors.New("the commenter is unknown")
+
+// ErrFreezeOverrideStorageUnavailable is the cause of a failure because the
+// server has no freeze override storage. Nothing was approved, and no attempt
+// succeeds until the server is configured with storage.
+var ErrFreezeOverrideStorageUnavailable = errors.New("freeze override storage is not available")
+
 // PullRequestApprovalRefusedError is a refusal whose Message is fit to show
 // the commenter. The other errors from ApprovePullRequestOverride are
 // internal failures with nothing to show.
@@ -101,14 +111,14 @@ func approvalAlreadyLanded(ctx context.Context, overrides storage.FreezeOverride
 func (s *Service) ApprovePullRequestOverride(ctx context.Context, in PullRequestApproval) (*storage.FreezeOverrideRequest, error) {
 	login := strings.TrimSpace(in.Login)
 	if login == "" || in.Login != login {
-		return nil, errors.New("approve override from a pull request: the commenter is unknown")
+		return nil, fmt.Errorf("approve override from a pull request: %w", ErrPullRequestCommenterUnknown)
 	}
 	if !overrideIDPattern.MatchString(in.ID) {
 		// The word is the commenter's, so the reply does not repeat it.
 		return nil, refusedApproval(ErrInvalidOverrideRequestID, "That is not an override request ID; they look like `ovr-1a2b3c4d5e6f7a8b`.")
 	}
 	if s.storage == nil || s.storage.FreezeOverrides() == nil {
-		return nil, errors.New("approve override from a pull request: freeze override storage is not available")
+		return nil, fmt.Errorf("approve override from a pull request: %w", ErrFreezeOverrideStorageUnavailable)
 	}
 	overrides := s.storage.FreezeOverrides()
 
