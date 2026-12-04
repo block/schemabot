@@ -827,8 +827,8 @@ func submitRefusedByServer(err error) bool {
 // command holds nothing it could release, so cause is returned alone and no
 // unlock command is offered.
 //
-// A release the server may have received without answering leaves it unknown
-// whether the lock is still held, so the operator is told that instead of
+// A release whose result is unknown (see lockReleaseOutcomeUnknown) may have
+// removed the lock, so the operator is told it may still be held instead of
 // being told the lock was kept.
 func releaseUnsubmittedLock(ep, database, dbType, owner string, lockID int64, cause error) error {
 	if lockID == 0 {
@@ -853,13 +853,28 @@ func releaseUnsubmittedLock(ep, database, dbType, owner string, lockID int64, ca
 	case errors.Is(err, client.ErrLockNotOwned):
 		templates.WriteUnsubmittedLockHeldByAnotherOwner(database, dbType)
 		return cause
-	case client.ServerMayHaveActed(err):
+	case lockReleaseOutcomeUnknown(err):
 		templates.WriteUnsubmittedLockReleaseUnknown(database, dbType)
 		return errors.Join(cause, fmt.Errorf("release lock for %s: %w", database, err))
 	default:
 		templates.WriteUnsubmittedLockKept(database, dbType, err)
 		return errors.Join(cause, fmt.Errorf("release lock for %s: %w", database, err))
 	}
+}
+
+// lockReleaseOutcomeUnknown reports whether a failed lock release leaves it
+// unknown whether the lock is still held. The server may have received the
+// release without answering, or it may have answered with a server error. Any
+// 5xx counts: a gateway in front of the server can answer 502, 503 or 504
+// after the server released the lock, and the server answers 500 for a
+// storage error that can follow a delete that committed. A 4xx is the server
+// refusing the release before it deleted anything, so the lock was kept.
+func lockReleaseOutcomeUnknown(err error) bool {
+	if client.ServerMayHaveActed(err) {
+		return true
+	}
+	apiErr, ok := errors.AsType[*client.APIError](err)
+	return ok && apiErr.Status >= 500
 }
 
 // reportUnansweredLockAcquire is called when the request to take the database

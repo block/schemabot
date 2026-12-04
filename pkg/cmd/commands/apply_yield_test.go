@@ -182,30 +182,46 @@ func TestApplyYield_CancelledRolloutWithRunningSiblingKeepsLock(t *testing.T) {
 // not claim the lock was released, and still names the unlock command: this is
 // the one kept-lock case where the operator has nothing left to wait for.
 func TestYieldLock_ReleaseFailureKeepsLockAndReturnsError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		var body []byte
-		switch r.Method + " " + r.URL.Path {
-		case "GET /api/progress/apply/" + yieldTestApplyID:
-			body = []byte(`{"state":"completed","apply_id":"` + yieldTestApplyID + `"}`)
-		default:
-			w.WriteHeader(http.StatusInternalServerError)
-			body = []byte(`{"error":"storage unavailable"}`)
-		}
-		_, err := w.Write(body)
-		assert.NoError(t, err)
-	}))
-	t.Cleanup(server.Close)
+	server, releases := settledYieldServer(t, http.StatusForbidden, `{"error":"forbidden"}`)
 
-	var yieldErr error
-	out := stripAnsi(captureStdout(func() {
-		yieldErr = yieldLock(server.URL, "testdb", "mysql", "owner", "staging", yieldTestApplyID, acquiredLockRowID)
-	}))
+	out, yieldErr := runSettledYield(server, acquiredLockRowID)
 
 	require.ErrorContains(t, yieldErr, "release lock for testdb")
-	assert.Contains(t, out, "Lock kept for testdb (mysql) despite --yield: the server did not release it (")
-	assert.Contains(t, out, "schemabot unlock -d testdb -t mysql")
+	assert.Equal(t, int32(1), releases.Load(), out)
+	assert.Contains(t, out, "🔒 Lock kept for testdb (mysql) despite --yield: the server did not release it (forbidden).\n"+
+		"   Release it once nothing is left to run: schemabot unlock -d testdb -t mysql\n")
 	assert.NotContains(t, out, "Lock released")
+	assert.NotContains(t, out, "may still be held")
+}
+
+// A settled apply's lock release is answered with a server error. A gateway in
+// front of the server can send a 502 or 504 after the server released the
+// lock, and the server's own 500 can follow a delete that committed, so
+// --yield says the lock may still be held rather than that it was kept, and
+// still names the unlock command, which is right either way.
+func TestYieldLock_ServerErrorLeavesTheReleaseUnknown(t *testing.T) {
+	cases := map[string]struct {
+		status int
+		body   string
+	}{
+		"500 from the server": {status: http.StatusInternalServerError, body: `{"error":"internal error"}`},
+		"502 from a gateway":  {status: http.StatusBadGateway, body: `<html>502 Bad Gateway</html>`},
+		"504 from a gateway":  {status: http.StatusGatewayTimeout, body: `<html>504 Gateway Timeout</html>`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server, releases := settledYieldServer(t, tc.status, tc.body)
+
+			out, err := runSettledYield(server, acquiredLockRowID)
+
+			require.ErrorContains(t, err, "release lock for testdb")
+			assert.Equal(t, int32(1), releases.Load(), out)
+			assert.Contains(t, out, "🔒 Lock for testdb (mysql) may still be held: the release request failed, so its result is unknown.\n"+
+				"   Release it if it is still held: schemabot unlock -d testdb -t mysql\n")
+			assert.NotContains(t, out, "Lock kept")
+			assert.NotContains(t, out, "Lock released")
+		})
+	}
 }
 
 func TestYieldLock_EmptyApplyIDReturnsError(t *testing.T) {
