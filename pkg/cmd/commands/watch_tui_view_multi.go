@@ -289,4 +289,5 @@ func (m WatchModel) writeMultiDeploymentFooter(b *strings.Builder, model present
 		b.WriteString(dimStyle.Render("ESC to detach"))
 		b.WriteString("\n")
 	}
+	b.WriteString(m.cancelConfirmationFooter())
 }

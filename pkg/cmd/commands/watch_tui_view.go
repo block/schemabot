@@ -288,9 +288,7 @@ func (m WatchModel) progressSections() (string, string) {
 		f.WriteString("\n")
 	}
 
-	if m.cancelConfirming && !state.IsRunningApplyState(m.state) {
-		f.WriteString("\n" + m.cancelConfirmationLine() + "\n")
-	}
+	f.WriteString(m.cancelConfirmationFooter())
 	f.WriteString(m.changeGateFooter())
 
 	// Fetch error during active progress (mid-flight). State and tables are
@@ -373,9 +371,6 @@ const cutoverInProgressFooter = "Cutover in progress - please wait..."
 
 // formatFooter returns the standard footer.
 func (m WatchModel) formatFooter() string {
-	if m.cancelConfirming {
-		return m.cancelConfirmationLine()
-	}
 	dimStyle := lipgloss.NewStyle().Faint(true)
 	switch m.stopCommand() {
 	case presentation.StopCommandCancel:
@@ -387,11 +382,18 @@ func (m WatchModel) formatFooter() string {
 	}
 }
 
-// cancelConfirmationLine asks the operator to press c again before the
-// watcher sends a cancel, which cannot be resumed.
-func (m WatchModel) cancelConfirmationLine() string {
+// cancelConfirmationFooter asks the operator to press c again before the
+// watcher sends a cancel, which cannot be resumed, and is empty when no
+// question is pending. Every view renders it on its own, whatever footer its
+// state shows, since the second c cancels whether or not the question was
+// seen. It is wrapped to the window because the inline renderer cuts long
+// lines, which would hide how to answer.
+func (m WatchModel) cancelConfirmationFooter() string {
+	if !m.cancelConfirming {
+		return ""
+	}
 	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
-	return warn.Render(cancelConfirmationPrompt)
+	return "\n" + warn.Render(m.wrapToWindow(cancelConfirmationPrompt)) + "\n"
 }
 
 // cancelConfirmationPrompt is the question a first c asks.

@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -50,7 +52,6 @@ func TestWatcherAsksBeforeCancelling(t *testing.T) {
 	asked, cmd := pressKey(t, m, runeKey('c'))
 	assert.Nil(t, cmd, "one c sends nothing")
 	assert.False(t, asked.stopTriggered)
-	assert.Equal(t, cancelConfirmationPrompt, stripANSI(asked.formatFooter()))
 	assert.Contains(t, stripANSI(asked.View()), cancelConfirmationPrompt)
 
 	cancelled, cmd := pressKey(t, asked, runeKey('c'))
@@ -121,4 +122,37 @@ func TestEndedExitContextOffersStatus(t *testing.T) {
 		formatEndedExitContext("apply-abc123", "", "production"))
 	assert.Equal(t, "\n  Apply ID:  apply-abc123\n  Resume:    schemabot progress apply-abc123 -e production\n\n",
 		formatExitContext("apply-abc123", "", "production"))
+}
+
+// The question shows whatever footer the apply's state draws: after a
+// PlanetScale deployment was started with Enter, the watcher shows its
+// deploying line instead of the key footer, and a rollout whose deployments
+// all wait for cutover shows no stop key, yet a second c still cancels in
+// both, so the question must be on screen.
+func TestWatcherShowsTheQuestionWhateverFooterTheStateDraws(t *testing.T) {
+	deploying := cancellableIndexBuild(t)
+	deploying.engine = "planetscale"
+	deploying.buildWork = apitypes.BuildWork{}
+	deploying.deployTriggered = true
+	deploying.cancelConfirming = true
+	assert.Contains(t, stripANSI(deploying.View()), cancelConfirmationPrompt)
+
+	var rollout strings.Builder
+	waiting := cancellableIndexBuild(t)
+	waiting.cancelConfirming = true
+	waiting.writeMultiDeploymentFooter(&rollout, presentation.Apply{State: state.Apply.WaitingForCutover}, false)
+	assert.Contains(t, stripANSI(rollout.String()), cancelConfirmationPrompt)
+}
+
+// In a narrow terminal the question wraps rather than being cut, so the
+// operator still sees how to answer it.
+func TestWatcherWrapsTheQuestionToTheWindow(t *testing.T) {
+	m := cancellableIndexBuild(t)
+	m.windowWidth = 80
+	m.cancelConfirming = true
+	footer := stripANSI(m.cancelConfirmationFooter())
+	for line := range strings.SplitSeq(strings.TrimSpace(footer), "\n") {
+		assert.LessOrEqual(t, len([]rune(line)), 80, line)
+	}
+	assert.Contains(t, strings.Join(strings.Fields(footer), " "), "Press c again to cancel, or any other key to keep it running.")
 }
