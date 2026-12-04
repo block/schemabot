@@ -938,6 +938,11 @@ func (e *logEmitter) emit(kvs ...string) {
 // writes to stdout and one to stderr, and either can be redirected without the
 // other. Without color the line is the same bytes minus the escapes, which is
 // what makes a redirected log readable and a scraper's job the same either way.
+//
+// The values come from the server: table and deployment names, DDL, errors,
+// URLs. Their control runes are removed, so the only escapes in a line are the
+// colors it adds itself. Line breaks and tabs stay and are written as \n and
+// \t, so a multi-line value still reads as one line.
 func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 	paint := func(line []byte, code string) []byte {
 		if !colors || code == "" {
@@ -951,7 +956,7 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 	line = paint(line, ansiReset)
 
 	for i := 0; i+1 < len(kvs); i += 2 {
-		key, val := kvs[i], kvs[i+1]
+		key, val := kvs[i], ui.TerminalSafe(kvs[i+1])
 		line = append(line, ' ')
 		if key == "msg" {
 			// Message is rendered as just the value, with color

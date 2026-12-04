@@ -471,6 +471,74 @@ func runLogProgress(t *testing.T, frames ...*apitypes.ProgressResponse) string {
 	return stripANSI(output)
 }
 
+// The log-line watcher prints what the server sends: the apply ID, the deploy
+// request URL, the table, keyspace, deployment and target names, the DDL and
+// the apply's error. Each reaches the line without its control runes, so the
+// only escapes in the output are the watcher's own colors, and an agent or CI
+// job reading the log sees the text without a terminal acting on it.
+func TestWatchApplyProgressLogDropsTerminalEscapesFromServerText(t *testing.T) {
+	table := func(status string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{
+			TableName:  "orders" + terminalAttack,
+			Keyspace:   "commerce" + terminalAttack,
+			Deployment: "eu" + terminalAttack,
+			Target:     "shop-001" + terminalAttack,
+			DDL:        "ALTER TABLE `orders` ADD COLUMN `note` text" + terminalAttack,
+			Status:     status,
+		}
+	}
+	frames := []*apitypes.ProgressResponse{
+		{
+			ApplyID:  "apply-7f3a" + terminalAttack,
+			State:    state.Apply.Running,
+			Metadata: map[string]string{"deploy_request_url": "https://example.test/dr/1" + terminalAttack},
+			Tables:   []*apitypes.TableProgressResponse{table(state.Apply.Running)},
+		},
+		{
+			ApplyID:      "apply-7f3a" + terminalAttack,
+			State:        state.Apply.Failed,
+			ErrorMessage: "copy failed" + terminalAttack,
+			Tables:       []*apitypes.TableProgressResponse{table(state.Apply.Failed)},
+		},
+	}
+	polls := 0
+	poller := &progressPoller{
+		ctx:         t.Context(),
+		applyID:     "apply-log-test",
+		environment: "staging",
+		fetch: func() (*apitypes.ProgressResponse, error) {
+			require.Less(t, polls, len(frames), "watcher must exit on the final frame")
+			frame := frames[polls]
+			polls++
+			return frame, nil
+		},
+		sleep: func(time.Duration) {},
+	}
+	var watchErr error
+	output := stripANSI(captureOutput(t, func() {
+		watchErr = watchApplyProgressLog(poller, logHeartbeatDefault)
+	}))
+
+	require.ErrorIs(t, watchErr, ErrSilent, "a failed apply ends the watch after printing its failure")
+	for _, want := range []string{
+		"apply_id=apply-7f3a" + terminalAttackCleaned,
+		"url=https://example.test/dr/1" + terminalAttackCleaned,
+		"table=orders" + terminalAttackCleaned,
+		"keyspace=commerce" + terminalAttackCleaned,
+		"deployment=eu" + terminalAttackCleaned,
+		"target=shop-001" + terminalAttackCleaned,
+		// The DDL is collapsed to one line first, so its carriage return
+		// becomes a space rather than disappearing.
+		"text]0;owned[2J 31m\"",
+		`error="copy failed` + terminalAttackCleaned + `"`,
+	} {
+		assert.Contains(t, output, want)
+	}
+	for _, control := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+		assert.NotContains(t, output, control)
+	}
+}
+
 func TestWatchApplyProgressLog_SeparateTasks(t *testing.T) {
 	tests := []struct {
 		name   string

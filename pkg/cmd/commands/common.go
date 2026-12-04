@@ -644,7 +644,9 @@ func populateControlDisplayFields(database *string, progressResult *apitypes.Pro
 		return
 	}
 	if *database == "" {
-		*database = progressResult.Database
+		// Only printed, and the name is the server's, so its control runes
+		// are removed.
+		*database = ui.TerminalSafeLine(progressResult.Database)
 	}
 }
 
