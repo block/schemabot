@@ -228,7 +228,8 @@ If your tables belong to a dedicated owner role, read
 Once a statement holds its lock, it runs until it commits or its timeout ends
 it; it cannot be paused. A cancel ends an index build while it runs, a step
 still waiting for its lock, and every step that has not started. See
-[Control operations](#control-operations).
+[Control operations](#control-operations). In the CLI watcher, the first **c**
+asks before cancelling a running index build, and a second **c** cancels it.
 [Unsupported workflow features](#unsupported-workflow-features)
 lists the SchemaBot controls that do not apply to PostgreSQL.
 

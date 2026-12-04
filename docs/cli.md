@@ -883,7 +883,9 @@ and table files under `schema/commerce/` for the `commerce` keyspace.
 Use `--defer-deploy` to review the deploy request before starting deployment.
 The animation confirms the apply with `yes`, then uses **Enter** at the deploy
 prompt. During copying, **Esc** detaches and **c** cancels the deploy request
-permanently; PlanetScale cancellation cannot be resumed.
+permanently; PlanetScale cancellation cannot be resumed. Because of that, the
+first **c** asks, and a second **c** cancels. Any other key keeps the deploy
+request running.
 
 The CLI and PlanetScale console control the same deployment, with PlanetScale
 as the source of truth. You can run the cutover, revert, or close the revert window
