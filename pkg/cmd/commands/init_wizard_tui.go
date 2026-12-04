@@ -287,7 +287,7 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if (m.step == 3 || m.step == 4) && !m.connectionChecked {
-				return m, tea.Batch(m.checkConnection(), m.spinner.Tick)
+				return m, tea.Batch(m.checkConnection(), m.spin())
 			}
 			if m.step != 0 {
 				m.fields[m.step].value = strings.TrimSpace(m.input.Value())
@@ -373,7 +373,7 @@ func (m *initWizard) contentView() string {
 				b.WriteString(wrap.Render(m.connectionSummary) + "\n\n")
 				b.WriteString(muted.Render("Credentials stay in your environment.") + "\n\n")
 				if m.checkingConnection {
-					b.WriteString(m.spinner.View() + " Checking connection…\n\n")
+					b.WriteString(m.waiting() + " Checking connection…\n\n")
 				}
 				if m.connectionChecked {
 					b.WriteString(s.Success.Render("✓ Connected") + "\n\n")
@@ -418,6 +418,24 @@ func (m *initWizard) contentView() string {
 		b.WriteString(s.Keys("enter", "finish setup", "shift+tab", "back", "esc", "cancel"))
 	}
 	return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String())
+}
+
+// spin starts the spinner while the wizard waits on a check. Without color
+// nothing on the screen moves, so it starts nothing.
+func (m *initWizard) spin() tea.Cmd {
+	if !m.styles.Color {
+		return nil
+	}
+	return m.spinner.Tick
+}
+
+// waiting is the marker beside a check the wizard waits on: the spinner, or
+// a fixed marker without color.
+func (m *initWizard) waiting() string {
+	if !m.styles.Color {
+		return m.styles.Accent.Render(termui.GlyphRunning)
+	}
+	return m.spinner.View()
 }
 
 func (m *initWizard) View() string {

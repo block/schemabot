@@ -233,3 +233,11 @@ func TestInitProgressMarksASignalStopAsStopped(t *testing.T) {
 	assert.True(t, model.finished.stopped)
 	assert.False(t, model.stopping, "no key was pressed")
 }
+
+// Without color the wizard's waits do not move either: checking a
+// connection starts no spinner, and shows the fixed marker.
+func TestInitWizardWaitsWithoutMotionWithoutColor(t *testing.T) {
+	m := newInitWizard(&InitCmd{}, "default", io.Discard)
+	assert.Nil(t, m.spin(), "no spinner ticks without color")
+	assert.Equal(t, termui.GlyphRunning, m.waiting())
+}

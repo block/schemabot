@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -61,4 +62,13 @@ func TestSpinnerCycles(t *testing.T) {
 	assert.Equal(t, Spinner(0), Spinner(1), "the spinner turns once every SpinnerSlowdown ticks")
 	assert.NotEqual(t, Spinner(0), Spinner(SpinnerSlowdown))
 	assert.Equal(t, Spinner(0), Spinner(10*SpinnerSlowdown))
+}
+
+// Plain styles carry no foreground color, since rendering an adaptive color
+// asks the terminal for its background even when the output is plain.
+func TestPlainStylesHaveNoColor(t *testing.T) {
+	s := New(io.Discard, false)
+	for _, style := range []lipgloss.Style{s.Accent, s.Success, s.Warning, s.Danger, s.Muted} {
+		assert.Equal(t, lipgloss.NoColor{}, style.GetForeground())
+	}
 }

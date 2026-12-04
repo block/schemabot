@@ -61,18 +61,23 @@ func New(out io.Writer, color bool) Styles {
 		// colors rather than none.
 		r.SetColorProfile(termenv.ANSI256)
 	}
+	if !color {
+		// Plain styles carry no color at all. Rendering an adaptive color,
+		// even as plain text, asks the terminal for its background first,
+		// and that query can wait seconds for an answer.
+		plain := r.NewStyle()
+		return Styles{Renderer: r, Accent: plain, Success: plain, Warning: plain, Danger: plain, Muted: plain, Bold: r.NewStyle().Bold(true)}
+	}
 	return Styles{
 		Renderer: r,
-		Color:    color,
-		// Asking the terminal for its background can wait seconds for an
-		// answer, and without color nothing uses it.
-		dark:    color && r.HasDarkBackground(),
-		Accent:  r.NewStyle().Foreground(accent),
-		Success: r.NewStyle().Foreground(success),
-		Warning: r.NewStyle().Foreground(warning),
-		Danger:  r.NewStyle().Foreground(danger),
-		Muted:   r.NewStyle().Foreground(muted),
-		Bold:    r.NewStyle().Bold(true),
+		Color:    true,
+		dark:     r.HasDarkBackground(),
+		Accent:   r.NewStyle().Foreground(accent),
+		Success:  r.NewStyle().Foreground(success),
+		Warning:  r.NewStyle().Foreground(warning),
+		Danger:   r.NewStyle().Foreground(danger),
+		Muted:    r.NewStyle().Foreground(muted),
+		Bold:     r.NewStyle().Bold(true),
 	}
 }
 

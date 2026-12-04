@@ -95,7 +95,7 @@ func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.String() == "enter" {
-			return m, tea.Batch(m.discoverNamespaces(), m.spinner.Tick)
+			return m, tea.Batch(m.discoverNamespaces(), m.spin())
 		}
 		return m, nil
 	}
@@ -138,7 +138,7 @@ func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 func (m *initWizard) namespaceView() string {
 	if m.discovering {
-		return m.spinner.View() + " Connecting and finding your namespaces…\n\nYou can cancel while we connect.\n"
+		return m.waiting() + " Connecting and finding your namespaces…\n\nYou can cancel while we connect.\n"
 	}
 	if len(m.names) == 0 {
 		return m.styles.Keys("enter", "try again", "m", "enter namespaces manually", "shift+tab", "back") + "\n"
@@ -182,7 +182,7 @@ func (m *initWizard) advance() tea.Cmd {
 		m.input.SetValue("")
 		m.input.Placeholder = "Search namespaces"
 		m.names = nil
-		return tea.Batch(m.discoverNamespaces(), m.spinner.Tick)
+		return tea.Batch(m.discoverNamespaces(), m.spin())
 	}
 	return nil
 }

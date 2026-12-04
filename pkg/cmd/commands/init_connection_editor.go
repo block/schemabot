@@ -49,7 +49,7 @@ func (m *initWizard) useDraftConnection(dsn string) tea.Cmd {
 	m.input.EchoMode = textinput.EchoNormal
 	m.connectionSummary = initConnectionDestination(m.fields[0].value, dsn)
 	m.connectionEditor.mode = "ready"
-	return tea.Batch(m.checkConnection(), m.spinner.Tick)
+	return tea.Batch(m.checkConnection(), m.spin())
 }
 func (m *initWizard) loadConnectionDetail() {
 	e := &m.connectionEditor
@@ -107,7 +107,7 @@ func (m *initWizard) connectionKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 					m.input.SetValue(m.fields[m.step].value)
 					m.connectionSummary = initConnectionDestination(m.fields[0].value, dsn)
 					e.mode = "ready"
-					return true, tea.Batch(m.checkConnection(), m.spinner.Tick)
+					return true, tea.Batch(m.checkConnection(), m.spin())
 				}
 				choice--
 			}
@@ -236,7 +236,7 @@ func (m *initWizard) connectionEditorView() string {
 	if e.mode == "ready" || e.mode == "reference" {
 		switch {
 		case m.checkingConnection:
-			b.WriteString("\n\n" + m.spinner.View() + " Checking connection…")
+			b.WriteString("\n\n" + m.waiting() + " Checking connection…")
 			help = s.Hints("shift+tab back", "esc cancel")
 		case m.err != "":
 			b.WriteString("\n\n" + failure.Render(initConnectionFailure(m.err)))
