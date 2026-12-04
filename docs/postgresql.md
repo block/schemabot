@@ -85,7 +85,7 @@ early release.
 | Rewriting a table, such as changing a column's type | Blocked. It needs pg-sprite's copy-and-swap, which is still in preview |
 | `ALTER TABLE` on a table larger than the size limit, unless it only changes the catalog | Blocked, for the same reason |
 | Dropping a foreign key a schema file cannot declare, or one the plan would drop before its replacement is in place | Blocked. See [Foreign keys](#foreign-keys) |
-| Removing or reordering an enum type's labels | Blocked |
+| Reordering an enum type's labels, or listing a new label in place of a live one | Blocked. Removing a label is not blocked, but the label stays: see [Enum types](#enum-types) |
 | `stop`, `start`, `cutover`, deferred cutover, `revert`, `skip-revert` | Not available. `cancel` is, within the limits in [Control operations](#control-operations). See [Unsupported workflow features](#unsupported-workflow-features) |
 | Some changes to a partitioned table's parent | Refused when the apply runs. See [Partitioned tables](#partitioned-tables) |
 | Row-level security changes and structural changes to one existing table in the same plan | Blocked. See [Row-level security](#row-level-security) |
@@ -214,7 +214,7 @@ If your tables belong to a dedicated owner role, read
 | Changing an index's definition | Replaced in three steps: the new definition is built concurrently as `<name>_new`, the old index is dropped, and the new one takes its name. The old index keeps serving until the new one is valid. The drop needs `--allow-unsafe`. See [Changing an index](#changing-an-index) |
 | Changing a constraint's definition | Replaced so the old rule keeps enforcing until the new one is in place. A primary key or unique constraint builds its new index concurrently, then swaps it in. A `CHECK` or foreign key is swapped to the new rule `NOT VALID`, then validated. The swap needs `--allow-unsafe`. See [Changing a constraint](#changing-a-constraint) |
 | A new table, with its indexes | Runs together: the table, then its indexes, built without `CONCURRENTLY` because nothing reads the table yet. See [Greenfield tables](#greenfield-tables) |
-| A new enum type, or a new label on an existing one | A new type runs as one `CREATE TYPE ... AS ENUM`. Each new label runs as `ALTER TYPE ... ADD VALUE`, one per step. Both run before the table changes. A new type and the new tables that use it run as one transaction; an existing table that starts using a new type is refused until the type is applied. Removing a label fails the plan. See [Enum types](#enum-types) |
+| A new enum type, or a new label on an existing one | A new type runs as one `CREATE TYPE ... AS ENUM`. Each new label runs as `ALTER TYPE ... ADD VALUE`, one per step. Both run before the table changes. A new type and the new tables that use it run as one transaction; an existing table that starts using a new type is refused until the type is applied. A label the file leaves out stays on the type, and the plan warns. See [Enum types](#enum-types) |
 | Row-level security policies on an existing table | Run in one transaction, after you explicitly approve them, because they change who can read rows. See [Row-level security](#row-level-security) |
 | A new table with row-level security | Runs in one transaction: the table, its RLS setting, and its policies, so the table never exists without them. It holds no rows, so it needs no approval. See [Row-level security](#row-level-security) |
 | Adding a foreign key | Runs in two steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT`, which checks existing rows while writes continue. See [Foreign keys](#foreign-keys) |
@@ -818,7 +818,8 @@ The plan compares the file with the live type of that name:
 | Declares a type the schema does not have | One `CREATE TYPE ... AS ENUM` with the file's labels in order |
 | Lists every label the type has | No change |
 | Lists a label the type does not have | One `ALTER TYPE ... ADD VALUE` per label, placed `BEFORE` the next live label when the file lists it ahead of one |
-| Leaves out a live label, or reorders labels | Blocked, naming the file. The other files still plan. PostgreSQL cannot drop or move a label. Keep the label in the file, or rename it with `ALTER TYPE ... RENAME VALUE` |
+| Leaves out a live label | No change to the type, since PostgreSQL cannot drop a label. The plan warns that the label stays (`enum_label_kept`). To stop using the label, change the rows that hold it. To give it a new name, rename it with `ALTER TYPE ... RENAME VALUE` |
+| Reorders labels, or lists a new label in place of a live one | Blocked, naming the file. The other files still plan. PostgreSQL cannot move a label. Keep the live labels in their order |
 | Declares a name that holds another kind of type | Blocked, naming the file. The other files still plan. A plan never replaces a type |
 | Declares a type that another file in the namespace also declares | Fails |
 | Declares a new type under the name of a table another file declares | Fails, naming both files. A table's row type takes the table's name |

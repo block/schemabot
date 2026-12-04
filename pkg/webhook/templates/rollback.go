@@ -227,11 +227,11 @@ func RollbackUndoRemedy(applyID string, pr PRState) string {
 	const nonce = "a `# nonce` line in `schemabot.yaml`"
 	switch pr {
 	case PRStateOpen:
-		return fmt.Sprintf("To undo apply %s, revert the change in the schema files of this PR, add or toggle %s so the directory is still planned, and apply again.", applyID, nonce)
+		return fmt.Sprintf("To undo %s, revert the change in the schema files of this PR, add or toggle %s so the directory is still planned, and apply again.", applyID, nonce)
 	case PRStateMerged:
-		return fmt.Sprintf("To undo apply %s, open a PR that reverts the change in the schema files, and apply it there.", applyID)
+		return fmt.Sprintf("To undo %s, open a PR that reverts the change in the schema files, and apply it there.", applyID)
 	case PRStateClosed:
-		return fmt.Sprintf("To undo apply %s, open a PR that only adds or toggles %s, and apply it there to bring the database back to the schema on the default branch.", applyID, nonce)
+		return fmt.Sprintf("To undo %s, open a PR that only adds or toggles %s, and apply it there to bring the database back to the schema on the default branch.", applyID, nonce)
 	default:
 		return ""
 	}

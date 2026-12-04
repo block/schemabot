@@ -803,7 +803,7 @@ func TestRollbackUndoRemedyFitsTheRoomTheRefusalKeeps(t *testing.T) {
 	for _, pr := range []PRState{PRStateOpen, PRStateMerged, PRStateClosed} {
 		remedy := RollbackUndoRemedy(applyID, pr)
 		require.NotEmpty(t, remedy)
-		assert.Contains(t, remedy, "To undo apply "+applyID)
+		assert.Contains(t, remedy, "To undo "+applyID+",")
 		assert.LessOrEqual(t, utf8.RuneCountInString(". "+remedy), presentation.RollbackUndoReserve, remedy)
 	}
 	assert.Empty(t, RollbackUndoRemedy(applyID, PRStateUnknown))

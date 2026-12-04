@@ -335,7 +335,7 @@ func TestRenderPlanComment_AttributionRidesOnlyOnFindingsThatUndoTheOwnersWork(t
 	assert.Contains(t, out, "`events`: DROP INDEX removes the index (changed by open PR [#190](https://github.com/acme/orders/pull/190))\n")
 	assert.Contains(t, out, "`events`: DROP COLUMN discards the column's data\n", "the rename is this PR's own change")
 	assert.Equal(t, 1, strings.Count(out, "(changed by open PR"))
-	assert.Contains(t, out, "a change another PR applied before merging shows up here as one to undo")
+	assert.Contains(t, out, "If this PR does not mean to change that work, wait for the named PR to merge")
 	assert.NotContains(t, out, "Check before applying", "the attribution rides on the finding that undoes the other PR's index")
 }
 
@@ -358,7 +358,7 @@ func TestRenderPlanComment_AttributionWithNoMatchingFindingKeepsItsSection(t *te
 	out := RenderPlanComment(*data)
 
 	assert.NotContains(t, out, "(changed by open PR")
-	assert.NotContains(t, out, "shows up here as one to undo", "no finding carries a note to explain")
+	assert.NotContains(t, out, "wait for the named PR to merge", "no finding carries a note to explain")
 	assert.Contains(t, out, "**Check before applying**: 1 destructive change SchemaBot cannot attribute to this PR")
 }
 

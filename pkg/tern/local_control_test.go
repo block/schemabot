@@ -2311,7 +2311,7 @@ func TestLocalClient_PendingCancelResolvesPostgresLastStepDecline(t *testing.T) 
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "operator",
 	}}}
-	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{task}, controlRequests, eng)
 
 	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
@@ -2479,7 +2479,7 @@ func TestLocalClient_PendingCancelWaitsForTheRunningStepWhenAStepIsQueued(t *tes
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "operator",
 	}}}
-	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, queued}, controlRequests, eng)
 	logs := client.storage.ApplyLogs().(*controlTestApplyLogStore)
 
@@ -2572,7 +2572,7 @@ func TestLocalClient_OperationDriveLeavesASharedCancelPendingForItsSiblings(t *t
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "operator",
 	}}}
-	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, siblingQueued}, controlRequests, eng)
 	ctx := storage.WithOperationLease(t.Context(), storage.OperationLease{
 		ApplyID:     apply.ID,

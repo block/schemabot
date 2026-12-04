@@ -97,7 +97,7 @@ func TestRenderPlanComment_AttributionRidesOnTheUnsafeFinding(t *testing.T) {
 	out := RenderPlanComment(*data)
 
 	assert.Contains(t, out, "1. `transfer_events`: DROP COLUMN discards the column's data (changed by open PR [#4790](https://github.com/acme/payments/pull/4790))\n2. `refund_backfill`: DROP TABLE removes all data\n")
-	assert.Contains(t, out, "a change another PR applied before merging shows up here as one to undo")
+	assert.Contains(t, out, "wait for the named PR to merge, then merge the base branch into this branch")
 	assert.NotContains(t, out, "Check before applying", "the attribution is not repeated in a section of its own")
 	_, footer, found := strings.Cut(out, "▶️ **To apply**")
 	require.True(t, found, "the comment offers an apply")

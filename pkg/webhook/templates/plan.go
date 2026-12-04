@@ -4064,11 +4064,11 @@ func unsafeFindingsShown(total, drops int) int {
 	return shown
 }
 
-// writeUnsafeAttributionDisclosure explains why another pull request's change
-// shows up as one to undo, when any finding carries an attribution note.
+// writeUnsafeAttributionDisclosure says what an attribution note means and
+// what to do about it, when any finding carries one.
 func writeUnsafeAttributionDisclosure(sb *strings.Builder, changes []UnsafeChangeData, attributionNotes *unsafeAttribution) {
 	if slices.ContainsFunc(changes, attributionNotes.carriesNote) {
-		sb.WriteString("\nA plan diffs this PR's schema files against the live database, so a change another PR applied before merging shows up here as one to undo.\n")
+		sb.WriteString("\nEach open PR named above applied its change to that object before merging, and this PR's schema files differ from it there. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.\n")
 	}
 }
 

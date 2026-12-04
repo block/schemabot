@@ -6042,9 +6042,9 @@ func TestValidateRollbackSourceApplyNamesTheTablesThatKeptThePlanFromSaving(t *t
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, "apply apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
+	assert.Equal(t, "apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
 		"documents (row security is managed on this table), notes (row security is managed on this table). "+
-		"To undo apply apply_blocked, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+		"To undo apply_blocked, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // A plan blocked from saving by many tables with long reasons lists as many
@@ -6071,7 +6071,7 @@ func TestValidateRollbackSourceApplyKeepsTheRemedyAfterALongBlockerList(t *testi
 	assert.LessOrEqual(t, utf8.RuneCountInString(msg), presentation.MaxErrorLen)
 	assert.Equal(t, msg, presentation.InlineError(msg), "a PR comment shows the refusal uncut")
 	assert.Contains(t, msg, "customer_documents_00 (row security is managed on this table, and SchemaBot can't write its policies yet)")
-	assert.Regexp(t, `, \d+ more tables\. To undo apply apply_blocked, apply schema files without its change: .*schemabot\.yaml.\.$`, msg)
+	assert.Regexp(t, `, \d+ more tables\. To undo apply_blocked, apply schema files without its change: .*schemabot\.yaml.\.$`, msg)
 }
 
 // Every rollback the source check refuses names what to do next: wait for an
@@ -6092,7 +6092,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Running
 				return nil
 			},
-			want: "apply apply_src is running; rollback requires a completed apply. Run the rollback again after it completes.",
+			want: "apply_src is running; rollback requires a completed apply. Run the rollback again after it completes.",
 		},
 		{
 			name: "apply failed",
@@ -6100,7 +6100,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Failed
 				return nil
 			},
-			want: "apply apply_src is failed; rollback requires a completed apply. To undo apply apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src is failed; rollback requires a completed apply. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name: "apply cancelled",
@@ -6108,7 +6108,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Cancelled
 				return nil
 			},
-			want: "apply apply_src is cancelled; rollback requires a completed apply. To undo apply apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src is cancelled; rollback requires a completed apply. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name: "apply stopped",
@@ -6116,7 +6116,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Stopped
 				return nil
 			},
-			want: "apply apply_src is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply superseded while stopped",
@@ -6125,7 +6125,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.SupersededBy = "apply_next"
 				return nil
 			},
-			want: "apply apply_src was superseded by apply apply_next, which took over its unfinished work, so it cannot be started or rolled back. Check apply apply_next for the outcome of this work, and roll that apply back once it completes.",
+			want: "apply_src was superseded by apply_next, which took over its unfinished work, so it cannot be started or rolled back. Check apply_next for the outcome of this work, and roll it back once it completes.",
 		},
 		{
 			name: "apply waiting for its deferred deploy",
@@ -6133,7 +6133,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.WaitingForDeploy
 				return nil
 			},
-			want: "apply apply_src is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.",
+			want: "apply_src is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.",
 		},
 		{
 			name: "apply waiting for cutover",
@@ -6141,7 +6141,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.WaitingForCutover
 				return nil
 			},
-			want: "apply apply_src is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply in its revert window",
@@ -6149,7 +6149,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.RevertWindow
 				return nil
 			},
-			want: "apply apply_src is in its revert window; rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.",
+			want: "apply_src is in its revert window; rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.",
 		},
 		{
 			name: "apply paused",
@@ -6157,7 +6157,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Paused
 				return nil
 			},
-			want: "apply apply_src is paused after a failed deployment; rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.",
+			want: "apply_src is paused after a failed deployment; rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.",
 		},
 		{
 			name: "apply waiting for a retry",
@@ -6165,7 +6165,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.FailedRetryable
 				return nil
 			},
-			want: "apply apply_src is waiting for a retry; rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is waiting for a retry; rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply reverted",
@@ -6173,7 +6173,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Reverted
 				return nil
 			},
-			want: "apply apply_src was reverted, so its change is already undone and there is nothing to roll back.",
+			want: "apply_src was reverted, so its change is already undone and there is nothing to roll back.",
 		},
 		{
 			name: "apply from the CLI",
@@ -6205,12 +6205,12 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				p.Namespaces["orders"].OriginalFilesCaptured = false
 				return nil
 			},
-			want: "apply apply_src can't be rolled back: its plan didn't save the schema it started from. To undo apply apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src can't be rolled back: its plan didn't save the schema it started from. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name:  "no completed task",
 			setup: func(*storage.Apply, *storage.Plan) []*storage.Task { return nil },
-			want:  "no completed schema change task found for database orders environment staging. To undo apply apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want:  "no completed schema change task found for database orders environment staging. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 	}
 	for _, tc := range cases {
@@ -6250,8 +6250,8 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_newer (org/repo#2). "+
-		"To undo apply apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+	assert.Equal(t, "apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply_newer (org/repo#2). "+
+		"To undo apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // When the latest schema change is itself a rollback, the refusal says so: a
@@ -6277,8 +6277,8 @@ func TestValidateRollbackSourceApplyNamesALatestRollbackAsOne(t *testing.T) {
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_rollback (org/repo#1), a rollback; "+
-		"rolling it back redoes the change it undid. To undo apply apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+	assert.Equal(t, "apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply_rollback (org/repo#1), a rollback; "+
+		"rolling it back redoes the change it undid. To undo apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // A rollout whose targets are each planned against their own schema runs every

@@ -1507,7 +1507,7 @@ DROP TABLE `reconcile_state`;
 1. `orders`: DROP COLUMN discards the column's data (changed by open PR [#4820](https://github.com/block/schemabot/pull/4820))
 2. `reconcile_state`: DROP TABLE removes all data (changed by open PR [#4821](https://github.com/block/schemabot/pull/4821))
 
-A plan diffs this PR's schema files against the live database, so a change another PR applied before merging shows up here as one to undo.
+Each open PR named above applied its change to that object before merging, and this PR's schema files differ from it there. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.
 
 📋 **Plan**: **1** table to alter, **1** table to drop
 
@@ -9736,7 +9736,7 @@ Nothing else to roll back: every table the apply changed already matches its sta
 **Database**: `testapp`
 **Environment**: `staging`
 
-Apply apply_8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). To undo apply apply_8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
+Apply_8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply_3b7d9e2f (block/schemabot#42). To undo apply_8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
 </details>
 
 <details>
