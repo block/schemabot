@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	mysql "github.com/block/mysql"
@@ -69,6 +70,12 @@ func TestE2EPlanEngineRefusalFailsCheckAndExplainsOnComment(t *testing.T) {
 	comment := awaitCommentContaining(t, result, "> "+html.EscapeString(refusal))
 	assert.Contains(t, comment, "## ❌ Plan Failed")
 	assert.NotContains(t, comment, unexpectedFailureMessage)
+	// The refusal is the whole of the Error section, so no raw error text
+	// follows it.
+	_, errorSection, found := strings.Cut(comment, "### Error\n\n")
+	require.True(t, found, "the comment has an Error section")
+	errorSection, _, _ = strings.Cut(errorSection, "\n<!--")
+	assert.Equal(t, "> "+html.EscapeString(refusal), errorSection)
 	targetCfg, err := mysql.ParseDSN(e2eTargetDSN)
 	require.NoError(t, err)
 	assert.NotContains(t, comment, targetCfg.Addr, "the comment must not name the target's address")
@@ -89,6 +96,9 @@ func TestE2EPlanEngineRefusalFailsCheckAndExplainsOnComment(t *testing.T) {
 	require.NotNil(t, aggregate.Output)
 	assert.Equal(t, planFailedCheckText, aggregate.Output.Title)
 	assert.NotContains(t, aggregate.Output.Summary, targetCfg.Addr, "the Check Run must not name the target's address")
+	assert.Contains(t, aggregate.Output.Summary,
+		fmt.Sprintf("| `%s` | mysql | %s | Failed |", dbName, planFailedCheckSummary),
+		"the Check Run names the database that could not plan and points at the plan comment")
 
 	// The refusal is the operator's to fix, so it is a warning, not an error.
 	failures := logRecordsContaining(t, logs, "plan execution failed")
