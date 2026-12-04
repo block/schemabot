@@ -100,7 +100,9 @@ Integrated setup refuses to adopt an existing `schemabot` database silently. If 
 prepared one for SchemaBot, choose Standalone and provide its connection explicitly.
 
 Another database on the same server joins the runtime that already keeps its state there.
-Choose Integrated again, with a connection that uses the same host and port. If another
+Choose Integrated again, with a connection that uses the same host and port. A PostgreSQL
+connection that lists more than one host never joins, since it reaches whichever host answers
+first. If another
 runtime already keeps its state in the server's `schemabot` database, init names that
 runtime and the `--runtime` flag that adds this database to it.
 

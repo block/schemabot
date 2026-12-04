@@ -21,18 +21,14 @@ func (c *ServerConfig) ValidateStorageIsolation() error {
 	if err != nil {
 		return fmt.Errorf("resolve storage dialect: %w", err)
 	}
+	resolved, dsn, err := c.ResolveStorageDSN()
+	if err != nil {
+		return fmt.Errorf("resolve storage: %w", err)
+	}
 	if c.Storage.DSNFrom == nil {
-		resolved, err := c.resolveStorageDSN()
-		if err != nil {
-			return fmt.Errorf("resolve storage: %w", err)
-		}
 		if name, unset := unsetEnvReference(c.Storage.DSN, resolved); unset {
 			return fmt.Errorf("storage: environment variable %s is not set", name)
 		}
-	}
-	dsn, err := c.StorageDSN()
-	if err != nil {
-		return fmt.Errorf("resolve storage: %w", err)
 	}
 	storageName, err := connectionDatabaseName(dialect, dsn)
 	if err != nil {

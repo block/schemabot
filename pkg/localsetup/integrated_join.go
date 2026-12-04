@@ -1,11 +1,11 @@
 package localsetup
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/block/mysql"
@@ -14,7 +14,6 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/localruntime"
-	"github.com/block/schemabot/pkg/secrets"
 )
 
 // integratedStateDatabase is the database integrated setup creates for
@@ -98,15 +97,30 @@ func joinsIntegratedStorage(existing, requested *api.ServerConfig) (bool, error)
 		return false, nil
 	}
 	existingAt, err := stateDatabaseAddress(existing, string(existingDialect))
+	if errors.Is(err, errSeveralServers) {
+		slog.Info("integrated storage join declined: the runtime's storage connection names more than one server, so which one it reaches depends on availability")
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("runtime storage: %w", err)
 	}
 	requestedAt, err := stateDatabaseAddress(requested, string(requestedDialect))
+	if errors.Is(err, errSeveralServers) {
+		slog.Info("integrated storage join declined: the requested storage connection names more than one server, so which one it reaches depends on availability")
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("requested storage: %w", err)
 	}
 	return existingAt == requestedAt, nil
 }
+
+// errSeveralServers is a storage connection that names more than one server.
+// The driver tries them in turn and connects to the first that answers, so
+// which server, and so which state database, a connection reaches depends on
+// which servers answer when it connects. Two such connections cannot be shown
+// to share a state database, whatever their endpoints, so they never join.
+var errSeveralServers = errors.New("the storage connection names more than one server")
 
 // stateDatabaseAddress is the server address and database cfg's storage
 // connects to. A reference that resolves to nothing, such as an env:
@@ -115,7 +129,7 @@ func joinsIntegratedStorage(existing, requested *api.ServerConfig) (bool, error)
 // The reference is resolved through the registered secret resolvers, the way
 // the runtime resolves it.
 func stateDatabaseAddress(cfg *api.ServerConfig, dialect string) (string, error) {
-	resolved, err := secrets.Resolve(cfg.Storage.DSN, "")
+	resolved, dsn, err := cfg.ResolveStorageDSN()
 	if err != nil {
 		return "", fmt.Errorf("resolve storage connection: %w", err)
 	}
@@ -124,10 +138,6 @@ func stateDatabaseAddress(cfg *api.ServerConfig, dialect string) (string, error)
 			return "", fmt.Errorf("environment variable %s is not set", name)
 		}
 		return "", fmt.Errorf("storage connection resolves to nothing")
-	}
-	dsn, err := cfg.StorageDSN()
-	if err != nil {
-		return "", fmt.Errorf("resolve storage connection: %w", err)
 	}
 	switch dialect {
 	case "mysql":
@@ -141,7 +151,7 @@ func stateDatabaseAddress(cfg *api.ServerConfig, dialect string) (string, error)
 		if err != nil {
 			return "", fmt.Errorf("invalid PostgreSQL storage connection")
 		}
-		return postgresStateAddress(parsed.Host, parsed.Port, parsed.Database, parsed.Fallbacks), nil
+		return postgresStateAddress(parsed.Host, parsed.Port, parsed.Database, parsed.Fallbacks)
 	default:
 		return "", fmt.Errorf("integrated storage is not available for this engine")
 	}
@@ -206,20 +216,17 @@ func runtimeKeepsStateAt(dir, dialect, want string) bool {
 	return got == want
 }
 
-// postgresStateAddress is every endpoint a PostgreSQL connection may reach,
-// with its database. A connection string can name several hosts, and the
-// driver falls back to the next when one is unreachable, so two connections
-// reach the same state database only when every endpoint matches. Fallbacks
-// that differ only in TLS settings name the same endpoint and appear once.
-func postgresStateAddress(host string, port uint16, database string, fallbacks []*pgconn.FallbackConfig) string {
+// postgresStateAddress is the server and database a PostgreSQL connection
+// reaches. A connection string can name several hosts, and the driver
+// connects to the first that answers, so a connection naming more than one
+// server is refused with errSeveralServers. Fallbacks that differ only in TLS
+// settings name the same server and do not count as another.
+func postgresStateAddress(host string, port uint16, database string, fallbacks []*pgconn.FallbackConfig) (string, error) {
 	primary := fmt.Sprintf("%s:%d", host, port)
-	endpoints := []string{primary}
 	for _, fallback := range fallbacks {
-		endpoint := fmt.Sprintf("%s:%d", fallback.Host, fallback.Port)
-		if !slices.Contains(endpoints, endpoint) {
-			endpoints = append(endpoints, endpoint)
+		if endpoint := fmt.Sprintf("%s:%d", fallback.Host, fallback.Port); endpoint != primary {
+			return "", fmt.Errorf("%w: %s and %s", errSeveralServers, primary, endpoint)
 		}
 	}
-	slices.Sort(endpoints[1:])
-	return strings.Join(endpoints, ",") + "/" + database
+	return primary + "/" + database, nil
 }

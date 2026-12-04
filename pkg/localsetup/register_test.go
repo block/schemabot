@@ -230,24 +230,36 @@ func TestRuntimeKeepingStateAtNamesTheOwningRuntime(t *testing.T) {
 	require.Empty(t, runtimeKeepingStateAt(drizzle, integratedRegistration("other_app", "postgres", "env:ELSEWHERE_DSN")))
 }
 
-// A PostgreSQL connection can name several hosts, and the driver falls back
-// to the next when one is unreachable. Two integrated storages are the same
-// state database only when every endpoint matches, so a registration that
-// shares the first host but falls back elsewhere is refused.
-func TestRegisterComparesEveryPostgresEndpoint(t *testing.T) {
-	t.Setenv("PRISMA_DSN", "host=unreachable,server_a port=5432 user=u dbname=prisma_app")
+// A PostgreSQL connection can name several hosts, and the driver connects to
+// the first that answers, so which server it reaches depends on which servers
+// answer when it connects. A registration whose integrated storage names more
+// than one server never joins, whatever order or endpoints it lists: the two
+// runtimes could reach different state databases. Fallbacks that differ only
+// in TLS settings name one server, so that registration joins.
+func TestRegisterNeverJoinsAPostgresConnectionNamingSeveralServers(t *testing.T) {
+	t.Setenv("PRISMA_DSN", "host=server_a,server_b port=5432 user=u dbname=prisma_app")
 	m := localruntime.Manager{Dir: filepath.Join(t.TempDir(), "local")}
 	_, err := Register(m, integratedRegistration("prisma_app", "postgres", "env:PRISMA_DSN"))
 	require.NoError(t, err)
 
-	t.Setenv("DRIZZLE_DSN", "host=unreachable,server_b port=5432 user=u dbname=drizzle_app")
-	_, err = Register(m, integratedRegistration("drizzle_app", "postgres", "env:DRIZZLE_DSN"))
-	_, ok := errors.AsType[*StorageDiffersError](err)
-	require.True(t, ok, "a different fallback is a different state database: %v", err)
+	for _, dsn := range []string{
+		"host=server_a,server_c port=5432 user=u dbname=drizzle_app",
+		"host=server_b,server_a port=5432 user=u dbname=drizzle_app",
+		"host=server_a,server_b port=5432 user=u dbname=drizzle_app",
+	} {
+		t.Setenv("DRIZZLE_DSN", dsn)
+		_, err = Register(m, integratedRegistration("drizzle_app", "postgres", "env:DRIZZLE_DSN"))
+		_, ok := errors.AsType[*StorageDiffersError](err)
+		require.True(t, ok, "%s names more than one server, so it does not join: %v", dsn, err)
+	}
 
-	t.Setenv("DRIZZLE_DSN", "host=unreachable,server_a port=5432 user=u dbname=drizzle_app")
-	_, err = Register(m, integratedRegistration("drizzle_app", "postgres", "env:DRIZZLE_DSN"))
+	t.Setenv("ORDERS_DSN", "host=server_a port=5432 user=u dbname=orders_app sslmode=prefer")
+	single := localruntime.Manager{Dir: filepath.Join(t.TempDir(), "single")}
+	_, err = Register(single, integratedRegistration("orders_app", "postgres", "env:ORDERS_DSN"))
 	require.NoError(t, err)
+	t.Setenv("BILLING_DSN", "host=server_a port=5432 user=u dbname=billing_app sslmode=prefer")
+	_, err = Register(single, integratedRegistration("billing_app", "postgres", "env:BILLING_DSN"))
+	require.NoError(t, err, "a TLS retry on the same server is one server")
 }
 
 // A resolver registered for the env prefix answers env: references before the
