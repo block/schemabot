@@ -30,6 +30,10 @@ type WatchModel struct {
 	skipRevertTriggered bool
 	skipRevertAt        time.Time // When skip-revert was triggered (for timeout)
 	stopTriggered       bool
+	// cancelConfirming is whether the operator pressed c and the watcher is
+	// asking them to press y. A cancel cannot be resumed, so it takes two
+	// different keys, and a held c that the terminal repeats never sends it.
+	cancelConfirming bool
 	// changeGateAnswer is what the freeze gate said to the last start or
 	// cutover this watcher sent, as lines the footer shows. It outlives
 	// errorMsg, which the next poll clears, and stays until the operator
@@ -175,12 +179,18 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		if m.cancelConfirming {
+			if model, cmd, handled := m.answerCancelConfirmation(msg); handled {
+				return model, cmd
+			}
+		}
 		if isEnterKey(msg) {
 			return m.handleEnterKey()
 		}
 
 		switch msg.String() {
 		case "esc", "ctrl+c":
+			m.cancelConfirming = false
 			// Don't allow detach during cutover
 			if m.cuttingOver() {
 				return m, nil
@@ -193,6 +203,10 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "s", "c":
 			// Stop or cancel the schema change, whichever its engine accepts
 			if m.stopKeyAvailable() && !m.stopTriggered && m.keyRequestsStopCommand(msg.String()) {
+				if m.stopCommand() == presentation.StopCommandCancel {
+					m.cancelConfirming = true
+					return m, nil
+				}
 				m.stopTriggered = true
 				return m, m.triggerStop()
 			}
@@ -250,6 +264,11 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errorMsg = msg.errorMsg
 		m.buildWork = msg.buildWork
 		m.stepsTotal = msg.stepsTotal
+		if m.cancelConfirming && (!m.stopKeyAvailable() || m.stopCommand() != presentation.StopCommandCancel) {
+			// The apply moved past the point a cancel acts on, so the
+			// question no longer applies and a late y must not send one.
+			m.cancelConfirming = false
+		}
 
 		// Timeout skip-revert if state hasn't transitioned after 10s.
 		if m.skipRevertTriggered && !m.skipRevertAt.IsZero() &&
@@ -450,7 +469,9 @@ func watchExit(started WatchModel, finalModel tea.Model, runErr error) error {
 
 	// Completed applies render their apply ID in the success line. Other exits
 	// need explicit context so operators can resume monitoring or investigate.
-	if !state.IsState(m.state, state.Apply.Completed) {
+	if state.IsTerminalApplyState(m.state) && !state.IsState(m.state, state.Apply.Completed) {
+		fmt.Print(formatEndedExitContext(m.applyID, m.deployRequestURL, m.environment))
+	} else if !state.IsState(m.state, state.Apply.Completed) {
 		printExitContext(m.applyID, m.deployRequestURL, m.environment)
 	}
 
@@ -491,6 +512,17 @@ func printExitContext(applyID, deployRequestURL, environment string) {
 // request URL, and resume command. Returns empty string if no apply ID. Both
 // values can come from a server response, so their control runes are removed.
 func formatExitContext(applyID, deployRequestURL, environment string) string {
+	return exitContext(applyID, deployRequestURL, environment, "Resume:")
+}
+
+// formatEndedExitContext is the exit context of an apply that has ended. It
+// cannot be resumed, so the progress command is offered as its status rather
+// than as a way back in.
+func formatEndedExitContext(applyID, deployRequestURL, environment string) string {
+	return exitContext(applyID, deployRequestURL, environment, "Status:")
+}
+
+func exitContext(applyID, deployRequestURL, environment, commandLabel string) string {
 	if applyID == "" {
 		return ""
 	}
@@ -501,7 +533,30 @@ func formatExitContext(applyID, deployRequestURL, environment string) string {
 	if deployRequestURL != "" {
 		fmt.Fprintf(&b, "  Deploy Request:  %s\n", deployRequestURL)
 	}
-	fmt.Fprintf(&b, "  Resume:    %s\n", templates.ProgressCommand(applyID, environment))
+	fmt.Fprintf(&b, "  %-10s %s\n", commandLabel, templates.ProgressCommand(applyID, environment))
 	b.WriteString("\n")
 	return b.String()
+}
+
+// answerCancelConfirmation handles a key pressed while the watcher asks
+// whether to cancel, and reports whether it consumed the key. y sends the
+// cancel. c leaves the question up, so a held c that the terminal repeats
+// neither cancels nor withdraws the question. Ctrl+C is not consumed: it
+// withdraws the question and detaches as it always does. Any other key keeps
+// the apply running and does nothing else, so a stray Enter cannot start a
+// cutover the operator never asked for.
+func (m WatchModel) answerCancelConfirmation(msg tea.KeyMsg) (WatchModel, tea.Cmd, bool) {
+	switch msg.String() {
+	case "y":
+		m.cancelConfirming = false
+		m.stopTriggered = true
+		return m, m.triggerStop(), true
+	case "c":
+		return m, nil, true
+	case "ctrl+c":
+		return m, nil, false
+	default:
+		m.cancelConfirming = false
+		return m, nil, true
+	}
 }

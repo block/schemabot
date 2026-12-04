@@ -12,6 +12,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -184,7 +185,7 @@ func (m WatchModel) progressSections() (string, string) {
 	case state.IsState(m.state, state.Apply.Cancelled):
 		f.WriteString("\n\n")
 		f.WriteString("🚫 Schema change cancelled.\n")
-		f.WriteString("The deploy request has been cancelled. Start a new apply to retry.\n")
+		f.WriteString(cancelledNextStep(m.engine) + "\n")
 		m.writeLeftConstraints(&f, false)
 	case state.IsState(m.state, state.Apply.Reverted):
 		f.WriteString("\n\n")
@@ -287,6 +288,7 @@ func (m WatchModel) progressSections() (string, string) {
 		f.WriteString("\n")
 	}
 
+	f.WriteString(m.cancelConfirmationFooter())
 	f.WriteString(m.changeGateFooter())
 
 	// Fetch error during active progress (mid-flight). State and tables are
@@ -298,6 +300,15 @@ func (m WatchModel) progressSections() (string, string) {
 	}
 
 	return b.String(), f.String()
+}
+
+// cancelledNextStep is the line under a cancelled apply. Only a PlanetScale
+// apply has a deploy request to name.
+func cancelledNextStep(engine string) string {
+	if strings.EqualFold(engine, storage.EnginePlanetScale) {
+		return "The deploy request has been cancelled. Start a new apply to make the change."
+	}
+	return "Start a new apply to make the change."
 }
 
 // fetchErrorLine formats the fetch error with consecutive failure count.
@@ -370,6 +381,22 @@ func (m WatchModel) formatFooter() string {
 		return dimStyle.Render("ESC detach")
 	}
 }
+
+// cancelConfirmationFooter asks the operator to press y before the watcher
+// sends a cancel, which cannot be resumed, and is empty when no question is
+// pending. Every view renders it on its own, whatever footer its state shows,
+// since y cancels whether or not the question was seen. It is wrapped to the window because the inline renderer cuts long
+// lines, which would hide how to answer.
+func (m WatchModel) cancelConfirmationFooter() string {
+	if !m.cancelConfirming {
+		return ""
+	}
+	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
+	return "\n" + warn.Render(m.wrapToWindow(cancelConfirmationPrompt)) + "\n"
+}
+
+// cancelConfirmationPrompt is the question c asks.
+const cancelConfirmationPrompt = "Cancel this apply? It cannot be resumed, and the work done so far is lost. Press y to cancel it, or any other key to keep it running."
 
 // stopCommand names the command the watcher offers for the work in flight:
 // stop on the s key, cancel on the c key, or none where the engine can end
