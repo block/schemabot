@@ -1,80 +1,120 @@
 package postgres
 
 import (
+	"strings"
+
 	"github.com/jackc/pgx/v5"
 )
 
 // declaredPolicies names the row security policies the plan's schema files
-// declare, across every namespace, since a policy on one namespace's table
-// can read another namespace's column through a subquery, each in the form pg-sprite's planner names a policy in the
-// way of a change ("policy" ON "schema"."table"), so a refusal tells the
-// operator to change a declared policy in its schema file and any other
-// policy outside SchemaBot. A nil set declares none.
+// manage, across every namespace, since a policy on one namespace's table can
+// read another namespace's column through a subquery. A refusal uses it to
+// say where each policy in the way of a change is changed.
 //
-// The planner names a dependent policy only as rendered text; a structured
-// schema, table and policy name on the decision retires matching on that
-// rendering.
-type declaredPolicies map[string]bool
+// A row security file owns its table's complete policy set: it keeps the
+// policies it declares and removes any other. So a policy is changed in a
+// schema file when a file declares it, or when its table has a row security
+// file in the plan, which drops it unless the file declares it. Any other
+// policy was created outside SchemaBot and is changed there. A nil set
+// manages none.
+//
+// Policies and tables are keyed the way pg-sprite's planner names a policy in
+// the way of a change ("policy" ON "schema"."table"). The planner names a
+// dependent policy only as rendered text; a structured schema, table and
+// policy name on the decision retires matching on that rendering.
+type declaredPolicies struct {
+	// policies are the declared policies, keyed as the planner names them.
+	policies map[string]bool
+	// tables are the tables with a row security file in the plan, keyed as
+	// the planner names a policy's table ("schema"."table").
+	tables map[string]bool
+}
 
-// add records the policies a row security file declares on its table.
-func (p declaredPolicies) add(namespace, table string, policies []string) {
+func newDeclaredPolicies() *declaredPolicies {
+	return &declaredPolicies{policies: map[string]bool{}, tables: map[string]bool{}}
+}
+
+// add records a row security file: its table and the policies it declares.
+func (p *declaredPolicies) add(namespace, table string, policies []string) {
+	tableKey := pgx.Identifier{namespace, table}.Sanitize()
+	p.tables[tableKey] = true
 	for _, policy := range policies {
-		p[pgx.Identifier{policy}.Sanitize()+" ON "+pgx.Identifier{namespace, table}.Sanitize()] = true
+		p.policies[pgx.Identifier{policy}.Sanitize()+" ON "+tableKey] = true
 	}
 }
 
-// split counts the policies a schema file declares and the ones it does not.
-func (p declaredPolicies) split(policies []string) (declared, undeclared int) {
-	for _, policy := range policies {
-		if p[policy] {
-			declared++
-		} else {
-			undeclared++
-		}
+// policyPlace is where a policy in the way of a change is changed.
+type policyPlace int
+
+const (
+	// policyDeclared is a policy a schema file declares.
+	policyDeclared policyPlace = iota
+	// policyLeftOut is a policy on a table whose row security file leaves it
+	// out, so the plan drops it unless the file declares it.
+	policyLeftOut
+	// policyOutside is a policy no schema file manages.
+	policyOutside
+)
+
+// place reports where policy is changed.
+func (p *declaredPolicies) place(policy string) policyPlace {
+	if p == nil {
+		return policyOutside
 	}
-	return declared, undeclared
+	if p.policies[policy] {
+		return policyDeclared
+	}
+	if i := strings.LastIndex(policy, " ON "); i >= 0 && p.tables[policy[i+len(" ON "):]] {
+		return policyLeftOut
+	}
+	return policyOutside
 }
 
-// named lists the policies among policies that are declared, or the ones
-// that are not, in the order the planner gave them.
-func (p declaredPolicies) named(policies []string, declared bool) []string {
+// in lists the policies among policies changed at place, in the order the
+// planner gave them.
+func (p *declaredPolicies) in(policies []string, place policyPlace) []string {
 	var names []string
 	for _, policy := range policies {
-		if p[policy] == declared {
+		if p.place(policy) == place {
 			names = append(names, policy)
 		}
 	}
 	return names
 }
 
-// inSchemaFiles names the declared policies among policies with where each
-// is changed, or "" when there are none. When undeclared policies are in the
-// way too, it names each declared one, so the operator can tell which policy
-// is changed where.
-func (p declaredPolicies) inSchemaFiles(policies []string) string {
-	declared, undeclared := p.split(policies)
-	if declared == 0 {
-		return ""
+// where names the policies among policies with where each is changed, one
+// part per place, as nouns for a list of objects to change. Outside is the
+// policies no schema file manages, for the caller to join with any other
+// object changed outside SchemaBot. A policy is named whenever policies of
+// another place are in the way too, so the operator can tell which policy is
+// changed where.
+func (p *declaredPolicies) where(policies []string) (inFiles []string, outside string) {
+	declared, leftOut, other := p.in(policies, policyDeclared), p.in(policies, policyLeftOut), p.in(policies, policyOutside)
+	mixed := countNonEmpty(declared, leftOut, other) > 1
+	noun := func(names []string) string {
+		if mixed {
+			return plural(len(names), "the policy ", "the policies ") + listing(names)
+		}
+		return plural(len(names), "the policy", "the policies")
 	}
-	if undeclared == 0 {
-		return plural(declared, "the policy in the schema file that declares it", "the policies in the schema files that declare them")
+	if len(declared) > 0 {
+		inFiles = append(inFiles, noun(declared)+plural(len(declared), " in the schema file that declares it", " in the schema files that declare them"))
 	}
-	names := listing(p.named(policies, true))
-	return plural(declared, "the policy "+names+" in the schema file that declares it", "the policies "+names+" in the schema files that declare them")
+	if len(leftOut) > 0 {
+		inFiles = append(inFiles, noun(leftOut)+plural(len(leftOut), " in its table's schema file", " in their tables' schema files"))
+	}
+	if len(other) > 0 {
+		outside = noun(other)
+	}
+	return inFiles, outside
 }
 
-// outside names the policies among policies that no schema file declares,
-// or "" when there are none, as a noun for a list of objects changed
-// outside SchemaBot. When declared policies are in the way too, it names
-// each undeclared one.
-func (p declaredPolicies) outside(policies []string) string {
-	declared, undeclared := p.split(policies)
-	if undeclared == 0 {
-		return ""
+func countNonEmpty(lists ...[]string) int {
+	n := 0
+	for _, list := range lists {
+		if len(list) > 0 {
+			n++
+		}
 	}
-	if declared == 0 {
-		return plural(undeclared, "the policy", "the policies")
-	}
-	names := listing(p.named(policies, false))
-	return plural(undeclared, "the policy "+names, "the policies "+names)
+	return n
 }

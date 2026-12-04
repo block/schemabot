@@ -17,7 +17,10 @@ import (
 // created in psql and no schema file declares it, the refusal says to change
 // it outside SchemaBot. When another table's row security file declares it,
 // reading the column through a subquery, the refusal sends the operator to
-// that schema file instead, whichever namespace that file is in.
+// that schema file instead, whichever namespace that file is in. When the
+// policy's table has a row security file that leaves the policy out, the
+// file drops it, so the refusal sends the operator to that file too: an edit
+// made outside SchemaBot would be dropped.
 func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 	for _, tt := range []struct {
 		name, live string
@@ -64,6 +67,22 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 			},
 			table: "accounts",
 			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "app"."invoices" reads; first change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
+		},
+		{
+			name: "a policy its table's row security file leaves out",
+			live: `CREATE TABLE public.accounts (id bigint PRIMARY KEY, region text);
+				CREATE TABLE public.invoices (id bigint PRIMARY KEY, account_id bigint);
+				ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON public.invoices FOR SELECT USING (true);
+				CREATE POLICY eu_only ON public.invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'))`,
+			files: schema.SchemaFiles{"public": {Files: map[string]string{
+				"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);",
+				"invoices.sql": `CREATE TABLE invoices (id bigint PRIMARY KEY, account_id bigint);
+					ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY readers ON invoices FOR SELECT USING (true);`,
+			}}},
+			table: "accounts",
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; first change the policy in its table's schema file so it no longer reads the column, then plan again`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

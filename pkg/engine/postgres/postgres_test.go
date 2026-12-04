@@ -2289,20 +2289,24 @@ func TestExecutionVerdictClampsOnlyTheDropOrder(t *testing.T) {
 	})
 }
 
-// A column change PostgreSQL refuses because other objects read the column
-// names those objects and what to do with them, so the operator does not
-// have to search the catalog for what blocks the change.
 // filePolicies declares the policies the refusal tests put in the way, as
-// the row security files of orders and invoices would. A policy on orders
-// named tenant_only is not among them.
-var filePolicies = declaredPolicies{
-	`"owner_only" ON "public"."orders"`:    true,
-	`"tenant_only" ON "public"."invoices"`: true,
+// row security files would, and gives accounts a row security file that
+// declares none of its policies. A policy on orders named tenant_only is not
+// among them, and orders has no row security file.
+var filePolicies = &declaredPolicies{
+	policies: map[string]bool{
+		`"owner_only" ON "public"."orders"`:    true,
+		`"tenant_only" ON "public"."invoices"`: true,
+	},
+	tables: map[string]bool{`"public"."accounts"`: true},
 }
 
-// A policy in the way that no schema file declares was created outside
+// A policy in the way that no schema file manages was created outside
 // SchemaBot, so the refusal says to change it there rather than in a schema
-// file. A declared policy beside it keeps the advice to change its file.
+// file. A declared policy beside it keeps the advice to change its file. A
+// policy on a table whose row security file leaves it out is changed in that
+// file, since the file owns the table's whole policy set and the plan drops
+// the policy otherwise. With views in the way too, the advice reads the same.
 func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 	refused := func(d planner.Decision) pgplan.Statement {
 		return pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}
@@ -2335,7 +2339,7 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 			want: []string{
 				`statement for table "orders" is refused: it changes the type of a column that row security policy "tenant_only" ON "public"."orders" and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
 				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
-				`  2. Change the policy outside SchemaBot and the trigger outside SchemaBot to read the new column.`,
+				`  2. Change the policy and the trigger outside SchemaBot to read the new column.`,
 				`  3. Move the application's reads to the new column.`,
 				`  4. Drop the old column once nothing uses it.`,
 			},
@@ -2352,6 +2356,55 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 				`  4. Drop the old column once nothing uses it.`,
 			},
 		},
+		{
+			name: "a dropped column a policy reads that its table's row security file leaves out",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"eu_only" ON "public"."accounts"`}},
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."accounts" reads; first change the policy in its table's schema file so it no longer reads the column, then plan again`,
+			},
+		},
+		{
+			name: "a dropped column a declared, a left-out and an undeclared policy read",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"eu_only" ON "public"."accounts"`, `"tenant_only" ON "public"."orders"`}},
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."accounts", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it, the policy "eu_only" ON "public"."accounts" in its table's schema file, and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column, then plan again`,
+			},
+		},
+		{
+			name: "views, an undeclared policy and a trigger over a retype that rewrites the table",
+			decision: planner.Decision{
+				Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentViews:    []string{`"public"."totals"`},
+				DependentPolicies: []string{`"tenant_only" ON "public"."orders"`},
+				DependentTriggers: []string{`"audit" ON "public"."orders"`},
+			},
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."totals", row security policy "tenant_only" ON "public"."orders", and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the policy and the trigger outside SchemaBot to read the new column.`,
+				`  3. Outside SchemaBot, in one transaction, drop the view and recreate it reading the new column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  4. Move the application's reads to the new column.`,
+				`  5. Drop the old column once nothing uses it.`,
+			},
+		},
+		{
+			name: "views and a declared and an undeclared policy over a retype that rewrites the table",
+			decision: planner.Decision{
+				Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentViews:    []string{`"public"."totals"`},
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"tenant_only" ON "public"."orders"`},
+			},
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."totals" and row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot to read the new column.`,
+				`  3. Outside SchemaBot, in one transaction, drop the view and recreate it reading the new column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  4. Move the application's reads to the new column.`,
+				`  5. Drop the old column once nothing uses it.`,
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2363,6 +2416,9 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 	}
 }
 
+// A column change PostgreSQL refuses because other objects read the column
+// names those objects and what to do with them, so the operator does not
+// have to search the catalog for what blocks the change.
 func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 	refused := func(d planner.Decision) pgplan.Statement {
 		return pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}
@@ -2577,7 +2633,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
 			want: []string{
-				`statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it, the trigger outside SchemaBot, and the rule outside SchemaBot so they no longer read the column, then plan again`,
+				`statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it and the trigger and the rule outside SchemaBot so they no longer read the column, then plan again`,
 			},
 		},
 		{

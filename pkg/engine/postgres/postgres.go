@@ -381,7 +381,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	// every namespace, so a refusal sends the operator to the file for those
 	// and outside SchemaBot for any other policy in the way. A policy on one
 	// namespace's table can read another's column through a subquery.
-	policies := declaredPolicies{}
+	policies := newDeclaredPolicies()
 	for _, namespace := range namespaces {
 		for _, filename := range sortedKeys(req.SchemaFiles[namespace].Files) {
 			if rowSecurity, ok := parsedFiles[namespace][filename].RowSecurity(); ok {
@@ -891,7 +891,7 @@ const tierUnderived preflight.Tier = -1
 // does not map, for the caller to log with the plan's identifiers.
 // tableChanges maps a table's planned statements to the changes the operator
 // reviews.
-func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies declaredPolicies) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
+func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *declaredPolicies) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
 	// Each statement's verdict is derived once and reused for both the
 	// greenfield decision and the rendering, so a placeholder verdict is
 	// reported once per statement.
@@ -1865,7 +1865,7 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string, policies declaredPolicies) stepVerdict {
+func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string, policies *declaredPolicies) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
