@@ -4572,11 +4572,28 @@ func (c *ServerConfig) PromotionCheckNameBaseForRepo(repo string) string {
 // STORAGE_DSN environment variable, then to MYSQL_DSN, which is honored for
 // every storage dialect as the legacy fallback name.
 func (c *ServerConfig) StorageDSN() (string, error) {
-	dsn, err := c.resolveStorageDSN()
-	if err != nil || c.Storage.Database == "" {
-		return dsn, err
+	_, dsn, err := c.ResolveStorageDSN()
+	return dsn, err
+}
+
+// ResolveStorageDSN resolves the storage connection once and returns both the
+// value its reference resolved to and the DSN with storage.database applied.
+// A caller that inspects the resolved value, for example to refuse an unset
+// env: reference, parses the same value, and a remote resolver is asked once.
+// When the reference resolves to nothing, both are empty.
+func (c *ServerConfig) ResolveStorageDSN() (resolved, dsn string, err error) {
+	resolved, err = c.resolveStorageDSN()
+	if err != nil {
+		return "", "", err
 	}
-	return storageDatabaseDSN(c.Storage.Dialect, dsn, c.Storage.Database)
+	if resolved == "" || c.Storage.Database == "" {
+		return resolved, resolved, nil
+	}
+	dsn, err = storageDatabaseDSN(c.Storage.Dialect, resolved, c.Storage.Database)
+	if err != nil {
+		return "", "", err
+	}
+	return resolved, dsn, nil
 }
 
 // StorageSchemaDSN returns the DSN that converges the storage schema:

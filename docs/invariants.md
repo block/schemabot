@@ -2447,7 +2447,7 @@ and active applies. Every addition passes the local host's safety checks, and co
 must not overwrite one another. The running host must accept configuration changes before they are
 published. Secret references remain references on disk.
 
-*Enforced:* `pkg/localsetup/register.go`, `pkg/localruntime/config.go`,
+*Enforced:* `pkg/localsetup/register.go`, `pkg/localsetup/integrated_join.go`, `pkg/localruntime/config.go`,
 `pkg/localruntime/manager.go`, `pkg/localruntime/host.go`, and `pkg/api/live_databases.go`.
 
 ### AZ-8: Profile registration preserves connection identity
