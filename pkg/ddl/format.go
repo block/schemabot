@@ -233,7 +233,7 @@ func formatAlterTable(ddl string, everyClause bool) string {
 	// Extract table header (ALTER TABLE `name`) from first clause
 	tableEnd := findTableNameEnd(clauses[0])
 	if tableEnd >= len(clauses[0]) {
-		return ddl
+		return formatPartitioningOnlyAlter(ddl, body, partitioning, everyClause)
 	}
 	tableHeader := strings.TrimSpace(clauses[0][:tableEnd-1]) // -1 to remove trailing space
 	firstClause := strings.TrimSpace(clauses[0][tableEnd:])
@@ -252,6 +252,16 @@ func formatAlterTable(ddl string, everyClause bool) string {
 		sb.WriteString(partitioning)
 	}
 	return sb.String()
+}
+
+// formatPartitioningOnlyAlter lays out an ALTER TABLE whose only clause is a
+// partitioning clause, such as REMOVE PARTITIONING, with the clause on an
+// indented line beneath the table header like any other clause.
+func formatPartitioningOnlyAlter(ddl, header, partitioning string, everyClause bool) string {
+	if partitioning == "" || !everyClause {
+		return ddl
+	}
+	return strings.TrimSpace(header) + "\n    " + partitioning
 }
 
 // splitAlterPartitioning separates an ALTER TABLE's trailing partitioning

@@ -1387,13 +1387,26 @@ func TestFormatDDLWrapsPartitionDefinitions(t *testing.T) {
 				"    PARTITION BY HASH (`id`) PARTITIONS 4;",
 		},
 		{
-			name: "PARTITION BY alone stays on the statement line",
+			name: "PARTITION BY alone goes beneath the table name",
 			input: "ALTER TABLE `events` PARTITION BY RANGE COLUMNS (`settlement_date`) (" +
 				"PARTITION `p20230401` VALUES LESS THAN ('2023-04-01'),PARTITION `future` VALUES LESS THAN (MAXVALUE))",
-			expected: "ALTER TABLE `events` PARTITION BY RANGE COLUMNS (`settlement_date`) (\n" +
-				"    PARTITION `p20230401` VALUES LESS THAN ('2023-04-01'),\n" +
-				"    PARTITION `future` VALUES LESS THAN (MAXVALUE)\n" +
-				");",
+			expected: "ALTER TABLE `events`\n" +
+				"    PARTITION BY RANGE COLUMNS (`settlement_date`) (\n" +
+				"        PARTITION `p20230401` VALUES LESS THAN ('2023-04-01'),\n" +
+				"        PARTITION `future` VALUES LESS THAN (MAXVALUE)\n" +
+				"    );",
+		},
+		{
+			name:  "PARTITION BY HASH alone goes beneath the table name",
+			input: "ALTER TABLE `sessions` PARTITION BY HASH(`id`) PARTITIONS 4",
+			expected: "ALTER TABLE `sessions`\n" +
+				"    PARTITION BY HASH (`id`) PARTITIONS 4;",
+		},
+		{
+			name:  "REMOVE PARTITIONING alone goes beneath the table name",
+			input: "ALTER TABLE `events` REMOVE PARTITIONING",
+			expected: "ALTER TABLE `events`\n" +
+				"    REMOVE PARTITIONING;",
 		},
 	}
 	for _, tc := range tests {
@@ -1413,14 +1426,14 @@ func TestFormatDDLWrapsLongPartitionList(t *testing.T) {
 		bound := fmt.Sprintf("'%04d-%02d-01'", 2024+month/12, month%12+1)
 		name := fmt.Sprintf("`p%02d`", month)
 		definitions = append(definitions, "PARTITION "+name+" VALUES LESS THAN ("+bound+")")
-		expected = append(expected, "    PARTITION "+name+" VALUES LESS THAN ("+bound+")")
+		expected = append(expected, "        PARTITION "+name+" VALUES LESS THAN ("+bound+")")
 	}
 	input := "ALTER TABLE `events` PARTITION BY RANGE COLUMNS (`settlement_date`) (" + strings.Join(definitions, ",") + ")"
 
 	formatted := FormatDDL(input)
 
-	assert.Equal(t, "ALTER TABLE `events` PARTITION BY RANGE COLUMNS (`settlement_date`) (\n"+
-		strings.Join(expected, ",\n")+"\n);", formatted)
+	assert.Equal(t, "ALTER TABLE `events`\n    PARTITION BY RANGE COLUMNS (`settlement_date`) (\n"+
+		strings.Join(expected, ",\n")+"\n    );", formatted)
 	assert.Equal(t, Canonicalize(input), Canonicalize(formatted))
 }
 
