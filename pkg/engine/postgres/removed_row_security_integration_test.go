@@ -40,8 +40,8 @@ func (h *recordedHistory) LastApplied(_ context.Context, namespace string) (*sch
 
 // A pull request reverts the one that turned on row security for h_plain and
 // added the "read all" policy: the file is back to the bare table, while the
-// table still has both. SchemaBot applied those clauses, so the plan refuses
-// rather than report no changes, and names how to remove the row security or
+// table still has both. SchemaBot applied those clauses, so the plan blocks
+// the table rather than report no changes, and names how to remove the row security or
 // keep it. A file that never declared row security, or whose table has none
 // left, still plans as the table definition alone.
 func TestEnginePlanRefusesRowSecurityTheFileNoLongerDeclares(t *testing.T) {
@@ -78,13 +78,13 @@ func TestEnginePlanRefusesRowSecurityTheFileNoLongerDeclares(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		reset(t, ctx)
-		_, err := plan(t, ctx, plainTable, appliedWith(plainWithPolicy))
-		require.Error(t, err)
-		var refused *engine.PlanRefusedError
-		require.True(t, errors.As(err, &refused), "a removed declaration is a refusal the file's author fixes: %v", err)
-		assert.Contains(t, err.Error(), `"public"/"h_plain.sql"`)
-		assert.Contains(t, err.Error(), `add ALTER TABLE "h_plain" DISABLE ROW LEVEL SECURITY; to turn off row level security and drop policy "read all" on table "h_plain", or declare the row security the table keeps`)
-		assert.Contains(t, err.Error(), `The schema file SchemaBot last applied declared this table's row security, and a file without row security clauses leaves it as it is`)
+		result, err := plan(t, ctx, plainTable, appliedWith(plainWithPolicy))
+		require.NoError(t, err, "a removed declaration blocks its table; the file's author fixes it")
+		assert.Equal(t, map[string]string{
+			"h_plain": `public/h_plain.sql: add ALTER TABLE "h_plain" DISABLE ROW LEVEL SECURITY; to turn off row level security and drop policy "read all" on table "h_plain", or declare the row security the table keeps. ` +
+				`The schema file SchemaBot last applied declared this table's row security, and a file without row security clauses leaves it as it is.`,
+		}, blockedReasons(t, result))
+		assert.Empty(t, plannedStatements(result), "the plan reports no change it would run")
 	})
 
 	// Each form of row security declaration counts: ENABLE with FORCE, and
@@ -99,10 +99,9 @@ func TestEnginePlanRefusesRowSecurityTheFileNoLongerDeclares(t *testing.T) {
 			"ENABLE with FORCE": plainTable + ` ALTER TABLE h_plain ENABLE ROW LEVEL SECURITY; ALTER TABLE h_plain FORCE ROW LEVEL SECURITY;`,
 			"DISABLE alone":     plainRLSDisabled,
 		} {
-			_, err := plan(t, ctx, plainTable, appliedWith(file))
-			var refused *engine.PlanRefusedError
-			require.True(t, errors.As(err, &refused), "%s: %v", name, err)
-			assert.Contains(t, err.Error(), `on table "h_plain"`, name)
+			result, err := plan(t, ctx, plainTable, appliedWith(file))
+			require.NoError(t, err, name)
+			assert.Contains(t, blockedReasons(t, result)["h_plain"], `on table "h_plain"`, name)
 		}
 	})
 
@@ -110,9 +109,9 @@ func TestEnginePlanRefusesRowSecurityTheFileNoLongerDeclares(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		reset(t, ctx)
-		_, err := plan(t, ctx, plainTable, schema.SchemaFiles{"public": {Files: map[string]string{"plain.sql": plainWithPolicy}}})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), `on table "h_plain"`)
+		result, err := plan(t, ctx, plainTable, schema.SchemaFiles{"public": {Files: map[string]string{"plain.sql": plainWithPolicy}}})
+		require.NoError(t, err)
+		assert.Contains(t, blockedReasons(t, result)["h_plain"], `on table "h_plain"`)
 	})
 
 	t.Run("the removal it names plans", func(t *testing.T) {
@@ -172,8 +171,9 @@ func TestEnginePlanRefusesRowSecurityTheFileNoLongerDeclares(t *testing.T) {
 		assert.Zero(t, declared.lookups, "a file that declares the table's row security needs no history")
 
 		left := &recordedHistory{files: appliedWith(plainWithPolicy)}
-		_, err = planWith(t, ctx, plainTable, left.LastApplied)
-		require.Error(t, err)
+		result, err := planWith(t, ctx, plainTable, left.LastApplied)
+		require.NoError(t, err)
+		assert.Contains(t, blockedReasons(t, result)["h_plain"], `on table "h_plain"`)
 		assert.Equal(t, 1, left.lookups)
 
 		_, err = db.ExecContext(ctx, `DROP POLICY "read all" ON public.h_plain; ALTER TABLE public.h_plain DISABLE ROW LEVEL SECURITY;`)

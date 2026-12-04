@@ -82,7 +82,7 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 					CREATE POLICY readers ON invoices FOR SELECT USING (true);`,
 			}}},
 			table: "accounts",
-			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; first change the policy in its table's schema file so it no longer reads the column, then plan again`,
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; this plan also drops the policy, since its table's schema file leaves it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

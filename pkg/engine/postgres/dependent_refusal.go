@@ -561,6 +561,9 @@ func recreatableDependentsCause(d planner.Decision, policies *declaredPolicies) 
 	reads, them, noun, where := plural(n, "reads", "read"), plural(n, "it", "them"), recreatableDependentsNoun(d), recreatableDependentsWhere(d, policies)
 	switch d.DependentFix {
 	case planner.DependentFixRewriteDependents:
+		if leftOut := policies.in(d.DependentPolicies, policyLeftOut); len(leftOut) > 0 {
+			return leftOutPolicyDropCause(d, policies, leftOut), nil
+		}
 		return refusalCause{blocks: fmt.Sprintf("it drops a column that %s %s; first change %s so %s no longer %s the column",
 			named, reads, where, plural(n, "it", "they"), reads)}, nil
 	case planner.DependentFixRecreateAroundChange:
@@ -579,6 +582,33 @@ func recreatableDependentsCause(d planner.Decision, policies *declaredPolicies) 
 		}, nil
 	}
 	return refusalCause{}, &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: string(d.DependentFix)}
+}
+
+// leftOutPolicyDropCause gives the path past a dropped column that a policy
+// reads when the policy's table's row security file already leaves the
+// policy out. The same plan drops that policy, so changing the file again
+// cannot clear the refusal: the policy's drop lands first, in a pull request
+// of its own that keeps the column, and the column's drop follows. Any other
+// dependent is changed where it is declared, as for any dropped column.
+func leftOutPolicyDropCause(d planner.Decision, policies *declaredPolicies, leftOut []string) refusalCause {
+	named, n := recreatableDependents(d)
+	rest := d
+	rest.DependentPolicies = slices.DeleteFunc(slices.Clone(d.DependentPolicies), func(policy string) bool {
+		return policies.place(policy) == policyLeftOut
+	})
+	_, k := recreatableDependents(rest)
+	policy := plural(len(leftOut), "the policy", "the policies")
+	if k > 0 {
+		policy = plural(len(leftOut), "the policy ", "the policies ") + listing(leftOut)
+	}
+	drop := fmt.Sprintf("this plan also drops %s, since %s, so move that drop to a pull request of its own that keeps the column and apply it first",
+		policy, plural(len(leftOut), "its table's schema file leaves it out", "their tables' schema files leave them out"))
+	blocks := fmt.Sprintf("it drops a column that %s %s; ", named, plural(n, "reads", "read"))
+	if k > 0 {
+		blocks += fmt.Sprintf("first change %s so %s no longer %s the column; ",
+			recreatableDependentsWhere(rest, policies), plural(k, "it", "they"), plural(k, "reads", "read"))
+	}
+	return refusalCause{blocks: blocks + drop}
 }
 
 // retypeBlockedByRecreatableAndGeneratedCause gives the path past a type
