@@ -146,7 +146,9 @@ has used when the statement adds or drops a column. Once the table has used all
 the instant changes its MySQL version allows (64 from 8.0.29 until 9.0, 255
 from 9.1), adding or dropping a column other than a virtual generated one
 requires a copy. Reading that count needs the `PROCESS` privilege, which direct
-execution also needs to end the sessions that block its statement.
+execution also needs to end the sessions that block its statement. The
+judgement runs only for a table direct execution cannot take: a statement that
+runs directly uses MySQL's native DDL whatever a copy would need.
 
 A blocked verdict names the foreign key refusal, the clause that requires a
 copy, and the limit that kept the table off direct execution, for example:

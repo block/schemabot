@@ -296,6 +296,72 @@ func TestEngine_Plan_ForeignKeyChildAddColumnAtRowVersionLimitBlocked(t *testing
 		change.ModeReason)
 }
 
+// createNonASCIIForeignKeyChild creates a parent and a child holding a
+// foreign key to it, the child named `café`. INFORMATION_SCHEMA.INNODB_TABLES
+// encodes a name with a character outside ASCII in a form SchemaBot cannot
+// look up, so the table's instant row versions cannot be read.
+func createNonASCIIForeignKeyChild(t *testing.T, db *sql.DB) {
+	t.Helper()
+	dropTablesOnCleanup(t, db, "café", "fk_groups")
+	for _, stmt := range []string{
+		"CREATE TABLE fk_groups (id BIGINT NOT NULL AUTO_INCREMENT, PRIMARY KEY (id))",
+		"CREATE TABLE `café` (id BIGINT NOT NULL AUTO_INCREMENT, group_id BIGINT NOT NULL, " +
+			"PRIMARY KEY (id), KEY idx_group_id (group_id), " +
+			"CONSTRAINT `café_group_id` FOREIGN KEY (group_id) REFERENCES fk_groups (id))",
+		"INSERT INTO fk_groups (id) VALUES (1)",
+		"INSERT INTO `café` (group_id) VALUES (1)",
+	} {
+		_, err := db.ExecContext(t.Context(), stmt)
+		require.NoError(t, err, stmt)
+	}
+	for _, table := range []string{"fk_groups", "café"} {
+		_, err := db.ExecContext(t.Context(), "ANALYZE TABLE `"+table+"`")
+		require.NoError(t, err, "analyze %s", table)
+	}
+}
+
+// nonASCIIForeignKeyChildSchema declares the child with a new column and its
+// foreign key kept, so the only change is an ADD COLUMN on the child.
+func nonASCIIForeignKeyChildSchema() map[string]string {
+	return map[string]string{
+		"fk_groups.sql": "CREATE TABLE fk_groups (id BIGINT NOT NULL AUTO_INCREMENT, PRIMARY KEY (id))",
+		"café.sql": "CREATE TABLE `café` (id BIGINT NOT NULL AUTO_INCREMENT, group_id BIGINT NOT NULL, note VARCHAR(20) DEFAULT NULL, " +
+			"PRIMARY KEY (id), KEY idx_group_id (group_id), " +
+			"CONSTRAINT `café_group_id` FOREIGN KEY (group_id) REFERENCES fk_groups (id))",
+	}
+}
+
+// A foreign key child within the policy's bound routes direct when it gains
+// a column, even when its name keeps SchemaBot from reading its instant row
+// versions: direct execution runs the statement with MySQL's native DDL
+// whatever a copy would need, so the plan never asks.
+func TestEngine_Plan_NonASCIIForeignKeyChildWithinBoundRoutesDirect(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	createNonASCIIForeignKeyChild(t, db)
+
+	changes := planTables(t, dsn, byteBoundPolicyMetadata(100<<20), nonASCIIForeignKeyChildSchema())
+	require.Len(t, changes, 1, "the plan alters only the child")
+	change := changes["café"]
+	assert.Contains(t, change.DDL, "ADD COLUMN `note`")
+	assert.Equal(t, engine.ExecutionModeDirect, change.ExecutionMode)
+	assert.Regexp(t, `^the table has .+ of data and indexes$`, change.ModeReason)
+}
+
+// The same child gains its column at apply time: the apply routes the
+// statement direct without reading the table's instant row versions, and the
+// foreign key and the row are kept.
+func TestEngine_ExecuteAlterPhase_NonASCIIForeignKeyChildWithinBoundRunsDirect(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	createNonASCIIForeignKeyChild(t, db)
+
+	changes := planTables(t, dsn, byteBoundPolicyMetadata(100<<20), nonASCIIForeignKeyChildSchema())
+	database := applyAlters(t, dsn, changes, []string{"café"}, directPolicy{Enabled: true, MaxTableBytes: 100 << 20})
+
+	assert.Equal(t, "varchar(20)", columnType(t, db, "café", "note"))
+	assert.Equal(t, 1, rowCount(t, db, "café"), "the child keeps its row")
+	assert.Equal(t, 1, foreignKeyCount(t, db, database, "café"), "the foreign key is kept")
+}
+
 // A parent refused only because a child's foreign key references it stays on
 // the default path even for a change that requires a copy: a direct
 // statement on the child in the same apply may drop that foreign key before
