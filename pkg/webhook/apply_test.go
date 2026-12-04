@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -320,6 +321,29 @@ func TestFormatSummaryCommentNamesAndCountsEveryObjectAStepChanged(t *testing.T)
 		assert.Contains(t, body, "**`owners`**\n```sql\nCREATE TABLE app.owners")
 		assert.Contains(t, body, "**`items`**\n```sql\nCREATE TABLE app.items")
 		assert.Contains(t, body, "**`orders`**\n```sql\nALTER TABLE app.orders")
+	})
+
+	t.Run("an index beside a new type and table", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("orders", "create", "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);"),
+		}, nil, "")
+
+		assert.Contains(t, body, "**`order_kind`**\n```sql\nCREATE TYPE app.order_kind")
+		assert.Contains(t, body, "**`orders`**\n```sql\nCREATE TABLE app.orders")
+		assert.Contains(t, body, "**`orders_kind_idx`**\n```sql\nCREATE INDEX orders_kind_idx")
+		assert.Equal(t, 1, strings.Count(body, "**`orders`**"), "the index row is named after the index, not its table")
+	})
+
+	t.Run("a table created with its indexes", func(t *testing.T) {
+		// The table and each index commit on their own, so one state for
+		// every statement would misreport a failed index; the step keeps
+		// one row.
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("orders", "create", "CREATE TABLE app.orders (id bigint PRIMARY KEY, note text); CREATE INDEX orders_note_idx ON app.orders (note);"),
+		}, nil, "")
+
+		assert.Contains(t, body, "**`orders`**\n```sql\nCREATE TABLE app.orders")
+		assert.NotContains(t, body, "**`orders_note_idx`**")
 	})
 
 	t.Run("types beside a table", func(t *testing.T) {

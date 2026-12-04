@@ -433,12 +433,15 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 	return out
 }
 
-// rowsPerStatement splits the row of a task that runs several statements into
-// one row per statement. Every row carries the task's state, since the
-// statements succeed or fail as one step. The task's progress, error and
-// shards stay on its first row, so the comment shows them once. A task with
-// one statement, with shards, or whose DDL the dialect's parser cannot split
-// or classify keeps its single row, named as the task is.
+// rowsPerStatement expands a task whose DDL is a set of new objects, run as
+// one transaction, into one row per statement, each named after the object it
+// creates or alters. Every row carries the task's state, since the statements
+// commit or roll back together. The task's progress, error and shards stay on
+// its first row, and the later rows are marked as continuing it, so the
+// comment shows them once. Any other task keeps its single row, named as the
+// task is: one statement, a task with shards, a table created with its
+// indexes (whose statements commit one at a time), or DDL the dialect's
+// parser cannot read as a set.
 func rowsPerStatement(t *storage.Task, row templates.TableProgressData) []templates.TableProgressData {
 	if t.Shard != "" || len(row.Shards) > 0 {
 		return []templates.TableProgressData{row}
@@ -449,42 +452,68 @@ func rowsPerStatement(t *storage.Task, row templates.TableProgressData) []templa
 			append(t.LogAttrs(), "error", err)...)
 		return []templates.TableProgressData{row}
 	}
-	statements, err := parser.Split(t.DDL)
+	set, isSet, err := ddl.ReadNewObjectSet(parser, t.DDL)
 	if err != nil {
-		slog.Warn("comment renders a task as one row: its DDL could not be split into statements",
+		slog.Warn("comment renders a task as one row: its DDL could not be read as a set of new objects",
 			append(t.LogAttrs(), "error", err)...)
 		return []templates.TableProgressData{row}
 	}
-	if len(statements) < 2 {
+	if !isSet {
 		return []templates.TableProgressData{row}
 	}
-	rows := make([]templates.TableProgressData, 0, len(statements))
-	for i, stmt := range statements {
-		stmtType, name, err := parser.Classify(stmt)
-		if err != nil || name == "" {
-			slog.Warn("comment renders a task as one row: a statement in its DDL names no object",
+	rows := make([]templates.TableProgressData, 0, len(set.Statements))
+	for i, stmt := range set.Statements {
+		name, err := statementObjectName(parser, stmt, set.StatementType(i))
+		if err != nil {
+			slog.Warn("comment renders a task as one row: a statement in its set names no object",
 				append(t.LogAttrs(), "statement_index", i, "error", err)...)
 			return []templates.TableProgressData{row}
 		}
+		changeType := ddl.StatementTypeToOp(set.StatementType(i))
 		if i == 0 {
 			first := row
 			first.TableName = name
 			first.DDL = stmt
-			first.ChangeType = ddl.StatementTypeToOp(stmtType)
+			first.ChangeType = changeType
 			rows = append(rows, first)
 			continue
 		}
 		rows = append(rows, templates.TableProgressData{
-			Namespace:  row.Namespace,
-			TableName:  name,
-			DDL:        stmt,
-			Status:     row.Status,
-			IsInstant:  row.IsInstant,
-			ChangeType: ddl.StatementTypeToOp(stmtType),
-			Started:    row.Started,
+			Namespace:     row.Namespace,
+			TableName:     name,
+			DDL:           stmt,
+			Status:        row.Status,
+			IsInstant:     row.IsInstant,
+			ChangeType:    changeType,
+			Started:       row.Started,
+			ContinuesStep: true,
 		})
 	}
 	return rows
+}
+
+// statementObjectName returns the object a statement of a set creates or
+// alters: the index a CREATE INDEX creates, whose classified name is its
+// table, and otherwise the type or table the statement names.
+func statementObjectName(parser ddl.StatementParser, stmt string, stmtType ddl.StatementType) (string, error) {
+	if stmtType == ddl.StatementCreateIndex {
+		index, _, _, err := parser.CreateIndex(stmt)
+		if err != nil {
+			return "", fmt.Errorf("read the index a CREATE INDEX creates: %w", err)
+		}
+		if index == "" {
+			return "", fmt.Errorf("the CREATE INDEX names no index")
+		}
+		return index, nil
+	}
+	_, name, err := parser.Classify(stmt)
+	if err != nil {
+		return "", fmt.Errorf("classify the statement: %w", err)
+	}
+	if name == "" {
+		return "", fmt.Errorf("the statement names no object")
+	}
+	return name, nil
 }
 
 // shardProgressForTable returns the per-shard summary rows for a table, sorted by

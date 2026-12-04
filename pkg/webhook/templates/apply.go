@@ -22,7 +22,11 @@ import (
 // same table produces several rows carrying that table's name, so rows are
 // counted by progressUnit rather than assumed to be distinct tables.
 type TableProgressData struct {
-	TaskID          string
+	TaskID string
+	// ContinuesStep marks a row after the first of a step that runs several
+	// statements as one transaction. It shares the first row's state, and
+	// the step's progress and lock waits render only on that first row.
+	ContinuesStep   bool
 	Namespace       string
 	TableName       string
 	DDL             string
@@ -992,7 +996,11 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 				renderResumingTable(sb, dialect, table, budget)
 				continue
 			}
-			renderTableProgress(sb, dialect, table, data.State, data.Attempt, data.ErrorMessage, data.BuildWork, budget)
+			work := data.BuildWork
+			if table.ContinuesStep {
+				work = apitypes.BuildWork{}
+			}
+			renderTableProgress(sb, dialect, table, data.State, data.Attempt, data.ErrorMessage, work, budget)
 		}
 	}
 }
