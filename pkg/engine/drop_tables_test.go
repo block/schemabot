@@ -73,12 +73,16 @@ func TestDroppedTablesRefusesEntriesTheConfigContradicts(t *testing.T) {
 	require.NoError(t, err)
 	err = drops.RefuseIgnored(ignored)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `drop_tables entry "_jobs_old" is also withheld by ignore_tables`)
+	var refused *PlanRefusedError
+	require.ErrorAs(t, err, &refused, "a drop_tables entry ignore_tables also withholds is a plan refusal")
+	text, quotesRepository := refused.AuthoredText()
+	assert.Equal(t, `drop_tables entry "_jobs_old" is also withheld by ignore_tables. Remove it from one of the two lists`, text)
+	assert.False(t, quotesRepository, "the refusal is SchemaBot's own message")
+	assert.EqualError(t, err, text)
 	require.NoError(t, drops.RefuseIgnored(IgnoredTables{}))
 
 	err = drops.RefuseDeclared("app", []string{"Orders"})
 	require.Error(t, err)
-	var refused *PlanRefusedError
 	assert.ErrorAs(t, err, &refused, "a drop_tables entry a schema file declares is a plan refusal")
 	assert.Contains(t, err.Error(), `drop_tables entry "orders" (the file spells it "Orders") is also declared by a schema file in namespace "app"`)
 	err = drops.RefuseDeclared("app", []string{"orders"})
