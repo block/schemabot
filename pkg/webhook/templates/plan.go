@@ -200,10 +200,11 @@ type AttributedChangeData struct {
 }
 
 // UndoesAttributedWork reports whether a planned change, as ReadPlannedChange
-// read its statement, would undo something the attributed pull request did to
-// its table. That is dropping or changing an object the owner added, changed,
-// or built an index or constraint on; putting back an object the owner
-// dropped; or dropping the table itself.
+// read its statement, would reverse part of what the attributed pull request's
+// statements did to its table. That is dropping or changing any object those
+// statements built on (ddl.ObjectChanges.Built, which covers every role a
+// statement gives an object other than removing it); putting back an object
+// they dropped; or dropping the table itself.
 //
 // A change that touches only objects the owner never touched belongs to this
 // pull request, so it is not attributed, even when the owner created the
@@ -268,8 +269,7 @@ func undoesOwnerWork(a AttributedChangeData, planned *ddl.ObjectChanges, column 
 	if slices.ContainsFunc(destroyed, func(o ddl.SchemaObject) bool { return slices.Contains(owner.Unnamed, o.Kind) }) {
 		return true
 	}
-	ownerBuilt := slices.Concat(owner.Added, owner.Modified, owner.Referenced, owner.Validated)
-	return sharesObject(destroyed, ownerBuilt) || sharesObject(change.Added, owner.Dropped)
+	return sharesObject(destroyed, owner.Built()) || sharesObject(change.Added, owner.Dropped)
 }
 
 // ownerReachesUnnamedColumns reports whether the owner's statements touched
