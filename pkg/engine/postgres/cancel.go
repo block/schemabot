@@ -387,7 +387,7 @@ func runningStepCancelDecline(singleTransaction, waitingForLock bool, validation
 // still checks new writes.
 func cancelUnsupported(validationBound time.Duration) error {
 	if validationBound > 0 {
-		return engine.NewRunningStepDeclineError("a running constraint validation cannot be cancelled: it ends on its own within %s (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", ui.FormatHumanDuration(validationBound))
+		return engine.NewRunningStepDeclineError("A running constraint validation cannot be cancelled: it ends on its own within %s, and leaves the constraint NOT VALID if the scan does not finish", ui.FormatHumanDuration(validationBound))
 	}
-	return engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")
+	return engine.NewRunningStepDeclineError("A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")
 }

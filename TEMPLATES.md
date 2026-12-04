@@ -1507,7 +1507,7 @@ DROP TABLE `reconcile_state`;
 1. `orders`: DROP COLUMN discards the column's data (changed by open PR [#4820](https://github.com/block/schemabot/pull/4820))
 2. `reconcile_state`: DROP TABLE removes all data (changed by open PR [#4821](https://github.com/block/schemabot/pull/4821))
 
-A plan diffs this PR's schema files against the live database, so a change another PR applied before merging shows up here as one to undo.
+Each open PR from this repository named above applied its change to that object before merging, and this PR's schema files differ from that change. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.
 
 📋 **Plan**: **1** table to alter, **1** table to drop
 
@@ -9439,7 +9439,7 @@ ALTER TABLE `users`
     DROP INDEX `idx_email`;
 ```
 
-⚠️ Not part of this rollback: `apply_8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
+⚠️ Not part of this rollback: `apply-8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
 
 - `testapp.orders`
 
@@ -9718,7 +9718,7 @@ The lock on `orders` could not be checked. If this PR still holds it, release it
 
 **Database**: `testapp` | **Environment**: `staging`
 
-⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**
+⚠️ **Rolling back `apply-8c2f4e1a` does not undo:**
 
 - the label `'meh'` on `app.mood`: PostgreSQL can't remove an enum label
 - the label `'happy'` on `app.mood`: PostgreSQL can't remove an enum label
@@ -9732,11 +9732,11 @@ Nothing else to roll back: every table the apply changed already matches its sta
 
 ## Rollback Not Allowed
 
-**Apply**: `apply_8c2f4e1a`
+**Apply**: `apply-8c2f4e1a`
 **Database**: `testapp`
 **Environment**: `staging`
 
-Apply apply_8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). To undo apply apply_8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
+apply-8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply-3b7d9e2f (block/schemabot#42). To undo apply-8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
 </details>
 
 <details>
