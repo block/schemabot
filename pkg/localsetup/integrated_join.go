@@ -5,13 +5,16 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/block/mysql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/localruntime"
+	"github.com/block/schemabot/pkg/secrets"
 )
 
 // integratedStateDatabase is the database integrated setup creates for
@@ -106,12 +109,21 @@ func joinsIntegratedStorage(existing, requested *api.ServerConfig) (bool, error)
 }
 
 // stateDatabaseAddress is the server address and database cfg's storage
-// connects to. An env: reference whose variable is unset resolves to nothing,
-// and the drivers read an empty connection string as their default local
-// server, so an unset variable is refused by name rather than compared.
+// connects to. A reference that resolves to nothing, such as an env:
+// reference whose variable is unset, is refused rather than compared, since
+// the drivers read an empty connection string as their default local server.
+// The reference is resolved through the registered secret resolvers, the way
+// the runtime resolves it.
 func stateDatabaseAddress(cfg *api.ServerConfig, dialect string) (string, error) {
-	if name, ok := strings.CutPrefix(cfg.Storage.DSN, "env:"); ok && os.Getenv(name) == "" {
-		return "", fmt.Errorf("%s is not set; export it in this shell, then run the command again", name)
+	resolved, err := secrets.Resolve(cfg.Storage.DSN, "")
+	if err != nil {
+		return "", fmt.Errorf("resolve storage connection: %w", err)
+	}
+	if resolved == "" {
+		if name, ok := strings.CutPrefix(cfg.Storage.DSN, "env:"); ok {
+			return "", fmt.Errorf("environment variable %s is not set", name)
+		}
+		return "", fmt.Errorf("storage connection resolves to nothing")
 	}
 	dsn, err := cfg.StorageDSN()
 	if err != nil {
@@ -129,7 +141,7 @@ func stateDatabaseAddress(cfg *api.ServerConfig, dialect string) (string, error)
 		if err != nil {
 			return "", fmt.Errorf("invalid PostgreSQL storage connection")
 		}
-		return fmt.Sprintf("%s:%d/%s", parsed.Host, parsed.Port, parsed.Database), nil
+		return postgresStateAddress(parsed.Host, parsed.Port, parsed.Database, parsed.Fallbacks), nil
 	default:
 		return "", fmt.Errorf("integrated storage is not available for this engine")
 	}
@@ -192,4 +204,22 @@ func runtimeKeepsStateAt(dir, dialect, want string) bool {
 		return false
 	}
 	return got == want
+}
+
+// postgresStateAddress is every endpoint a PostgreSQL connection may reach,
+// with its database. A connection string can name several hosts, and the
+// driver falls back to the next when one is unreachable, so two connections
+// reach the same state database only when every endpoint matches. Fallbacks
+// that differ only in TLS settings name the same endpoint and appear once.
+func postgresStateAddress(host string, port uint16, database string, fallbacks []*pgconn.FallbackConfig) string {
+	primary := fmt.Sprintf("%s:%d", host, port)
+	endpoints := []string{primary}
+	for _, fallback := range fallbacks {
+		endpoint := fmt.Sprintf("%s:%d", fallback.Host, fallback.Port)
+		if !slices.Contains(endpoints, endpoint) {
+			endpoints = append(endpoints, endpoint)
+		}
+	}
+	slices.Sort(endpoints[1:])
+	return strings.Join(endpoints, ",") + "/" + database
 }

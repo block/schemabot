@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/inventory"
 	"github.com/block/schemabot/pkg/localruntime"
+	"github.com/block/schemabot/pkg/secrets"
 	"gopkg.in/yaml.v3"
 )
 
@@ -227,4 +228,41 @@ func TestRuntimeKeepingStateAtNamesTheOwningRuntime(t *testing.T) {
 	drizzle := localruntime.Manager{Dir: filepath.Join(root, "drizzle")}
 	require.Equal(t, "local", runtimeKeepingStateAt(drizzle, integratedRegistration("drizzle_app", "postgres", "env:DRIZZLE_DSN")))
 	require.Empty(t, runtimeKeepingStateAt(drizzle, integratedRegistration("other_app", "postgres", "env:ELSEWHERE_DSN")))
+}
+
+// A PostgreSQL connection can name several hosts, and the driver falls back
+// to the next when one is unreachable. Two integrated storages are the same
+// state database only when every endpoint matches, so a registration that
+// shares the first host but falls back elsewhere is refused.
+func TestRegisterComparesEveryPostgresEndpoint(t *testing.T) {
+	t.Setenv("PRISMA_DSN", "host=unreachable,server_a port=5432 user=u dbname=prisma_app")
+	m := localruntime.Manager{Dir: filepath.Join(t.TempDir(), "local")}
+	_, err := Register(m, integratedRegistration("prisma_app", "postgres", "env:PRISMA_DSN"))
+	require.NoError(t, err)
+
+	t.Setenv("DRIZZLE_DSN", "host=unreachable,server_b port=5432 user=u dbname=drizzle_app")
+	_, err = Register(m, integratedRegistration("drizzle_app", "postgres", "env:DRIZZLE_DSN"))
+	_, ok := errors.AsType[*StorageDiffersError](err)
+	require.True(t, ok, "a different fallback is a different state database: %v", err)
+
+	t.Setenv("DRIZZLE_DSN", "host=unreachable,server_a port=5432 user=u dbname=drizzle_app")
+	_, err = Register(m, integratedRegistration("drizzle_app", "postgres", "env:DRIZZLE_DSN"))
+	require.NoError(t, err)
+}
+
+// A resolver registered for the env prefix answers env: references before the
+// process environment, as it does when the runtime starts, so a join resolves
+// through it rather than refusing a variable the process never set.
+func TestRegisterResolvesStorageThroughRegisteredResolvers(t *testing.T) {
+	connections := map[string]string{
+		"RESOLVER_PRISMA_DSN":  "postgres://u@127.0.0.1:5432/prisma_app",
+		"RESOLVER_DRIZZLE_DSN": "postgres://u@127.0.0.1:5432/drizzle_app",
+	}
+	secrets.Register("env", func(name string) (string, error) { return connections[name], nil })
+	t.Cleanup(func() { secrets.Unregister("env") })
+	m := localruntime.Manager{Dir: filepath.Join(t.TempDir(), "local")}
+	_, err := Register(m, integratedRegistration("prisma_app", "postgres", "env:RESOLVER_PRISMA_DSN"))
+	require.NoError(t, err)
+	_, err = Register(m, integratedRegistration("drizzle_app", "postgres", "env:RESOLVER_DRIZZLE_DSN"))
+	require.NoError(t, err)
 }

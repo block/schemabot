@@ -3,7 +3,6 @@ package api
 import (
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 
 	"github.com/block/mysql"
@@ -23,7 +22,11 @@ func (c *ServerConfig) ValidateStorageIsolation() error {
 		return fmt.Errorf("resolve storage dialect: %w", err)
 	}
 	if c.Storage.DSNFrom == nil {
-		if name, unset := unsetEnvReference(c.Storage.DSN); unset {
+		resolved, err := c.resolveStorageDSN()
+		if err != nil {
+			return fmt.Errorf("resolve storage: %w", err)
+		}
+		if name, unset := unsetEnvReference(c.Storage.DSN, resolved); unset {
 			return fmt.Errorf("storage: environment variable %s is not set", name)
 		}
 	}
@@ -42,14 +45,14 @@ func (c *ServerConfig) ValidateStorageIsolation() error {
 				slog.Debug("storage isolation requires a resolved target connection and namespace", "database", name, "environment", environment)
 				continue
 			}
-			if target.DSNFrom == nil && target.resolvedLocalDSN == "" {
-				if variable, unset := unsetEnvReference(target.DSN); unset {
-					return fmt.Errorf("database %q environment %q: environment variable %s is not set", name, environment, variable)
-				}
-			}
 			targetDSN, err := target.ResolveDSN(db.Type)
 			if err != nil {
 				return fmt.Errorf("resolve database %q environment %q: %w", name, environment, err)
+			}
+			if target.DSNFrom == nil {
+				if variable, unset := unsetEnvReference(target.DSN, targetDSN); unset {
+					return fmt.Errorf("database %q environment %q: environment variable %s is not set", name, environment, variable)
+				}
 			}
 			targetName, err := connectionDatabaseName(targetDialect, targetDSN)
 			if err != nil {
@@ -64,12 +67,14 @@ func (c *ServerConfig) ValidateStorageIsolation() error {
 }
 
 // unsetEnvReference names the variable an env: connection reference reads when
-// that variable is unset. An unset variable resolves to an empty connection
+// it resolved to nothing. An unset variable resolves to an empty connection
 // string, which would otherwise surface as a connection that names no
 // database, leaving the reader to work out that the variable is the cause.
-func unsetEnvReference(ref string) (string, bool) {
+// It judges the resolved value, so a resolver registered for the env prefix
+// keeps its precedence over the process environment.
+func unsetEnvReference(ref, resolved string) (string, bool) {
 	name, ok := strings.CutPrefix(ref, "env:")
-	if !ok || os.Getenv(name) != "" {
+	if !ok || resolved != "" {
 		return "", false
 	}
 	return name, true
