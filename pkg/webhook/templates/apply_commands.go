@@ -420,29 +420,41 @@ func RenderApplyStopped(data ApplyStatusCommentData) string {
 	return RenderApplyStatusComment(data)
 }
 
-// UnlockedAppliedChange is a schema change the released lock's holding PR
-// applied. The lock kept other PRs from applying while that change was not on
-// the default branch; without it, their plans undo the change.
+// UnlockedAppliedChange is the schema changes the released lock's holding PR
+// applied and still has on the database. The lock kept other PRs from
+// applying while those changes were not on the default branch; without it,
+// their plans undo them.
 type UnlockedAppliedChange struct {
-	// ApplyID identifies the apply that made the change.
-	ApplyID string
-	// HolderPR is the pull request that held the lock and applied the change.
+	// Applies names the latest standing apply in each environment.
+	Applies []StandingApply
+	// HolderPR is the pull request that held the lock and applied the changes.
 	HolderPR int
 	// ThisPR reports whether the holder is the pull request the unlock was
 	// issued on.
 	ThisPR bool
+	// MergeUnknown reports that the holder's merge state could not be read,
+	// so the confirmation cannot say the holder has not merged.
+	MergeUnknown bool
+}
+
+// StandingApply is one environment's latest apply whose change is still on
+// the database.
+type StandingApply struct {
+	ApplyID     string
+	Environment string
 }
 
 // RenderUnlockSuccess renders a confirmation when a lock is released. When
-// the holding PR applied a change, the confirmation says what releasing the
-// lock means for that change instead of calling the database free.
+// the holding PR applied changes that are not on the default branch, the
+// confirmation says what releasing the lock means for them instead of calling
+// the database free.
 func RenderUnlockSuccess(database, environment, releasedBy string, applied *UnlockedAppliedChange) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "🔓 Lock Released", environment)
 	writeDBLine(&sb, database)
 	fmt.Fprintf(&sb, "\n*Released by @%s at %s*\n", releasedBy, currentTimestamp())
-	if applied == nil {
+	if applied == nil || len(applied.Applies) == 0 {
 		sb.WriteString("\nThe database is now available for schema changes.\n")
 		return sb.String()
 	}
@@ -450,8 +462,24 @@ func RenderUnlockSuccess(database, environment, releasedBy string, applied *Unlo
 	if applied.ThisPR {
 		holder, it = "This PR", "it"
 	}
-	fmt.Fprintf(&sb, "\n%s %s applied `%s` to this database. Until %s merges, other PRs plan to undo that change, so merge %s before another PR applies here.\n",
-		glyph.Attention, holder, applied.ApplyID, it, it)
+	names := make([]string, 0, len(applied.Applies))
+	for _, a := range applied.Applies {
+		name := fmt.Sprintf("`%s`", a.ApplyID)
+		if a.Environment != "" {
+			name += " in " + a.Environment
+		}
+		names = append(names, name)
+	}
+	change := "that change"
+	if len(names) > 1 {
+		change = "those changes"
+	}
+	fmt.Fprintf(&sb, "\n%s %s applied %s to this database. ", glyph.Attention, holder, joinWithAnd(names))
+	if applied.MergeUnknown {
+		fmt.Fprintf(&sb, "If %s has not merged, other PRs plan to undo %s until it does, so merge %s before another PR applies here.\n", it, change, it)
+	} else {
+		fmt.Fprintf(&sb, "Until %s merges, other PRs plan to undo %s, so merge %s before another PR applies here.\n", it, change, it)
+	}
 
 	return sb.String()
 }

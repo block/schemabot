@@ -749,9 +749,12 @@ Check still blocks if unapplied schema changes remain
 `schemabot unlock` releases locks, except a lock that an apply which has not
 settled still records, including a stopped apply. That lock stays held, and the
 command answers with the apply and what to do: wait for or cancel an active
-apply, resume or cancel a stopped one. When the PR holding the lock applied a
-change that it has not rolled back, the confirmation names that apply and says
-that other PRs plan to undo the change until the PR merges. Unlock does not
+apply, resume or cancel a stopped one. When the PR holding the lock has not merged
+and still has an applied change on the database, the confirmation names the
+latest such apply in each environment and says that other PRs plan to undo the
+change until the PR merges. A rollback undoes only the latest change still
+standing, so a PR that applied twice and rolled back once still has its first
+change. Unlock does not
 make the required aggregate check pass; if the PR still contains unapplied schema changes, the
 aggregate remains blocked until a new plan shows no changes or the changes are
 applied.

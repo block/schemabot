@@ -5101,7 +5101,7 @@ The database is now available for schema changes.
 
 *Released by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-⚠️ This PR applied `apply-a1b2c3d4e5f6` to this database. Until it merges, other PRs plan to undo that change, so merge it before another PR applies here.
+⚠️ This PR applied `apply-a1b2c3d4e5f6` in staging to this database. Until it merges, other PRs plan to undo that change, so merge it before another PR applies here.
 
 </details>
 

@@ -1912,7 +1912,8 @@ func PreviewCommentUnlockSuccess() string {
 // confirmation on a PR whose schema change was applied and has not merged.
 func PreviewCommentUnlockAppliedChange() string {
 	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy, &UnlockedAppliedChange{
-		ApplyID: "apply-a1b2c3d4e5f6", HolderPR: 42, ThisPR: true,
+		Applies:  []StandingApply{{ApplyID: "apply-a1b2c3d4e5f6", Environment: "staging"}},
+		HolderPR: 42, ThisPR: true,
 	})
 }
 

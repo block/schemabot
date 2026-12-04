@@ -1,9 +1,12 @@
 package webhook
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -1658,7 +1661,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 
 		released++
 		h.postComment(repo, pr, installationID, templates.RenderUnlockSuccess(
-			lock.DatabaseName, "", requestedBy, h.unlockedAppliedChange(ctx, repo, pr, lock)))
+			lock.DatabaseName, "", requestedBy, h.unlockedAppliedChange(ctx, repo, pr, installationID, lock)))
 	}
 	if len(releaseErrs) > 0 {
 		if len(inUseAnswers) > 0 {
@@ -1733,13 +1736,13 @@ func (h *Handler) runningApplyOnLockedDatabase(ctx context.Context, lock *storag
 	return nil, nil
 }
 
-// unlockedAppliedChange names the schema change the released lock's holding
-// PR applied to the locked database and still has there: its latest completed
-// apply on the database, unless that apply was a rollback. It returns nil for
-// a CLI lock and for a PR with no such change. The lookup only words the
-// unlock confirmation, so a failure is logged and the confirmation keeps the
-// wording that holds without it.
-func (h *Handler) unlockedAppliedChange(ctx context.Context, repo string, pr int, lock *storage.Lock) *templates.UnlockedAppliedChange {
+// unlockedAppliedChange names the schema changes the released lock's holding
+// PR applied to the locked database and still has there, one per environment,
+// unless the PR has merged and its changes are on the default branch. It
+// returns nil for a CLI lock, for a PR with no such change, and for a merged
+// PR. The lookups only word the unlock confirmation, so a failure is logged
+// and the confirmation keeps wording that holds without it.
+func (h *Handler) unlockedAppliedChange(ctx context.Context, repo string, pr int, installationID int64, lock *storage.Lock) *templates.UnlockedAppliedChange {
 	if lock.PullRequest == 0 {
 		h.logger.Debug("released lock was held by the CLI; no PR change to name", "repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType)
 		return nil
@@ -1751,23 +1754,51 @@ func (h *Handler) unlockedAppliedChange(ctx context.Context, repo string, pr int
 			"lock_repository", lock.Repository, "lock_pr", lock.PullRequest, "error", err)
 		return nil
 	}
-	latest := latestCompletedApplyBy(applies, lock)
-	if latest == nil || latest.IsRollback() {
+	standing := standingAppliesBy(applies, lock)
+	if len(standing) == 0 {
 		h.logger.Debug("released lock's holder has no applied change on the database", "repo", repo, "pr", pr,
 			"database", lock.DatabaseName, "database_type", lock.DatabaseType, "lock_repository", lock.Repository, "lock_pr", lock.PullRequest)
 		return nil
 	}
-	return &templates.UnlockedAppliedChange{
-		ApplyID:  latest.ApplyIdentifier,
+	change := &templates.UnlockedAppliedChange{
+		Applies:  standing,
 		HolderPR: lock.PullRequest,
 		ThisPR:   strings.EqualFold(lock.Repository, repo) && lock.PullRequest == pr,
 	}
+	client, err := h.clientForRepo(repo, installationID)
+	if err != nil {
+		h.logger.Warn("unlock confirmation will not say whether the holder merged: GitHub client could not be created",
+			"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType,
+			"lock_repository", lock.Repository, "lock_pr", lock.PullRequest, "error", err)
+		change.MergeUnknown = true
+		return change
+	}
+	holder, err := client.FetchPullRequest(ctx, lock.Repository, lock.PullRequest)
+	if err != nil {
+		h.logger.Warn("unlock confirmation will not say whether the holder merged: PR lookup failed",
+			"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType,
+			"lock_repository", lock.Repository, "lock_pr", lock.PullRequest, "error", err)
+		change.MergeUnknown = true
+		return change
+	}
+	if holder.Merged {
+		h.logger.Debug("released lock's holder has merged; its applied changes are on the default branch", "repo", repo, "pr", pr,
+			"database", lock.DatabaseName, "database_type", lock.DatabaseType, "lock_repository", lock.Repository, "lock_pr", lock.PullRequest)
+		return nil
+	}
+	return change
 }
 
-// latestCompletedApplyBy returns the most recent completed apply the lock's
-// holding PR made on the locked database, or nil when it completed none.
-func latestCompletedApplyBy(applies []*storage.Apply, lock *storage.Lock) *storage.Apply {
-	var latest *storage.Apply
+// standingAppliesBy returns, for each environment, the latest completed apply
+// the lock's holding PR made on the locked database that is still standing
+// there, in environment order. Locks are not environment-scoped, so each
+// environment is judged on its own. A rollback restores the schema from
+// before the latest change still standing, so the holder's completed applies
+// in one environment are replayed in order: an apply stands, and a rollback
+// undoes the most recent one still standing. A PR that applied twice and
+// rolled back only the second still has the first standing.
+func standingAppliesBy(applies []*storage.Apply, lock *storage.Lock) []templates.StandingApply {
+	byEnvironment := map[string][]*storage.Apply{}
 	for _, a := range applies {
 		if a.Database != lock.DatabaseName || !strings.EqualFold(a.Repository, lock.Repository) || a.PullRequest != lock.PullRequest {
 			continue
@@ -1775,11 +1806,27 @@ func latestCompletedApplyBy(applies []*storage.Apply, lock *storage.Lock) *stora
 		if !state.IsState(a.State, state.Apply.Completed) {
 			continue
 		}
-		if latest == nil || a.ID > latest.ID {
-			latest = a
+		byEnvironment[a.Environment] = append(byEnvironment[a.Environment], a)
+	}
+	var standing []templates.StandingApply
+	for _, environment := range slices.Sorted(maps.Keys(byEnvironment)) {
+		completed := byEnvironment[environment]
+		slices.SortFunc(completed, func(a, b *storage.Apply) int { return cmp.Compare(a.ID, b.ID) })
+		var stack []*storage.Apply
+		for _, a := range completed {
+			if !a.IsRollback() {
+				stack = append(stack, a)
+				continue
+			}
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+		if len(stack) > 0 {
+			standing = append(standing, templates.StandingApply{ApplyID: stack[len(stack)-1].ApplyIdentifier, Environment: environment})
 		}
 	}
-	return latest
+	return standing
 }
 
 // lockedDatabaseApplyForComment looks up the running apply for a lock-conflict

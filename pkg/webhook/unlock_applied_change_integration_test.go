@@ -22,11 +22,35 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
+// holderPR is what GitHub answers about octocat/hello-world#1 during an
+// unlock: open, merged, or no answer at all.
+type holderPR int
+
+const (
+	holderOpen holderPR = iota
+	holderMerged
+	holderUnreadable
+)
+
 // unlockPRAndReadComment comments `schemabot unlock` on octocat/hello-world#1
 // and returns the comment SchemaBot answers with.
-func unlockPRAndReadComment(t *testing.T, svc *api.Service) string {
+func unlockPRAndReadComment(t *testing.T, svc *api.Service, holder holderPR) string {
 	t.Helper()
 	mux := http.NewServeMux()
+	if holder != holderUnreadable {
+		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
+			merged := holder == holderMerged
+			prState := "open"
+			if merged {
+				prState = "closed"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 1, "state": prState, "merged": merged,
+				"head": map[string]any{"sha": "abc123", "ref": "feature"},
+				"base": map[string]any{"ref": "main"},
+			})
+		})
+	}
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	client := gh.NewClient(nil)
@@ -59,7 +83,7 @@ func unlockPRAndReadComment(t *testing.T, svc *api.Service) string {
 	}
 }
 
-func seedCompletedApply(t *testing.T, svc *api.Service, dbName, applyID string, options storage.ApplyOptions) {
+func seedCompletedApply(t *testing.T, svc *api.Service, dbName, environment, applyID string, options storage.ApplyOptions) {
 	t.Helper()
 	_, err := svc.Storage().Applies().Create(t.Context(), &storage.Apply{
 		ApplyIdentifier: applyID,
@@ -67,7 +91,7 @@ func seedCompletedApply(t *testing.T, svc *api.Service, dbName, applyID string, 
 		DatabaseType:    "mysql",
 		Repository:      "octocat/hello-world",
 		PullRequest:     1,
-		Environment:     "staging",
+		Environment:     environment,
 		Engine:          storage.EngineSpirit,
 		State:           state.Apply.Completed,
 		Options:         storage.MarshalApplyOptions(options),
@@ -85,11 +109,11 @@ func TestE2EUnlockNamesTheChangeThePRApplied(t *testing.T) {
 	acquireSettledLock(t, svc, &storage.Lock{
 		DatabaseName: dbName, DatabaseType: "mysql", Repository: "octocat/hello-world", PullRequest: 1, Owner: "octocat/hello-world#1",
 	})
-	seedCompletedApply(t, svc, dbName, "apply-3602d097c562499d", storage.ApplyOptions{})
+	seedCompletedApply(t, svc, dbName, "staging", "apply-3602d097c562499d", storage.ApplyOptions{})
 
-	body := unlockPRAndReadComment(t, svc)
+	body := unlockPRAndReadComment(t, svc, holderOpen)
 	assert.Contains(t, body, "Lock Released")
-	assert.Contains(t, body, "⚠️ This PR applied `apply-3602d097c562499d` to this database. Until it merges, other PRs plan to undo that change, so merge it before another PR applies here.")
+	assert.Contains(t, body, "⚠️ This PR applied `apply-3602d097c562499d` in staging to this database. Until it merges, other PRs plan to undo that change, so merge it before another PR applies here.")
 	assert.NotContains(t, body, "now available for schema changes")
 	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
 	require.NoError(t, err)
@@ -104,11 +128,76 @@ func TestE2EUnlockAfterARollbackConfirmsAsUsual(t *testing.T) {
 	acquireSettledLock(t, svc, &storage.Lock{
 		DatabaseName: dbName, DatabaseType: "mysql", Repository: "octocat/hello-world", PullRequest: 1, Owner: "octocat/hello-world#1",
 	})
-	seedCompletedApply(t, svc, dbName, "apply-3602d097c562499d", storage.ApplyOptions{})
-	seedCompletedApply(t, svc, dbName, "apply-7c1d2e3f4a5b6c7d", storage.ApplyOptions{Rollback: true})
+	seedCompletedApply(t, svc, dbName, "staging", "apply-3602d097c562499d", storage.ApplyOptions{})
+	seedCompletedApply(t, svc, dbName, "staging", "apply-7c1d2e3f4a5b6c7d", storage.ApplyOptions{Rollback: true})
 
-	body := unlockPRAndReadComment(t, svc)
+	body := unlockPRAndReadComment(t, svc, holderOpen)
 	assert.Contains(t, body, "Lock Released")
 	assert.Contains(t, body, "The database is now available for schema changes.")
 	assert.NotContains(t, body, "⚠️")
+}
+
+// lockHelloWorld gives octocat/hello-world#1 the database's lock.
+func lockHelloWorld(t *testing.T, svc *api.Service, dbName string) {
+	t.Helper()
+	acquireSettledLock(t, svc, &storage.Lock{
+		DatabaseName: dbName, DatabaseType: "mysql", Repository: "octocat/hello-world", PullRequest: 1, Owner: "octocat/hello-world#1",
+	})
+}
+
+// A PR that added an index, dropped it in a second apply, and rolled back only
+// the second still has the index on the database: the rollback restored the
+// schema from before the drop. The confirmation names the first apply.
+func TestE2EUnlockAfterRollingBackALaterApplyNamesTheOneStillStanding(t *testing.T) {
+	dbName := "webhook_unlock_partial_rollback"
+	svc := setupE2EService(t, dbName)
+	lockHelloWorld(t, svc, dbName)
+	seedCompletedApply(t, svc, dbName, "staging", "apply-1a2b3c4d5e6f7a8b", storage.ApplyOptions{})
+	seedCompletedApply(t, svc, dbName, "staging", "apply-2b3c4d5e6f7a8b9c", storage.ApplyOptions{})
+	seedCompletedApply(t, svc, dbName, "staging", "apply-3c4d5e6f7a8b9c0d", storage.ApplyOptions{Rollback: true})
+
+	body := unlockPRAndReadComment(t, svc, holderOpen)
+	assert.Contains(t, body, "⚠️ This PR applied `apply-1a2b3c4d5e6f7a8b` in staging to this database. Until it merges, other PRs plan to undo that change, so merge it before another PR applies here.")
+	assert.NotContains(t, body, "now available for schema changes")
+}
+
+// Locks are not environment-scoped. A PR that applied in staging and
+// production and rolled back only staging still has its change in production,
+// so the confirmation names the production apply alone.
+func TestE2EUnlockJudgesEachEnvironmentOnItsOwn(t *testing.T) {
+	dbName := "webhook_unlock_per_environment"
+	svc := setupE2EService(t, dbName)
+	lockHelloWorld(t, svc, dbName)
+	seedCompletedApply(t, svc, dbName, "staging", "apply-4d5e6f7a8b9c0d1e", storage.ApplyOptions{})
+	seedCompletedApply(t, svc, dbName, "production", "apply-5e6f7a8b9c0d1e2f", storage.ApplyOptions{})
+	seedCompletedApply(t, svc, dbName, "staging", "apply-6f7a8b9c0d1e2f3a", storage.ApplyOptions{Rollback: true})
+
+	body := unlockPRAndReadComment(t, svc, holderOpen)
+	assert.Contains(t, body, "⚠️ This PR applied `apply-5e6f7a8b9c0d1e2f` in production to this database. Until it merges, other PRs plan to undo that change, so merge it before another PR applies here.")
+	assert.NotContains(t, body, "apply-4d5e6f7a8b9c0d1e")
+}
+
+// A merged PR's change is on the default branch, so unlocking it after a merge
+// confirms as usual.
+func TestE2EUnlockAfterTheHolderMergedConfirmsAsUsual(t *testing.T) {
+	dbName := "webhook_unlock_merged_holder"
+	svc := setupE2EService(t, dbName)
+	lockHelloWorld(t, svc, dbName)
+	seedCompletedApply(t, svc, dbName, "staging", "apply-7a8b9c0d1e2f3a4b", storage.ApplyOptions{})
+
+	body := unlockPRAndReadComment(t, svc, holderMerged)
+	assert.Contains(t, body, "The database is now available for schema changes.")
+	assert.NotContains(t, body, "⚠️")
+}
+
+// When GitHub does not say whether the holder merged, the confirmation still
+// names the applied change but does not claim the PR has not merged.
+func TestE2EUnlockWithoutTheHoldersMergeStateDoesNotClaimItIsOpen(t *testing.T) {
+	dbName := "webhook_unlock_unknown_merge"
+	svc := setupE2EService(t, dbName)
+	lockHelloWorld(t, svc, dbName)
+	seedCompletedApply(t, svc, dbName, "staging", "apply-8b9c0d1e2f3a4b5c", storage.ApplyOptions{})
+
+	body := unlockPRAndReadComment(t, svc, holderUnreadable)
+	assert.Contains(t, body, "⚠️ This PR applied `apply-8b9c0d1e2f3a4b5c` in staging to this database. If it has not merged, other PRs plan to undo that change until it does, so merge it before another PR applies here.")
 }
