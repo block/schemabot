@@ -382,10 +382,12 @@ and picks the safest form PostgreSQL offers:
   lock for longer than a moment. A prepared transaction is not waited on.
   While the step waits, the table's readers and writers do not queue behind
   it, and the CLI and the PR comment name the session, for example
-  `⏳ Waiting for session 9433 to release its lock (7s of 30s)`. Once the
-  30 seconds run out, the attempt requests its lock anyway, under its short
+  `⏳ Waiting for session 9433 to release its lock (7s of 30s)`. When the
+  session finishes, the attempt requests its lock under its short
   `lock_timeout`, so readers and writers queue behind it for at most that
-  long.
+  long. When a conflicting lock is still held after 30 seconds, the attempt
+  ends without requesting its lock and SchemaBot retries the step. The apply
+  log names the session that still held it and how many retries are left.
 - When no safe form exists, pg-sprite refuses the change and says why.
 
 pg-sprite supports PostgreSQL 14 and later, including Amazon RDS and Aurora.
@@ -1327,6 +1329,7 @@ applying the same plan again meets the same refusal.
 | The table is gone, or is no longer an ordinary or partitioned table | Refused |
 | The role lacks a privilege the statement needs | Refused before any DDL runs. The failure includes the `GRANT` that fixes it |
 | A statement waited past its 3-second lock budget | Retryable once the lock contention clears |
+| A conflicting lock was still held when the 30-second wait before the step ended | The step does not run, and the table's reads and writes go on. SchemaBot retries the step a limited number of times. If the retries run out, apply again once no session holds a conflicting lock on the table. The reason names the session that still held one and says whether it sits idle in a transaction, which keeps its lock until its client commits or rolls back |
 | The server waits for synchronous standbys on every commit and fewer are connected than it needs, for a step whose lock blocks the table's reads | The step does not run, because its commit would hold that lock until a standby confirms it. The standbys are checked just before the step takes its lock, so one that disconnects after the check still leaves the commit waiting. SchemaBot retries the step a limited number of times; if the standbys are still missing when the retries run out, apply again once they return. A role that cannot see whether its standbys are synchronous gets the same result until it is granted `pg_monitor` |
 | A statement ran past its 30-second budget | Refused. The statement is rolled back |
 | A `VALIDATE CONSTRAINT` ran past `postgres.validate_max_duration` | Refused. The constraint stays `NOT VALID` and checks new writes. Raise the setting, then apply again |

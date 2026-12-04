@@ -1429,7 +1429,7 @@ func TestResumeApplyWithTasks_FailedTaskWhoseTableLeftTheDiffKeepsItsVerdict(t *
 	assert.Equal(t, state.Apply.Failed, observer.terminal[0].State)
 }
 
-// An apply paused for operator retry holds a permanently failed task ahead of
+// An apply paused for an automatic retry holds a permanently failed task ahead of
 // a task that never ran, and an operator's start admits the claim. The stored
 // failure is the first thing the sequential drive would read, so the apply
 // fails from it without resuming anything, and the start is answered with that

@@ -845,6 +845,13 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 	if standbyErr, ok := errors.AsType[*executor.SynchronousStandbyMissingError](err); ok {
 		return applyFailure{detail: led(synchronousStandbyDetail(standbyErr, table)), retryable: true, standbyMissing: true}
 	}
+	// A session that held its lock for the whole wait ends the step before
+	// it requests its own lock. It reports the lock budget's code, and like
+	// a lock not granted in time, a retry can succeed once that session
+	// finishes.
+	if holderErr, ok := errors.AsType[*executor.LingeringHolderError](err); ok {
+		return applyFailure{detail: led(lingeringHolderDetail(holderErr)), retryable: true, lockBudget: true}
+	}
 	// Rows that break a constraint keep breaking it until someone changes
 	// them, which takes a person far longer than the drive's retries do, so
 	// the failure ends the apply at once rather than spending its retries on
@@ -958,6 +965,41 @@ func unclassifiedFailureDetail(err error) string {
 	}
 	return "PostgreSQL schema change failed; see server logs"
 }
+
+// lingeringHolderDetail says the step did not run, what to do if its retries
+// run out, and which session still held a conflicting lock when its wait
+// ended, with what pg_stat_activity showed of that session. It leaves
+// out the session's application_name, which its client sets, and any error
+// from describing the session, which can quote the server.
+func lingeringHolderDetail(e *executor.LingeringHolderError) string {
+	session := fmt.Sprintf("Session %d", e.PID)
+	if e.State != "" {
+		described := []string{e.State}
+		if e.TransactionAge > 0 {
+			described = append(described, "transaction open for "+ui.FormatHumanDuration(e.TransactionAge))
+		}
+		session += " (" + strings.Join(described, ", ") + ")"
+	}
+	// The remedy leads so the status listing's clamp keeps it whatever the
+	// table's name. It waits on every conflicting lock clearing, not on the
+	// named session alone: the session is the holder present when the wait
+	// ended, and another may have held a lock earlier in the same wait.
+	detail := fmt.Sprintf("%s %s. %s still held one when the step's wait ended",
+		lingeringHolderRemedyLead, e.Table, session)
+	if e.State == pgStateIdleInTransaction {
+		detail += "; an idle transaction keeps its lock until its client commits or rolls back"
+	}
+	return sanitizeReasonText(detail)
+}
+
+// lingeringHolderRemedyLead opens the detail of a step whose wait for a
+// conflicting lock ran out, up to the table's name.
+const lingeringHolderRemedyLead = "The step did not run and did not block the table's reads or writes. " +
+	"SchemaBot retries it, and if the retries run out, apply again once no session holds a conflicting lock on"
+
+// pgStateIdleInTransaction is the pg_stat_activity state of a session inside
+// a transaction that is waiting on its client.
+const pgStateIdleInTransaction = "idle in transaction"
 
 // synchronousStandbyDetail names why a step that would block the table's
 // reads did not run on a server that waits for synchronous standbys, and

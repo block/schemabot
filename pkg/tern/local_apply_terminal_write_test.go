@@ -613,7 +613,7 @@ func TestStoredFailureAheadOfWork(t *testing.T) {
 	}
 }
 
-// An apply paused for operator retry over a task row that is already failed is
+// An apply paused for an automatic retry over a task row that is already failed is
 // retried by an operator's start. The claim is admitted and the failed task
 // decides the outcome: the apply fails from it, and the start that admitted
 // the claim is answered with the task's reason rather than left pending

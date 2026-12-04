@@ -63,3 +63,19 @@ func TestFormatApplyFailedNamesARollback(t *testing.T) {
 	apply := ansiEscape.ReplaceAllString(FormatApplyFailed(false), "")
 	assert.Equal(t, "✗ Apply failed\n\nFix the issue above, then run a new apply.\nThe new apply "+presentation.NewApplyRunsWhatRemains+".", apply)
 }
+
+// An apply between automatic retries shows why the last attempt failed under
+// its progress, so the operator watching a terminal reads the same reason the
+// JSON output carries.
+func TestWriteProgressShowsWhyAnApplyIsRetrying(t *testing.T) {
+	const reason = "session 30338 held a lock on public.orders for the whole 30s the step waited, so the step did not run and did not block the table's reads or writes"
+	resp := failedProgress(nil)
+	resp.State = state.Apply.FailedRetryable
+	resp.ErrorMessage = reason
+	resp.Tables[0].Status = state.Task.FailedRetryable
+	output := ansiEscape.ReplaceAllString(captureStdout(t, func() {
+		WriteProgress(ParseProgressResponse(resp))
+	}), "")
+
+	assert.Contains(t, output, "Retrying: "+reason+"\n")
+}
