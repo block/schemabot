@@ -203,7 +203,9 @@ func TestRollbackCmd_ProceedsAndLogsWhenThePreflightFails(t *testing.T) {
 // refuses a rollout-wide rollback where members are planned on their own. So
 // the CLI states that it showed the plan every member runs, and the server's
 // rollout rendering gate does not turn away a rollback of a multi-member
-// environment from a current CLI.
+// environment from a current CLI. The rollback also names the lock row it
+// took, so the server refuses it if that lock is released before the apply
+// is recorded, rather than running it with no lock.
 func TestRollbackCmd_ApplySaysItShowedThePlanEveryMemberRuns(t *testing.T) {
 	t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
 	plan := apitypes.PlanResponse{PlanID: "plan-rollback-1", Database: "shop", DatabaseType: "mysql", Environment: "production", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` DROP COLUMN `note`"}}}}}
@@ -218,7 +220,7 @@ func TestRollbackCmd_ApplySaysItShowedThePlanEveryMemberRuns(t *testing.T) {
 		case "GET /api/locks/shop/mysql":
 			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
 		case "POST /api/locks/acquire":
-			_, err := w.Write([]byte(`{"lock":{}}`))
+			_, err := w.Write([]byte(`{"lock":{"id":57,"database":"shop","database_type":"mysql"},"created":true}`))
 			assert.NoError(t, err)
 		case "POST /api/apply":
 			var req apitypes.ApplyRequest
@@ -242,4 +244,6 @@ func TestRollbackCmd_ApplySaysItShowedThePlanEveryMemberRuns(t *testing.T) {
 	assert.Equal(t, "plan-rollback-1", req.PlanID)
 	assert.Empty(t, req.Target, "a rollback runs on every member the apply ran on")
 	assert.True(t, req.RendersRollout, "the rollback says it showed the plan every member runs")
+	require.NotNil(t, req.LockID, "the rollback names the lock it took")
+	assert.Equal(t, int64(57), *req.LockID)
 }

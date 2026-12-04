@@ -1,6 +1,7 @@
 package spirit
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -106,6 +107,24 @@ func TestPlanRefusalsAreTyped(t *testing.T) {
 			assert.EqualError(t, err, tc.wantErr)
 		})
 	}
+}
+
+// The overlap refusal a data plane sends gives up SchemaBot's own text,
+// without the "plan database" wrap the engine adds, so the PR comment names
+// the remedy and not the database's address.
+func TestOverlapRefusalGivesUpOnlyTheOperatorText(t *testing.T) {
+	_, err := New(Config{}).Plan(t.Context(), &engine.PlanRequest{
+		Database:     "shop",
+		Credentials:  &engine.Credentials{DSN: "user:pass@tcp(127.0.0.1:1)/shop"},
+		IgnoreTables: []string{"_jobs_old"},
+		DropTables:   []string{"_jobs_old"},
+	})
+
+	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+	require.True(t, ok, "the overlap must reach the caller as a typed plan refusal")
+	text, quotesRepository := refusal.AuthoredText()
+	assert.Equal(t, `drop_tables entry "_jobs_old" is also withheld by ignore_tables. Remove it from one of the two lists`, text)
+	assert.False(t, quotesRepository)
 }
 
 // A drop_tables entry that parses and does not contradict the schema files

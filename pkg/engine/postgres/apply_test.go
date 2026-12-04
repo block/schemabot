@@ -2120,9 +2120,11 @@ func TestProgressMetadataIsStableWhilePositionIsUnchanged(t *testing.T) {
 
 	assert.Equal(t, map[string]string{
 		"phase": "preflight", "step": "2", "steps_total": "3",
-		"statement":          "CREATE INDEX widgets_name_idx ON public.widgets (name)",
-		"executor_operation": string(progress.OperationBrief),
+		"statement":                       "CREATE INDEX widgets_name_idx ON public.widgets (name)",
+		"executor_operation":              string(progress.OperationBrief),
+		apitypes.CancelDeclineMetadataKey: first.Metadata[apitypes.CancelDeclineMetadataKey],
 	}, first.Metadata)
+	assert.NotEmpty(t, first.Metadata[apitypes.CancelDeclineMetadataKey], "a running statement that is not an index build publishes why a cancel would be declined")
 	assert.Equal(t, first.Metadata, second.Metadata)
 }
 

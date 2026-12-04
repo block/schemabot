@@ -539,6 +539,14 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		"pr", pr,
 	)
 
+	// A durably dispatched command is queued for the driver, which runs the
+	// core durableIssueCommentCores names for it. The switch below runs the
+	// same commands in a goroutine when durable dispatch is off.
+	if h.durableWebhookDispatch && durableIssueCommentCommandReady(result) {
+		h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
+		return
+	}
+
 	switch result.Action {
 	case action.Plan:
 		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
@@ -546,46 +554,26 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})
 	case action.Apply:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleApplyCommand(repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "apply started"})
 	case action.ApplyConfirm:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleApplyConfirmCommand(repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "apply-confirm started"})
 	case action.Unlock:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleUnlockCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unlock started"})
 	case action.Rollback:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleRollbackCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "rollback started"})
 	case action.RollbackConfirm:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleRollbackConfirmCommand(repo, pr, result.Environment, installationID, requestedBy, result)
 		})
@@ -606,46 +594,26 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "start started"})
 	case action.Release:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleReleaseCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "release started"})
 	case action.Cutover:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleCutoverCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "cutover started"})
 	case action.Freeze:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleFreezeApproveCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "freeze approve started"})
 	case action.SkipRevert:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleSkipRevertCommand(repo, pr, installationID, requestedBy, result)
 		})
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "skip-revert started"})
 	case action.Revert:
-		if h.durableWebhookDispatch {
-			h.enqueueDurableIssueCommentCommand(ctx, w, metricApp, body, deliveryID, repo, pr, installationID, result.Action)
-			return
-		}
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
 			h.handleRevertCommand(repo, pr, installationID, requestedBy, result)
 		})
@@ -1200,39 +1168,20 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		return false, nil
 	}
 
-	var coreRetry bool
-	var coreErr error
-	switch result.Action {
-	case action.Apply:
-		coreRetry, coreErr = h.applyCommandCore(ctx, repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
-	case action.ApplyConfirm:
-		coreRetry, coreErr = h.applyConfirmCommandCore(ctx, repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
-	case action.Unlock:
-		coreRetry, coreErr = h.unlockCommandCore(ctx, event.ReceivedAt, repo, pr, installationID, requestedBy, result)
-	case action.Rollback:
-		coreRetry, coreErr = h.rollbackCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.RollbackConfirm:
-		coreRetry, coreErr = h.rollbackConfirmCommandCore(ctx, repo, pr, result.Environment, installationID, requestedBy, result)
-	case action.Cutover:
-		coreRetry, coreErr = h.cutoverCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.Release:
-		coreRetry, coreErr = h.releaseCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.Freeze:
-		coreRetry, coreErr = h.freezeApproveCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.Revert:
-		coreRetry, coreErr = h.revertCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	case action.SkipRevert:
-		coreRetry, coreErr = h.skipRevertCommandCore(ctx, repo, pr, installationID, requestedBy, result)
-	default:
-		// The ready-check and this routing switch are two enumerations of the
-		// durably dispatched command set; a command admitted by one and missing
-		// from the other would swallow work the user already saw acknowledged.
-		// Keep the swallow operator-visible the same way as a ready-check miss.
-		h.logger.Warn("durable issue_comment delivery completed without dispatch because its command has no durable driver",
-			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "command", result.Action)
-		metrics.RecordWebhookEvent(ctx, h.metricAppForRepo(repo), "issue_comment", payload.Action, repo, "durable_command_unrouted")
-		return false, nil
+	core, ok := durableIssueCommentCores[result.Action]
+	if !ok {
+		// The ready check above reads the same table, so a miss means the two
+		// have drifted apart; fail the delivery rather than call a nil core.
+		return false, fmt.Errorf("durable issue_comment delivery %s has no command core for %q", event.DeliveryID, result.Action)
 	}
+	coreRetry, coreErr := core(ctx, h, durableCommand{
+		receivedAt:     event.ReceivedAt,
+		repo:           repo,
+		pr:             pr,
+		installationID: installationID,
+		requestedBy:    requestedBy,
+		result:         result,
+	})
 	if coreErr != nil {
 		return coreRetry, coreErr
 	}
@@ -1284,18 +1233,64 @@ func durableIssueCommentCommand(event *storage.WebhookEvent) (CommandResult, str
 	return result, repo, payload.Issue.Number, installationID, requestedBy, nil
 }
 
+// durableCommand is a re-parsed PR comment command with the delivery facts
+// its core needs.
+type durableCommand struct {
+	// receivedAt is when the delivery reached SchemaBot.
+	receivedAt     time.Time
+	repo           string
+	pr             int
+	installationID int64
+	requestedBy    string
+	result         CommandResult
+}
+
+// durableIssueCommentCores maps each durably dispatched command to the core
+// the driver runs for it. It is the one list of that command set: the request
+// path enqueues a command when it is here, the driver drives it when it is
+// here, and terminal notification answers it when it is here. A command added
+// to the table is enqueued and driven together, so the request path can never
+// queue a command the driver of the same release would complete unrun.
+var durableIssueCommentCores = map[string]func(ctx context.Context, h *Handler, c durableCommand) (retry bool, err error){
+	action.Apply: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.applyCommandCore(ctx, c.repo, c.pr, c.result.Environment, c.result.Database, c.installationID, c.requestedBy, c.result)
+	},
+	action.ApplyConfirm: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.applyConfirmCommandCore(ctx, c.repo, c.pr, c.result.Environment, c.result.Database, c.installationID, c.requestedBy, c.result)
+	},
+	action.Unlock: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.unlockCommandCore(ctx, c.receivedAt, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Rollback: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.rollbackCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.RollbackConfirm: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.rollbackConfirmCommandCore(ctx, c.repo, c.pr, c.result.Environment, c.installationID, c.requestedBy, c.result)
+	},
+	action.Cutover: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.cutoverCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Release: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.releaseCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Freeze: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.freezeApproveCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Revert: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.revertCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.SkipRevert: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.skipRevertCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+}
+
 // durableIssueCommentCommandReady reports whether the driver implements the
 // re-parsed command. Routing and usage validity are evaluated by the shared
 // gate predicate after this command-set check, so a command outside the
 // durable set classifies as not-ready even when it also trips a gate.
 func durableIssueCommentCommandReady(result CommandResult) bool {
-	switch result.Action {
-	case action.Apply, action.ApplyConfirm, action.Unlock, action.Rollback, action.RollbackConfirm, action.Cutover, action.Release, action.Freeze,
-		action.Revert, action.SkipRevert:
-		return true
-	default:
-		return false
-	}
+	_, ok := durableIssueCommentCores[result.Action]
+	return ok
 }
 
 // settledSummaryAlreadyPosted reports whether the apply settled and its

@@ -260,6 +260,41 @@ func TestPlanResultToProtoChangesSiblingShardKeepsVSchemaMetadata(t *testing.T) 
 	assert.Equal(t, metadata, changes[0].Metadata)
 }
 
+// A keyspace changes on one shard only, and the engine refuses that shard's
+// change. The plan still carries a namespace-level change for the keyspace,
+// both on the wire and in the stored plan, with the shard's table in it, so
+// a plan or rollback summary that attaches shard refusals to namespace rows
+// always has a row to attach this one to.
+func TestPlanCarriesANamespaceRowForAShardOnlyChange(t *testing.T) {
+	client := planNamespacesTestClient()
+	dropLegacy := engine.TableChange{
+		Table:         "orders",
+		DDL:           "ALTER TABLE `orders` DROP COLUMN `legacy`",
+		Operation:     ddl.StatementAlterTable,
+		ExecutionMode: engine.ExecutionModeBlocked,
+	}
+	shardOnly := []engine.SchemaChange{{
+		Namespace:    "payments",
+		Shard:        engine.Shard{Name: "80-"},
+		TableChanges: []engine.TableChange{dropLegacy},
+	}}
+
+	changes, _, shards := client.planResultToProtoChanges(&engine.PlanResult{Changes: shardOnly})
+	require.Len(t, shards, 1)
+	assert.Equal(t, "payments", shards[0].Namespace)
+	assert.Equal(t, "80-", shards[0].Shard)
+	require.Len(t, changes, 1)
+	assert.Equal(t, "payments", changes[0].Namespace)
+	require.Len(t, changes[0].TableChanges, 1)
+	assert.Equal(t, "orders", changes[0].TableChanges[0].TableName)
+
+	namespaces, shardPlans := client.namespacesFromEngineChanges(shardOnly, schema.SchemaFiles{})
+	require.Len(t, shardPlans, 1)
+	require.Contains(t, namespaces, "payments")
+	require.Len(t, namespaces["payments"].Tables, 1)
+	assert.Equal(t, "orders", namespaces["payments"].Tables[0].Table)
+}
+
 // TestNamespacesFromEngineChangesWithoutVSchemaWork verifies a DDL-only change
 // persists no VSchema change-metadata and no artifact, so the stored plan's
 // unsafe-VSchema gate has nothing to inspect for it.

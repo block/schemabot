@@ -650,6 +650,35 @@ func TestReviewDriftComment_UnmatchedDropTablesOnlyWhenNoTargetHasTheTable(t *te
 	}
 }
 
+// Two targets plan the same ALTER on `orders`, and only the second target's
+// engine refuses it. The plan summary counts it as refused, not as a table to
+// alter, whether the comment renders the group's own changes or the primary
+// target's plan, since the refusal on one target keeps the rollout from
+// applying.
+func TestRolloutSummaryCountsAStatementOneTargetRefusesAsRefused(t *testing.T) {
+	const ddl = "ALTER TABLE `orders` ADD COLUMN `note` TEXT"
+	diffs := []api.DeploymentPlanDiff{
+		independentMemberDiff("orders-001", ddl, false),
+		independentMemberDiff("orders-002", ddl, true),
+	}
+	rollup, err := api.RollupDeploymentDiffs(diffs, driftMembers(diffs), api.PlanIndependent)
+	require.NoError(t, err)
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1, "both targets run the same DDL")
+	assert.Equal(t, map[string]bool{ddl: true}, groups[0].Changes[0].Refused)
+
+	data := templates.PlanCommentData{
+		Database: "orders", Environment: "production", IsMySQL: true, DatabaseType: "mysql",
+		DeploymentDrift: deploymentDriftPreview(rollup),
+	}
+	assert.Contains(t, templates.RenderPlanComment(data), "📋 **Plan**: **1** change refused")
+
+	data.Changes = []templates.KeyspaceChangeData{{Keyspace: "orders", Statements: []string{ddl}}}
+	assert.Contains(t, templates.RenderPlanComment(data), "📋 **Plan**: **1** change refused",
+		"the primary's own plan runs the statement, and the other target's refusal still counts")
+	assert.Nil(t, data.Changes[0].Refused, "the primary's plan is not modified")
+}
+
 // A member target that refuses one statement among others on a table names
 // that statement in its disclosure, as the primary plan's comment does, so
 // targets that refuse different statements are told apart.

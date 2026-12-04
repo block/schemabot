@@ -645,7 +645,11 @@ attention refuses the apply first. So after you fix a target that needed
 attention and plan again, the plan can still list a target the apply refuses.
 
 A database lock can also block a new apply. Inspect the owner and ongoing
-work before releasing it. `apply` and `rollback` release a lock they took
+work before releasing it. `apply` and `rollback` send the lock they hold with
+the schema change. If that lock was released, or released and taken again,
+before the server records the apply, the server refuses it and queues nothing,
+rather than running it with no lock; run the command again, and it takes the
+lock again. `apply` and `rollback` release a lock they took
 themselves when the schema change was never submitted: the server refused it,
 or you pressed Ctrl-C before it was sent. A server error or a lost connection
 leaves it unknown whether the apply started, so the lock stays held. A lock
@@ -941,7 +945,14 @@ watches it end. That includes a rollout that ended `failed` while the cancel
 was still pending to end its other parts. A new apply is refused until then. When the engine declines
 the cancel, for example a PostgreSQL step that commits or fails on its own, it
 prints `Cancel did not take effect` with the engine's reason: the change keeps
-running and finishes on its own, and the command exits 1. It also exits 1 when
+running and finishes on its own, and the command exits 1. When the apply's
+progress already says the running step cannot be cancelled and no table is
+pending behind it, `cancel` prints `Cancel not sent` with the engine's reason
+before asking for confirmation, and sends nothing. That reads the progress the
+drive last saved, so the output also names `cancel -y`, which sends the cancel
+anyway for the engine to decide. With a table still pending, it asks as usual:
+the cancel waits for the running table and ends the change before the next one
+starts. It also exits 1 when
 the confirmation is not answered `yes`, since nothing is cancelled. When another part of a rollout had already
 failed, the cancel ends the parts still running and the apply ends `failed`; it
 prints `Cancel took effect` and the `progress` command that shows what failed.

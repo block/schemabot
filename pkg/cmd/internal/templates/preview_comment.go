@@ -236,6 +236,7 @@ func previewCommentPlanAllOutput() {
 		{"MYSQL PLAN (WHO CAN APPLY)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanWhoCanApply()) }},
 		{"POSTGRES PLAN (EXEMPT TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables()) }},
 		{"POSTGRES PLAN (NO CHANGES, ENUM LABEL KEPT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesEnumLabelKept()) }},
+		{"POSTGRES PLAN (NO CHANGES, UNDECLARED INVALID INDEX)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesInvalidIndexUndeclared()) }},
 		{"POSTGRES PLAN (NO ROLLBACK)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers()) }},
 		{"POSTGRES PLAN (CATALOG-ONLY CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanCatalogOnly()) }},
 		{"POSTGRES PLAN (SET NOT NULL)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanSetNotNull()) }},

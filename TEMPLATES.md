@@ -616,6 +616,24 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-no-changes-undeclared-invalid-index"></a><strong>Postgres Plan (No Changes, Undeclared Invalid Index)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `orders`: Invalid index `public.orders_status_idx_ccold` is not in any schema file, so this plan leaves it in place. It is a copy a cancelled REINDEX CONCURRENTLY of `public.orders_status_idx` left behind. Every write to the table still updates it. It only duplicates that index, so drop it with DROP INDEX CONCURRENTLY public.orders_status_idx_ccold.
+
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-no-rollback"></a><strong>Postgres Plan (No Rollback)</strong></summary>
 
 
@@ -1116,7 +1134,7 @@ ALTER TABLE `orders` ADD COLUMN `notes` text;
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **2** changes refused
 
 
 ---
@@ -1156,7 +1174,7 @@ ALTER TABLE orders ADD COLUMN notes text;
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **1** change refused
 
 
 ---
@@ -1191,7 +1209,7 @@ CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **1** table to alter, **1** index to create
+📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused
 
 
 ---
@@ -1655,7 +1673,7 @@ ALTER TABLE users ADD COLUMN order_ref text UNIQUE;
 ALTER TABLE orders ADD COLUMN notes text;
 ```
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **1** change refused
 
 ---
 
@@ -4541,7 +4559,7 @@ Options: ⏸️ Defer Cutover
        ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
        ALTER TABLE public.events DROP CONSTRAINT events_kind_not_null_check;
 
-📋 Plan: 1 table to alter
+📋 Plan: 4 changes refused
 
 ⛔ Cannot apply: 4 changes the engine refuses to execute
   - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
@@ -4567,7 +4585,7 @@ An apply will fail on these statements. Each reason names its fix: make it and p
      ~ orders
        ALTER TABLE public.orders ALTER COLUMN total TYPE numeric(12, 2);
 
-📋 Plan: 1 table to alter
+📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
   - orders: the statement is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
@@ -4835,6 +4853,15 @@ SchemaBot is holding back its remaining GitHub API quota for check runs, so it d
 </details>
 
 
+## PR Comment Command — Waiting for the GitHub Quota Reset
+
+<details>
+<summary><strong>PR Comment Command — Waiting for the GitHub Quota Reset</strong></summary>
+
+ℹ️ `apply` for `production` is waiting: SchemaBot is holding back its remaining GitHub API quota for check runs. It will retry after the quota resets at 15:05 UTC, so there is nothing to do.
+</details>
+
+
 ## Aggregate Check — Stopped Apply Holds the PR
 
 <details>
@@ -5067,18 +5094,29 @@ Do you want to apply these changes and take over that lock? Only 'yes' will be a
 </details>
 
 <details>
+<summary><a name="yield-release-result-unknown"></a><strong>Yield, Release Result Unknown</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) may still be held: the release request failed, so its result is unknown.
+   Release it once nothing is left to run, if it is still held: schemabot unlock -d testapp -t mysql
+
+```
+</details>
+
+<details>
 <summary><a name="lock-kept-nothing-submitted"></a><strong>Lock Kept (Nothing Submitted)</strong></summary>
 
 ```
 
-🔒 Lock kept for testapp (mysql): the server did not release it (API error (500): internal error).
+🔒 Lock kept for testapp (mysql): the server did not release it (forbidden).
    Nothing was submitted, so release it now: schemabot unlock -d testapp -t mysql
 
 ```
 </details>
 
 <details>
-<summary><a name="nothing-submitted-release-request-got-no-answer"></a><strong>Nothing Submitted, Release Request Got No Answer</strong></summary>
+<summary><a name="nothing-submitted-release-result-unknown"></a><strong>Nothing Submitted, Release Result Unknown</strong></summary>
 
 ```
 
@@ -9153,7 +9191,7 @@ ALTER TABLE `users`
     ADD PRIMARY KEY(`id`, `tenant_id`);
 ```
 
-📋 **Plan**: **1** table to alter
+📋 **Plan**: **1** change refused
 
 ---
 
@@ -9183,7 +9221,7 @@ DROP TABLE app.tickets;
 ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
 ```
 
-📋 **Plan**: **1** table to alter, **1** table to drop
+📋 **Plan**: **1** table to drop, **1** change refused
 
 ---
 

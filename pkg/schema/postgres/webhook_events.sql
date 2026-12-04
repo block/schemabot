@@ -21,6 +21,7 @@ CREATE TABLE webhook_events (
   completed_at timestamp DEFAULT NULL,
   created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  quota_wait_noted_at timestamp DEFAULT NULL,
   PRIMARY KEY (id)
 );
 CREATE UNIQUE INDEX idx_webhook_events_provider_delivery ON webhook_events (provider, delivery_id);

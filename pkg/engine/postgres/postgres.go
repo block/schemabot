@@ -311,6 +311,14 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 // the caller wraps them with both. The returned close releases the pool and
 // the validation connection.
 func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Pool, func(), error) {
+	return openTargetPoolWithLimit(ctx, creds, 0)
+}
+
+// openTargetPoolWithLimit is openTargetPool with the pool capped at maxConns
+// connections, or at the pool's own default when maxConns is zero. The
+// validation connection does not count against the cap: it is closed as soon
+// as its ping returns, before the pool dials.
+func openTargetPoolWithLimit(ctx context.Context, creds *engine.Credentials, maxConns int32) (*pgxpool.Pool, func(), error) {
 	caPath, err := caCertPath(creds)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve PostgreSQL CA certificate: %w", err)
@@ -323,6 +331,10 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 	if err != nil {
 		return nil, nil, fmt.Errorf("open PostgreSQL connection: %w", err)
 	}
+	// The validation connection only proves the target accepts the session.
+	// With no idle slot it closes as soon as the ping returns, so it holds no
+	// session while the pool does the work.
+	db.SetMaxIdleConns(0)
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
 	if err := db.PingContext(ctx); err != nil {
@@ -334,6 +346,7 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 		utils.CloseAndLog(db)
 		return nil, nil, fmt.Errorf("build pg-sprite pool config: %w", err)
 	}
+	poolCfg.MaxConns = maxConns
 	pool, err := dbconn.NewPool(ctx, poolCfg)
 	if err != nil {
 		utils.CloseAndLog(db)
@@ -375,6 +388,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			return nil, err
 		}
 		schemaChange := engine.SchemaChange{Namespace: namespace}
+		invalidIndexes := &namespaceInvalidIndexes{pool: pool, namespace: namespace}
 		files := sortedKeys(ns.Files)
 		desiredTables := make(map[string]bool, len(files))
 		// declaredReferrers names, per table, the declared tables whose
@@ -529,7 +543,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					continue
 				}
 				if !matched {
-					rlsChanges, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
+					rlsChanges, rlsAdvisories, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
 					if errors.As(err, new(*rowSecurityShapeError)) {
 						slog.Info("PostgreSQL plan refuses a table's row security shape; planning the other files to list every such table",
 							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
@@ -558,6 +572,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
 					}
 					result.LintViolations = append(result.LintViolations, ownerWarnings...)
+					invalidWarnings, err := invalidIndexUndeclaredWarnings(ctx, req.Database, invalidIndexes, rlsAdvisories, rowSecurity.Table())
+					if err != nil {
+						return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
+					}
+					result.LintViolations = append(result.LintViolations, invalidWarnings...)
 					desiredTables[file.Table()] = true
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
@@ -637,6 +656,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"value", vocabulary.value)
 			}
 			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
+			invalidWarnings, err := invalidIndexUndeclaredWarnings(ctx, req.Database, invalidIndexes, report.Advisories, table)
+			if err != nil {
+				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, invalidWarnings...)
 			changes, createRole, err := blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
 			if err != nil {
 				return nil, fmt.Errorf("verify privileges for table %q in namespace %q: %w", table, namespace, err)

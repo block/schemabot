@@ -4106,11 +4106,15 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 	result.Metadata = cloneMetadata(source.Metadata)
 	result.Tables = cloneTables(source.Tables)
 	tracker, logger := tracked.tracker, tracked.logger
+	build, single, bound := tracked.cancellableBuild, tracked.singleTransactionStep, tracked.validationBound
 	e.mu.Unlock()
 
 	if result.State.IsTerminal() {
 		// A terminal result already carries the executor's final position,
-		// folded in when it was published.
+		// folded in when it was published. Nothing is left to cancel.
+		if result.Metadata != nil {
+			delete(result.Metadata, apitypes.CancelDeclineMetadataKey)
+		}
 		return &result, nil
 	}
 	if err := executorProgressMetadata(ctx, tracker, &result); err != nil {
@@ -4120,8 +4124,27 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 		logger.Warn("PostgreSQL apply progress reports the last-known executor position",
 			"task_id", key, "error", err)
 	}
+	publishCancelDecline(&result, build, single, bound)
 	e.retainRunningPercent(key, source, &result)
 	return &result, nil
+}
+
+// publishCancelDecline sets the cancel decline hint on a running result from
+// the same decision Cancel makes, so the CLI can refuse a cancel the engine
+// would decline before it asks the operator to confirm it. An index build
+// can always be cancelled; any other step can be only while it waits for a
+// conflicting session to end, which the lock holder keys executorProgressMetadata
+// just set or cleared report.
+func publishCancelDecline(result *engine.ProgressResult, build, single bool, bound time.Duration) {
+	if result.Metadata == nil {
+		result.Metadata = make(map[string]string)
+	}
+	_, waiting := result.Metadata[apitypes.LockHolderPIDMetadataKey]
+	if decline := runningStepCancelDecline(single, waiting, bound); !build && decline != nil {
+		result.Metadata[apitypes.CancelDeclineMetadataKey] = decline.Error()
+		return
+	}
+	delete(result.Metadata, apitypes.CancelDeclineMetadataKey)
 }
 
 // retainRunningPercent carries a poll's derived percent forward on the

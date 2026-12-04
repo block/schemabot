@@ -109,11 +109,16 @@ func RefuseDropTables(engineName string, entries []string) error {
 // RefuseIgnored refuses an entry ignore_tables also withholds: the repository
 // would be both hiding the table from the planner and asking the planner to
 // drop it, and neither reading of that is safe to guess.
+//
+// The refusal is a PlanRefusedError carrying SchemaBot's own message: the
+// remedy is a change to schemabot.yaml, and both the engine and the control
+// plane, which refuses the overlap before any data plane is asked to plan,
+// report it as a refusal rather than as a failure.
 func (d DroppedTables) RefuseIgnored(ignored IgnoredTables) error {
 	for _, entry := range d.order {
 		if ignored.Withholds(entry) {
-			return OperatorErrorf(nil, "drop_tables entry %s is also withheld by ignore_tables. Remove it from one of the two lists",
-				schema.QuoteIgnoreTablesEntry(entry))
+			return &PlanRefusedError{Err: OperatorErrorf(nil, "drop_tables entry %s is also withheld by ignore_tables. Remove it from one of the two lists",
+				schema.QuoteIgnoreTablesEntry(entry))}
 		}
 	}
 	return nil

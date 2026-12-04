@@ -22,6 +22,7 @@ counter with `status="durable_dispatch_failed_permanent"` and `failure_reason`:
 | Reason | Meaning |
 | --- | --- |
 | `pr_file_cap` | Typed incomplete PR-file listing; split the PR to make discovery complete |
+| `invalid_config` | An auto-plan found a `schemabot.yaml` at the PR's head that does not parse or validate; the author fixes the file and pushes a commit |
 | `invalid_payload` | Stored delivery could not be decoded |
 | `unresolved_route` | Stored installation identity is permanently unresolvable |
 | `other` | Any unclassified permanent processing failure |
@@ -30,7 +31,8 @@ The reason is emitted only after the lease-guarded permanent-failure write
 succeeds, replacing the prior event increment. Failed writes, lease loss, and
 retries emit no permanent event. Aggregate consumers retain the same metric and
 status; reason labels add no dimensions to the dispatch-duration histogram.
-Exclude only `pr_file_cap` from actionable alerts. Unknown and legacy unlabeled
+Exclude only `pr_file_cap` and `invalid_config` from actionable alerts: the PR's
+author fixes both, not an operator. Unknown and legacy unlabeled
 failures remain actionable during mixed-version rollout. Metrics are best-effort:
 a crash after persistence can miss a sample; stored deliveries remain authoritative.
 
@@ -182,7 +184,7 @@ available, such as `repository`, `github_app`, and `installation_id`.
 
 **action** (webhooks): common GitHub actions for the subscribed webhook events, such as `created`, `opened`, `synchronize`, `submitted`, `edited`, `closed`, `requested`, `completed` (omitted for events without actions like `ping` and `push`)
 
-**status** (webhooks): `processed`, `invalid_signature`, `ignored`, `repo_not_configured`, `app_repo_mismatch`, `installation_resolution_failed`, `durable_enqueue_failed`, `durable_command_not_ready`, `durable_command_routing_blocked`, `durable_command_unrouted`, `durable_dispatch_started`, `durable_dispatch_retrying`, `durable_dispatch_quota_reserve_deferred`, `durable_dispatch_rate_limit_deferred`, `durable_dispatch_failed`, `durable_dispatch_failed_permanent`, `durable_dispatch_completed`, `durable_dispatch_superseded`
+**status** (webhooks): `processed`, `invalid_signature`, `ignored`, `repo_not_configured`, `app_repo_mismatch`, `installation_resolution_failed`, `durable_enqueue_failed`, `durable_command_not_ready`, `durable_command_routing_blocked`, `durable_dispatch_started`, `durable_dispatch_retrying`, `durable_dispatch_quota_reserve_deferred`, `durable_dispatch_rate_limit_deferred`, `durable_dispatch_failed`, `durable_dispatch_failed_permanent`, `durable_dispatch_completed`, `durable_dispatch_superseded`
 
 **state** (webhook inbox): `pending`, `processing`, `failed_retryable`, `completed`, `failed`, `failed_permanent`, `superseded`, `unknown`
 

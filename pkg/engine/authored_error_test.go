@@ -29,9 +29,8 @@ func TestPlanRefusedErrorAuthoredTextQuotesTheRepository(t *testing.T) {
 	assert.True(t, quotesRepository)
 }
 
-// A refusal built around SchemaBot's own message, such as the drop_tables and
-// ignore_tables overlap, gives up that message without the engine's wrap or
-// the message's cause.
+// A refusal built around SchemaBot's own message gives up that message without
+// a wrap inside the refusal or the message's cause.
 func TestPlanRefusedErrorAuthoredTextPrefersTheOperatorMessage(t *testing.T) {
 	cause := errors.New("dial tcp 10.0.0.5:3306: connect: connection refused")
 	refusal := &PlanRefusedError{Err: fmt.Errorf("plan database orders_prod: %w",

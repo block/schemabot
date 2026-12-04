@@ -34,6 +34,8 @@ func durableFailureReason(err error) metrics.WebhookFailureReason {
 	switch {
 	case errors.Is(err, ghclient.ErrPRFilesIncomplete):
 		return metrics.WebhookFailurePRFileCap
+	case errors.Is(err, ghclient.ErrInvalidConfig):
+		return metrics.WebhookFailureInvalidConfig
 	case errors.As(err, &payloadErr):
 		return metrics.WebhookFailureInvalidPayload
 	case errors.As(err, &routeErr):

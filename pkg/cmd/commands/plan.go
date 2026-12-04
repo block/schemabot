@@ -588,6 +588,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 	}
 	tables := result.RenderedTables()
 	w.renderedTables = len(tables)
+	refused := refusedStatements(result)
 	w.refused = len(result.BlockedChanges())
 	// Collect DDL changes, grouped by namespace
 	for _, tbl := range tables {
@@ -599,12 +600,53 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 			DDL:         tbl.DDL,
 			CatalogOnly: tbl.LabeledCatalogOnly(),
 			Notes:       tbl.Notes,
+			Refused:     refused[[2]string{ns, tbl.DDL}],
 		})
 	}
 	for _, c := range w.namespaceMap {
 		w.allChanges = append(w.allChanges, c...)
 	}
 	return w
+}
+
+// refusedStatements keys each statement an engine refuses by its rendered
+// namespace and DDL, from the namespace view and from every shard. A
+// statement one shard refuses keeps the apply from running, so the summary
+// counts it as refused even where another shard's copy of it was the one
+// rendered, as the PR comment does.
+func refusedStatements(result *apitypes.PlanResponse) map[[2]string]bool {
+	refused := make(map[[2]string]bool)
+	mark := func(t *apitypes.TableChangeResponse, namespace string) {
+		if t.EngineBlocked() && t.DDL != "" {
+			refused[[2]string{renderedNamespace(namespace, result.Database), t.DDL}] = true
+		}
+	}
+	for _, sc := range result.Changes {
+		if sc == nil {
+			continue
+		}
+		for _, t := range sc.TableChanges {
+			if t != nil {
+				mark(t, t.Namespace)
+			}
+		}
+	}
+	for _, sp := range result.Shards {
+		if sp == nil {
+			continue
+		}
+		for _, t := range sp.Changes {
+			if t == nil {
+				continue
+			}
+			namespace := t.Namespace
+			if namespace == "" {
+				namespace = sp.Namespace
+			}
+			mark(t, namespace)
+		}
+	}
+	return refused
 }
 
 // empty reports whether the plan has nothing to show: no DDL, no VSchema
@@ -641,16 +683,19 @@ type planSummary struct {
 // finalize even where another group also runs DDL in it.
 func combinePlanWork(groups []planWork) planSummary {
 	var combined planSummary
-	seenStatements := make(map[[2]string]bool)
+	seenStatements := make(map[[2]string]int)
 	seenVSchema := make(map[string]bool)
 	finalizeOnly := make(map[string]bool)
 	for _, g := range groups {
 		for _, c := range g.allChanges {
 			key := [2]string{c.Namespace, c.DDL}
-			if seenStatements[key] {
+			// A statement one group refuses keeps the rollout from applying,
+			// whichever group's copy of it the summary counts.
+			if at, seen := seenStatements[key]; seen {
+				combined.changes[at].Refused = combined.changes[at].Refused || c.Refused
 				continue
 			}
-			seenStatements[key] = true
+			seenStatements[key] = len(combined.changes)
 			combined.changes = append(combined.changes, c)
 		}
 		for _, vc := range g.vschemaChanges {

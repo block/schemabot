@@ -116,6 +116,9 @@ type DDLChange struct {
 	// Notes are facts the engine reported about running the change that its
 	// DDL does not show, each printed above the DDL as a comment.
 	Notes []string
+	// Refused marks a change an engine refuses. The summary counts it as
+	// refused rather than as work, so it never reads as a table to alter.
+	Refused bool
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -261,6 +264,11 @@ func colorizeDiffLine(line string) string {
 // consecutive statements that change one table print under one name, in the
 // order the apply runs them, with the change's callouts once beneath them
 // (presentation.ChangeCallouts), as the PR comment shows them in one block.
+//
+// The table name and the DDL come from the schema files, which are written by
+// whoever opened the PR rather than the operator reading the plan, so their
+// control runes are removed; formatProgressDDLForDialect cleans the DDL after
+// formatting and before coloring.
 func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	combined := changes
 	if dialect == schema.DialectMySQL {
@@ -268,7 +276,7 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	}
 	for _, change := range groupTableChanges(combined) {
 		// Table name line: "     ~ tablename:"
-		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change[0].ChangeType), change[0].TableName)
+		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change[0].ChangeType), ui.TerminalSafeLine(change[0].TableName))
 		steps := make([]presentation.ChangeStep, len(change))
 		for i, statement := range change {
 			// DDL uses the target dialect; only MySQL statements are combined.
@@ -466,6 +474,10 @@ func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, fi
 func ddlSummaryParts(changes []DDLChange) []string {
 	var counts ui.PlanCounts
 	for _, c := range changes {
+		if c.Refused {
+			counts.AddRefused()
+			continue
+		}
 		// ChangeType arrives either bare ("ALTER") or with the proto enum
 		// prefix ("CHANGE_TYPE_ALTER"); both name the same operation.
 		op := strings.ToLower(strings.TrimPrefix(strings.ToUpper(c.ChangeType), "CHANGE_TYPE_"))
@@ -525,6 +537,11 @@ func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
 // way WriteLintViolations does, naming the members that raised a finding only
 // some of the rollout's members did. total is how many members the rollout
 // has, so a long list of them reads as coverage.
+//
+// A finding names tables and quotes the schema files, which are written by
+// whoever opened the PR rather than the operator reading the plan, so its
+// control runes are removed. Its label and its message stay on the line that
+// lists the finding.
 func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int) {
 	if len(warnings) == 0 {
 		return
@@ -533,18 +550,19 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(findings))
 	for _, f := range findings {
 		w := f.LintViolationResponse
+		message := ui.TerminalSafeInline(w.Message)
 		if label := lintLabel(w, noun, total); label != "" {
-			fmt.Printf("  • %s: %s\n", label, w.Message)
+			fmt.Printf("  • %s: %s\n", ui.TerminalSafeLine(label), message)
 		} else {
-			fmt.Printf("  • %s\n", w.Message)
+			fmt.Printf("  • %s\n", message)
 		}
 		if len(f.tieValues) > 0 {
-			fmt.Printf("    %s\n", presentation.LintTieSentence(f.tieValues, func(name string) string { return name }))
+			fmt.Printf("    %s\n", presentation.LintTieSentence(f.tieValues, ui.TerminalSafeLine))
 		}
 		// The linter's own advice, indented under the finding it belongs to.
 		// Every line is indented, so advice that wraps stays under its finding.
 		if w.Suggestion != "" {
-			for line := range strings.SplitSeq(strings.TrimRight(w.Suggestion, "\n"), "\n") {
+			for line := range strings.SplitSeq(strings.TrimRight(ui.TerminalSafe(w.Suggestion), "\n"), "\n") {
 				fmt.Printf("    %s\n", line)
 			}
 		}
@@ -623,11 +641,12 @@ func WriteNoChanges() {
 	fmt.Println()
 }
 
-// WriteErrors writes error messages.
+// WriteErrors writes error messages. A plan error can quote the schema files,
+// so its control runes are removed; its line breaks are kept.
 func WriteErrors(errors []string) {
 	fmt.Println("Errors:")
 	for _, e := range errors {
-		fmt.Printf("  • %s\n", e)
+		fmt.Printf("  • %s\n", ui.TerminalSafe(e))
 	}
 	fmt.Println()
 }

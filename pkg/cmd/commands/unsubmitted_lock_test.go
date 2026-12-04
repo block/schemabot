@@ -232,12 +232,13 @@ func TestApplyReleasesItsLockWhenStoppedBeforeSubmit(t *testing.T) {
 	assert.Contains(t, out, "🔓 Lock released for testdb (mysql)")
 }
 
-// When the release itself fails, the operator is told the lock is still held
-// and given the command that releases it, and the command fails with both the
-// refusal and the release failure.
+// When the server refuses the release, the operator is told the lock is still
+// held and given the command that releases it, and the command fails with both
+// the refusal of the apply and the release failure.
 func TestApplyNamesTheUnlockCommandWhenTheReleaseFails(t *testing.T) {
 	t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
-	server, releases := unsubmittedLockServer{acquireBody: acquireCreatedLock, applyStatus: http.StatusConflict, applyBody: activeApplyRefusal, releaseStatus: http.StatusInternalServerError}.start(t)
+	server, releases := unsubmittedLockServer{acquireBody: acquireCreatedLock, applyStatus: http.StatusConflict, applyBody: activeApplyRefusal,
+		releaseStatus: http.StatusForbidden, releaseBody: `{"error":"forbidden"}`}.start(t)
 
 	out, err := runUnsubmittedApply(t.Context(), writeTestSchemaDir(t), server)
 
@@ -245,8 +246,42 @@ func TestApplyNamesTheUnlockCommandWhenTheReleaseFails(t *testing.T) {
 	assert.Contains(t, err.Error(), "apply apply-other is still running")
 	assert.Contains(t, err.Error(), "release lock for testdb")
 	assert.Equal(t, int32(1), releases.Load(), out)
-	assert.Contains(t, out, "🔒 Lock kept for testdb (mysql): the server did not release it")
-	assert.Contains(t, out, "Nothing was submitted, so release it now: schemabot unlock -d testdb -t mysql")
+	assert.Contains(t, out, "🔒 Lock kept for testdb (mysql): the server did not release it (forbidden).\n"+
+		"   Nothing was submitted, so release it now: schemabot unlock -d testdb -t mysql\n")
+	assert.NotContains(t, out, "may still be held")
+}
+
+// The release is answered with a server error. A gateway in front of the
+// server can send a 502 or 504 after the server released the lock, and the
+// server's own 500 can follow a delete that committed, so the operator is told
+// the lock may still be held, the same as for a release that got no answer,
+// and given the one command that is right either way.
+func TestApplySaysTheLockMayStillBeHeldWhenTheReleaseAnswersAServerError(t *testing.T) {
+	cases := map[string]struct {
+		status int
+		body   string
+	}{
+		"500 from the server": {status: http.StatusInternalServerError, body: `{"error":"internal error"}`},
+		"502 from a gateway":  {status: http.StatusBadGateway, body: `<html>502 Bad Gateway</html>`},
+		"504 from a gateway":  {status: http.StatusGatewayTimeout, body: `<html>504 Gateway Timeout</html>`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
+			server, releases := unsubmittedLockServer{acquireBody: acquireCreatedLock, applyStatus: http.StatusConflict, applyBody: activeApplyRefusal,
+				releaseStatus: tc.status, releaseBody: tc.body}.start(t)
+
+			out, err := runUnsubmittedApply(t.Context(), writeTestSchemaDir(t), server)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "apply apply-other is still running")
+			assert.Contains(t, err.Error(), "release lock for testdb")
+			assert.Equal(t, int32(1), releases.Load(), out)
+			assert.Contains(t, out, "🔒 Lock for testdb (mysql) may still be held: the release request failed, so its result is unknown.\n"+
+				"   Nothing was submitted. Release it if it is still held: schemabot unlock -d testdb -t mysql\n")
+			assert.NotContains(t, out, "Lock kept")
+		})
+	}
 }
 
 // The server reads the release and the connection drops before it answers, so

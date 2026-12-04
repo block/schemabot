@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -601,6 +602,53 @@ func TestTaskStore_GetByApplyIDReturnsTasksInCreationOrder(t *testing.T) {
 		assert.Equalf(t, fmt.Sprintf("task_order_%02d", i), task.TaskIdentifier,
 			"task at position %d is out of creation order", i)
 	}
+}
+
+// GetByApplyID orders tasks as storage.CompareTasksInPlanOrder does: by
+// creation time first and by id only within a creation time. A task created
+// later is returned after one created earlier even when its id is smaller, so
+// code that re-sorts tasks with the comparator reads them as the drive runs
+// them.
+func TestTaskStore_GetByApplyIDOrdersAsCompareTasksInPlanOrder(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApply(t, store, lock, "apply_tasks_plan_order", 1)
+
+	later := time.Now().Truncate(time.Second)
+	earlier := later.Add(-time.Hour)
+	for i, createdAt := range []time.Time{later, earlier, earlier, later} {
+		table := fmt.Sprintf("table_%d", i)
+		_, err := store.Tasks().Create(ctx, &storage.Task{
+			TaskIdentifier: fmt.Sprintf("task_plan_order_%d", i),
+			ApplyID:        apply.ID,
+			PlanID:         apply.PlanID,
+			Database:       apply.Database,
+			DatabaseType:   apply.DatabaseType,
+			Engine:         storage.EngineSpirit,
+			Environment:    apply.Environment,
+			State:          state.Task.Pending,
+			TableName:      table,
+			DDL:            "ALTER TABLE " + table + " ADD COLUMN email VARCHAR(255)",
+			DDLAction:      "ALTER",
+			CreatedAt:      createdAt,
+			UpdatedAt:      createdAt,
+		})
+		require.NoError(t, err)
+	}
+
+	tasks, err := store.Tasks().GetByApplyID(ctx, apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 4)
+	identifiers := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		identifiers = append(identifiers, task.TaskIdentifier)
+	}
+	assert.Equal(t, []string{"task_plan_order_1", "task_plan_order_2", "task_plan_order_0", "task_plan_order_3"}, identifiers,
+		"creation time orders first, and id breaks a tie")
+	assert.True(t, slices.IsSortedFunc(tasks, storage.CompareTasksInPlanOrder), "the store and the comparator agree")
 }
 
 func TestTaskStore_GetByApplyIDIncludesShardScopedDriveTasks(t *testing.T) {

@@ -53,12 +53,16 @@ func previewLockReleasedOutput() {
 
 func previewLockKeptOutput() {
 	WriteLockKept("testapp", "mysql", "apply apply-a1b2c3d4 is stopped and can still be resumed")
+	fmt.Println()
+	fmt.Println("--- Yield, release result unknown ---")
+	fmt.Println()
+	WriteLockReleaseUnknown("testapp", "mysql")
 }
 
 func previewUnsubmittedLockNotReleasedOutput() {
-	WriteUnsubmittedLockKept("testapp", "mysql", fmt.Errorf("API error (500): internal error"))
+	WriteUnsubmittedLockKept("testapp", "mysql", fmt.Errorf("forbidden"))
 	fmt.Println()
-	fmt.Println("--- Nothing submitted, release request got no answer ---")
+	fmt.Println("--- Nothing submitted, release result unknown ---")
 	fmt.Println()
 	WriteUnsubmittedLockReleaseUnknown("testapp", "mysql")
 	fmt.Println()

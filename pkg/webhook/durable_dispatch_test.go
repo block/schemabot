@@ -3,6 +3,7 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -231,6 +233,10 @@ func (s *recordingWebhookEventStore) MarkFailedUncharged(context.Context, int64,
 	return errors.New("MarkFailedUncharged not implemented by recordingWebhookEventStore")
 }
 
+func (s *recordingWebhookEventStore) RecordQuotaWaitNote(context.Context, int64, string) (bool, error) {
+	return false, errors.New("RecordQuotaWaitNote not implemented by recordingWebhookEventStore")
+}
+
 func (s *recordingWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
 	return errors.New("MarkFailedPermanent not implemented by recordingWebhookEventStore")
 }
@@ -409,6 +415,10 @@ type scriptedWebhookEventStore struct {
 	markSupersededErr      error
 	markFailedPermanentErr error
 	releaseErr             error
+	recordQuotaWaitNoteErr error
+
+	// quotaWaitNoted holds the row ids whose quota wait note is recorded.
+	quotaWaitNoted map[int64]bool
 
 	completed       chan scriptedWebhookOutcome
 	superseded      chan scriptedWebhookOutcome
@@ -532,6 +542,25 @@ func (s *scriptedWebhookEventStore) MarkFailed(_ context.Context, id int64, leas
 func (s *scriptedWebhookEventStore) MarkFailedUncharged(_ context.Context, id int64, leaseToken string, errMsg string, retryAfter time.Time) error {
 	s.failedUncharged <- scriptedWebhookFailure{id: id, leaseToken: leaseToken, errMsg: errMsg, retryAfter: &retryAfter}
 	return nil
+}
+
+// RecordQuotaWaitNote mirrors the real store's once-per-delivery record: the
+// first call for a row id records the note and later calls for the same id do
+// not, whichever claim makes them.
+func (s *scriptedWebhookEventStore) RecordQuotaWaitNote(_ context.Context, id int64, _ string) (bool, error) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.recordQuotaWaitNoteErr != nil {
+		return false, s.recordQuotaWaitNoteErr
+	}
+	if s.quotaWaitNoted == nil {
+		s.quotaWaitNoted = map[int64]bool{}
+	}
+	if s.quotaWaitNoted[id] {
+		return false, nil
+	}
+	s.quotaWaitNoted[id] = true
+	return true, nil
 }
 
 func (s *scriptedWebhookEventStore) MarkFailedPermanent(_ context.Context, id int64, leaseToken string, errMsg string) error {
@@ -684,13 +713,20 @@ func TestDurableWebhookDriverFailsMalformedPullRequestTerminally(t *testing.T) {
 }
 
 // autoPlanFailureIsPermanent gates dead-lettering, so it must recognize the
-// file-listing cap sentinel through the wrapping the fetch path applies, and
-// must leave transient failures — GitHub outages, timeouts — retryable.
+// file-listing cap and an invalid schemabot.yaml through the wrapping the
+// discovery path applies, and must leave transient failures — GitHub outages,
+// unreadable configs, timeouts — retryable.
 func TestAutoPlanFailureIsPermanent(t *testing.T) {
 	truncatedListing := fmt.Errorf("fetch PR files for octocat/hello-world#7: %w",
 		fmt.Errorf("list PR files for octocat/hello-world#7 reached GitHub API limit: %w", ghclient.ErrPRFilesIncomplete))
 	assert.True(t, autoPlanFailureIsPermanent(truncatedListing),
 		"the file-listing cap is deterministic for the head and must dead-letter")
+	assert.True(t, autoPlanFailureIsPermanent(fmt.Errorf("discover configs for octocat/hello-world#7: %w",
+		fmt.Errorf("fetch changed config schema/schemabot.yaml: %w", ghclient.ErrInvalidConfig))),
+		"an invalid schemabot.yaml at the head is deterministic and must dead-letter")
+	assert.False(t, autoPlanFailureIsPermanent(fmt.Errorf("fetch changed config schema/schemabot.yaml: %w",
+		&ghclient.ConfigReadError{Path: "schema/schemabot.yaml", Err: ghclient.ErrGitHubUnavailable})),
+		"a config GitHub could not return must stay retryable")
 
 	assert.False(t, autoPlanFailureIsPermanent(errors.New("github unavailable: connection refused")),
 		"a transient GitHub failure must stay retryable")
@@ -838,6 +874,190 @@ func TestDurableWebhookDriverFailsPRFileCapTerminally(t *testing.T) {
 	require.Empty(t, store.failed, "GitHub's per-PR file cap is deterministic and must not burn retry budget")
 	require.Empty(t, store.completed, "a delivery SchemaBot could not plan must not be completed")
 	require.Positive(t, filePages.Load(), "the driver must have listed PR files before failing closed")
+}
+
+// serveAutoPlanChangingRootConfig serves the reads an auto-plan of
+// octocat/hello-world#7 at head-sha makes when the PR changes only the root
+// schemabot.yaml: the PR, its changed files, the default branch the files are
+// compared against, and the file modes. config answers the read of the
+// schemabot.yaml itself and returns how many times it was read.
+func serveAutoPlanChangingRootConfig(t *testing.T, mux *http.ServeMux, config http.HandlerFunc) *atomic.Int64 {
+	t.Helper()
+	serveCheckRunPRHead(t, mux, "head-sha")
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7/files", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode([]map[string]string{{"filename": "schemabot.yaml", "status": "modified"}}))
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]string{"default_branch": "main"}))
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/ref/heads/main", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"object": map[string]string{"sha": "def456"}}))
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/compare/{range}", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Accept"), "diff") {
+			writeRegularFilesDiff(t, w, []string{"schemabot.yaml"})
+			return
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"merge_base_commit": map[string]string{"sha": "def456"}}))
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/", func(w http.ResponseWriter, r *http.Request) {
+		entries := []map[string]string{}
+		if strings.HasSuffix(r.URL.Path, "/head-sha") {
+			entries = append(entries, map[string]string{"path": "schemabot.yaml", "type": "blob", "sha": "config-head"})
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": entries, "truncated": false}))
+	})
+	var reads atomic.Int64
+	mux.HandleFunc("GET /repos/octocat/hello-world/contents/schemabot.yaml", func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		config(w, r)
+	})
+	return &reads
+}
+
+// A pull request whose schemabot.yaml does not parse dead-letters its
+// auto-plan delivery on the first attempt. The file's content at that commit
+// never changes, so a retry would read GitHub again only to fail the same
+// way; the author fixes the file with a new push. The dead letter carries the
+// invalid_config reason, so an operator can tell it from a failure they must
+// act on.
+func TestDurableWebhookDriverFailsInvalidConfigTerminally(t *testing.T) {
+	reader := newDispatchMetricsReader(t)
+	store := newScriptedWebhookEventStore(durablePullRequestEvent(t))
+	ghClient, mux := setupGitHubServer(t)
+	reads := serveAutoPlanChangingRootConfig(t, mux, func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]string{
+			"type": "file", "encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte("database: [orders\n")),
+		}))
+	})
+	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghClient, testLogger())}
+	h := newDurableDriverHandler(t, store, checksDisabledRepoConfig(), factory)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failedPermanent:
+		require.Contains(t, failure.errMsg, "invalid schemabot.yaml at schemabot.yaml")
+	default:
+		require.FailNow(t, "expected a PR with an invalid schemabot.yaml to be dead-lettered")
+	}
+	require.Empty(t, store.failed, "an invalid schemabot.yaml at the head is deterministic and must not burn retry budget")
+	require.Empty(t, store.completed, "a delivery SchemaBot could not plan must not be completed")
+	require.Equal(t, int64(1), reads.Load(), "the driver must have read the config before failing closed")
+
+	var reasons []string
+	for _, dp := range collectCounterPoints(t, reader, "schemabot.webhook.events_total") {
+		if reason, ok := dp.Attributes.Value("failure_reason"); ok {
+			reasons = append(reasons, reason.AsString())
+		}
+	}
+	assert.Equal(t, []string{string(metrics.WebhookFailureInvalidConfig)}, reasons)
+}
+
+// An invalid schemabot.yaml dead-letters its auto-plan delivery only once the
+// failing check telling the author is on the head. The dead letter covers the
+// head, so if GitHub refuses the check, nothing would post it later: the
+// delivery stays retryable instead, and a later attempt posts the check.
+func TestDurableWebhookDriverDeadLettersInvalidConfigOnlyAfterTheCheckIsPosted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		checkRunStatus int
+		wantDeadLetter bool
+	}{
+		"check posted":     {checkRunStatus: http.StatusCreated, wantDeadLetter: true},
+		"check not posted": {checkRunStatus: http.StatusInternalServerError, wantDeadLetter: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newScriptedWebhookEventStore(durablePullRequestEvent(t))
+			ghClient, mux := setupGitHubServer(t)
+			serveAutoPlanChangingRootConfig(t, mux, func(w http.ResponseWriter, _ *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode(map[string]string{
+					"type": "file", "encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte("database: [orders\n")),
+				}))
+			})
+			type checkRun struct {
+				Conclusion string `json:"conclusion"`
+				Output     struct {
+					Summary string `json:"summary"`
+				} `json:"output"`
+			}
+			var checkPosts atomic.Int64
+			checkRuns := make(chan checkRun, 4)
+			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
+				checkPosts.Add(1)
+				var posted checkRun
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted))
+				select {
+				case checkRuns <- posted:
+				default:
+				}
+				w.WriteHeader(tc.checkRunStatus)
+				_, err := w.Write([]byte(`{"id": 99}`))
+				assert.NoError(t, err)
+			})
+			checks := &foldCheckStore{}
+			service := api.New(&durableWebhookTestStorage{webhookEvents: store, checks: checks}, &api.ServerConfig{}, nil, testLogger())
+			factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghClient, testLogger())}
+			h := NewHandler(service, factory, nil, testLogger(), WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			require.Positive(t, checkPosts.Load(), "the auto-plan must try to post the failing check")
+			// The check the author sees fails closed, tells them to push a
+			// fix, and never carries the parser's text.
+			posted := <-checkRuns
+			assert.Equal(t, checkConclusionFailure, posted.Conclusion)
+			assert.Equal(t, invalidConfigBlock.message, posted.Output.Summary)
+			assert.NotContains(t, posted.Output.Summary, "database: [orders")
+			assert.Equal(t, tc.wantDeadLetter, checks.upsertCalls > 0, "only a posted check is stored")
+			if tc.wantDeadLetter {
+				require.Len(t, checks.upserted, 1)
+				assert.Equal(t, invalidConfigBlock.blockingReason, checks.upserted[0].BlockingReason)
+				assert.Equal(t, checkConclusionFailure, checks.upserted[0].Conclusion)
+				select {
+				case failure := <-store.failedPermanent:
+					require.Contains(t, failure.errMsg, "invalid schemabot.yaml at schemabot.yaml")
+				default:
+					require.FailNow(t, "expected the delivery to be dead-lettered once the check was posted")
+				}
+				require.Empty(t, store.failed)
+				return
+			}
+			select {
+			case failure := <-store.failed:
+				require.NotNil(t, failure.retryAfter, "a delivery whose check was not posted must stay retryable")
+				require.Contains(t, failure.errMsg, "was not posted, so the delivery stays retryable")
+				require.Contains(t, failure.errMsg, "invalid schemabot.yaml at schemabot.yaml")
+			default:
+				require.FailNow(t, "expected the delivery to be marked failed for retry")
+			}
+			require.Empty(t, store.failedPermanent, "a delivery whose check was not posted must not be dead-lettered")
+			require.Empty(t, store.completed)
+		})
+	}
+}
+
+// A schemabot.yaml GitHub could not return says nothing about the config, so
+// the auto-plan delivery stays retryable instead of being dead-lettered.
+func TestDurableWebhookDriverRetriesConfigReadFailure(t *testing.T) {
+	store := newScriptedWebhookEventStore(durablePullRequestEvent(t))
+	ghClient, mux := setupGitHubServer(t)
+	serveAutoPlanChangingRootConfig(t, mux, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	})
+	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghClient, testLogger())}
+	h := newDurableDriverHandler(t, store, checksDisabledRepoConfig(), factory)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case failure := <-store.failed:
+		require.NotNil(t, failure.retryAfter, "a config GitHub could not return must stay retryable")
+		require.Contains(t, failure.errMsg, "fetch config at schemabot.yaml")
+	default:
+		require.FailNow(t, "expected a config read failure to be marked failed for retry")
+	}
+	require.Empty(t, store.failedPermanent, "a config read failure must not be dead-lettered")
+	require.Empty(t, store.completed)
 }
 
 func TestDurableWebhookDriverRetriesBootstrapFailure(t *testing.T) {

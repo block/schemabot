@@ -261,7 +261,7 @@ func TestRowSecurityComparisonOperationalError(t *testing.T) {
   ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
  `)
 	require.NoError(t, err)
-	_, err = planRowSecurityOperation(ctx, pool, "public", desired, "")
+	_, _, err = planRowSecurityOperation(ctx, pool, "public", desired, "")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.NotContains(t, err.Error(), "does not yet execute")
 	assert.NotErrorIs(t, err, schemadiff.ErrUnsupportedChange)
