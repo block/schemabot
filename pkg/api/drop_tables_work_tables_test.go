@@ -302,8 +302,11 @@ func TestPlanRefusesATableListedUnderDropAndIgnoreTables(t *testing.T) {
 		client := &mockTernClient{planResp: &ternv1.PlanResponse{PlanId: "plan-unused"}}
 		rec := postJSON(t, withheldDropService(&capturingPlanStore{}, client).handlePlan, "/api/plan", request)
 
-		assert.Equal(t, http.StatusBadRequest, rec.Code)
-		assert.Contains(t, rec.Body.String(), `drop_tables entry \"orders_archive_2024\" is also withheld by ignore_tables`)
+		assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+		var body apitypes.ErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		assert.Equal(t, apitypes.ErrCodeSchemaRefused, body.ErrorCode)
+		assert.Equal(t, "plan failed: "+want, body.Error)
 		assert.Nil(t, client.planReq)
 	})
 	t.Run("pull request", func(t *testing.T) {

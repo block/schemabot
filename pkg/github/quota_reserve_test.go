@@ -63,6 +63,10 @@ func newQuotaReserveTestServer(t *testing.T, reserve int64) *quotaReserveTestSer
 		w.WriteHeader(http.StatusCreated)
 		writeQuotaReserveJSON(t, w, map[string]any{"id": 7})
 	})
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		writeQuotaReserveJSON(t, w, map[string]any{"id": 9})
+	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		writeQuotaReserveJSON(t, w, map[string]any{"number": 1, "state": "open", "head": map[string]any{"ref": "feature", "sha": quotaReserveTestHeadSHA}, "base": map[string]any{"ref": "main", "sha": "base-sha"}})
 	})
@@ -209,13 +213,17 @@ func TestQuotaReserveDefersSchemaInputReadsUntilReset(t *testing.T) {
 	assert.Equal(t, 0, s.hitCount("GET /repos/octocat/hello-world/git/trees/tree-sha"))
 	assert.Equal(t, 0, s.hitCount("GET /repos/octocat/hello-world/git/blobs/blob-sha"))
 
-	// Check Run writes and pull request reads keep spending the reserve.
+	// Check Run writes, pull request reads, and PR comments keep spending the
+	// reserve.
 	s.remaining.Store(40)
 	require.NoError(t, s.createCheckRun(t))
 	_, err = s.ic.FetchPullRequest(t.Context(), quotaReserveTestRepo, 1)
 	require.NoError(t, err)
+	_, _, err = s.ic.CreateIssueComment(t.Context(), quotaReserveTestRepo, 1, "waiting for the quota reset")
+	require.NoError(t, err)
 	assert.Equal(t, 2, s.hitCount("POST /repos/octocat/hello-world/check-runs"))
 	assert.Equal(t, 1, s.hitCount("GET /repos/octocat/hello-world/pulls/1"))
+	assert.Equal(t, 1, s.hitCount("POST /repos/octocat/hello-world/issues/1/comments"))
 
 	data := throttlingData(t, reader)
 	assert.Equal(t, map[string]int64{

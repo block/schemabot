@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // refuseActiveSchemaChange runs the active schema change preflight shared by
@@ -58,10 +59,11 @@ func refuseActiveSchemaChange(database, environment string, showLoading bool, ch
 	fmt.Println()
 	fmt.Println(stateMsg)
 	fmt.Println()
+	applyID := ui.TerminalSafeLine(active.ApplyID)
 	if state.IsState(active.State, state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover) {
-		fmt.Printf("To trigger cutover:  %s\n", templates.ControlCommand("cutover", active.ApplyID, environment))
+		fmt.Printf("To trigger cutover:  %s\n", templates.ControlCommand("cutover", applyID, environment))
 	}
-	fmt.Printf("To watch and manage: %s\n", cliname.Command("status", active.ApplyID))
+	fmt.Printf("To watch and manage: %s\n", cliname.Command("status", applyID))
 	return fmt.Errorf("schema change already in progress")
 }
 
@@ -69,7 +71,7 @@ func refuseActiveSchemaChange(database, environment string, showLoading bool, ch
 // has no specific wording for, and, when the state registry says, what it does
 // to the database it holds.
 func heldByStateMessage(activeState string) string {
-	msg := "A schema change is active (" + state.Label(state.NormalizeState(activeState)) + ")"
+	msg := "A schema change is active (" + state.Label(state.NormalizeState(ui.TerminalSafeLine(activeState))) + ")"
 	if hold := state.Hold(activeState); hold != "" {
 		return msg + "; " + hold + "."
 	}

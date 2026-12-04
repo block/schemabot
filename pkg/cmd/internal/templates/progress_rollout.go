@@ -918,7 +918,7 @@ func FormatRolloutFooter(v RolloutView) string {
 		// operator fills it in. Until the apply is terminal the fresh apply
 		// is refused, so stop is offered below instead.
 		if v.Model.OffersRetry() {
-			writeRolloutCommand(&b, presentation.RetryLabel, cliname.Command("apply", "-s", "<schema_dir>", "-e", v.Environment))
+			writeRolloutCommand(&b, presentation.RetryLabel, cliname.Command("apply", "-s", "<schema_dir>", "-e", ui.TerminalSafeLine(v.Environment)))
 		}
 	case presentation.NextActionNone:
 	}
@@ -955,9 +955,11 @@ func writeRolloutCommand(b *strings.Builder, label, command string) {
 const ResumeLabel = "To resume from where it stopped"
 
 // ControlCommand is a control operation on one apply, in the one argument
-// order every CLI surface uses: the apply ID, then its environment.
+// order every CLI surface uses: the apply ID, then its environment. Both are
+// printed, and either can come from a server response, so control runes are
+// dropped from them.
 func ControlCommand(verb, applyID, environment string) string {
-	return cliname.Command(verb, applyID, "-e", environment)
+	return cliname.Command(verb, ui.TerminalSafeLine(applyID), "-e", ui.TerminalSafeLine(environment))
 }
 
 // FormatNextCommand renders a labelled command on a line of its own, so it

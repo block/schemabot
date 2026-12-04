@@ -1481,6 +1481,17 @@ lock (`ClaimNext`, `RecordRetry` and `Settle`,
 `pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
 `pkg/tern/local_artifact_release_retry.go`).
 
+### OW-11: An apply records only a lock that is held when it is stored
+
+An apply that records a database lock records a lock row that is still held when the apply row
+commits, so a release never lands between reading the lock and recording it. A caller that names
+the lock row it holds gets its apply recorded under that row or not at all: when the named row is
+no longer the one held, the apply is refused and nothing is stored, rather than recorded under no
+lock or under another holder's. *Enforced:* `refuseNamedLockNotHeld` in `createStoredApply`
+(`pkg/api/plan_handlers.go`), and `pinRecordedLock` and `verifyExpectedLockIntent` in
+`pkg/storage/internal/sqlstore/applies.go`, which lock the recorded row inside the transaction that
+inserts the apply.
+
 ## Control operations (CO)
 
 Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control

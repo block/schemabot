@@ -242,7 +242,10 @@ type diffModes struct {
 func (ic *InstallationClient) fetchChangeDiffModes(ctx context.Context, repo string, change ChangeRange) (diffModes, error) {
 	owner, repoName := splitRepo(repo)
 	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationFetchDiff, repo)
-	diff, _, err := ic.client.Repositories.CompareCommitsRaw(ctx, owner, repoName, change.Base, change.Head, gh.RawOptions{Type: gh.Diff})
+	diff, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchDiff, "read change diff", []any{"repo", repo, "pr", change.PR, "base_sha", change.Base, "head_sha", change.Head}, func(ctx context.Context) (string, error) {
+		diff, _, err := ic.client.Repositories.CompareCommitsRaw(ctx, owner, repoName, change.Base, change.Head, gh.RawOptions{Type: gh.Diff})
+		return diff, classifyGitHubAPIError(err)
+	})
 	if isDiffUnavailable(err) {
 		ic.logger.Info("GitHub did not produce the change's diff, so changed file modes are read from their directories with GraphQL",
 			"repo", repo, "pr", change.PR, "base_sha", change.Base, "head_sha", change.Head, "error", err)
