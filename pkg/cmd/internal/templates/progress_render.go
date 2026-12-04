@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // ANSI styling codes
@@ -167,6 +168,9 @@ func FormatApplyComplete() string {
 	return fmt.Sprintf("%s%s✓ Apply complete!%s", ANSIBold, ANSIGreen, ANSIReset)
 }
 
+// FormatApplyCompleteWithSummary returns the "Apply complete" message with the
+// change summary and the apply ID, whose control runes are removed since it
+// can come from a server response.
 func FormatApplyCompleteWithSummary(summary, applyID string) string {
 	msg := FormatApplyComplete()
 	if summary != "" {
@@ -175,7 +179,7 @@ func FormatApplyCompleteWithSummary(summary, applyID string) string {
 	if applyID == "" {
 		return msg
 	}
-	return fmt.Sprintf("%s Apply ID: %s", msg, applyID)
+	return fmt.Sprintf("%s Apply ID: %s", msg, ui.TerminalSafeLine(applyID))
 }
 
 // FormatApplyFailed returns the styled failure message with recovery
