@@ -1905,7 +1905,15 @@ func PreviewCommentApplyStarted() string {
 
 // PreviewCommentUnlockSuccess renders a sample "lock released" confirmation.
 func PreviewCommentUnlockSuccess() string {
-	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy)
+	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy, nil)
+}
+
+// PreviewCommentUnlockAppliedChange renders a sample "lock released"
+// confirmation on a PR whose schema change was applied and has not merged.
+func PreviewCommentUnlockAppliedChange() string {
+	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy, &UnlockedAppliedChange{
+		ApplyID: "apply-a1b2c3d4e5f6", HolderPR: 42, ThisPR: true,
+	})
 }
 
 // PreviewCommentApplyBlockedByOtherPR renders a sample "blocked by other PR" comment.

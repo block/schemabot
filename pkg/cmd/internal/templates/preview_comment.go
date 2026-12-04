@@ -353,6 +353,7 @@ func previewCommentLockingAllOutput() {
 		fn   func()
 	}{
 		{"UNLOCK SUCCESS", func() { fmt.Print(webhooktemplates.PreviewCommentUnlockSuccess()) }},
+		{"UNLOCK SUCCESS (APPLIED CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentUnlockAppliedChange()) }},
 		{"NO LOCK FOUND", func() { fmt.Print(webhooktemplates.PreviewCommentApplyConfirmNoLock()) }},
 	}
 	printSections(sections)

@@ -1658,7 +1658,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 
 		released++
 		h.postComment(repo, pr, installationID, templates.RenderUnlockSuccess(
-			lock.DatabaseName, "", requestedBy))
+			lock.DatabaseName, "", requestedBy, h.unlockedAppliedChange(ctx, repo, pr, lock)))
 	}
 	if len(releaseErrs) > 0 {
 		if len(inUseAnswers) > 0 {
@@ -1731,6 +1731,55 @@ func (h *Handler) runningApplyOnLockedDatabase(ctx context.Context, lock *storag
 		}
 	}
 	return nil, nil
+}
+
+// unlockedAppliedChange names the schema change the released lock's holding
+// PR applied to the locked database and still has there: its latest completed
+// apply on the database, unless that apply was a rollback. It returns nil for
+// a CLI lock and for a PR with no such change. The lookup only words the
+// unlock confirmation, so a failure is logged and the confirmation keeps the
+// wording that holds without it.
+func (h *Handler) unlockedAppliedChange(ctx context.Context, repo string, pr int, lock *storage.Lock) *templates.UnlockedAppliedChange {
+	if lock.PullRequest == 0 {
+		h.logger.Debug("released lock was held by the CLI; no PR change to name", "repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType)
+		return nil
+	}
+	applies, err := h.service.Storage().Applies().GetByDatabase(ctx, lock.DatabaseName, lock.DatabaseType, "")
+	if err != nil {
+		h.logger.Warn("unlock confirmation will not name the holder's applied change: apply lookup failed",
+			"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType,
+			"lock_repository", lock.Repository, "lock_pr", lock.PullRequest, "error", err)
+		return nil
+	}
+	latest := latestCompletedApplyBy(applies, lock)
+	if latest == nil || latest.IsRollback() {
+		h.logger.Debug("released lock's holder has no applied change on the database", "repo", repo, "pr", pr,
+			"database", lock.DatabaseName, "database_type", lock.DatabaseType, "lock_repository", lock.Repository, "lock_pr", lock.PullRequest)
+		return nil
+	}
+	return &templates.UnlockedAppliedChange{
+		ApplyID:  latest.ApplyIdentifier,
+		HolderPR: lock.PullRequest,
+		ThisPR:   strings.EqualFold(lock.Repository, repo) && lock.PullRequest == pr,
+	}
+}
+
+// latestCompletedApplyBy returns the most recent completed apply the lock's
+// holding PR made on the locked database, or nil when it completed none.
+func latestCompletedApplyBy(applies []*storage.Apply, lock *storage.Lock) *storage.Apply {
+	var latest *storage.Apply
+	for _, a := range applies {
+		if a.Database != lock.DatabaseName || !strings.EqualFold(a.Repository, lock.Repository) || a.PullRequest != lock.PullRequest {
+			continue
+		}
+		if !state.IsState(a.State, state.Apply.Completed) {
+			continue
+		}
+		if latest == nil || a.ID > latest.ID {
+			latest = a
+		}
+	}
+	return latest
 }
 
 // lockedDatabaseApplyForComment looks up the running apply for a lock-conflict
