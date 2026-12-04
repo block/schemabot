@@ -8,6 +8,10 @@ schemabot aws create
 
 It signs you in to AWS if you are not (with `aws sso login`, or `aws login` for a profile without SSO), asks which database to use, MySQL or PostgreSQL, and shows the account, the region and everything it is about to create with what it costs. Nothing happens until you say yes. It takes about fifteen minutes. Then it connects GitHub: your browser opens to create a GitHub App, and SchemaBot plans a demo pull request.
 
+![The plan with its cost, the yes, then each step with its time until SchemaBot is running](../assets/aws-create-demo.gif)
+
+The animation uses a fictional account, and its steps are shortened from minutes to seconds. The text below shows the same screens.
+
 ```
   SchemaBot  ›  aws create
 
