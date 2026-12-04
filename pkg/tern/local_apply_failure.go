@@ -45,6 +45,17 @@ func retryPauseMessage(left int, errMsg string) string {
 	return fmt.Sprintf("Apply will retry (%d of %d recovery attempts left): %s", left, storage.MaxRecoveryAttempts, errMsg)
 }
 
+// retryPauseLogLine is the server log message for a retryable pause with left
+// recovery attempts remaining. It follows the same budget as retryPauseMessage,
+// so an operator reading the server log is not told recovery will retry an
+// apply that has used every attempt.
+func retryPauseLogLine(left int) string {
+	if left <= 0 {
+		return "apply paused with no recovery attempts left; recovery will fail it"
+	}
+	return "apply paused; recovery retries it automatically"
+}
+
 // postTerminalReconcileError is a failure in the work an apply owes after its
 // terminal outcome is durably stored, such as answering the start that
 // admitted the claim. The outcome it follows is already recorded, so the error

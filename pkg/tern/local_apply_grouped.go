@@ -135,7 +135,7 @@ func (c *LocalClient) executeGroupedApply(ctx context.Context, apply *storage.Ap
 			if pauseErr := c.markApplyRetryableWithTasks(ctx, apply, tasks, err.Error()); pauseErr != nil {
 				return pauseErr
 			}
-			logger.Warn("apply paused; recovery retries it automatically", append(apply.MutableLogAttrs(), "mode", mode, "error", err)...)
+			logger.Warn(retryPauseLogLine(storage.MaxRecoveryAttempts-apply.Attempt), append(apply.MutableLogAttrs(), "mode", mode, "error", err)...)
 			return nil
 		}
 		if failErr := c.failApplyAndNotify(ctx, apply, tasks, err.Error()); failErr != nil {
@@ -1381,7 +1381,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		}
 		switch {
 		case retryableFailure:
-			logger.Warn("apply paused; recovery retries it automatically",
+			logger.Warn(retryPauseLogLine(storage.MaxRecoveryAttempts-apply.Attempt),
 				"mode", groupedApplyMode(apply, options), "error", apply.ErrorMessage, "task_count", len(tasks))
 		case state.IsState(apply.State, state.Apply.Failed):
 			logger.Error("apply failed",

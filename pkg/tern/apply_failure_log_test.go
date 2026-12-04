@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -104,6 +105,26 @@ func TestMarkApplyRetryableWithTasksReportsAnExhaustedBudget(t *testing.T) {
 	assert.Contains(t, logs.entries[0].Message,
 		fmt.Sprintf("Apply has used all %d recovery attempts and will fail", storage.MaxRecoveryAttempts))
 	assert.NotContains(t, logs.entries[0].Message, "will retry", "an exhausted budget is never announced as a retry")
+}
+
+// The server log warning for a retryable pause follows the same budget as the
+// apply log line, so neither tells an operator that recovery will retry an
+// apply that has used every attempt.
+func TestRetryPauseLogLineFollowsTheBudget(t *testing.T) {
+	for _, tt := range []struct {
+		left int
+		want string
+	}{
+		{left: 3, want: "apply paused; recovery retries it automatically"},
+		{left: 1, want: "apply paused; recovery retries it automatically"},
+		{left: 0, want: "apply paused with no recovery attempts left; recovery will fail it"},
+	} {
+		t.Run(fmt.Sprintf("%d left", tt.left), func(t *testing.T) {
+			assert.Equal(t, tt.want, retryPauseLogLine(tt.left))
+			assert.Equal(t, tt.left > 0, strings.Contains(retryPauseMessage(tt.left, "x"), "will retry"),
+				"the apply log line and the server log warning agree on whether recovery retries")
+		})
+	}
 }
 
 // An apply that another driver already settled is not this drive's to fail: the
