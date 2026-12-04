@@ -435,8 +435,8 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// created in one transaction with the types it uses and the new
 		// tables its foreign keys connect it to.
 		var setMembers []newObjectSetMember
-		// problems are this namespace's table files a planner refused as
-		// written. Each is fixed in its own file, so the plan lists every one
+		// problems are this namespace's enum type and table files a planner
+		// refused as written. Each is fixed in its own file, so the plan lists every one
 		// of them, and returns before it plans the next namespace.
 		var problems fileProblems
 		// newTables are the tables the files declare that the target does
@@ -469,7 +469,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			changes, warnings, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser, tableOwner)
 			if err != nil {
-				return nil, plannerRefusal(namespace, filename, err)
+				// A type file the planner refuses as written is listed with the
+				// table files it refuses, so one plan names every file to fix.
+				if refusal := plannerRefusal(namespace, filename, err); !problems.add(enumType.Name(), refusal) {
+					return nil, refusal
+				}
+				slog.Info("PostgreSQL plan lists an enum type file it cannot plan as written and plans the other files",
+					"database", req.Database, "namespace", namespace, "file", filename, "enum_type", enumType.Name(), "error", err)
+				continue
 			}
 			result.LintViolations = append(result.LintViolations, warnings...)
 			if createsEnumType(changes) {

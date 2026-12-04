@@ -81,3 +81,44 @@ func blockedReasons(t *testing.T, plan *engine.PlanResult) map[string]string {
 	}
 	return blocked
 }
+
+// Two enum type files and a table file each ask for something the planner
+// refuses as written: each type file declares its labels in a new order,
+// which PostgreSQL cannot do, and the table widens a serial key to bigserial. A
+// fourth file adds a column. The plan blocks each refused type and table with
+// its file, rather than failing at the first type file, and still plans the
+// fourth file.
+func TestEnginePlanBlocksEveryEnumTypeWhoseFileItRefusesAsWritten(t *testing.T) {
+	const database = "plan_every_enum_file_refusal_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `CREATE TYPE public.order_status AS ENUM ('new', 'paid', 'shipped');
+		CREATE TYPE public.order_kind AS ENUM ('retail', 'wholesale');
+		CREATE TABLE public.accounts (id serial PRIMARY KEY, name text);
+		CREATE TABLE public.posts (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	result, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database: database,
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+			"order_status.sql": `CREATE TYPE order_status AS ENUM ('paid', 'new', 'shipped');`,
+			"order_kind.sql":   `CREATE TYPE order_kind AS ENUM ('wholesale', 'retail');`,
+			"accounts.sql":     `CREATE TABLE accounts (id bigserial PRIMARY KEY, name text);`,
+			"posts.sql":        `CREATE TABLE posts (id bigint PRIMARY KEY, title text);`,
+		}}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.NoError(t, err, "files the planner refuses as written block their objects, not the plan")
+
+	blocked := blockedReasons(t, result)
+	require.Len(t, blocked, 3, "every refused file blocks its own type or table: %v", blocked)
+	assert.True(t, strings.HasPrefix(blocked["order_status"], "public/order_status.sql"), "the type's problem names its file: %s", blocked["order_status"])
+	assert.True(t, strings.HasPrefix(blocked["order_kind"], "public/order_kind.sql"), "the type's problem names its file: %s", blocked["order_kind"])
+	assert.Contains(t, blocked["accounts"], "run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first")
+	var planned []string
+	for _, change := range result.Changes[0].TableChanges {
+		if change.ExecutionMode != engine.ExecutionModeBlocked {
+			planned = append(planned, change.DDL)
+		}
+	}
+	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, planned, "the file the planner accepts still plans")
+}

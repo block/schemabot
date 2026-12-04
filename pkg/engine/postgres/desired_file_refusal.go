@@ -243,31 +243,32 @@ func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedCh
 	return engine.PlanProblem{File: file, Message: message}
 }
 
-// fileProblems collects the table files of one namespace that a planner
-// refused as written, so a plan lists every such file of the namespace rather
-// than stopping at the first. Each is fixed in its own file or on the target,
-// and none changes how another file plans.
+// fileProblems collects the table and enum type files of one namespace that a
+// planner refused as written, so a plan lists every such file of the namespace
+// rather than stopping at the first. Each is fixed in its own file or on the
+// target, and none changes how another file plans.
 //
 // A namespace whose only refusals are file problems plans its other files as
-// usual, and each problem is a blocked change on the table its file declares,
-// so the plan shows the other tables' statements and lists the problem under
-// Cannot apply with the other refusals (RV-4). When the namespace also has a
-// refusal of another kind, the problems are the plan's refusal instead, so
-// the files are listed first. A failure that is not a file problem, such as a
-// lost connection, is returned at once in place of what was collected.
+// usual, and each problem is a blocked change on the table or type its file
+// declares, so the plan shows the other tables' statements and lists the
+// problem under Cannot apply with the other refusals (RV-4). When the
+// namespace also has a refusal of another kind, the problems are the plan's
+// refusal instead, so the files are listed first. A failure that is not a
+// file problem, such as a lost connection, is returned at once in place of
+// what was collected.
 type fileProblems struct {
 	problems []engine.PlanProblem
 	tables   []string
 	causes   []error
 }
 
-// add reports whether refusal, from plannerRefusal, refuses table's file as
-// written, and collects it when it does. Any other refusal or failure is the
+// add reports whether refusal, from plannerRefusal, refuses the file that
+// declares object, a table or an enum type, as written, and collects it when it does. Any other refusal or failure is the
 // caller's to return. A rejection that code in the database raised is not a
 // problem of the file: its message is the target owners' text, which a
 // blocked change would carry onto the pull request, so it fails the plan and
 // databaseCodeRefusal answers it with SchemaBot's own text.
-func (f *fileProblems) add(table string, refusal error) bool {
+func (f *fileProblems) add(object string, refusal error) bool {
 	if _, raised := raisedWhilePlanning(refusal); raised {
 		return false
 	}
@@ -278,7 +279,7 @@ func (f *fileProblems) add(table string, refusal error) bool {
 	}
 	f.problems = append(f.problems, refused.Problems...)
 	for range refused.Problems {
-		f.tables = append(f.tables, table)
+		f.tables = append(f.tables, object)
 	}
 	f.causes = append(f.causes, refused.Err)
 	return true
