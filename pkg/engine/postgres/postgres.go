@@ -311,6 +311,14 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 // the caller wraps them with both. The returned close releases the pool and
 // the validation connection.
 func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Pool, func(), error) {
+	return openTargetPoolWithLimit(ctx, creds, 0)
+}
+
+// openTargetPoolWithLimit is openTargetPool with the pool capped at maxConns
+// connections, or at the pool's own default when maxConns is zero. The
+// validation connection does not count against the cap: it is closed as soon
+// as its ping returns, before the pool dials.
+func openTargetPoolWithLimit(ctx context.Context, creds *engine.Credentials, maxConns int32) (*pgxpool.Pool, func(), error) {
 	caPath, err := caCertPath(creds)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve PostgreSQL CA certificate: %w", err)
@@ -323,6 +331,10 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 	if err != nil {
 		return nil, nil, fmt.Errorf("open PostgreSQL connection: %w", err)
 	}
+	// The validation connection only proves the target accepts the session.
+	// With no idle slot it closes as soon as the ping returns, so it holds no
+	// session while the pool does the work.
+	db.SetMaxIdleConns(0)
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
 	if err := db.PingContext(ctx); err != nil {
@@ -334,6 +346,7 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 		utils.CloseAndLog(db)
 		return nil, nil, fmt.Errorf("build pg-sprite pool config: %w", err)
 	}
+	poolCfg.MaxConns = maxConns
 	pool, err := dbconn.NewPool(ctx, poolCfg)
 	if err != nil {
 		utils.CloseAndLog(db)
@@ -364,6 +377,18 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		return nil, err
 	}
 	reach := newForeignKeyReachReader(pool, namespaces)
+	// policies are the row security policies the plan's files declare, in
+	// every namespace, so a refusal sends the operator to the file for those
+	// and outside SchemaBot for any other policy in the way. A policy on one
+	// namespace's table can read another's column through a subquery.
+	policies := newDeclaredPolicies()
+	for _, namespace := range namespaces {
+		for _, filename := range sortedKeys(req.SchemaFiles[namespace].Files) {
+			if rowSecurity, ok := parsedFiles[namespace][filename].RowSecurity(); ok {
+				policies.add(namespace, rowSecurity.Table(), rowSecurity.Policies())
+			}
+		}
+	}
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
@@ -422,8 +447,8 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// created in one transaction with the types it uses and the new
 		// tables its foreign keys connect it to.
 		var setMembers []newObjectSetMember
-		// problems are this namespace's table files a planner refused as
-		// written. Each is fixed in its own file, so the plan lists every one
+		// problems are this namespace's enum type and table files a planner
+		// refused as written. Each is fixed in its own file, so the plan lists every one
 		// of them, and returns before it plans the next namespace.
 		var problems fileProblems
 		// newTables are the tables the files declare that the target does
@@ -456,7 +481,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			changes, warnings, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser, tableOwner)
 			if err != nil {
-				return nil, plannerRefusal(namespace, filename, err)
+				// A type file the planner refuses as written is listed with the
+				// table files it refuses, so one plan names every file to fix.
+				if refusal := plannerRefusal(namespace, filename, err); !problems.add(enumType.Name(), refusal) {
+					return nil, refusal
+				}
+				slog.Info("PostgreSQL plan lists an enum type file it cannot plan as written and plans the other files",
+					"database", req.Database, "namespace", namespace, "file", filename, "enum_type", enumType.Name(), "error", err)
+				continue
 			}
 			result.LintViolations = append(result.LintViolations, warnings...)
 			if createsEnumType(changes) {
@@ -484,10 +516,35 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			var usedTypes []string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
+				for _, referenced := range rowSecurity.TableDefinition().ReferencedTables() {
+					declaredReferrers[referenced] = append(declaredReferrers[referenced], rowSecurity.Table())
+				}
 				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
+				if refusal := newTables.rowSecurityReferrerRefusal(rowSecurity.TableDefinition()); refusal != nil {
+					slog.Info("PostgreSQL plan refuses a file with row security whose foreign key references a table this change creates; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", refusal)
+					typeRefusals = append(typeRefusals, refusal)
+					desiredTables[file.Table()] = true
+					continue
+				}
+				// The file's foreign keys reach other schemas under the same
+				// rule as a file without row security.
+				fkReach, err := reach.read(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+				}
+				if err := fkReach.refuseUnreachable(namespace, rowSecurity.TableDefinition()); err != nil {
+					unreachable := fmt.Errorf("plan PostgreSQL table %q: %w%s", rowSecurity.Table(), err, referencedTableRemedy(err))
+					if refusal := plannerRefusal(namespace, filename, unreachable); !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
+				}
+				rowSecurity = rowSecurity.WithForeignKeySchemas(fkReach.schemas()...)
 				// A file whose row security matches the live table plans its
 				// table definition like any other file, below. A row security
 				// delta, or a table that does not exist yet, is one reviewed
@@ -524,6 +581,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						continue
 					}
 					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
+						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+					}
+					if err := recordForeignKeySchemas(rlsChanges, rowSecurity.ForeignKeySchemas()); err != nil {
 						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
 					}
 					ownerWarnings, err := rowSecurityCreateOwnerWarnings(ctx, pool, req.Database, namespace, rowSecurity.Table(), rlsChanges, tableOwner)
@@ -598,7 +658,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 			}
 			desiredTables[table] = true
-			changes, tiers, unrecognized, err := tableChanges(report, parser)
+			changes, tiers, unrecognized, err := tableChanges(report, parser, policies)
 			if err != nil {
 				return nil, fmt.Errorf("render PostgreSQL plan for table %q in namespace %q: %w", table, namespace, err)
 			}
@@ -831,14 +891,14 @@ const tierUnderived preflight.Tier = -1
 // does not map, for the caller to log with the plan's identifiers.
 // tableChanges maps a table's planned statements to the changes the operator
 // reviews.
-func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
+func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *declaredPolicies) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
 	// Each statement's verdict is derived once and reused for both the
 	// greenfield decision and the rendering, so a placeholder verdict is
 	// reported once per statement.
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Schema, report.Table)
+		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Schema, report.Table, policies)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -1805,7 +1865,7 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string) stepVerdict {
+func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string, policies *declaredPolicies) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -1867,7 +1927,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
 			return blocked(generatedExpressionRefusalReason(table, serverVersion))
 		}
-		reason, unknown, ok := operationRefusalReason(statement.Decisions, table)
+		reason, unknown, ok := operationRefusalReason(statement.Decisions, table, policies)
 		if ok {
 			refusal := blocked(reason)
 			refusal.encoded = true

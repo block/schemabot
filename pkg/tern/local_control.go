@@ -1190,7 +1190,7 @@ func (c *LocalClient) settleCancelForTasklessApply(ctx context.Context, targetAp
 		c.logger.Error("cancel settled the apply but left operation rows unsettled; they stay pending under a cancelled apply until an operator settles them",
 			append(apply.LogAttrs(), "target_operation_state", state.ApplyOperation.Cancelled, "error", err)...)
 	}
-	c.notifyTerminalObserver(apply, nil)
+	c.notifyTerminalObserver(ctx, apply, nil)
 	return &ternv1.CancelResponse{Accepted: true}, nil
 }
 
@@ -1461,7 +1461,7 @@ func (c *LocalClient) settleStopForTasklessApply(ctx context.Context, targetAppl
 		c.logger.Error("stop settled the apply but left operation rows unsettled; the next operation claim mirrors the stopped parent onto them",
 			append(apply.LogAttrs(), "target_operation_state", state.ApplyOperation.Stopped, "error", err)...)
 	}
-	c.notifyTerminalObserver(apply, nil)
+	c.notifyTerminalObserver(ctx, apply, nil)
 	return &ternv1.StopResponse{Accepted: true}, nil
 }
 
@@ -3190,7 +3190,7 @@ func (c *LocalClient) settleControlForCompletedEngineChange(ctx context.Context,
 	if err := SettlePendingCancelForResolvedApply(ctx, c.storage, c.logger, apply); err != nil {
 		return 0, 0, fmt.Errorf("settle the pending cancel the completed schema change outran for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	c.notifyTerminalObserver(apply, tasks)
+	c.notifyTerminalObserver(ctx, apply, tasks)
 	return skippedCount, 0, nil
 }
 
@@ -3233,7 +3233,7 @@ func (c *LocalClient) notifyTerminalAfterCancel(ctx context.Context, applyID int
 			append(apply.LogAttrs(), "error", err)...)
 		tasks = nil
 	}
-	c.notifyTerminalObserver(apply, tasks)
+	c.notifyTerminalObserver(ctx, apply, tasks)
 }
 
 // cancelTargetLogAttrs returns the triage attributes of the apply a cancel

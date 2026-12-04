@@ -516,7 +516,6 @@ all.
 | An index, policy, or row security setting for another table | Move it to the file of the table it belongs to |
 | A schema-qualified name on the table, an index or a policy | Remove the schema name. The schema comes from the file's directory. A foreign key keeps the schema of the table it references, as in [Foreign keys](#foreign-keys) |
 | `CREATE INDEX CONCURRENTLY` | Remove `CONCURRENTLY`. SchemaBot chooses how to build each index |
-| Row security on a table that declares a foreign key | Remove either the foreign key or the row security statements. SchemaBot doesn't manage row security on such a table yet |
 | `ALTER TABLE`, other than a row security setting | Declare the column or constraint in the table's `CREATE TABLE`, and remove the `ALTER TABLE`. `ENABLE`, `DISABLE`, `FORCE` and `NO FORCE ROW LEVEL SECURITY` stay, as in [Row-level security](#row-level-security) |
 | `DROP INDEX` | Remove the index's `CREATE INDEX` from the file, and remove the `DROP INDEX` |
 | A data change, such as `INSERT` | Remove it, and load the data outside SchemaBot |
@@ -819,8 +818,8 @@ The plan compares the file with the live type of that name:
 | Declares a type the schema does not have | One `CREATE TYPE ... AS ENUM` with the file's labels in order |
 | Lists every label the type has | No change |
 | Lists a label the type does not have | One `ALTER TYPE ... ADD VALUE` per label, placed `BEFORE` the next live label when the file lists it ahead of one |
-| Leaves out a live label, or reorders labels | Fails. PostgreSQL cannot drop or move a label. Keep the label in the file, or rename it with `ALTER TYPE ... RENAME VALUE` |
-| Declares a name that holds another kind of type | Fails. A plan never replaces a type |
+| Leaves out a live label, or reorders labels | Blocked, naming the file. The other files still plan. PostgreSQL cannot drop or move a label. Keep the label in the file, or rename it with `ALTER TYPE ... RENAME VALUE` |
+| Declares a name that holds another kind of type | Blocked, naming the file. The other files still plan. A plan never replaces a type |
 | Declares a type that another file in the namespace also declares | Fails |
 | Declares a new type under the name of a table another file declares | Fails, naming both files. A table's row type takes the table's name |
 | Declares a new type whose name a type in `public` or an extension schema already holds | Fails. The new type would change which type that name means in the namespace's table files. Rename the new type |
@@ -922,8 +921,8 @@ they would break the table. The plan comment names the fix:
 | Drops the index, key, or column the table's replica identity uses | Point `REPLICA IDENTITY` at another index outside SchemaBot. |
 | Drops with `CASCADE` | Drop each dependent object as its own change, and remove `CASCADE`. |
 | Retypes or drops a column that a view reads | Drop or redefine the view outside SchemaBot, then plan again. |
-| Drops a column that a policy or trigger reads | Change those objects so they no longer read the column, then plan the drop again: a policy in the schema file that declares it, which for a policy reading the column through a subquery is its own table's file, and a trigger outside SchemaBot. |
-| Retypes a column that a policy or trigger reads | A retype that rewrites nothing: outside SchemaBot, drop the objects, retype the column, and recreate them in one transaction. In the same transaction, set each recreated trigger back to the firing mode it had (disabled, replica or always) with `ALTER TABLE`, since a recreated trigger fires in the default mode. A retype that rewrites the table: add a column of the new type, have the application write to both and backfill it, change the objects to read it (a policy in its schema file, a trigger outside SchemaBot) and switch reads to it, then drop the old column once nothing uses it. Never drop a policy in one change and recreate it in a later one: in between, the table runs without it, and with no other permissive policy every row is denied. |
+| Drops a column that a policy or trigger reads | Change those objects so they no longer read the column, then plan the drop again: a policy in the schema file that declares it, which for a policy reading the column through a subquery is its own table's file; a policy its table's row security file leaves out in that file, which drops it otherwise; and a policy no schema file manages, or a trigger, outside SchemaBot. |
+| Retypes a column that a policy or trigger reads | A retype that rewrites nothing: outside SchemaBot, drop the objects, retype the column, and recreate them in one transaction. In the same transaction, set each recreated trigger back to the firing mode it had (disabled, replica or always) with `ALTER TABLE`, since a recreated trigger fires in the default mode. A retype that rewrites the table: add a column of the new type, have the application write to both and backfill it, change the objects to read it (a policy in its table's schema file, and a policy no schema file manages or a trigger outside SchemaBot) and switch reads to it, then drop the old column once nothing uses it. Never drop a policy in one change and recreate it in a later one: in between, the table runs without it, and with no other permissive policy every row is denied. |
 | Retypes or drops a column that a rule on the table reads | Outside SchemaBot, drop the rule, change the column, and recreate the rule in one transaction, then set it back to the firing mode it had with `ALTER TABLE`. For a drop, recreate the rule without the column. |
 | Retypes a column that a generated column reads | Outside SchemaBot, drop the generated column, retype the column, and add the generated column back in one transaction. If a policy or trigger reads the column too, drop and recreate it in the same transaction. The transaction blocks reads and writes until it commits. Adding a stored generated column back rewrites the table, which SchemaBot does not run, so dropping it in a change of its own loses it; adding a virtual one back changes only the catalog. |
 | Drops a column that a generated column reads | If the generated column goes too, remove it from the file and apply that first. To keep it, make the change outside SchemaBot. |
@@ -1302,7 +1301,6 @@ Which tables depends on the case:
 | Sits on a partition | The referenced table, with a reason that names the partition's key | A partition has no file of its own. Declare the key on the partitioned parent |
 | Sits on a table with no file of its own, such as one an extension owns | The referenced table | The key would be lost from the baseline |
 | References its own table through a standalone unique index | The referencing table | The file would declare the key before the index exists. Make the index an immediate `UNIQUE` constraint to pull it. A deferrable one does not count |
-| Sits on a table with row-level security | The referencing table | A file cannot declare row-level security and a foreign key together yet |
 
 Remove the foreign key, or drop the table through a reviewed process, then
 pull again.
@@ -1537,9 +1535,11 @@ its inserts are refused. With none for `UPDATE` or `DELETE`, those succeed
 without changing any row. A new table holds no rows yet, so its create
 carries no such reason.
 
-SchemaBot does not manage RLS yet on some tables: one that has a foreign key
-or that a foreign key references, an unlogged table, and a few other
-shapes. The plan is refused with each such table and its
+SchemaBot does not manage RLS yet on some tables: one that another table's
+foreign key references, one whose own foreign key references its columns
+through a standalone unique index, an unlogged table, and a few other
+shapes. A table with RLS can declare its own foreign keys to other tables in
+its file. The plan is refused with each such table and its
 reason named, every such table in the schema at once, and the keys when a
 foreign key on an existing table is the reason. To plan the table's
 other changes, remove the RLS statements from its file. If the table already
@@ -1889,7 +1889,8 @@ bounds, and invalid indexes are described in their own words instead.
   consent like any policy change. A policy changed by hand after the plan is
   reverted too, and the rollback plan lists it.
 - A namespace cannot be rolled back when one of its managed tables has RLS
-  and a foreign key. A schema file cannot declare both on one table yet.
+  and another table's foreign key references it. A schema file cannot
+  declare RLS on a referenced table yet.
 - The originals carry foreign keys. Rolling back a plan that added a foreign
   key plans its `DROP CONSTRAINT`, which runs after you approve it with
   `--allow-unsafe`.

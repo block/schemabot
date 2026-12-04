@@ -22,7 +22,11 @@ import (
 // same table produces several rows carrying that table's name, so rows are
 // counted by progressUnit rather than assumed to be distinct tables.
 type TableProgressData struct {
-	TaskID          string
+	TaskID string
+	// ContinuesStep marks a row after the first of a step that runs several
+	// statements as one transaction. It shares the first row's state, and
+	// the step's progress and lock waits render only on that first row.
+	ContinuesStep   bool
 	Namespace       string
 	TableName       string
 	DDL             string
@@ -94,21 +98,40 @@ func tableKey(namespace, table string) string {
 }
 
 // progressUnit names what one row counts as in the comment's totals. Every row
-// is one DDL statement, so the totals say "table" only while each row is a
-// distinct (namespace, table) — the shape of any plan that emits one statement
-// per table, whatever the engine. Once a table contributes several rows, the
-// totals say "statement", so a count never claims more tables than the plan
-// touches. Both nouns hold in the first case; only "statement" holds in the
-// second, so the choice never overstates.
+// is one DDL statement, so the totals say "table" only while each row changes
+// a table and is a distinct (namespace, table) — the shape of any plan that
+// emits one statement per table, whatever the engine. Once a table contributes
+// several rows, or a row changes a type, view or index, the totals say
+// "statement", so a count never claims more tables than the plan touches. Both
+// nouns hold in the first case; only "statement" holds in the second, so the
+// choice never overstates.
 func progressUnit(tables []TableProgressData) string {
 	distinct := make(map[string]struct{}, len(tables))
 	for _, t := range tables {
+		if !changesTable(t) {
+			return "statement"
+		}
 		distinct[tableKey(t.Namespace, t.TableName)] = struct{}{}
 	}
 	if len(distinct) == len(tables) {
 		return "table"
 	}
 	return "statement"
+}
+
+// changesTable reports whether a row's statement changes a table. A row with
+// no recorded action predates the action column and is read as a table, as it
+// always was.
+func changesTable(t TableProgressData) bool {
+	if t.ChangeType == "" {
+		return true
+	}
+	switch ddl.OpToStatementType(t.ChangeType) {
+	case ddl.StatementCreateTable, ddl.StatementAlterTable, ddl.StatementDropTable,
+		ddl.StatementRenameTable, ddl.StatementTruncateTable:
+		return true
+	}
+	return false
 }
 
 // countReadyForCutover returns how many rows are parked at the cutover
@@ -973,7 +996,11 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 				renderResumingTable(sb, dialect, table, budget)
 				continue
 			}
-			renderTableProgress(sb, dialect, table, data.State, data.Attempt, data.ErrorMessage, data.BuildWork, budget)
+			work := data.BuildWork
+			if table.ContinuesStep {
+				work = apitypes.BuildWork{}
+			}
+			renderTableProgress(sb, dialect, table, data.State, data.Attempt, data.ErrorMessage, work, budget)
 		}
 	}
 }
@@ -2109,7 +2136,7 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		if t.TableName == "" {
 			continue
 		}
-		data.Tables = append(data.Tables, TableProgressData{
+		row := TableProgressData{
 			TableName:       t.TableName,
 			DDL:             t.DDL,
 			Status:          state.NormalizeState(t.Status),
@@ -2130,10 +2157,55 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 			Shards:              shardProgressFromResponse(t.Shards),
 			PlannedShards:       int(t.PlannedShards),
 			Started:             t.StartedAt != "",
-		})
+		}
+		rows, err := RowsPerStatement(resp.DatabaseType, t.TableName, row)
+		if err != nil {
+			slog.Warn("progress comment renders a table as one row: its DDL could not be read as one row per statement",
+				"apply_id", resp.ApplyID, "table", t.TableName, "error", err)
+			rows = []TableProgressData{row}
+		}
+		data.Tables = append(data.Tables, rows...)
 	}
 
 	return data
+}
+
+// RowsPerStatement expands one step's row into one row per statement when
+// the step is a set of new objects run as one transaction, as
+// presentation.StepStatements reads it, and returns the row alone otherwise,
+// or when the row carries shards. table is the step's own table. Every row
+// carries the step's state, since the statements commit or roll back
+// together. The step's progress, error and shards stay on the row for its own
+// table, which the apply's error names, and the other rows are marked as
+// continuing the step, so they render once. The CLI splits its rows from the
+// same reading.
+func RowsPerStatement(databaseType, table string, row TableProgressData) ([]TableProgressData, error) {
+	if len(row.Shards) > 0 {
+		return []TableProgressData{row}, nil
+	}
+	stmts, err := presentation.StepStatements(databaseType, table, row.DDL)
+	if err != nil {
+		return nil, err
+	}
+	if stmts == nil {
+		return []TableProgressData{row}, nil
+	}
+	rows := make([]TableProgressData, 0, len(stmts))
+	for _, stmt := range stmts {
+		r := row
+		if !stmt.CarriesStep {
+			r = TableProgressData{
+				Namespace:     row.Namespace,
+				Status:        row.Status,
+				IsInstant:     row.IsInstant,
+				Started:       row.Started,
+				ContinuesStep: true,
+			}
+		}
+		r.TableName, r.DDL, r.ChangeType = stmt.Object, stmt.DDL, stmt.ChangeType
+		rows = append(rows, r)
+	}
+	return rows, nil
 }
 
 // shardProgressFromResponse is a table's per-shard progress as the progress

@@ -90,8 +90,12 @@ type ProgressOperation struct {
 
 // TableProgress represents progress for a single table schema change.
 type TableProgress struct {
-	TableName  string
-	Deployment string
+	// ContinuesStep marks a row after the one for the step's own table, in a
+	// step that runs several statements as one transaction. It shares that
+	// row's state and shows no progress of its own.
+	ContinuesStep bool
+	TableName     string
+	Deployment    string
 	// Target is the address within Deployment this table's copy ran against. One
 	// deployment can address several targets, each copying the same table
 	// separately, so a section scoped to a deployment alone would merge them.
@@ -351,10 +355,53 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			tp.ETASeconds = presentation.ShardedTableETA(copies)
 		}
 		tp.BuildWork = tableBuildWork(data.BuildWork, workByOperation, len(result.Operations), tbl)
-		data.Tables = append(data.Tables, tp)
+		data.Tables = append(data.Tables, rowsPerStatement(result, tbl.TableName, tp)...)
 	}
 
 	return data
+}
+
+// rowsPerStatement expands one step's row into one row per statement when
+// the step is a set of new objects run as one transaction, the same reading
+// the PR comment splits its rows from (webhook templates.RowsPerStatement).
+// Every row carries the step's state, since the statements commit or roll
+// back together. The step's progress and build work stay on the row for its
+// own table, and the other rows continue the step and show only its state.
+// Any other step, and a step whose DDL cannot be read that way, keeps its
+// single row.
+func rowsPerStatement(result *apitypes.ProgressResponse, table string, tp TableProgress) []TableProgress {
+	if len(tp.Shards) > 0 {
+		return []TableProgress{tp}
+	}
+	stmts, err := presentation.StepStatements(result.DatabaseType, table, tp.DDL)
+	if err != nil {
+		slog.Warn("progress output shows a table as one row: its DDL could not be read as one row per statement",
+			"apply_id", result.ApplyID, "table", table, "error", err)
+		return []TableProgress{tp}
+	}
+	if stmts == nil {
+		return []TableProgress{tp}
+	}
+	rows := make([]TableProgress, 0, len(stmts))
+	for _, stmt := range stmts {
+		r := tp
+		if !stmt.CarriesStep {
+			r = TableProgress{
+				Deployment:    tp.Deployment,
+				Target:        tp.Target,
+				Namespace:     tp.Namespace,
+				Dialect:       tp.Dialect,
+				Status:        tp.Status,
+				IsInstant:     tp.IsInstant,
+				ApplyFailed:   tp.ApplyFailed,
+				Started:       tp.Started,
+				ContinuesStep: true,
+			}
+		}
+		r.TableName, r.DDL, r.ChangeType = ui.TerminalSafeLine(stmt.Object), stmt.DDL, ui.TerminalSafeLine(stmt.ChangeType)
+		rows = append(rows, r)
+	}
+	return rows
 }
 
 // tableBuildWork is the work in flight on the operation that runs tbl. The

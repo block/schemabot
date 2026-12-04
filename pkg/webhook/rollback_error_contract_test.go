@@ -822,6 +822,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 	t.Run("guardrail rejection at post-lock revalidation is terminal", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := recordComments(t, mux)
+		serveRollbackGatePullRequest(mux, "open", false)
 		lockStore := &rollbackTestLockStore{}
 		st := &rollbackTestStorage{
 			applies: &rollbackTestApplyStore{apply: completedSourceApply()},
@@ -838,7 +839,35 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released after the rejection")
 		body := requireComment(t, comments, "revalidation rejection comment")
 		assert.Contains(t, body, "Rollback Not Allowed")
-		assert.Contains(t, body, "no completed schema change task found")
+		assert.Contains(t, body, "No completed schema change task found")
+		assert.Contains(t, body, "To undo apply apply-123, revert the change in the schema files of this PR", "the refusal names the next step for this open PR")
+		assert.NotContains(t, body, "if it merged", "the comment names only the open PR's way to undo the apply")
+	})
+
+	// When the PR's state cannot be read for the remedy, the rejection keeps
+	// the server's wording, which names the way to undo the apply for every
+	// PR state. The lock is released before that read.
+	t.Run("guardrail rejection keeps every remedy when the PR state is unreadable", func(t *testing.T) {
+		client, mux := setupGitHubServer(t)
+		comments := recordComments(t, mux)
+		lockStore := &rollbackTestLockStore{}
+		servePullRequestAfterGate(t, mux, func() bool { return lockStore.releaseCalls > 0 }, func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		st := &rollbackTestStorage{
+			applies: &rollbackTestApplyStore{apply: completedSourceApply()},
+			plans:   &rollbackTestPlanStore{plan: capturedSourcePlan()},
+			tasks:   &rollbackShrinkingTaskStore{tasks: []*storage.Task{latestCompletedSourceTask()}},
+			locks:   lockStore,
+		}
+		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+		retry, err := h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", rollbackCommand())
+
+		require.NoError(t, err)
+		assert.False(t, retry)
+		body := requireComment(t, comments, "revalidation rejection comment")
+		assert.Contains(t, body, "To undo apply apply-123, apply schema files without its change: revert it in its open PR, or in a new PR if it merged")
 	})
 
 	// A failed release does not turn a deterministic rejection into a

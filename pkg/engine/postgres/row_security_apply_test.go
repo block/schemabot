@@ -218,5 +218,25 @@ func TestRowSecurityShapePhrases(t *testing.T) {
 	refusal, ok := unsupportedRowSecurityShape("public", schemadiff.Model{Table: "cards"},
 		fmt.Errorf("%w: %w", executor.ErrRowSecurityRefused, schemadiff.ErrUnrenderableForeignKey))
 	require.True(t, ok)
-	assert.Equal(t, `SchemaBot does not manage row security on table "cards" yet, because it is in a foreign key relationship; remove the row security statements from its schema file, then plan again`, refusal.Error())
+	assert.Equal(t, `SchemaBot does not manage row security on table "cards" yet, because a foreign key references it; remove the row security statements from its schema file, then plan again`, refusal.Error())
+}
+
+// A row security refusal over foreign keys names only the keys that keep row
+// security off the table: another table's key into it and a self-reference
+// through a standalone unique index. The table's own key to another table is
+// declared in its file, so removing it would not clear the refusal and it is
+// not named.
+func TestRowSecurityForeignKeyRefusalNamesOnlyBlockingKeys(t *testing.T) {
+	live := schemadiff.Model{
+		Table: "documents",
+		Constraints: []schemadiff.Constraint{
+			{Name: "documents_account_fk", ForeignKey: true},
+			{Name: "documents_parent_fk", ForeignKey: true, SelfReferencesStandaloneIndex: true},
+		},
+		IncomingForeignKeys: []schemadiff.IncomingForeignKey{{Schema: "public", Table: "comments", Constraint: "comments_doc_fk"}},
+	}
+	refusal, ok := unsupportedRowSecurityShape("public", live,
+		fmt.Errorf("%w: %w", executor.ErrRowSecurityRefused, schemadiff.ErrUnrenderableForeignKey))
+	require.True(t, ok)
+	assert.Equal(t, `SchemaBot does not manage row security on table "documents" yet, because a foreign key references it ("documents.documents_parent_fk", "comments.comments_doc_fk"); remove the row security statements from its schema file, then plan again`, refusal.Error())
 }

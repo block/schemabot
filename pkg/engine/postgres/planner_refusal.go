@@ -108,12 +108,12 @@ var dependentRefusalReasons = []planner.Reason{
 // Dependent object names come from the catalog, so every part of the
 // reason is collapsed to one line and its reserved separators neutralized,
 // as for every other reason built from a database identifier.
-func operationRefusalReason(decisions []planner.Decision, table string) (reason string, unknown *unrecognizedPlannerVocabulary, ok bool) {
+func operationRefusalReason(decisions []planner.Decision, table string, policies *declaredPolicies) (reason string, unknown *unrecognizedPlannerVocabulary, ok bool) {
 	clauses, unknownReason := plannerRefusalClauseList(decisions)
 	if unknownReason != "" {
 		return "", &unrecognizedPlannerVocabulary{kind: "refusal_reason", value: string(unknownReason)}, false
 	}
-	causes, unknown := dependentObjectCauses(decisions)
+	causes, unknown := dependentObjectCauses(decisions, policies)
 	if unknown != nil {
 		return "", unknown, false
 	}

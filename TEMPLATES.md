@@ -652,7 +652,7 @@ ALTER TABLE app.users ADD COLUMN email text;
 
 ⚠️ No rollback for namespace `app`: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request.
 
-- `orders`: foreign keys are not supported in desired row security
+- `audit_log`: unlogged tables cannot be rendered as a desired schema
 
 
 ---
@@ -9436,6 +9436,19 @@ The lock on `orders` could not be checked. If this PR still holds it, release it
 - the label `'happy'` on `app.mood`: PostgreSQL can't remove an enum label
 
 Nothing else to roll back: every table the apply changed already matches its state before the apply.
+</details>
+
+<details>
+<summary><a name="rollback-refused-not-the-latest-apply"></a><strong>Rollback Refused: Not The Latest Apply</strong></summary>
+
+
+## Rollback Not Allowed
+
+**Apply**: `apply_8c2f4e1a`
+**Database**: `testapp`
+**Environment**: `staging`
+
+Apply apply_8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). To undo apply apply_8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
 </details>
 
 <details>

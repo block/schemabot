@@ -145,8 +145,8 @@ func PreviewCommentPlanRollbackBlockers() string {
 		RollbackBlockers: []RollbackBlockersData{{
 			Namespace: "app",
 			Tables: []RollbackBlockerData{{
-				Table:  "orders",
-				Reason: "foreign keys are not supported in desired row security",
+				Table:  "audit_log",
+				Reason: "unlogged tables cannot be rendered as a desired schema",
 			}},
 		}},
 	})
@@ -4348,6 +4348,19 @@ func PreviewCommentRollbackNothingElse() string {
 			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'happy'", Label: "'happy'"},
 		},
 		PlanID: "plan_5d9e3b7c",
+	})
+}
+
+// PreviewCommentRollbackNotLatestApply renders the reply to a rollback of an
+// apply a later schema change superseded, on the merged PR the apply came
+// from: the refusal names the later apply and the way to undo this one.
+func PreviewCommentRollbackNotLatestApply() string {
+	return RenderRollbackRejected(RollbackRejectedData{
+		ApplyID:     "apply_8c2f4e1a",
+		Database:    "testapp",
+		Environment: "staging",
+		Reason: "apply apply_8c2f4e1a can't be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). " +
+			RollbackUndoRemedy("apply_8c2f4e1a", PRStateMerged),
 	})
 }
 

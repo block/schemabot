@@ -189,7 +189,7 @@ func TestExecutionVerdict(t *testing.T) {
 				mode:         tt.wantMode,
 				reason:       tt.wantReason,
 				unrecognized: tt.wantUnrecognized,
-			}, executionVerdict(version, "", tt.statement, "public", "users"))
+			}, executionVerdict(version, "", tt.statement, "public", "users", nil))
 		})
 	}
 }
@@ -229,7 +229,7 @@ func TestPublishedWithoutKeyNamesThePublications(t *testing.T) {
 				Disposition:  router.DispositionRefuse,
 				Cause:        executor.CreateShapePublishedWithoutKey,
 				Publications: tc.publications,
-			}, "public", "users"))
+			}, "public", "users", nil))
 	}
 }
 
@@ -252,7 +252,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Disposition: router.DispositionRefuse,
 					Cause:       cause,
-				}, "public", "users"))
+				}, "public", "users", nil))
 		})
 	}
 }
@@ -267,7 +267,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 		Cause:       executor.CreateShapeCause("unknown"),
-	}, "public", "users"))
+	}, "public", "users", nil))
 }
 
 // A refusal with no cause comes from outside the create path; the generic
@@ -278,7 +278,7 @@ func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 		reason: `statement for table "users" is refused: it cannot be executed safely as written`,
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
-	}, "public", "users"))
+	}, "public", "users", nil))
 }
 
 // TestExecutionVerdictRunsPartitionedIndexBuild pins that the planner's
@@ -291,7 +291,7 @@ func TestExecutionVerdictRunsPartitionedIndexBuild(t *testing.T) {
 		Backend:     router.BackendNative,
 		Execution:   planner.ExecutionPartitionedIndexBuild,
 		ExecSQL:     []string{"CREATE INDEX events_created_at_idx ON public.events (created_at)"},
-	}, "public", "events"))
+	}, "public", "events", nil))
 }
 
 // TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses pins that a
@@ -309,14 +309,14 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
 		reason: `statement for table "events": the index on "events" names a TABLESPACE, which the partitions' indexes would not use; remove the TABLESPACE clause from the schema file, then re-plan against the current schema`,
-	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events"))
+	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events", nil))
 
 	statement.ExecSQL = []string{"CREATE INDEX a_idx ON public.events (a)", "CREATE INDEX b_idx ON public.events (b)"}
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
 		reason:       `statement for table "events" has an unrecognized planner verdict`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: "2"},
-	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events"))
+	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events", nil))
 }
 
 // The drop of a changed partitioned index's old definition, which the plan
@@ -331,10 +331,10 @@ func TestExecutionVerdictRunsOnlyAReplacedPartitionedIndexDrop(t *testing.T) {
 		Drops:       &schemadiff.DroppedObject{Kind: schemadiff.DroppedIndex, Name: "events_id_day_uq", Definition: "CREATE UNIQUE INDEX events_id_day_uq ON ONLY public.events USING btree (id, day)"},
 	}
 	assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: blockingIndexDropReason("events")},
-		executionVerdict(pgplan.FormatVersion, "", drop, "public", "events"))
+		executionVerdict(pgplan.FormatVersion, "", drop, "public", "events", nil))
 
 	drop.Replacement = &schemadiff.IndexReplacement{Index: "events_id_day_uq_new", Def: "CREATE UNIQUE INDEX events_id_day_uq_new ON ONLY public.events USING btree (id, day) INCLUDE (kind)"}
-	assert.Equal(t, stepVerdict{}, executionVerdict(pgplan.FormatVersion, "", drop, "public", "events"))
+	assert.Equal(t, stepVerdict{}, executionVerdict(pgplan.FormatVersion, "", drop, "public", "events", nil))
 }
 
 // Every execution contract the planner can attach either runs or is blocked
@@ -411,7 +411,7 @@ func TestRewriteRequiredReasonCoversEveryGuidance(t *testing.T) {
 				executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 					Disposition: router.DispositionRewriteRequired,
 					Guidance:    guidance,
-				}, "public", "users"))
+				}, "public", "users", nil))
 		})
 	}
 }
@@ -427,7 +427,7 @@ func TestExecutionVerdictUnknownGuidance(t *testing.T) {
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRewriteRequired,
 		Guidance:    suggest.Guidance("unknown"),
-	}, "public", "users"))
+	}, "public", "users", nil))
 }
 
 // A refused foreign-key drop carries the planner's cause, and each cause gets
@@ -463,7 +463,7 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 					Reason:       verdict.ReasonDeclarativeForeignKey,
 					RefusalCause: tt.cause,
 					Drops:        tt.drops,
-				}, "public", "users"))
+				}, "public", "users", nil))
 		})
 	}
 }
@@ -494,7 +494,7 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 				Kind:        schemadiff.ChangeSetGeneratedExpression,
 				Disposition: router.DispositionRefuse,
 				Reason:      verdict.ReasonUnsupportedStatement,
-			}, "public", "events"))
+			}, "public", "events", nil))
 		})
 	}
 }
@@ -544,7 +544,7 @@ func TestTableChangesMapsDestructiveSafety(t *testing.T) {
 		},
 	}
 
-	changes, _, _, err := tableChanges(report, parser)
+	changes, _, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 2)
 	assert.True(t, changes[0].IsUnsafe)
@@ -571,7 +571,7 @@ func TestTableChangesRendersOrderedExecutionSteps(t *testing.T) {
 		},
 	}}
 
-	changes, tiers, _, err := tableChanges(report, parser)
+	changes, tiers, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 2)
 	assert.Equal(t, "ALTER TABLE public.users ADD COLUMN email text", changes[0].DDL)
@@ -599,7 +599,7 @@ func TestTableChangesCollapsesGreenfieldCreateSet(t *testing.T) {
 		{SQL: "CREATE INDEX widgets_id_idx ON public.widgets (id)", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionExecute, ExecSQL: []string{"CREATE INDEX CONCURRENTLY widgets_id_idx ON public.widgets (id)"}},
 	}
 
-	changes, tiers, _, err := tableChanges(report, parser)
+	changes, tiers, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 1)
 	assert.Equal(t, "CREATE TABLE public.widgets (id bigint PRIMARY KEY, name text);\nCREATE UNIQUE INDEX widgets_name_key ON public.widgets (name);\nCREATE INDEX widgets_id_idx ON public.widgets (id)", changes[0].DDL)
@@ -623,7 +623,7 @@ func TestTableChangesKeepsGreenfieldVerdictsPerStatement(t *testing.T) {
 		{SQL: "CREATE INDEX widgets_id_idx ON public.widgets (id)", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionExecute, ExecSQL: []string{"CREATE INDEX CONCURRENTLY widgets_id_idx ON public.widgets (id)"}},
 	}
 
-	changes, tiers, _, err := tableChanges(report, parser)
+	changes, tiers, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 3)
 	blockAbsentTableDependents(changes, tiers, report.Table)
@@ -697,7 +697,7 @@ func TestTableChangesMixedVerdictsFailClosedPerStatement(t *testing.T) {
 			Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable},
 	}
 
-	changes, _, _, err := tableChanges(report, parser)
+	changes, _, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 2)
 	assert.Empty(t, changes[0].ExecutionMode)
@@ -728,7 +728,7 @@ func TestTableChangesReportsUnrecognizedPlannerVocabularyOncePerStatement(t *tes
 			}},
 	}
 
-	changes, _, unrecognized, err := tableChanges(report, parser)
+	changes, _, unrecognized, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 4)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
@@ -748,7 +748,7 @@ func TestTableChangesRejectsUnparseablePlanSQL(t *testing.T) {
 	report.Table = "users"
 	report.Statements = []pgplan.Statement{{SQL: "not ddl", Disposition: router.DispositionRefuse}}
 
-	_, _, _, err = tableChanges(report, parser)
+	_, _, _, err = tableChanges(report, parser, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `classify planned statement for table "users"`)
 }
@@ -867,7 +867,7 @@ func TestTableChangesDerivesTiersForBlockedSteps(t *testing.T) {
 		{SQL: "REINDEX INDEX CONCURRENTLY public.users_legacy_idx", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionUnavailable},
 	}
 
-	changes, tiers, _, err := tableChanges(report, parser)
+	changes, tiers, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 3)
 	for _, change := range changes {
@@ -895,7 +895,7 @@ func TestTableChangesCarriesGuidancePerStatement(t *testing.T) {
 		{SQL: "ALTER TABLE public.users RENAME COLUMN name TO full_name", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionRewriteRequired, Guidance: suggest.GuidanceExpandContractColumn},
 	}
 
-	changes, _, unrecognized, err := tableChanges(report, parser)
+	changes, _, unrecognized, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 2)
 	assert.Empty(t, unrecognized)
@@ -922,7 +922,7 @@ func TestBlockMissingPrivilegesNamesGrantOnPlannerBlockedPlan(t *testing.T) {
 		{SQL: "ALTER TABLE public.users ADD CONSTRAINT users_email_key UNIQUE (email)", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionRewriteRequired},
 		{SQL: "REINDEX INDEX CONCURRENTLY public.users_legacy_idx", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionUnavailable},
 	}
-	changes, tiers, _, err := tableChanges(report, parser)
+	changes, tiers, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	plannerReasons := []string{changes[0].ModeReason, changes[1].ModeReason, changes[2].ModeReason}
 
@@ -992,7 +992,7 @@ func plannerBlockedGreenfieldPlan(t *testing.T, indexExecutable bool) (pgplan.Re
 		{SQL: "CREATE TABLE public.widgets PARTITION OF public.gadgets FOR VALUES IN (1)", Route: planner.RouteNative, Backend: router.BackendNative, Disposition: router.DispositionRefuse, Cause: executor.CreateShapePartitionOf},
 		index,
 	}
-	changes, tiers, _, err := tableChanges(report, parser)
+	changes, tiers, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Equal(t, []preflight.Tier{preflight.TierCreateTable, preflight.TierIndexBuild}, tiers)
 	return report, changes, tiers
@@ -1385,7 +1385,7 @@ func TestTableChangesRendersAnIndexDropAsUnsafe(t *testing.T) {
 		Drops:       &dropped,
 	}}
 
-	changes, tiers, _, err := tableChanges(report, parser)
+	changes, tiers, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 1)
 	assert.Empty(t, changes[0].ExecutionMode, changes[0].ModeReason)
@@ -1448,7 +1448,7 @@ func TestTableChangesRendersAnIndexReplacement(t *testing.T) {
 		}),
 	}
 
-	changes, tiers, unrecognized, err := tableChanges(report, parser)
+	changes, tiers, unrecognized, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	assert.Empty(t, unrecognized)
 	require.Len(t, changes, 3)
@@ -1568,7 +1568,7 @@ func TestTableChangesNeutralizesCauseSeparatorInTableName(t *testing.T) {
 			Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable},
 	}
 
-	changes, _, _, err := tableChanges(report, parser)
+	changes, _, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 1)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
@@ -2222,7 +2222,7 @@ func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) 
 		DependentViewDropOrder:     order,
 		DependentMaterializedViews: order[38:],
 	}
-	got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders")
+	got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders", nil)
 	require.Nil(t, got.unrecognized)
 	causes := presentation.InlineBlockedCauses(got.reason)
 	require.Len(t, causes, 1)
@@ -2258,7 +2258,7 @@ func TestExecutionVerdictClampsOnlyTheDropOrder(t *testing.T) {
 		}
 	}
 	verdictSteps := func(d planner.Decision) []string {
-		got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders")
+		got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders", nil)
 		require.Nil(t, got.unrecognized)
 		causes := presentation.InlineBlockedCauses(got.reason)
 		require.Len(t, causes, 1)
@@ -2287,6 +2287,133 @@ func TestExecutionVerdictClampsOnlyTheDropOrder(t *testing.T) {
 		assert.Contains(t, move, ` Drop each view only after every view that reads it. The order is too long to show in full, so list which views read which before you drop or recreate anything. It begins: "reporting"."order_rollup_by_region_00", then `)
 		assert.Equal(t, "Move the application's reads to the new column.", steps[3])
 	})
+}
+
+// filePolicies declares the policies the refusal tests put in the way, as
+// row security files would, and gives accounts a row security file that
+// declares none of its policies. A policy on orders named tenant_only is not
+// among them, and orders has no row security file.
+var filePolicies = &declaredPolicies{
+	policies: map[string]bool{
+		`"owner_only" ON "public"."orders"`:    true,
+		`"tenant_only" ON "public"."invoices"`: true,
+	},
+	tables: map[string]bool{`"public"."accounts"`: true},
+}
+
+// A policy in the way that no schema file manages was created outside
+// SchemaBot, so the refusal says to change it there rather than in a schema
+// file. A declared policy beside it keeps the advice to change its file. A
+// policy on a table whose row security file leaves it out is changed in that
+// file, since the file owns the table's whole policy set and the plan drops
+// the policy otherwise. With views in the way too, the advice reads the same.
+func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
+	refused := func(d planner.Decision) pgplan.Statement {
+		return pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}
+	}
+	cases := []struct {
+		name     string
+		decision planner.Decision
+		want     []string
+	}{
+		{
+			name: "a dropped column an undeclared policy reads",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"tenant_only" ON "public"."orders"`}},
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policy "tenant_only" ON "public"."orders" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+			},
+		},
+		{
+			name: "a dropped column a declared and an undeclared policy read",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"tenant_only" ON "public"."orders"`}},
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column, then plan again`,
+			},
+		},
+		{
+			name: "a type change that rewrites the table under an undeclared policy and a trigger",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentPolicies: []string{`"tenant_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}},
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that row security policy "tenant_only" ON "public"."orders" and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the policy and the trigger outside SchemaBot to read the new column.`,
+				`  3. Move the application's reads to the new column.`,
+				`  4. Drop the old column once nothing uses it.`,
+			},
+		},
+		{
+			name: "a type change that rewrites the table under a declared and an undeclared policy",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"tenant_only" ON "public"."orders"`}},
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot to read the new column.`,
+				`  3. Move the application's reads to the new column.`,
+				`  4. Drop the old column once nothing uses it.`,
+			},
+		},
+		{
+			name: "a dropped column a policy reads that its table's row security file leaves out",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"eu_only" ON "public"."accounts"`}},
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."accounts" reads; first change the policy in its table's schema file so it no longer reads the column, then plan again`,
+			},
+		},
+		{
+			name: "a dropped column a declared, a left-out and an undeclared policy read",
+			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"eu_only" ON "public"."accounts"`, `"tenant_only" ON "public"."orders"`}},
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."accounts", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it, the policy "eu_only" ON "public"."accounts" in its table's schema file, and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column, then plan again`,
+			},
+		},
+		{
+			name: "views, an undeclared policy and a trigger over a retype that rewrites the table",
+			decision: planner.Decision{
+				Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentViews:    []string{`"public"."totals"`},
+				DependentPolicies: []string{`"tenant_only" ON "public"."orders"`},
+				DependentTriggers: []string{`"audit" ON "public"."orders"`},
+			},
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."totals", row security policy "tenant_only" ON "public"."orders", and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the policy and the trigger outside SchemaBot to read the new column.`,
+				`  3. Outside SchemaBot, in one transaction, drop the view and recreate it reading the new column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  4. Move the application's reads to the new column.`,
+				`  5. Drop the old column once nothing uses it.`,
+			},
+		},
+		{
+			name: "views and a declared and an undeclared policy over a retype that rewrites the table",
+			decision: planner.Decision{
+				Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
+				DependentViews:    []string{`"public"."totals"`},
+				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"tenant_only" ON "public"."orders"`},
+			},
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."totals" and row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot to read the new column.`,
+				`  3. Outside SchemaBot, in one transaction, drop the view and recreate it reading the new column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  4. Move the application's reads to the new column.`,
+				`  5. Drop the old column once nothing uses it.`,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "public", "orders", filePolicies)
+			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
+			assert.Equal(t, tc.want, strings.Split(readableReason(got.reason), "\n"))
+			assert.Nil(t, got.unrecognized)
+		})
+	}
 }
 
 // A column change PostgreSQL refuses because other objects read the column
@@ -2506,7 +2633,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
 			want: []string{
-				`statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it, the trigger outside SchemaBot, and the rule outside SchemaBot so they no longer read the column, then plan again`,
+				`statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it and the trigger and the rule outside SchemaBot so they no longer read the column, then plan again`,
 			},
 		},
 		{
@@ -2620,7 +2747,7 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "public", "orders")
+			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "public", "orders", filePolicies)
 			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
 			assert.Equal(t, tc.want, strings.Split(readableReason(got.reason), "\n"))
 			assert.Nil(t, got.unrecognized)
@@ -2645,7 +2772,7 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 				mode:         engine.ExecutionModeBlocked,
 				reason:       `statement for table "orders" is refused: it cannot be executed safely as written`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
-			}, executionVerdict(pgplan.FormatVersion, "", st, "public", "orders"))
+			}, executionVerdict(pgplan.FormatVersion, "", st, "public", "orders", nil))
 		})
 	}
 }
@@ -2693,7 +2820,7 @@ func TestTableChangesLabelsProvenCatalogOnlySteps(t *testing.T) {
 		},
 	}
 
-	changes, _, _, err := tableChanges(report, parser)
+	changes, _, _, err := tableChanges(report, parser, nil)
 	require.NoError(t, err)
 	require.Len(t, changes, 5)
 	assert.True(t, changes[3].CatalogOnly, "the NOT VALID step of a safer sequence is catalog-only")

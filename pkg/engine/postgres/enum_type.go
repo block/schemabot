@@ -29,9 +29,9 @@ import (
 // live label the file no longer lists stays on the type, since PostgreSQL
 // cannot drop one, and the plan warns for it. A file the live type cannot
 // converge onto (a name that holds another kind of type, a replaced or
-// reordered label) fails the plan with the
-// planner's refusal, since PostgreSQL cannot drop or move an enum label and
-// no plan could reach the file. Every label the type lacks is one ALTER TYPE
+// reordered label) returns the planner's refusal, since PostgreSQL cannot
+// drop or move an enum label and no plan could reach the file. The caller
+// blocks the type with that file problem and plans the other files. Every label the type lacks is one ALTER TYPE
 // ... ADD VALUE change, executable when the connected role may alter the
 // type. A step the role cannot run is blocked with the grant it needs.
 //
@@ -142,7 +142,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			return nil, err
 		}
 		mode, reason := "", ""
-		verdict := executionVerdict(report.FormatVersion, "", statement, report.Schema, report.Type)
+		verdict := executionVerdict(report.FormatVersion, "", statement, report.Schema, report.Type, nil)
 		if verdict.mode != "" {
 			// The table mapping words its reasons for a table, so the
 			// blocked step gets a sentence of its own that names the type,

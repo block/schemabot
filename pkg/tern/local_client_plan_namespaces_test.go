@@ -475,7 +475,7 @@ func TestNamespacesFromEngineChangesKeepsRollbackBlockers(t *testing.T) {
 		}},
 		RollbackBlockers: []engine.RollbackBlocker{{
 			Table:  "documents",
-			Reason: "foreign keys are not supported in desired row security",
+			Reason: "unlogged tables cannot be rendered as a desired schema",
 		}},
 	}}, nil)
 
@@ -483,6 +483,6 @@ func TestNamespacesFromEngineChangesKeepsRollbackBlockers(t *testing.T) {
 	assert.False(t, namespaces["app"].OriginalFilesCaptured)
 	assert.Equal(t, []storage.RollbackBlocker{{
 		Table:  "documents",
-		Reason: "foreign keys are not supported in desired row security",
+		Reason: "unlogged tables cannot be rendered as a desired schema",
 	}}, namespaces["app"].RollbackBlockers)
 }

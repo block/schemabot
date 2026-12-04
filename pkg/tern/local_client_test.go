@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	spirittable "github.com/block/spirit/pkg/table"
+
 	ps "github.com/planetscale/planetscale-go/planetscale"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,6 +31,15 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
+
+// A namespace read uses the connection limit its caller sends, and with none
+// sent gets one connection per table read it overlaps.
+func TestPullConnectionLimit(t *testing.T) {
+	assert.Equal(t, spirittable.SchemaLoadConcurrency, pullConnectionLimit(&ternv1.PullSchemaRequest{}))
+	assert.Equal(t, spirittable.SchemaLoadConcurrency, pullConnectionLimit(nil))
+	assert.Equal(t, 2, pullConnectionLimit(&ternv1.PullSchemaRequest{MaxConnections: 2}))
+	assert.Equal(t, 1, pullConnectionLimit(&ternv1.PullSchemaRequest{MaxConnections: 1}))
+}
 
 func TestPulledSchemaFileContentValidatesDDL(t *testing.T) {
 	content, err := pulledSchemaFileContent("orders", "users", "CREATE TABLE `users` (`id` bigint NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")

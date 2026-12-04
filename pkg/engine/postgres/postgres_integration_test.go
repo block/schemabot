@@ -3295,11 +3295,11 @@ func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
 	})
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again`, refused.Error())
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again`, refused.Error())
 }
 
 // Two files that turn on row security for tables the row security path
-// cannot manage, one in a foreign key relationship and one unlogged, are
+// cannot manage, one a foreign key references and one unlogged, are
 // refused together with a partitioned table the target lacks: the refusal
 // names every table, so the author fixes every file before planning again,
 // and the new table's refusal is a plan refusal rather than an error the
@@ -3333,7 +3333,7 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 	})
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again
 SchemaBot does not manage row security on table "labels" yet, because it is a partitioned table; remove the row security statements from its schema file, then plan again
 SchemaBot does not manage row security on table "words" yet, because it is unlogged; remove the row security statements from its schema file, then plan again`, refused.Error())
 }
@@ -3367,7 +3367,7 @@ func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T)
 	})
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); make the row security statements in its schema file match the table's current settings and policies, then plan again`, refused.Error())
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); make the row security statements in its schema file match the table's current settings and policies, then plan again`, refused.Error())
 }
 
 // A file that turns on row security with no policy, or drops a table's only
