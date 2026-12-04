@@ -32,12 +32,12 @@ func TestRenderPlanComment_LabelsCatalogOnlyChanges(t *testing.T) {
 	})
 
 	assert.Contains(t, out, "```sql\n"+
-		"ALTER TABLE public.orders ALTER COLUMN note SET DEFAULT '';\n"+
-		"ALTER TABLE public.orders ALTER COLUMN status DROP DEFAULT;\n"+
+		"ALTER TABLE public.orders\n    ALTER COLUMN note SET DEFAULT '';\n"+
+		"ALTER TABLE public.orders\n    ALTER COLUMN status DROP DEFAULT;\n"+
 		"```\n\n"+glyph.Info+" Changes the catalog only; no table rewrite.\n")
 	assert.Contains(t, out, "```sql\n"+
-		"ALTER TABLE public.items ALTER COLUMN note TYPE varchar(20);\n"+
-		"ALTER TABLE public.items ALTER COLUMN note SET DEFAULT '';\n"+
+		"ALTER TABLE public.items\n    ALTER COLUMN note TYPE varchar(20);\n"+
+		"ALTER TABLE public.items\n    ALTER COLUMN note SET DEFAULT '';\n"+
 		"```\n")
 	assert.Equal(t, 2, strings.Count(out, "```sql"), "one block per table's change")
 	assert.Equal(t, 1, strings.Count(out, "Changes the catalog only"), out)
@@ -45,17 +45,17 @@ func TestRenderPlanComment_LabelsCatalogOnlyChanges(t *testing.T) {
 
 // A NOT NULL PostgreSQL adds in four steps renders as one block holding every
 // step in the order the apply runs them, with the one line beneath saying
-// what the change does to the table. The long first step wraps beneath the
-// table name so the block's copy button does not cover it.
+// what the change does to the table. Each step's clause sits beneath its
+// table name.
 func TestRenderPlanComment_ShowsAMultiStepChangeAsOneBlock(t *testing.T) {
 	out := PreviewCommentPlanSetNotNull()
 	assert.Equal(t, 1, strings.Count(out, "```sql"), out)
 	assert.Contains(t, out, "```sql\n"+
 		"ALTER TABLE app.orders\n"+
 		"    ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;\n"+
-		"ALTER TABLE app.orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check;\n"+
-		"ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;\n"+
-		"ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;\n"+
+		"ALTER TABLE app.orders\n    VALIDATE CONSTRAINT orders_coupon_code_not_null_check;\n"+
+		"ALTER TABLE app.orders\n    ALTER COLUMN coupon_code SET NOT NULL;\n"+
+		"ALTER TABLE app.orders\n    DROP CONSTRAINT orders_coupon_code_not_null_check;\n"+
 		"```\n\n"+glyph.Info+" Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.\n")
 	assert.NotContains(t, out, "Changes the catalog only")
 }
@@ -82,16 +82,15 @@ func TestRenderPlanComment_GroupsAnIndexSwapByItsPlannedTable(t *testing.T) {
 
 	assert.Equal(t, 2, strings.Count(out, "```sql"), out)
 	assert.Contains(t, out, "```sql\n"+
-		"CREATE UNIQUE INDEX CONCURRENTLY orders_email_key_new ON public.orders USING btree (lower(email));\n"+
+		"CREATE UNIQUE INDEX CONCURRENTLY orders_email_key_new\n    ON public.orders USING btree (lower(email));\n"+
 		"DROP INDEX CONCURRENTLY public.orders_email_key;\n"+
 		"ALTER INDEX public.orders_email_key_new RENAME TO orders_email_key;\n"+
 		"```\n", out)
 }
 
-// A step of a PostgreSQL apply keeps a row of its own with its status, and a
-// long one-clause ALTER TABLE in that row wraps beneath its table name as it
-// does in the plan comment, so the block's copy button does not cover it.
-func TestRenderApplyStatusComment_WrapsALongStepBeneathItsTable(t *testing.T) {
+// A step of a PostgreSQL apply keeps a row of its own with its status, and its
+// clause sits beneath its table name as it does in the plan comment.
+func TestRenderApplyStatusComment_LaysOutAStepBeneathItsTable(t *testing.T) {
 	out := RenderApplyStatusComment(ApplyStatusCommentData{
 		ApplyID:  "apply-wrap",
 		Database: "shop",

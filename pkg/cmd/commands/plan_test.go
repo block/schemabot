@@ -750,7 +750,7 @@ func TestWriteSQLChangesLabelsCatalogOnly(t *testing.T) {
 		templates.WriteSQLChanges(changes, schema.DialectPostgres)
 	}))
 
-	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only; no table rewrite.\n")
+	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders\n           ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only; no table rewrite.\n")
 	assert.Equal(t, 1, strings.Count(output, "Changes the catalog only"), output)
 }
 
@@ -1047,8 +1047,13 @@ func TestPlanOutputPreservesTargetDialect(t *testing.T) {
 			table := &apitypes.TableChangeResponse{TableName: "OrderHistory", ChangeType: "alter", DDL: first}
 			result := &apitypes.PlanResponse{Database: "shop", DatabaseType: databaseType, Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{table, {TableName: "OrderHistory", ChangeType: "alter", DDL: second}}}}}
 			output := captureOutput(t, func() { writePlanBody(result, false) })
-			assert.Contains(t, stripANSI(output), first)
-			assert.Contains(t, stripANSI(output), second)
+			shownFirst, shownSecond := first, second
+			if databaseType == "postgres" {
+				shownFirst = `ALTER TABLE "OrderHistory"` + "\n           " + `ADD COLUMN "DeliveryNote" text DEFAULT 'Leave at reception, ring bell';`
+				shownSecond = `ALTER TABLE "OrderHistory"` + "\n           " + `ADD COLUMN "Archived" boolean DEFAULT false;`
+			}
+			assert.Contains(t, stripANSI(output), shownFirst)
+			assert.Contains(t, stripANSI(output), shownSecond)
 			assert.Equal(t, first, table.DDL)
 		})
 	}
@@ -1218,7 +1223,7 @@ func TestWriteSQLChangesPrintsNotes(t *testing.T) {
 		templates.WriteSQLChanges(changes, schema.DialectPostgres)
 	}))
 
-	assert.Contains(t, output, "     ~ events\n       CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);\n       "+glyph.Info+" Rebuilds invalid index `public.events_name_key`:\n"+
+	assert.Contains(t, output, "     ~ events\n       CREATE UNIQUE INDEX CONCURRENTLY events_name_key\n           ON public.events USING btree (name);\n       "+glyph.Info+" Rebuilds invalid index `public.events_name_key`:\n"+
 		"          - Once no build is running on it, the apply drops the invalid copy and builds it again.\n")
 }
 

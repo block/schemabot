@@ -1191,7 +1191,7 @@ func rollbackDemo() Demo {
 		panic("declined rollback performed a write")
 	}
 	preview, _, found := strings.Cut(declined, "\nRollback cancelled.")
-	if !found || !strings.Contains(ansi.Strip(preview), "ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);") || !strings.Contains(preview, t.ANSIBlue+"ALTER") {
+	if !found || !strings.Contains(ansi.Strip(preview), "ALTER TABLE `orders`\n        ADD INDEX `idx_status`(`status`);") || !strings.Contains(preview, t.ANSIBlue+"ALTER") {
 		panic("rollback preview missing")
 	}
 	fixtureMu.Lock()

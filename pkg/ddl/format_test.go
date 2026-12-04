@@ -257,7 +257,7 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:     "single ADD INDEX canonicalized",
 			input:    "ALTER TABLE `orders` ADD INDEX `idx_user` (`user_id`)",
-			expected: "ALTER TABLE `orders` ADD INDEX `idx_user`(`user_id`);",
+			expected: "ALTER TABLE `orders`\n    ADD INDEX `idx_user`(`user_id`);",
 		},
 		{
 			name:  "multiple ADD INDEX formatted",
@@ -306,9 +306,9 @@ func TestFormatDDL(t *testing.T) {
 				"    AUTO_INCREMENT = 10;",
 		},
 		{
-			name:     "CREATE TABLE single column unchanged",
+			name:     "CREATE TABLE single column on its own line",
 			input:    "CREATE TABLE `users` (`id` INT PRIMARY KEY)",
-			expected: "CREATE TABLE `users` (`id` int PRIMARY KEY);",
+			expected: "CREATE TABLE `users` (\n    `id` int PRIMARY KEY\n);",
 		},
 		{
 			name:  "CREATE TABLE multiple columns formatted",
@@ -380,7 +380,7 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:     "input with semicolon not doubled",
 			input:    "ALTER TABLE `t` ADD INDEX `idx`(`col`);",
-			expected: "ALTER TABLE `t` ADD INDEX `idx`(`col`);",
+			expected: "ALTER TABLE `t`\n    ADD INDEX `idx`(`col`);",
 		},
 		{
 			name: "CREATE TABLE with options and PARTITION BY LIST",
@@ -409,18 +409,18 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:  "single column CREATE TABLE with PARTITION BY",
 			input: "CREATE TABLE `t3` (`id` BIGINT NOT NULL) ENGINE=InnoDB PARTITION BY HASH (`id`) PARTITIONS 4",
-			expected: "CREATE TABLE `t3` (`id` bigint NOT NULL) ENGINE InnoDB\n" +
+			expected: "CREATE TABLE `t3` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB\n" +
 				"  PARTITION BY HASH (`id`) PARTITIONS 4;",
 		},
 		{
 			name:     "COMMENT containing PARTITION BY is not split",
 			input:    "CREATE TABLE `t4` (`id` BIGINT NOT NULL) ENGINE=InnoDB COMMENT='do not PARTITION BY hand'",
-			expected: "CREATE TABLE `t4` (`id` bigint NOT NULL) ENGINE InnoDB,\n  COMMENT 'do not PARTITION BY hand';",
+			expected: "CREATE TABLE `t4` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB,\n  COMMENT 'do not PARTITION BY hand';",
 		},
 		{
 			name:  "COMMENT with doubled quote and PARTITION BY before the clause",
 			input: "CREATE TABLE `t4` (`id` BIGINT NOT NULL) ENGINE=InnoDB COMMENT='don''t PARTITION BY hand' PARTITION BY HASH (`id`) PARTITIONS 2",
-			expected: "CREATE TABLE `t4` (`id` bigint NOT NULL) ENGINE InnoDB,\n" +
+			expected: "CREATE TABLE `t4` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB,\n" +
 				"  COMMENT 'don''t PARTITION BY hand'\n" +
 				"  PARTITION BY HASH (`id`) PARTITIONS 2;",
 		},
@@ -443,7 +443,7 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:     "table COMMENT with doubled quote and a type word",
 			input:    "CREATE TABLE `t` (`id` BIGINT NOT NULL) ENGINE=InnoDB COMMENT='it''s a VARCHAR(255) thing'",
-			expected: "CREATE TABLE `t` (`id` bigint NOT NULL) ENGINE InnoDB,\n  COMMENT 'it''s a VARCHAR(255) thing';",
+			expected: "CREATE TABLE `t` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB,\n  COMMENT 'it''s a VARCHAR(255) thing';",
 		},
 		{
 			name:  "ALTER clauses with type words in identifier and literal",
@@ -455,7 +455,7 @@ func TestFormatDDL(t *testing.T) {
 		{
 			name:  "non-ASCII COMMENT before PARTITION BY",
 			input: "CREATE TABLE `t5` (`id` BIGINT NOT NULL) ENGINE=InnoDB COMMENT='ılık ıslak' PARTITION BY HASH (`id`) PARTITIONS 2",
-			expected: "CREATE TABLE `t5` (`id` bigint NOT NULL) ENGINE InnoDB,\n" +
+			expected: "CREATE TABLE `t5` (\n    `id` bigint NOT NULL\n) ENGINE InnoDB,\n" +
 				"  COMMENT 'ılık ıslak'\n" +
 				"  PARTITION BY HASH (`id`) PARTITIONS 2;",
 		},
@@ -884,7 +884,7 @@ func TestFormatDDLForDialect(t *testing.T) {
 	t.Run("postgres dialect renders its own canonical form", func(t *testing.T) {
 		got := FormatDDLForDialect(schema.DialectPostgres,
 			"alter   table users\n  add column session_id uuid")
-		assert.Equal(t, "ALTER TABLE users ADD COLUMN session_id uuid;", got)
+		assert.Equal(t, "ALTER TABLE users\n    ADD COLUMN session_id uuid;", got)
 	})
 
 	t.Run("postgres types are never mangled under the MySQL grammar", func(t *testing.T) {
@@ -951,7 +951,7 @@ func TestFormatDDLForDialect(t *testing.T) {
 	t.Run("postgres DROP COLUMN keeps the explicit COLUMN keyword", func(t *testing.T) {
 		got := FormatDDLForDialect(schema.DialectPostgres,
 			"ALTER TABLE public.users DROP COLUMN legacy")
-		assert.Equal(t, "ALTER TABLE public.users DROP COLUMN legacy;", got)
+		assert.Equal(t, "ALTER TABLE public.users\n    DROP COLUMN legacy;", got)
 	})
 
 	t.Run("statement the dialect parser rejects renders as-is", func(t *testing.T) {
@@ -982,12 +982,15 @@ func TestDisplayFormattingPreservesSQL(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			expected := tc.raw + ";"
-			if tc.dialect == schema.DialectPostgres {
+			switch tc.name {
+			case "mysql quoted names and literal":
+				expected = "ALTER TABLE `INT`\n    ADD COLUMN `TEXT` varchar(64) DEFAULT 'KEEP INT, DEFAULT NULL';"
+			case "postgres literal comma":
 				expected = "ALTER TABLE \"OrderHistory\"\n    ADD COLUMN \"Label\" text DEFAULT 'Keep INT, Case',\n    ADD COLUMN payload jsonb;"
 			}
 			assert.Equal(t, expected, FormatDDLForDialect(tc.dialect, " \n"+tc.raw+" \n"))
 			if tc.dialect == schema.DialectMySQL {
-				assert.Equal(t, tc.raw+";", FormatDDL(tc.raw))
+				assert.Equal(t, expected, FormatDDL(tc.raw))
 			}
 		})
 	}
@@ -1013,14 +1016,15 @@ func TestFormatDDLForDialectWrapsLongValueLists(t *testing.T) {
 		expected string
 	}{
 		{
-			name:    "single-clause ALTER wraps under the statement",
+			name:    "single-clause ALTER wraps under its clause",
 			dialect: schema.DialectMySQL,
 			input:   "ALTER TABLE `orders` MODIFY COLUMN `status` enum(" + values(12) + ") NOT NULL",
-			expected: "ALTER TABLE `orders` MODIFY COLUMN `status` enum(\n" +
-				"    'STATUS_00_VALUE', 'STATUS_01_VALUE', 'STATUS_02_VALUE', 'STATUS_03_VALUE', 'STATUS_04_VALUE',\n" +
-				"    'STATUS_05_VALUE', 'STATUS_06_VALUE', 'STATUS_07_VALUE', 'STATUS_08_VALUE', 'STATUS_09_VALUE',\n" +
-				"    'STATUS_10_VALUE', 'STATUS_11_VALUE'\n" +
-				") NOT NULL;",
+			expected: "ALTER TABLE `orders`\n" +
+				"    MODIFY COLUMN `status` enum(\n" +
+				"        'STATUS_00_VALUE', 'STATUS_01_VALUE', 'STATUS_02_VALUE', 'STATUS_03_VALUE',\n" +
+				"        'STATUS_04_VALUE', 'STATUS_05_VALUE', 'STATUS_06_VALUE', 'STATUS_07_VALUE',\n" +
+				"        'STATUS_08_VALUE', 'STATUS_09_VALUE', 'STATUS_10_VALUE', 'STATUS_11_VALUE'\n" +
+				"    ) NOT NULL;",
 		},
 		{
 			name:    "multi-clause ALTER wraps under its clause",
@@ -1050,16 +1054,17 @@ func TestFormatDDLForDialectWrapsLongValueLists(t *testing.T) {
 			name:    "values holding commas and quotes stay whole",
 			dialect: schema.DialectMySQL,
 			input:   "ALTER TABLE `orders` MODIFY COLUMN `status` enum('a,b','it''s'," + values(5) + ") NOT NULL",
-			expected: "ALTER TABLE `orders` MODIFY COLUMN `status` enum(\n" +
-				"    'a,b', 'it''s', 'STATUS_00_VALUE', 'STATUS_01_VALUE', 'STATUS_02_VALUE', 'STATUS_03_VALUE',\n" +
-				"    'STATUS_04_VALUE'\n" +
-				") NOT NULL;",
+			expected: "ALTER TABLE `orders`\n" +
+				"    MODIFY COLUMN `status` enum(\n" +
+				"        'a,b', 'it''s', 'STATUS_00_VALUE', 'STATUS_01_VALUE', 'STATUS_02_VALUE', 'STATUS_03_VALUE',\n" +
+				"        'STATUS_04_VALUE'\n" +
+				"    ) NOT NULL;",
 		},
 		{
 			name:     "short list on a long line stays inline",
 			dialect:  schema.DialectMySQL,
 			input:    "ALTER TABLE `orders` MODIFY COLUMN `status` enum('A','B') NOT NULL COMMENT '" + strings.Repeat("x", 100) + "'",
-			expected: "ALTER TABLE `orders` MODIFY COLUMN `status` enum('A','B') NOT NULL COMMENT '" + strings.Repeat("x", 100) + "';",
+			expected: "ALTER TABLE `orders`\n    MODIFY COLUMN `status` enum('A','B') NOT NULL COMMENT '" + strings.Repeat("x", 100) + "';",
 		},
 		{
 			name:    "postgres enum type",
@@ -1092,10 +1097,11 @@ func TestFormatDDLForDialectWrapsLongValueLists(t *testing.T) {
 			name:    "postgres ATTACH PARTITION bound",
 			dialect: schema.DialectPostgres,
 			input:   "ALTER TABLE orders ATTACH PARTITION orders_pending FOR VALUES IN (" + values(6) + ")",
-			expected: "ALTER TABLE orders ATTACH PARTITION orders_pending FOR VALUES IN (\n" +
-				"    'STATUS_00_VALUE', 'STATUS_01_VALUE', 'STATUS_02_VALUE', 'STATUS_03_VALUE', 'STATUS_04_VALUE',\n" +
-				"    'STATUS_05_VALUE'\n" +
-				");",
+			expected: "ALTER TABLE orders\n" +
+				"    ATTACH PARTITION orders_pending FOR VALUES IN (\n" +
+				"        'STATUS_00_VALUE', 'STATUS_01_VALUE', 'STATUS_02_VALUE', 'STATUS_03_VALUE',\n" +
+				"        'STATUS_04_VALUE', 'STATUS_05_VALUE'\n" +
+				"    );",
 		},
 		{
 			name:     "postgres short partition bound stays on the statement line",
@@ -1153,7 +1159,7 @@ func TestFormatDDLForDialectKeepsUnwrappedFormWhenWrappingChangesSQL(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			parser, err := ParserForDialect(tc.dialect)
 			require.NoError(t, err)
-			unwrapped, equivalent := formatDDLForDialect(tc.dialect, parser, tc.input, false)
+			unwrapped, equivalent := formatDDLForDialect(tc.dialect, parser, tc.input, layoutDisplay)
 			require.True(t, equivalent)
 			wrapped := wrapLongValueLists(unwrapped, valueListPatternFor(tc.dialect))
 			require.NotEqual(t, unwrapped, wrapped, "the scanner must misread the literal for this case to exercise the guard")
@@ -1165,12 +1171,12 @@ func TestFormatDDLForDialectKeepsUnwrappedFormWhenWrappingChangesSQL(t *testing.
 }
 
 // SET is a column type only in the MySQL family. A long PostgreSQL SET (...)
-// storage-parameter list is not a value list and stays on its line.
+// storage-parameter list is not a value list and stays on its clause's line.
 func TestFormatDDLForDialectLeavesPostgresSetParametersInline(t *testing.T) {
 	input := "ALTER TABLE orders SET (fillfactor = 70, autovacuum_vacuum_scale_factor = 0.01, autovacuum_analyze_scale_factor = 0.005, toast_tuple_target = 4096)"
-	formatted := FormatDDLForDialect(schema.DialectPostgres, input)
-	assert.NotContains(t, formatted, "\n", "storage parameters must not wrap")
-	assert.Contains(t, formatted, "toast_tuple_target")
+	assert.Equal(t,
+		"ALTER TABLE orders\n    SET (fillfactor=70, autovacuum_vacuum_scale_factor=0.01, autovacuum_analyze_scale_factor=0.005, toast_tuple_target=4096);",
+		FormatDDLForDialect(schema.DialectPostgres, input))
 }
 
 // A displayed partition definition list puts each definition on an indented
@@ -1302,42 +1308,48 @@ func TestFormatDDLWrapsPartitionDefinitions(t *testing.T) {
 				"PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'), " +
 				"PARTITION `p20290301` VALUES LESS THAN ('2029-03-01'), " +
 				"PARTITION `future` VALUES LESS THAN (MAXVALUE))",
-			expected: "ALTER TABLE `events` REORGANIZE PARTITION `future` INTO (\n" +
-				"    PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'),\n" +
-				"    PARTITION `p20290301` VALUES LESS THAN ('2029-03-01'),\n" +
-				"    PARTITION `future` VALUES LESS THAN (MAXVALUE)\n" +
-				");",
+			expected: "ALTER TABLE `events`\n" +
+				"    REORGANIZE PARTITION `future` INTO (\n" +
+				"        PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'),\n" +
+				"        PARTITION `p20290301` VALUES LESS THAN ('2029-03-01'),\n" +
+				"        PARTITION `future` VALUES LESS THAN (MAXVALUE)\n" +
+				"    );",
 		},
 		{
 			name:  "REORGANIZE several partitions into one too long for its line",
 			input: "ALTER TABLE `events` REORGANIZE PARTITION `p20221231`,`p20230401` INTO (PARTITION `p20230401` VALUES LESS THAN ('2023-04-01'))",
-			expected: "ALTER TABLE `events` REORGANIZE PARTITION `p20221231`,`p20230401` INTO (\n" +
-				"    PARTITION `p20230401` VALUES LESS THAN ('2023-04-01')\n" +
-				");",
+			expected: "ALTER TABLE `events`\n" +
+				"    REORGANIZE PARTITION `p20221231`,`p20230401` INTO (\n" +
+				"        PARTITION `p20230401` VALUES LESS THAN ('2023-04-01')\n" +
+				"    );",
 		},
 		{
 			name: "ADD PARTITION",
 			input: "ALTER TABLE `events` ADD PARTITION (" +
 				"PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'), PARTITION `p20290301` VALUES LESS THAN ('2029-03-01'))",
-			expected: "ALTER TABLE `events` ADD PARTITION (\n" +
-				"    PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'),\n" +
-				"    PARTITION `p20290301` VALUES LESS THAN ('2029-03-01')\n" +
-				");",
+			expected: "ALTER TABLE `events`\n" +
+				"    ADD PARTITION (\n" +
+				"        PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'),\n" +
+				"        PARTITION `p20290301` VALUES LESS THAN ('2029-03-01')\n" +
+				"    );",
 		},
 		{
-			name:     "ADD PARTITION of one short definition stays inline",
-			input:    "ALTER TABLE `events` ADD PARTITION (PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'))",
-			expected: "ALTER TABLE `events` ADD PARTITION (PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'));",
+			name:  "ADD PARTITION of one short definition stays inline",
+			input: "ALTER TABLE `events` ADD PARTITION (PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'))",
+			expected: "ALTER TABLE `events`\n" +
+				"    ADD PARTITION (PARTITION `p20290201` VALUES LESS THAN ('2029-02-01'));",
 		},
 		{
-			name:     "COALESCE PARTITION",
-			input:    "ALTER TABLE `sessions` COALESCE PARTITION 2",
-			expected: "ALTER TABLE `sessions` COALESCE PARTITION 2;",
+			name:  "COALESCE PARTITION",
+			input: "ALTER TABLE `sessions` COALESCE PARTITION 2",
+			expected: "ALTER TABLE `sessions`\n" +
+				"    COALESCE PARTITION 2;",
 		},
 		{
-			name:     "ADD PARTITION by count",
-			input:    "ALTER TABLE `sessions` ADD PARTITION PARTITIONS 4",
-			expected: "ALTER TABLE `sessions` ADD PARTITION PARTITIONS 4;",
+			name:  "ADD PARTITION by count",
+			input: "ALTER TABLE `sessions` ADD PARTITION PARTITIONS 4",
+			expected: "ALTER TABLE `sessions`\n" +
+				"    ADD PARTITION PARTITIONS 4;",
 		},
 		{
 			name: "PARTITION BY trailing an ADD COLUMN",
@@ -1470,12 +1482,14 @@ func TestFormatDDLWrapsLongListPartitionValues(t *testing.T) {
 		{
 			name:  "ADD PARTITION of one long LIST definition",
 			input: "ALTER TABLE `stores` ADD PARTITION (PARTITION p_north VALUES IN (" + codes(50, 30) + "))",
-			expected: "ALTER TABLE `stores` ADD PARTITION (\n" +
-				"    PARTITION `p_north` VALUES IN (\n" +
-				"        1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064,\n" +
-				"        1065, 1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079\n" +
-				"    )\n" +
-				");",
+			expected: "ALTER TABLE `stores`\n" +
+				"    ADD PARTITION (\n" +
+				"        PARTITION `p_north` VALUES IN (\n" +
+				"            1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063,\n" +
+				"            1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073, 1074, 1075, 1076, 1077,\n" +
+				"            1078, 1079\n" +
+				"        )\n" +
+				"    );",
 		},
 	}
 	for _, tc := range tests {
@@ -1564,18 +1578,57 @@ func TestKeepEquivalentWrapDiscardsWrapOfUnparseableStatement(t *testing.T) {
 	}
 }
 
-// A one-clause ALTER TABLE too long for its line puts the clause beneath the
-// table name, so a code block's copy button never covers it; a short one, and
-// one whose table name follows ONLY, stay as they are.
-func TestWrapLongAlterClause(t *testing.T) {
-	long := "ALTER TABLE app.reval_uq ADD CONSTRAINT reval_uq_v_not_null_check CHECK (v IS NOT NULL) NOT VALID;"
-	assert.Equal(t, "ALTER TABLE app.reval_uq\n    ADD CONSTRAINT reval_uq_v_not_null_check CHECK (v IS NOT NULL) NOT VALID;",
-		WrapLongAlterClause(schema.DialectPostgres, long, 80))
-	short := "ALTER TABLE app.reval_uq ALTER COLUMN v SET NOT NULL;"
-	assert.Equal(t, short, WrapLongAlterClause(schema.DialectPostgres, short, 80))
-	only := "ALTER TABLE ONLY app.reval_uq ADD CONSTRAINT reval_uq_v_not_null_check CHECK (v IS NOT NULL) NOT VALID;"
-	assert.Equal(t, only, WrapLongAlterClause(schema.DialectPostgres, only, 80))
-	mysql := "ALTER TABLE `orders` ADD COLUMN `coupon_code_for_the_holiday_campaign` varchar(255) NOT NULL DEFAULT '';"
-	assert.Equal(t, "ALTER TABLE `orders`\n    ADD COLUMN `coupon_code_for_the_holiday_campaign` varchar(255) NOT NULL DEFAULT '';",
-		WrapLongAlterClause(schema.DialectMySQL, mysql, 80))
+// Every statement of a kind takes the same shape on both engines, whatever
+// its length: an ALTER TABLE puts each clause beneath its table name, ONLY
+// and IF EXISTS included, a CREATE TABLE puts each column on a line of its
+// own, and a CREATE INDEX puts its table beneath the index name.
+func TestDisplayLayoutIsTheSameForEveryLength(t *testing.T) {
+	cases := []struct {
+		name    string
+		dialect schema.Dialect
+		in      string
+		want    string
+	}{
+		{"mysql one short clause", schema.DialectMySQL,
+			"ALTER TABLE `t` ADD COLUMN `x` int",
+			"ALTER TABLE `t`\n    ADD COLUMN `x` int;"},
+		{"mysql one long clause", schema.DialectMySQL,
+			"ALTER TABLE `orders` ADD COLUMN `coupon_code_for_the_holiday_campaign` varchar(255) NOT NULL DEFAULT ''",
+			"ALTER TABLE `orders`\n    ADD COLUMN `coupon_code_for_the_holiday_campaign` varchar(255) NOT NULL DEFAULT '';"},
+		{"mysql one-column table", schema.DialectMySQL,
+			"CREATE TABLE `t` (`id` bigint NOT NULL PRIMARY KEY)",
+			"CREATE TABLE `t` (\n    `id` bigint NOT NULL PRIMARY KEY\n);"},
+		{"postgres one short clause", schema.DialectPostgres,
+			"ALTER TABLE app.reval_uq ALTER COLUMN v SET NOT NULL",
+			"ALTER TABLE app.reval_uq\n    ALTER COLUMN v SET NOT NULL;"},
+		{"postgres only", schema.DialectPostgres,
+			"ALTER TABLE ONLY app.reval_uq ADD CONSTRAINT reval_uq_v_not_null_check CHECK (v IS NOT NULL) NOT VALID",
+			"ALTER TABLE ONLY app.reval_uq\n    ADD CONSTRAINT reval_uq_v_not_null_check CHECK (v IS NOT NULL) NOT VALID;"},
+		{"postgres if exists with a quoted name", schema.DialectPostgres,
+			`ALTER TABLE IF EXISTS "audit log" ADD COLUMN note text`,
+			"ALTER TABLE IF EXISTS \"audit log\"\n    ADD COLUMN note text;"},
+		{"postgres one-column table", schema.DialectPostgres,
+			"CREATE TABLE t (id bigint PRIMARY KEY)",
+			"CREATE TABLE t (\n    id bigint PRIMARY KEY\n);"},
+		{"postgres partial index", schema.DialectPostgres,
+			"CREATE INDEX CONCURRENTLY idx_orders_open ON public.orders USING btree (user_id, created_at) INCLUDE (total) WHERE deleted_at IS NULL",
+			"CREATE INDEX CONCURRENTLY idx_orders_open\n    ON public.orders USING btree (user_id, created_at)\n    INCLUDE (total)\n    WHERE deleted_at IS NULL;"},
+		{"postgres index named like a keyword", schema.DialectPostgres,
+			`CREATE UNIQUE INDEX "on where" ON t USING btree (a)`,
+			"CREATE UNIQUE INDEX \"on where\"\n    ON t USING btree (a);"},
+		{"postgres expression index", schema.DialectPostgres,
+			"CREATE UNIQUE INDEX orders_email_key ON public.orders (lower(email)) WHERE email IS NOT NULL",
+			"CREATE UNIQUE INDEX orders_email_key\n    ON public.orders USING btree (lower(email))\n    WHERE email IS NOT NULL;"},
+		{"postgres index on a partitioned parent only", schema.DialectPostgres,
+			"CREATE INDEX events_at_idx ON ONLY public.events (at)",
+			"CREATE INDEX events_at_idx\n    ON ONLY public.events USING btree (at);"},
+		{"postgres drop stays on one line", schema.DialectPostgres,
+			"DROP INDEX CONCURRENTLY idx_a",
+			"DROP INDEX CONCURRENTLY idx_a;"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, FormatDDLForDialect(tc.dialect, tc.in))
+		})
+	}
 }

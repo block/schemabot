@@ -45,7 +45,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -79,7 +80,8 @@ schemabot apply -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `products` ADD COLUMN `discount_cents` bigint DEFAULT NULL;
+ALTER TABLE `products`
+    ADD COLUMN `discount_cents` bigint DEFAULT NULL;
 ```
 
 📋 **Plan**: **1** table to alter
@@ -105,139 +107,173 @@ schemabot apply -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `accounts` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `accounts`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `addresses` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `addresses`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `api_keys` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `api_keys`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `audit_events` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `audit_events`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `carts` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `carts`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `categories` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `categories`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `coupons` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `coupons`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `customers` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `customers`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `disputes` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `disputes`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `feature_flags` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `feature_flags`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `fulfillments` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `fulfillments`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `inventory` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `inventory`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `invoices` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `invoices`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `ledger_entries` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `ledger_entries`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `line_items` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `line_items`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `locations` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `locations`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `notifications` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `notifications`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `order_events` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `order_events`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `payment_methods` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `payment_methods`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `payments` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `payments`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `payouts` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `payouts`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `prices` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `prices`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `products`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `refunds` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `refunds`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `reviews` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `reviews`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `sessions` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `sessions`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `settlements` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `settlements`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `shipments` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `shipments`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `subscriptions` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `subscriptions`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `tax_rates` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `tax_rates`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `transfers` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `transfers`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `users`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 ```sql
-ALTER TABLE `webhooks` ADD INDEX `idx_tenant_id`(`tenant_id`);
+ALTER TABLE `webhooks`
+    ADD INDEX `idx_tenant_id`(`tenant_id`);
 ```
 
 <details>
@@ -367,11 +403,12 @@ CREATE TABLE `ledger_entries` (
 ```
 
 ```sql
-ALTER TABLE `events` REORGANIZE PARTITION `future` INTO (
-    PARTITION `p202611` VALUES LESS THAN ('2026-12-01'),
-    PARTITION `p202612` VALUES LESS THAN ('2027-01-01'),
-    PARTITION `future` VALUES LESS THAN (MAXVALUE)
-);
+ALTER TABLE `events`
+    REORGANIZE PARTITION `future` INTO (
+        PARTITION `p202611` VALUES LESS THAN ('2026-12-01'),
+        PARTITION `p202612` VALUES LESS THAN ('2027-01-01'),
+        PARTITION `future` VALUES LESS THAN (MAXVALUE)
+    );
 ```
 
 ```sql
@@ -432,7 +469,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -488,7 +526,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -550,7 +589,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -580,7 +620,9 @@ schemabot apply -e staging
 
 #### Schema Name: `app`
 ```sql
-CREATE TABLE app.users (id bigint PRIMARY KEY);
+CREATE TABLE app.users (
+    id bigint PRIMARY KEY
+);
 ```
 
 📋 **Plan**: **1** table to create
@@ -645,7 +687,8 @@ schemabot apply -e staging
 
 #### Schema Name: `app`
 ```sql
-ALTER TABLE app.users ADD COLUMN email text;
+ALTER TABLE app.users
+    ADD COLUMN email text;
 ```
 
 📋 **Plan**: **1** table to alter
@@ -676,13 +719,15 @@ schemabot apply -e staging
 
 #### Schema Name: `app`
 ```sql
-ALTER TABLE app.orders ADD COLUMN note text;
+ALTER TABLE app.orders
+    ADD COLUMN note text;
 ```
 
 ℹ️ Changes the catalog only; no table rewrite.
 
 ```sql
-CREATE INDEX CONCURRENTLY events_note_idx ON app.events USING btree (note);
+CREATE INDEX CONCURRENTLY events_note_idx
+    ON app.events USING btree (note);
 ```
 
 ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
@@ -713,9 +758,12 @@ schemabot apply -e staging
 ```sql
 ALTER TABLE app.orders
     ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;
-ALTER TABLE app.orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check;
-ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;
-ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;
+ALTER TABLE app.orders
+    VALIDATE CONSTRAINT orders_coupon_code_not_null_check;
+ALTER TABLE app.orders
+    ALTER COLUMN coupon_code SET NOT NULL;
+ALTER TABLE app.orders
+    DROP CONSTRAINT orders_coupon_code_not_null_check;
 ```
 
 ℹ️ Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.
@@ -744,7 +792,8 @@ schemabot apply -e staging
 
 #### Schema Name: `app`
 ```sql
-CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events USING btree (name);
+CREATE UNIQUE INDEX CONCURRENTLY events_name_key
+    ON app.events USING btree (name);
 ```
 
 ℹ️ Rebuilds invalid index `app.events_name_key`:
@@ -876,11 +925,13 @@ DROP TABLE `_events_old`;
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` DROP INDEX `idx_legacy_status`;
+ALTER TABLE `orders`
+    DROP INDEX `idx_legacy_status`;
 ```
 
 ```sql
-ALTER TABLE `order_events` DROP INDEX `idx_events_archived`;
+ALTER TABLE `order_events`
+    DROP INDEX `idx_events_archived`;
 ```
 
 <details>
@@ -927,7 +978,8 @@ schemabot apply -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `customers` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `customers`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 💡 **Lint Warnings**: 1 advisory finding
@@ -960,7 +1012,8 @@ schemabot apply -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;
+ALTER TABLE `orders`
+    ADD COLUMN `gift_note` varchar(255) NULL;
 ```
 
 💡 **Lint Warnings**: 1 advisory finding
@@ -1030,31 +1083,38 @@ schemabot apply -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `users` RENAME COLUMN `email` TO `email_address`;
+ALTER TABLE `users`
+    RENAME COLUMN `email` TO `email_address`;
 ```
 
 ```sql
-ALTER TABLE `customers` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `customers`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `invoices` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `invoices`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `shipments` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `shipments`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `sessions` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `sessions`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `events` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `events`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ⚠️ **Issues**: 1 unsafe change detected
@@ -1125,7 +1185,8 @@ ALTER TABLE `users`
 ```sql
 ALTER TABLE `orders`
     ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`);
-ALTER TABLE `orders` ADD COLUMN `notes` text;
+ALTER TABLE `orders`
+    ADD COLUMN `notes` text;
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
@@ -1157,11 +1218,13 @@ schemabot plan -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE users ALTER COLUMN email TYPE citext;
+ALTER TABLE users
+    ALTER COLUMN email TYPE citext;
 ```
 
 ```sql
-ALTER TABLE orders ADD COLUMN notes text;
+ALTER TABLE orders
+    ADD COLUMN notes text;
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
@@ -1198,9 +1261,12 @@ schemabot plan -e staging
 
 #### Schema Name: `public`
 ```sql
-ALTER TABLE public.posts ADD COLUMN extra hstore;
-ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4();
-CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops);
+ALTER TABLE public.posts
+    ADD COLUMN extra hstore;
+ALTER TABLE public.posts
+    ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4();
+CREATE INDEX CONCURRENTLY posts_title_trgm
+    ON public.posts USING gin (title gin_trgm_ops);
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
@@ -1233,7 +1299,8 @@ schemabot plan -e staging
 
 #### Schema Name: `public`
 ```sql
-ALTER TABLE public.posts ADD COLUMN title text;
+ALTER TABLE public.posts
+    ADD COLUMN title text;
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
@@ -1273,7 +1340,8 @@ ALTER TABLE `users`
 ```
 
 ```sql
-ALTER TABLE `orders` ADD COLUMN `notes` text;
+ALTER TABLE `orders`
+    ADD COLUMN `notes` text;
 ```
 
 ⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit
@@ -1301,11 +1369,13 @@ If a transaction holds a table's metadata lock past a short wait, SchemaBot kill
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` DROP COLUMN `legacy_ref`;
+ALTER TABLE `orders`
+    DROP COLUMN `legacy_ref`;
 ```
 
 ```sql
-ALTER TABLE `refunds` ADD COLUMN `reason_code` varchar(32) NULL;
+ALTER TABLE `refunds`
+    ADD COLUMN `reason_code` varchar(32) NULL;
 ```
 
 ⚠️ **Issues**: 1 unsafe change detected
@@ -1369,11 +1439,13 @@ CREATE TABLE `ledger` (
 ```
 
 ```sql
-ALTER TABLE `transfer_events` DROP COLUMN `legacy_ref`;
+ALTER TABLE `transfer_events`
+    DROP COLUMN `legacy_ref`;
 ```
 
 ```sql
-ALTER TABLE `payouts` DROP INDEX `idx_payouts_status`;
+ALTER TABLE `payouts`
+    DROP INDEX `idx_payouts_status`;
 ```
 
 ```sql
@@ -1423,7 +1495,8 @@ DROP TABLE `refund_backfill`;
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` DROP COLUMN `notes`;
+ALTER TABLE `orders`
+    DROP COLUMN `notes`;
 ```
 
 ```sql
@@ -1461,7 +1534,8 @@ A plan diffs this PR's schema files against the live database, so a change anoth
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 ⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target
@@ -1494,7 +1568,8 @@ schemabot apply -e staging
 🔒 **Lock acquired by** `block/schemabot#42` at 2026-01-15 14:30:00 UTC
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 ℹ️ **This apply destroys work in progress**: 1 unfinished copy on the target
@@ -1522,7 +1597,8 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 🔒 **Lock acquired by** `block/schemabot#42` at 2026-01-15 14:30:00 UTC
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 ⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target
@@ -1560,7 +1636,8 @@ schemabot unlock
 🔒 **Lock acquired by** `block/schemabot#42` at 2026-01-15 14:30:00 UTC
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 ⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target
@@ -1596,11 +1673,13 @@ schemabot unlock
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 ```sql
-ALTER TABLE `products` ADD COLUMN `sku` varchar(64);
+ALTER TABLE `products`
+    ADD COLUMN `sku` varchar(64);
 ```
 
 ♻️ **Resuming work in progress**: 1 unfinished copy on the target will be continued
@@ -1631,11 +1710,13 @@ schemabot apply -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 ```sql
-ALTER TABLE `products` ADD COLUMN `sku` varchar(64);
+ALTER TABLE `products`
+    ADD COLUMN `sku` varchar(64);
 ```
 
 ♻️ **Work already in progress**: 1 unfinished copy still running on the target
@@ -1666,11 +1747,13 @@ schemabot apply -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE users ADD COLUMN order_ref text UNIQUE;
+ALTER TABLE users
+    ADD COLUMN order_ref text UNIQUE;
 ```
 
 ```sql
-ALTER TABLE orders ADD COLUMN notes text;
+ALTER TABLE orders
+    ADD COLUMN notes text;
 ```
 
 📋 **Plan**: **1** table to alter, **1** change refused
@@ -1721,7 +1804,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -1962,7 +2046,8 @@ CREATE TABLE `addresses` (
 ```
 
 ```sql
-ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
+ALTER TABLE `customers`
+    ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter, **2** vschema updates
@@ -2061,7 +2146,8 @@ ALTER TABLE users
 ```
 
 ```sql
-CREATE INDEX CONCURRENTLY idx_orders_placed_at ON orders USING btree (placed_at);
+CREATE INDEX CONCURRENTLY idx_orders_placed_at
+    ON orders USING btree (placed_at);
 ```
 
 📋 **Plan**: **1** table to create, **1** table to alter, **1** index to create
@@ -2155,7 +2241,8 @@ CREATE TABLE `addresses` (
 ```
 
 ```sql
-ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
+ALTER TABLE `customers`
+    ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter, **2** vschema updates
@@ -2181,11 +2268,13 @@ ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 
 #### Schema Name: `app_primary`
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 ```sql
-ALTER TABLE `sessions` ADD COLUMN `device` varchar(100) DEFAULT '';
+ALTER TABLE `sessions`
+    ADD COLUMN `device` varchar(100) DEFAULT '';
 ```
 
 #### Schema Name: `app_analytics`
@@ -2255,7 +2344,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 </details>
@@ -2324,7 +2414,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 </details>
@@ -2384,7 +2475,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 </details>
@@ -2491,7 +2583,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 </details>
@@ -2558,7 +2651,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -2618,7 +2712,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -2678,7 +2773,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes** (`eu` only; other targets not shown):
@@ -2734,7 +2830,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes** (one target only; targets could not be listed):
@@ -2790,7 +2887,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -2851,7 +2949,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -2918,7 +3017,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -2983,7 +3083,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3050,7 +3151,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -3092,11 +3194,13 @@ schemabot apply -e staging --override "<why it can't wait>"
 Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does: SchemaBot lets it through and records your reason.
 
 ```sql
-ALTER TABLE `orders` DROP COLUMN `legacy_ref`;
+ALTER TABLE `orders`
+    DROP COLUMN `legacy_ref`;
 ```
 
 ```sql
-ALTER TABLE `refunds` ADD COLUMN `reason_code` varchar(32) NULL;
+ALTER TABLE `refunds`
+    ADD COLUMN `reason_code` varchar(32) NULL;
 ```
 
 ⚠️ **Issues**: 1 unsafe change detected
@@ -3152,7 +3256,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to targets `us/testapp_1`, `us/testapp_2`
@@ -3203,7 +3308,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter · rolling out to targets `us/testapp_2`, `us/testapp_3`
@@ -3234,14 +3340,17 @@ schemabot apply -e production
 - `us/testapp_2`
 
 ```sql
-ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL;
+ALTER TABLE `users`
+    ADD COLUMN `email` varchar(255) NULL;
 ```
 
 ### Target `us/testapp_3`
 
 ```sql
-ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL;
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD COLUMN `email` varchar(255) NULL;
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 📋 **Plan**: **1** table to alter · rolling out to all 3 targets
@@ -3314,7 +3423,8 @@ CREATE TABLE `orders` (
 - `us/testapp_004`
 
 ```sql
-ALTER TABLE `orders` ADD COLUMN `notes` varchar(255) NULL;
+ALTER TABLE `orders`
+    ADD COLUMN `notes` varchar(255) NULL;
 ```
 
 💡 **Lint Warnings**: 4 advisory findings
@@ -3428,7 +3538,8 @@ CREATE TABLE `orders` (
 - `us/testapp_004`
 
 ```sql
-ALTER TABLE `orders` ADD COLUMN `notes` varchar(255) NULL;
+ALTER TABLE `orders`
+    ADD COLUMN `notes` varchar(255) NULL;
 ```
 
 💡 **Lint Warnings**: 4 advisory findings
@@ -3522,7 +3633,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 On target `us/testapp_3`:
@@ -3560,11 +3672,13 @@ schemabot unlock
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 📊 **Table sizes**:
@@ -3594,11 +3708,13 @@ schemabot apply -e production
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 📊 **Table sizes**:
@@ -3634,11 +3750,13 @@ schemabot apply -e production
 - `us/testapp_3` ❌ could not plan — diff failed; see server logs
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 📊 **Table sizes** (`us/testapp_1` only; other targets not shown):
@@ -3668,7 +3786,8 @@ schemabot apply -e production
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `customers` DROP COLUMN `nickname`;
+ALTER TABLE `customers`
+    DROP COLUMN `nickname`;
 ```
 
 📋 **Plan**: **1** table to alter
@@ -3699,7 +3818,8 @@ ALTER TABLE `customers` DROP COLUMN `nickname`;
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `customers` DROP INDEX `idx_customers_email`;
+ALTER TABLE `customers`
+    DROP INDEX `idx_customers_email`;
 ```
 
 📋 **Plan**: **1** table to alter
@@ -3730,11 +3850,13 @@ ALTER TABLE `customers` DROP INDEX `idx_customers_email`;
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE `orders` MODIFY COLUMN `id` int NOT NULL AUTO_INCREMENT;
+ALTER TABLE `orders`
+    MODIFY COLUMN `id` int NOT NULL AUTO_INCREMENT;
 ```
 
 ```sql
-ALTER TABLE `users` RENAME COLUMN `email` TO `email_address`;
+ALTER TABLE `users`
+    RENAME COLUMN `email` TO `email_address`;
 ```
 
 📋 **Plan**: **2** tables to alter
@@ -3840,19 +3962,22 @@ That command wasn't recognized. Available commands:
 **`users`**: 🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -3918,7 +4043,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -4441,7 +4567,8 @@ That command wasn't recognized. Available commands:
        );
 
      ~ products
-       ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_category_price`(`category`, `price`);
 
 💡 Lint Warnings (2):
   • orders: has_float: New column uses floating-point data type
@@ -4485,11 +4612,12 @@ Options: ⏸️ Defer Cutover
          );
 
      ~ events
-       ALTER TABLE `events` REORGANIZE PARTITION `future` INTO (
-           PARTITION `p202611` VALUES LESS THAN ('2026-12-01'),
-           PARTITION `p202612` VALUES LESS THAN ('2027-01-01'),
-           PARTITION `future` VALUES LESS THAN (MAXVALUE)
-       );
+       ALTER TABLE `events`
+           REORGANIZE PARTITION `future` INTO (
+               PARTITION `p202611` VALUES LESS THAN ('2026-12-01'),
+               PARTITION `p202612` VALUES LESS THAN ('2027-01-01'),
+               PARTITION `future` VALUES LESS THAN (MAXVALUE)
+           );
 
      ~ payouts
        ALTER TABLE `payouts`
@@ -4533,7 +4661,8 @@ Options: ⏸️ Defer Cutover
            ADD COLUMN preferences jsonb;
 
      ~ orders
-       CREATE INDEX CONCURRENTLY idx_orders_placed_at ON orders USING btree (placed_at);
+       CREATE INDEX CONCURRENTLY idx_orders_placed_at
+           ON orders USING btree (placed_at);
 
 📋 Plan: 1 table to create, 1 table to alter, 1 index to create
 
@@ -4554,10 +4683,14 @@ Options: ⏸️ Defer Cutover
 ╰─────────────────────────────────────────────╯
 
      ~ events
-       ALTER TABLE public.events ADD CONSTRAINT events_kind_not_null_check CHECK (kind IS NOT NULL) NOT VALID;
-       ALTER TABLE public.events VALIDATE CONSTRAINT events_kind_not_null_check;
-       ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
-       ALTER TABLE public.events DROP CONSTRAINT events_kind_not_null_check;
+       ALTER TABLE public.events
+           ADD CONSTRAINT events_kind_not_null_check CHECK (kind IS NOT NULL) NOT VALID;
+       ALTER TABLE public.events
+           VALIDATE CONSTRAINT events_kind_not_null_check;
+       ALTER TABLE public.events
+           ALTER COLUMN kind SET NOT NULL;
+       ALTER TABLE public.events
+           DROP CONSTRAINT events_kind_not_null_check;
 
 📋 Plan: 4 changes refused
 
@@ -4583,7 +4716,8 @@ An apply will fail on these statements. Each reason names its fix: make it and p
 ╰─────────────────────────────────────────────╯
 
      ~ orders
-       ALTER TABLE public.orders ALTER COLUMN total TYPE numeric(12, 2);
+       ALTER TABLE public.orders
+           ALTER COLUMN total TYPE numeric(12, 2);
 
 📋 Plan: 1 change refused
 
@@ -4704,7 +4838,8 @@ An apply will fail on these statements. Each reason names its fix: make it and p
        );
 
      ~ products
-       ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_category_price`(`category`, `price`);
 
 📋 Plan: 2 tables to create, 1 table to alter
 
@@ -4748,7 +4883,8 @@ Production
        );
 
      ~ products
-       ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_category_price`(`category`, `price`);
 
 📋 Plan: 2 tables to create, 1 table to alter
 
@@ -4788,7 +4924,8 @@ Production
        );
 
      ~ products
-       ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_category_price`(`category`, `price`);
 
 💡 Lint Warnings (2):
   • orders: has_float: New column uses floating-point data type
@@ -5386,7 +5523,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -5436,7 +5574,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -5488,7 +5627,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📊 **Table sizes**:
@@ -5554,7 +5694,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -5602,7 +5743,8 @@ CREATE TABLE `orders` (
 ```
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter
@@ -5700,7 +5842,8 @@ CREATE TABLE `addresses` (
 ```
 
 ```sql
-ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
+ALTER TABLE `customers`
+    ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 ```
 
 📋 **Plan**: **2** tables to create, **1** table to alter, **2** vschema updates
@@ -6255,13 +6398,15 @@ Schema changes require approval from an authorized reviewer before applying.
 Approved at `4f1c2d9`:
 
 ```sql
-ALTER TABLE `orders` MODIFY COLUMN `coupon_code` varchar(64) NULL DEFAULT NULL COMMENT 'NULL until a coupon is applied';
+ALTER TABLE `orders`
+    MODIFY COLUMN `coupon_code` varchar(64) NULL DEFAULT NULL COMMENT 'NULL until a coupon is applied';
 ```
 
 Latest commit `9a3b5c7`:
 
 ```sql
-ALTER TABLE `orders` MODIFY COLUMN `coupon_code` varchar(64) NULL DEFAULT NULL;
+ALTER TABLE `orders`
+    MODIFY COLUMN `coupon_code` varchar(64) NULL DEFAULT NULL;
 ```
 
 </details>
@@ -6502,7 +6647,8 @@ Verify the database name, or run the command against the SchemaBot instance that
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 48.61%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 - Rows: 3,500,000 / 7,200,000 · ETA: 5m 30s
 
@@ -6533,7 +6679,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 
 
@@ -6555,7 +6702,8 @@ ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
 **`users`**: 🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 
 
@@ -6585,7 +6733,8 @@ schemabot apply -e staging
 **`users`**: 🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 39.34%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 - Rows: 156,342 / 397,453
 
@@ -6618,21 +6767,24 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 **`orders`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 - Rows: ~1.6M · ~438 MB
 
 **`users`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: ~1.5M · ~391 MB
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -6667,21 +6819,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 21.92%
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 - Rows: 321,450 / 1,466,232 · ~438 MB · ETA: 5m 40s
 
 **`users`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: ~1.5M · ~391 MB
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -6716,21 +6871,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -6764,7 +6922,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Finalizing copy
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows copied: 145,000,000 so far
 - ℹ️ _More rows than initially estimated, copying is still active and will continue_
@@ -6772,14 +6931,16 @@ ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -6813,7 +6974,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38% (throttled)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 - ℹ️ _Throttled: commit-latency 112.4ms >= 100ms · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_
@@ -6821,14 +6983,16 @@ ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -6862,21 +7026,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 
 **`products`**: 🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 20.00%
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: 122,400 / 612,000 · ~157 MB · ETA: 6m 50s
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -6910,21 +7077,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Catching up on accumulated changes...
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows copied: 1,466,232
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -6958,21 +7128,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 🔍 Checksumming to verify data (21.92%)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows verified: 321,450 / 1,466,232
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7008,21 +7181,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 🔍 Checksumming to verify data (21.92%)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows verified: 321,450 / 1,466,232
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7056,21 +7232,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Data verified, applying final changes...
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows copied: 1,466,232
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7104,20 +7283,23 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`products`**: 🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 16.67%
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: 87,231 / 523,140 · ~157 MB · ETA: 7m
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 
@@ -7149,7 +7331,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 25.37%
 
 ```sql
-CREATE INDEX CONCURRENTLY idx_users_email_created ON users USING btree (email, created_at);
+CREATE INDEX CONCURRENTLY idx_users_email_created
+    ON users USING btree (email, created_at);
 ```
 - Building index: 30,000 of 48,000 blocks
 
@@ -7186,20 +7369,23 @@ step 2 of 3 · `CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON public.users
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE users ADD COLUMN last_seen_at timestamptz;
+ALTER TABLE users
+    ADD COLUMN last_seen_at timestamptz;
 ```
 
 **`users`**: 🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 10.42%
 
 ```sql
-CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON users USING btree (last_seen_at);
+CREATE INDEX CONCURRENTLY idx_users_last_seen_at
+    ON users USING btree (last_seen_at);
 ```
 - Building index: 2,500 of 10,000 blocks
 
 **`sessions`**: ⏳ Queued
 
 ```sql
-ALTER TABLE sessions ADD COLUMN payload jsonb;
+ALTER TABLE sessions
+    ADD COLUMN payload jsonb;
 ```
 
 
@@ -7224,7 +7410,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ETA: 3m 15s
 - Shards: 4 (1 copying, 1 waiting for cutover, 1 queued, 1 complete)
@@ -7262,7 +7449,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 70.00%
 
 ```sql
-ALTER TABLE `orders` ADD COLUMN `region` varchar(32);
+ALTER TABLE `orders`
+    ADD COLUMN `region` varchar(32);
 ```
 - Rows: 4,200,000,000 / 6,000,000,000 · ETA: 1h 30m
 - Shards: 256 (52 copying, 4 queued, 200 complete)
@@ -7303,19 +7491,22 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -7370,7 +7561,8 @@ Deploy request: https://app.planetscale.com/acme/myapp/deploy-requests/42
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+ALTER TABLE `users`
+    ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 ```
 
 
@@ -7451,21 +7643,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 🔄 Interrupted — retrying automatically (attempt 2/10)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 > ⚠️ Last error: lock wait timeout exceeded; try restarting transaction
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7499,21 +7694,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 🔄 Interrupted — retrying automatically
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 > ⚠️ Last error: lock wait timeout exceeded; try restarting transaction
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7548,19 +7746,22 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🚫 Cancelled (not started)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -7595,19 +7796,22 @@ schemabot apply -e staging
 **`users`**: 🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7649,13 +7853,15 @@ ALTER TABLE `orders`
 **`users`**: 🚫 Cancelled (not started)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -7689,14 +7895,16 @@ schemabot apply -e staging
 **`users`**: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: 1,055,687 / 1,466,232 · ~391 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7728,14 +7936,16 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 **`users`**: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: 1,055,687 / 1,466,232 · ~391 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7767,7 +7977,8 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 **`orders`**: ⏹️ Stopped (not started)
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7813,13 +8024,15 @@ A freeze that stops schema changes in this environment took effect before the st
 **`users`**: 🔄 Resuming…
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7846,13 +8059,15 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🚫 Cancelled at 72.00%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -7883,19 +8098,22 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 **`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -7931,19 +8149,22 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -7976,19 +8197,22 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -8022,19 +8246,22 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 🔄 Cutting over...
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 🔄 Cutting over...
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 🔄 Cutting over...
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -8063,19 +8290,22 @@ Deploy request: https://app.planetscale.com/acme/myapp/deploy-requests/42
 **`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -8116,19 +8346,22 @@ Deploy request: https://app.planetscale.com/acme/myapp/deploy-requests/42
 **`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -8161,19 +8394,22 @@ Deploy request: https://app.planetscale.com/acme/myapp/deploy-requests/42
 **`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 ↩️ Reverting
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 ↩️ Reverting
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 ↩️ Reverting
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -8261,7 +8497,8 @@ Progress before the stop — the schema change resumed in [a new progress commen
 **`users`**: 🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 31.94%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 - Rows: 2,300,000 / 7,200,000
 
@@ -8298,7 +8535,8 @@ Progress before the revert — the revert is tracked in [a new progress comment]
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 
 
@@ -8341,7 +8579,8 @@ Progress before the revert was skipped — the schema change is finalizing in [a
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 
 
@@ -8386,7 +8625,8 @@ Progress before the cutover — the cutover is tracked in [a new progress commen
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 
 
@@ -8426,7 +8666,8 @@ Cutover prompt — the cutover completed, and progress continues in [a new progr
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 
 
@@ -8464,7 +8705,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`users`**: 🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 31.94%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email_created`(`email`, `created_at`);
 ```
 - Rows: 2,300,000 / 7,200,000
 
@@ -8499,17 +8741,20 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 
 **`orders`**
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 </details>
@@ -8546,12 +8791,14 @@ ALTER TABLE `users`
 
 **`orders`** — Completed
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`products`** — Not run
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -8594,12 +8841,14 @@ schemabot apply -e staging
 
 **`users`** — Failed at 30.00%
 ```sql
-ALTER TABLE `users` MODIFY COLUMN `nickname` varchar(32) NOT NULL;
+ALTER TABLE `users`
+    MODIFY COLUMN `nickname` varchar(32) NOT NULL;
 ```
 
 **`orders`** — Completed
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -8645,12 +8894,14 @@ schemabot apply -e staging
 
 **`users`** — Stopped at 72.00%
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`orders`** — Completed
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -8677,12 +8928,14 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 
 **`orders`** — Completed
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`** — Cancelled at 72.00%
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 
@@ -8711,17 +8964,20 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 
 **`users`** — Completed
 ```sql
-ALTER TABLE users ADD COLUMN last_seen_at timestamptz;
+ALTER TABLE users
+    ADD COLUMN last_seen_at timestamptz;
 ```
 
 **`users`** — Failed
 ```sql
-CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON users USING btree (last_seen_at);
+CREATE INDEX CONCURRENTLY idx_users_last_seen_at
+    ON users USING btree (last_seen_at);
 ```
 
 **`sessions`** — Not run
 ```sql
-ALTER TABLE sessions ADD COLUMN payload jsonb;
+ALTER TABLE sessions
+    ADD COLUMN payload jsonb;
 ```
 
 
@@ -8752,42 +9008,50 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 
 **`orders`**
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 **`payments`**
 ```sql
-ALTER TABLE `payments` ADD INDEX `idx_order_id`(`order_id`);
+ALTER TABLE `payments`
+    ADD INDEX `idx_order_id`(`order_id`);
 ```
 
 **`addresses`**
 ```sql
-ALTER TABLE `addresses` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `addresses`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`sessions`**
 ```sql
-ALTER TABLE `sessions` ADD INDEX `idx_expires_at`(`expires_at`);
+ALTER TABLE `sessions`
+    ADD INDEX `idx_expires_at`(`expires_at`);
 ```
 
 **`audit_logs`**
 ```sql
-ALTER TABLE `audit_logs` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `audit_logs`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 **`notifications`**
 ```sql
-ALTER TABLE `notifications` ADD INDEX `idx_user_status`(`user_id`, `status`);
+ALTER TABLE `notifications`
+    ADD INDEX `idx_user_status`(`user_id`, `status`);
 ```
 
 </details>
@@ -8817,7 +9081,8 @@ Applied by namespace:
 
 **`users`**
 ```sql
-ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+ALTER TABLE `users`
+    ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 ```
 
 
@@ -8878,42 +9143,50 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 
 **`addresses`** — Failed at 45%
 ```sql
-ALTER TABLE `addresses` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `addresses`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`orders`** — Completed
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`** — Completed
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`** — Completed
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 **`payments`** — Completed
 ```sql
-ALTER TABLE `payments` ADD INDEX `idx_order_id`(`order_id`);
+ALTER TABLE `payments`
+    ADD INDEX `idx_order_id`(`order_id`);
 ```
 
 **`sessions`** — Not run
 ```sql
-ALTER TABLE `sessions` ADD INDEX `idx_expires_at`(`expires_at`);
+ALTER TABLE `sessions`
+    ADD INDEX `idx_expires_at`(`expires_at`);
 ```
 
 **`audit_logs`** — Not run
 ```sql
-ALTER TABLE `audit_logs` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `audit_logs`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 **`notifications`** — Not run
 ```sql
-ALTER TABLE `notifications` ADD INDEX `idx_user_status`(`user_id`, `status`);
+ALTER TABLE `notifications`
+    ADD INDEX `idx_user_status`(`user_id`, `status`);
 ```
 
 
@@ -8958,12 +9231,14 @@ schemabot apply -e staging
 
 **`addresses`** — Failed at 60%
 ```sql
-ALTER TABLE `addresses` ADD INDEX `idx_zip`(`zip_code`);
+ALTER TABLE `addresses`
+    ADD INDEX `idx_zip`(`zip_code`);
 ```
 
 **`users`** — Completed
 ```sql
-ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+ALTER TABLE `users`
+    ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 ```
 
 
@@ -8971,12 +9246,14 @@ ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 **`orders`** — Completed
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`payments`** — Completed
 ```sql
-ALTER TABLE `payments` ADD INDEX `idx_order_id`(`order_id`);
+ALTER TABLE `payments`
+    ADD INDEX `idx_order_id`(`order_id`);
 ```
 
 
@@ -8984,7 +9261,8 @@ ALTER TABLE `payments` ADD INDEX `idx_order_id`(`order_id`);
 
 **`events`** — Not run
 ```sql
-ALTER TABLE `events` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `events`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 
@@ -9036,12 +9314,14 @@ Applied by namespace:
 
 **`orders`**
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`payments`**
 ```sql
-ALTER TABLE `payments` ADD INDEX `idx_order_id`(`order_id`);
+ALTER TABLE `payments`
+    ADD INDEX `idx_order_id`(`order_id`);
 ```
 
 
@@ -9049,12 +9329,14 @@ ALTER TABLE `payments` ADD INDEX `idx_order_id`(`order_id`);
 
 **`users`**
 ```sql
-ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+ALTER TABLE `users`
+    ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 ```
 
 **`addresses`**
 ```sql
-ALTER TABLE `addresses` ADD INDEX `idx_zip`(`zip_code`);
+ALTER TABLE `addresses`
+    ADD INDEX `idx_zip`(`zip_code`);
 ```
 
 
@@ -9062,7 +9344,8 @@ ALTER TABLE `addresses` ADD INDEX `idx_zip`(`zip_code`);
 
 **`events`**
 ```sql
-ALTER TABLE `events` ADD INDEX `idx_created_at`(`created_at`);
+ALTER TABLE `events`
+    ADD INDEX `idx_created_at`(`created_at`);
 ```
 
 </details>
@@ -9152,7 +9435,8 @@ schemabot unlock
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
 ```sql
-ALTER TABLE `users` DROP INDEX `idx_email`;
+ALTER TABLE `users`
+    DROP INDEX `idx_email`;
 ```
 
 ⚠️ Not part of this rollback: `apply_8c2f4e1a` didn't change these tables, so the rollback leaves them as they are.
@@ -9218,7 +9502,8 @@ DROP TABLE app.tickets;
 ```
 
 ```sql
-ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
+ALTER TABLE app.metrics
+    ALTER COLUMN value TYPE int;
 ```
 
 📋 **Plan**: **1** table to drop, **1** change refused
@@ -9289,7 +9574,8 @@ schemabot unlock
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 45.00%
 
 ```sql
-ALTER TABLE `users` DROP INDEX `idx_email`;
+ALTER TABLE `users`
+    DROP INDEX `idx_email`;
 ```
 - Rows: 45,000 / 100,000
 
@@ -9323,7 +9609,8 @@ _Apply ID: `apply-a1b2c3d4e5f6`_
 
 **`users`**
 ```sql
-ALTER TABLE `users` DROP INDEX `idx_email`;
+ALTER TABLE `users`
+    DROP INDEX `idx_email`;
 ```
 
 </details>
@@ -9345,7 +9632,8 @@ ALTER TABLE `users` DROP INDEX `idx_email`;
 
 **`users`** — Failed
 ```sql
-ALTER TABLE `users` DROP INDEX `idx_email`;
+ALTER TABLE `users`
+    DROP INDEX `idx_email`;
 ```
 
 
@@ -9474,7 +9762,8 @@ Single table progress (default):
   ── testapp ──
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 48.61%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 3,500,000 / 7,200,000 · ~2.1 GB · ETA: 5m 30s
 
 
@@ -9497,10 +9786,12 @@ Single table progress (default):
   ── testapp ──
 
      ~ order_items: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `order_items` ADD INDEX `idx_product_id`(`product_id`);
+       ALTER TABLE `order_items`
+           ADD INDEX `idx_product_id`(`product_id`);
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 ✓ Apply complete!
 
@@ -9525,7 +9816,8 @@ Single table progress (default):
   ── testapp ──
 
      ~ users: ❌ Failed
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -9550,11 +9842,13 @@ The new apply plans again from the live schema and runs only what is not applied
   ── testapp ──
 
      ~ users: 🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 39.34%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 156,342 / 397,453
 
      ~ orders: ⏹️ Stopped (not started)
-       ALTER TABLE `orders` ADD INDEX `idx_total_cents`(`total_cents`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_total_cents`(`total_cents`);
 
 
 ⏹️ Apply stopped
@@ -9582,7 +9876,8 @@ To resume from where it stopped:
   ── testapp ──
 
      ~ users: ⏹️ Stopped (not started)
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 ```
@@ -9604,10 +9899,12 @@ To resume from where it stopped:
   ── testapp ──
 
      ~ order_items: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `order_items` ADD INDEX `idx_product_id`(`product_id`);
+       ALTER TABLE `order_items`
+           ADD INDEX `idx_product_id`(`product_id`);
 
      ~ users: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 Row copy complete. All data has been copied and new writes
 continue to be replicated to keep the shadow table in sync.
@@ -9647,10 +9944,12 @@ Watching for cutover... (Ctrl+C to detach)
   ── testapp ──
 
      ~ order_items: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
-       ALTER TABLE `order_items` ADD INDEX `idx_product_id`(`product_id`);
+       ALTER TABLE `order_items`
+           ADD INDEX `idx_product_id`(`product_id`);
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 ```
@@ -9690,14 +9989,17 @@ Sequential mode: First table running, others queued
 
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.00%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 875,000 / 2,500,000 · ETA: 8m 30s
 
      ~ orders: ⏳ Queued
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
 
 ```
@@ -9719,14 +10021,17 @@ Sequential mode: First complete, second running
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00%
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows: 3,000,000 / 5,000,000 · ETA: 12m 15s
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 ```
@@ -9748,14 +10053,17 @@ Sequential mode: First complete, second catching up on accumulated changes
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Catching up on accumulated changes...
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows copied: 5,000,000
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 ```
@@ -9777,15 +10085,18 @@ Sequential mode: First complete, second paused by the engine's throttler
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (throttled)
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows: 3,100,000 / 5,000,000
        • ℹ️ Throttled: commit-latency 112.4ms >= 100ms · backing off while database writes commit slowly
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
   📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling
 
@@ -9809,14 +10120,17 @@ Sequential mode: First complete, second checksumming
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 🔍 Checksumming to verify data (60.00%)
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows verified: 3,000,000 / 5,000,000
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 ```
@@ -9838,14 +10152,17 @@ Sequential mode: First complete, second verified and applying final changes
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Data verified, applying final changes...
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows copied: 5,000,000
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 ```
@@ -9867,14 +10184,17 @@ Sequential mode: First two complete, third running
 
 
      ~ products: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜ 80.00%
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
        • Rows: 160,000 / 200,000 · ETA: 2m 45s
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
 
 ```
@@ -9896,13 +10216,16 @@ Sequential mode: All tables completed successfully
 
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
 ✓ Apply complete!
 
@@ -9927,13 +10250,16 @@ Sequential mode: First table failed (others cancelled)
 
 
      ~ users: 🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
      ~ orders: 🚫 Cancelled (not started)
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: 🚫 Cancelled (not started)
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -9960,13 +10286,16 @@ Sequential mode: Middle table failed
 
 
      ~ orders: 🟥🟥🟥🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: 🚫 Cancelled (not started)
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -9991,14 +10320,17 @@ Sequential mode: User stopped mid-apply
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 42.06%
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows: 112,045 / 266,383
 
      ~ products: ⏹️ Stopped (not started)
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 To resume from where it stopped:
   schemabot start <apply_id> -e staging
@@ -10121,7 +10453,8 @@ To resume from where it stopped:
   ── myapp_sharded ──
 
      ~ customers: ⏳ Starting copy...
-       ALTER TABLE `customers` ADD INDEX `idx_created_at`(`created_at`);
+       ALTER TABLE `customers`
+           ADD INDEX `idx_created_at`(`created_at`);
        • Rows: 0 / 124,760,460
        • Shards: 2 (2 copying)
            ◉ -80: copying
@@ -10149,7 +10482,8 @@ To resume from where it stopped:
   ── myapp_sharded ──
 
      ~ users: Running...
-       ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+       ALTER TABLE `users`
+           ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
 ```
@@ -10174,7 +10508,8 @@ To resume from where it stopped:
   ── myapp_sharded ──
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+       ALTER TABLE `users`
+           ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
 ```
@@ -10199,13 +10534,15 @@ To resume from where it stopped:
   ── commerce_sharded ──
 
      ~ events: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `events` ADD COLUMN `source_region_id` int(11) NULL AFTER `account_id`;
+       ALTER TABLE `events`
+           ADD COLUMN `source_region_id` int(11) NULL AFTER `account_id`;
 
 
   ── commerce_sharded_006 ──
 
      ~ events: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `events` ADD COLUMN `source_region_id` int(11) NULL AFTER `account_id`;
+       ALTER TABLE `events`
+           ADD COLUMN `source_region_id` int(11) NULL AFTER `account_id`;
 
 ✓ Apply complete!
 
@@ -10234,7 +10571,8 @@ To resume from where it stopped:
   ── myapp_sharded ──
 
      ~ users: ❌ Failed
-       ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+       ALTER TABLE `users`
+           ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -10288,7 +10626,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── myapp_sharded ──
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `orders` ADD INDEX `idx_total`(`total_cents`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_total`(`total_cents`);
 
        • Shards: 2 (2 waiting for cutover)
            ● -80: waiting for cutover
@@ -10317,7 +10656,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── myapp_sharded ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
-       ALTER TABLE `orders` ADD INDEX `idx_total`(`total_cents`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_total`(`total_cents`);
 
        • Shards: 2 (2 cutting over)
            ● -80: cutting over
@@ -10345,7 +10685,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── myapp_sharded ──
 
      ~ orders: 🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 🚫 Cancelled at 30.00%
-       ALTER TABLE `orders` ADD INDEX `idx_total`(`total_cents`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_total`(`total_cents`);
 
        • Shards: 2 (2 cancelled)
            ○ -80: cancelled at 38.10% · 800,000 / 2,100,000 rows
@@ -10373,7 +10714,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── commerce_sharded ──
 
      ~ transactions: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜ 57.21%
-       ALTER TABLE `transactions` ADD COLUMN `region_id` int DEFAULT NULL;
+       ALTER TABLE `transactions`
+           ADD COLUMN `region_id` int DEFAULT NULL;
        • Rows: 110,573,340 / 193,280,000 · ETA: 4m 40s
        • Shards: 256 (226 copying, 30 waiting for cutover)
            ◉ fe-ff: 10.00% · 100,800 / 1,008,000 rows · ETA: 4m 40s
@@ -10409,7 +10751,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── commerce_sharded ──
 
      ~ transactions: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜ 67.89%
-       ALTER TABLE `transactions` ADD COLUMN `region_id` int DEFAULT NULL;
+       ALTER TABLE `transactions`
+           ADD COLUMN `region_id` int DEFAULT NULL;
        • Rows: 29,435,000 / 43,360,000 · ETA: 2m 37s
        • Shards: 32 (20 copying, 12 waiting for cutover)
            ◉ f8-: 23.00% · 347,300 / 1,510,000 rows · ETA: 2m 37s
@@ -10426,31 +10769,36 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── commerce_001 ──
 
      ~ transactions: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ⚡ Applied instantly
-       ALTER TABLE `transactions` ADD COLUMN `region_id` int DEFAULT NULL;
+       ALTER TABLE `transactions`
+           ADD COLUMN `region_id` int DEFAULT NULL;
 
 
   ── commerce_002 ──
 
      ~ transactions: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ⚡ Applied instantly
-       ALTER TABLE `transactions` ADD COLUMN `region_id` int DEFAULT NULL;
+       ALTER TABLE `transactions`
+           ADD COLUMN `region_id` int DEFAULT NULL;
 
 
   ── commerce_003 ──
 
      ~ transactions: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ⚡ Applied instantly
-       ALTER TABLE `transactions` ADD COLUMN `region_id` int DEFAULT NULL;
+       ALTER TABLE `transactions`
+           ADD COLUMN `region_id` int DEFAULT NULL;
 
 
   ── commerce_004 ──
 
      ~ transactions: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ⚡ Applied instantly
-       ALTER TABLE `transactions` ADD COLUMN `region_id` int DEFAULT NULL;
+       ALTER TABLE `transactions`
+           ADD COLUMN `region_id` int DEFAULT NULL;
 
 
   ── commerce_005 ──
 
      ~ transactions: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ⚡ Applied instantly
-       ALTER TABLE `transactions` ADD COLUMN `region_id` int DEFAULT NULL;
+       ALTER TABLE `transactions`
+           ADD COLUMN `region_id` int DEFAULT NULL;
 
 
   ... and 27 more keyspaces (all completed)
@@ -10534,7 +10882,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── myapp_sharded ──
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+       ALTER TABLE `users`
+           ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
 ```
@@ -10559,7 +10908,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── myapp_sharded ──
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+       ALTER TABLE `users`
+           ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
     ~ VSchema (myapp_sharded): Applying...
        + "xxhash": {"type": "xxhash"}
@@ -10587,7 +10937,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── myapp_sharded ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 70.00%
-       ALTER TABLE `orders` ADD INDEX `idx_total`(`total_cents`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_total`(`total_cents`);
        • Rows: 2,800,000 / 4,000,000 · ETA: 2m
        • Shards: 2 (2 copying)
            ◉ -80: 95.24% · 2,000,000 / 2,100,000 rows · ETA: 10s
@@ -10615,7 +10966,8 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
   ── myapp_sharded ──
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `orders` ADD INDEX `idx_total`(`total_cents`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_total`(`total_cents`);
 
        • Shards: 2 (2 waiting for cutover)
            ● -80: waiting for cutover
@@ -10669,7 +11021,8 @@ Vitess plan: DDL + VSchema changes in a sharded keyspace
        );
 
      ~ users
-       ALTER TABLE `users` ADD COLUMN `email_verified` tinyint(1) DEFAULT FALSE;
+       ALTER TABLE `users`
+           ADD COLUMN `email_verified` tinyint(1) DEFAULT FALSE;
 
 📋 Plan: 1 table to create, 1 table to alter, 1 VSchema change
 
@@ -10763,10 +11116,12 @@ Vitess plan: Multi-keyspace with DDL + VSchema across keyspaces
           },
 
      ~ users
-       ALTER TABLE `users` ADD COLUMN `email_verified` tinyint(1) DEFAULT FALSE;
+       ALTER TABLE `users`
+           ADD COLUMN `email_verified` tinyint(1) DEFAULT FALSE;
 
      ~ orders
-       ALTER TABLE `orders` ADD INDEX `idx_status_created`(`status`, `created_at`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status_created`(`status`, `created_at`);
 
 📋 Plan: 1 table to create, 2 tables to alter, 2 VSchema changes
 
@@ -10793,7 +11148,8 @@ Vitess plan: Multi-keyspace with DDL + VSchema across keyspaces
   ── myapp_sharded ──
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ⚡ Applied instantly
-       ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
+       ALTER TABLE `users`
+           ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
 ```
@@ -10819,7 +11175,8 @@ Vitess plan: Multi-keyspace with DDL + VSchema across keyspaces
   ── myapp_sharded ──
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Complete (revert window open)
-       ALTER TABLE `orders` ADD INDEX `idx_total`(`total_cents`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_total`(`total_cents`);
 
 
 ```
@@ -10844,14 +11201,17 @@ Apply watch mode: Running with footer controls
   ── testapp ──
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 914,707 / 1,466,232 · ETA: 3m 15s
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_price`(`price_cents`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_id`(`user_id`);
 
 ESC detach • s stop
 
@@ -10874,13 +11234,16 @@ ESC detach • s stop
   ── testapp ──
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_id`(`user_id`);
 
      ~ products: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_price`(`price_cents`);
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 ✓ Apply complete!
 
@@ -10924,14 +11287,17 @@ To resume from where it stopped:
   ── testapp ──
 
      ~ users: 🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 39.34%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 156,342 / 397,453
 
      ~ products: ⏹️ Stopped (not started)
-       ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_price`(`price_cents`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_id`(`user_id`);
 
 
 ```
@@ -10972,14 +11338,17 @@ Resuming from checkpoint...
   ── testapp ──
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 39.75%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 158,000 / 397,453 · ETA: 8m
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_price`(`price_cents`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_id`(`user_id`);
 
 ESC detach • s stop
 
@@ -11161,19 +11530,22 @@ No applies recorded for database 'new-db' in staging
 **`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -11195,21 +11567,24 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -11277,21 +11652,24 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38%
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 - Rows: 914,707 / 1,466,232 · ~438 MB · ETA: 3m 15s
 
 **`users`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: ~1.5M · ~391 MB
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
@@ -11312,7 +11690,8 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 **`orders`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 - Rows: ~1.6M · ~438 MB
 
@@ -11371,7 +11750,8 @@ ALTER TABLE `orders`
 </details>
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 - Rows: 62,308,108 / 64,514,208 across 44 of 56 targets · ETA: ≥ 3m 15s
 - Targets: 56 (4 copying, 12 queued, 40 complete)
@@ -11395,7 +11775,8 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 **`orders`**: 🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 1%
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 - Rows: 732,116 / 5,864,928 across 4 of 64 targets · ETA: ≥ 23m
 - Targets: 64 (4 copying, 60 queued)
@@ -11434,7 +11815,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 54%
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 - Rows: 2,380,939 / 2,932,464 across 2 of 3 targets · ETA: ≥ 3m 15s
 - Targets: 3 (1 copying, 1 queued, 1 complete)
@@ -11469,7 +11851,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: ✅ Complete (3 targets)
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 </details>
@@ -11510,19 +11893,22 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 **`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -11544,21 +11930,24 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 **`users`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38%
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 - Rows: 914,707 / 1,466,232 · ~391 MB · ETA: 3m 15s
 
 **`products`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 - Rows: ~612k · ~157 MB
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -11633,19 +12022,22 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -11668,19 +12060,22 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 **`users`**: 🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🚫 Cancelled (not started)
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 
@@ -11747,19 +12142,22 @@ schemabot apply -e production
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -11781,19 +12179,22 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -11815,19 +12216,22 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 **`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
 
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -11868,17 +12272,20 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 **`orders`**
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 </details>
@@ -11902,17 +12309,20 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 **`orders`**
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 </details>
@@ -11936,17 +12346,20 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 **`orders`**
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 </details>
@@ -11992,17 +12405,20 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 **`orders`**
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`**
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`**
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 </details>
@@ -12025,17 +12441,20 @@ ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
 
 **`users`** — Failed
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`orders`** — Completed
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`products`** — Not run
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -12119,7 +12538,8 @@ Shards diverge — what applies where:
 **shards `-40`, `80-c0`, `c0-`**
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 **shard `40-80`**
@@ -12159,7 +12579,8 @@ schemabot apply -e production
 **shards `-20`, `20-40`, `40-60`, `60-80`, `80-a0`, `a0-c0`, `c0-e0`, `e0-`**
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter
@@ -12197,7 +12618,8 @@ b0-b8  b8-c0  c0-c8  c8-d0  d0-d8  d8-e0  e0-e8  e8-f0  f0-f8  f8-
 </details>
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter · 32 shards, 8 at a time
@@ -12256,7 +12678,8 @@ fd-fe  fe-ff  ff-
 </details>
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter · 256 shards, 8 at a time
@@ -12287,7 +12710,8 @@ schemabot apply -e production
 **shards `-80`, `80-`**
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter
@@ -12298,7 +12722,8 @@ ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
 **shards `-40`, `40-80`, `80-c0`, `c0-`**
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 📋 **Plan**: **1** table to alter
@@ -12333,11 +12758,13 @@ Shards diverge — what applies where:
 **shards `40-80`, `80-c0`, `c0-`**
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 ```sql
-ALTER TABLE `outcomes` ADD INDEX `status`(`status`);
+ALTER TABLE `outcomes`
+    ADD INDEX `status`(`status`);
 ```
 
 **shard `-40`**
@@ -12376,7 +12803,8 @@ Shards diverge — what applies where:
 **shards `-40`, `80-c0`, `c0-`**
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 **shard `40-80`**
@@ -12423,7 +12851,8 @@ ALTER TABLE `mutes`
 **`mutes`**: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38% (1 of 4 shards)
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 - Rows: 914,707 / 1,466,232 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
 - Shards: 4 (1 copying, 3 queued)
@@ -12464,7 +12893,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`mutes`**: ❌ Failed on 1 of 4 shards
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 | Shard | Status |
@@ -12506,7 +12936,8 @@ schemabot apply -e production
 **`mutes`**: ❌ Failed on 6 of 16 shards
 
 ```sql
-ALTER TABLE `mutes` ADD UNIQUE `uk_target`(`target_id`);
+ALTER TABLE `mutes`
+    ADD UNIQUE `uk_target`(`target_id`);
 ```
 
 <details>
@@ -12563,7 +12994,8 @@ schemabot apply -e production
 **`mutes`**: ❌ Failed on 3 of 16 shards
 
 ```sql
-ALTER TABLE `mutes` ADD UNIQUE `uk_target`(`target_id`);
+ALTER TABLE `mutes`
+    ADD UNIQUE `uk_target`(`target_id`);
 ```
 
 <details>
@@ -12629,7 +13061,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 **shards `-40`, `80-c0`**
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 **shard `40-80`**
@@ -12688,7 +13121,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`outcomes`**: ✅ Complete
 
 ```sql
-ALTER TABLE `outcomes` ADD COLUMN `verdict` varchar(32);
+ALTER TABLE `outcomes`
+    ADD COLUMN `verdict` varchar(32);
 ```
 
 #### Keyspace `cdb_resolute_lookup`
@@ -12696,7 +13130,8 @@ ALTER TABLE `outcomes` ADD COLUMN `verdict` varchar(32);
 **`outcomes_lookup`**: 🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 27.00%
 
 ```sql
-ALTER TABLE `outcomes_lookup` ADD COLUMN `verdict` varchar(32);
+ALTER TABLE `outcomes_lookup`
+    ADD COLUMN `verdict` varchar(32);
 ```
 - Rows: 540,211 / 2,000,780 · ~612 MB · ETA: 8m
 
@@ -12705,7 +13140,8 @@ ALTER TABLE `outcomes_lookup` ADD COLUMN `verdict` varchar(32);
 **`mutes`**: ⏳ Queued
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 **VSchema**: Pending
@@ -12743,7 +13179,8 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **`mutes`**: ✅ Complete (4 shards)
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 **VSchema**: Applied
@@ -12787,7 +13224,8 @@ ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
 **`mutes`**: ❌ Failed on 1 of 4 shards
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 | Shard | Status |
@@ -12829,7 +13267,8 @@ schemabot apply -e production
 **`mutes`**: ✅ Complete (4 shards)
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 ---
@@ -12863,7 +13302,8 @@ schemabot apply -e production
 **`mutes`**: ❌ Failed on 1 of 4 shards
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 | Shard | Status |
@@ -12899,17 +13339,20 @@ schemabot apply -e production
 
 **`orders`** — Stopped
 ```sql
-ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id`(`user_id`);
 ```
 
 **`users`** — Failed at 30.00%
 ```sql
-ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
+ALTER TABLE `users`
+    ADD INDEX `idx_email`(`email`);
 ```
 
 **`products`** — Stopped
 ```sql
-ALTER TABLE `products` ADD INDEX `idx_price`(`price_cents`);
+ALTER TABLE `products`
+    ADD INDEX `idx_price`(`price_cents`);
 ```
 
 
@@ -12939,7 +13382,8 @@ schemabot apply -e staging
 **`mutes`**: ⊘ Cancelled — applied on 2 of 4 shards
 
 ```sql
-ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`);
+ALTER TABLE `mutes`
+    ADD INDEX `created_at`(`created_at`);
 ```
 
 | Shard | Status |
@@ -12975,20 +13419,23 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 🟢 us-east — ready for cutover (orders-us-east)
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 🔄 eu-west — running table copy (orders-eu-west)
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.00%
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
        • Rows: 42,000 / 120,000 · ETA: 4m
 
 
 ⏳ ap-south — waiting for eu-west (orders-ap-south)
 
      ~ orders: ⏳ Queued
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 SchemaBot will run the cutover for us-east next — no action needed.
@@ -13019,20 +13466,23 @@ To stop this schema change:
 ✅ us-east — completed (orders-us-east)
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 ❌ eu-west — failed (orders-eu-west)
   duplicate key name 'idx_orders_source'
 
      ~ orders: ❌ Failed
-       ALTER TABLE `orders` ADD INDEX `idx_orders_source`(`source`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_orders_source`(`source`);
 
 
 ⏸️ ap-south — halted — eu-west failed (orders-ap-south)
 
      ~ orders: 🚫 Cancelled (not started)
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
@@ -13063,20 +13513,23 @@ To retry once the failure above is resolved — a new apply plans again from the
   duplicate key name 'idx_orders_source'
 
      ~ orders: ❌ Failed
-       ALTER TABLE `orders` ADD INDEX `idx_orders_source`(`source`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_orders_source`(`source`);
 
 
 🔄 eu-west — running table copy (orders-eu-west)
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.00%
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
        • Rows: 42,000 / 120,000 · ETA: 4m
 
 
 ⏸️ ap-south — halted — us-east failed (orders-ap-south)
 
      ~ orders: ⏳ Queued
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 To stop this schema change:
@@ -13105,19 +13558,22 @@ A new apply can retry the failure once this one finishes or is stopped; it plans
 ✅ us-east — completed (orders-us-east)
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 ✅ eu-west — completed (orders-eu-west)
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 ✅ ap-south — completed (orders-ap-south)
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 
@@ -13144,7 +13600,8 @@ A new apply can retry the failure once this one finishes or is stopped; it plans
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜ 79%
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
        • Rows: 4,093,000 / 4,720,000 across 59 of 64 targets · ETA: ≥ 10m
        • Targets: 64 (1 failed, 19 copying, 4 queued, 40 complete)
            ✗ payments-041: failed
@@ -13183,7 +13640,8 @@ To stop this schema change:
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        targets payments-001, payments-002
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
        • Targets: 2 (2 waiting for cutover)
            ● payments-001: waiting for cutover
@@ -13191,7 +13649,8 @@ To stop this schema change:
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
        target payments-003
-       ALTER TABLE `orders` MODIFY COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           MODIFY COLUMN `source` varchar(32) DEFAULT NULL;
 
        • Targets: 1 (1 waiting for cutover)
            ● payments-003: waiting for cutover
@@ -13232,11 +13691,13 @@ To run the cutover for prod/payments-001:
 
      ~ customers: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
        targets payments-001, payments-002
-       ALTER TABLE `customers` ADD COLUMN `tier` varchar(16) DEFAULT NULL;
+       ALTER TABLE `customers`
+           ADD COLUMN `tier` varchar(16) DEFAULT NULL;
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 52%
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
        • Rows: 168,000 / 240,000 across 3 of 4 targets · ETA: ≥ 4m
        • Targets: 4 (2 copying, 1 queued, 1 complete)
            ◉ payments-001: 45.00% · 36,000 / 80,000 rows · ETA: 4m
@@ -13268,7 +13729,8 @@ To stop this schema change:
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 55.00%
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
        • Rows: 132,000 / 240,000
        • Targets: 3 (2 stopped, 1 complete)
            ✓ payments-001: 80,000 rows
@@ -13301,7 +13763,8 @@ To resume from where it stopped:
   ── shop_001 ──
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+       ALTER TABLE `orders`
+           ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
 ```
@@ -13328,7 +13791,8 @@ To resume from where it stopped:
   ── shop_001 ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.38% (1 of 4 shards)
-       ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_created_at`(`created_at`);
        • Rows: 914,707 / 1,466,232 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.38% · 914,707 / 1,466,232 rows · ETA: 3m 15s
@@ -13369,7 +13833,8 @@ To resume from where it stopped:
   ── shop_001 ──
 
      ~ orders: ❌ Failed on 1 of 4 shards
-       ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_created_at`(`created_at`);
 
        • Shards: 4 (1 failed, 3 cancelled)
            ✗ -40: failed
@@ -13416,7 +13881,8 @@ The new apply plans again from the live schema and runs only what is not applied
   ── shop_001 ──
 
      ~ orders: ❌ Failed on 1 of 4 shards
-       ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_created_at`(`created_at`);
 
        • Shards: 4 (1 failed, 3 stopped)
            ✗ -40: failed
@@ -13473,14 +13939,17 @@ Sequential mode: First table running, others queued
 
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 35.00%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 875,000 / 2,500,000 · ETA: 8m 30s
 
      ~ orders: ⏳ Queued
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
 
 ```
@@ -13502,14 +13971,17 @@ Sequential mode: First complete, second running
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00%
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows: 3,000,000 / 5,000,000 · ETA: 12m 15s
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 ```
@@ -13531,14 +14003,17 @@ Sequential mode: First two complete, third running
 
 
      ~ products: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜ 80.00%
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
        • Rows: 160,000 / 200,000 · ETA: 2m 45s
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
 
 ```
@@ -13560,13 +14035,16 @@ Sequential mode: All tables completed successfully
 
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
 ✓ Apply complete!
 
@@ -13591,13 +14069,16 @@ Sequential mode: First table failed (others cancelled)
 
 
      ~ users: 🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
      ~ orders: 🚫 Cancelled (not started)
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: 🚫 Cancelled (not started)
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -13624,13 +14105,16 @@ Sequential mode: Middle table failed
 
 
      ~ orders: 🟥🟥🟥🟥🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: 🚫 Cancelled (not started)
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
 To recover: Fix the issue above, then run a new apply.
@@ -13655,14 +14139,17 @@ Sequential mode: User stopped mid-apply
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 42.06%
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows: 112,045 / 266,383
 
      ~ products: ⏹️ Stopped (not started)
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 To resume from where it stopped:
   schemabot start <apply_id> -e staging
@@ -13688,15 +14175,18 @@ Atomic mode (--defer-cutover): All tables copy rows, then cutover together
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 72.00%
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows: 1,800,000 / 2,500,000 · ETA: 3m 15s
 
      ~ products: 🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 45.00%
-       ALTER TABLE `products` ADD INDEX `idx_category`(`category`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_category`(`category`);
        • Rows: 450,000 / 1,000,000 · ETA: 6m 20s
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜ 88.89%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 6,400,000 / 7,200,000 · ETA: 1m 45s
 
 All tables copy rows simultaneously. Cutover happens atomically
@@ -13722,7 +14212,8 @@ Defer cutover: Single table waiting
 
 
      ~ users: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 Row copy complete. All data has been copied and new writes
 continue to be replicated to keep the shadow table in sync.
@@ -13748,13 +14239,16 @@ Atomic mode (--defer-cutover): All tables waiting for cutover
 
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `products` ADD INDEX `idx_category`(`category`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_category`(`category`);
 
      ~ users: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 Row copy complete for all tables. New writes continue to be
 replicated to keep shadow tables in sync.
@@ -13781,13 +14275,16 @@ Defer cutover: Sequential mode, first complete, second waiting
 
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: ⏳ Queued
-       ALTER TABLE `products` ADD COLUMN `weight_grams` int DEFAULT 0;
+       ALTER TABLE `products`
+           ADD COLUMN `weight_grams` int DEFAULT 0;
 
      ~ users: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 Row copy complete for current table. Press Enter to cutover
 and start the next table (or Ctrl+C to detach): _
@@ -13812,15 +14309,18 @@ Defer cutover: Stopped by user (s)
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
        • Rows: 1,800,000 / 2,500,000
 
      ~ products: 🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 45.00%
-       ALTER TABLE `products` ADD INDEX `idx_category`(`category`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_category`(`category`);
        • Rows: 450,000 / 1,000,000
 
      ~ users: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜ ⏹️ Stopped at 88.89%
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
        • Rows: 6,400,000 / 7,200,000
 
 To resume from where it stopped:
@@ -13870,13 +14370,16 @@ Defer cutover: Cutting over in progress
 
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
-       ALTER TABLE `orders` ADD INDEX `idx_user_status`(`user_id`, `status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_user_status`(`user_id`, `status`);
 
      ~ products: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
-       ALTER TABLE `products` ADD INDEX `idx_category`(`category`);
+       ALTER TABLE `products`
+           ADD INDEX `idx_category`(`category`);
 
      ~ users: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Cutting over...
-       ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 Tables are being renamed atomically...
 ```

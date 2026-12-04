@@ -67,7 +67,11 @@ func FormatSchemaFileForDialect(dialect schema.Dialect, content string) (string,
 		if dialect == schema.DialectMySQL && containsMySQLComment(parser.Canonicalize(stmt), false) {
 			return "", fmt.Errorf("cannot prove statement %d preserved its SQL: canonical SQL contains comments; format the schema file across multiple lines manually", i+1)
 		}
-		rendered, equivalent := formatDDLForDialect(dialect, parser, stmt, i == 0)
+		mode := layoutSchemaFileStatement
+		if i == 0 {
+			mode = layoutSchemaFileTable
+		}
+		rendered, equivalent := formatDDLForDialect(dialect, parser, stmt, mode)
 		if !equivalent {
 			return "", fmt.Errorf("formatter could not prove statement %d preserved its SQL", i+1)
 		}
@@ -179,32 +183,51 @@ func PostgresDesiredFileTable(content string) (string, error) {
 	return file.Table(), nil
 }
 
-// layoutDDLWithOptions applies the ordinary display layout and can force even
-// a one-column CREATE TABLE onto multiple lines for checked-in schema files.
-// The layout is plain string splitting on the statement's canonical text, so
-// it applies to any dialect's canonical form. Other statements stay unchanged.
-func layoutDDLWithOptions(ddl string, multilineCreate bool) string {
+// layoutMode says which surface a statement is laid out for.
+type layoutMode int
+
+const (
+	// layoutDisplay lays a statement out for a PR comment or the CLI. Every
+	// statement of a kind takes the same shape, whatever its length: an ALTER
+	// TABLE puts each clause beneath its table name, a CREATE TABLE puts each
+	// column on a line of its own, and a CREATE INDEX puts its table beneath
+	// the index name.
+	layoutDisplay layoutMode = iota
+	// layoutSchemaFileTable lays out the CREATE TABLE of a checked-in schema
+	// file, across multiple lines even when it has one column.
+	layoutSchemaFileTable
+	// layoutSchemaFileStatement lays out a schema file's later statements, such
+	// as its indexes, in the compact form the file has always used.
+	layoutSchemaFileStatement
+)
+
+// layoutDDL lays out a statement's canonical text for mode. The layout is
+// plain string splitting on the canonical text, so it applies to any
+// dialect's canonical form. Statements of other kinds stay unchanged.
+func layoutDDL(ddl string, mode layoutMode) string {
 	upperDDL := strings.ToUpper(ddl)
 
 	switch {
 	case strings.HasPrefix(upperDDL, "CREATE TABLE"):
-		return formatCreateTableWithOptions(ddl, multilineCreate)
+		return formatCreateTableWithOptions(ddl, mode)
 	case strings.HasPrefix(upperDDL, "ALTER TABLE"):
-		return formatAlterTable(ddl)
+		return formatAlterTable(ddl, mode == layoutDisplay)
+	case mode == layoutDisplay && createIndexPattern.MatchString(ddl):
+		return formatCreateIndex(ddl)
 	default:
 		return ddl
 	}
 }
 
-// formatAlterTable puts the table header of a multi-clause ALTER TABLE on its
-// first line and each clause on an indented line of its own. A trailing
-// partitioning clause, which follows the other clauses with no comma between
-// them, gets a line of its own after them. A statement with one clause, or
-// with only a partitioning clause, stays on one line.
-func formatAlterTable(ddl string) string {
+// formatAlterTable puts the table header of an ALTER TABLE on its first line
+// and each clause on an indented line of its own. A trailing partitioning
+// clause, which follows the other clauses with no comma between them, gets a
+// line of its own after them. Unless everyClause is set, a statement with one
+// clause, or with only a partitioning clause, stays on one line.
+func formatAlterTable(ddl string, everyClause bool) string {
 	body, partitioning := splitAlterPartitioning(ddl)
 	clauses := splitAlterClauses(body)
-	if partitioning == "" && len(clauses) <= 1 {
+	if !everyClause && partitioning == "" && len(clauses) <= 1 {
 		return ddl
 	}
 	// Extract table header (ALTER TABLE `name`) from first clause
@@ -306,7 +329,7 @@ func FormatDDLForDialect(dialect schema.Dialect, stmt string) string {
 		slog.Debug("DDL display formatting has no parser for this dialect; preserving original SQL", "dialect", dialect, "error", err)
 		return raw
 	}
-	formatted, equivalent := formatDDLForDialect(dialect, parser, raw, false)
+	formatted, equivalent := formatDDLForDialect(dialect, parser, raw, layoutDisplay)
 	if !equivalent {
 		slog.Debug("DDL display normalization changed the statement; preserving original SQL", "dialect", dialect)
 		return raw
@@ -545,14 +568,12 @@ func isIdentifierByte(c byte) bool {
 	return c == '_' || c == '$' || unicode.IsLetter(rune(c)) || unicode.IsDigit(rune(c))
 }
 
-// formatDDLForDialect formats one statement and reports whether the parser can
-// prove that the result is equivalent to the input. The strict schema-file
-// formatter asks it to line-break even a one-column CREATE TABLE; display
-// callers retain their established compact form.
-func formatDDLForDialect(dialect schema.Dialect, parser StatementParser, stmt string, multilineCreate bool) (string, bool) {
+// formatDDLForDialect lays one statement out for mode and reports whether the
+// parser can prove that the result is equivalent to the input.
+func formatDDLForDialect(dialect schema.Dialect, parser StatementParser, stmt string, mode layoutMode) (string, bool) {
 	raw := strings.TrimRight(strings.TrimSpace(stmt), ";") + ";"
 	canonical := parser.Canonicalize(raw)
-	formatted := layoutDDLWithOptions(canonical, multilineCreate)
+	formatted := layoutDDL(canonical, mode)
 	if dialect == schema.DialectMySQL {
 		formatted = lowercaseTypes(formatted)
 	}
@@ -645,10 +666,11 @@ func lowercaseUnquotedTypes(ddl string) string {
 
 // formatCreateTable formats a CREATE TABLE statement with line breaks.
 func formatCreateTable(ddl string) string {
-	return formatCreateTableWithOptions(ddl, false)
+	return formatCreateTableWithOptions(ddl, layoutDisplay)
 }
 
-func formatCreateTableWithOptions(ddl string, multiline bool) string {
+func formatCreateTableWithOptions(ddl string, mode layoutMode) string {
+	multiline := mode == layoutSchemaFileTable
 	// Find the opening parenthesis
 	openParen := findOpeningParen(ddl)
 	if openParen == -1 {
@@ -680,7 +702,7 @@ func formatCreateTableWithOptions(ddl string, multiline bool) string {
 	options := strings.TrimSpace(footer[1:]) // Skip the ")"
 	options, partition := splitPartitionClause(options)
 
-	if len(parts) <= 1 && !multiline {
+	if len(parts) <= 1 && mode == layoutSchemaFileStatement {
 		// Single column — no line-break formatting for columns,
 		// but still format table options if present
 		if options != "" || partition != "" {
@@ -1027,22 +1049,35 @@ func splitAlterClauses(ddl string) []string {
 
 // findTableNameEnd finds the end position of "ALTER TABLE tablename " in the DDL.
 func findTableNameEnd(ddl string) int {
-	upperDDL := strings.ToUpper(ddl)
-
-	// Try to find backtick-quoted table name: ALTER TABLE `tablename`
-	if idx := strings.Index(ddl, "` "); idx != -1 && idx > 12 {
-		return idx + 2
+	const prefix = "ALTER TABLE "
+	if !startsWithKeyword(ddl, "ALTER") || len(ddl) <= len(prefix) || !strings.EqualFold(ddl[:len(prefix)], prefix) {
+		return len(ddl)
 	}
-
-	// Try to find unquoted table name: ALTER TABLE tablename
-	// Skip "ALTER TABLE " (12 chars) and find the next space
-	if len(ddl) > 12 && strings.HasPrefix(upperDDL, "ALTER TABLE ") {
-		rest := ddl[12:]
-		if spaceIdx := strings.Index(rest, " "); spaceIdx != -1 {
-			return 12 + spaceIdx + 1
+	i := len(prefix)
+	// PostgreSQL's ALTER TABLE [ IF EXISTS ] [ ONLY ] name: the modifiers
+	// belong to the header, not to the first clause.
+	for _, modifier := range []string{"IF EXISTS ", "ONLY "} {
+		if len(ddl)-i > len(modifier) && strings.EqualFold(ddl[i:i+len(modifier)], modifier) {
+			i += len(modifier)
 		}
 	}
-
+	// The name runs to the first space outside a quoted region, so a quoted
+	// or schema-qualified name with a space or a dot inside it stays whole.
+	for i < len(ddl) {
+		c := ddl[i]
+		if isQuote(c) {
+			end, ok := quotedEnd(ddl, i)
+			if !ok {
+				return len(ddl)
+			}
+			i = end
+			continue
+		}
+		if c == ' ' {
+			return i + 1
+		}
+		i++
+	}
 	return len(ddl)
 }
 
@@ -1077,30 +1112,81 @@ func Canonicalize(ddl string) string {
 	return defaultParser.Canonicalize(ddl)
 }
 
-// WrapLongAlterClause puts the one clause of a formatted ALTER TABLE on an
-// indented line beneath its table name when the statement runs past width on
-// its one line, the way formatAlterTable lays out a statement with several
-// clauses. A statement already on several lines, one within width, or one
-// whose table name is not the next word after ALTER TABLE is returned as it
-// is, as is a wrap the dialect's parser does not read as the same statement.
-func WrapLongAlterClause(dialect schema.Dialect, formatted string, width int) string {
-	if len(formatted) <= width || strings.Contains(formatted, "\n") {
-		return formatted
+// createIndexPattern matches the start of a CREATE INDEX statement in either
+// dialect's canonical form.
+var createIndexPattern = regexp.MustCompile(`^(?i)CREATE\s+(UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?INDEX\s`)
+
+// createIndexClauses are the clauses of a PostgreSQL CREATE INDEX that follow
+// its column list, each of which gets a line of its own. WHERE is always last,
+// so nothing inside its predicate is taken for a clause.
+var createIndexClauses = []string{" INCLUDE ", " NULLS ", " WITH ", " TABLESPACE ", " WHERE "}
+
+// formatCreateIndex puts the index name of a CREATE INDEX on its first line,
+// the table and columns it indexes on an indented line beneath it, and each
+// clause after the column list on an indented line of its own:
+//
+//	CREATE INDEX CONCURRENTLY idx_orders_open
+//	    ON public.orders USING btree (user_id, created_at)
+//	    WHERE deleted_at IS NULL;
+//
+// Parentheses and quoted regions are opaque, so an index named "on call" or
+// an expression column is never split; an unterminated quote leaves the
+// statement whole.
+func formatCreateIndex(ddl string) string {
+	var lines []string
+	start, depth := 0, 0
+	sawOn := false
+	for i := 0; i < len(ddl); i++ {
+		c := ddl[i]
+		if isQuote(c) {
+			end, ok := quotedEnd(ddl, i)
+			if !ok {
+				return ddl
+			}
+			i = end - 1
+			continue
+		}
+		switch c {
+		case '(':
+			depth++
+			continue
+		case ')':
+			depth--
+			continue
+		}
+		if depth != 0 || c != ' ' {
+			continue
+		}
+		rest := ddl[i:]
+		var breaks bool
+		if !sawOn {
+			breaks = hasKeywordPrefix(rest, " ON ")
+			sawOn = breaks
+		} else {
+			for _, clause := range createIndexClauses {
+				if hasKeywordPrefix(rest, clause) {
+					breaks = true
+					break
+				}
+			}
+		}
+		if !breaks {
+			continue
+		}
+		lines = append(lines, strings.TrimSpace(ddl[start:i]))
+		start = i + 1
+		if hasKeywordPrefix(rest, " WHERE ") {
+			break
+		}
 	}
-	upper := strings.ToUpper(formatted)
-	if !strings.HasPrefix(upper, "ALTER TABLE ") ||
-		strings.HasPrefix(upper, "ALTER TABLE ONLY ") || strings.HasPrefix(upper, "ALTER TABLE IF ") {
-		return formatted
+	if !sawOn {
+		return ddl
 	}
-	end := findTableNameEnd(formatted)
-	if end >= len(formatted) {
-		return formatted
-	}
-	parser, err := ParserForDialect(dialect)
-	if err != nil {
-		slog.Debug("DDL display wrapping has no parser for this dialect; preserving unwrapped SQL", "dialect", dialect, "error", err)
-		return formatted
-	}
-	wrapped := strings.TrimSpace(formatted[:end]) + "\n    " + strings.TrimSpace(formatted[end:])
-	return keepEquivalentWrap(dialect, parser, formatted, wrapped, "alter-clause")
+	lines = append(lines, strings.TrimSpace(ddl[start:]))
+	return strings.Join(lines, "\n    ")
+}
+
+// hasKeywordPrefix reports whether s starts with keyword, ignoring case.
+func hasKeywordPrefix(s, keyword string) bool {
+	return len(s) >= len(keyword) && strings.EqualFold(s[:len(keyword)], keyword)
 }

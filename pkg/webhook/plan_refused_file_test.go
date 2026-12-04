@@ -27,7 +27,7 @@ func TestPlanCommentListsARefusedSchemaFileUnderCannotApply(t *testing.T) {
 	}
 
 	mixed := templates.RenderPlanComment(buildPlanCommentData(schema, plan(true), "staging", "", "octocat", "", "schemabot"))
-	assert.Contains(t, mixed, "```sql\nALTER TABLE public.posts ADD COLUMN title text;\n```\n", mixed)
+	assert.Contains(t, mixed, "```sql\nALTER TABLE public.posts\n    ADD COLUMN title text;\n```\n", mixed)
 	assert.NotContains(t, mixed, "```sql\n;\n```", "the refused file has no statement to show")
 	assert.Contains(t, mixed, "⛔ **Cannot apply**: 1 change the engine refuses to execute\n- `accounts`: "+reason+"\n", mixed)
 	assert.Contains(t, mixed, "📋 **Plan**: **1** table to alter\n", mixed)

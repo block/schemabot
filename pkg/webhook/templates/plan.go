@@ -2821,11 +2821,6 @@ func planChangeStatements(statements []string, tables map[string]string, dialect
 	return changes
 }
 
-// sqlBlockLineWidth is how long a one-clause ALTER TABLE in a PR comment's
-// SQL block may run on one line before its clause moves beneath the table
-// name, so the block's copy button never covers the statement.
-const sqlBlockLineWidth = 80
-
 // formatDDLBlocks formats each change as the content of its own SQL block,
 // as writePlanDDLBlocks describes, each statement starting a line of its own.
 func formatDDLBlocks(changes [][]string, dialect schema.Dialect) []string {
@@ -2845,7 +2840,7 @@ func formatDDLBlocks(changes [][]string, dialect schema.Dialect) []string {
 				}
 			}
 			for _, statementToFormat := range statementsToFormat {
-				formatted = append(formatted, ddl.WrapLongAlterClause(dialect, ddl.FormatDDLForDialect(dialect, statementToFormat), sqlBlockLineWidth))
+				formatted = append(formatted, ddl.FormatDDLForDialect(dialect, statementToFormat))
 			}
 		}
 		blocks = append(blocks, strings.Join(formatted, "\n"))
