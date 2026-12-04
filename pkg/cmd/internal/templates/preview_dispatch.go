@@ -276,6 +276,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhook.PreviewAggregateCheckFileCapBlocked())
 	case PreviewAggregateCheckQuotaReserved:
 		fmt.Print(webhook.PreviewAggregateCheckQuotaReserved())
+	case PreviewCommentQuotaWait:
+		fmt.Print(webhook.PreviewCommandWaitingForQuotaReset())
 	case PreviewAggregateCheckStopped:
 		fmt.Print(webhook.PreviewAggregateCheckStopped())
 	case PreviewAggregateCheckPlanBlocked:

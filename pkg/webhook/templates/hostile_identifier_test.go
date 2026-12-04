@@ -80,6 +80,7 @@ func TestHostileIdentifierNeverEscapesItsCodeSpan(t *testing.T) {
 		"no config for a hostile -d":                   RenderNoConfig(SchemaErrorData{DatabaseName: hostileIdentifier}),
 
 		"no managed schema changes for a hostile -e":      RenderNoManagedSchemaChanges(SchemaErrorData{Environment: hostileIdentifier}),
+		"command waiting for the quota reset":             RenderCommandWaitingForQuotaReset("apply", hostileIdentifier, "15:05 UTC"),
 		"command for a database that is not configured":   RenderPRCommandDatabaseNotConfigured(ActorAuthorizationCommentData{CommandName: "apply", Database: hostileIdentifier, Environment: hostileIdentifier}),
 		"reconciliation of one completed apply":           reconcileOne(false),
 		"reconciliation of one in-progress apply":         reconcileOne(true),
