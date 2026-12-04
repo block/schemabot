@@ -13,8 +13,12 @@ const rerunAdvice = "Run the command again; if it fails again, the SchemaBot ser
 
 // applyPRChangesCheckFailedMessage is the PR comment line for an apply or
 // apply-confirm that could not read the PR's changed files or its stored check
-// state.
-func applyPRChangesCheckFailedMessage(environment string) string {
+// state. Failures running the command again cannot clear get the line from
+// prFilesRetryCannotClearMessage instead of the rerun advice.
+func applyPRChangesCheckFailedMessage(err error, environment string) string {
+	if message, ok := prFilesRetryCannotClearMessage(err, "apply"); ok {
+		return message
+	}
 	return "SchemaBot could not check the schema changes in this PR" + forEnvironment(environment) + ", so the apply did not start. " + rerunAdvice
 }
 
