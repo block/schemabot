@@ -20,6 +20,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -317,6 +318,50 @@ func TestExecutePullSchema_StoppedPullCountsOnlyRoutedMembers(t *testing.T) {
 	assert.Contains(t, stopped[0], "member_count=4")
 	assert.Contains(t, stopped[0], "members_routed=2")
 	assert.Regexp(t, `members_finished=[01] `, stopped[0], "only the routed member that succeeded can have finished")
+}
+
+// A member whose entry selects none of the requested namespaces reads nothing,
+// so it never resolves its deployment's client: a deployment the pull does not
+// need cannot fail it.
+func TestPullTargetSchema_UnroutedMemberNeedsNoClient(t *testing.T) {
+	svc := pullTargetService(t, multiTargetPullEnv(), map[string]tern.Client{})
+	req := pullRequest()
+	req.Namespaces = []string{"testapp_a"}
+	target := routing.ExecutionTarget{
+		Deployment:   "not-configured",
+		Target:       "testapp-002",
+		DatabaseType: storage.DatabaseTypeMySQL,
+		Namespaces:   []string{"testapp_b"},
+	}
+
+	resp, err := svc.pullTargetSchema(t.Context(), req, target, req.Namespaces, ternv1.PullCatalogDetail_PULL_CATALOG_DETAIL_BASIC)
+	require.NoError(t, err)
+	assert.Empty(t, resp.Namespaces)
+	assert.Equal(t, "testapp", resp.Database)
+}
+
+// The pull's counts and its reads follow one routing rule, for a pull of every
+// namespace, of named ones, and for a target that selects none.
+func TestMemberRoutedFollowsTheReadRouting(t *testing.T) {
+	pinned := routing.ExecutionTarget{Target: "testapp-001", Namespaces: []string{"testapp_a"}}
+	open := routing.ExecutionTarget{Target: "testapp-002"}
+	for _, tt := range []struct {
+		name       string
+		target     routing.ExecutionTarget
+		namespaces []string
+		want       bool
+	}{
+		{name: "every namespace, pinned target", target: pinned, namespaces: []string{""}, want: true},
+		{name: "a namespace the target selects", target: pinned, namespaces: []string{"testapp_a"}, want: true},
+		{name: "a namespace the target does not select", target: pinned, namespaces: []string{"testapp_b"}},
+		{name: "a target that selects none", target: open, namespaces: []string{"testapp_b"}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			selected, _ := routeMemberNamespaces(tt.target, tt.namespaces)
+			assert.Equal(t, tt.want, memberRouted(tt.target, tt.namespaces))
+			assert.Equal(t, tt.want, len(selected) > 0, "the count and the read agree")
+		})
+	}
 }
 
 // linesContaining returns the log lines that contain substr.

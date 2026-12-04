@@ -87,13 +87,8 @@ func (s *Service) pullTargetSchema(
 	defer span.End()
 	start := time.Now()
 
-	client, err := s.ternClientContext(ctx, target.Deployment, req.Environment)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(otelcodes.Error, "resolve tern client failed")
-		return nil, fmt.Errorf("database %q (%s): %w", req.Database, req.Environment, err)
-	}
-
+	// Routing comes first: a member the pull reads nothing from never resolves
+	// its deployment's client, so that deployment cannot fail or stall the pull.
 	namespaces = s.memberPullNamespaces(req, target, namespaces)
 	connectionsPerCall := pullConnectionsPerNamespace(len(namespaces))
 
@@ -111,6 +106,13 @@ func (s *Service) pullTargetSchema(
 			"target", target.Target,
 			"selected_namespaces", target.Namespaces)
 		return merged, nil
+	}
+
+	client, err := s.ternClientContext(ctx, target.Deployment, req.Environment)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, "resolve tern client failed")
+		return nil, fmt.Errorf("database %q (%s): %w", req.Database, req.Environment, err)
 	}
 
 	isRemoteTarget := client.IsRemote()
@@ -271,36 +273,47 @@ func (s *Service) pullTargetNamespace(
 // explicitly requested namespace the target does not select is left out, since
 // the configuration does not place it there.
 func (s *Service) memberPullNamespaces(req apitypes.PullSchemaRequest, target routing.ExecutionTarget, namespaces []string) []string {
+	selected, skipped := routeMemberNamespaces(target, namespaces)
+	for _, namespace := range skipped {
+		s.logger.Debug("pull skips a requested namespace the target's entry does not select",
+			"database", req.Database,
+			"environment", req.Environment,
+			"deployment", target.Deployment,
+			"target", target.Target,
+			"namespace", namespace,
+			"selected_namespaces", target.Namespaces)
+	}
+	return selected
+}
+
+// routeMemberNamespaces is the routing rule memberPullNamespaces applies,
+// without logging: the namespaces the pull asks target for, and the requested
+// ones it skips because the target's entry does not select them. The pull's
+// counts read the same rule, so a member counted as routed is always a member
+// the pull reads.
+func routeMemberNamespaces(target routing.ExecutionTarget, namespaces []string) (selected, skipped []string) {
 	if len(target.Namespaces) == 0 {
-		return namespaces
+		return namespaces, nil
 	}
 	if len(namespaces) == 1 && namespaces[0] == "" {
-		return slices.Clone(target.Namespaces)
+		return slices.Clone(target.Namespaces), nil
 	}
-	selected := make([]string, 0, len(namespaces))
+	selected = make([]string, 0, len(namespaces))
 	for _, namespace := range namespaces {
 		if !target.Holds(namespace) {
-			s.logger.Debug("pull skips a requested namespace the target's entry does not select",
-				"database", req.Database,
-				"environment", req.Environment,
-				"deployment", target.Deployment,
-				"target", target.Target,
-				"namespace", namespace,
-				"selected_namespaces", target.Namespaces)
+			skipped = append(skipped, namespace)
 			continue
 		}
 		selected = append(selected, namespace)
 	}
-	return selected
+	return selected, skipped
 }
 
 // memberRouted reports whether a pull asks target for at least one namespace.
 // A target whose entry selects none of the requested namespaces is not read.
 func memberRouted(target routing.ExecutionTarget, namespaces []string) bool {
-	if len(namespaces) == 1 && namespaces[0] == "" {
-		return true
-	}
-	return len(target.Namespaces) == 0 || slices.ContainsFunc(namespaces, target.Holds)
+	selected, _ := routeMemberNamespaces(target, namespaces)
+	return len(selected) > 0
 }
 
 // membersRouted counts the targets a pull asks for at least one namespace.
