@@ -207,6 +207,20 @@ func withoutIgnoredTables(live map[string][]table.TableSchema, ignored engine.Ig
 	return kept
 }
 
+// keyspaceSchemaReads bounds how many keyspaces of one database a MySQL schema
+// load reads at once.
+const keyspaceSchemaReads = 20
+
+// keyspaceSchemaConnections is how many connections one keyspace's schema read
+// may hold. The keyspaces read at once share a budget of keyspaceSchemaReads
+// connections, so a database with many keyspaces is never sent more than one
+// connection per keyspace in flight, and one with few keyspaces lets each read
+// overlap its table reads up to the loader's own bound.
+func keyspaceSchemaConnections(keyspaceCount int) int {
+	inFlight := min(max(keyspaceCount, 1), keyspaceSchemaReads)
+	return max(min(keyspaceSchemaReads/inFlight, table.SchemaLoadConcurrency), 1)
+}
+
 // fetchBranchSchemaViaMySQL connects to the branch via MySQL using the branch
 // password and loads table schemas with LoadSchemaFromDB. This returns the
 // real-time schema, bypassing PlanetScale's cached GetBranchSchema API.
@@ -223,8 +237,9 @@ func (e *Engine) fetchBranchSchemaViaMySQL(ctx context.Context, password *ps.Dat
 
 	var mu sync.Mutex
 	result := make(map[string][]table.TableSchema, len(keyspaces))
+	connections := keyspaceSchemaConnections(len(keyspaces))
 	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(20)
+	g.SetLimit(keyspaceSchemaReads)
 
 	for _, keyspace := range keyspaces {
 		ks := keyspace
@@ -236,6 +251,10 @@ func (e *Engine) fetchBranchSchemaViaMySQL(ctx context.Context, password *ps.Dat
 				return fmt.Errorf("open branch MySQL for keyspace %s: %w", ks, err)
 			}
 			defer utils.CloseAndLog(db)
+			// The pool lives for this one read, so its connections stay open
+			// between table reads rather than being redialled.
+			db.SetMaxOpenConns(connections)
+			db.SetMaxIdleConns(connections)
 
 			if err := db.PingContext(gCtx); err != nil {
 				return fmt.Errorf("ping branch MySQL for keyspace %s: %w", ks, err)
@@ -657,8 +676,9 @@ func (e *Engine) fetchPlanSchema(ctx context.Context, client psclient.PSClient, 
 func (e *Engine) fetchVtgateSchema(ctx context.Context, dsn string, keyspaces []string) (map[string][]table.TableSchema, error) {
 	var mu sync.Mutex
 	result := make(map[string][]table.TableSchema, len(keyspaces))
+	connections := keyspaceSchemaConnections(len(keyspaces))
 	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(20)
+	g.SetLimit(keyspaceSchemaReads)
 
 	for _, keyspace := range keyspaces {
 		ks := keyspace
@@ -667,6 +687,9 @@ func (e *Engine) fetchVtgateSchema(ctx context.Context, dsn string, keyspaces []
 			if err != nil {
 				return fmt.Errorf("get vtgate connection for keyspace %s: %w", ks, err)
 			}
+			// The keyspace's pool is cached and serves only schema reads, so
+			// capping it here bounds this load without touching other callers.
+			db.SetMaxOpenConns(connections)
 			tables, err := table.LoadSchemaFromDB(gCtx, db, table.WithoutUnderscoreTables)
 			if err != nil {
 				return fmt.Errorf("load schema for keyspace %s: %w", ks, err)

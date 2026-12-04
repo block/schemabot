@@ -783,8 +783,14 @@ type PullSchemaRequest struct {
 	// those files applies. Empty means this call's namespaces are the whole
 	// import.
 	ImportNamespaces []string `protobuf:"bytes,8,rep,name=import_namespaces,json=importNamespaces,proto3" json:"import_namespaces,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// max_connections bounds how many connections this call opens to the target
+	// database at once. A caller that pulls several namespaces of one target
+	// concurrently splits its per-target budget across them, so the target sees
+	// no more than the budget however the namespaces overlap. Zero leaves the
+	// bound to the server.
+	MaxConnections uint32 `protobuf:"varint,9,opt,name=max_connections,json=maxConnections,proto3" json:"max_connections,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PullSchemaRequest) Reset() {
@@ -871,6 +877,13 @@ func (x *PullSchemaRequest) GetImportNamespaces() []string {
 		return x.ImportNamespaces
 	}
 	return nil
+}
+
+func (x *PullSchemaRequest) GetMaxConnections() uint32 {
+	if x != nil {
+		return x.MaxConnections
+	}
+	return 0
 }
 
 // PulledNamespace contains live schema content for a namespace. It describes
@@ -6254,7 +6267,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x05scope\x18\x02 \x01(\tR\x05scope\x1a:\n" +
 	"\fSchemasEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xcb\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf4\x02\n" +
 	"\x11PullSchemaRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -6263,7 +6276,8 @@ const file_tern_proto_rawDesc = "" +
 	"\tnamespace\x18\x05 \x01(\tR\tnamespace\x12A\n" +
 	"\x0ecatalog_detail\x18\x06 \x01(\x0e2\x1a.tern.v1.PullCatalogDetailR\rcatalogDetail\x12>\n" +
 	"\x1bskip_unrepresentable_tables\x18\a \x01(\bR\x19skipUnrepresentableTables\x12+\n" +
-	"\x11import_namespaces\x18\b \x03(\tR\x10importNamespaces\"\xcc\x06\n" +
+	"\x11import_namespaces\x18\b \x03(\tR\x10importNamespaces\x12'\n" +
+	"\x0fmax_connections\x18\t \x01(\rR\x0emaxConnections\"\xcc\x06\n" +
 	"\x0fPulledNamespace\x12<\n" +
 	"\x06tables\x18\x01 \x03(\v2$.tern.v1.PulledNamespace.TablesEntryR\x06tables\x12E\n" +
 	"\tartifacts\x18\x02 \x03(\v2'.tern.v1.PulledNamespace.ArtifactsEntryR\tartifacts\x12F\n" +

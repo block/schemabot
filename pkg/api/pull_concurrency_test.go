@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,13 +40,14 @@ type gatedPullClient struct {
 	hold   bool
 	onFull func()
 
-	mu       sync.Mutex
-	calls    int
-	stopped  int
-	inFlight int
-	peak     int
-	full     chan struct{}
-	fullOnce sync.Once
+	mu             sync.Mutex
+	calls          int
+	maxConnections []uint32
+	stopped        int
+	inFlight       int
+	peak           int
+	full           chan struct{}
+	fullOnce       sync.Once
 }
 
 func newGatedPullClient(gate int) *gatedPullClient {
@@ -55,6 +57,7 @@ func newGatedPullClient(gate int) *gatedPullClient {
 func (c *gatedPullClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
 	c.mu.Lock()
 	c.calls++
+	c.maxConnections = append(c.maxConnections, req.GetMaxConnections())
 	c.inFlight++
 	c.peak = max(c.peak, c.inFlight)
 	if c.inFlight >= c.gate {
@@ -108,6 +111,13 @@ func (c *gatedPullClient) counts() (calls, stopped int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.calls, c.stopped
+}
+
+// connectionLimits returns the connection limit each read was sent with.
+func (c *gatedPullClient) connectionLimits() []uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.maxConnections)
 }
 
 func (c *gatedPullClient) peakInFlight() int {
@@ -175,6 +185,46 @@ func TestExecutePullSchema_CapsConcurrentReadsAgainstOneTarget(t *testing.T) {
 
 	assert.Equal(t, pullNamespaceConcurrency, client.peakInFlight())
 	assert.Len(t, resp.Namespaces, len(namespaces))
+}
+
+// The namespaces of one target read at once share its connection budget: a
+// target with one namespace gives that read the whole budget, and a target with
+// more namespaces than the namespace cap splits it across the reads in flight,
+// so no pull holds more than the budget against one server.
+func TestExecutePullSchema_SplitsTargetConnectionsAcrossNamespaces(t *testing.T) {
+	cases := []struct {
+		namespaces int
+		perRead    uint32
+	}{
+		{namespaces: 1, perRead: 8},
+		{namespaces: 2, perRead: 4},
+		{namespaces: 3, perRead: 2},
+		{namespaces: pullNamespaceConcurrency, perRead: 2},
+		{namespaces: pullNamespaceConcurrency * 2, perRead: 2},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%d_namespaces", tc.namespaces), func(t *testing.T) {
+			namespaces := make([]string, 0, tc.namespaces)
+			for i := range tc.namespaces {
+				namespaces = append(namespaces, fmt.Sprintf("testapp_%d", i))
+			}
+			client := newGatedPullClient(min(tc.namespaces, pullNamespaceConcurrency))
+			svc := pullTargetService(t, EnvironmentConfig{Deployment: "eu", Targets: []TargetEntry{
+				{Target: "testapp-001", Namespaces: namespaces},
+			}}, map[string]tern.Client{"eu/production": client})
+
+			_, err := svc.ExecutePullSchema(t.Context(), pullRequest())
+			require.NoError(t, err)
+
+			limits := client.connectionLimits()
+			require.Len(t, limits, tc.namespaces)
+			for _, limit := range limits {
+				assert.Equal(t, tc.perRead, limit)
+			}
+			assert.LessOrEqual(t, int(tc.perRead)*client.peakInFlight(), pullTargetConnections,
+				"the reads in flight together stay inside the target's budget")
+		})
+	}
 }
 
 // A caller that hangs up part-way through a wide pull stops every read, and the

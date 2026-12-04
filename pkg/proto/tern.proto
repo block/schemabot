@@ -484,6 +484,12 @@ message PullSchemaRequest {
   // those files applies. Empty means this call's namespaces are the whole
   // import.
   repeated string import_namespaces = 8;
+  // max_connections bounds how many connections this call opens to the target
+  // database at once. A caller that pulls several namespaces of one target
+  // concurrently splits its per-target budget across them, so the target sees
+  // no more than the budget however the namespaces overlap. Zero leaves the
+  // bound to the server.
+  uint32 max_connections = 9;
 }
 
 enum PullCatalogDetail {

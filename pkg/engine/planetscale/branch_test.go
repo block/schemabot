@@ -882,3 +882,20 @@ func TestVerifyBranchMatchesDesiredWithRetry_TransientVSchemaReadErrors(t *testi
 		assert.Equal(t, branchValidationAttempts, client.reads)
 	})
 }
+
+// The keyspaces of one database read at once share a budget of
+// keyspaceSchemaReads connections: a database with one or two keyspaces lets
+// each read overlap its table reads, and one with many keyspaces gets one
+// connection per keyspace in flight, so the total never exceeds the budget.
+func TestKeyspaceSchemaConnections(t *testing.T) {
+	for _, tc := range []struct {
+		keyspaces, perKeyspace int
+	}{
+		{0, 8}, {1, 8}, {2, 8}, {3, 6}, {4, 5}, {10, 2}, {20, 1}, {150, 1},
+	} {
+		got := keyspaceSchemaConnections(tc.keyspaces)
+		assert.Equal(t, tc.perKeyspace, got, "%d keyspaces", tc.keyspaces)
+		inFlight := min(max(tc.keyspaces, 1), keyspaceSchemaReads)
+		assert.LessOrEqual(t, got*inFlight, keyspaceSchemaReads, "%d keyspaces stay inside the budget", tc.keyspaces)
+	}
+}

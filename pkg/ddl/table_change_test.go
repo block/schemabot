@@ -552,9 +552,9 @@ func TestSameTableChange_ClausesOutsideTheDiff(t *testing.T) {
 		{
 			name:         "an ENCRYPTION option the head changes on a file both sides edited",
 			approvedBase: table, headBase: table,
-			approved: "CREATE TABLE `t` (`id` bigint NOT NULL, `x` int, PRIMARY KEY (`id`)) ENGINE=InnoDB ENCRYPTION='Y'",
-			head:     "CREATE TABLE `t` (`id` bigint NOT NULL, `x` int, PRIMARY KEY (`id`)) ENGINE=InnoDB ENCRYPTION='N'",
-			wantSame: true,
+			approved:   "CREATE TABLE `t` (`id` bigint NOT NULL, `x` int, PRIMARY KEY (`id`)) ENGINE=InnoDB ENCRYPTION='Y'",
+			head:       "CREATE TABLE `t` (`id` bigint NOT NULL, `x` int, PRIMARY KEY (`id`)) ENGINE=InnoDB ENCRYPTION='N'",
+			wantReason: "table t: the approved commit generates [\"ALTER TABLE `t` ADD COLUMN `x` int NULL, ENCRYPTION='Y'\"] but the head generates [\"ALTER TABLE `t` ADD COLUMN `x` int NULL\"], and the head's base already runs []",
 		},
 		{
 			name:         "a COMPRESSION option the base set and the head drops",

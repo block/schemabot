@@ -36,9 +36,26 @@ const pullMemberConcurrency = 16
 
 // pullNamespaceConcurrency bounds how many of one target's namespaces are read
 // at once. Every namespace of a target lives on the same database server, so
-// this cap, not the member cap, is what bounds the connections one pull opens
-// against a single target.
+// the namespaces in flight share that target's connection budget
+// (pullTargetConnections) rather than each opening its own.
 const pullNamespaceConcurrency = 4
+
+// pullTargetConnections bounds how many connections one pull opens to a single
+// target. A wide environment is pulled by many callers every day, each pull
+// reaching every target, so the bound is per target rather than per call: the
+// namespaces read at once share it. It matches how many table reads the data
+// plane overlaps for one namespace, so a target with a single namespace gets
+// every read it can use.
+const pullTargetConnections = 8
+
+// pullConnectionsPerNamespace splits a target's connection budget across the
+// namespaces read at once, so a target pulled with every namespace in flight
+// still sees no more than pullTargetConnections. Each read keeps at least one
+// connection.
+func pullConnectionsPerNamespace(namespaceCount int) uint32 {
+	inFlight := min(max(namespaceCount, 1), pullNamespaceConcurrency)
+	return uint32(max(pullTargetConnections/inFlight, 1))
+}
 
 // pullTargetSchema fetches one execution target's live schema, one call per
 // namespace, and merges the results into a single response.
@@ -74,6 +91,7 @@ func (s *Service) pullTargetSchema(
 	}
 
 	namespaces = s.memberPullNamespaces(req, target, namespaces)
+	connectionsPerCall := pullConnectionsPerNamespace(len(namespaces))
 
 	isRemoteTarget := client.IsRemote()
 	s.logger.Info("ExecutePullSchema: calling PullSchema",
@@ -84,6 +102,7 @@ func (s *Service) pullTargetSchema(
 		"environment", req.Environment,
 		"pull_call_count", len(namespaces),
 		"explicit_namespace_count", len(req.Namespaces),
+		"max_connections_per_call", connectionsPerCall,
 		"is_remote", isRemoteTarget,
 	)
 
@@ -116,7 +135,7 @@ func (s *Service) pullTargetSchema(
 					"target", target.MemberID(), "namespace", namespace, "context_error", err)
 				return fmt.Errorf("pull namespace %q of target %s not started: %w", namespace, target.MemberID(), err)
 			}
-			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, importNamespaces, catalogDetail)
+			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, importNamespaces, catalogDetail, connectionsPerCall)
 			if err != nil {
 				span.RecordError(err, trace.WithAttributes(attribute.String("namespace", namespace)))
 				span.SetStatus(otelcodes.Error, "pull schema failed")
@@ -157,6 +176,7 @@ func (s *Service) pullTargetNamespace(
 	namespace string,
 	importNamespaces []string,
 	catalogDetail ternv1.PullCatalogDetail,
+	maxConnections uint32,
 ) (*ternv1.PullSchemaResponse, error) {
 	resp, pullErr := client.PullSchema(ctx, &ternv1.PullSchemaRequest{
 		Database:      req.Database,
@@ -169,6 +189,7 @@ func (s *Service) pullTargetNamespace(
 		// whether it reports every skipped table.
 		SkipUnrepresentableTables: req.SkipUnrepresentableTables,
 		ImportNamespaces:          importNamespaces,
+		MaxConnections:            maxConnections,
 	})
 	if pullErr == nil {
 		return resp, nil
