@@ -142,6 +142,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentPlanUnmanagedSchema())
 	case PreviewCommentPlanExemptTables:
 		fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables())
+	case PreviewCommentPlanInvalidIndexUndeclared:
+		fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesInvalidIndexUndeclared())
 	case PreviewCommentPlanEnumLabelKept:
 		fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesEnumLabelKept())
 	case PreviewCommentPlanRollbackBlockers:
@@ -274,6 +276,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhook.PreviewAggregateCheckFileCapBlocked())
 	case PreviewAggregateCheckQuotaReserved:
 		fmt.Print(webhook.PreviewAggregateCheckQuotaReserved())
+	case PreviewCommentQuotaWait:
+		fmt.Print(webhook.PreviewCommandWaitingForQuotaReset())
 	case PreviewAggregateCheckStopped:
 		fmt.Print(webhook.PreviewAggregateCheckStopped())
 	case PreviewAggregateCheckPlanBlocked:
@@ -339,6 +343,10 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejected())
 	case PreviewCommentBlockedByPriorEnv:
 		fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnv())
+	case PreviewCommentPendingPriorTenant:
+		fmt.Print(webhooktemplates.PreviewCommentPendingPriorTenant())
+	case PreviewCommentBlockedByPriorCheck:
+		fmt.Print(webhooktemplates.PreviewCommentBlockedByPriorCheck())
 	case PreviewCommentBlockedByPriorFailed:
 		fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvFailed())
 	case PreviewCommentBlockedByPriorInProg:

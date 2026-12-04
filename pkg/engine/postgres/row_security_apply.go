@@ -21,43 +21,48 @@ import (
 )
 
 // A policy replacement is one reviewed operation and one transaction. Never
-// split its statements into ordinary independently committed DDL tasks.
-func planRowSecurityOperation(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredWithRowSecurity, tableOwner string) ([]engine.TableChange, error) {
+// split its statements into ordinary independently committed DDL tasks. The
+// advisories are what the diff observed on the live table and left alone.
+func planRowSecurityOperation(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredWithRowSecurity, tableOwner string) ([]engine.TableChange, []schemadiff.Advisory, error) {
 	// Equality is a catalog comparison, not execution authority. Avoid taking
 	// an exclusive target lock or requiring table ownership for unchanged files.
 	live, err := schemadiff.Introspect(ctx, pool, namespace, desired.Table())
 	if errors.Is(err, schemadiff.ErrTableNotFound) {
-		return planCreateWithRowSecurity(ctx, pool, namespace, desired, tableOwner)
+		changes, err := planCreateWithRowSecurity(ctx, pool, namespace, desired, tableOwner)
+		return changes, nil, err
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	wanted, err := schemadiff.IntrospectDesiredWithRowSecurity(ctx, pool, namespace, desired)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	// The diff observes what it declines to change, such as an invalid index
+	// no schema file declares, whether or not the file changes the table.
+	advisories := schemadiff.Advisories(live, wanted)
 	if _, err := schemadiff.DiffWithRowSecurity(namespace, live, wanted); err == nil {
-		return nil, nil
+		return nil, advisories, nil
 	} else if !errors.Is(err, schemadiff.ErrUnsupportedChange) {
-		return nil, err
+		return nil, nil, err
 	}
 	if mixed, err := tableDefinitionDiffers(namespace, live, wanted); err != nil {
-		return nil, err
+		return nil, nil, err
 	} else if mixed {
-		return nil, &mixedRowSecurityChangeError{table: desired.Table()}
+		return nil, nil, &mixedRowSecurityChangeError{table: desired.Table()}
 	}
 	// A delta still needs the executor's locked admission and fresh comparison.
 	preview, err := executor.PreviewRowSecurity(ctx, pool, namespace, desired, executor.Budget{
 		LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit,
 	})
 	if refusal, ok := unsupportedRowSecurityShape(namespace, live, err); ok {
-		return nil, refusal
+		return nil, nil, refusal
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(preview.Statements) == 0 {
-		return nil, nil
+		return nil, advisories, nil
 	}
 	reason := "Row security changes alter who can access rows, so review the complete policy and settings replacement"
 	if denied := newlyDeniedCommands(live.RowSecurity, wanted.RowSecurity); len(denied) > 0 {
@@ -67,7 +72,7 @@ func planRowSecurityOperation(ctx context.Context, pool *pgxpool.Pool, namespace
 		Table: desired.Table(), Operation: ddl.StatementAlterTable,
 		DDL:      strings.Join(preview.Statements, ";\n"),
 		IsUnsafe: true, UnsafeReason: reason,
-	}}, nil
+	}}, advisories, nil
 }
 
 // policyGrant is a command a row security policy can grant, with what a role
@@ -164,13 +169,14 @@ func joinSeries(items []string, conjunction string) string {
 }
 
 // unsupportedRowSecurityShape turns the executor's refusal of a table shape
-// the row security path cannot manage, such as a table in a foreign key
-// relationship, into a plan refusal that names the table and the shape. The
+// the row security path cannot manage, such as a table another table's
+// foreign key references, into a plan refusal that names the table and the
+// shape. The
 // refusal stays until the file or the table changes, so planning again
 // cannot clear it. Any other error, privileges included, is not one.
 //
-// A table the target lacks has an empty live model: its keys are the file's
-// own, so the refusal names the shape without listing them.
+// A table the target lacks has an empty live model: no live key references
+// it, so the refusal names the shape without listing keys.
 //
 // A table that has no row security yet gets its other changes planned once
 // the file declares none. A table that already has some keeps it whatever
@@ -186,8 +192,8 @@ func unsupportedRowSecurityShape(namespace string, live schemadiff.Model, err er
 		return nil, false
 	}
 	why := rowSecurityShapePhrase(shape)
-	if keys := foreignKeyRelationships(namespace, live); errors.Is(shape, schemadiff.ErrUnrenderableForeignKey) && len(keys) > 0 {
-		why = "it is in a foreign key relationship (" + strings.Join(quoteAll(keys), ", ") + ")"
+	if keys := blockingForeignKeys(namespace, live); errors.Is(shape, schemadiff.ErrUnrenderableForeignKey) && len(keys) > 0 {
+		why = "a foreign key references it (" + strings.Join(quoteAll(keys), ", ") + ")"
 	}
 	next := "remove the row security statements from its schema file, then plan again"
 	if hasRowSecurity(live.RowSecurity) {
@@ -218,7 +224,7 @@ var rowSecurityShapePhrases = []struct {
 	{schemadiff.ErrMultipleOwnedSequences, "it has a column whose default uses more than one sequence the column owns"},
 	{schemadiff.ErrUnrenderablePartition, "it is a partition of a partitioned table"},
 	{schemadiff.ErrUnrenderableInheritance, "it uses table inheritance"},
-	{schemadiff.ErrUnrenderableForeignKey, "it is in a foreign key relationship"},
+	{schemadiff.ErrUnrenderableForeignKey, "a foreign key references it"},
 	{schemadiff.ErrUnrenderableUnlogged, "it is unlogged"},
 	{schemadiff.ErrUnrenderableVirtual, "it has a virtual generated column"},
 	{schemadiff.ErrUnrenderableToastOptions, "it sets TOAST storage parameters"},
@@ -243,12 +249,16 @@ func rowSecurityShapePhrase(shape error) string {
 	return "of a part of its definition SchemaBot cannot compare yet"
 }
 
-// foreignKeyRelationships names a table's own foreign keys and the foreign
-// keys of other tables that reference it, as "table.constraint".
-func foreignKeyRelationships(namespace string, m schemadiff.Model) []string {
+// blockingForeignKeys names the foreign keys that keep row security off a
+// table, as "table.constraint": every key of another table that references
+// it, and a key of its own that references its own columns through a
+// standalone unique index. The table's other keys are declared in its file
+// with its row security, so they are not named: an author who removed them
+// would get the same refusal.
+func blockingForeignKeys(namespace string, m schemadiff.Model) []string {
 	var keys []string
 	for _, con := range m.Constraints {
-		if con.ForeignKey {
+		if con.ForeignKey && con.SelfReferencesStandaloneIndex {
 			keys = append(keys, m.Table+"."+con.Name)
 		}
 	}

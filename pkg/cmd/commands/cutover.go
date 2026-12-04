@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // CutoverCmd triggers cutover for a deferred schema change.
@@ -44,10 +45,12 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 			fmt.Println("✓ Schema change already complete")
 			tables := result.Tables
 			if len(tables) > 0 {
+				// The table names and DDL come from the schema files, so their
+				// control runes are removed; the DDL keeps its line breaks.
 				fmt.Println("Tables:")
 				for _, tbl := range tables {
 					if tbl.DDL != "" {
-						fmt.Printf("  %s: %s\n", tbl.TableName, tbl.DDL)
+						fmt.Printf("  %s: %s\n", ui.TerminalSafeLine(tbl.TableName), ui.TerminalSafe(tbl.DDL))
 					}
 				}
 			}

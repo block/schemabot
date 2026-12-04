@@ -28,12 +28,9 @@ If you already ran [`schemabot init`](init.md), you can try the PR workflow from
 ## Before You Start
 
 1. **Put your schema directory on GitHub.** SchemaBot reads `schemabot.yaml` and the schema files from the PR branch, so the directory `init` wrote (`schema/` by default) must be in a GitHub repository you can install an App on.
-2. **Get a webhook URL.** GitHub delivers PR comments to SchemaBot's `POST /webhook` endpoint.
-    - **On a laptop**, use [smee.io](https://smee.io), which GitHub [recommends](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries#setup) for webhook development. Open https://smee.io, click **Start a new channel**, and keep the channel URL for step 1. Then forward the channel to SchemaBot, and leave this running:
-      ```bash
-      npx smee-client --url https://smee.io/your-channel --target http://localhost:8080/webhook
-      ```
-    - **On a deployed server**, use its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
+2. **Decide how GitHub's events reach SchemaBot.**
+    - **On a laptop**, there is nothing to set up. GitHub cannot reach a laptop, so `schemabot serve --poll` reads the App's events from its delivery log on GitHub instead, about once a second. It only makes requests to GitHub, so it works on any network that can reach GitHub, with nothing in between. A comment gets its 👀 reaction within a few seconds.
+    - **On a deployed server**, GitHub sends events to its public URL, `https://your-domain.com/webhook`. See [Webhook Ingress](#webhook-ingress).
 
 ## Create the App from the CLI
 
@@ -45,7 +42,7 @@ schemabot github create-app --org acme-corp --webhook-url https://schemabot.acme
 
 - `--org` creates the App under an organization. Without it, the App belongs to your personal account.
 - `--name` sets the App's name, which must be unique on GitHub. The default is `schemabot-<org>`, or `schemabot-<your username>`.
-- `--webhook-url` is where GitHub sends events. Without it, set the URL later under **Webhook** in the App's settings. Until then, GitHub records each delivery as failed.
+- `--webhook-url` is where GitHub sends events. Leave it out for a laptop: the App gets a placeholder URL, GitHub records each delivery as failed, and `schemabot serve --poll` reads them from that record. For a deployed server, set it now or later under **Webhook** in the App's settings.
 - `--no-browser` prints the setup URL instead of opening a browser. The URL is on `127.0.0.1`, so open it on the same machine.
 - `--schema-dir` is where `schemabot init` wrote your schema files (default `schema`). See the test repository below.
 
@@ -83,7 +80,7 @@ Go to **Settings > Developer settings > GitHub Apps > New GitHub App** ([direct 
 | Field | Value |
 |-------|-------|
 | **Active** | Checked |
-| **Webhook URL** | Your smee channel URL on a laptop, or `https://your-domain.com/webhook` |
+| **Webhook URL** | `https://webhook-url-not-set.invalid/webhook` on a laptop, or `https://your-domain.com/webhook` |
 | **Webhook secret** | Generate a random secret (save it for later) |
 
 Generate a webhook secret:
@@ -219,7 +216,15 @@ You should see:
 {"level":"INFO","msg":"starting server","port":"8080"}
 ```
 
-If the log says `GitHub App not configured — webhook endpoint disabled` instead, the `github:` block is still empty. On a laptop, keep this running alongside the smee client from [Before You Start](#before-you-start).
+If the log says `GitHub App not configured — webhook endpoint disabled` instead, the `github:` block is still empty.
+
+On a laptop, add `--poll`:
+
+```bash
+SCHEMABOT_CONFIG_FILE=~/schemabot-server.yaml schemabot serve --poll
+```
+
+The server then also logs `reading GitHub events from the App's delivery log`. It acts only on events that happen after it starts, and it listens on `127.0.0.1` only. It refuses an App whose webhook URL points at a server, because that server already acts on the App's events: use an App of your own, made with `schemabot github create-app`.
 
 ## 6. Add `schemabot.yaml` Config to Your Repository
 
@@ -349,7 +354,8 @@ The same edit reconciles drift on any database, not only a new one. See [Reconci
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SCHEMABOT_CONFIG_FILE` | Yes | — | Path to server config YAML |
+| `SCHEMABOT_CONFIG_FILE` | One of these two | — | Path to server config YAML |
+| `SCHEMABOT_CONFIG` | One of these two | — | The server config YAML itself, for hosts that cannot mount a file |
 | `STORAGE_DSN` | No | — | Fallback storage DSN if `storage.dsn` is not set in config |
 | `GITHUB_APP_ID` | No | — | Fallback if `github.app-id` is not set in config |
 | `PORT` | No | `8080` | HTTP server port |
@@ -370,7 +376,7 @@ See [deploy/aws/](../deploy/aws/) for a complete example using App Runner.
 
 If SchemaBot runs on Kubernetes, pods aren't publicly accessible by default. You'll need an ingress path — for example, an API Gateway or reverse proxy in front of an internal load balancer, or an ingress controller like nginx or Traefik with a route to `/webhook`.
 
-For local development and PR testing, [smee.io](https://smee.io) proxies GitHub webhooks to your machine, so you can test the full PR workflow without deploying anything. [Before You Start](#before-you-start) sets it up. To test against an App that already serves a deployment, temporarily set its **Webhook URL** to the smee channel URL, and switch it back to your production endpoint when done.
+For local development and PR testing, `schemabot serve --poll` needs no ingress at all: it reads the App's events from GitHub's delivery log (see [Before You Start](#before-you-start)). Use an App of its own: `--poll` refuses an App whose webhook already reaches a deployment, since both servers would act on every event.
 
 ### IP Allowlisting
 

@@ -45,7 +45,14 @@
 
 For guided local setup, start with [the initialization wizard](init.md).
 
-SchemaBot loads config from the `SCHEMABOT_CONFIG_FILE` environment variable.
+SchemaBot loads its config from one of two environment variables. Set exactly one; with both, the server refuses to start.
+
+| Variable | Holds | Use it when |
+|---|---|---|
+| `SCHEMABOT_CONFIG_FILE` | The path of a YAML file | You can mount or ship a file: a VM, Docker with a volume, Kubernetes with a ConfigMap |
+| `SCHEMABOT_CONFIG` | The YAML itself | The host sets environment variables but can't mount a file, such as AWS ECS Express Mode, Fly.io or Cloud Run |
+
+Either way the config goes through the same strict parse and validation. Keep secrets out of it: use `env:`, `file:` or `secretsmanager:` references, so the config can be stored and shown without exposing credentials. On AWS ECS, store the YAML in a Secrets Manager secret and inject it into `SCHEMABOT_CONFIG` with the container's `secrets` setting: the task definition then holds only the secret's ARN, which keeps it well under ECS's 64 KiB task definition limit. Values are read once at startup, so restart the service after changing the config.
 
 ## Local Mode
 
@@ -2631,7 +2638,24 @@ By default (`auth.type: none` or unset) the SchemaBot API is unauthenticated —
 - **Read tier** — visibility: `status`, `progress`, `logs`, `locks` (list), history, database discovery, and `pull` (read a live schema).
 - **Write tier** — anything that stages or makes a change: `plan`, `apply`, controls (`stop`/`start`/`cutover`/`revert`/`skip-revert`/`rollback`), `unlock`, and settings mutation. `plan` is a write because it stages a change against a database.
 
-Any unclassified `/api` route is treated as write (fail-closed). For the hosted server, `/webhook` and health endpoints are exempt — webhooks authenticate themselves via HMAC. The internal local host instead requires its private credential on every route, including probes; see [AZ-6](invariants.md#az-6-local-hosting-preserves-its-boundaries). Prometheus metrics are served on a dedicated listener (see [Metrics](#metrics)), not on the API port. Two authenticators are available.
+Any unclassified `/api` route is treated as write (fail-closed). For the hosted server, `/webhook` and health endpoints are exempt — webhooks authenticate themselves via HMAC. The internal local host instead requires its private credential on every route, including probes; see [AZ-6](invariants.md#az-6-local-hosting-preserves-its-boundaries). Prometheus metrics are served on a dedicated listener (see [Metrics](#metrics)), not on the API port. Three authenticators are available.
+
+### Named API tokens
+
+The server accepts a fixed set of named bearer tokens. Each caller sends `Authorization: Bearer <token>` and acts as `token:<name>`.
+
+```yaml
+auth:
+  type: token
+  tokens:
+    - name: laptop                                       # required, unique
+      token: secretsmanager:schemabot/api-tokens#laptop  # required: env:, file:, secretsmanager:, or a literal
+      access: write                                      # optional: read (default) or write
+    - name: dashboard
+      token: env:SCHEMABOT_DASHBOARD_TOKEN
+```
+
+A token configured `access: write` clears both tiers. Every other token is read-only: it clears the read tier and gets `403` on a write. A missing or unknown token gets `401`. Startup fails when an `access` value is not `read` or `write`, when a reference does not resolve or resolves to an empty value, when a value is shorter than 32 characters or contains whitespace, or when two names share a value.
 
 ### OIDC (Bearer tokens)
 

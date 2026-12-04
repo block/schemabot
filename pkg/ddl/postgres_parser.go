@@ -724,8 +724,9 @@ func (postgresStatementParser) CanonicalizeUnqualified(ddl string) string {
 	})
 }
 
-// canonicalizePostgres parses exactly one statement, lets rewrite edit its
-// parse tree, and deparses the result. It returns the input unchanged when
+// canonicalizePostgres parses exactly one statement, writes a cast negative
+// constant back as the number it means (foldNegativeLiteralCasts), lets
+// rewrite edit its parse tree, and deparses the result. It returns the input unchanged when
 // parsing or deparsing fails or when the input holds more than one statement,
 // so canonicalization never truncates its input.
 func canonicalizePostgres(ddl string, rewrite func(stmt *pgproto.Node)) string {
@@ -734,6 +735,7 @@ func canonicalizePostgres(ddl string, rewrite func(stmt *pgproto.Node)) string {
 		return ddl
 	}
 	stmt := result.GetStmts()[0].GetStmt()
+	foldNegativeLiteralCasts(stmt.ProtoReflect())
 	rewrite(stmt)
 	canonical, err := pgquery.Deparse(result)
 	if err != nil {

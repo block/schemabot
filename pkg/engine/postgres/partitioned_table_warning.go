@@ -23,10 +23,11 @@ const linterPartitionedTableWithoutPartitions = "partitioned_table_without_parti
 // partitioned has no partitions. A partitioned table holds no rows itself, and
 // a schema file declares only the parent, so every insert into the table fails
 // until someone creates a partition outside SchemaBot. A plan that creates the
-// table always warns. A plan for a partitioned table that already exists warns
-// while the live table still has no partitions, so the warning stays on every
-// plan until the partitions exist. Neither change is unsafe, so this is a
-// warning, not a block. A file that also declares row security never reaches
+// table always warns. A plan that changes a partitioned table that already
+// exists warns while the live table still has no partitions. A plan that
+// leaves the table alone does not warn: its warning is about the change a
+// reviewer is reading, and the plan that created the table already said so.
+// Neither change is unsafe, so this is a warning, not a block. A file that also declares row security never reaches
 // here with a partitioned table: row security on one is refused.
 func partitionedTableWarnings(ctx context.Context, pool *pgxpool.Pool, database, namespace string, definition statement.DesiredSchema, changes []engine.TableChange) ([]engine.LintViolation, error) {
 	if !definition.Partitioned() {
@@ -39,6 +40,11 @@ func partitionedTableWarnings(ctx context.Context, pool *pgxpool.Pool, database,
 	if creates {
 		return []engine.LintViolation{partitionedTableWarning(table,
 			"before the application writes to it")}, nil
+	}
+	if len(changes) == 0 {
+		slog.Debug("PostgreSQL partitioned table warning skipped: the plan leaves the table alone",
+			"database", database, "namespace", namespace, "table", table)
+		return nil, nil
 	}
 	empty, err := livePartitionedTableIsEmpty(ctx, pool, namespace, table)
 	if err != nil {

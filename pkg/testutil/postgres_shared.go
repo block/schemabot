@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -116,6 +117,20 @@ func takeSharedPostgres(name string) (string, bool) {
 	}
 	sharedPostgres.holder = name
 	return name, true
+}
+
+// RunWithSharedPostgres runs a package's tests and then stops the shared
+// server, for a TestMain to pass to os.Exit. A failure to stop the server
+// fails the run even when every test passed.
+func RunWithSharedPostgres(m *testing.M) int {
+	code := m.Run()
+	if err := StopSharedPostgres(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	return code
 }
 
 // StopSharedPostgres stops the shared server, if a test started it.

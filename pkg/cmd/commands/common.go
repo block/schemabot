@@ -644,11 +644,15 @@ func populateControlDisplayFields(database *string, progressResult *apitypes.Pro
 		return
 	}
 	if *database == "" {
+		// Kept as the server sent it, because the --json acknowledgement
+		// reports it to scripts; every human-readable print removes its
+		// control runes.
 		*database = progressResult.Database
 	}
 }
 
 func formatControlTarget(applyID, database, environment string) string {
+	database = ui.TerminalSafeLine(database)
 	if database != "" {
 		return fmt.Sprintf("%s/%s (apply %s)", database, environment, applyID)
 	}
@@ -689,8 +693,13 @@ func writeNarrowedTo(planResult *apitypes.PlanResponse) {
 // rollout-wide apply (apitypes.ApplyRequest.RendersRollout). Each caller
 // decides it for its own output, so a new caller has to decide it rather than
 // inherit it.
+//
+// lockID is the lock row the caller's acquire reported, sent with the apply
+// so the server refuses it when that lock is no longer held rather than
+// running it with no lock. It is zero under --no-lock and from a server that
+// does not report the row, and then names no lock.
 func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResponse, rendersRollout bool, database, environment, caller, override, operation string,
-	deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
+	lockID int64, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
 
 	if planResult.PlanID == "" {
 		return "", &notSubmittedError{err: fmt.Errorf("no plan_id in response")}
@@ -706,7 +715,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		var applyErr error
 		// A narrowed plan is applied to the member it was made for and nowhere
 		// else; the server refuses to run it rollout-wide.
-		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, options)
+		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, lockID, options)
 		return applyErr
 	})
 	err = reportChangeGate(err, environment, operation, strings.TrimSpace(override) != "", format == OutputFormatJSON)
@@ -739,7 +748,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 
 	label := strings.ToUpper(operation[:1]) + operation[1:]
 	if applyID != "" {
-		fmt.Printf("\n%s started: %s\n", label, applyID)
+		fmt.Printf("\n%s started: %s\n", label, ui.TerminalSafeLine(applyID))
 	} else {
 		fmt.Printf("\n%s started successfully.\n", label)
 	}
@@ -822,8 +831,8 @@ func submitRefusedByServer(err error) bool {
 // command holds nothing it could release, so cause is returned alone and no
 // unlock command is offered.
 //
-// A release the server may have received without answering leaves it unknown
-// whether the lock is still held, so the operator is told that instead of
+// A release whose result is unknown (see lockReleaseOutcomeUnknown) may have
+// removed the lock, so the operator is told it may still be held instead of
 // being told the lock was kept.
 func releaseUnsubmittedLock(ep, database, dbType, owner string, lockID int64, cause error) error {
 	if lockID == 0 {
@@ -848,13 +857,28 @@ func releaseUnsubmittedLock(ep, database, dbType, owner string, lockID int64, ca
 	case errors.Is(err, client.ErrLockNotOwned):
 		templates.WriteUnsubmittedLockHeldByAnotherOwner(database, dbType)
 		return cause
-	case client.ServerMayHaveActed(err):
+	case lockReleaseOutcomeUnknown(err):
 		templates.WriteUnsubmittedLockReleaseUnknown(database, dbType)
 		return errors.Join(cause, fmt.Errorf("release lock for %s: %w", database, err))
 	default:
 		templates.WriteUnsubmittedLockKept(database, dbType, err)
 		return errors.Join(cause, fmt.Errorf("release lock for %s: %w", database, err))
 	}
+}
+
+// lockReleaseOutcomeUnknown reports whether a failed lock release leaves it
+// unknown whether the lock is still held. The server may have received the
+// release without answering, or it may have answered with a server error. Any
+// 5xx counts: a gateway in front of the server can answer 502, 503 or 504
+// after the server released the lock, and the server answers 500 for a
+// storage error that can follow a delete that committed. A 4xx is the server
+// refusing the release before it deleted anything, so the lock was kept.
+func lockReleaseOutcomeUnknown(err error) bool {
+	if client.ServerMayHaveActed(err) {
+		return true
+	}
+	apiErr, ok := errors.AsType[*client.APIError](err)
+	return ok && apiErr.Status >= 500
 }
 
 // reportUnansweredLockAcquire is called when the request to take the database
@@ -913,14 +937,16 @@ func sameLockHeldBefore(before, lock *client.LockInfo) bool {
 // planErrorsRefusal refuses a plan the server reported errors for. Under JSON
 // output the error itself names each plan error, as the other refusals do
 // there; otherwise the errors are listed on stdout and the error says only
-// that the plan has errors. what names the plan, such as "rollback plan".
+// that the plan has errors. what names the plan, such as "rollback plan". A
+// plan error can quote the schema files, so the listed errors have their
+// control runes removed and keep their line breaks.
 func planErrorsRefusal(what string, planErrors []string, format OutputFormat) error {
 	if format == OutputFormatJSON {
 		return fmt.Errorf("%s has errors: %s", what, strings.Join(planErrors, "; "))
 	}
 	fmt.Println("Errors:")
 	for _, e := range planErrors {
-		fmt.Printf("  - %s\n", e)
+		fmt.Printf("  - %s\n", ui.TerminalSafe(e))
 	}
 	return fmt.Errorf("%s has errors", what)
 }
@@ -949,12 +975,13 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 	return options
 }
 
-// printWatchInstructions prints the "To watch and manage" hint.
+// printWatchInstructions prints the "To watch and manage" hint. The apply ID
+// is the one the server answered with, so control runes are removed from it.
 func printWatchInstructions(applyID, database, environment string) {
 	if applyID != "" {
-		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(applyID, environment))
+		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(ui.TerminalSafeLine(applyID), environment))
 	} else {
-		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
+		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", ui.TerminalSafeLine(database), "-e", environment))
 	}
 }
 

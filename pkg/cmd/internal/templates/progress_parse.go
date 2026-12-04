@@ -90,8 +90,12 @@ type ProgressOperation struct {
 
 // TableProgress represents progress for a single table schema change.
 type TableProgress struct {
-	TableName  string
-	Deployment string
+	// ContinuesStep marks a row after the one for the step's own table, in a
+	// step that runs several statements as one transaction. It shares that
+	// row's state and shows no progress of its own.
+	ContinuesStep bool
+	TableName     string
+	Deployment    string
 	// Target is the address within Deployment this table's copy ran against. One
 	// deployment can address several targets, each copying the same table
 	// separately, so a section scoped to a deployment alone would merge them.
@@ -193,23 +197,46 @@ const (
 	TaskCancelled = "cancelled" // Table was never executed due to earlier failure
 )
 
+// terminalSafeMetadata copies a progress response's display metadata with
+// the control runes removed from every value, since the renderers print the
+// values they recognize. A line break or tab can sit only between the tokens
+// of a JSON value, never inside one of its strings, so a JSON payload such as
+// the VSchema changes still decodes; the escapes it decodes are removed where
+// it is rendered. The statement position and build work are decoded from the
+// raw metadata.
+func terminalSafeMetadata(metadata map[string]string) map[string]string {
+	if metadata == nil {
+		return nil
+	}
+	cleaned := make(map[string]string, len(metadata))
+	for key, value := range metadata {
+		cleaned[key] = ui.TerminalSafeLine(value)
+	}
+	return cleaned
+}
+
 // ParseProgressResponse converts a typed ProgressResponse to ProgressData for
-// rendering. Failure and throttle text is relayed from the engine and the
-// database, so control runes are removed before it reaches the terminal.
+// rendering. Every surface that shows an apply's progress reads it from here,
+// so this is where the text the server sends is made safe to print: control
+// runes are removed from the identifiers it echoes back (apply, database,
+// environment, engine, deployment, target, table, namespace, shard), from the
+// states it reports and from the DDL, from the failure and throttle text the
+// engine and the database relay, and from the engine's metadata, which carries
+// the deploy request URL, the latest setup event and the statement in flight.
 func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 	data := ProgressData{
-		ApplyID:        result.ApplyID,
-		Database:       result.Database,
-		Environment:    result.Environment,
+		ApplyID:        ui.TerminalSafeLine(result.ApplyID),
+		Database:       ui.TerminalSafeLine(result.Database),
+		Environment:    ui.TerminalSafeLine(result.Environment),
 		Caller:         result.Caller,
 		PullRequestURL: result.PullRequest,
-		State:          state.NormalizeState(result.State),
-		Engine:         result.Engine,
+		State:          state.NormalizeState(ui.TerminalSafeLine(result.State)),
+		Engine:         ui.TerminalSafeLine(result.Engine),
 		ErrorMessage:   ui.TerminalSafe(result.ErrorMessage),
-		StartedAt:      result.StartedAt,
-		CompletedAt:    result.CompletedAt,
+		StartedAt:      ui.TerminalSafeLine(result.StartedAt),
+		CompletedAt:    ui.TerminalSafeLine(result.CompletedAt),
 		Options:        result.Options,
-		Metadata:       result.Metadata,
+		Metadata:       terminalSafeMetadata(result.Metadata),
 		Released:       result.Released,
 		Sharded:        result.Sharded,
 
@@ -221,7 +248,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 	if step, err := apitypes.ParseProgressStep(result.Metadata); err != nil {
 		slog.Warn("progress output omits the statement position because the progress metadata is malformed", "apply_id", result.ApplyID, "error", err)
 	} else {
-		data.Step, data.StepsTotal, data.Statement = step.Step, step.StepsTotal, step.Statement
+		data.Step, data.StepsTotal, data.Statement = step.Step, step.StepsTotal, ui.TerminalSafe(step.Statement)
 	}
 	work, err := apitypes.ParseBuildWork(result.Metadata)
 	if err != nil {
@@ -239,22 +266,22 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 		}
 		workByOperation[presentation.OperationRef{Deployment: op.Deployment, OperationKey: op.OperationKey}] = work
 		data.Operations = append(data.Operations, ProgressOperation{
-			Deployment:          op.Deployment,
-			OperationKey:        op.OperationKey,
-			ExternalID:          op.ExternalID,
-			ExternalOperationID: op.ExternalOperationID,
-			OperationKind:       op.OperationKind,
-			Target:              op.Target,
-			State:               state.NormalizeState(op.State),
-			CutoverPolicy:       op.CutoverPolicy,
-			OnFailure:           op.OnFailure,
+			Deployment:          ui.TerminalSafeLine(op.Deployment),
+			OperationKey:        ui.TerminalSafeLine(op.OperationKey),
+			ExternalID:          ui.TerminalSafeLine(op.ExternalID),
+			ExternalOperationID: ui.TerminalSafeLine(op.ExternalOperationID),
+			OperationKind:       ui.TerminalSafeLine(op.OperationKind),
+			Target:              ui.TerminalSafeLine(op.Target),
+			State:               state.NormalizeState(ui.TerminalSafeLine(op.State)),
+			CutoverPolicy:       ui.TerminalSafeLine(op.CutoverPolicy),
+			OnFailure:           ui.TerminalSafeLine(op.OnFailure),
 			ErrorMessage:        ui.TerminalSafe(op.ErrorMessage),
-			ErrorCode:           op.ErrorCode,
+			ErrorCode:           ui.TerminalSafeLine(op.ErrorCode),
 			AlreadyConverged:    op.AlreadyConverged,
 			EndedBy:             progressOperationRef(op.EndedBy),
 			RolloutStep:         op.RolloutStep,
-			StartedAt:           op.StartedAt,
-			CompletedAt:         op.CompletedAt,
+			StartedAt:           ui.TerminalSafeLine(op.StartedAt),
+			CompletedAt:         ui.TerminalSafeLine(op.CompletedAt),
 		})
 	}
 
@@ -267,14 +294,16 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 
 	for _, tbl := range result.Tables {
 		tp := TableProgress{
-			TableName:           tbl.TableName,
-			Deployment:          tbl.Deployment,
-			Target:              tbl.Target,
-			Namespace:           tbl.Keyspace,
-			Dialect:             dialect,
-			ChangeType:          tbl.ChangeType,
+			TableName:  ui.TerminalSafeLine(tbl.TableName),
+			Deployment: ui.TerminalSafeLine(tbl.Deployment),
+			Target:     ui.TerminalSafeLine(tbl.Target),
+			Namespace:  ui.TerminalSafeLine(tbl.Keyspace),
+			Dialect:    dialect,
+			ChangeType: ui.TerminalSafeLine(tbl.ChangeType),
+			// Raw: formatProgressDDLForDialect drops control runes after the
+			// formatter, which decodes escapes in literals.
 			DDL:                 tbl.DDL,
-			Status:              state.NormalizeTaskStatus(tbl.Status),
+			Status:              state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)),
 			RowsCopied:          tbl.RowsCopied,
 			RowsTotal:           tbl.RowsTotal,
 			RowsTotalPlanned:    tbl.RowsTotalPlanned,
@@ -302,8 +331,8 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			// above; clamp so the rendered percent stays honest.
 			pct = ui.ClampPercent(pct)
 			tp.Shards = append(tp.Shards, ShardProgress{
-				Shard:           sh.Shard,
-				Status:          state.NormalizeShardStatus(sh.Status),
+				Shard:           ui.TerminalSafeLine(sh.Shard),
+				Status:          state.NormalizeShardStatus(ui.TerminalSafeLine(sh.Status)),
 				RowsCopied:      sh.RowsCopied,
 				RowsTotal:       sh.RowsTotal,
 				ETASeconds:      sh.ETASeconds,
@@ -326,10 +355,53 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			tp.ETASeconds = presentation.ShardedTableETA(copies)
 		}
 		tp.BuildWork = tableBuildWork(data.BuildWork, workByOperation, len(result.Operations), tbl)
-		data.Tables = append(data.Tables, tp)
+		data.Tables = append(data.Tables, rowsPerStatement(result, tbl.TableName, tp)...)
 	}
 
 	return data
+}
+
+// rowsPerStatement expands one step's row into one row per statement when
+// the step is a set of new objects run as one transaction, the same reading
+// the PR comment splits its rows from (webhook templates.RowsPerStatement).
+// Every row carries the step's state, since the statements commit or roll
+// back together. The step's progress and build work stay on the row for its
+// own table, and the other rows continue the step and show only its state.
+// Any other step, and a step whose DDL cannot be read that way, keeps its
+// single row.
+func rowsPerStatement(result *apitypes.ProgressResponse, table string, tp TableProgress) []TableProgress {
+	if len(tp.Shards) > 0 {
+		return []TableProgress{tp}
+	}
+	stmts, err := presentation.StepStatements(result.DatabaseType, table, tp.DDL)
+	if err != nil {
+		slog.Warn("progress output shows a table as one row: its DDL could not be read as one row per statement",
+			"apply_id", result.ApplyID, "table", table, "error", err)
+		return []TableProgress{tp}
+	}
+	if stmts == nil {
+		return []TableProgress{tp}
+	}
+	rows := make([]TableProgress, 0, len(stmts))
+	for _, stmt := range stmts {
+		r := tp
+		if !stmt.CarriesStep {
+			r = TableProgress{
+				Deployment:    tp.Deployment,
+				Target:        tp.Target,
+				Namespace:     tp.Namespace,
+				Dialect:       tp.Dialect,
+				Status:        tp.Status,
+				IsInstant:     tp.IsInstant,
+				ApplyFailed:   tp.ApplyFailed,
+				Started:       tp.Started,
+				ContinuesStep: true,
+			}
+		}
+		r.TableName, r.DDL, r.ChangeType = ui.TerminalSafeLine(stmt.Object), stmt.DDL, ui.TerminalSafeLine(stmt.ChangeType)
+		rows = append(rows, r)
+	}
+	return rows
 }
 
 // tableBuildWork is the work in flight on the operation that runs tbl. The
@@ -394,5 +466,5 @@ func progressOperationRef(ref *apitypes.ProgressOperationRef) *presentation.Oper
 	if ref == nil {
 		return nil
 	}
-	return &presentation.OperationRef{Deployment: ref.Deployment, OperationKey: ref.OperationKey}
+	return &presentation.OperationRef{Deployment: ui.TerminalSafeLine(ref.Deployment), OperationKey: ui.TerminalSafeLine(ref.OperationKey)}
 }

@@ -400,7 +400,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// what each runs. Members the server listed as refused were turned away
 	// before the prompt; a member whose own plan apply creation refuses
 	// without having listed it is refused by POST /api/apply instead.
-	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", cmd.DeferCutover, deferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	applyID, err := applyAndWatch(ctx, ep, planResult, true, cfg.Database, cmd.Environment, owner, cmd.Override, "apply", lockID, cmd.DeferCutover, deferDeploy, cmd.SkipRevert, cmd.AllowUnsafe, cmd.Branch, cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil {
 		if lockCreated && neverSubmitted(err) {
 			return releaseUnsubmittedLock(ep, cfg.Database, cfg.Type, owner, lockID, err)
@@ -462,7 +462,9 @@ func childWorkSettled(progress *apitypes.ProgressResponse) bool {
 // This command's own apply has settled by then, so the condition keeps the
 // lock only for an apply another command of the same owner started under the
 // same row, and a row taken again since is left alone. A server that reported
-// no row ID leaves no safe release, so the lock is kept.
+// no row ID leaves no safe release, so the lock is kept. A release whose
+// result is unknown (see lockReleaseOutcomeUnknown) may have removed the lock,
+// so the operator is told it may still be held instead of that it was kept.
 func yieldLock(ep, database, dbType, owner, environment, applyID string, lockID int64) error {
 	if applyID == "" {
 		templates.WriteLockKept(database, dbType, "the server returned no apply ID to check")
@@ -500,6 +502,10 @@ func yieldLock(ep, database, dbType, owner, environment, applyID string, lockID 
 	if errors.Is(err, client.ErrLockNotOwned) {
 		templates.WriteLockHeldByAnotherOwner(database, dbType)
 		return nil
+	}
+	if lockReleaseOutcomeUnknown(err) {
+		templates.WriteLockReleaseUnknown(database, dbType)
+		return fmt.Errorf("release lock for %s: %w", database, err)
 	}
 	if err != nil {
 		templates.WriteLockKept(database, dbType, fmt.Sprintf("the server did not release it (%v)", err))
@@ -663,8 +669,8 @@ func watchAfterCutover(poller *progressPoller) error {
 		if len(tables) > 0 && !headerPrinted {
 			// Calculate max table name length for alignment
 			for _, tbl := range tables {
-				if len(tbl.TableName) > maxTableNameLen {
-					maxTableNameLen = len(tbl.TableName)
+				if name := ui.TerminalSafeLine(tbl.TableName); len(name) > maxTableNameLen {
+					maxTableNameLen = len(name)
 				}
 			}
 			headerPrinted = true
@@ -692,7 +698,7 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 		// Show green completion bar
 		for _, tbl := range tables {
 			bar := ui.ProgressBarComplete()
-			fmt.Printf("%*s: %s ✓ Complete\n", maxTableNameLen, tbl.TableName, bar)
+			fmt.Printf("%*s: %s ✓ Complete\n", maxTableNameLen, ui.TerminalSafeLine(tbl.TableName), bar)
 		}
 		fmt.Printf("\n\n%s\n", templates.FormatApplyCompleteWithSummary(countProgressResponseChanges(tables).summary(), applyID))
 		return nil
@@ -954,7 +960,9 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 		key, val := kvs[i], kvs[i+1]
 		line = append(line, ' ')
 		if key == "msg" {
-			// Message is rendered as just the value, with color
+			// Message is rendered as just the value, with color. It can carry
+			// engine text, so it is held to one line without control runes.
+			val = ui.TerminalSafeInline(val)
 			c := msgColor(val)
 			line = paint(line, c)
 			line = append(line, val...)
@@ -979,6 +987,8 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 }
 
 // logfmtNeedsQuoting returns true if the value needs quoting in logfmt output.
+// A value holding any rune the terminal would act on is quoted, so it goes
+// through logfmtEscape, which removes it.
 func logfmtNeedsQuoting(s string) bool {
 	if s == "" {
 		return true
@@ -988,7 +998,7 @@ func logfmtNeedsQuoting(s string) bool {
 			return true
 		}
 	}
-	return false
+	return ui.TerminalSafeLine(s) != s
 }
 
 // collapseDDL collapses a multi-line DDL statement into a single line for log output.
@@ -1009,10 +1019,11 @@ func collapseDDL(ddl string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// logfmtEscape appends val to b, escaping backslashes, quotes, and control characters.
+// logfmtEscape appends val to b, escaping backslashes, quotes, line breaks and
+// tabs. Values carry server text, so every other rune a terminal acts on (ESC,
+// C1 runes, bidirectional overrides) is dropped rather than printed.
 func logfmtEscape(b []byte, val string) []byte {
-	for i := range len(val) {
-		c := val[i]
+	for _, c := range val {
 		switch c {
 		case '\\':
 			b = append(b, '\\', '\\')
@@ -1025,7 +1036,7 @@ func logfmtEscape(b []byte, val string) []byte {
 		case '\t':
 			b = append(b, '\\', 't')
 		default:
-			b = append(b, c)
+			b = append(b, ui.TerminalSafe(string(c))...)
 		}
 	}
 	return b
@@ -1073,7 +1084,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		}
 		// Emit deploy request URL once when it first appears
 		if log.deployRequestURL == "" {
-			if url := result.Metadata["deploy_request_url"]; url != "" {
+			if url := ui.TerminalSafeLine(result.Metadata["deploy_request_url"]); url != "" {
 				log.deployRequestURL = url
 				log.emit("msg", "Deploy request", "url", url)
 			}

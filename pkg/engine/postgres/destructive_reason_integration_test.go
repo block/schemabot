@@ -112,3 +112,38 @@ func TestEnginePlanDropReasonsNameWhatStopsBeingChecked(t *testing.T) {
 		`statement drops unique index "orders_org_uq" from table "orders": rows written after the drop can repeat the values it keeps unique, and building it again fails once any do`,
 	}, reasons)
 }
+
+// A schema file swaps a plain index on slug for a unique constraint on the
+// same column, as Django's unique=True on an indexed field does. The unique
+// index is in place before the plain one is dropped, so the drop's reason
+// names it as answering every lookup the plain index answered, not that
+// queries lose an index.
+func TestEnginePlanIndexSwappedForAUniqueConstraintNamesTheReplacement(t *testing.T) {
+	const database = "plan_index_to_unique_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.posts (id bigint PRIMARY KEY, slug text NOT NULL);
+		CREATE INDEX posts_slug_idx ON public.posts (slug);`)
+	require.NoError(t, err)
+
+	result, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database: database,
+		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+			"posts.sql": `CREATE TABLE posts (id bigint PRIMARY KEY, slug text NOT NULL, CONSTRAINT posts_slug_uniq UNIQUE (slug));`,
+		}}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.NoError(t, err)
+
+	var reasons []string
+	for _, sc := range result.Changes {
+		for _, tc := range sc.TableChanges {
+			if tc.IsUnsafe {
+				reasons = append(reasons, tc.UnsafeReason)
+			}
+		}
+	}
+	assert.Equal(t, []string{
+		`statement drops index "posts_slug_idx" from table "posts" once the table has what replaces it: "posts_slug_uniq" answers every lookup it answers`,
+	}, reasons)
+}

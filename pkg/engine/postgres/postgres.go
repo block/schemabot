@@ -311,6 +311,14 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 // the caller wraps them with both. The returned close releases the pool and
 // the validation connection.
 func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Pool, func(), error) {
+	return openTargetPoolWithLimit(ctx, creds, 0)
+}
+
+// openTargetPoolWithLimit is openTargetPool with the pool capped at maxConns
+// connections, or at the pool's own default when maxConns is zero. The
+// validation connection does not count against the cap: it is closed as soon
+// as its ping returns, before the pool dials.
+func openTargetPoolWithLimit(ctx context.Context, creds *engine.Credentials, maxConns int32) (*pgxpool.Pool, func(), error) {
 	caPath, err := caCertPath(creds)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve PostgreSQL CA certificate: %w", err)
@@ -323,6 +331,10 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 	if err != nil {
 		return nil, nil, fmt.Errorf("open PostgreSQL connection: %w", err)
 	}
+	// The validation connection only proves the target accepts the session.
+	// With no idle slot it closes as soon as the ping returns, so it holds no
+	// session while the pool does the work.
+	db.SetMaxIdleConns(0)
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
 	if err := db.PingContext(ctx); err != nil {
@@ -334,6 +346,7 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 		utils.CloseAndLog(db)
 		return nil, nil, fmt.Errorf("build pg-sprite pool config: %w", err)
 	}
+	poolCfg.MaxConns = maxConns
 	pool, err := dbconn.NewPool(ctx, poolCfg)
 	if err != nil {
 		utils.CloseAndLog(db)
@@ -364,6 +377,18 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		return nil, err
 	}
 	reach := newForeignKeyReachReader(pool, namespaces)
+	// policies are the row security policies the plan's files declare, in
+	// every namespace, so a refusal sends the operator to the file for those
+	// and outside SchemaBot for any other policy in the way. A policy on one
+	// namespace's table can read another's column through a subquery.
+	policies := newDeclaredPolicies()
+	for _, namespace := range namespaces {
+		for _, filename := range sortedKeys(req.SchemaFiles[namespace].Files) {
+			if rowSecurity, ok := parsedFiles[namespace][filename].RowSecurity(); ok {
+				policies.add(namespace, rowSecurity.Table(), rowSecurity.Policies())
+			}
+		}
+	}
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
@@ -375,6 +400,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			return nil, err
 		}
 		schemaChange := engine.SchemaChange{Namespace: namespace}
+		invalidIndexes := &namespaceInvalidIndexes{pool: pool, namespace: namespace}
 		files := sortedKeys(ns.Files)
 		desiredTables := make(map[string]bool, len(files))
 		// declaredReferrers names, per table, the declared tables whose
@@ -417,9 +443,29 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// fixed by applying the type first, so the plan lists them all.
 		var typeRefusals []error
 		// setMembers are the new tables that use an enum type this plan
-		// creates. Each is created with the types it uses in one
-		// transaction.
+		// creates or share a foreign key with another new table. Each is
+		// created in one transaction with the types it uses and the new
+		// tables its foreign keys connect it to.
 		var setMembers []newObjectSetMember
+		// problems are this namespace's enum type and table files a planner
+		// refused as written. Each is fixed in its own file, so the plan lists every one
+		// of them, and returns before it plans the next namespace.
+		var problems fileProblems
+		// newTables are the tables the files declare that the target does
+		// not hold yet. Every table file plans with them listed, so a
+		// foreign key to a table this plan creates plans against its file.
+		newTables, err := readNewTableReferences(ctx, pool, namespace, parsed, extensions)
+		if err != nil {
+			return nil, err
+		}
+		// cycleRefusals are the foreign key cycles among the new tables,
+		// each listed once whichever of its tables found it.
+		var cycleRefusals []error
+		cyclesSeen := map[string]bool{}
+		// referencedCreates are new tables that only tables the target
+		// already holds reference. They are created before every other
+		// table change, so the change that adds a key to one finds it.
+		var referencedCreates []engine.TableChange
 		// declaredTableFiles names the file that declares each table, so an
 		// enum type created under a table's name is refused naming both files.
 		declaredTableFiles := map[string]string{}
@@ -435,7 +481,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			changes, warnings, err := planEnumType(ctx, pool, req.Database, namespace, enumType, parser, tableOwner)
 			if err != nil {
-				return nil, plannerRefusal(namespace, filename, err)
+				// A type file the planner refuses as written is listed with the
+				// table files it refuses, so one plan names every file to fix.
+				if refusal := plannerRefusal(namespace, filename, err); !problems.add(enumType.Name(), refusal) {
+					return nil, refusal
+				}
+				slog.Info("PostgreSQL plan lists an enum type file it cannot plan as written and plans the other files",
+					"database", req.Database, "namespace", namespace, "file", filename, "enum_type", enumType.Name(), "error", err)
+				continue
 			}
 			result.LintViolations = append(result.LintViolations, warnings...)
 			if createsEnumType(changes) {
@@ -463,10 +516,35 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			var usedTypes []string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
+				for _, referenced := range rowSecurity.TableDefinition().ReferencedTables() {
+					declaredReferrers[referenced] = append(declaredReferrers[referenced], rowSecurity.Table())
+				}
 				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
+				if refusal := newTables.rowSecurityReferrerRefusal(rowSecurity.TableDefinition()); refusal != nil {
+					slog.Info("PostgreSQL plan refuses a file with row security whose foreign key references a table this change creates; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", refusal)
+					typeRefusals = append(typeRefusals, refusal)
+					desiredTables[file.Table()] = true
+					continue
+				}
+				// The file's foreign keys reach other schemas under the same
+				// rule as a file without row security.
+				fkReach, err := reach.read(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+				}
+				if err := fkReach.refuseUnreachable(namespace, rowSecurity.TableDefinition()); err != nil {
+					unreachable := fmt.Errorf("plan PostgreSQL table %q: %w%s", rowSecurity.Table(), err, referencedTableRemedy(err))
+					if refusal := plannerRefusal(namespace, filename, unreachable); !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
+				}
+				rowSecurity = rowSecurity.WithForeignKeySchemas(fkReach.schemas()...)
 				// A file whose row security matches the live table plans its
 				// table definition like any other file, below. A row security
 				// delta, or a table that does not exist yet, is one reviewed
@@ -477,10 +555,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						typeRefusals = append(typeRefusals, refusal)
 						continue
 					}
-					return nil, plannerRefusal(namespace, filename, err)
+					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
 				}
 				if !matched {
-					rlsChanges, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
+					rlsChanges, rlsAdvisories, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
 					if errors.As(err, new(*rowSecurityShapeError)) {
 						slog.Info("PostgreSQL plan refuses a table's row security shape; planning the other files to list every such table",
 							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
@@ -492,9 +574,16 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 							typeRefusals = append(typeRefusals, refusal)
 							continue
 						}
-						return nil, plannerRefusal(namespace, filename, err)
+						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+							return nil, refusal
+						}
+						desiredTables[file.Table()] = true
+						continue
 					}
 					if err := recordExtensionSchemas(rlsChanges, extensions); err != nil {
+						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
+					}
+					if err := recordForeignKeySchemas(rlsChanges, rowSecurity.ForeignKeySchemas()); err != nil {
 						return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: %w", namespace, filename, err)
 					}
 					ownerWarnings, err := rowSecurityCreateOwnerWarnings(ctx, pool, req.Database, namespace, rowSecurity.Table(), rlsChanges, tableOwner)
@@ -502,6 +591,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						return nil, fmt.Errorf("check the owner of new table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
 					}
 					result.LintViolations = append(result.LintViolations, ownerWarnings...)
+					invalidWarnings, err := invalidIndexUndeclaredWarnings(ctx, req.Database, invalidIndexes, rlsAdvisories, rowSecurity.Table())
+					if err != nil {
+						return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", rowSecurity.Table(), namespace, err)
+					}
+					result.LintViolations = append(result.LintViolations, invalidWarnings...)
 					desiredTables[file.Table()] = true
 					schemaChange.TableChanges = append(schemaChange.TableChanges, rlsChanges...)
 					continue
@@ -516,16 +610,36 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
-					return nil, plannerRefusal(namespace, filename, err)
+					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
 				}
 				desired, err = desired.WithExtensionSchemas(extensions...)
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
 				definition = desired
-				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil)
+				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil, newTables.tables)
+				if cycle, ok := errors.AsType[*pgstatement.ForeignKeyCycleError](err); ok {
+					refusal := newTableCycle(cycle)
+					slog.Info("PostgreSQL plan refuses new tables whose foreign keys form a cycle; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "cycle", cycle.Tables)
+					if !cyclesSeen[refusal.key()] {
+						cyclesSeen[refusal.key()] = true
+						cycleRefusals = append(cycleRefusals, refusal)
+					}
+					continue
+				}
+				if refusal := newTables.rowSecurityReferenceRefusal(desired, err); refusal != nil {
+					slog.Info("PostgreSQL plan refuses a new table whose foreign key references a new table with row security; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "error", err)
+					typeRefusals = append(typeRefusals, refusal)
+					continue
+				}
 				if err != nil {
-					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes)
+					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, newTables.tables)
 					if usedErr != nil {
 						return nil, usedErr
 					}
@@ -534,13 +648,17 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						continue
 					}
 					if planned == nil {
-						return nil, plannerRefusal(namespace, filename, err)
+						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+							return nil, refusal
+						}
+						desiredTables[file.Table()] = true
+						continue
 					}
 					report, table, usedTypes = planned.report, planned.table, planned.types
 				}
 			}
 			desiredTables[table] = true
-			changes, tiers, unrecognized, err := tableChanges(report, parser)
+			changes, tiers, unrecognized, err := tableChanges(report, parser, policies)
 			if err != nil {
 				return nil, fmt.Errorf("render PostgreSQL plan for table %q in namespace %q: %w", table, namespace, err)
 			}
@@ -557,6 +675,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					"value", vocabulary.value)
 			}
 			result.LintViolations = append(result.LintViolations, plannerWarnings(report, table)...)
+			invalidWarnings, err := invalidIndexUndeclaredWarnings(ctx, req.Database, invalidIndexes, report.Advisories, table)
+			if err != nil {
+				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
+			}
+			result.LintViolations = append(result.LintViolations, invalidWarnings...)
 			changes, createRole, err := blockMissingPrivileges(ctx, pool, req.Database, report, changes, tiers, tableOwner)
 			if err != nil {
 				return nil, fmt.Errorf("verify privileges for table %q in namespace %q: %w", table, namespace, err)
@@ -579,7 +702,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
 			if len(usedTypes) > 0 {
-				member, err := newObjectSetMemberFor(table, changes, usedTypes)
+				member, err := newObjectSetMemberFor(table, changes, usedTypes, newTables.references[table])
 				if err != nil {
 					slog.Info("PostgreSQL plan refuses a table that uses an enum type the same plan creates, because the table does not plan as one create; planning the other files to list every such table",
 						"database", req.Database, "namespace", namespace, "file", filename, "table", table, "enum_types", usedTypes, "reason", err)
@@ -589,16 +712,41 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				setMembers = append(setMembers, member)
 				continue
 			}
+			if newTables.linked(table) && isGreenfieldTable(report) {
+				member, err := newObjectSetMemberFor(table, changes, nil, newTables.references[table])
+				if err != nil {
+					slog.Info("PostgreSQL plan refuses a new table that shares a foreign key with another new table, because the table does not plan as one create; planning the other files to list every such table",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", table, "references", newTables.references[table], "reason", err)
+					typeRefusals = append(typeRefusals, &newObjectSetRefusal{tables: []string{table}, err: err})
+					continue
+				}
+				setMembers = append(setMembers, member)
+				continue
+			}
+			if newTables.referencedByExisting[table] && isGreenfieldTable(report) {
+				referencedCreates = append(referencedCreates, changes...)
+				continue
+			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}
 		enumChanges, sets, setRefusals, err := newObjectSets(namespace, parser, enumChanges, setMembers)
 		if err != nil {
 			return nil, err
 		}
-		if refusals := slices.Concat(shapeRefusals, typeRefusals, setRefusals); len(refusals) > 0 {
+		refusals := slices.Concat(shapeRefusals, cycleRefusals, typeRefusals, setRefusals)
+		if refusal := problems.refusal(); refusal != nil && len(refusals) > 0 {
+			slog.Info("PostgreSQL plan lists the schema files to fix; the tables refused for another reason are listed by the plan after them",
+				"database", req.Database, "namespace", namespace, "files", len(problems.problems), "other_refusals", len(refusals))
+			return nil, refusal
+		}
+		if len(refusals) > 0 {
 			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
 		}
-		schemaChange.TableChanges = slices.Concat(enumChanges, sets, schemaChange.TableChanges)
+		if len(problems.problems) > 0 {
+			slog.Info("PostgreSQL plan blocks the tables whose schema files it cannot plan as written and plans the other files",
+				"database", req.Database, "namespace", namespace, "files", len(problems.problems))
+		}
+		schemaChange.TableChanges = slices.Concat(enumChanges, sets, referencedCreates, schemaChange.TableChanges, problems.blockedChanges())
 		// A table the config withholds that a schema file also declares is a
 		// contradiction: the declaring file would keep managing the table while
 		// the config says to leave it alone.
@@ -743,14 +891,14 @@ const tierUnderived preflight.Tier = -1
 // does not map, for the caller to log with the plan's identifiers.
 // tableChanges maps a table's planned statements to the changes the operator
 // reviews.
-func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
+func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *declaredPolicies) ([]engine.TableChange, []preflight.Tier, []unrecognizedPlannerVocabulary, error) {
 	// Each statement's verdict is derived once and reused for both the
 	// greenfield decision and the rendering, so a placeholder verdict is
 	// reported once per statement.
 	verdicts := make([]stepVerdict, len(report.Statements))
 	var unrecognized []unrecognizedPlannerVocabulary
 	for i, statement := range report.Statements {
-		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Schema, report.Table)
+		verdicts[i] = executionVerdict(report.FormatVersion, report.ServerVersion, statement, report.Schema, report.Table, policies)
 		if verdicts[i].unrecognized != nil {
 			unrecognized = append(unrecognized, *verdicts[i].unrecognized)
 		}
@@ -771,7 +919,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 	catalogOnly := catalogOnlySteps(report)
 	rebuilds := invalidIndexRebuilds(report)
 	for i, statement := range report.Statements {
-		mode, reason := verdicts[i].mode, verdicts[i].reason
+		mode, reason, encoded := verdicts[i].mode, verdicts[i].reason, verdicts[i].encoded
 		rendered := statement.ExecSQL
 		if len(rendered) == 0 {
 			rendered = []string{statement.SQL}
@@ -784,7 +932,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if table == "" {
 				table = report.Table
 			}
-			stepMode, stepReason := mode, reason
+			stepMode, stepReason, stepEncoded := mode, reason, encoded
 			// The apply path derives a privilege tier for every statement it
 			// executes, and that derivation refuses shapes outside the
 			// native-safe set. Run the same authority here, for blocked steps
@@ -801,6 +949,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			case stepMode == "":
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s is a shape SchemaBot's PostgreSQL support does not execute yet; rewriting the change cannot make it eligible", quoteName(table))
+				stepEncoded = false
 			}
 			metadata, unrecordedDrop, err := stepDropMetadata(statement, sql)
 			if err != nil {
@@ -818,22 +967,43 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("note the invalid index rebuilt for table %q: %w", report.Table, err)
 			}
+			if statement.Execution == planner.ExecutionPartitionedIndexBuild {
+				buildNotes, err := partitionedIndexBuildNotes(report.Schema, sql, parser)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("note the partitioned index build for table %q: %w", report.Table, err)
+				}
+				notes = append(notes, buildNotes...)
+			}
+			if stepMode == "" {
+				workNotes, err := stepWorkNotes(sql)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("note what a step of table %q does to its rows: %w", report.Table, err)
+				}
+				notes = append(workNotes, notes...)
+			}
 			replacementMetadata, err := stepReplacementMetadata(statement, sql)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("record the replacement index for table %q: %w", report.Table, err)
 			}
-			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata)
+			renameMetadata, err := stepRenameMetadata(statement, sql)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("record the renamed index for table %q: %w", report.Table, err)
+			}
+			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata, renameMetadata)
 			if unrecordedDrop && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepEncoded = false
 			}
 			if unrecordedAdoption && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepEncoded = false
 			}
 			if unrecordedValidation && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
 				stepReason = fmt.Sprintf("statement for table %s validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepEncoded = false
 			}
 			// Verdict reasons quote the table name, a planner-sourced
 			// identifier, so the reserved cause separator is neutralized
@@ -854,7 +1024,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 				IsUnsafe:      statement.Destructive || len(risks) > 0,
 				UnsafeReason:  unsafeReason,
 				ExecutionMode: stepMode,
-				ModeReason:    engine.SanitizeBlockedCause(stepReason),
+				ModeReason:    stepModeReason(stepReason, stepEncoded),
 				// Only a step that runs is labelled: a blocked one runs
 				// nowhere, so its cost is not the reviewer's question.
 				CatalogOnly: stepMode == "" && catalogOnly[sql],
@@ -872,9 +1042,25 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser) ([]engine.Ta
 // unrecognized is set when the verdict is a placeholder for planner
 // vocabulary this build does not map, so the caller can log what moved.
 type stepVerdict struct {
-	mode         string
-	reason       string
+	mode   string
+	reason string
+	// encoded marks a reason built with engine.JoinBlockedCauses and
+	// engine.BlockedCauseWithSteps, which sanitize every part they are
+	// given, so its separators are the causes and steps it was built with.
+	encoded      bool
 	unrecognized *unrecognizedPlannerVocabulary
+}
+
+// stepModeReason is a step's reason as its TableChange carries it. A reason
+// composed as prose quotes planner-sourced identifiers, so its reserved
+// separators are neutralized and it stays the one cause it was written as;
+// an encoded one already had each part sanitized and keeps its causes and
+// steps.
+func stepModeReason(reason string, encoded bool) string {
+	if encoded {
+		return reason
+	}
+	return engine.SanitizeBlockedCause(reason)
 }
 
 // unrecognizedPlannerVocabulary names a planner value outside the set this
@@ -1261,7 +1447,7 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
 		}
 		durationBounded[i] = concurrentIndex || partitionedBuilds[changes[i].DDL] || reviewedValidation
-		if indexDrop[i], err = concurrentIndexDropStatement(changes[i].DDL); err != nil {
+		if indexDrop[i], err = singleIndexDropStatement(changes[i].DDL); err != nil {
 			return fmt.Errorf("classify planned statement for table %q: %w", changes[i].Table, err)
 		}
 	}
@@ -1346,10 +1532,16 @@ func partitionedIndexBuildSteps(report pgplan.Report) map[string]bool {
 // the steps its decisions list as catalog-only, such as the NOT VALID step of
 // an added constraint, while the step that validates every row stays under
 // the ceiling.
+//
+// The whole-statement proof is about the statement as written. A statement
+// pg-sprite substitutes with a sequence runs other steps, such as a SET NOT
+// NULL that adds its own helper and validates it against every row, so only
+// the steps its decisions list are catalog-only, even when the statement as
+// written would be.
 func catalogOnlySteps(report pgplan.Report) map[string]bool {
 	steps := make(map[string]bool)
 	for _, statement := range report.Statements {
-		if planner.ProvenCatalogOnly(statement.Decisions) {
+		if planner.ProvenCatalogOnly(statement.Decisions) && !runsAsSequence(statement) {
 			for _, sql := range statement.ExecSQL {
 				steps[sql] = true
 			}
@@ -1362,6 +1554,18 @@ func catalogOnlySteps(report pgplan.Report) map[string]bool {
 		}
 	}
 	return steps
+}
+
+// runsAsSequence reports whether pg-sprite runs statement as a safer sequence
+// instead of as written: one of its decisions carries steps other than the
+// statement itself.
+func runsAsSequence(statement pgplan.Statement) bool {
+	for _, decision := range statement.Decisions {
+		if len(decision.SaferSQL) > 0 && !slices.Equal(decision.SaferSQL, []string{statement.SQL}) {
+			return true
+		}
+	}
+	return false
 }
 
 // concurrentIndexStatement reports whether sql is a single CREATE INDEX
@@ -1379,17 +1583,17 @@ func concurrentIndexStatement(sql string) (bool, error) {
 	return statement.Kind() == pgstatement.KindCreateIndex && statement.Concurrent(), nil
 }
 
-// concurrentIndexDropStatement reports whether sql is a single DROP INDEX
-// CONCURRENTLY of one index, the shape the apply runs through pg-sprite's
-// concurrent index drop. The plan and apply paths share this classification
-// so the two agree on which drops run outside the table size ceiling.
-func concurrentIndexDropStatement(sql string) (bool, error) {
+// singleIndexDropStatement reports whether sql is a DROP INDEX of one index,
+// the shape the apply runs through pg-sprite's index drops: concurrently, or,
+// for a changed partitioned index, the plain drop once its replacement is
+// built. Neither scans rows, so the table size ceiling bounds neither, and
+// a plain drop the plan refused keeps its own verdict.
+func singleIndexDropStatement(sql string) (bool, error) {
 	statement, err := pgstatement.ParseOne(sql)
 	if err != nil {
 		return false, fmt.Errorf("parse PostgreSQL statement: %w", err)
 	}
-	return statement.Kind() == pgstatement.KindDropIndex && statement.Concurrent() &&
-		statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
+	return statement.Kind() == pgstatement.KindDropIndex && statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
 }
 
 // undeclaredTableDrops surfaces every live table in the namespace that no
@@ -1599,7 +1803,8 @@ func blockChangesAtTier(changes []engine.TableChange, tiers []preflight.Tier, ti
 func appendBlockedCauseAtTier(changes []engine.TableChange, tiers []preflight.Tier, tier preflight.Tier, reason string) {
 	for i := range changes {
 		if changes[i].ExecutionMode == engine.ExecutionModeBlocked && tiers[i] == tier && !strings.Contains(changes[i].ModeReason, reason) {
-			changes[i].ModeReason += clauseSeparator + reason
+			causes := append(engine.BlockedCauses(changes[i].ModeReason), engine.SanitizeBlockedCause(reason))
+			changes[i].ModeReason = engine.JoinBlockedCauses(causes)
 		}
 	}
 }
@@ -1660,13 +1865,16 @@ func singleLine(s string) string {
 // guidance code the planner added after the mapping was written — still renders a blocked placeholder,
 // and is reported on the verdict so the caller can log it with the
 // identifiers this function does not have.
-func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string) stepVerdict {
+func executionVerdict(formatVersion int, serverVersion string, statement pgplan.Statement, schema, table string, policies *declaredPolicies) stepVerdict {
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
 			reason:       fmt.Sprintf("statement for table %s has an unrecognized plan contract", quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(formatVersion)},
 		}
+	}
+	if replacedPartitionedIndexDrop(statement) {
+		return stepVerdict{}
 	}
 	if verdict, ok := executionContractVerdict(statement.Execution, table); !ok {
 		return verdict
@@ -1719,9 +1927,11 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
 			return blocked(generatedExpressionRefusalReason(table, serverVersion))
 		}
-		reason, unknown, ok := operationRefusalReason(statement.Decisions, table)
+		reason, unknown, ok := operationRefusalReason(statement.Decisions, table, policies)
 		if ok {
-			return blocked(reason)
+			refusal := blocked(reason)
+			refusal.encoded = true
+			return refusal
 		}
 		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written", quoteName(table)))
 		// An absent cause is a refusal from outside the create path and an
@@ -1807,6 +2017,20 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: string(execution)},
 		}, false
 	}
+}
+
+// replacedPartitionedIndexDrop reports the drop of a partitioned table's
+// index that a changed definition replaces. The plan builds the replacement
+// first, so the old index keeps enforcing the table until the new one does,
+// and the drop is the one plain DROP INDEX PostgreSQL has for that index: it
+// changes only the catalog, under a lock on the table and every partition
+// that the apply bounds like any brief lock. The apply runs it only while the
+// replacement is still valid with the definition the plan built. A drop the
+// file asks for on its own stays refused, since nothing replaces what it
+// removes.
+func replacedPartitionedIndexDrop(statement pgplan.Statement) bool {
+	return statement.Execution == planner.ExecutionBlockingIndexDrop && statement.Replacement != nil &&
+		statement.Drops != nil && statement.Drops.Kind == schemadiff.DroppedIndex && len(statement.ExecSQL) == 1
 }
 
 // blockingIndexDropReason is the sentence for dropping an index of a
@@ -2176,15 +2400,59 @@ func destructiveReason(statement pgplan.Statement, table string, addsColumn bool
 	case schemadiff.DroppedNotNull:
 		return fmt.Sprintf("statement lets column %s of table %s hold NULL: once NULLs are written, making it NOT NULL again means fixing those rows first", findingName(name), findingName(table))
 	case schemadiff.DroppedConstraint:
+		if strings.HasPrefix(dropped.Definition, "UNIQUE ") {
+			if reason, ok := keptByReason(statement, "unique constraint", name, table, true); ok {
+				return reason
+			}
+		}
 		return droppedConstraintReason(name, table, dropped.Definition)
 	case schemadiff.DroppedIndex:
-		if strings.HasPrefix(dropped.Definition, "CREATE UNIQUE INDEX ") {
+		unique := strings.HasPrefix(dropped.Definition, "CREATE UNIQUE INDEX ")
+		noun := "index"
+		if unique {
+			noun = "unique index"
+		}
+		if reason, ok := keptByReason(statement, noun, name, table, unique); ok {
+			return reason
+		}
+		if unique {
 			return fmt.Sprintf("statement drops unique index %s from table %s: rows written after the drop can repeat the values it keeps unique, and building it again fails once any do", findingName(name), findingName(table))
 		}
 		return fmt.Sprintf("statement drops index %s from table %s: queries that use it lose it, and putting it back means building it again", findingName(name), findingName(table))
 	default:
 		return fmt.Sprintf("statement removes live structure from table %s", findingName(table))
 	}
+}
+
+// keptByReason is the reason for a dropped index or unique constraint whose
+// work another index or key of the table takes over, in place before the
+// drop runs, as the planner records (UniquenessKeptBy, LookupsKeptBy). It
+// names what keeps the dropped object's guarantee and says what, if
+// anything, still stops applying. ok is false when nothing takes over.
+func keptByReason(statement pgplan.Statement, noun, name, table string, unique bool) (string, bool) {
+	uniqueness, lookups := statement.UniquenessKeptBy, statement.LookupsKeptBy
+	if unique && uniqueness == "" {
+		// Lookups alone do not keep what a unique object guarantees.
+		return "", false
+	}
+	if uniqueness == "" && lookups == "" {
+		return "", false
+	}
+	var kept, lost []string
+	if uniqueness != "" {
+		kept = append(kept, fmt.Sprintf("%s rejects every duplicate it rejects", findingName(uniqueness)))
+	}
+	if lookups != "" {
+		kept = append(kept, fmt.Sprintf("%s answers every lookup it answers", findingName(lookups)))
+	} else {
+		lost = append(lost, "queries that use it lose it")
+	}
+	reason := fmt.Sprintf("statement drops %s %s from table %s once the table has what replaces it: %s",
+		noun, findingName(name), findingName(table), strings.Join(kept, ", and "))
+	if len(lost) > 0 {
+		reason += ", but " + strings.Join(lost, ", and ")
+	}
+	return reason, true
 }
 
 // replacesConstraintInPlace reports a statement that drops a constraint and

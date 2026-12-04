@@ -1444,7 +1444,7 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 	assert.Equal(t, []string{"audit_log_archive_2019"}, result.ExemptTables[0].Tables)
 	assert.Equal(t, "archive naming", result.ExemptTables[0].Reason)
 
-	const hierarchy = "SchemaBot does not drop a partitioned table or a table in an inheritance hierarchy"
+	const hierarchy = "SchemaBot does not drop table"
 	const cycle = "its foreign keys form a cycle with other tables the plan drops"
 	wants := []struct{ table, blockedBecause string }{
 		{"_settings", ""},
@@ -1478,9 +1478,14 @@ func TestEnginePlanUndeclaredTableIsUnsafeDrop(t *testing.T) {
 			continue
 		}
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode, want.table)
-		assert.Contains(t, change.ModeReason, `table "`+want.table+`" exists on the target but no schema file in namespace "public" declares it`)
 		assert.Contains(t, change.ModeReason, want.blockedBecause)
 		assert.Empty(t, change.Metadata[reviewedTableDropMetadataKey], "a blocked drop records nothing to execute")
+		if want.blockedBecause == hierarchy {
+			assert.True(t, strings.HasPrefix(change.ModeReason, hierarchy+` "`+want.table+`": `), change.ModeReason)
+			assert.NotContains(t, change.ModeReason, "no schema file", "the hierarchy is the reason that decides the drop")
+			continue
+		}
+		assert.Contains(t, change.ModeReason, `table "`+want.table+`" exists on the target but no schema file in namespace "public" declares it`)
 	}
 	assert.NotContains(t, changes[7].Metadata[reviewedTableDropMetadataKey], "referenced by",
 		"regions is dropped after warehouses, so no foreign key references it by then")
@@ -3290,11 +3295,11 @@ func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
 	})
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again`, refused.Error())
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again`, refused.Error())
 }
 
 // Two files that turn on row security for tables the row security path
-// cannot manage, one in a foreign key relationship and one unlogged, are
+// cannot manage, one a foreign key references and one unlogged, are
 // refused together with a partitioned table the target lacks: the refusal
 // names every table, so the author fixes every file before planning again,
 // and the new table's refusal is a plan refusal rather than an error the
@@ -3328,7 +3333,7 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 	})
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again
 SchemaBot does not manage row security on table "labels" yet, because it is a partitioned table; remove the row security statements from its schema file, then plan again
 SchemaBot does not manage row security on table "words" yet, because it is unlogged; remove the row security statements from its schema file, then plan again`, refused.Error())
 }
@@ -3362,7 +3367,7 @@ func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T)
 	})
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because it is in a foreign key relationship ("cards.cards_kind_fk"); make the row security statements in its schema file match the table's current settings and policies, then plan again`, refused.Error())
+	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); make the row security statements in its schema file match the table's current settings and policies, then plan again`, refused.Error())
 }
 
 // A file that turns on row security with no policy, or drops a table's only

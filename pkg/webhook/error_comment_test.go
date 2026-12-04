@@ -75,6 +75,10 @@ func TestPostCommandError_RendersTimestamp(t *testing.T) {
 func TestUserFacingError(t *testing.T) {
 	const retryLine = "SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause."
 	dialFailure := errors.New("dial tcp 10.1.2.3:3306: connect: connection refused")
+	drops, err := engine.NewDroppedTables([]string{"orders_archive"})
+	require.NoError(t, err)
+	ignored, err := engine.NewIgnoredTables([]string{"orders_archive"})
+	require.NoError(t, err)
 
 	tests := []struct {
 		name string
@@ -105,6 +109,11 @@ func TestUserFacingError(t *testing.T) {
 			name: "authored text quoting a statement is flattened",
 			err:  &engine.PlanRefusedError{Err: errors.New("the schema files drop table `orders_seq`:\nDROP TABLE `orders_seq`;\n")},
 			want: "the schema files drop table `orders_seq`: DROP TABLE `orders_seq`;",
+		},
+		{
+			name: "a drop_tables entry ignore_tables also withholds shows SchemaBot's refusal without the wrap around it",
+			err:  fmt.Errorf("plan orders/staging via 10.1.2.3:3306: %w", drops.RefuseIgnored(ignored)),
+			want: `drop_tables entry "orders_archive" is also withheld by ignore_tables. Remove it from one of the two lists`,
 		},
 		{
 			name: "a remote plan refusal shows its own reason, redacted",

@@ -243,6 +243,9 @@ func (h *Handler) checkPriorEnvViaLocal(
 		h.postComment(repo, pr, installationID,
 			templates.RenderApplyBlockedByStalePriorEnvCheck(priorEnv, check.HeadSHA, headSHA))
 		return true, nil
+	case isPendingDatabase(check) && validCommandArg.MatchString(database):
+		h.postComment(repo, pr, installationID, templates.RenderPendingPriorDatabases(database, environment, priorEnv, h.deploymentTenant(), []string{database}))
+		return true, nil
 	default:
 		status := "has pending changes"
 		action := fmt.Sprintf("Apply %s first", priorEnv)
@@ -448,6 +451,17 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"check_name", checkName, "check_title", checkResult.Title)
 		h.postComment(repo, pr, installationID,
 			templates.RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv))
+		return true, nil
+	case checkResult.Conclusion == checkConclusionActionRequired:
+		details := readPendingDatabaseMarker(checkResult.Summary, priorEnv)
+		var comment string
+		if len(details.Databases) > 0 {
+			comment = templates.RenderPendingPriorDatabases(database, environment, priorEnv, details.Tenant, details.Databases)
+		} else {
+			checkURL := fmt.Sprintf("https://github.com/%s/runs/%d", repo, checkResult.ID)
+			comment = templates.RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL)
+		}
+		h.postComment(repo, pr, installationID, comment)
 		return true, nil
 	default:
 		status := "has pending changes"

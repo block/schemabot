@@ -64,3 +64,35 @@ func noteLines(note string) []string {
 // CalloutDetailPrefix starts a StatementCallouts line that details the
 // heading above it: a markdown bullet.
 const CalloutDetailPrefix = "- "
+
+// ChangeStep is what the engine reported about one statement of a change:
+// whether it proved the statement touches only the catalog
+// (apitypes.LabelsCatalogOnly), and its notes about running it.
+type ChangeStep struct {
+	CatalogOnly bool
+	Notes       []string
+}
+
+// ChangeCallouts returns the lines shown beneath a change that runs as one or
+// more statements on one table, as StatementCallouts renders them for one
+// statement. The change is labelled catalog-only only when every one of its
+// statements is, since a change that scans or rewrites the table in any step
+// costs what that step costs. Each note shows once, in the order its first
+// statement reports it, so a fact several steps share reads as one fact about
+// the change.
+func ChangeCallouts(steps []ChangeStep) []string {
+	catalogOnly := len(steps) > 0
+	var notes []string
+	seen := make(map[string]bool)
+	for _, step := range steps {
+		catalogOnly = catalogOnly && step.CatalogOnly
+		for _, note := range step.Notes {
+			if seen[note] {
+				continue
+			}
+			seen[note] = true
+			notes = append(notes, note)
+		}
+	}
+	return StatementCallouts(catalogOnly, notes)
+}

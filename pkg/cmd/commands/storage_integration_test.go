@@ -23,7 +23,7 @@ import (
 // resync runs.
 func startResyncStorage(t *testing.T) (string, *sql.DB) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, "schemabot")
+	dsn, db := testutil.StartSharedPostgres(t, "schemabot")
 	require.NoError(t, api.EnsureSchema(dsn, slog.New(slog.DiscardHandler), api.WithDialect(schema.DialectPostgres)))
 	for id, key := range map[int64]string{1: "loaded-1", 2: "loaded-2", 3: "loaded-3"} {
 		_, err := db.ExecContext(t.Context(),
@@ -106,7 +106,7 @@ storage:
 // storage DSN passed directly; afterwards rows written by earlier releases
 // carry the canonical lowercase spelling the folded lookups expect.
 func TestCanonicalizeIdentityKeysCmd_DSNFlag(t *testing.T) {
-	dsn, db := testutil.StartPostgres(t, "schemabot")
+	dsn, db := testutil.StartSharedPostgres(t, "schemabot")
 	require.NoError(t, api.EnsureSchema(dsn, slog.New(slog.DiscardHandler), api.WithDialect(schema.DialectPostgres)))
 	_, err := db.ExecContext(t.Context(),
 		`INSERT INTO locks (database_name, database_type, repository, pull_request, owner)

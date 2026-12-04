@@ -311,7 +311,8 @@ ALTER TABLE `products`
 ```
 
 ```sql
-ALTER TABLE `customers` MODIFY COLUMN `handle` varchar(64) COLLATE utf8mb4_bin NOT NULL;
+ALTER TABLE `customers`
+    MODIFY COLUMN `handle` varchar(64) COLLATE utf8mb4_bin NOT NULL;
 ```
 
 📊 **Table sizes**:
@@ -615,6 +616,24 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-no-changes-undeclared-invalid-index"></a><strong>Postgres Plan (No Changes, Undeclared Invalid Index)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+💡 **Lint Warnings**: 1 advisory finding
+1. `orders`: Invalid index `public.orders_status_idx_ccold` is not in any schema file, so this plan leaves it in place. It is a copy a cancelled REINDEX CONCURRENTLY of `public.orders_status_idx` left behind. Every write to the table still updates it. It only duplicates that index, so drop it with DROP INDEX CONCURRENTLY public.orders_status_idx_ccold.
+
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-no-rollback"></a><strong>Postgres Plan (No Rollback)</strong></summary>
 
 
@@ -633,7 +652,7 @@ ALTER TABLE app.users ADD COLUMN email text;
 
 ⚠️ No rollback for namespace `app`: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request.
 
-- `orders`: foreign keys are not supported in desired row security
+- `audit_log`: unlogged tables cannot be rendered as a desired schema
 
 
 ---
@@ -663,10 +682,45 @@ ALTER TABLE app.orders ADD COLUMN note text;
 ℹ️ Changes the catalog only; no table rewrite.
 
 ```sql
-CREATE INDEX CONCURRENTLY orders_note_idx ON app.orders USING btree (note);
+CREATE INDEX CONCURRENTLY events_note_idx ON app.events USING btree (note);
 ```
 
+ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+
 📋 **Plan**: **1** table to alter, **1** index to create
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-set-not-null"></a><strong>Postgres Plan (Set Not Null)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `app`
+```sql
+ALTER TABLE app.orders
+    ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;
+ALTER TABLE app.orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check;
+ALTER TABLE app.orders ALTER COLUMN coupon_code SET NOT NULL;
+ALTER TABLE app.orders DROP CONSTRAINT orders_coupon_code_not_null_check;
+```
+
+ℹ️ Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.
+
+📋 **Plan**: **1** table to alter
 
 
 ---
@@ -722,14 +776,10 @@ schemabot apply -e staging
 #### Schema Name: `app`
 ```sql
 ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';
-```
-
-ℹ️ Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label.
-
-```sql
 ALTER TYPE app.mood ADD VALUE 'happy';
 ```
 
+ℹ️ Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label.
 ℹ️ Rollback keeps the label `'happy'` on `mood`: PostgreSQL can't remove an enum label.
 
 📋 **Plan**: **1** type to alter
@@ -1073,10 +1123,8 @@ ALTER TABLE `users`
 ```
 
 ```sql
-ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`);
-```
-
-```sql
+ALTER TABLE `orders`
+    ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`);
 ALTER TABLE `orders` ADD COLUMN `notes` text;
 ```
 
@@ -1086,7 +1134,7 @@ ALTER TABLE `orders` ADD COLUMN `notes` text;
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **2** changes refused
 
 
 ---
@@ -1109,7 +1157,7 @@ schemabot plan -e staging
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
 ```sql
-ALTER TABLE users ADD COLUMN order_ref text UNIQUE;
+ALTER TABLE users ALTER COLUMN email TYPE citext;
 ```
 
 ```sql
@@ -1117,12 +1165,84 @@ ALTER TABLE orders ADD COLUMN notes text;
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
+- `users`: the statement is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
+  1. Drop the view.
+  2. Change the column.
+  3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
+  4. Commit, then plan again.
   - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **1** change refused
+
+
+---
+
+The engine refuses a change in this plan (see **Cannot apply** above), so its apply fails whatever its flags. After fixing it, re-plan:
+```
+schemabot plan -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-one-refused-statement-among-others"></a><strong>Postgres Plan (One Refused Statement Among Others)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `public`
+```sql
+ALTER TABLE public.posts ADD COLUMN extra hstore;
+ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4();
+CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops);
+```
+
+⛔ **Cannot apply**: 1 change the engine refuses to execute
+- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
+  - The other 2 statements on `posts` are not refused.
+
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+
+📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused
+
+
+---
+
+The engine refuses a change in this plan (see **Cannot apply** above), so its apply fails whatever its flags. After fixing it, re-plan:
+```
+schemabot plan -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="postgres-plan-refused-schema-files"></a><strong>Postgres Plan (Refused Schema Files)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Name: `public`
+```sql
+ALTER TABLE public.posts ADD COLUMN title text;
+```
+
+⛔ **Cannot apply**: 2 changes the engine refuses to execute
+- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.
+- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first, and the next plan retypes the column.
+
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+
+📋 **Plan**: **1** table to alter
 
 
 ---
@@ -1166,7 +1286,7 @@ If a transaction holds a table's metadata lock past a short wait, SchemaBot kill
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -1385,7 +1505,7 @@ ALTER TABLE `orders` ADD INDEX `idx_user_id`(`user_id`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -1553,7 +1673,7 @@ ALTER TABLE users ADD COLUMN order_ref text UNIQUE;
 ALTER TABLE orders ADD COLUMN notes text;
 ```
 
-📋 **Plan**: **2** tables to alter
+📋 **Plan**: **1** table to alter, **1** change refused
 
 ---
 
@@ -2045,7 +2165,7 @@ ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -3121,9 +3241,6 @@ ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL;
 
 ```sql
 ALTER TABLE `users` ADD COLUMN `email` varchar(255) NULL;
-```
-
-```sql
 ALTER TABLE `users` ADD INDEX `idx_email`(`email`);
 ```
 
@@ -4095,6 +4212,32 @@ If SchemaBot should manage them, ask a SchemaBot operator to add the directory t
 </details>
 
 <details>
+<summary><a name="nothing-to-cancel"></a><strong>Nothing To Cancel</strong></summary>
+
+
+## ℹ️ Nothing to Cancel
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Schema change already completed, so there is nothing to cancel.
+</details>
+
+<details>
+<summary><a name="nothing-to-stop"></a><strong>Nothing To Stop</strong></summary>
+
+
+## ℹ️ Nothing to Stop
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging`.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 
@@ -4412,20 +4555,44 @@ Options: ⏸️ Defer Cutover
 
      ~ events
        ALTER TABLE public.events ADD CONSTRAINT events_kind_not_null_check CHECK (kind IS NOT NULL) NOT VALID;
-
-     ~ events
        ALTER TABLE public.events VALIDATE CONSTRAINT events_kind_not_null_check;
-
-     ~ events
        ALTER TABLE public.events ALTER COLUMN kind SET NOT NULL;
-
-     ~ events
        ALTER TABLE public.events DROP CONSTRAINT events_kind_not_null_check;
 
-📋 Plan: 1 table to alter
+📋 Plan: 4 changes refused
 
 ⛔ Cannot apply: 4 changes the engine refuses to execute
   - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
+
+An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+
+
+```
+</details>
+
+<details>
+<summary><a name="plan-postgres-blocked-by-a-view"></a><strong>Plan (Postgres, Blocked By A View)</strong></summary>
+
+```
+
+╭─────────────────────────────────────────────╮
+│  PostgreSQL Schema Change Plan              │
+│                                             │
+│  Database: testapp                          │
+│  Environment: staging                       │
+╰─────────────────────────────────────────────╯
+
+     ~ orders
+       ALTER TABLE public.orders ALTER COLUMN total TYPE numeric(12, 2);
+
+📋 Plan: 1 change refused
+
+⛔ Cannot apply: 1 change the engine refuses to execute
+  - orders: the statement is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
+      1. Drop the view.
+      2. Change the column.
+      3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
+      4. Commit, then plan again. The table's reads and writes wait until the commit, through the table's rewrite.
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
@@ -4686,6 +4853,15 @@ SchemaBot is holding back its remaining GitHub API quota for check runs, so it d
 </details>
 
 
+## PR Comment Command — Waiting for the GitHub Quota Reset
+
+<details>
+<summary><strong>PR Comment Command — Waiting for the GitHub Quota Reset</strong></summary>
+
+ℹ️ `apply` for `production` is waiting: SchemaBot is holding back its remaining GitHub API quota for check runs. It will retry after the quota resets at 15:05 UTC, so there is nothing to do.
+</details>
+
+
 ## Aggregate Check — Stopped Apply Holds the PR
 
 <details>
@@ -4918,18 +5094,29 @@ Do you want to apply these changes and take over that lock? Only 'yes' will be a
 </details>
 
 <details>
+<summary><a name="yield-release-result-unknown"></a><strong>Yield, Release Result Unknown</strong></summary>
+
+```
+
+🔒 Lock for testapp (mysql) may still be held: the release request failed, so its result is unknown.
+   Release it once nothing is left to run, if it is still held: schemabot unlock -d testapp -t mysql
+
+```
+</details>
+
+<details>
 <summary><a name="lock-kept-nothing-submitted"></a><strong>Lock Kept (Nothing Submitted)</strong></summary>
 
 ```
 
-🔒 Lock kept for testapp (mysql): the server did not release it (API error (500): internal error).
+🔒 Lock kept for testapp (mysql): the server did not release it (forbidden).
    Nothing was submitted, so release it now: schemabot unlock -d testapp -t mysql
 
 ```
 </details>
 
 <details>
-<summary><a name="nothing-submitted-release-request-got-no-answer"></a><strong>Nothing Submitted, Release Request Got No Answer</strong></summary>
+<summary><a name="nothing-submitted-release-result-unknown"></a><strong>Nothing Submitted, Release Result Unknown</strong></summary>
 
 ```
 
@@ -5207,7 +5394,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -5259,7 +5446,7 @@ ALTER TABLE `products` ADD INDEX `idx_category_price`(`category`, `price`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -5523,7 +5710,7 @@ ALTER TABLE `customers` ADD INDEX `idx_loyalty_tier`(`loyalty_tier`);
 
 ---
 
-**Applying automatically**
+**Applying now**
 
 </details>
 
@@ -5795,13 +5982,46 @@ _Requested by @jackjackbits_
 
 ## ⛔ Apply Blocked — Production
 
-**Database**: `testapp`
+**Production database requested**: `testapp`
 
-Staging has pending changes. Apply staging first before applying to production.
+**2 staging databases have pending schema changes.** Apply each in staging before retrying the production apply.
+
+| Staging database | Apply command |
+|---|---|
+| `accounts` | `schemabot apply -e staging -d accounts` |
+| `ledger` | `schemabot apply -e staging -d ledger` |
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
+<summary><a name="apply-blocked-by-prior-env-one-tenant-database"></a><strong>Apply Blocked By Prior Env (One Tenant Database)</strong></summary>
+
+
+## ⛔ Apply Blocked — Production
+
+**Production database requested**: `testapp`
+
+**Staging database with pending schema changes**: `accounts`
+
+Apply `accounts` in staging before retrying the production apply.
 
 ```
-schemabot apply -e staging
+schemabot apply -e staging -d accounts --tenant payments
 ```
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
+<summary><a name="apply-blocked-by-prior-env-check-link"></a><strong>Apply Blocked By Prior Env (Check Link)</strong></summary>
+
+
+## ⛔ Apply Blocked — Production
+
+**Production database requested**: `testapp`
+
+The staging check is blocking this apply. [Open the staging check](https://github.com/example/app/runs/123) for details.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -6924,8 +7144,6 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 **Status**: In Progress
 
-step 1 of 1 · `CREATE INDEX CONCURRENTLY idx_users_email_created ON public.users (email, created_at)`
-
 **Schema `public`**
 
 **`users`**: 🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 25.37%
@@ -7421,12 +7639,12 @@ schemabot apply -e staging
 
 **Schema `testapp`**
 
-**`orders`**: ❌ Failed (before row copy started)
+**`orders`**: ❌ Failed
 
 ```sql
-ALTER TABLE `orders` MODIFY COLUMN `status` enum('NEW','PENDING','SHIPPED','DELIVERED') NOT NULL;
+ALTER TABLE `orders`
+    MODIFY COLUMN `status` enum('NEW','PENDING','SHIPPED','DELIVERED') NOT NULL;
 ```
-> ❌ Last error: preflight enumReorder check failed: reordering existing ENUM values on column `status` is unsafe: retained values must keep their relative order and new values must be appended at the end
 
 **`users`**: 🚫 Cancelled (not started)
 
@@ -8973,7 +9191,7 @@ ALTER TABLE `users`
     ADD PRIMARY KEY(`id`, `tenant_id`);
 ```
 
-📋 **Plan**: **1** table to alter
+📋 **Plan**: **1** change refused
 
 ---
 
@@ -8981,6 +9199,38 @@ ALTER TABLE `users`
 - `users`: Spirit cannot change a primary key, and the table has \~48,200 rows, over the 10,000 row bound for direct execution
 
 SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
+
+</details>
+
+<details>
+<summary><a name="rollback-rejected-kept-enum-label"></a><strong>Rollback Rejected (Kept Enum Label)</strong></summary>
+
+
+## Schema Rollback Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+#### Schema Name: `app`
+```sql
+DROP TABLE app.tickets;
+```
+
+```sql
+ALTER TABLE app.metrics ALTER COLUMN value TYPE int;
+```
+
+📋 **Plan**: **1** table to drop, **1** change refused
+
+---
+
+**⛔ Rollback rejected**: 1 planned change the engine refuses to execute
+- `metrics`: retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online
+
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.
+
+⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.
 
 </details>
 
@@ -9180,12 +9430,25 @@ The lock on `orders` could not be checked. If this PR still holds it, release it
 
 **Database**: `testapp` | **Environment**: `staging`
 
-⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.
+⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**
 
-- the label `'meh'` on `app.mood`
-- the label `'happy'` on `app.mood`
+- the label `'meh'` on `app.mood`: PostgreSQL can't remove an enum label
+- the label `'happy'` on `app.mood`: PostgreSQL can't remove an enum label
 
 Nothing else to roll back: every table the apply changed already matches its state before the apply.
+</details>
+
+<details>
+<summary><a name="rollback-refused-not-the-latest-apply"></a><strong>Rollback Refused: Not The Latest Apply</strong></summary>
+
+
+## Rollback Not Allowed
+
+**Apply**: `apply_8c2f4e1a`
+**Database**: `testapp`
+**Environment**: `staging`
+
+Apply apply_8c2f4e1a can&#39;t be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). To undo apply apply_8c2f4e1a, open a PR that reverts the change in the schema files, and apply it there.
 </details>
 
 <details>
@@ -9274,7 +9537,7 @@ Single table progress (default):
 
   ── testapp ──
 
-     ~ users: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ users: ❌ Failed
        ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);
 
 
@@ -9983,7 +10246,7 @@ To resume from where it stopped:
 
   ── myapp_sharded ──
 
-     ~ users: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ users: ❌ Failed
        ALTER TABLE `users` ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
@@ -12775,7 +13038,7 @@ To stop this schema change:
 ❌ eu-west — failed (orders-eu-west)
   duplicate key name 'idx_orders_source'
 
-     ~ orders: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ orders: ❌ Failed
        ALTER TABLE `orders` ADD INDEX `idx_orders_source`(`source`);
 
 
@@ -12812,7 +13075,7 @@ To retry once the failure above is resolved — a new apply plans again from the
 ❌ us-east — failed (orders-us-east)
   duplicate key name 'idx_orders_source'
 
-     ~ orders: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
+     ~ orders: ❌ Failed
        ALTER TABLE `orders` ADD INDEX `idx_orders_source`(`source`);
 
 

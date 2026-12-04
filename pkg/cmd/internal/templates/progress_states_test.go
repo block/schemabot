@@ -1358,3 +1358,16 @@ func TestThrottleReferenceRequiresActiveRecognizedSignal(t *testing.T) {
 		assert.Empty(t, FormatThrottleReference([]TableProgress{table}))
 	}
 }
+
+// A table that failed before copying a row reads "❌ Failed" with no bar in the
+// terminal, as it does in the PR comment; one that failed mid-copy keeps its red
+// bar at the percentage it reached.
+func TestFormatTableProgressFailedBarOnlyAfterRowCopy(t *testing.T) {
+	before := FormatTableProgress(TableProgress{TableName: "orders", Status: state.Apply.Failed})
+	assert.Contains(t, before, glyph.Failed+" Failed")
+	assert.NotContains(t, before, ui.ColorEmpty, "no bar before any row is copied")
+	assert.NotContains(t, before, ui.ColorRed)
+
+	during := FormatTableProgress(TableProgress{TableName: "orders", Status: state.Apply.Failed, PercentComplete: 40, RowsCopied: 4000})
+	assert.Contains(t, during, ui.ProgressBarFailed(40)+" "+glyph.Failed+" Failed")
+}

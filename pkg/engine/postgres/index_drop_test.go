@@ -8,10 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestIndexDropForApply pins the one index drop the apply runs: a DROP INDEX
+// TestIndexDropForApply pins the index drops the apply runs: a DROP INDEX
 // CONCURRENTLY of one index in the target's schema, whose reviewed record
-// names that index. Every other DROP INDEX is refused before work is queued,
-// with a remedy, and a statement that is not an index drop passes through.
+// names that index, and the plain DROP INDEX of one index whose replacement
+// the plan recorded. Every other DROP INDEX is refused before work is
+// queued, with a remedy, and a statement that is not an index drop passes
+// through.
 func TestIndexDropForApply(t *testing.T) {
 	reviewed := &schemadiff.DroppedObject{
 		Kind:       schemadiff.DroppedIndex,
@@ -19,24 +21,35 @@ func TestIndexDropForApply(t *testing.T) {
 		Definition: "CREATE INDEX orders_status_idx ON public.orders USING btree (status)",
 	}
 
-	indexDrop, err := indexDropForApply("app", "public", "orders", "DROP INDEX CONCURRENTLY public.orders_status_idx", reviewed)
+	indexDrop, err := indexDropForApply("app", "public", "orders", "DROP INDEX CONCURRENTLY public.orders_status_idx", reviewed, false)
 	require.NoError(t, err)
-	assert.True(t, indexDrop)
+	assert.Equal(t, indexDropConcurrent, indexDrop)
 
-	indexDrop, err = indexDropForApply("app", "public", "orders", "ALTER TABLE public.orders ADD COLUMN note text", nil)
+	indexDrop, err = indexDropForApply("app", "public", "orders", "DROP INDEX CONCURRENTLY public.orders_status_idx", reviewed, true)
 	require.NoError(t, err)
-	assert.False(t, indexDrop, "a statement that is not an index drop is left to the other paths")
+	assert.Equal(t, indexDropConcurrent, indexDrop, "a plain table's replaced index is still dropped concurrently")
+
+	indexDrop, err = indexDropForApply("app", "public", "orders", "DROP INDEX public.orders_status_idx", reviewed, true)
+	require.NoError(t, err)
+	assert.Equal(t, indexDropReplacedPartitioned, indexDrop, "a replaced partitioned index takes the blocking drop")
+
+	indexDrop, err = indexDropForApply("app", "public", "orders", "ALTER TABLE public.orders ADD COLUMN note text", nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, indexDropNone, indexDrop, "a statement that is not an index drop is left to the other paths")
 
 	refusals := []struct {
 		name     string
 		sql      string
 		reviewed *schemadiff.DroppedObject
+		replaced bool
 		want     string
 	}{
-		{name: "blocking drop", sql: "DROP INDEX public.orders_status_idx", reviewed: reviewed,
-			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index; re-plan and apply again`},
+		{name: "blocking drop with no replacement", sql: "DROP INDEX public.orders_status_idx", reviewed: reviewed,
+			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement; re-plan and apply again`},
 		{name: "cascading drop", sql: "DROP INDEX CONCURRENTLY public.orders_status_idx CASCADE", reviewed: reviewed,
-			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index; re-plan and apply again`},
+			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement; re-plan and apply again`},
+		{name: "cascading blocking drop of a replaced index", sql: "DROP INDEX public.orders_status_idx CASCADE", reviewed: reviewed, replaced: true,
+			want: `apply PostgreSQL table "orders": SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, or with the plain drop of a changed partitioned index once the plan built its replacement; re-plan and apply again`},
 		{name: "another schema", sql: "DROP INDEX CONCURRENTLY billing.orders_status_idx", reviewed: reviewed,
 			want: `apply PostgreSQL table "orders": the planned index drop names schema "billing" but the apply targets schema "public"; the target's schema route changed after planning, so plan again`},
 		{name: "no record", sql: "DROP INDEX CONCURRENTLY public.orders_status_idx", reviewed: nil,
@@ -50,9 +63,9 @@ func TestIndexDropForApply(t *testing.T) {
 	}
 	for _, tt := range refusals {
 		t.Run(tt.name, func(t *testing.T) {
-			indexDrop, err := indexDropForApply("app", "public", "orders", tt.sql, tt.reviewed)
+			indexDrop, err := indexDropForApply("app", "public", "orders", tt.sql, tt.reviewed, tt.replaced)
 			require.Error(t, err)
-			assert.False(t, indexDrop)
+			assert.Equal(t, indexDropNone, indexDrop)
 			assert.Equal(t, tt.want, err.Error())
 		})
 	}

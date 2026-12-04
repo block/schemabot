@@ -204,17 +204,6 @@ func TestPlanProblemLocation(t *testing.T) {
 	assert.Equal(t, "`` app/`odd`.sql ``", planProblemLocation(engine.PlanProblem{File: "app/`odd`.sql"}), "a backtick cannot close the path's code span")
 }
 
-func TestStatementExcerpt(t *testing.T) {
-	assert.Equal(t, "CREATE TRIGGER t BEFORE UPDATE ON orders …", statementExcerpt("\n  CREATE TRIGGER t BEFORE UPDATE ON orders\n  FOR EACH ROW EXECUTE FUNCTION f()"))
-	assert.Equal(t, "COMMENT ON TABLE t IS 'x'", statementExcerpt("COMMENT ON TABLE t IS 'x'"))
-	assert.Empty(t, statementExcerpt("  \n "))
-
-	long := "CREATE VIEW v AS SELECT " + strings.Repeat("column_name, ", 20) + "id FROM t"
-	excerpt := statementExcerpt(long)
-	assert.True(t, strings.HasSuffix(excerpt, " …"), excerpt)
-	assert.LessOrEqual(t, len([]rune(excerpt)), maxPlanProblemExcerptRunes+2)
-}
-
 // SQL that quotes identifiers in backticks is fenced with a longer fence, so it
 // cannot close its own block.
 func TestRenderPlanProblemFencesBackticks(t *testing.T) {

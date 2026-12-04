@@ -56,3 +56,20 @@ func TestStatementCalloutsKeepEachLineOnOneLine(t *testing.T) {
 			StatementCallouts(false, []string{"The build fails while rows repeat its key (`a" + lineBreak + "b`)."}), "%q", lineBreak)
 	}
 }
+
+// A change whose steps all touch only the catalog is labelled once. A change
+// with a step that does not is not labelled, and a note several steps report
+// shows once.
+func TestChangeCalloutsLabelAndNoteAChangeOnce(t *testing.T) {
+	assert.Equal(t, []string{glyph.Info + " Changes the catalog only; no table rewrite."},
+		ChangeCallouts([]ChangeStep{{CatalogOnly: true}, {CatalogOnly: true}}))
+
+	scan := "Scans the table to check its existing rows."
+	assert.Equal(t, []string{glyph.Info + " " + scan}, ChangeCallouts([]ChangeStep{
+		{CatalogOnly: true},
+		{Notes: []string{scan}},
+		{CatalogOnly: true, Notes: []string{scan}},
+	}))
+
+	assert.Empty(t, ChangeCallouts(nil))
+}

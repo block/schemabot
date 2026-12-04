@@ -1490,6 +1490,7 @@ var knownRecoveredPanicOperations = map[string]bool{
 	"grpc_handler":           true,
 	"target_probe":           true,
 	"quota_probe":            true,
+	"polled_delivery":        true,
 }
 
 // RecordRecoveredPanic increments the recovered-panic counter for a background
@@ -1916,6 +1917,7 @@ type WebhookFailureReason string
 
 const (
 	WebhookFailurePRFileCap       WebhookFailureReason = "pr_file_cap"
+	WebhookFailureInvalidConfig   WebhookFailureReason = "invalid_config"
 	WebhookFailureInvalidPayload  WebhookFailureReason = "invalid_payload"
 	WebhookFailureUnresolvedRoute WebhookFailureReason = "unresolved_route"
 	WebhookFailureOther           WebhookFailureReason = "other"
@@ -1927,7 +1929,7 @@ const (
 // in logs, not additional metric dimensions.
 func RecordWebhookPermanentFailure(ctx context.Context, appName, eventType, action, repo string, reason WebhookFailureReason) {
 	switch reason {
-	case WebhookFailurePRFileCap, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
+	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
 	default:
 		reason = WebhookFailureOther
 	}

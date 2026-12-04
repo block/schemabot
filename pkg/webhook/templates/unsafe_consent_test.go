@@ -154,7 +154,7 @@ func TestRenderPlanComment_PausedCommentListsTheUnsafeChangesItConsentsTo(t *tes
 	assert.NotContains(t, out, glyph.Tip+" Before allowing a destructive drop", "the guidance is out of reach once the apply runs")
 	assert.NotContains(t, out, "changed by open PR", "the attribution coaches a decision the running apply no longer offers")
 	assert.NotContains(t, out, "Check before applying")
-	assert.Contains(t, out, "**Applying automatically**")
+	assert.Contains(t, out, "**Applying now**")
 }
 
 // A plan without unsafe changes keeps the plain instruction.

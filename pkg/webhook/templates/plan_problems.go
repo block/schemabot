@@ -16,10 +16,6 @@ import (
 // the comment. The ones beyond it are counted, not dropped silently.
 const maxRenderedPlanProblems = 25
 
-// maxPlanProblemExcerptRunes bounds a refused statement's excerpt: enough to
-// recognize the statement, never its whole body.
-const maxPlanProblemExcerptRunes = 120
-
 // maxPlanProblemsBytes bounds the refused statements one comment lists, every
 // environment's together, well inside GitHub's comment limit. The lists are
 // fixed text with no truncation of their own, so without a shared bound a few
@@ -112,7 +108,7 @@ func writePlanProblem(sb *strings.Builder, problem engine.PlanProblem) {
 	} else {
 		sb.WriteString(message + "\n")
 	}
-	if excerpt := statementExcerpt(problem.Statement); excerpt != "" {
+	if excerpt := presentation.StatementExcerpt(problem.Statement); excerpt != "" {
 		writeFencedBlock(sb, "sql", excerpt)
 	}
 	sb.WriteString("\n")
@@ -132,23 +128,4 @@ func planProblemLocation(problem engine.PlanProblem) string {
 	default:
 		return ""
 	}
-}
-
-// statementExcerpt is a refused statement's first non-blank line, cut to a
-// recognizable length, with "…" marking that more of the statement follows.
-func statementExcerpt(statement string) string {
-	lines := strings.Split(strings.TrimSpace(presentation.StripControlText(statement)), "\n")
-	first := strings.TrimRight(lines[0], " \t\r")
-	more := len(lines) > 1
-	if runes := []rune(first); len(runes) > maxPlanProblemExcerptRunes {
-		first = strings.TrimRight(string(runes[:maxPlanProblemExcerptRunes]), " ")
-		more = true
-	}
-	if first == "" {
-		return ""
-	}
-	if more {
-		first += " …"
-	}
-	return first
 }

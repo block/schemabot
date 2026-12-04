@@ -13,8 +13,10 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // reviewedPlanStore holds the primary plan of testapp/production the way its
@@ -451,4 +453,34 @@ func TestPlanRollout_IndependentTargetsMergeTheirLint(t *testing.T) {
 		{Table: "accounts", Message: "Column `note` uses collation `utf8mb4_general_ci`", Linter: "type_pedantic", Severity: "warning", Targets: []string{"eu/testapp-002"}},
 		{Table: "users", Message: "Column `email` has no index", Linter: "missing_index", Severity: "warning", Suggestion: "Add an index on users.email"},
 	}, rollout.LintResults)
+}
+
+// Two targets are already at the desired schema, and only the second holds an
+// invalid index no schema file declares. Every target's plan checks its live
+// schema for one, with work or without, so the CLI names the second target as
+// the PR comment does. A finding about a planned change on a rollout where
+// only one target has work is checked against that target alone.
+func TestRolloutLintMergeNamesTheTargetsWhoseLiveSchemaRaisedAFinding(t *testing.T) {
+	invalid := &ternv1.LintViolation{Table: "events", Message: "Invalid index `public.events_name_key` is not in any schema file, so this plan leaves it in place.",
+		Linter: presentation.LinterInvalidIndexUndeclared, Severity: "warning", Namespace: "public"}
+	var unchanged rolloutLintMerge
+	unchanged.add("eu/app-001", DeploymentRollupEntry{})
+	unchanged.add("eu/app-002", DeploymentRollupEntry{LintViolations: []*ternv1.LintViolation{invalid}})
+
+	results := unchanged.results()
+	require.Len(t, results, 1)
+	assert.Equal(t, []string{"eu/app-002"}, results[0].Targets, "only the target whose live schema holds the index raised it")
+
+	withWork := tern.ChangeSet{Changes: []*ternv1.SchemaChange{{Namespace: "public", TableChanges: []*ternv1.TableChange{{TableName: "users", Ddl: "ALTER TABLE users ADD COLUMN email text"}}}}}
+	planned := &ternv1.LintViolation{Table: "users", Message: "Column `email` has no index", Linter: "missing_index", Severity: "warning", Namespace: "public"}
+	var mixed rolloutLintMerge
+	mixed.add("eu/app-001", DeploymentRollupEntry{ChangeSet: withWork, LintViolations: []*ternv1.LintViolation{planned, invalid}})
+	mixed.add("eu/app-002", DeploymentRollupEntry{})
+
+	results = mixed.results()
+	require.Len(t, results, 2)
+	assert.Equal(t, invalid.GetMessage(), results[0].Message)
+	assert.Equal(t, []string{"eu/app-001"}, results[0].Targets, "a target with no work still checks its live schema, so the index is the first target's alone")
+	assert.Equal(t, planned.GetMessage(), results[1].Message)
+	assert.Empty(t, results[1].Targets, "the only target with work raised the finding about its change")
 }

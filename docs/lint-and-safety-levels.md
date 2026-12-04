@@ -260,6 +260,8 @@ statement as a supported schema change. Blocked changes render on the plan
 comment, on the locked apply comment, and at the end of `schemabot plan`, which
 exits non-zero. Both surfaces list the same changes for the same reasons, and
 statements on one table refused for one reason are named once with their count.
+A reason whose fix takes several steps outside SchemaBot names what blocks the
+change on one line, then numbers the steps beneath it in the order they run.
 Any apply command is rejected up front while they are present. The plan comment offers no apply
 command for an environment with a blocked change; its footer offers the
 re-plan to run once the statement is rewritten. Local apply admission re-checks the

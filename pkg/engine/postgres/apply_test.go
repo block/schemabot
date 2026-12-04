@@ -778,7 +778,9 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 		err       *executor.InvalidIndexError
 		withTable bool
 		room      int
-		want      string
+		// around is how the table is written, in parentheses by default.
+		around tableAround
+		want   string
 		// belowFloor marks a room the marks alone cannot fit, whose
 		// rendering is wider than the room.
 		belowFloor bool
@@ -814,6 +816,18 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 			want: `"..."."` + strings.Repeat("a", 19) + `..."`,
 		},
 		{
+			name:      "a partition outside its parent's schema is qualified",
+			err:       &executor.InvalidIndexError{Schema: "public", Index: "orders_ref_key", Table: "orders_2024"},
+			withTable: true, room: 70, around: tableAround{open: " on partition ", schema: "archive"},
+			want: `"public"."orders_ref_key" on partition "archive"."orders_2024"`,
+		},
+		{
+			name:      "a qualified partition is cut before the index, its schema before its name",
+			err:       &executor.InvalidIndexError{Schema: "public", Index: "orders_ref_key", Table: "orders_archive_2024"},
+			withTable: true, room: 60, around: tableAround{open: " on partition ", schema: "reporting_archive"},
+			want: `"..."."orders_ref_key" on partition "..."."orders_archiv..."`,
+		},
+		{
 			name:       "no room at all still shows where each name stood",
 			err:        &executor.InvalidIndexError{Schema: "public", Index: "orders_ref_idx", Table: "orders"},
 			room:       0,
@@ -830,7 +844,11 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := invalidIndexNames(tt.err, tt.withTable, tt.room)
+			around := tt.around
+			if around == (tableAround{}) {
+				around = tableInParens
+			}
+			got := invalidIndexNames(tt.err, tt.withTable, around, tt.room)
 
 			assert.Equal(t, tt.want, got)
 			if tt.belowFloor {
@@ -2102,9 +2120,11 @@ func TestProgressMetadataIsStableWhilePositionIsUnchanged(t *testing.T) {
 
 	assert.Equal(t, map[string]string{
 		"phase": "preflight", "step": "2", "steps_total": "3",
-		"statement":          "CREATE INDEX widgets_name_idx ON public.widgets (name)",
-		"executor_operation": string(progress.OperationBrief),
+		"statement":                       "CREATE INDEX widgets_name_idx ON public.widgets (name)",
+		"executor_operation":              string(progress.OperationBrief),
+		apitypes.CancelDeclineMetadataKey: first.Metadata[apitypes.CancelDeclineMetadataKey],
 	}, first.Metadata)
+	assert.NotEmpty(t, first.Metadata[apitypes.CancelDeclineMetadataKey], "a running statement that is not an index build publishes why a cancel would be declined")
 	assert.Equal(t, first.Metadata, second.Metadata)
 }
 

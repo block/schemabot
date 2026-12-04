@@ -24,7 +24,7 @@ import (
 // index behind. A concurrent build cannot run inside the multi-statement ddl.
 func pullInvalidIndexTarget(t *testing.T, database, ddl string, failedBuilds ...string) (*Engine, *engine.Credentials, *sql.DB) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), ddl)
 	require.NoError(t, err)
 	for _, build := range failedBuilds {

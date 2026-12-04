@@ -98,6 +98,15 @@ var githubConfigDiscoveryUnavailableBlock = checkBlockReason{
 	message:        "SchemaBot failed this check closed because GitHub was unavailable while inspecting the PR schema files. Retry the check.",
 }
 
+// configDiscoveryTimedOutBlock is used when discovering which managed schema
+// changes exist ran past the time a run allows it. GitHub answered, but not
+// within the run's budget, so the aggregate check fails closed until a retry
+// finishes the discovery.
+var configDiscoveryTimedOutBlock = checkBlockReason{
+	blockingReason: checkstate.BlockConfigDiscoveryTimedOut,
+	message:        "SchemaBot failed this check closed because it ran out of time while inspecting the PR schema files. Retry the check.",
+}
+
 // configDiscoveryFailedBlock is used when SchemaBot cannot inspect PR schema
 // files well enough to know which managed schema changes exist for a reason
 // other than GitHub availability. The aggregate check must fail closed until
@@ -105,6 +114,16 @@ var githubConfigDiscoveryUnavailableBlock = checkBlockReason{
 var configDiscoveryFailedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockConfigDiscoveryFailed,
 	message:        "SchemaBot failed this check closed because it could not determine the managed schema configuration for this PR. Review the SchemaBot configuration and retry the check.",
+}
+
+// invalidConfigBlock is used when a schemabot.yaml at the head was read and is
+// not a valid config. The file's content at a commit never changes, so
+// re-running the check reads the same file and fails the same way; the message
+// tells the author to push a fix instead of asking them to retry. It keeps the
+// discovery-failed reason because it is the same block to every reader.
+var invalidConfigBlock = checkBlockReason{
+	blockingReason: checkstate.BlockConfigDiscoveryFailed,
+	message:        "SchemaBot failed this check closed because a schemabot.yaml at this commit is not a valid config. Fix the file and push a commit; re-running this check reads the same file.",
 }
 
 // githubQuotaReservedBlock is used when the installation's GitHub quota is
@@ -292,6 +311,7 @@ var allCheckBlockReasons = []checkBlockReason{
 	applyCancelledBlock,
 	applyCancelledAfterTaskCompletedBlock,
 	githubConfigDiscoveryUnavailableBlock,
+	configDiscoveryTimedOutBlock,
 	configDiscoveryFailedBlock,
 	githubQuotaReservedBlock,
 	planPublishVerificationFailedBlock,

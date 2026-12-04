@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
 )
 
@@ -824,6 +825,50 @@ func TestCancelDeclinesARunningStatementForThatStepOnly(t *testing.T) {
 			assert.True(t, engine.DeclinesRunningStepOnly(err))
 			assert.Equal(t, "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own", err.Error())
 			assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a declined cancel leaves the step running")
+		})
+	}
+}
+
+// Progress tells a caller ahead of time whether a cancel of the running step
+// would be declined, from the same decision Cancel makes: an index build and
+// a single-transaction step still waiting for its lock can be cancelled, so
+// they publish no reason; a step running its statement publishes the reason
+// Cancel would give.
+func TestPublishCancelDeclineMatchesTheCancelDecision(t *testing.T) {
+	const holder = "48213"
+	cases := []struct {
+		name    string
+		build   bool
+		single  bool
+		waiting bool
+		bound   time.Duration
+		want    string
+	}{
+		{name: "index build", build: true},
+		{name: "single-transaction step waiting for its lock", single: true, waiting: true},
+		{name: "running statement", single: true,
+			want: "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"},
+		{name: "running constraint validation", bound: 24 * time.Hour,
+			want: "a running constraint validation cannot be cancelled: it ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish"},
+		{name: "multi-transaction step waiting for its lock", waiting: true,
+			want: "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := engine.ProgressResult{Metadata: map[string]string{apitypes.CancelDeclineMetadataKey: "stale"}}
+			if tc.waiting {
+				result.Metadata[apitypes.LockHolderPIDMetadataKey] = holder
+			}
+			publishCancelDecline(&result, tc.build, tc.single, tc.bound)
+			reason, ok := result.Metadata[apitypes.CancelDeclineMetadataKey]
+			if tc.want == "" {
+				assert.False(t, ok, "a cancel could act, so no reason is published")
+				return
+			}
+			assert.Equal(t, tc.want, reason)
+			decline := runningStepCancelDecline(tc.single, tc.waiting, tc.bound)
+			require.Error(t, decline)
+			assert.Equal(t, decline.Error(), reason, "the published reason is the one Cancel gives")
 		})
 	}
 }

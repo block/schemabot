@@ -89,7 +89,7 @@ func (m WatchModel) hiddenLinesNote(hidden int) string {
 }
 
 func (m WatchModel) statusCommand() string {
-	return "  " + cliname.Command("status", m.applyID, "-e", m.environment)
+	return "  " + cliname.Command("status", ui.TerminalSafeLine(m.applyID), "-e", ui.TerminalSafeLine(m.environment))
 }
 
 // wrapToWindow wraps a line to the terminal's width. The renderer truncates

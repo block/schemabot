@@ -226,7 +226,7 @@ func TestApplyAcceptanceRechecksCachedBranchPolicy(t *testing.T) {
 			require.NoError(t, err)
 			assert.False(t, retry)
 			prepared := requireComment(t, fixture.comments, "automatic apply plan")
-			require.Contains(t, prepared, "Applying automatically")
+			require.Contains(t, prepared, "Applying now")
 			refusal := requireComment(t, fixture.comments, "live branch policy refusal")
 			assert.Contains(t, refusal, tc.refusal)
 			assert.Equal(t, int32(2), rulesReads.Load())

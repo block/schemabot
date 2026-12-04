@@ -38,7 +38,7 @@ func newEnumTypeClient(t *testing.T, database string) (*LocalClient, storage.Sto
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status NOT NULL)`)

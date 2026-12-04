@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -36,9 +38,27 @@ const pullMemberConcurrency = 16
 
 // pullNamespaceConcurrency bounds how many of one target's namespaces are read
 // at once. Every namespace of a target lives on the same database server, so
-// this cap, not the member cap, is what bounds the connections one pull opens
-// against a single target.
+// the namespaces in flight share that target's connection budget
+// (pullTargetConnections) rather than each opening its own.
 const pullNamespaceConcurrency = 4
+
+// pullTargetConnections bounds how many connections one pull opens to a single
+// target: the namespaces that pull reads at once share it, rather than each
+// namespace call taking a full budget of its own. The bound is per pull, not
+// global. N pulls of the same target at once hold up to N times this many
+// connections, and nothing reads the server's own connection limit. It matches
+// how many table reads the data plane overlaps for one namespace, so a target
+// with a single namespace gets every read it can use.
+const pullTargetConnections = 8
+
+// pullConnectionsPerNamespace splits a target's connection budget across the
+// namespaces read at once, so a target pulled with every namespace in flight
+// still sees no more than pullTargetConnections. Each read keeps at least one
+// connection.
+func pullConnectionsPerNamespace(namespaceCount int) uint32 {
+	inFlight := min(max(namespaceCount, 1), pullNamespaceConcurrency)
+	return uint32(max(pullTargetConnections/inFlight, 1))
+}
 
 // pullTargetSchema fetches one execution target's live schema, one call per
 // namespace, and merges the results into a single response.
@@ -65,6 +85,28 @@ func (s *Service) pullTargetSchema(
 			attribute.String("target", target.Target),
 		))
 	defer span.End()
+	start := time.Now()
+
+	// Routing comes first: a member the pull reads nothing from never resolves
+	// its deployment's client, so that deployment cannot fail or stall the pull.
+	namespaces = s.memberPullNamespaces(req, target, namespaces)
+	connectionsPerCall := pullConnectionsPerNamespace(len(namespaces))
+
+	merged := &ternv1.PullSchemaResponse{
+		Database:    req.Database,
+		Type:        target.DatabaseType,
+		Environment: req.Environment,
+		Namespaces:  make(map[string]*ternv1.PulledNamespace),
+	}
+	if len(namespaces) == 0 {
+		s.logger.Debug("ExecutePullSchema: target selects none of the requested namespaces; nothing to read",
+			"database", req.Database,
+			"environment", req.Environment,
+			"deployment", target.Deployment,
+			"target", target.Target,
+			"selected_namespaces", target.Namespaces)
+		return merged, nil
+	}
 
 	client, err := s.ternClientContext(ctx, target.Deployment, req.Environment)
 	if err != nil {
@@ -72,8 +114,6 @@ func (s *Service) pullTargetSchema(
 		span.SetStatus(otelcodes.Error, "resolve tern client failed")
 		return nil, fmt.Errorf("database %q (%s): %w", req.Database, req.Environment, err)
 	}
-
-	namespaces = s.memberPullNamespaces(req, target, namespaces)
 
 	isRemoteTarget := client.IsRemote()
 	s.logger.Info("ExecutePullSchema: calling PullSchema",
@@ -84,15 +124,10 @@ func (s *Service) pullTargetSchema(
 		"environment", req.Environment,
 		"pull_call_count", len(namespaces),
 		"explicit_namespace_count", len(req.Namespaces),
+		"max_connections_per_call", connectionsPerCall,
 		"is_remote", isRemoteTarget,
 	)
 
-	merged := &ternv1.PullSchemaResponse{
-		Database:    req.Database,
-		Type:        target.DatabaseType,
-		Environment: req.Environment,
-		Namespaces:  make(map[string]*ternv1.PulledNamespace),
-	}
 	// Each namespace is pulled in its own call, so every call names the whole
 	// set: a reference from one pulled namespace into another is held to the
 	// rules a plan of the files from all of them applies.
@@ -116,7 +151,7 @@ func (s *Service) pullTargetSchema(
 					"target", target.MemberID(), "namespace", namespace, "context_error", err)
 				return fmt.Errorf("pull namespace %q of target %s not started: %w", namespace, target.MemberID(), err)
 			}
-			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, importNamespaces, catalogDetail)
+			resp, err := s.pullTargetNamespace(gctx, req, target, client, namespace, importNamespaces, catalogDetail, connectionsPerCall)
 			if err != nil {
 				span.RecordError(err, trace.WithAttributes(attribute.String("namespace", namespace)))
 				span.SetStatus(otelcodes.Error, "pull schema failed")
@@ -138,6 +173,19 @@ func (s *Service) pullTargetSchema(
 	}
 
 	span.SetAttributes(attribute.Int("table_count", int(merged.TableCount)))
+	// How long each target took is what tells a slow environment's pull apart
+	// from a slow target: in a wide rollout the slowest members decide whether
+	// the pull fits its budget.
+	s.logger.Info("ExecutePullSchema: target pulled",
+		"database", req.Database,
+		"environment", req.Environment,
+		"deployment", target.Deployment,
+		"target", target.Target,
+		"pull_call_count", len(namespaces),
+		"table_count", merged.TableCount,
+		"max_connections_per_call", connectionsPerCall,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return merged, nil
 }
 
@@ -157,6 +205,7 @@ func (s *Service) pullTargetNamespace(
 	namespace string,
 	importNamespaces []string,
 	catalogDetail ternv1.PullCatalogDetail,
+	maxConnections uint32,
 ) (*ternv1.PullSchemaResponse, error) {
 	resp, pullErr := client.PullSchema(ctx, &ternv1.PullSchemaRequest{
 		Database:      req.Database,
@@ -169,6 +218,7 @@ func (s *Service) pullTargetNamespace(
 		// whether it reports every skipped table.
 		SkipUnrepresentableTables: req.SkipUnrepresentableTables,
 		ImportNamespaces:          importNamespaces,
+		MaxConnections:            maxConnections,
 	})
 	if pullErr == nil {
 		return resp, nil
@@ -223,27 +273,73 @@ func (s *Service) pullTargetNamespace(
 // explicitly requested namespace the target does not select is left out, since
 // the configuration does not place it there.
 func (s *Service) memberPullNamespaces(req apitypes.PullSchemaRequest, target routing.ExecutionTarget, namespaces []string) []string {
+	selected, skipped := routeMemberNamespaces(target, namespaces)
+	for _, namespace := range skipped {
+		s.logger.Debug("pull skips a requested namespace the target's entry does not select",
+			"database", req.Database,
+			"environment", req.Environment,
+			"deployment", target.Deployment,
+			"target", target.Target,
+			"namespace", namespace,
+			"selected_namespaces", target.Namespaces)
+	}
+	return selected
+}
+
+// routeMemberNamespaces is the routing rule memberPullNamespaces applies,
+// without logging: the namespaces the pull asks target for, and the requested
+// ones it skips because the target's entry does not select them. The pull's
+// counts read the same rule, so a member counted as routed is always a member
+// the pull reads.
+func routeMemberNamespaces(target routing.ExecutionTarget, namespaces []string) (selected, skipped []string) {
 	if len(target.Namespaces) == 0 {
-		return namespaces
+		return namespaces, nil
 	}
 	if len(namespaces) == 1 && namespaces[0] == "" {
-		return slices.Clone(target.Namespaces)
+		return slices.Clone(target.Namespaces), nil
 	}
-	selected := make([]string, 0, len(namespaces))
+	selected = make([]string, 0, len(namespaces))
 	for _, namespace := range namespaces {
 		if !target.Holds(namespace) {
-			s.logger.Info("pull skips a requested namespace the target's entry does not select",
-				"database", req.Database,
-				"environment", req.Environment,
-				"deployment", target.Deployment,
-				"target", target.Target,
-				"namespace", namespace,
-				"selected_namespaces", target.Namespaces)
+			skipped = append(skipped, namespace)
 			continue
 		}
 		selected = append(selected, namespace)
 	}
-	return selected
+	return selected, skipped
+}
+
+// memberRouted reports whether a pull asks target for at least one namespace.
+// A target whose entry selects none of the requested namespaces is not read.
+func memberRouted(target routing.ExecutionTarget, namespaces []string) bool {
+	selected, _ := routeMemberNamespaces(target, namespaces)
+	return len(selected) > 0
+}
+
+// membersRouted counts the targets a pull asks for at least one namespace.
+func membersRouted(targets []routing.ExecutionTarget, namespaces []string) int {
+	routed := 0
+	for _, target := range targets {
+		if memberRouted(target, namespaces) {
+			routed++
+		}
+	}
+	return routed
+}
+
+// slowestRoutedMember returns the index of the routed member whose read took
+// longest, or -1 when the pull routed to none.
+func slowestRoutedMember(targets []routing.ExecutionTarget, namespaces []string, durations []time.Duration) int {
+	slowest := -1
+	for i, target := range targets {
+		if !memberRouted(target, namespaces) {
+			continue
+		}
+		if slowest < 0 || durations[i] > durations[slowest] {
+			slowest = i
+		}
+	}
+	return slowest
 }
 
 // requireSelectablePullNamespaces refuses an explicitly requested namespace that
@@ -340,6 +436,9 @@ func (s *Service) pullRolloutMembers(
 	// whatever order the reads finish in.
 	pulled := make([]*ternv1.PullSchemaResponse, len(targets))
 	canonical := make([]map[namespaceTable]string, len(targets))
+	durations := make([]time.Duration, len(targets))
+	var finished atomic.Int32
+	start := time.Now()
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(pullMemberConcurrency)
 	for i, target := range targets {
@@ -352,9 +451,16 @@ func (s *Service) pullRolloutMembers(
 					"target", target.MemberID(), "context_error", err)
 				return fmt.Errorf("pull rollout member %s not started: %w", target.MemberID(), err)
 			}
+			memberStart := time.Now()
 			memberSchema, err := s.pullTargetSchema(gctx, req, target, namespaces, catalogDetail)
 			if err != nil {
 				return fmt.Errorf("pull rollout member %s: %w", target.MemberID(), err)
+			}
+			// A member the pull does not route to reads nothing, so it neither
+			// counts as finished nor competes for the slowest read.
+			if memberRouted(target, namespaces) {
+				durations[i] = time.Since(memberStart)
+				finished.Add(1)
 			}
 			memberTables, err := canonicalTablesByNamespace(parser, memberSchema)
 			if err != nil {
@@ -368,9 +474,34 @@ func (s *Service) pullRolloutMembers(
 	// One member's failure fails the pull. Reporting the members that did succeed
 	// would describe the environment as compared when part of it was not, which is
 	// the reading this whole comparison exists to prevent.
+	routed := membersRouted(targets, namespaces)
 	if err := g.Wait(); err != nil {
+		// The failing read is logged where it failed; this line says how far
+		// the environment got, which is what tells a pull that ran out of
+		// budget part-way through from one that failed on its first member.
+		s.logger.Info("ExecutePullSchema: rollout member pull stopped before every member finished",
+			"database", req.Database,
+			"environment", req.Environment,
+			"member_count", len(targets),
+			"members_routed", routed,
+			"members_finished", finished.Load(),
+			"duration_ms", time.Since(start).Milliseconds(),
+			"error", err)
 		return nil, nil, err
 	}
+	summary := []any{
+		"database", req.Database,
+		"environment", req.Environment,
+		"member_count", len(targets),
+		"members_routed", routed,
+		"duration_ms", time.Since(start).Milliseconds(),
+	}
+	if slowest := slowestRoutedMember(targets, namespaces, durations); slowest >= 0 {
+		summary = append(summary,
+			"slowest_target", targets[slowest].MemberID(),
+			"slowest_duration_ms", durations[slowest].Milliseconds())
+	}
+	s.logger.Info("ExecutePullSchema: rollout members pulled", summary...)
 
 	// Every member is planned from the same schema files, so a table one member
 	// skipped has no file on any of them. It is skipped for the environment:

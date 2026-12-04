@@ -109,25 +109,63 @@ foreign key, or one with triggers. This is common in a declarative onboarding,
 where one environment still has a foreign key the schema files dropped long
 ago, and the plan both changes the parent table and drops the key on the child.
 
-This refusal is not certain. For a single-table change the engine first tries
-MySQL's own DDL, and a change MySQL can make that way, such as an instant
+This refusal is not always certain. For a single-table change the engine first
+tries MySQL's own DDL, and a change MySQL can make that way, such as an instant
 `ADD COLUMN`, succeeds on a table the copy refuses. So a statement on such a
-table runs directly when the policy would run it, and otherwise stays on the
-engine's default path rather than blocking:
+table runs directly when the policy would run it. Otherwise it stays on the
+engine's default path, unless the default path is certain to fail it:
 
 ```diagram
 engine accepts the statement, but the copy refuses the table
 (either end of a foreign key, or triggers)
         │ direct_execution policy in force?
         ├─ disabled ─────────────────────────────► engine's default path
-        ├─ size unavailable or above the bound ──► engine's default path
-        └─ within it ────────────────────────────► direct
+        ├─ within the bound ─────────────────────► direct
+        └─ size unavailable or above the bound
+                │ the table holds a foreign key of its own,
+                │ and the statement requires a copy?
+                ├─ no ───────────────────────────► engine's default path
+                └─ yes ──────────────────────────► blocked
 ```
 
+A statement is blocked on three facts. The copy process refuses the table
+because it holds a foreign key of its own. The statement requires a copy: the
+schema change engine cannot make it with native MySQL DDL, on any version it
+supports. And direct execution cannot take it, because the table's size is
+unavailable or above the bound. Moving a column with `FIRST` or `AFTER`,
+changing a column's type, character set or collation, making a nullable column
+`NOT NULL`, adding an index, and rebuilding the table with `ENGINE=` or `FORCE`
+all require a copy. MySQL itself can add an index in place, but the engine runs
+its native attempt in place only for changes it considers safe, and an index
+add is not one of them.
+MySQL can move a column in the same statement that adds or drops one, so a move
+alone does not block such a statement.
+
+A statement that does not require a copy stays on the default path, where it can
+still fail: the judgement does not see the server's minor version (an instant
+`DROP COLUMN`, or an `ADD COLUMN` anywhere but the end of the table, needs MySQL
+8.0.29 or later) or how many instant changes the table has already used up.
+Neither can turn a blocked verdict into a change that would have run.
+
+A blocked verdict names the foreign key refusal, the clause that requires a
+copy, and the limit that kept the table off direct execution, for example:
+
+> `feed_items`: tables with existing foreign key constraints are not supported,
+> and the schema change engine cannot make the change with native MySQL DDL
+> either, because it moves column \`type\`; direct execution is enabled but the
+> table is above the configured limit of 100.0 MiB of data and indexes
+
+Only a table with a foreign key of its own is blocked, because only its own
+statement could drop that key, and that statement is the one the copy would
+run. A table refused only because other tables' foreign keys reference it, or
+only because of its triggers, stays on the default path: a direct statement on
+a child that drops its foreign key runs first, and can leave the parent one the
+copy accepts.
+
 A `direct` verdict on such a table is therefore not a promise. The apply reads
-the table's size again, and if the table has grown past the bound since the
-plan, the statement runs on the engine's default path instead, with an Info
-log. It is not blocked, as a statement the engine refuses outright would be.
+the table's size again. If the table has grown past the bound since the plan,
+the statement runs on the engine's default path instead, with an Info log, or
+the apply is refused before any `ALTER` runs when that path is certain to fail.
 
 A statement on a table linked by a foreign key can also wait for the linked
 tables' metadata locks. Any `ALTER` on a parent waits for the locks of the

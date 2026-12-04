@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/block/schemabot/pkg/engine"
 )
 
 // MaxErrorLen bounds an untrusted error a surface renders, so a pathological
@@ -23,6 +25,28 @@ const MaxBlockedCauseLen = 1000
 // single line: InlineError at MaxBlockedCauseLen.
 func InlineBlockedCause(cause string) string {
 	return strings.Join(strings.Fields(RedactError(cause, MaxBlockedCauseLen)), " ")
+}
+
+// InlineBlockedCauses decodes a blocked verdict's reason into its causes,
+// each with its headline and steps made safe for a single line by
+// InlineBlockedCause. A cause whose headline is empty once sanitized is
+// left out with its steps, so no surface renders a step under nothing.
+func InlineBlockedCauses(reason string) []engine.BlockedCause {
+	var causes []engine.BlockedCause
+	for _, cause := range engine.BlockedCauses(reason) {
+		decoded := engine.DecodeBlockedCause(cause)
+		inline := engine.BlockedCause{Headline: InlineBlockedCause(decoded.Headline)}
+		if inline.Headline == "" {
+			continue
+		}
+		for _, step := range decoded.Steps {
+			if step = InlineBlockedCause(step); step != "" {
+				inline.Steps = append(inline.Steps, step)
+			}
+		}
+		causes = append(causes, inline)
+	}
+	return causes
 }
 
 // InlineError is an untrusted error made safe for a single line: RedactError

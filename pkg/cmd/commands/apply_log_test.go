@@ -88,6 +88,8 @@ func TestLogfmtEscape(t *testing.T) {
 		{"carriage return", "line\rbreak", `line\rbreak`},
 		{"tab", "col\tcol", `col\tcol`},
 		{"mixed", "err: \"bad\"\ndetail\\end", `err: \"bad\"\ndetail\\end`},
+		{"terminal controls", hostileRefusalText, `refused]8;;evil by\r the\nserver today[2J`},
+		{"non-ASCII text", "tábla ✓", "tábla ✓"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -469,6 +471,86 @@ func runLogProgress(t *testing.T, frames ...*apitypes.ProgressResponse) string {
 	require.NoError(t, watchErr)
 	require.Equal(t, len(frames), polls)
 	return stripANSI(output)
+}
+
+// The log-line watcher prints what the server sends: the apply ID, the deploy
+// request URL, the table, keyspace, deployment and target names, the DDL and
+// the apply's error. Each reaches the line without its control runes, so the
+// only escapes in the output are the watcher's own colors, and an agent or CI
+// job reading the log sees the text without a terminal acting on it.
+func TestWatchApplyProgressLogDropsTerminalEscapesFromServerText(t *testing.T) {
+	table := func(status string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{
+			TableName:  "orders" + terminalAttack,
+			Keyspace:   "commerce" + terminalAttack,
+			Deployment: "eu" + terminalAttack,
+			Target:     "shop-001" + terminalAttack,
+			DDL:        "ALTER TABLE `orders` ADD COLUMN `note` text" + terminalAttack,
+			Status:     status,
+		}
+	}
+	frames := []*apitypes.ProgressResponse{
+		{
+			ApplyID:  "apply-7f3a" + terminalAttack,
+			State:    state.Apply.Running,
+			Metadata: map[string]string{"deploy_request_url": "https://example.test/dr/1" + terminalAttack},
+			Tables:   []*apitypes.TableProgressResponse{table(state.Apply.Running)},
+		},
+		{
+			ApplyID:      "apply-7f3a" + terminalAttack,
+			State:        state.Apply.Failed,
+			ErrorMessage: "copy failed" + terminalAttack,
+			Tables:       []*apitypes.TableProgressResponse{table(state.Apply.Failed)},
+		},
+	}
+	polls := 0
+	poller := &progressPoller{
+		ctx:         t.Context(),
+		applyID:     "apply-log-test",
+		environment: "staging",
+		fetch: func() (*apitypes.ProgressResponse, error) {
+			require.Less(t, polls, len(frames), "watcher must exit on the final frame")
+			frame := frames[polls]
+			polls++
+			return frame, nil
+		},
+		sleep: func(time.Duration) {},
+	}
+	var watchErr error
+	output := stripANSI(captureOutput(t, func() {
+		watchErr = watchApplyProgressLog(poller, logHeartbeatDefault)
+	}))
+
+	require.ErrorIs(t, watchErr, ErrSilent, "a failed apply ends the watch after printing its failure")
+	// A value holding control runes is quoted, so logfmtEscape drops the runes
+	// a terminal acts on and writes its carriage return as the text \r.
+	const quotedCleaned = `]0;owned[2J\r31m"`
+	for _, want := range []string{
+		`apply_id="apply-7f3a` + quotedCleaned,
+		"url=https://example.test/dr/1" + terminalAttackCleaned,
+		`table="orders` + quotedCleaned,
+		`keyspace="commerce` + quotedCleaned,
+		`deployment="eu` + quotedCleaned,
+		`target="shop-001` + quotedCleaned,
+		// The DDL is collapsed to one line first, so its carriage return
+		// becomes a space rather than disappearing.
+		"text]0;owned[2J 31m\"",
+		`error="copy failed` + quotedCleaned,
+	} {
+		assert.Contains(t, output, want)
+	}
+	for _, control := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+		assert.NotContains(t, output, control)
+	}
+}
+
+// The msg value is the engine's summary and is written unquoted, so its line
+// breaks and tabs become single spaces: a summary cannot start a log line of
+// its own that a reader would take for a real event.
+func TestLogfmtLineKeepsAServerSummaryOnOneLine(t *testing.T) {
+	line := logfmtLine(time.Unix(0, 0).UTC(), false, "msg", "Preparing branch\n12:00:05 msg=Apply completed\tdone"+terminalAttack)
+
+	assert.Equal(t, "00:00:00 Preparing branch 12:00:05 msg=Apply completed done"+terminalAttackCleaned, line)
 }
 
 func TestWatchApplyProgressLog_SeparateTasks(t *testing.T) {

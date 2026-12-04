@@ -457,3 +457,37 @@ func prInFlightReading(t *testing.T, comment string) (string, []string) {
 	}
 	return headline, details
 }
+
+// A PostgreSQL step creates the order_kind type and the orders table in one
+// transaction, stored as one task under orders. Both surfaces list a row for
+// each object, in the same order, and neither shows the step as one orders
+// row.
+func TestStepOfNewObjectsListsEachObjectOnEverySurface(t *testing.T) {
+	resp := &apitypes.ProgressResponse{
+		ApplyID: "apply-9a8b7c6d", Database: "shop", Environment: "staging", DatabaseType: storage.DatabaseTypePostgres,
+		State: state.Apply.Running, Engine: "postgres",
+		Tables: []*apitypes.TableProgressResponse{{
+			TableName: "orders", Keyspace: "app", ChangeType: "create", Status: state.Task.Running, StartedAt: "2026-12-04T13:00:00Z",
+			DDL: "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL);",
+		}},
+	}
+	data := ParseProgressResponse(resp)
+	cliRows := make([]string, 0, len(data.Tables))
+	for _, tbl := range data.Tables {
+		cliRows = append(cliRows, tbl.TableName)
+	}
+	comment := webhooktemplates.ApplyStatusFromProgress(resp, "octocat")
+	prRows := make([]string, 0, len(comment.Tables))
+	for _, tbl := range comment.Tables {
+		prRows = append(prRows, tbl.TableName)
+	}
+	assert.Equal(t, []string{"order_kind", "orders"}, cliRows, "CLI rows")
+	assert.Equal(t, cliRows, prRows, "the PR comment lists the same rows as the CLI")
+
+	pr := webhooktemplates.RenderApplyStatusComment(comment)
+	cli := ansiEscape.ReplaceAllString(FormatTableProgress(data.Tables[0])+FormatTableProgress(data.Tables[1]), "")
+	for surface, out := range map[string]string{"CLI": cli, "PR comment": pr} {
+		assert.Contains(t, out, "order_kind", "%s names the type", surface)
+		assert.Contains(t, out, "CREATE TABLE app.orders", "%s shows the table's statement", surface)
+	}
+}

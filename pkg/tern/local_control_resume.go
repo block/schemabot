@@ -1649,7 +1649,7 @@ func (c *LocalClient) launchAtomicResume(ctx context.Context, apply *storage.App
 		// recorded the apply's outcome, leaving requests the outcome moots
 		// pending. Settle them before the summary posts.
 		c.settleRequestsForStoredOutcome(ctx, c.logger.With(apply.IdentityLogAttrs()...), apply)
-		c.notifyTerminalObserver(apply, allTasks)
+		c.notifyTerminalObserver(ctx, apply, allTasks)
 		return reconcileErr
 	}
 
@@ -1970,7 +1970,7 @@ func groupedResumeChanges(tasks []*storage.Task, plan *storage.Plan, canon State
 	return changes, nil
 }
 
-func (c *LocalClient) notifyTerminalObserver(apply *storage.Apply, tasks []*storage.Task) {
+func (c *LocalClient) notifyTerminalObserver(ctx context.Context, apply *storage.Apply, tasks []*storage.Task) {
 	// takeObserver (remove-then-notify, atomically) rather than get/notify/clear:
 	// the drive's terminal path can race deliverTerminalIfSettled's re-check, and
 	// OnTerminal must fire exactly once. Removing first also keeps an observer
@@ -1978,8 +1978,66 @@ func (c *LocalClient) notifyTerminalObserver(apply *storage.Apply, tasks []*stor
 	// clear after OnTerminal would delete it, and SetObserver would have kept the
 	// stopped apply's observer in its place.
 	if obs := c.takeObserver(apply.ID); obs != nil {
-		obs.OnTerminal(apply, tasks)
+		obs.OnTerminal(apply, c.terminalSummaryTasks(ctx, apply, tasks))
 	}
+}
+
+// terminalTaskReloadTimeout bounds the stored-task read behind a terminal
+// summary, which runs even when the drive's own context is already done.
+const terminalTaskReloadTimeout = 5 * time.Second
+
+// terminalSummaryTasks returns every task of the drive's operations, so the
+// terminal summary lists every step the apply ran. A drive holds only the
+// tasks it was handed: a resumed drive gets the tasks its replan left to run,
+// so a step an earlier drive completed is missing from its slice. The stored
+// rows supply those steps in plan order, and the drive's own copies stand in
+// for the rows it drove, since they carry its last progress. A drive scoped to
+// some of the apply's operations gets only those operations' rows. A caller
+// that passes no tasks has chosen to notify without task rows, so that choice
+// stands.
+func (c *LocalClient) terminalSummaryTasks(ctx context.Context, apply *storage.Apply, tasks []*storage.Task) []*storage.Task {
+	if len(tasks) == 0 {
+		return tasks
+	}
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalTaskReloadTimeout)
+	defer cancel()
+	stored, err := c.storage.Tasks().GetByApplyID(loadCtx, apply.ID)
+	if err != nil {
+		c.logger.Warn("could not load the apply's tasks for its terminal summary; the summary lists only the tasks this drive held",
+			append(apply.LogAttrs(), "drive_task_count", len(tasks), "error", err)...)
+		return tasks
+	}
+	driven := make(map[int64]*storage.Task, len(tasks))
+	operations := make(map[int64]bool, 1)
+	for _, task := range tasks {
+		driven[task.ID] = task
+		operations[taskOperationID(task)] = true
+	}
+	merged := make([]*storage.Task, 0, len(stored))
+	otherOperations := 0
+	for _, row := range stored {
+		if !operations[taskOperationID(row)] {
+			otherOperations++
+			continue
+		}
+		if task, ok := driven[row.ID]; ok {
+			merged = append(merged, task)
+			delete(driven, row.ID)
+			continue
+		}
+		merged = append(merged, row)
+	}
+	if otherOperations > 0 {
+		c.logger.Debug("terminal summary leaves out the tasks of operations this drive does not own",
+			append(apply.LogAttrs(), "left_out_task_count", otherOperations)...)
+	}
+	// A drive task with no stored row still renders, after the stored ones.
+	for _, task := range tasks {
+		if _, ok := driven[task.ID]; ok {
+			merged = append(merged, task)
+		}
+	}
+	return merged
 }
 
 // guardDriveScope fails closed when a claimed apply does not belong to the
@@ -3062,7 +3120,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 			// notify this recovery's observer so a registered waiter (e.g. the PR
 			// check/comment) sees the terminal state instead of hanging.
 			*apply = *freshApply
-			c.notifyTerminalObserver(apply, tasks)
+			c.notifyTerminalObserver(ctx, apply, tasks)
 			return nil
 		}
 		// Completing with zero loaded tasks is only legitimate when the apply
@@ -3097,7 +3155,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 		releaseActiveApplyForDriveOutcome(ctx, apply, previousState)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 			"Apply owns no task work; completed without engine work", previousState, state.Apply.Completed)
-		c.notifyTerminalObserver(apply, tasks)
+		c.notifyTerminalObserver(ctx, apply, tasks)
 		return nil
 	}
 	if handled, err := c.processPendingStartControlRequest(ctx, apply, options, releaseAtCutoverBarrier); handled || err != nil {
@@ -3217,7 +3275,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 		// pending. Settle them before the summary posts, since nothing later
 		// re-claims a completed apply to do it.
 		c.settleRequestsForStoredOutcome(ctx, logger, apply)
-		c.notifyTerminalObserver(apply, tasks)
+		c.notifyTerminalObserver(ctx, apply, tasks)
 		if reconcileErr != nil {
 			logger.Warn("resume stored the apply completed but could not reconcile after it; the stored outcome stands, no failure is recorded over it, and the current apply owner will exit with the error",
 				append(apply.MutableLogAttrs(), "error", reconcileErr)...)

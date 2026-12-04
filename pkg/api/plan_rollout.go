@@ -274,13 +274,16 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 type rolloutLintMerge struct {
 	findings []*apitypes.LintViolationResponse
 	raisers  [][]string
+	// planned are every member whose plan was linted, in rollout order.
+	planned []string
 	// withWork are the members whose plans have changes. A member already at
-	// the desired schema has nothing to lint, so it does not keep a finding
-	// from reading as raised by the whole rollout.
+	// the desired schema has no change to lint, so it does not keep a finding
+	// about a change from reading as raised by the whole rollout.
 	withWork []string
 }
 
 func (m *rolloutLintMerge) add(member string, e DeploymentRollupEntry) {
+	m.planned = append(m.planned, member)
 	if changeSetHasTableChanges(e.ChangeSet) {
 		m.withWork = append(m.withWork, member)
 	}
@@ -315,18 +318,29 @@ func (m *rolloutLintMerge) add(member string, e DeploymentRollupEntry) {
 }
 
 // results is the merged findings sorted by table, so a table's findings sit
-// together, the way the PR comment lists them. A finding every member with
-// work raised names no members; one only some raised names them in rollout
-// order.
+// together, the way the PR comment lists them. A finding every member it
+// speaks for raised names no members; one only some raised names them in
+// rollout order.
 func (m *rolloutLintMerge) results() []*apitypes.LintViolationResponse {
 	for i, f := range m.findings {
-		if raisedByEveryMember(m.withWork, m.raisers[i]) {
+		if raisedByEveryMember(m.speaksFor(f), m.raisers[i]) {
 			continue
 		}
 		f.Targets = m.raisers[i]
 	}
 	slices.SortStableFunc(m.findings, func(a, b *apitypes.LintViolationResponse) int { return strings.Compare(a.Table, b.Table) })
 	return m.findings
+}
+
+// speaksFor is the members a finding is checked against, by the rule the PR
+// comment uses: every member with work, or every planned member when none has
+// work or when the finding is about each member's live schema, which every
+// member's plan checks whether or not it has work.
+func (m *rolloutLintMerge) speaksFor(f *apitypes.LintViolationResponse) []string {
+	if presentation.LintDescribesLiveSchema(f.Linter) || len(m.withWork) == 0 {
+		return m.planned
+	}
+	return m.withWork
 }
 
 func raisedByEveryMember(members, raisers []string) bool {

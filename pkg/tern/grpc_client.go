@@ -4474,6 +4474,39 @@ func explainApplySizeRefusal(err error) error {
 		"plan fewer namespaces at a time so each apply's schema files fit: %w", match[1], match[2], err)
 }
 
+// ApplyDispatchReserveBytes is the room a plan-time size check leaves for the
+// fields an apply request gains only when it is sent: its options, caller,
+// idempotency key, target shards, the operation keys of its generation and its
+// direct execution policy. They are identifiers and short values, small beside
+// the schema files and changes ApplyRequestSize measures. A dispatch they push
+// over the limit anyway is still refused when it is sent (explainApplySizeRefusal).
+const ApplyDispatchReserveBytes = 64 << 10 // 64 KiB
+
+// ApplyRequestSize is the encoded size of the request that dispatches plan as
+// one apply, built the way the dispatch builds it: the plan's schema files, all
+// of its changes, and the fields the plan itself decides. It leaves out what a
+// dispatch adds when it is sent (see ApplyDispatchReserveBytes). A dispatch of
+// part of the plan, such as one shard's operation, carries fewer changes and is
+// no larger; a rollout's table step also restates the plan's changes, which
+// this does not count.
+func ApplyRequestSize(plan *storage.Plan) int {
+	target := plan.Target
+	if target == "" {
+		target = plan.Database
+	}
+	return proto.Size(&ternv1.ApplyRequest{
+		PlanId:       plan.PlanIdentifier,
+		Database:     plan.Database,
+		Type:         plan.DatabaseType,
+		DdlChanges:   planToProtoTableChanges(plan),
+		SchemaFiles:  schemaFilesToProto(plan.SchemaFiles),
+		Environment:  plan.Environment,
+		Target:       target,
+		IgnoreTables: plan.IgnoreTables(),
+		DropTables:   plan.DropTables(),
+	})
+}
+
 func isTerminalRemoteProgressError(err error) bool {
 	if err == nil {
 		return false

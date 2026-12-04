@@ -1820,9 +1820,9 @@ func BlockedChangeError(planIdentifier string, changes []TableChange) error {
 	// Independent causes are listed one per line so an operator fixing the
 	// first is not surprised by the second on the next attempt.
 	if causes := engine.BlockedCauses(reason); len(causes) > 1 {
-		return fmt.Errorf("stored plan %s contains a blocked change for table %q:\n- %s", planIdentifier, change.Table, strings.Join(causes, "\n- "))
+		return fmt.Errorf("stored plan %s contains a blocked change for table %q:\n- %s", planIdentifier, change.Table, strings.Join(engine.BlockedCauseTexts(causes, "    "), "\n- "))
 	}
-	return fmt.Errorf("stored plan %s contains a blocked change for table %q: %s", planIdentifier, change.Table, reason)
+	return fmt.Errorf("stored plan %s contains a blocked change for table %q: %s", planIdentifier, change.Table, engine.BlockedCauseText(reason, "  "))
 }
 
 // HasOriginalFilesCapture reports whether every stored namespace has an
@@ -3996,4 +3996,11 @@ type WebhookEvent struct {
 	CompletedAt    *time.Time
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	// QuotaWaitNotedAt is when the driver recorded, through
+	// RecordQuotaWaitNote, that it would attempt to tell the pull request this
+	// delivery waits for the GitHub quota to reset. It is written before the
+	// comment is posted, so a set value records an attempt, not a comment on
+	// the PR: a crash, a listen-only repository, or a failed post leaves it set
+	// with no comment. Nil means no note was attempted.
+	QuotaWaitNotedAt *time.Time
 }

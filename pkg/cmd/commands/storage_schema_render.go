@@ -31,13 +31,13 @@ import (
 func writeStorageSchemaHeader(report *apitypes.StorageSchemaReport, isApply bool) {
 	templates.WritePlanHeader(templates.PlanHeaderData{
 		Database:    storageSchemaHeaderDatabase(report),
-		SchemaName:  report.SchemaSource,
+		SchemaName:  ui.TerminalSafeLine(report.SchemaSource),
 		SchemaLabel: "Schema",
 		EngineLabel: storageSchemaEngineLabel(report.Dialect),
 		IsApply:     isApply,
 	})
 	if report.Environment != "" {
-		templates.WriteEnvironmentHeader(report.Environment)
+		templates.WriteEnvironmentHeader(ui.TerminalSafeLine(report.Environment))
 	}
 }
 
@@ -45,16 +45,19 @@ func writeStorageSchemaHeader(report *apitypes.StorageSchemaReport, isApply bool
 // title already carries the dialect and the line below carries the environment.
 // It is storageSchemaDatabaseLabel without the two facts the box states
 // elsewhere — an error message has nowhere else to put them, a box does.
+//
+// The database, the host and the deployment come from the server, so control
+// runes are removed from each of them, here and in the label.
 func storageSchemaHeaderDatabase(report *apitypes.StorageSchemaReport) string {
-	database := report.Database
+	database := ui.TerminalSafeLine(report.Database)
 	if database == "" {
 		database = "the storage database"
 	}
-	if report.Host != "" {
-		database += " on " + report.Host
+	if host := ui.TerminalSafeLine(report.Host); host != "" {
+		database += " on " + host
 	}
-	if report.Deployment != "" {
-		database += fmt.Sprintf(" (deployment %s)", report.Deployment)
+	if deployment := ui.TerminalSafeLine(report.Deployment); deployment != "" {
+		database += fmt.Sprintf(" (deployment %s)", deployment)
 	}
 	return database
 }
@@ -344,8 +347,11 @@ func storageSchemaChanges(statements []apitypes.StorageSchemaStatement) ([]templ
 		}
 		changes = append(changes, templates.DDLChange{
 			ChangeType: changeType,
-			TableName:  statement.Table,
-			DDL:        statement.DDL,
+			// Raw: WriteSQLChanges groups and combines statements by table, so
+			// a name that differs only by a control rune must stay distinct.
+			// It removes control runes from the name and the DDL as it prints.
+			TableName: statement.Table,
+			DDL:       statement.DDL,
 		})
 	}
 	return changes, nil
@@ -387,16 +393,16 @@ func storageSchemaNotices(statements []apitypes.StorageSchemaStatement) []apityp
 	notices := make([]apitypes.UnsafeChange, 0, len(statements))
 	for _, statement := range statements {
 		notice := apitypes.UnsafeChange{
-			Table:      statement.Table,
-			Reason:     statement.Reason,
-			DDL:        statement.DDL,
+			Table:      ui.TerminalSafeLine(statement.Table),
+			Reason:     ui.TerminalSafeInline(statement.Reason),
+			DDL:        ui.TerminalSafe(statement.DDL),
 			ChangeType: storageSchemaOperationLabel(statement.Operation),
 		}
-		if statement.Reason != "" {
+		if notice.Reason != "" {
 			// One statement's reason is one finding. Declaring it keeps the
 			// shared list from splitting a sentence at its semicolon and
 			// numbering each half as something separate to fix.
-			notice.Reasons = []string{statement.Reason}
+			notice.Reasons = []string{notice.Reason}
 		}
 		notices = append(notices, notice)
 	}
@@ -406,7 +412,7 @@ func storageSchemaNotices(statements []apitypes.StorageSchemaStatement) []apityp
 // storageSchemaOperationLabel says what a statement does, in the words the
 // report itself uses, for a list entry that has no reason to print instead.
 func storageSchemaOperationLabel(operation string) string {
-	label := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(operation)), "_", " ")
+	label := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(ui.TerminalSafeLine(operation))), "_", " ")
 	if label == "" {
 		return "change"
 	}
@@ -429,21 +435,22 @@ func storageSchemaOperationLabel(operation string) string {
 // and "deployment west in " ends a sentence with a preposition and no object,
 // which reads as a truncated label rather than as a missing field.
 func storageSchemaDatabaseLabel(report *apitypes.StorageSchemaReport) string {
-	label := report.Database
+	label := ui.TerminalSafeLine(report.Database)
 	if label == "" {
 		label = "the storage database"
 	}
-	if report.Host != "" {
-		label += " on " + report.Host
+	if host := ui.TerminalSafeLine(report.Host); host != "" {
+		label += " on " + host
 	}
-	if report.Dialect != "" {
-		label += fmt.Sprintf(" (%s)", report.Dialect)
+	if dialect := ui.TerminalSafeLine(report.Dialect); dialect != "" {
+		label += fmt.Sprintf(" (%s)", dialect)
 	}
+	deployment, environment := ui.TerminalSafeLine(report.Deployment), ui.TerminalSafeLine(report.Environment)
 	switch {
-	case report.Deployment != "" && report.Environment != "":
-		label += fmt.Sprintf(", deployment %s in %s", report.Deployment, report.Environment)
-	case report.Deployment != "":
-		label += fmt.Sprintf(", deployment %s", report.Deployment)
+	case deployment != "" && environment != "":
+		label += fmt.Sprintf(", deployment %s in %s", deployment, environment)
+	case deployment != "":
+		label += fmt.Sprintf(", deployment %s", deployment)
 	}
 	return label
 }
@@ -457,5 +464,5 @@ func storageSchemaDatabaseLabel(report *apitypes.StorageSchemaReport) string {
 // The hint does not reproduce the operator's flags, because the plan they just
 // ran already has them on the line above.
 func storageSchemaPlanHints(report *apitypes.StorageSchemaReport) []string {
-	return []string{fmt.Sprintf("These are what %s needs in order to match %s. To converge them, re-run this as `storage apply` with the same flags.", storageSchemaHeaderDatabase(report), report.SchemaSource)}
+	return []string{fmt.Sprintf("These are what %s needs in order to match %s. To converge them, re-run this as `storage apply` with the same flags.", storageSchemaHeaderDatabase(report), ui.TerminalSafeLine(report.SchemaSource))}
 }

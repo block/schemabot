@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -325,16 +327,26 @@ func TestRenderRollbackRejected(t *testing.T) {
 	assert.Contains(t, rendered, "`apply-abc123`")
 	assert.Contains(t, rendered, "`testapp`")
 	assert.Contains(t, rendered, "`staging`")
-	assert.Contains(t, rendered, "not the latest completed schema change")
-	assert.Contains(t, rendered, "stored original schema")
+	assert.True(t, strings.HasSuffix(rendered, "\n\nApply apply-abc123 is not the latest completed schema change"),
+		"the reason stands alone as the comment's last paragraph:\n%s", rendered)
+	assert.NotContains(t, rendered, "Rollback is allowed only", "a refusal with a reason does not add the general rule")
 }
 
+// A refusal that carries no reason states the general rule and its remedy.
+func TestRenderRollbackRejectedWithoutReason(t *testing.T) {
+	rendered := RenderRollbackRejected(RollbackRejectedData{ApplyID: "apply-abc123", Database: "testapp", Environment: "staging"})
+	assert.True(t, strings.HasSuffix(rendered, "\n\nRollback is allowed only for the latest completed apply for this database and environment, and only when that apply stored the schema it started from. To undo this change, revert its schema files in a new pull request."),
+		"rendered:\n%s", rendered)
+}
+
+// The reason renders as prose on one line, keeping the code spans SchemaBot
+// wrote into it, and HTML in it is escaped.
 func TestRenderRollbackRejectedSanitizesReason(t *testing.T) {
 	rendered := RenderRollbackRejected(RollbackRejectedData{
 		ApplyID: "apply-abc123",
-		Reason:  "first line\nsecond `line`",
+		Reason:  "first line\nsecond `line` <details>",
 	})
-	assert.Contains(t, rendered, "**Reason**: `first line second 'line'`")
+	assert.Contains(t, rendered, "First line second `line` &lt;details&gt;")
 	assert.NotContains(t, rendered, "first line\nsecond")
 }
 
@@ -546,15 +558,15 @@ func TestRenderRollbackNotAcceptedEmptyAndHTMLError(t *testing.T) {
 	assert.Contains(t, rendered, "The rollback was not accepted: boom &lt;details&gt; &amp; more")
 }
 
-// The rollback-not-allowed reason renders inside a code span; endpoints in the
-// reason are redacted like every other rendered error.
+// Endpoints in the rollback-not-allowed reason are redacted like every other
+// rendered error.
 func TestRenderRollbackRejectedRedactsEndpoints(t *testing.T) {
 	rendered := RenderRollbackRejected(RollbackRejectedData{
 		ApplyID: "apply-abc123",
 		Reason:  "dial tcp db-primary.internal:3306: connection refused",
 	})
 	assert.NotContains(t, rendered, "db-primary.internal", "internal endpoints are redacted")
-	assert.Contains(t, rendered, "**Reason**: `dial tcp [endpoint redacted]: connection refused`")
+	assert.Contains(t, rendered, "Dial tcp [endpoint redacted]: connection refused")
 }
 
 // A rollback of a schema change across multiple targets is refused, and the
@@ -645,9 +657,9 @@ func TestRenderRollbackNothingToDoNamesWhatTheRollbackKeeps(t *testing.T) {
 	})
 	assert.Equal(t, "## Nothing Else to Roll Back\n\n"+
 		"**Database**: `testapp` | **Environment**: `staging`\n\n"+
-		"⚠️ Rollback keeps these changes from `apply-xyz`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n"+
-		"- the label `'meh'` on `app.mood`\n"+
-		"- the type `app.status`\n\n"+
+		"⚠️ **Rolling back `apply-xyz` does not undo:**\n\n"+
+		"- the label `'meh'` on `app.mood`: PostgreSQL can't remove an enum label\n"+
+		"- the type `app.status`: rollback reverses only table changes\n\n"+
 		"Nothing else to roll back: every table the apply changed already matches its state before the apply.", rendered)
 	assert.NotContains(t, rendered, "already matches the state before apply")
 }
@@ -663,14 +675,46 @@ func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 		PlanID:  "plan_source",
 	}
 	rendered := RenderRollbackPlanComment(data)
-	keeps := "⚠️ Rollback keeps these changes from `apply_8c2f4e1a`: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n" +
-		"- the type `app.mood`\n"
+	keeps := "⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**\n\n" +
+		"- the type `app.mood`: rollback reverses only table changes\n"
 	require.Contains(t, rendered, keeps)
 	assert.NotContains(t, rendered, "CREATE TYPE", "a kept change is named, not shown as SQL")
 	assert.Less(t, strings.Index(rendered, "DROP TABLE `audit_log`"), strings.Index(rendered, keeps),
 		"the kept changes follow the statements the rollback runs")
-	assert.NotContains(t, RenderRollbackPlanComment(sampleRollbackPlanUnsafeData()), "Rollback keeps",
+	assert.NotContains(t, RenderRollbackPlanComment(sampleRollbackPlanUnsafeData()), "does not undo",
 		"a rollback that keeps nothing says nothing about it")
+}
+
+// A rollback rejected for a statement the engine refuses does not run, so it
+// does not list what it would leave in place. Its fix is a PR that undoes the
+// apply, and no PR can remove an enum label, so it names the label the apply
+// added, after the fix. A type the apply created is not named: whether that
+// PR removes it depends on what it changes.
+func TestRenderBlockedChangesRollbackRejectedNamesTheLabelNoPRRemoves(t *testing.T) {
+	rendered := PreviewCommentRollbackBlockedRejectedKeptLabel()
+	label := "\n⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.\n"
+	require.Contains(t, rendered, label)
+	assert.True(t, strings.HasSuffix(rendered, label), "the label follows the fix")
+	assert.NotContains(t, rendered, "does not undo", "a rollback that does not run lists nothing it leaves in place")
+	assert.NotContains(t, rendered, "ticket_state")
+
+	data := sampleRollbackPlanUnsafeData()
+	data.BlockedChanges = previewBlockedChanges(previewBlockedChange("audit_log", "refused"))
+	data.RollbackKeeps = RollbackKeptData{
+		Changes: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", Label: "'meh'"},
+			{Namespace: "app", Name: "mood", Label: "'happy'"},
+		},
+		LeftAlone: []*apitypes.RollbackLeftTable{{Namespace: "testapp", Name: "orders"}},
+	}
+	rejected := RenderBlockedChangesRollbackRejected(data)
+	assert.Contains(t, rejected, "\n⚠️ A PR that undoes this apply can't drop these labels from their existing types, since PostgreSQL can't remove an enum label:\n\n"+
+		"- the label `'meh'` on `app.mood`\n"+
+		"- the label `'happy'` on `app.mood`\n")
+	assert.NotContains(t, rejected, "testapp.orders", "a rollback that does not run names no tables it leaves alone")
+	assert.NotContains(t, RenderBlockedChangesApplyRejected(data), "can't remove",
+		"an apply rejection is not a rollback and names no labels")
+	assert.NotContains(t, PreviewCommentRollbackBlockedRejected(), "can't remove", "an apply that added no label names none")
 }
 
 // A kept type name and label come from the PR's schema files, so a backtick
@@ -683,7 +727,7 @@ func TestRenderRollbackKeepsQuotesSchemaAuthoredNames(t *testing.T) {
 		},
 		PlanID: "plan_source",
 	})
-	assert.Contains(t, rendered, "- the label ```` E'ok\\n```' ```` on ```` app.mo`od ``` **bold** ````\n")
+	assert.Contains(t, rendered, "- the label ```` E'ok\\n```' ```` on ```` app.mo`od ``` **bold** ````: PostgreSQL can't remove an enum label\n")
 	assert.NotContains(t, rendered, "\n```\n")
 }
 
@@ -749,4 +793,18 @@ func TestRenderRollbackBlockedMergedPR(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each way to undo an apply fits in the room a rollback refusal keeps for it
+// beside its details, so a long list of tables never cuts the next step off.
+// An unknown PR state names none, so the server's wording stands.
+func TestRollbackUndoRemedyFitsTheRoomTheRefusalKeeps(t *testing.T) {
+	const applyID = "apply-8f3c2a1b9d7e4f60a1b2"
+	for _, pr := range []PRState{PRStateOpen, PRStateMerged, PRStateClosed} {
+		remedy := RollbackUndoRemedy(applyID, pr)
+		require.NotEmpty(t, remedy)
+		assert.Contains(t, remedy, "To undo apply "+applyID)
+		assert.LessOrEqual(t, utf8.RuneCountInString(". "+remedy), presentation.RollbackUndoReserve, remedy)
+	}
+	assert.Empty(t, RollbackUndoRemedy(applyID, PRStateUnknown))
 }

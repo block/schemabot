@@ -133,6 +133,7 @@ var unmarkedErrorTypes = map[string]string{
 	"MemberWorkRefusedError":          "answers an apply",
 	"PlanMemberMismatchError":         "answers an apply",
 	"unsafeOptInRequiredError":        "answers an apply",
+	"RollbackUndoError":               "answers a rollback",
 	"RolloutShapeRefusedError":        "answers an apply",
 	"DeferredCutoverCapacityError":    "answers an apply",
 	"RolloutRollbackUnsupportedError": "answers a rollback",
@@ -140,6 +141,7 @@ var unmarkedErrorTypes = map[string]string{
 	"terminalControlError":            "answers a control request",
 	"RepoGitHubAppNotConfiguredError": "answers a webhook delivery or a webhook operator request, which names it in a message of its own",
 	"controlOperationHTTPError":       "answers a control request",
+	"configError":                     "stops server startup on a bad config",
 }
 
 // Every error type declared in this package is either marked as written for
