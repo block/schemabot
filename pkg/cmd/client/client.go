@@ -899,7 +899,7 @@ func AcquireLock(endpoint, database, dbType, owner, repo string, pr int) (*LockI
 		Created bool      `json:"created"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, false, fmt.Errorf("parse response: %w", err)
+		return nil, false, &UnreadableAnswerError{Method: http.MethodPost, Path: "/api/locks/acquire", Err: err}
 	}
 
 	return result.Lock, result.Created, nil

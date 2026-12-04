@@ -40,13 +40,14 @@ var acquireNoAnswerHeadlines = []string{
 const releasedUnlessInUse = "🔒 Lock for testdb (mysql) is held under your owner, though the acquire request failed.\n" +
 	"   Nothing was submitted, so it is released unless an apply runs under it.\n"
 
-// The server reads the lock acquire of an apply or a rollback and the
-// connection drops before it answers, so the command cannot tell whether it
-// took the lock. It looks the lock up and tells the operator only the case
-// that applies, on lines of its own, then fails with the acquire error. It
-// submits nothing, and the only release it sends is the row-pinned one that
-// keeps a lock an apply runs under.
-func TestLockAcquireWithNoAnswerSaysWhatItLeftBehind(t *testing.T) {
+// The server reads the lock acquire of an apply or a rollback and either the
+// connection drops before it answers, or it answers with success in a body
+// the client cannot decode. Either way the command cannot tell whether it took
+// the lock. It looks the lock up and tells the operator only the case that
+// applies, on lines of its own, then fails with the acquire error. It submits
+// nothing, and the only release it sends is the row-pinned one that keeps a
+// lock an apply runs under.
+func TestLockAcquireWithoutAReadableAnswerSaysWhatItLeftBehind(t *testing.T) {
 	owner := client.GenerateCLIOwner()
 	cases := []struct {
 		name            string
@@ -161,40 +162,52 @@ func TestLockAcquireWithNoAnswerSaysWhatItLeftBehind(t *testing.T) {
 		}},
 		{"rollback", runUnsubmittedRollback},
 	}
+	failures := []struct {
+		name   string
+		server unsubmittedLockServer
+	}{
+		{"no answer", unsubmittedLockServer{dropAcquire: true}},
+		{"unreadable answer", unsubmittedLockServer{acquireStatus: http.StatusOK, acquireBody: `{"lock":{"id":7,`}},
+	}
 	for _, command := range commands {
-		for _, tc := range cases {
-			t.Run(command.name+"/"+tc.name, func(t *testing.T) {
-				t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
-				server, releases := unsubmittedLockServer{dropAcquire: true, lockBefore: tc.lockBefore, lockAfter: tc.lockAfter, lockAfterStatus: tc.lockAfterStatus,
-					applyStatus: http.StatusOK, applyBody: `{"accepted":true,"apply_id":"apply-never"}`, releaseStatus: tc.releaseStatus, releaseBody: tc.releaseBody}.start(t)
+		for _, failure := range failures {
+			for _, tc := range cases {
+				t.Run(command.name+"/"+failure.name+"/"+tc.name, func(t *testing.T) {
+					t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
+					s := failure.server
+					s.lockBefore, s.lockAfter, s.lockAfterStatus = tc.lockBefore, tc.lockAfter, tc.lockAfterStatus
+					s.applyStatus, s.applyBody = http.StatusOK, `{"accepted":true,"apply_id":"apply-never"}`
+					s.releaseStatus, s.releaseBody = tc.releaseStatus, tc.releaseBody
+					server, releases := s.start(t)
 
-				out, err := command.run(t, server)
+					out, err := command.run(t, server)
 
-				require.Error(t, err)
-				assert.True(t, client.ServerMayHaveActed(err), "the command fails with the acquire error: %v", err)
-				assert.True(t, strings.HasPrefix(err.Error(), "acquire lock: "), err.Error())
-				if tc.wantLookupErr {
-					assert.Contains(t, err.Error(), "look up lock for testdb after the acquire failed")
-					assert.Contains(t, err.Error(), "may already have acted", "a lookup that failed leaves the advice to check")
-				} else {
-					assert.NotContains(t, err.Error(), "look up lock")
-					assert.NotContains(t, err.Error(), "may already have acted", "the error does not ask for the check the output answered")
-				}
-				assert.NotContains(t, err.Error(), "release lock for testdb", "a release that answered is not a failure")
-				assert.Contains(t, out, "\n"+tc.want)
-				shown := 0
-				for _, headline := range acquireNoAnswerHeadlines {
-					shown += strings.Count(out, headline)
-				}
-				assert.Equal(t, 1, shown, "only the case that applies is shown:\n%s", out)
-				if tc.wantNoUnlock {
-					assert.NotContains(t, out, "schemabot unlock", "no owner-only unlock is offered")
-				}
-				assert.NotContains(t, out, "Lock acquired")
-				assert.NotContains(t, out, "Applying")
-				assert.NotContains(t, out, "may already have acted", "the lock message is not interrupted by the request warning")
-				assert.Equal(t, tc.wantReleases, releases.Load(), out)
-			})
+					require.Error(t, err)
+					assert.True(t, client.ServerMayHaveActed(err), "the command fails with the acquire error: %v", err)
+					assert.True(t, strings.HasPrefix(err.Error(), "acquire lock: "), err.Error())
+					if tc.wantLookupErr {
+						assert.Contains(t, err.Error(), "look up lock for testdb after the acquire failed")
+						assert.Contains(t, err.Error(), "may already have acted", "a lookup that failed leaves the advice to check")
+					} else {
+						assert.NotContains(t, err.Error(), "look up lock")
+						assert.NotContains(t, err.Error(), "may already have acted", "the error does not ask for the check the output answered")
+					}
+					assert.NotContains(t, err.Error(), "release lock for testdb", "a release that answered is not a failure")
+					assert.Contains(t, out, "\n"+tc.want)
+					shown := 0
+					for _, headline := range acquireNoAnswerHeadlines {
+						shown += strings.Count(out, headline)
+					}
+					assert.Equal(t, 1, shown, "only the case that applies is shown:\n%s", out)
+					if tc.wantNoUnlock {
+						assert.NotContains(t, out, "schemabot unlock", "no owner-only unlock is offered")
+					}
+					assert.NotContains(t, out, "Lock acquired")
+					assert.NotContains(t, out, "Applying")
+					assert.NotContains(t, out, "may already have acted", "the lock message is not interrupted by the request warning")
+					assert.Equal(t, tc.wantReleases, releases.Load(), out)
+				})
+			}
 		}
 	}
 }
