@@ -462,14 +462,20 @@ func validateRollbackSourceScope(req RollbackSourceRequest, apply *storage.Apply
 // rollbackIncompleteRefusal refuses a rollback of an apply that has not
 // completed, with the next step its state calls for: the operation that moves
 // a held apply on, the way to undo one that ended without completing, or that
-// a reverted apply has nothing left to undo.
+// a reverted apply has nothing left to undo. An apply a later apply superseded
+// can never be started again, so it names its successor before any step its
+// state would otherwise call for.
 func rollbackIncompleteRefusal(apply *storage.Apply) error {
 	id := apply.ApplyIdentifier
 	switch {
+	case apply.SupersededBy != "":
+		return controlConflictf("apply %s was superseded by apply %s, which took over its unfinished work, so it cannot be started or rolled back. Check apply %s for the outcome of this work, and roll that apply back once it completes.", id, apply.SupersededBy, apply.SupersededBy)
 	case state.IsState(apply.State, state.Apply.Reverted):
 		return controlConflictf("apply %s was reverted, so its change is already undone and there is nothing to roll back.", id)
 	case state.IsState(apply.State, state.Apply.Stopped):
 		return controlConflictf("apply %s is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.", id)
+	case state.IsState(apply.State, state.Apply.WaitingForDeploy):
+		return controlConflictf("apply %s is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.", id)
 	case state.IsState(apply.State, state.Apply.WaitingForCutover):
 		return controlConflictf("apply %s is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.", id)
 	case state.IsState(apply.State, state.Apply.RevertWindow):

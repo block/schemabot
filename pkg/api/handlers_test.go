@@ -6119,6 +6119,23 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 			want: "apply apply_src is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.",
 		},
 		{
+			name: "apply superseded while stopped",
+			setup: func(a *storage.Apply, _ *storage.Plan) []*storage.Task {
+				a.State = state.Apply.Stopped
+				a.SupersededBy = "apply_next"
+				return nil
+			},
+			want: "apply apply_src was superseded by apply apply_next, which took over its unfinished work, so it cannot be started or rolled back. Check apply apply_next for the outcome of this work, and roll that apply back once it completes.",
+		},
+		{
+			name: "apply waiting for its deferred deploy",
+			setup: func(a *storage.Apply, _ *storage.Plan) []*storage.Task {
+				a.State = state.Apply.WaitingForDeploy
+				return nil
+			},
+			want: "apply apply_src is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.",
+		},
+		{
 			name: "apply waiting for cutover",
 			setup: func(a *storage.Apply, _ *storage.Plan) []*storage.Task {
 				a.State = state.Apply.WaitingForCutover
