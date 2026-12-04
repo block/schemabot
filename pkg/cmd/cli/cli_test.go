@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
@@ -238,6 +241,8 @@ func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
 		"status without --json": {args: []string{"status", "apply-1"}, want: false},
 		"logs with --json":      {args: []string{"logs", "apply-1", "--json"}, want: true},
 		"cutover with --json":   {args: []string{"cutover", "apply-1", "-e", "staging", "--json"}, want: true},
+		"stop with --json":      {args: []string{"stop", "apply-1", "-e", "staging", "--json"}, want: true},
+		"cancel with --json":    {args: []string{"cancel", "apply-1", "-e", "staging", "--json"}, want: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var cli CLI
@@ -341,4 +346,57 @@ func TestPlanAndApplySelectTheDirectoryProfileBeforeAuth(t *testing.T) {
 			assert.Equal(t, tc.wantProject, cli.ProfileFromProject)
 		})
 	}
+}
+
+// hostCLI is a binary that runs schemabot's commands under its own parser,
+// the way a wrapper with its own name and commands does.
+type hostCLI struct {
+	commands.Globals
+	Stop commands.StopCmd `cmd:"" help:"Stop a schema change."`
+}
+
+// A wrapper that runs the commands under its own parser reports a failure
+// through ReportFailure. A refused stop run with --json then fails as one JSON
+// error on stdout carrying the server's code, the same as under Main, and the
+// same failure without --json goes to stderr as an error line.
+func TestReportFailureAnswersInJSONForAHostBinary(t *testing.T) {
+	refusal := fmt.Errorf("This schema change can't be paused, and it finishes on its own: %w",
+		&client.APIError{Status: http.StatusBadRequest, ErrorCode: apitypes.ErrCodeStopUnsupportedFinishes})
+	parse := func(args ...string) *kong.Context {
+		var host hostCLI
+		parser, err := kong.New(&host, kong.Name("host"), kong.Writers(io.Discard, io.Discard), kong.Vars{"cli_name": "host"})
+		require.NoError(t, err)
+		ctx, err := parser.Parse(args)
+		require.NoError(t, err)
+		return ctx
+	}
+
+	t.Run("with --json", func(t *testing.T) {
+		var out bytes.Buffer
+		var status int
+		stderr := captureMainStderr(t, func() {
+			status = reportCommandFailure(&out, parse("stop", "apply-1", "-e", "staging", "--json"), refusal)
+		})
+		assert.Equal(t, 1, status)
+		var failure jsonError
+		require.NoError(t, json.Unmarshal(out.Bytes(), &failure), "stdout is one JSON document: %q", out.String())
+		assert.Equal(t, apitypes.ErrCodeStopUnsupportedFinishes, failure.Error.Code)
+		assert.Equal(t, refusal.Error(), failure.Error.Message)
+		assert.Empty(t, stderr, "stdout carries the whole failure")
+	})
+	t.Run("without --json", func(t *testing.T) {
+		var out bytes.Buffer
+		var status int
+		stderr := captureMainStderr(t, func() {
+			status = reportCommandFailure(&out, parse("stop", "apply-1", "-e", "staging"), refusal)
+		})
+		assert.Equal(t, 1, status)
+		assert.Empty(t, out.String())
+		assert.Contains(t, stderr, "Error: This schema change can't be paused")
+	})
+	t.Run("no failure", func(t *testing.T) {
+		var out bytes.Buffer
+		assert.Zero(t, reportCommandFailure(&out, parse("stop", "apply-1", "-e", "staging", "--json"), nil))
+		assert.Empty(t, out.String())
+	})
 }

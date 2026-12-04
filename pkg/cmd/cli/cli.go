@@ -225,9 +225,27 @@ func Main(build Build) {
 		// A command may ask for its own status when a caller scripting it
 		// needs to tell two successful-but-different outcomes apart (see
 		// commands.ExitCodeFor); anything else exits 1.
-		reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
-		os.Exit(commands.ExitCodeFor(err))
+		os.Exit(ReportFailure(ctx, err))
 	}
+}
+
+// ReportFailure reports err, the failure of the command ctx ran, the way Main
+// does, and returns the status to exit with. A command run with --json fails
+// as one JSON error on stdout, and any other as an error line on stderr. A
+// binary that runs these commands under its own parser calls it in place of
+// printing the error itself, so its --json commands fail in JSON too. The
+// status is the command's to choose (see commands.ExitCodeFor), and 0 when
+// err is nil.
+func ReportFailure(ctx *kong.Context, err error) int {
+	return reportCommandFailure(os.Stdout, ctx, err)
+}
+
+func reportCommandFailure(stdout io.Writer, ctx *kong.Context, err error) int {
+	if err == nil {
+		return 0
+	}
+	reportFailure(stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
+	return commands.ExitCodeFor(err)
 }
 
 // reportFailure reports err where whoever ran the command reads it: as a
