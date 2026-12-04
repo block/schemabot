@@ -153,7 +153,7 @@ func TestLocalClient_DeliverTerminalIfSettled(t *testing.T) {
 
 		// A second re-check (or a racing drive-side notify) finds no observer.
 		client.deliverTerminalIfSettled(ctx, apply.ID)
-		client.notifyTerminalObserver(apply, nil)
+		client.notifyTerminalObserver(ctx, apply, nil)
 		assert.Equal(t, 1, obs.terminalCount(), "terminal delivery must be exactly-once")
 	})
 

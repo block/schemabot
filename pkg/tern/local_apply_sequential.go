@@ -2063,7 +2063,7 @@ func (c *LocalClient) finalizeSequentialApply(ctx context.Context, apply *storag
 				"error", err)
 			storedTasks = nil
 		}
-		c.notifyTerminalObserver(apply, storedTasks)
+		c.notifyTerminalObserver(ctx, apply, storedTasks)
 		return nil
 	}
 	previousState := apply.State
@@ -2128,7 +2128,7 @@ func (c *LocalClient) finalizeSequentialApply(ctx context.Context, apply *storag
 		return nil
 	}
 
-	c.notifyTerminalObserver(apply, tasks)
+	c.notifyTerminalObserver(ctx, apply, tasks)
 	return nil
 }
 
