@@ -369,7 +369,7 @@ func (c *LocalClient) failApplyAndNotify(ctx context.Context, apply *storage.App
 		c.failPendingStartForFailedApply(ctx, logger, apply, errMsg)
 	}
 	c.settleRequestsForStoredOutcome(ctx, logger, apply)
-	c.notifyTerminalObserver(apply, tasks)
+	c.notifyTerminalObserver(ctx, apply, tasks)
 	return nil
 }
 

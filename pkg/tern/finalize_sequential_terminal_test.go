@@ -3,6 +3,7 @@ package tern
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 
@@ -115,5 +116,84 @@ func TestFinalizeSequentialApplyNeverDeliversStaleTaskCopies(t *testing.T) {
 		require.NoError(t, client.finalizeSequentialApply(ctx, failureLogTestApply(state.Apply.Running, 0),
 			[]*storage.Task{staleTask}, nil, false))
 		assert.Empty(t, observer.deliveries)
+	})
+}
+
+// terminalTableObserver records the tables of every terminal delivery, in the
+// order the delivery listed them.
+type terminalTableObserver struct {
+	tables [][]string
+}
+
+func (o *terminalTableObserver) OnProgress(*storage.Apply, []*storage.Task) {}
+func (o *terminalTableObserver) OnTerminal(_ *storage.Apply, tasks []*storage.Task) {
+	var tables []string
+	for _, task := range tasks {
+		tables = append(tables, task.TableName)
+	}
+	o.tables = append(o.tables, tables)
+}
+
+// A sequential PostgreSQL apply runs ADD CONSTRAINT … NOT VALID, then pauses
+// for retry when its VALIDATE cannot get its lock. The resumed drive is handed
+// only the steps its replan left to run (VALIDATE, SET NOT NULL, DROP) and
+// completes them. The terminal summary still lists all four steps in plan
+// order, so the applied comment shows the step the earlier drive ran. A step
+// of another operation of the apply stays out of this drive's summary, and a
+// failed reload leaves the summary with the steps the drive held.
+func TestFinalizeSequentialApplyListsTheStepsEarlierDrivesCompleted(t *testing.T) {
+	opID := int64(7)
+	otherOpID := int64(8)
+	step := func(id int64, table string, op *int64, taskState string) *storage.Task {
+		return &storage.Task{ID: id, TaskIdentifier: fmt.Sprintf("task-%d", id), ApplyID: 1, ApplyOperationID: op, TableName: table, State: taskState}
+	}
+	storedSteps := func() []*storage.Task {
+		return []*storage.Task{
+			step(1, "add_not_valid", &opID, state.Task.Completed),
+			step(2, "other_operation", &otherOpID, state.Task.Completed),
+			step(3, "validate", &opID, state.Task.Running),
+			step(4, "set_not_null", &opID, state.Task.Pending),
+			step(5, "drop_check", &opID, state.Task.Pending),
+		}
+	}
+	driven := func() []*storage.Task {
+		return []*storage.Task{
+			step(3, "validate", &opID, state.Task.Completed),
+			step(4, "set_not_null", &opID, state.Task.Completed),
+			step(5, "drop_check", &opID, state.Task.Completed),
+		}
+	}
+	newClient := func(tasks storage.TaskStore) (*LocalClient, *terminalTableObserver) {
+		apply := failureLogTestApply(state.Apply.Running, 0)
+		client := &LocalClient{
+			config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypePostgres},
+			storage: &controlTestStorage{
+				applies:         &controlTestApplyStore{apply: apply},
+				tasks:           tasks,
+				applyLogs:       &capturingApplyLogStore{},
+				controlRequests: &testControlRequestStore{},
+			},
+			logger: slog.Default(),
+		}
+		observer := &terminalTableObserver{}
+		client.SetObserver(apply.ID, observer)
+		return client, observer
+	}
+
+	t.Run("the summary lists every step of the drive's operation", func(t *testing.T) {
+		client, observer := newClient(&controlTestTaskStore{tasks: storedSteps()})
+		apply := failureLogTestApply(state.Apply.Running, 0)
+		require.NoError(t, client.finalizeSequentialApply(t.Context(), apply, driven(), nil, false))
+
+		require.Equal(t, state.Apply.Completed, apply.State)
+		assert.Equal(t, [][]string{{"add_not_valid", "validate", "set_not_null", "drop_check"}}, observer.tables)
+	})
+
+	t.Run("a failed reload lists the steps the drive held", func(t *testing.T) {
+		client, observer := newClient(failingTaskReloadStore{TaskStore: &controlTestTaskStore{tasks: storedSteps()}})
+		apply := failureLogTestApply(state.Apply.Running, 0)
+		require.NoError(t, client.finalizeSequentialApply(t.Context(), apply, driven(), nil, false))
+
+		assert.Equal(t, [][]string{{"validate", "set_not_null", "drop_check"}}, observer.tables)
 	})
 }
