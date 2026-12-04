@@ -1076,3 +1076,31 @@ func isClauseKeyword(s string) bool {
 func Canonicalize(ddl string) string {
 	return defaultParser.Canonicalize(ddl)
 }
+
+// WrapLongAlterClause puts the one clause of a formatted ALTER TABLE on an
+// indented line beneath its table name when the statement runs past width on
+// its one line, the way formatAlterTable lays out a statement with several
+// clauses. A statement already on several lines, one within width, or one
+// whose table name is not the next word after ALTER TABLE is returned as it
+// is, as is a wrap the dialect's parser does not read as the same statement.
+func WrapLongAlterClause(dialect schema.Dialect, formatted string, width int) string {
+	if len(formatted) <= width || strings.Contains(formatted, "\n") {
+		return formatted
+	}
+	upper := strings.ToUpper(formatted)
+	if !strings.HasPrefix(upper, "ALTER TABLE ") ||
+		strings.HasPrefix(upper, "ALTER TABLE ONLY ") || strings.HasPrefix(upper, "ALTER TABLE IF ") {
+		return formatted
+	}
+	end := findTableNameEnd(formatted)
+	if end >= len(formatted) {
+		return formatted
+	}
+	parser, err := ParserForDialect(dialect)
+	if err != nil {
+		slog.Debug("DDL display wrapping has no parser for this dialect; preserving unwrapped SQL", "dialect", dialect, "error", err)
+		return formatted
+	}
+	wrapped := strings.TrimSpace(formatted[:end]) + "\n    " + strings.TrimSpace(formatted[end:])
+	return keepEquivalentWrap(dialect, parser, formatted, wrapped, "alter-clause")
+}

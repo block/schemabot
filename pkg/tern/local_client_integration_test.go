@@ -85,7 +85,7 @@ func TestMain(m *testing.M) {
 	// would see storage tables as "extra" and propose to DROP them.
 	// Tests that need storage tables should use setupStorageSchema().
 
-	code := m.Run()
+	code := testutil.RunWithSharedPostgres(m)
 
 	// Cleanup
 	if os.Getenv("DEBUG") == "" {

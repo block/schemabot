@@ -95,7 +95,7 @@ func TestProgressJSONPrintsOneSnapshotWithoutWatching(t *testing.T) {
 		"GET /api/progress/apply/apply-example-73": {body: snapshot},
 	}}
 	cmd := &ProgressCmd{ControlFlags: ControlFlags{ApplyID: "apply-example-73"}, Watch: true, JSON: true}
-	out, err := runLockCmd(api.start(t), cmd.Run)
+	out, err := runLockCmd(api.start(t), withCommandContext(t, cmd.Run))
 	require.NoError(t, err)
 
 	var got apitypes.ProgressResponse

@@ -81,6 +81,7 @@ func declaredCheckBlockReasonVars(t *testing.T) map[string]string {
 		"BlockApplyCancelled":                   checkstate.BlockApplyCancelled,
 		"BlockApplyCancelledAfterTaskCompleted": checkstate.BlockApplyCancelledAfterTaskCompleted,
 		"BlockConfigDiscoveryUnavailable":       checkstate.BlockConfigDiscoveryUnavailable,
+		"BlockConfigDiscoveryTimedOut":          checkstate.BlockConfigDiscoveryTimedOut,
 		"BlockConfigDiscoveryFailed":            checkstate.BlockConfigDiscoveryFailed,
 		"BlockGitHubQuotaReserved":              checkstate.BlockGitHubQuotaReserved,
 		"BlockPlanPublishVerificationFailed":    checkstate.BlockPlanPublishVerificationFailed,

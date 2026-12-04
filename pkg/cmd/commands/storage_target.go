@@ -80,7 +80,7 @@ func (t *storageTarget) ensureSchemaOptions(requestAllowDestructive bool) []api.
 //
 // A direct --dsn is taken as given, with its dialect from --dialect or inferred
 // from the DSN's own form. Otherwise the server config (--config, then
-// $SCHEMABOT_CONFIG_FILE) is loaded and both the DSN and the dialect come from
+// $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE) is loaded and both the DSN and the dialect come from
 // it, which is the path that needs no inference at all: a server config states
 // its storage dialect.
 //
@@ -130,25 +130,22 @@ type storageConfig struct {
 	source  string
 }
 
-// resolveStorageConfig loads the server config named by --config, or by
-// $SCHEMABOT_CONFIG_FILE, and reads the storage dialect it states.
+// resolveStorageConfig loads the server config named by --config, or the one
+// the server itself would load ($SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE),
+// and reads the storage dialect it states.
 func resolveStorageConfig(configFlag string) (*storageConfig, error) {
-	configPath := configFlag
-	source := fmt.Sprintf("server config %s", configPath)
-	if configPath == "" {
-		configPath = os.Getenv("SCHEMABOT_CONFIG_FILE")
-		if configPath == "" {
-			return nil, fmt.Errorf("no storage DSN source: set --dsn, --config, or the SCHEMABOT_CONFIG_FILE environment variable")
-		}
-		source = fmt.Sprintf("server config %s ($SCHEMABOT_CONFIG_FILE)", configPath)
-	}
-
+	var source string
 	var cfg *api.ServerConfig
 	var err error
-	if configFlag == "" {
+	switch {
+	case configFlag != "":
+		source = fmt.Sprintf("server config %s", configFlag)
+		cfg, err = api.LoadServerConfigFromFile(configFlag)
+	case os.Getenv(api.ConfigFileEnvVar) != "" || hasEnv(api.ConfigEnvVar):
+		source = environmentConfigSource()
 		cfg, err = api.LoadServerConfig()
-	} else {
-		cfg, err = api.LoadServerConfigFromFile(configPath)
+	default:
+		return nil, fmt.Errorf("no storage DSN source: set --dsn, --config, or the %s or %s environment variable", api.ConfigFileEnvVar, api.ConfigEnvVar)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load %s: %w", source, err)
@@ -314,4 +311,19 @@ func hasMySQLDSNForm(dsn string) bool {
 	}
 	address := trimmed[:database]
 	return address == "" || strings.Contains(address, "@") || mysqlNetAddress.MatchString(address)
+}
+
+// environmentConfigSource names the server config the environment points at,
+// for messages. It never includes the inline YAML, which can hold credentials.
+func environmentConfigSource() string {
+	if path := os.Getenv(api.ConfigFileEnvVar); path != "" && !hasEnv(api.ConfigEnvVar) {
+		return fmt.Sprintf("server config %s ($%s)", path, api.ConfigFileEnvVar)
+	}
+	return fmt.Sprintf("server config in $%s", api.ConfigEnvVar)
+}
+
+// hasEnv reports whether the environment variable is set, even to "".
+func hasEnv(name string) bool {
+	_, ok := os.LookupEnv(name)
+	return ok
 }

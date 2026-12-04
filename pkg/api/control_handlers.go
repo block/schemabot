@@ -1644,6 +1644,17 @@ func (s *Service) storedStopCommand(ctx context.Context, apply *storage.Apply) (
 // resolved and checked, and attempts an immediate local stop. Its returns are
 // those of executeStopForApply.
 func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
+	// A finished schema change has nothing to stop on any engine, so that is
+	// the answer, rather than an engine's reason it could not pause one that
+	// is running. A stopped apply is not finished: a stop still withdraws a
+	// start queued behind it (CO-4), so only the settled states answer here.
+	if state.IsState(apply.State, state.SettledApplyStates...) {
+		s.logger.Info("operator: refused a stop because the apply already finished",
+			append(apply.LogAttrs(), "requested_by", caller)...)
+		err := alreadyFinishedConflict(apply.State, "stop")
+		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
+		return nil, 0, err
+	}
 	if code, refusal, refused := s.stopRefusalForEngine(ctx, apply); refused {
 		s.logger.Info("operator: refused a stop because the apply's engine has no stopped phase",
 			append(apply.LogAttrs(), "requested_by", caller)...)
@@ -1892,7 +1903,7 @@ func (s *Service) executeCancelForApply(ctx context.Context, client tern.Client,
 	caller = resolveCaller(ctx, caller)
 	if state.IsTerminalApplyState(apply.State) && !state.IsState(apply.State, state.Apply.Stopped) {
 		metrics.RecordControlOperation(ctx, "cancel", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlConflictf("schema change is already terminal (current state: %s)", apply.State)
+		return nil, 0, alreadyFinishedConflict(apply.State, "cancel")
 	}
 	resp, responseStatus, revision, err := s.queueCancelForApplyOwner(ctx, apply, caller)
 	if err != nil {
@@ -2100,7 +2111,7 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 		apply = resumed
 	}
 	if state.IsTerminalApplyState(apply.State) {
-		return nil, "", controlConflictf("schema change is already terminal (current state: %s)", apply.State)
+		return nil, "", alreadyFinishedConflict(apply.State, "stop")
 	}
 	if stoppedCount == 0 && skippedCount == 0 {
 		// The apply owns no task rows: it was queued before its first drive
@@ -3714,4 +3725,26 @@ func (s *Service) handleRollbackPlan(w http.ResponseWriter, r *http.Request) {
 	resp.Environment = apply.Environment
 
 	s.writeJSON(w, http.StatusOK, resp)
+}
+
+// alreadyFinishedConflict refuses a stop or cancel of a schema change that
+// already finished, saying how it finished and that the command has nothing
+// left to act on.
+func alreadyFinishedConflict(applyState, operation string) error {
+	var finished string
+	switch {
+	case state.IsState(applyState, state.Apply.Completed):
+		finished = "already completed"
+	case state.IsState(applyState, state.Apply.Failed):
+		finished = "already failed"
+	case state.IsState(applyState, state.Apply.Cancelled):
+		finished = "was already cancelled"
+	case state.IsState(applyState, state.Apply.Reverted):
+		finished = "was already reverted"
+	case state.IsState(applyState, state.Apply.Stopped):
+		finished = "is already stopped"
+	default:
+		finished = "already finished as " + state.NormalizeState(applyState)
+	}
+	return controlConflictCodef(apitypes.ErrCodeAlreadyFinished, "schema change %s, so there is nothing to %s", finished, operation)
 }

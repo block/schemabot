@@ -104,6 +104,10 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		if err != nil {
 			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 		}
+		reindexOf, err := readReindexOriginals(ctx, pool, namespace, invalid)
+		if err != nil {
+			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
+		}
 		explainUnattachedIndexRefusals(namespace, tableErrors, invalid)
 		roots, err := readPartitionRoots(ctx, pool, namespace, invalid)
 		if err != nil {
@@ -114,7 +118,7 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 		if err != nil {
 			return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 		}
-		pulled := &ternv1.PulledNamespace{Tables: tables, EnumTypes: enumTypes, LeftOutIndexes: leftOutIndexes(namespace, invalid, scope), UnmanagedObjects: unmanaged}
+		pulled := &ternv1.PulledNamespace{Tables: tables, EnumTypes: enumTypes, LeftOutIndexes: leftOutIndexes(namespace, invalid, reindexOf, scope), UnmanagedObjects: unmanaged}
 		for _, ix := range pulled.LeftOutIndexes {
 			slog.Info("PostgreSQL pull left an invalid index out of the baseline",
 				"database", e.pullDatabase,

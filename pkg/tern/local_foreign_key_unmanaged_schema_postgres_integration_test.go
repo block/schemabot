@@ -30,7 +30,7 @@ func TestLocalClientPostgresDropOfAKeyIntoAnUnmanagedSchemaNeedsTheUnsafeOptIn(t
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE SCHEMA auth;
 		CREATE TABLE auth.users (id uuid PRIMARY KEY);

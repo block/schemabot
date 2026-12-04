@@ -12,6 +12,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -960,6 +961,13 @@ type TableChange struct {
 	Metadata map[string]string
 }
 
+// RefusesFile reports whether the change stands for a schema file the engine
+// could not plan as written: it is blocked, and the planner produced no
+// statement for it. It runs nothing, and its reason says what to change.
+func (c TableChange) RefusesFile() bool {
+	return c.ExecutionMode == ExecutionModeBlocked && strings.TrimSpace(c.DDL) == ""
+}
+
 // CollationChange is one existing column a planned change moves onto another
 // collation.
 type CollationChange struct {
@@ -1028,23 +1036,96 @@ const blockedCauseSeparator = " ‖ "
 // space-padded separator.
 const blockedCauseSeparatorRune = "‖"
 
-// SanitizeBlockedCause makes one cause safe to carry in ModeReason by
-// replacing the reserved separator character. Cause text embeds identifiers
-// from the planner and the target database, which a schema author controls,
-// so without this a table named after the separator would decode as extra
-// causes and could forge a refusal the engine never issued. Engines call this
-// on every reason they compose; JoinBlockedCauses also applies it, so a cause
-// reaching BlockedCauses is exactly one cause.
+// blockedStepSeparator separates, within one cause, what blocks the change
+// from each step of its fix, so a surface can show the steps as a numbered
+// list instead of one sentence that chains them.
+const blockedStepSeparator = " ⁞ "
+
+// blockedStepSeparatorRune is the character that makes the step separator
+// distinctive. Like the cause separator, it is neutralized wherever it
+// appears in composed prose, so only BlockedCauseWithSteps can make a step.
+const blockedStepSeparatorRune = "⁞"
+
+// SanitizeBlockedCause makes composed refusal prose safe to carry in
+// ModeReason by replacing the reserved separator characters. Cause text
+// embeds identifiers from the planner and the target database, which a
+// schema author controls, so without this a table named after a separator
+// would decode as extra causes or steps and could forge a refusal the engine
+// never issued. Engines call this on every reason they compose, and
+// BlockedCauseWithSteps applies it to each part, so a cause reaching
+// BlockedCauses is exactly one cause with exactly the steps it was given.
 func SanitizeBlockedCause(cause string) string {
+	return strings.ReplaceAll(sanitizeCauseSeparator(cause), blockedStepSeparatorRune, ":")
+}
+
+// sanitizeCauseSeparator neutralizes the cause separator alone, leaving the
+// step separators a cause was encoded with in place.
+func sanitizeCauseSeparator(cause string) string {
 	return strings.ReplaceAll(cause, blockedCauseSeparatorRune, "//")
 }
 
+// BlockedCauseWithSteps encodes one cause as what blocks the change and the
+// steps of its fix, in the order they are taken. A surface lists the steps
+// beneath the headline; a cause with no steps is the headline alone.
+func BlockedCauseWithSteps(headline string, steps []string) string {
+	parts := []string{strings.TrimSpace(SanitizeBlockedCause(headline))}
+	for _, step := range steps {
+		if step = strings.TrimSpace(SanitizeBlockedCause(step)); step != "" {
+			parts = append(parts, step)
+		}
+	}
+	return strings.Join(parts, blockedStepSeparator)
+}
+
+// BlockedCause is one decoded cause: what blocks the change, and the steps
+// of its fix, if the engine gave them as steps.
+type BlockedCause struct {
+	Headline string
+	Steps    []string
+}
+
+// DecodeBlockedCause splits one cause from BlockedCauses into its headline
+// and steps.
+func DecodeBlockedCause(cause string) BlockedCause {
+	parts := splitNonEmptyTrimmed(cause, blockedStepSeparator)
+	if len(parts) == 0 {
+		return BlockedCause{}
+	}
+	decoded := BlockedCause{Headline: parts[0]}
+	if len(parts) > 1 {
+		decoded.Steps = parts[1:]
+	}
+	return decoded
+}
+
+// BlockedCauseText is one cause as plain text for an error message: the
+// headline, then each step on its own numbered line under indent.
+func BlockedCauseText(cause, indent string) string {
+	decoded := DecodeBlockedCause(cause)
+	var b strings.Builder
+	b.WriteString(decoded.Headline)
+	for i, step := range decoded.Steps {
+		fmt.Fprintf(&b, "\n%s%d. %s", indent, i+1, step)
+	}
+	return b.String()
+}
+
+// BlockedCauseTexts is BlockedCauseText for each of a reason's causes.
+func BlockedCauseTexts(causes []string, indent string) []string {
+	texts := make([]string, 0, len(causes))
+	for _, cause := range causes {
+		texts = append(texts, BlockedCauseText(cause, indent))
+	}
+	return texts
+}
+
 // JoinBlockedCauses encodes independent blocked causes in ModeReason. Each
-// cause is sanitized so it decodes as the single cause it was given as.
+// cause has its cause separator neutralized, so it decodes as the single
+// cause it was given as, with the steps it was encoded with.
 func JoinBlockedCauses(causes []string) string {
 	clean := make([]string, 0, len(causes))
 	for _, cause := range causes {
-		if cause = strings.TrimSpace(SanitizeBlockedCause(cause)); cause != "" {
+		if cause = strings.TrimSpace(sanitizeCauseSeparator(cause)); cause != "" {
 			clean = append(clean, cause)
 		}
 	}

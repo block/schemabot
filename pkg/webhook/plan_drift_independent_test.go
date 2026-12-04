@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/glyph"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
+	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -522,7 +523,8 @@ func TestReviewDriftComment_RefusedStatementsKeepTheirStepCount(t *testing.T) {
 // listed once, whether or not each target's own list qualified the table name,
 // and the group qualifies every name once its refusals span both namespaces.
 // A target that refuses fewer of the table's statements carries a different
-// verdict, listed under it with its own step count.
+// verdict, listed under it with its own step count. Every statement of a
+// table with more than one statement is named.
 func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *testing.T) {
 	const reason = "the table is 1.4 GiB with its indexes"
 	memberDiff := func(target string, blockedEvents int, blockAudit bool) api.DeploymentPlanDiff {
@@ -562,7 +564,8 @@ func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *t
 			name:   "same refusal, qualified on one target only",
 			second: memberDiff("orders-002", 2, false),
 			wantBlocked: []templates.BlockedChangeData{
-				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2},
+				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2,
+					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0", "ALTER TABLE public.events VALIDATE CONSTRAINT c1"}},
 				{Namespace: "archive", Table: "archive.audit", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
 			},
 		},
@@ -570,9 +573,11 @@ func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *t
 			name:   "fewer statements refused",
 			second: memberDiff("orders-002", 1, false),
 			wantBlocked: []templates.BlockedChangeData{
-				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
+				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 2, Targets: []string{"commerce/orders-001"}, TotalTargets: 2,
+					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0", "ALTER TABLE public.events VALIDATE CONSTRAINT c1"}},
 				{Namespace: "archive", Table: "archive.audit", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-001"}, TotalTargets: 2},
-				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-002"}, TotalTargets: 2},
+				{Namespace: "public", Table: "public.events", Reason: reason, Steps: 1, Targets: []string{"commerce/orders-002"}, TotalTargets: 2,
+					Statements: []string{"ALTER TABLE public.events VALIDATE CONSTRAINT c0"}, Unrefused: 1},
 			},
 		},
 	} {
@@ -643,4 +648,51 @@ func TestReviewDriftComment_UnmatchedDropTablesOnlyWhenNoTargetHasTheTable(t *te
 			assert.Equal(t, tc.wantLine, strings.Count(out, line), out)
 		})
 	}
+}
+
+// Two targets plan the same ALTER on `orders`, and only the second target's
+// engine refuses it. The plan summary counts it as refused, not as a table to
+// alter, whether the comment renders the group's own changes or the primary
+// target's plan, since the refusal on one target keeps the rollout from
+// applying.
+func TestRolloutSummaryCountsAStatementOneTargetRefusesAsRefused(t *testing.T) {
+	const ddl = "ALTER TABLE `orders` ADD COLUMN `note` TEXT"
+	diffs := []api.DeploymentPlanDiff{
+		independentMemberDiff("orders-001", ddl, false),
+		independentMemberDiff("orders-002", ddl, true),
+	}
+	rollup, err := api.RollupDeploymentDiffs(diffs, driftMembers(diffs), api.PlanIndependent)
+	require.NoError(t, err)
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1, "both targets run the same DDL")
+	assert.Equal(t, map[string]bool{ddl: true}, groups[0].Changes[0].Refused)
+
+	data := templates.PlanCommentData{
+		Database: "orders", Environment: "production", IsMySQL: true, DatabaseType: "mysql",
+		DeploymentDrift: deploymentDriftPreview(rollup),
+	}
+	assert.Contains(t, templates.RenderPlanComment(data), "📋 **Plan**: **1** change refused")
+
+	data.Changes = []templates.KeyspaceChangeData{{Keyspace: "orders", Statements: []string{ddl}}}
+	assert.Contains(t, templates.RenderPlanComment(data), "📋 **Plan**: **1** change refused",
+		"the primary's own plan runs the statement, and the other target's refusal still counts")
+	assert.Nil(t, data.Changes[0].Refused, "the primary's plan is not modified")
+}
+
+// A member target that refuses one statement among others on a table names
+// that statement in its disclosure, as the primary plan's comment does, so
+// targets that refuse different statements are told apart.
+func TestMemberBlockedChangesNameTheOneRefusedStatement(t *testing.T) {
+	refused := "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
+	cs := tern.ChangeSet{Changes: []*ternv1.SchemaChange{{Namespace: "public", TableChanges: []*ternv1.TableChange{
+		{TableName: "posts", Namespace: "public", Ddl: "ALTER TABLE public.posts ADD COLUMN extra hstore", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER},
+		{TableName: "posts", Namespace: "public", Ddl: refused, ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "the change needs a full copy of the table"},
+	}}}}
+
+	got := memberBlockedChanges(cs)
+
+	require.Len(t, got, 1)
+	assert.Equal(t, []string{refused}, got[0].Statements)
+	assert.Equal(t, 1, got[0].Unrefused)
 }

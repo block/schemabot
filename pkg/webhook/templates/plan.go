@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -15,7 +16,6 @@ import (
 
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/ddl"
-	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/routing"
@@ -139,6 +139,12 @@ type BlockedChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
+	// Statements are the refused statements of a table that plans more than
+	// one, and Unrefused how many of the table's statements no engine
+	// refuses, so the item names which statements are refused
+	// (apitypes.BlockedChange.Statements).
+	Statements []string
+	Unrefused  int
 }
 
 // DirectChangeData is a planned change the database's direct execution policy
@@ -167,6 +173,10 @@ type DirectChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
+	// Statements and Unrefused mirror BlockedChangeData's, so the two
+	// disclosures keep one shape. A direct change leaves them empty.
+	Statements []string
+	Unrefused  int
 }
 
 // AttributedChangeData is a table carrying a planned destructive change that
@@ -680,6 +690,14 @@ func (g DeploymentPlanGroup) Empty() bool {
 	return statements+vschema == 0
 }
 
+// showsPlan reports whether the comment renders the group's plan: it has
+// work to run, or the engine refuses a change in it. A group whose only
+// changes are refused runs nothing, so it counts as no target that changes,
+// yet its members' refusals still have to be named (RV-4).
+func (g DeploymentPlanGroup) showsPlan() bool {
+	return !g.Empty() || len(g.BlockedChanges) > 0
+}
+
 // DeploymentDriftEntry is one rollout member's classification against the
 // primary plan.
 type DeploymentDriftEntry struct {
@@ -785,6 +803,15 @@ type KeyspaceChangeData struct {
 	// Notes names, by statement, the facts the engine reported about running
 	// it that the SQL does not show, each written as a comment above its SQL.
 	Notes map[string][]string
+	// Tables names, by statement, the table the engine planned it under. A
+	// statement the dialect's parser names no table for, such as a DROP INDEX,
+	// still groups with the other steps of its table's change.
+	Tables map[string]string
+	// Refused names, by statement, the changes an engine refuses, in the
+	// namespace view or on any shard. The plan summary counts them as refused
+	// rather than as work, so a refused change never reads as a table to
+	// alter.
+	Refused map[string]bool
 
 	// Shards carries this keyspace's per-shard changes for a sharded plan. When
 	// set, the DDL is rendered per shard-group ("what applies where") instead of
@@ -889,8 +916,10 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	//
 	// A primary target with nothing to run while other targets still have work
 	// is not a no-op: the comment goes on to summarize their plans and offer the
-	// apply, which runs each of those targets' own plans.
-	if totalChanges == 0 && !targetPlans {
+	// apply, which runs each of those targets' own plans. Nor is a plan the
+	// engine refuses: a schema file it could not plan as written runs no
+	// statement, and the comment still says it cannot apply (RV-4).
+	if totalChanges == 0 && !targetPlans && len(data.BlockedChanges) == 0 {
 		writeNoChangesDetected(&sb, data)
 		// A plan with nothing to run can still carry a finding, such as an
 		// enum label the file dropped that stays on the type, and the reader
@@ -925,7 +954,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// the locked apply comment too, so the operator sees the guaranteed
 	// failure before confirming.
 	if len(data.BlockedChanges) > 0 && !targetPlansDiscloseBlocked(data) {
-		writeBlockedChanges(&sb, data.BlockedChanges)
+		writeBlockedChanges(&sb, data.BlockedChanges, budget)
 	}
 
 	// Destructive changes to tables another pull request owns — shown where the
@@ -1040,7 +1069,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		} else {
 			// Automatic apply is proceeding. No unlock hint — it's noise on the
 			// happy path; the operator can still unlock from the CLI if needed.
-			sb.WriteString("**Applying automatically**\n")
+			sb.WriteString("**Applying now**\n")
 		}
 	case data.MemberApplyRefusal != "":
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)
@@ -1597,8 +1626,13 @@ func keyspaceStatements(ks KeyspaceChangeData) []string {
 func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements, keyspaceUpdates int) {
 	totalChanges := totalStatements + keyspaceUpdates
 	if totalChanges == 0 {
-		writeNoChangesDetected(sb, data)
-		sb.WriteString("\n")
+		// A plan that runs nothing but refuses a schema file is not up to
+		// date: Cannot apply above already says what blocks it, and there is
+		// no statement to count.
+		if len(data.BlockedChanges) == 0 {
+			writeNoChangesDetected(sb, data)
+			sb.WriteString("\n")
+		}
 		writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
 		writeExemptTables(sb, data.ExemptTables)
 		writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
@@ -1626,7 +1660,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 	writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
 	writeExemptTables(sb, data.ExemptTables)
 	writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
-	writeRollbackBlockers(sb, data.shownRollbackBlockers())
+	writeRollbackBlockers(sb, data.shownRollbackBlockers(), len(data.BlockedChanges) == 0)
 }
 
 // shownRollbackBlockers is the rollback blockers the plan reports. A rollout
@@ -1645,13 +1679,14 @@ func (d PlanCommentData) shownRollbackBlockers() []RollbackBlockersData {
 // cannot be rolled back and which tables are why. No-op when every changed
 // namespace's current schema was saved, which is the ordinary case. The
 // table names come from the target's catalog and the reasons are engine
-// prose, so each is escaped for markdown.
-func writeRollbackBlockers(sb *strings.Builder, groups []RollbackBlockersData) {
+// prose, so each is escaped for markdown. applies is false when the plan has
+// a change the engine refuses (presentation.RollbackNotCaptured).
+func writeRollbackBlockers(sb *strings.Builder, groups []RollbackBlockersData, applies bool) {
 	for _, group := range groups {
 		if len(group.Tables) == 0 {
 			continue
 		}
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.RollbackNotCaptured(inlineCode(group.Namespace)))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.RollbackNotCaptured(inlineCode(group.Namespace), applies))
 		shown, more := presentation.RollbackBlockersShown(len(group.Tables))
 		for _, table := range group.Tables[:shown] {
 			fmt.Fprintf(sb, "- %s: %s\n", inlineCode(table.Table), exemptReason(table.Reason))
@@ -2211,10 +2246,17 @@ func rolloutTargetsWithWork(drift *DeploymentDriftData) []string {
 }
 
 // targetPlansHeaded reports whether the rollout's plans render under headings
-// naming their targets, which they do when targets with work run more than one
-// plan.
+// naming their targets, which they do when more than one plan shows: targets
+// with work running plans of their own, or targets whose plan the engine
+// refuses.
 func targetPlansHeaded(drift *DeploymentDriftData) bool {
-	return len(workingTargetGroups(drift)) > 1
+	shown := 0
+	for _, g := range drift.Plans {
+		if g.showsPlan() {
+			shown++
+		}
+	}
+	return shown > 1
 }
 
 // workingTargetGroups is the rollout's groups of targets that have work, each
@@ -2267,6 +2309,9 @@ func SummarizeChanges(data PlanCommentData) string {
 				prefix = "other "
 			}
 			return fmt.Sprintf("%d %sDDL %s", count, prefix, pluralize("statement", count))
+		},
+		func(count int) string {
+			return fmt.Sprintf("%d refused", count)
 		})
 	ddlSummary := strings.Join(parts, ", ")
 
@@ -2286,6 +2331,19 @@ func SummarizeChanges(data PlanCommentData) string {
 	return strings.Join(summaries, " · ")
 }
 
+// createdTableWithRowSecurity returns the table a script creates together
+// with its row security, which the plan runs as one change and counts as one
+// table to create, as the CLI does from the engine's change type.
+func createdTableWithRowSecurity(parser ddl.StatementParser, keyspace, stmt string) (string, bool) {
+	table, ok, err := ddl.CreatedTableWithRowSecurity(parser, stmt)
+	if err != nil {
+		slog.Warn("plan summary could not read a script as a table created with row security; it is counted as another statement",
+			"keyspace", keyspace, "error", err)
+		return "", false
+	}
+	return table, ok
+}
+
 // countStatementTypes counts CREATE, ALTER, DROP, and other statements across all
 // keyspaces with each dialect's parser, counting a valid greenfield create set
 // as one create. It walks the statements the comment renders
@@ -2297,8 +2355,9 @@ func SummarizeChanges(data PlanCommentData) string {
 // recognized statement outside every bucket contributes to other so the
 // summary stays complete; the shared counter decides which bucket each
 // classified statement lands in, so the CLI and the comment cannot disagree
-// on it. A database type with no registered parser yields no counts at all,
-// and the callers' raw-total fallback carries the statement count.
+// on it. A refused statement is counted as refused whatever the dialect. A
+// database type with no registered parser yields no other counts, and the
+// callers' raw-total fallback carries the rest of the statement count.
 func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.PlanCounts {
 	var counts ui.PlanCounts
 	parser, err := ddl.ParserForDialect(schema.DialectForDatabaseType(databaseType))
@@ -2306,17 +2365,32 @@ func countStatementTypes(changes []KeyspaceChangeData, databaseType string) ui.P
 		slog.Warn("plan summary cannot classify statements; the summary will report the raw DDL statement total instead of create/alter/drop counts",
 			"database_type", databaseType, "error", err)
 		// The callers' raw-total fallback carries the count when classification
-		// is unavailable.
+		// is unavailable, less the refused statements counted here.
+		for _, ks := range changes {
+			for _, stmt := range keyspaceStatements(ks) {
+				if ks.Refused[stmt] {
+					counts.AddRefused()
+				}
+			}
+		}
 		return counts
 	}
 	for _, ks := range changes {
 		for _, stmt := range keyspaceStatements(ks) {
+			if ks.Refused[stmt] {
+				counts.AddRefused()
+				continue
+			}
 			stmtType, table, classifyErr := parser.Classify(stmt)
 			if classifyErr != nil {
 				createSet, createSetErr := ddl.ParseCreateSet(parser, stmt)
 				if createSetErr != nil {
 					newObjects, newObjectsErr := ddl.ParseNewObjectSet(parser, stmt)
 					if newObjectsErr != nil {
+						if created, ok := createdTableWithRowSecurity(parser, ks.Keyspace, stmt); ok {
+							counts.AddTable(ks.Keyspace, ddl.StatementTypeToOp(ddl.StatementCreateTable), created)
+							continue
+						}
 						slog.Warn("plan summary could not classify a statement or parse it as a supported create set; it is left out of the create/alter/drop counts",
 							"database_type", databaseType, "keyspace", ks.Keyspace,
 							"classify_error", classifyErr, "create_set_error", createSetErr, "new_object_set_error", newObjectsErr)
@@ -2395,7 +2469,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.CatalogOnly, ks.Notes, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.Tables, ks.CatalogOnly, ks.Notes, dialect, budget)
 			}
 		}
 	}
@@ -2679,57 +2753,102 @@ func formatTableSize(ts TableSizeData) string {
 	return size
 }
 
-// writePlanDDLBlocks writes one fenced SQL block per statement, in plan
-// order, so a reviewer reads each table's change on its own instead of
-// picking it out of one run of every statement in the plan. Each statement is
-// one unit of work the apply runs, so the blocks also mirror how the change
-// will be applied. Blocks are formatted under the plan's own dialect and
-// together draw one share of the comment's DDL budget. A greenfield create
-// set stays one block — the table and the indexes it ships with — with each
-// of its statements formatted on its own line. Rendering is best-effort, so a
-// statement that is neither a single statement nor a valid create set is
-// still rendered as written, and the reason is logged for triage.
+// writePlanDDLBlocks writes one fenced SQL block per change, in plan order,
+// so a reviewer reads each table's change on its own instead of picking it
+// out of one run of every statement in the plan. A change is the run of
+// consecutive statements that alter one table (planChangeStatements): an
+// engine that makes a change safely in several steps, such as a NOT NULL
+// added through a CHECK it validates first, shows every step in the one
+// block, in the order the apply runs them. Blocks are formatted under the
+// plan's own dialect and together draw one share of the comment's DDL budget.
+// A greenfield create set stays one block — the table and the indexes it
+// ships with — with each of its statements formatted on its own line.
+// Rendering is best-effort, so a statement that is neither a single statement
+// nor a valid create set is still rendered as written, and the reason is
+// logged for triage.
 func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema.Dialect, budget *ddlBlockBudget) {
-	writeSQLFencedBlocks(sb, formatDDLBlocks(statements, dialect), budget)
+	writeSQLFencedBlocks(sb, formatDDLBlocks(planChangeStatements(statements, nil, dialect), dialect), budget)
 	sb.WriteString("\n")
 }
 
 // writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
-// each statement's callouts (presentation.StatementCallouts) as text beneath
-// its block. They stay outside the SQL, so the block holds only what the
-// apply runs (UX-10).
-func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
-	callouts := make([]string, len(statements))
-	for i, stmt := range statements {
-		if lines := presentation.StatementCallouts(catalogOnly[stmt], notes[stmt]); len(lines) > 0 {
+// each change's callouts (presentation.ChangeCallouts) as text beneath its
+// block. They stay outside the SQL, so the block holds only what the apply
+// runs (UX-10).
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables map[string]string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
+	changes := planChangeStatements(statements, tables, dialect)
+	callouts := make([]string, len(changes))
+	for i, change := range changes {
+		steps := make([]presentation.ChangeStep, len(change))
+		for j, stmt := range change {
+			steps[j] = presentation.ChangeStep{CatalogOnly: catalogOnly[stmt], Notes: notes[stmt]}
+		}
+		if lines := presentation.ChangeCallouts(steps); len(lines) > 0 {
 			callouts[i] = "\n" + strings.Join(lines, "\n") + "\n"
 		}
 	}
-	writeSQLFencedBlocksWithCallouts(sb, formatDDLBlocks(statements, dialect), callouts, budget)
+	writeSQLFencedBlocksWithCallouts(sb, formatDDLBlocks(changes, dialect), callouts, budget)
 	sb.WriteString("\n")
 }
 
-// formatDDLBlocks formats each statement as the content of its own SQL block,
-// as writePlanDDLBlocks describes.
-func formatDDLBlocks(statements []string, dialect schema.Dialect) []string {
-	blocks := make([]string, 0, len(statements))
+// planChangeStatements splits a plan's statements into its changes: each run
+// of consecutive statements on one table is one change, and every other
+// statement is a change of its own. A statement's table is the one the engine
+// planned it under (tables), or else the one the dialect's parser reads from
+// it. A statement with neither, such as a create set, stands alone.
+func planChangeStatements(statements []string, tables map[string]string, dialect schema.Dialect) [][]string {
+	parser, parserErr := ddl.ParserForDialect(dialect)
+	if parserErr != nil {
+		slog.Warn("DDL blocks cannot group statements by table; each statement will be rendered in a block of its own",
+			"dialect", dialect, "error", parserErr)
+	}
+	changes := make([][]string, 0, len(statements))
+	previous := ""
+	for _, stmt := range statements {
+		table := tables[stmt]
+		if table == "" && parserErr == nil {
+			if _, name, err := parser.Classify(stmt); err == nil {
+				table = name
+			}
+		}
+		if table != "" && table == previous {
+			changes[len(changes)-1] = append(changes[len(changes)-1], stmt)
+			continue
+		}
+		changes = append(changes, []string{stmt})
+		previous = table
+	}
+	return changes
+}
+
+// sqlBlockLineWidth is how long a one-clause ALTER TABLE in a PR comment's
+// SQL block may run on one line before its clause moves beneath the table
+// name, so the block's copy button never covers the statement.
+const sqlBlockLineWidth = 80
+
+// formatDDLBlocks formats each change as the content of its own SQL block,
+// as writePlanDDLBlocks describes, each statement starting a line of its own.
+func formatDDLBlocks(changes [][]string, dialect schema.Dialect) []string {
+	blocks := make([]string, 0, len(changes))
 	parser, parserErr := ddl.ParserForDialect(dialect)
 	if parserErr != nil {
 		slog.Warn("DDL block cannot split create sets; multi-statement DDL will be rendered as written",
 			"dialect", dialect, "error", parserErr)
 	}
-	for _, stmt := range statements {
-		statementsToFormat := []string{stmt}
-		if parserErr == nil {
-			if _, _, classifyErr := parser.Classify(stmt); classifyErr != nil {
-				statementsToFormat = createSetStatementsToFormat(parser, dialect, stmt, classifyErr)
+	for _, change := range changes {
+		var formatted []string
+		for _, stmt := range change {
+			statementsToFormat := []string{stmt}
+			if parserErr == nil {
+				if _, _, classifyErr := parser.Classify(stmt); classifyErr != nil {
+					statementsToFormat = createSetStatementsToFormat(parser, dialect, stmt, classifyErr)
+				}
+			}
+			for _, statementToFormat := range statementsToFormat {
+				formatted = append(formatted, ddl.WrapLongAlterClause(dialect, ddl.FormatDDLForDialect(dialect, statementToFormat), sqlBlockLineWidth))
 			}
 		}
-		formattedCreateSet := make([]string, 0, len(statementsToFormat))
-		for _, statementToFormat := range statementsToFormat {
-			formattedCreateSet = append(formattedCreateSet, ddl.FormatDDLForDialect(dialect, statementToFormat))
-		}
-		blocks = append(blocks, strings.Join(formattedCreateSet, "\n"))
+		blocks = append(blocks, strings.Join(formatted, "\n"))
 	}
 	return blocks
 }
@@ -3260,7 +3379,7 @@ func rolloutAtThisSchema(drift *DeploymentDriftData, primary []KeyspaceChangeDat
 // the targets that share it. Rendering it alone would leave a reviewer to
 // approve statements the comment never showed.
 func RendersTargetPlans(drift *DeploymentDriftData) bool {
-	return drift != nil && drift.Computed && drift.Clean && drift.Independent && changingTargetCount(drift) > 0
+	return drift != nil && drift.Computed && drift.Clean && drift.Independent && slices.ContainsFunc(drift.Plans, DeploymentPlanGroup.showsPlan)
 }
 
 // targetPlanChanges is the plan a group of targets renders. The primary
@@ -3269,9 +3388,46 @@ func RendersTargetPlans(drift *DeploymentDriftData) bool {
 // renders its own members' plan.
 func targetPlanChanges(g DeploymentPlanGroup, data PlanCommentData) []KeyspaceChangeData {
 	if g.Primary && hasChanges(data.Changes) {
-		return data.Changes
+		// The group's other members can refuse a statement the primary's
+		// own plan runs, and the group carries their refusals.
+		return WithRefusals(data.Changes, g.Changes)
 	}
 	return g.Changes
+}
+
+// WithRefusals is changes with every statement from also marked refused
+// where also refuses it in the same keyspace. changes is not modified: each
+// keyspace that gains a refusal is a copy with its own Refused map.
+func WithRefusals(changes, also []KeyspaceChangeData) []KeyspaceChangeData {
+	refused := make(map[string]map[string]bool)
+	for _, ks := range also {
+		for stmt, r := range ks.Refused {
+			if !r {
+				continue
+			}
+			if refused[ks.Keyspace] == nil {
+				refused[ks.Keyspace] = make(map[string]bool)
+			}
+			refused[ks.Keyspace][stmt] = true
+		}
+	}
+	if len(refused) == 0 {
+		return changes
+	}
+	out := slices.Clone(changes)
+	for i := range out {
+		extra := refused[out[i].Keyspace]
+		if len(extra) == 0 {
+			continue
+		}
+		merged := maps.Clone(out[i].Refused)
+		if merged == nil {
+			merged = make(map[string]bool, len(extra))
+		}
+		maps.Copy(merged, extra)
+		out[i].Refused = merged
+	}
+	return out
 }
 
 // targetPlanID is the stored plan a target group's DDL comes from, the one a
@@ -3322,7 +3478,7 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 		namespaceLabelsInline = data.namespaceLabelsInline
 	}
 	for _, g := range plans {
-		if g.Empty() {
+		if !g.showsPlan() {
 			if g.Primary {
 				writePrimaryTargetDisclosures(sb, data, g)
 			}
@@ -3354,7 +3510,7 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 		// A refused change is disclosed under the DDL it refuses, naming the
 		// targets that refuse it, so the reader sees what fails and where.
 		if len(g.BlockedChanges) > 0 {
-			writeBlockedChanges(sb, g.BlockedChanges)
+			writeBlockedChanges(sb, g.BlockedChanges, budget)
 		}
 		// A direct change is disclosed the same way, naming the targets that
 		// run its write-blocking DDL.
@@ -3559,6 +3715,14 @@ func combinedTargetPlanChanges(data PlanCommentData) []KeyspaceChangeData {
 				finalizeOnly[ks.Keyspace] = true
 			}
 			for _, stmt := range keyspaceStatements(ks) {
+				// A statement any target refuses is counted as refused,
+				// whichever target's copy of it is kept.
+				if ks.Refused[stmt] {
+					if combined[i].Refused == nil {
+						combined[i].Refused = make(map[string]bool)
+					}
+					combined[i].Refused[stmt] = true
+				}
 				if _, dup := seen[ks.Keyspace][stmt]; dup {
 					continue
 				}
@@ -3612,18 +3776,46 @@ func driftDetailSuffix(detail string) string {
 // opt-in flag that lets these through — the remedy is whatever each reason
 // names: an unsupported shape needs a rewrite, a missing grant needs
 // provisioning.
-func writeBlockedChanges(sb *strings.Builder, changes []BlockedChangeData) {
+//
+// A section lists at most maxRenderedBlockedChanges entries, each that fits
+// what is left of the comment's shared allowance for them, and counts the
+// rest, so a plan with hundreds of refusals still renders its SQL and the
+// fixes it can show. Every refusal stays in the stored plan.
+func writeBlockedChanges(sb *strings.Builder, changes []BlockedChangeData, budget *ddlBlockBudget) {
 	n := blockedStatementCount(changes)
 	fmt.Fprintf(sb, glyph.Refused+" **Cannot apply**: %d %s the engine refuses to execute\n", n, pluralize("change", n))
+	listed := 0
 	for _, c := range changes {
+		if listed == maxRenderedBlockedChanges {
+			break
+		}
 		table := blockedChangeLabel(c)
 		if len(c.Targets) > 0 {
 			table = fmt.Sprintf("%s on %s", table, planGroupList(targetNoun, c.Targets, c.TotalTargets))
 		}
-		writeEngineReasonItem(sb, table, c.Reason)
+		var entry strings.Builder
+		writeBlockedChangeItem(&entry, c, table)
+		if !budget.takeBlockedEntry(entry.Len()) {
+			continue
+		}
+		sb.WriteString(entry.String())
+		listed++
+	}
+	if hidden := len(changes) - listed; hidden > 0 {
+		fmt.Fprintf(sb, "- …and %d more %s, listed by `plan` on the command line\n", hidden, pluralize("refusal", hidden))
 	}
 	sb.WriteString("\n" + presentation.BlockedChangesRemedy + "\n\n")
 }
+
+// maxRenderedBlockedChanges bounds how many refusals one Cannot apply section
+// lists. The ones beyond it are counted, not dropped silently.
+const maxRenderedBlockedChanges = 25
+
+// maxBlockedChangesBytes bounds the refusals one comment lists across every
+// Cannot apply section, every environment's and target group's together, well
+// inside GitHub's comment limit, as maxPlanProblemsBytes does for refused
+// statements.
+const maxBlockedChangesBytes = 24 * 1024
 
 // BlockedChangesData is the plan's blocked changes as the plan comment lists
 // them, from the derivation the CLI plan lists too.
@@ -3637,6 +3829,8 @@ func BlockedChangesData(plan *apitypes.PlanResponse) []BlockedChangeData {
 			Steps:       bc.Steps,
 			Shards:      bc.Shards,
 			TotalShards: bc.TotalShards,
+			Statements:  bc.Statements,
+			Unrefused:   bc.Unrefused,
 		})
 	}
 	return out
@@ -3746,25 +3940,52 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 	sb.WriteString("\n" + footer + "\n\n")
 }
 
-// writeEngineReasonItem keeps one cause in the established one-line shape and
-// gives each additional independent cause its own nested Markdown bullet. A
-// cause is judged empty after sanitization, so a reason made only of
-// characters the sanitizer strips falls back to the bare table line instead of
-// a dangling colon.
-func writeEngineReasonItem(sb *strings.Builder, table, reason string) {
-	causes := make([]string, 0)
-	for _, cause := range engine.BlockedCauses(reason) {
-		if cause = presentation.InlineBlockedCause(cause); cause != "" {
-			causes = append(causes, cause)
+// writeBlockedChangeItem lists one blocked change under label. A table that
+// plans more than one statement names the ones refused: the label names a
+// lone one, and several refused for one reason are listed under it, one per
+// line. A line after them says how many of the table's statements are not
+// refused.
+func writeBlockedChangeItem(sb *strings.Builder, c BlockedChangeData, label string) {
+	if len(c.Statements) == 1 {
+		label = fmt.Sprintf("%s (`%s`)", label, inlineCodeStatement(c.Statements[0]))
+	}
+	writeEngineReasonItem(sb, label, c.Reason)
+	if len(c.Statements) > 1 {
+		for _, statement := range c.Statements {
+			fmt.Fprintf(sb, "  - `%s`\n", inlineCodeStatement(statement))
 		}
 	}
+	if c.Unrefused > 0 {
+		fmt.Fprintf(sb, "  - %s\n", presentation.BlockedChangeOthersUnrefused(inlineCode(c.Table), c.Unrefused))
+	}
+}
+
+// writeEngineReasonItem keeps one cause in the established one-line shape and
+// gives each additional independent cause its own nested Markdown bullet. A
+// cause the engine gave with steps lists them beneath it as a numbered list,
+// so the reader sees what blocks the change on one line and what to do first
+// on the next. A cause is judged empty after sanitization, so a reason made
+// only of characters the sanitizer strips falls back to the bare table line
+// instead of a dangling colon.
+func writeEngineReasonItem(sb *strings.Builder, table, reason string) {
+	causes := presentation.InlineBlockedCauses(reason)
 	if len(causes) == 0 {
 		fmt.Fprintf(sb, "- %s\n", table)
 		return
 	}
-	fmt.Fprintf(sb, "- %s: %s\n", table, escapeProse(causes[0]))
+	fmt.Fprintf(sb, "- %s: %s\n", table, escapeProse(causes[0].Headline))
+	writeEngineReasonSteps(sb, "  ", causes[0].Steps)
 	for _, cause := range causes[1:] {
-		fmt.Fprintf(sb, "  - %s\n", escapeProse(cause))
+		fmt.Fprintf(sb, "  - %s\n", escapeProse(cause.Headline))
+		writeEngineReasonSteps(sb, "    ", cause.Steps)
+	}
+}
+
+// writeEngineReasonSteps lists a cause's steps as a numbered list indented
+// under the bullet that names the cause.
+func writeEngineReasonSteps(sb *strings.Builder, indent string, steps []string) {
+	for i, step := range steps {
+		fmt.Fprintf(sb, "%s%d. %s\n", indent, i+1, escapeProse(step))
 	}
 }
 
@@ -4595,16 +4816,10 @@ func raisedByEveryLintedTarget(groups []DeploymentPlanGroup, raisers []string, l
 	return true
 }
 
-// enumLabelKeptLinter names the finding for an enum label the file dropped
-// that stays on the live type.
-const enumLabelKeptLinter = "enum_label_kept"
-
 // describesLiveSchema reports whether a finding is about what a target's live
-// schema holds rather than about a planned change. Every target's plan checks
-// for it, with work or without, so a target that did not raise it does not
-// hold what it names.
+// schema holds rather than about a planned change.
 func describesLiveSchema(f LintViolationData) bool {
-	return f.LinterName == enumLabelKeptLinter
+	return presentation.LintDescribesLiveSchema(f.LinterName)
 }
 
 func sameLintFinding(a, b LintViolationData) bool {
@@ -4757,10 +4972,17 @@ func withoutAgentHints(plans map[string]*PlanCommentData) map[string]*PlanCommen
 }
 
 // countEnvsWithChanges counts the environments whose plan carries a change.
+// envPlanShowsChanges reports whether an environment's plan renders as a
+// plan rather than as matching its files: it has work to run, or the engine
+// refuses a change in it, which the section names under Cannot apply.
+func envPlanShowsChanges(plan *PlanCommentData) bool {
+	return hasChanges(plan.Changes) || len(plan.BlockedChanges) > 0
+}
+
 func countEnvsWithChanges(data MultiEnvPlanCommentData) int {
 	envsWithChanges := 0
 	for _, env := range data.Environments {
-		if plan, ok := data.Plans[env]; ok && plan != nil && hasChanges(plan.Changes) {
+		if plan, ok := data.Plans[env]; ok && plan != nil && envPlanShowsChanges(plan) {
 			envsWithChanges++
 		}
 	}
@@ -4997,7 +5219,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	// summary (writePlanSummary) or no-changes message, because entries can
 	// resolve differently per environment. A primary target with nothing to
 	// run while other targets still have work summarizes their plans instead.
-	if totalChanges == 0 {
+	if totalChanges == 0 && len(plan.BlockedChanges) == 0 {
 		if targetPlans {
 			writeTableSizesSection(sb, summary)
 			writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
@@ -5023,7 +5245,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	// unsafe/lint warnings and summary below stay visible at a glance.
 	switch {
 	case targetPlans:
-	case totalChanges == 1:
+	case totalChanges <= 1:
 		writeKeyspaceChanges(sb, *plan, budget)
 	default:
 		writeCollapsibleKeyspaceChanges(sb, *plan, totalStatements, budget)
@@ -5034,7 +5256,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	// Blocked changes — statements the engine refuses; the apply will fail on
 	// them, so each environment's section discloses its own.
 	if len(plan.BlockedChanges) > 0 && !targetPlansDiscloseBlocked(*plan) {
-		writeBlockedChanges(sb, plan.BlockedChanges)
+		writeBlockedChanges(sb, plan.BlockedChanges, budget)
 	}
 
 	// Destructive changes to tables another pull request owns — resolved per

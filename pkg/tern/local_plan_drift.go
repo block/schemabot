@@ -406,6 +406,16 @@ func (c *LocalClient) driftMultisetFromPlanResult(result *engine.PlanResult, sha
 	}
 	ms := driftChangeMultiset{}
 	replanned := replannedChanges{targetShard: targetShard, byChange: map[driftChangeKey][]replannedChange{}}
+	// A schema file this deployment now refuses as written refuses the
+	// dispatch, whatever it carries, as a re-plan that fails does: the target
+	// no longer plans the reviewed files.
+	for _, sc := range result.Changes {
+		for _, tc := range sc.TableChanges {
+			if tc.RefusesFile() {
+				return nil, replannedChanges{}, engine.NewPermanentError("the re-plan against this deployment's live schema refuses a schema file (database %q, table %q): %s; %s", c.config.Database, tc.Table, tc.ModeReason, driftRecoveryHint)
+			}
+		}
+	}
 	for _, sc := range result.Changes {
 		shard := sc.ShardName()
 		if shardScoped {

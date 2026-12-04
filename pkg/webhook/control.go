@@ -316,6 +316,11 @@ func (h *Handler) answerControlExecuteError(repo string, pr int, installationID 
 		}
 		return true, wrapped
 	}
+	refusal, _ := api.AuthoredControlFailureMessage(err)
+	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment); ok {
+		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, message)
+		return false, nil
+	}
 	if api.IsTerminalControlError(err) {
 		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
 			controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))

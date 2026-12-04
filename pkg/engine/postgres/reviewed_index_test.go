@@ -123,3 +123,36 @@ func TestIndexReplacementForApplyReadsOnlyAnIndexDrop(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, "orders_email_key_new", got.Index)
 }
+
+// The rename that completes an index replacement carries the planner's record
+// of the index it renames, and every other step carries none. The apply reads
+// the record only on an ALTER INDEX ... RENAME TO, and it must name the index
+// and its definition.
+func TestIndexRenameRecordTravelsFromPlanToApply(t *testing.T) {
+	const renameSQL = "ALTER INDEX public.orders_email_key_new RENAME TO orders_email_key"
+	renames := &schemadiff.IndexRename{Index: "orders_email_key_new", Def: "CREATE UNIQUE INDEX orders_email_key_new ON public.orders USING btree (lower(email))"}
+
+	metadata, err := stepRenameMetadata(pgplan.Statement{SQL: renameSQL, Renames: renames}, renameSQL)
+	require.NoError(t, err)
+	require.Contains(t, metadata, indexRenameMetadataKey)
+	other, err := stepRenameMetadata(pgplan.Statement{SQL: "DROP INDEX public.orders_email_key", Renames: renames}, "DROP INDEX public.orders_email_key")
+	require.NoError(t, err)
+	assert.Nil(t, other, "only the rename step carries the record")
+
+	tc := engine.TableChange{Table: "orders", Metadata: metadata}
+	got, err := indexRenameForApply("app", tc, renameSQL)
+	require.NoError(t, err)
+	assert.Equal(t, renames, got)
+
+	none, err := indexRenameForApply("app", engine.TableChange{Table: "orders"}, renameSQL)
+	require.NoError(t, err)
+	assert.Nil(t, none, "a rename planned without a record runs the plain rename")
+
+	_, err = indexRenameForApply("app", tc, "DROP INDEX public.orders_email_key")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan records an index rename on a statement that renames no index; re-plan and apply again`)
+
+	_, err = indexRenameForApply("app", engine.TableChange{Table: "orders", Metadata: map[string]string{indexRenameMetadataKey: `{"Index":"orders_email_key_new"}`}}, renameSQL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan's record of the index this statement renames is unreadable; re-plan and apply again`)
+}

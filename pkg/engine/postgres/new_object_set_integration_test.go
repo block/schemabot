@@ -33,7 +33,7 @@ CREATE INDEX orders_status_idx ON orders (status);`,
 // fresh, empty database.
 func planNewObjectSet(t *testing.T, database string) (string, *sql.DB, *Engine, *engine.PlanResult) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	eng := New()
 	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{
 		Database:    database,
@@ -157,7 +157,7 @@ func TestEngineApplyNewObjectSetRefusedWhenATableAppears(t *testing.T) {
 // seeded with the given SQL.
 func planSetAgainst(t *testing.T, database, seed string, files map[string]string) (string, *sql.DB, *Engine, *engine.PlanResult, error) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	if seed != "" {
 		_, err := db.ExecContext(t.Context(), seed)
 		require.NoError(t, err)

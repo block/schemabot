@@ -15,9 +15,9 @@ to see what is changing across your fleet.
 | Build an integration | [Use structured output](#use-the-cli-from-scripts-and-agents) |
 | Converge SchemaBot's own storage schema | [Storage schema guide](storage-schema.md) |
 
-The examples use a MySQL database named `shop` in `staging`.
-Substitute a database and environment from your server's inventory. The local
-quick start uses `testapp`; it does not create the `shop` database shown here.
+The examples use a MySQL database named `shop`, the database the
+[sample](init.md) creates, in `staging`. Substitute a database and environment
+from your server's inventory.
 
 ## Initialize your database
 
@@ -66,7 +66,7 @@ A runtime that exited with an error reports that error and the generation it end
 
 ```console
 $ schemabot local status
-{"id":"local","generation":"7f3c2a","binary":"","config":"","version":"","pid":0,"state":"stopped","failure":"parse config file: field validate_max_duration not found"}
+{"id":"local","generation":"7f3c2a","binary":"","config":"","version":"","pid":0,"state":"stopped","failure":"parse config: field validate_max_duration not found"}
 ```
 
 An explicit runtime name overrides the profile, including a remote profile:
@@ -500,7 +500,7 @@ Do you want to apply these changes? Only 'yes' will be accepted: yes
 The animation shows the progress after confirmation. `-y` skips the prompt;
 it does not grant permissions or bypass safety checks. Without a terminal, as
 under an agent, in CI, or with output sent to a file, `apply`, `rollback`,
-`start`, and `release` follow progress as log lines, the same as `-o log`.
+`start`, `release`, and `progress` follow progress as log lines, the same as `-o log`.
 That changes only how progress is shown. A PlanetScale apply or rollback
 still holds its deploy request for review, and the log names the `start`
 command that deploys it. To deploy without review, choose `-o log` or
@@ -645,7 +645,11 @@ attention refuses the apply first. So after you fix a target that needed
 attention and plan again, the plan can still list a target the apply refuses.
 
 A database lock can also block a new apply. Inspect the owner and ongoing
-work before releasing it. `apply` and `rollback` release a lock they took
+work before releasing it. `apply` and `rollback` send the lock they hold with
+the schema change. If that lock was released, or released and taken again,
+before the server records the apply, the server refuses it and queues nothing,
+rather than running it with no lock; run the command again, and it takes the
+lock again. `apply` and `rollback` release a lock they took
 themselves when the schema change was never submitted: the server refused it,
 or you pressed Ctrl-C before it was sent. A server error or a lost connection
 leaves it unknown whether the apply started, so the lock stays held. A lock
@@ -941,7 +945,8 @@ watches it end. That includes a rollout that ended `failed` while the cancel
 was still pending to end its other parts. A new apply is refused until then. When the engine declines
 the cancel, for example a PostgreSQL step that commits or fails on its own, it
 prints `Cancel did not take effect` with the engine's reason: the change keeps
-running and finishes on its own. When another part of a rollout had already
+running and finishes on its own, and the command exits 1. It also exits 1 when
+the confirmation is not answered `yes`, since nothing is cancelled. When another part of a rollout had already
 failed, the cancel ends the parts still running and the apply ends `failed`; it
 prints `Cancel took effect` and the `progress` command that shows what failed.
 The counts are tables, not steps.
@@ -1629,6 +1634,14 @@ A rollout of several targets offers the same keys: `s` stops every target still 
 
 ## Use the CLI from scripts and agents
 
+`schemabot version` prints the build, the same line as `--version`, without a
+server or credentials:
+
+```console
+$ schemabot version
+v0.1.91 (commit: 8b7a085f12fcf56cc7a288a316e95f29a916fa92)
+```
+
 Prefer structured output when another program consumes the result:
 
 | Commands | JSON option |
@@ -1722,7 +1735,7 @@ without `--json`, and reports the state the apply ended in as `end_state`:
 | `cancelled` | The apply ended cancelled |
 | `took_effect` | The cancel ended every part still running, and the apply ended `failed` because another part had already failed |
 | `overtaken` | The apply ended on its own before the cancel acted |
-| `declined` | The schema change declined the cancel and keeps running; `reason` says why |
+| `declined` | The schema change declined the cancel and keeps running; `reason` says why. The command exits 1 |
 | `requested` | The cancel is recorded and had not acted when the wait ran out. `end_state` is set when the apply already ended `failed` and the cancel has yet to end the parts still running |
 
 `unlock --json` names the database and type rather than an apply. Its

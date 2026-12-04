@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/block/mysql"
@@ -46,10 +47,26 @@ var (
 	grpcClient tern.Client
 
 	cleanupFuncs []func()
+
+	// builtBinaries holds the binaries buildBinary has built, keyed by name
+	// and package, in a directory that lives as long as the test binary.
+	builtBinaries struct {
+		mu    sync.Mutex
+		dir   string
+		paths map[string]string
+	}
 )
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
+
+	binDir, err := os.MkdirTemp("", "schemabot-integration-bin-")
+	if err != nil {
+		log.Fatalf("Failed to create binary directory: %v", err)
+	}
+	builtBinaries.dir = binDir
+	builtBinaries.paths = map[string]string{}
+	cleanupFuncs = append(cleanupFuncs, func() { _ = os.RemoveAll(binDir) })
 
 	// Start MySQL container for target databases (where Spirit applies schema changes)
 	targetContainer, err := startMySQLContainer(ctx, "target-e2e-mysql", "target_test", nil)
