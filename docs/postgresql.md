@@ -922,7 +922,7 @@ they would break the table. The plan comment names the fix:
 | Drops the index, key, or column the table's replica identity uses | Point `REPLICA IDENTITY` at another index outside SchemaBot. |
 | Drops with `CASCADE` | Drop each dependent object as its own change, and remove `CASCADE`. |
 | Retypes or drops a column that a view reads | Drop or redefine the view outside SchemaBot, then plan again. |
-| Drops a column that a policy or trigger reads | Change those objects so they no longer read the column, then plan the drop again: a policy in the schema file that declares it, which for a policy reading the column through a subquery is its own table's file; a policy its table's row security file leaves out in that file, which drops it otherwise; and a policy no schema file manages, or a trigger, outside SchemaBot. |
+| Drops a column that a policy or trigger reads | Change those objects so they no longer read the column, then plan the drop again: a policy in the schema file that declares it, which for a policy reading the column through a subquery is its own table's file; and a policy no schema file manages, or a trigger, outside SchemaBot. A policy its table's row security file leaves out is one that file asks to drop, even when the file is itself refused: move that drop to a pull request of its own that keeps the column, apply it, then plan the column's drop again. |
 | Retypes a column that a policy or trigger reads | A retype that rewrites nothing: outside SchemaBot, drop the objects, retype the column, and recreate them in one transaction. In the same transaction, set each recreated trigger back to the firing mode it had (disabled, replica or always) with `ALTER TABLE`, since a recreated trigger fires in the default mode. A retype that rewrites the table: add a column of the new type, have the application write to both and backfill it, change the objects to read it (a policy in its table's schema file, and a policy no schema file manages or a trigger outside SchemaBot) and switch reads to it, then drop the old column once nothing uses it. Never drop a policy in one change and recreate it in a later one: in between, the table runs without it, and with no other permissive policy every row is denied. |
 | Retypes or drops a column that a rule on the table reads | Outside SchemaBot, drop the rule, change the column, and recreate the rule in one transaction, then set it back to the firing mode it had with `ALTER TABLE`. For a drop, recreate the rule without the column. |
 | Retypes a column that a generated column reads | Outside SchemaBot, drop the generated column, retype the column, and add the generated column back in one transaction. If a policy or trigger reads the column too, drop and recreate it in the same transaction. The transaction blocks reads and writes until it commits. Adding a stored generated column back rewrites the table, which SchemaBot does not run, so dropping it in a change of its own loses it; adding a virtual one back changes only the catalog. |
@@ -1540,9 +1540,10 @@ SchemaBot does not manage RLS yet on some tables: one that another table's
 foreign key references, one whose own foreign key references its columns
 through a standalone unique index, an unlogged table, and a few other
 shapes. A table with RLS can declare its own foreign keys to other tables in
-its file. The plan is refused with each such table and its
-reason named, every such table in the schema at once, and the keys when a
-foreign key on an existing table is the reason. To plan the table's
+its file. The plan lists each such table under Cannot apply with its file
+and reason, every such table in the schema at once, and the keys when a
+foreign key on an existing table is the reason. The other files plan as
+usual, and the PR can't merge until the table is fixed. To plan the table's
 other changes, remove the RLS statements from its file. If the table already
 has RLS, make the file's RLS statements match its current settings and
 policies instead, since a file that stops declaring RLS SchemaBot applied is
@@ -1578,7 +1579,7 @@ add the table with the policy in a later pull request.
 change the table's columns and indexes. When the file's RLS matches the live
 table, the plan runs those changes as ordinary in-place DDL that leaves the
 policies as they are. A file that changes the policies and the table together
-is refused: change one, apply it, then change the other.
+is listed under Cannot apply: change one, apply it, then change the other.
 
 **Files without RLS clauses.** A file that declares only the table and its
 indexes still works on a table with live RLS. It manages columns and indexes
@@ -1587,8 +1588,8 @@ RLS or drop policies, so a no-change plan for that file says nothing about its
 policies.
 
 **Removing RLS clauses SchemaBot applied.** If a file no longer has RLS
-clauses that it had when SchemaBot last applied it, the plan is refused while
-the table still has RLS. A revert of the change that added them hits this. The
+clauses that it had when SchemaBot last applied it, the plan lists the table
+under Cannot apply while the table still has RLS. A revert of the change that added them hits this. The
 refusal names the table, its live settings and policies, and the two fixes:
 
 - To remove the RLS, write `ALTER TABLE <table> DISABLE ROW LEVEL SECURITY;`

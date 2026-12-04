@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/executor"
@@ -123,6 +124,15 @@ func plannerRefusal(namespace, filename string, err error) error {
 		problems := []engine.PlanProblem{unsupportedChangeProblem(namespace+"/"+filename, unsupported)}
 		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
 	}
+	if message, ok := rowSecurityFileMessage(err); ok {
+		// A file's row security that cannot be planned as written is fixed
+		// in that file, and it does not change how another file plans, so it
+		// is listed as a problem of that file and the other files plan.
+		slog.Info("PostgreSQL plan refused: a schema file's row security cannot be planned as written",
+			"namespace", namespace, "file", filename, "error", wrapped)
+		problems := []engine.PlanProblem{{File: namespace + "/" + filename, Message: message}}
+		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
+	}
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrDisallowedStatement),
@@ -142,14 +152,36 @@ func plannerRefusal(namespace, filename string, err error) error {
 		errors.Is(err, errForeignKeyIntoMissingSchema),
 		errors.Is(err, schemadiff.ErrDesiredStatementRejected),
 		errors.Is(err, schemadiff.ErrNonExtensionObject),
-		errors.Is(err, executor.ErrPolicyRecursion),
-		errors.As(err, new(*removedRowSecurityError)):
+		errors.Is(err, executor.ErrPolicyRecursion):
 		return &engine.PlanRefusedError{Err: wrapped}
 	}
 	if refusal := planningPrivilegeRefusal(namespace, filename, wrapped); refusal != nil {
 		return &engine.PlanRefusedError{Err: refusal}
 	}
 	return wrapped
+}
+
+// rowSecurityFileMessage is the text of a refusal of a file's row security
+// as written: a table shape the row security path cannot manage, a file that
+// changes the row security and the table together, or a file that stops
+// declaring row security SchemaBot applied. Each names the table and what to
+// change in its own words. It follows the file's name mid-sentence, so it
+// keeps its lower case and only gains a period.
+func rowSecurityFileMessage(err error) (string, bool) {
+	var message string
+	if shape, ok := errors.AsType[*rowSecurityShapeError](err); ok {
+		message = shape.Error()
+	} else if mixed, ok := errors.AsType[*mixedRowSecurityChangeError](err); ok {
+		message = mixed.Error()
+	} else if removed, ok := errors.AsType[*removedRowSecurityError](err); ok {
+		message = removed.Error()
+	} else {
+		return "", false
+	}
+	if !strings.HasSuffix(message, ".") {
+		message += "."
+	}
+	return message, true
 }
 
 // planningPrivilegeError is a schema file the planning role cannot plan for

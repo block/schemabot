@@ -2361,7 +2361,7 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"eu_only" ON "public"."accounts"`}},
 			want: []string{
-				`statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."accounts" reads; first change the policy in its table's schema file so it no longer reads the column, then plan again`,
+				`statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."accounts" reads; its table's schema file also asks to drop the policy by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 			},
 		},
 		{
@@ -2369,7 +2369,7 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"eu_only" ON "public"."accounts"`, `"tenant_only" ON "public"."orders"`}},
 			want: []string{
-				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."accounts", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it, the policy "eu_only" ON "public"."accounts" in its table's schema file, and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column, then plan again`,
+				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."accounts", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column; its table's schema file also asks to drop the policy "eu_only" ON "public"."accounts" by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 			},
 		},
 		{

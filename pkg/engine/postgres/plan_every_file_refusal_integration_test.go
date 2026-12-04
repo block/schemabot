@@ -82,6 +82,20 @@ func blockedReasons(t *testing.T, plan *engine.PlanResult) map[string]string {
 	return blocked
 }
 
+// plannedStatements is the DDL of every change in the plan that is not
+// blocked, every namespace together, in plan order.
+func plannedStatements(plan *engine.PlanResult) []string {
+	var planned []string
+	for _, change := range plan.Changes {
+		for _, tc := range change.TableChanges {
+			if tc.ExecutionMode != engine.ExecutionModeBlocked {
+				planned = append(planned, tc.DDL)
+			}
+		}
+	}
+	return planned
+}
+
 // Two enum type files and a table file each ask for something the planner
 // refuses as written: each type file declares its labels in a new order,
 // which PostgreSQL cannot do, and the table widens a serial key to bigserial. A
