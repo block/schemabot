@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -346,8 +348,8 @@ func TestDurableIssueCommentDriverFailsUnparseableTenantTerminally(t *testing.T)
 }
 
 // Replayed or hand-crafted rows that the request path would never enqueue —
-// a bot comment, or a comment carrying a command without a durable driver —
-// complete as no-ops instead of running work fail-open.
+// a bot comment, a comment on an issue, or a command the gate rejects as
+// malformed — complete as no-ops instead of running work fail-open.
 func TestDurableIssueCommentDriverCompletesNonDispatchableRows(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -366,10 +368,6 @@ func TestDurableIssueCommentDriverCompletesNonDispatchableRows(t *testing.T) {
 		{
 			name:    "not a PR comment",
 			payload: []byte(`{"action": "created", "issue": {"number": 7}, "comment": {"id": 42, "body": "schemabot apply -e production", "user": {"login": "testuser", "type": "User"}}, "repository": {"full_name": "octocat/hello-world"}}`),
-		},
-		{
-			name:    "command without a durable driver",
-			payload: durableIssueCommentPayload("schemabot stop -e production"),
 		},
 		{
 			name:    "apply missing environment flag",
@@ -402,6 +400,109 @@ func TestDurableIssueCommentDriverCompletesNonDispatchableRows(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+// During a rolling deploy a newer release can queue a PR comment command this
+// release does not drive: a command it has no core for, a verb it does not
+// know, or a flag it does not parse. This release leaves the row for a pod that
+// drives it instead of completing it unrun (AV-6). Within the uncharged window
+// of receipt it is put back about a minute later without spending an attempt.
+// Past that window, or with no receipt time, each claim spends an attempt, so a
+// row no running release drives still ends; the final one ends it without a
+// PR comment, because this release cannot name the command, and logs the
+// delivery for an operator to redeliver.
+func TestDurableIssueCommentDriverLeavesCommandsItDoesNotDriveForANewerRelease(t *testing.T) {
+	comments := []struct {
+		name    string
+		comment string
+	}{
+		{name: "known command without a durable core", comment: "schemabot stop -e production"},
+		{name: "unknown command", comment: "schemabot frobnicate -e staging"},
+		{name: "unknown flag", comment: "schemabot apply -e staging --new-flag"},
+	}
+	const terminalMessage = "durable issue_comment delivery ended because no running release drove its command before its attempts ran out; the PR got no answer, so redeliver it from GitHub once a release that drives the command is running"
+	claims := []struct {
+		name         string
+		receivedAgo  time.Duration
+		zeroReceived bool
+		priorClaims  int
+		wantOutcome  string
+	}{
+		{name: "inside the uncharged window", priorClaims: 2, wantOutcome: "command_not_driven_deferred"},
+		{name: "past the uncharged window", receivedAgo: unchargedRefusalWindow + time.Minute, priorClaims: 2, wantOutcome: "retrying"},
+		{name: "without a receipt time", zeroReceived: true, priorClaims: 2, wantOutcome: "retrying"},
+		{name: "final attempt past the uncharged window", receivedAgo: unchargedRefusalWindow + time.Minute, priorClaims: maxDurableWebhookAttempts - 1, wantOutcome: "failed"},
+	}
+	for _, c := range comments {
+		for _, claim := range claims {
+			t.Run(c.name+"/"+claim.name, func(t *testing.T) {
+				reader := newDispatchMetricsReader(t)
+				event := durableIssueCommentEvent(c.comment)
+				event.ReceivedAt = time.Now().Add(-claim.receivedAgo)
+				if claim.zeroReceived {
+					event.ReceivedAt = time.Time{}
+				}
+				event.Attempts = claim.priorClaims
+				store := newScriptedWebhookEventStore(event)
+				factory := &fakeClientFactory{forInstallationStarted: make(chan struct{})}
+				h := newDurableDriverHandler(t, store, nil, factory)
+				var logs bytes.Buffer
+				h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+				h.durableWebhookRetryJitterOverride = func(time.Duration) time.Duration { return 0 }
+
+				before := time.Now()
+				require.True(t, h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+
+				require.Empty(t, store.completed, "a command this release does not drive must not be completed unrun")
+				require.Empty(t, store.failedPermanent)
+				switch claim.wantOutcome {
+				case "command_not_driven_deferred":
+					require.Empty(t, store.failed, "the deferral must not spend an attempt")
+					require.Len(t, store.failedUncharged, 1)
+					failure := <-store.failedUncharged
+					require.NotNil(t, failure.retryAfter)
+					assert.WithinRange(t, *failure.retryAfter, before.Add(time.Minute), time.Now().Add(time.Minute))
+					assert.Contains(t, failure.errMsg, errDurableCommandNotDriven.Error())
+				case "retrying":
+					require.Empty(t, store.failedUncharged, "past the uncharged window the claim spends an attempt")
+					require.Len(t, store.failed, 1)
+					failure := <-store.failed
+					require.NotNil(t, failure.retryAfter, "an attempt remains, so the row is retried")
+				case "failed":
+					require.Empty(t, store.failedUncharged)
+					require.Len(t, store.failed, 1)
+					failure := <-store.failed
+					require.Nil(t, failure.retryAfter, "the last attempt ends the row")
+				}
+
+				durationPoints := collectDispatchHistogramPoints(t, reader, "schemabot.webhook.dispatch_duration_seconds")
+				require.Len(t, durationPoints, 1)
+				assertStringAttr(t, durationPoints[0].Attributes, "outcome", claim.wantOutcome)
+
+				var terminalLines int
+				for line := range strings.Lines(logs.String()) {
+					var entry map[string]any
+					require.NoError(t, json.Unmarshal([]byte(line), &entry))
+					if entry["msg"] != terminalMessage {
+						continue
+					}
+					terminalLines++
+					assert.Equal(t, "ERROR", entry["level"])
+					assert.Equal(t, event.DeliveryID, entry["delivery_id"])
+				}
+				wantTerminalLines := 0
+				if claim.wantOutcome == "failed" {
+					wantTerminalLines = 1
+				}
+				assert.Equal(t, wantTerminalLines, terminalLines, "logs: %s", logs.String())
+				select {
+				case <-factory.forInstallationStarted:
+					require.FailNow(t, "a command this release does not drive must not create a GitHub client")
+				default:
+				}
+			})
+		}
 	}
 }
 

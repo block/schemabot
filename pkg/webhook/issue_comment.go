@@ -1143,17 +1143,24 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	result.RequestedAt = payload.Comment.CreatedAt
 	result.DeliveryID = event.DeliveryID
 	result.SuppressRetryComments = true
-	// The two drop paths below can swallow a command the user already saw
-	// acknowledged: a config or command-spec change between enqueue and drive
-	// reclassifies a legitimately enqueued row, and the user is left waiting on
-	// the acknowledgment reaction. Warn plus a distinct completion status keeps
-	// the swallow operator-visible so the delivery can be found and redelivered.
+	// The request path queues only a command it has a core for, so a row whose
+	// comment this binary has no core for was most likely queued by a newer
+	// release during a rolling deploy: a new command, a new flag, or a command
+	// that moved to the inbox. It is left for a pod that drives it rather than
+	// completed unrun (AV-6). The driver reschedules it without spending an
+	// attempt for a bounded window and charges attempts after that, so a row
+	// no running release drives still ends.
 	if !durableIssueCommentCommandReady(result) {
-		h.logger.Warn("durable issue_comment delivery completed without dispatch because its comment is not a durably dispatched command",
-			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "command", result.Action)
-		metrics.RecordWebhookEvent(ctx, h.metricAppForRepo(repo), "issue_comment", payload.Action, repo, "durable_command_not_ready")
-		return false, nil
+		h.logger.Info("durable issue_comment delivery left for a newer release because this release does not drive its comment as a command",
+			"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "command", result.Action,
+			"attempts", event.Attempts, "received_at", event.ReceivedAt)
+		return true, fmt.Errorf("durable issue_comment delivery %s: %w", event.DeliveryID, errDurableCommandNotDriven)
 	}
+	// The drop paths below can swallow a command the user already saw
+	// acknowledged: a config change between enqueue and drive reclassifies a
+	// legitimately enqueued row, and the user is left waiting on the
+	// acknowledgment reaction. Warn plus a distinct completion status keeps the
+	// swallow operator-visible so the delivery can be found and redelivered.
 	if reason := h.issueCommentGateBlock(repo, result, parser, payload.Comment.Body); reason != issueCommentGatePass {
 		if reason == issueCommentGateInvalidTenant ||
 			reason == issueCommentGateInvalidEnvironment || reason == issueCommentGateMissingEnvironment {
@@ -1283,6 +1290,12 @@ var durableIssueCommentCores = map[string]func(ctx context.Context, h *Handler, 
 		return h.skipRevertCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
 	},
 }
+
+// errDurableCommandNotDriven marks a queued PR comment whose command this
+// release has no core for. The driver reschedules such a delivery without
+// spending an attempt while it is within unchargedRefusalWindow of receipt, so a
+// pod on a newer release can claim it (AV-6).
+var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command; leaving it for a release that does")
 
 // durableIssueCommentCommandReady reports whether the driver implements the
 // re-parsed command. Routing and usage validity are evaluated by the shared

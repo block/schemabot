@@ -55,7 +55,10 @@ const (
 	// reset and keeps its retry budget. After it, the delivery still waits for
 	// the reset but each refusal spends an attempt, so a delivery that is
 	// refused at every reset goes terminal once its attempts run out instead
-	// of being rescheduled forever.
+	// of being rescheduled forever. A PR comment command this release does not
+	// drive is rescheduled without spending an attempt for the same window,
+	// so a rolling deploy has time to bring up a pod that drives it, and a
+	// release that never arrives still ends the delivery.
 	unchargedRefusalWindow = 3 * time.Hour
 
 	// primaryRateLimitRetryJitter is the most a delivery that waited out a
@@ -498,6 +501,13 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			retryAt = h.primaryRateLimitRetryAt(rateLimitResetAt, now, resetWaitedOut)
 			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
 			outcome = "rate_limit_deferred"
+		case commandNotDrivenIsDeferred(retry, processErr, event, now):
+			// A newer release queued a command this one does not drive. The
+			// delivery goes back to the inbox for a pod that drives it, and
+			// the wait costs no attempt, so that pod gets the full budget.
+			retryAt = now.Add(durableWebhookRetryWait(1, jitter))
+			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
+			outcome = "command_not_driven_deferred"
 		case event.Attempts < maxDurableWebhookAttempts:
 			// event.Attempts already counts this claim, so the first failure
 			// waits the base delay and each later one waits twice as long,
@@ -593,10 +603,10 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		if resetWaitedOut {
 			h.logPrimaryRateLimitClockSkew(driverID, event, rateLimitResetAt, now, retryAt, outcome)
 		}
-		// An uncharged refusal gave back the attempt its claim consumed, so
+		// An uncharged deferral gave back the attempt its claim consumed, so
 		// log the count the row now holds, as logQuotaReserveRetry does.
 		attempts := event.Attempts
-		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" {
+		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" || outcome == "command_not_driven_deferred" {
 			attempts--
 		}
 		recordedAttrs := []any{
@@ -796,6 +806,14 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 		h.logger.Debug("durable webhook driver skipped the terminal command comment because the exhausted delivery is not a command",
 			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
 			"repo", event.Repository, "pr", event.PullRequest)
+		return
+	}
+	if errors.Is(processErr, errDurableCommandNotDriven) {
+		// This release cannot name a command it does not know, so it posts
+		// no answer the commenter could mistake for the command's result.
+		h.logger.Error("durable issue_comment delivery ended because no running release drove its command before its attempts ran out; the PR got no answer, so redeliver it from GitHub once a release that drives the command is running",
+			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
+			"repo", event.Repository, "pr", event.PullRequest, "received_at", event.ReceivedAt)
 		return
 	}
 	result, repo, pr, installationID, requestedBy, err := durableIssueCommentCommand(event)
@@ -1214,6 +1232,16 @@ func refusalIsUncharged(event *storage.WebhookEvent, now time.Time) bool {
 		return false
 	}
 	return now.Sub(event.ReceivedAt) < unchargedRefusalWindow
+}
+
+// commandNotDrivenIsDeferred reports whether a delivery whose PR comment
+// command this release does not drive goes back to the inbox without spending
+// an attempt: it does while the delivery is within unchargedRefusalWindow of
+// being received, the same bound refusalIsUncharged applies to a refusal.
+// After the window the failure is charged like any other, so a command no
+// running release drives still exhausts its attempts and ends.
+func commandNotDrivenIsDeferred(retry bool, processErr error, event *storage.WebhookEvent, now time.Time) bool {
+	return retry && errors.Is(processErr, errDurableCommandNotDriven) && refusalIsUncharged(event, now)
 }
 
 // quotaReserveRefusalIsRetried reports whether a quota reserve refusal of this
