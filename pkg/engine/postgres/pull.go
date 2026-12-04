@@ -158,15 +158,16 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 const incompleteBaselineListed = 10
 
 // incompleteBaselineError answers a pull that would leave tables out of the
-// baseline it returns. When every left-out table is one a schema file cannot
-// describe, every retry meets the same tables, so it is a refusal: it names
-// each table with its reason and the request field that returns the rest. Any
-// other error is the engine's own failure and stays one.
+// baseline it returns. When every left-out table has a shape a schema file
+// cannot describe, every retry meets the same tables, so it is a refusal: it
+// names each table with its reason and the request field that returns the
+// rest. A renderer or parser failure, or any other error, is the engine's own
+// failure and stays one.
 func incompleteBaselineError(err error, refusals []error) error {
 	tables := make([]string, 0, len(refusals))
 	for _, refused := range refusals {
 		var refusal *tableRefusal
-		if !errors.As(refused, &refusal) {
+		if !errors.As(refused, &refusal) || !refusal.describesShape() {
 			return err
 		}
 		tables = append(tables, fmt.Sprintf("%s.%s (%s)", refusal.namespace, refusal.table, refusal.reason))
@@ -335,6 +336,22 @@ func (r *tableRefusal) Error() string {
 }
 
 func (r *tableRefusal) Unwrap() error { return r.cause }
+
+// errInheritedTable is the cause of a refusal of a table that inherits from a
+// parent, which the pull refuses on its own before rendering.
+var errInheritedTable = errors.New("table inheritance")
+
+// describesShape reports whether the refusal is one of the table shapes a
+// schema file cannot describe, which every retry meets the same way. Any other
+// refusal wraps a renderer or parser failure, which is the engine's own fault
+// and is not answered as a refusal.
+func (r *tableRefusal) describesShape() bool {
+	if errors.Is(r.cause, errInheritedTable) || errors.Is(r.cause, errUnwrittenReferencingTable) {
+		return true
+	}
+	_, verdict := schemadiff.RenderRefusal(r.cause)
+	return verdict
+}
 
 // skippedTables turns a namespace's refusals into the tables a skipping pull
 // reports, in name order. Every refusal a render records is a tableRefusal,
@@ -568,7 +585,7 @@ func pullNamespaces(ctx context.Context, pool *pgxpool.Pool, requested string) (
 			return nil, fmt.Errorf("check PostgreSQL schema %q exists: %w", requested, err)
 		}
 		if !exists {
-			return nil, unpullableNamespaceError(ctx, pool, fmt.Errorf("schema %q does not exist", requested))
+			return nil, missingNamespaceRefusal(ctx, pool, requested)
 		}
 		return []string{requested}, nil
 	}
@@ -597,20 +614,23 @@ func pullNamespaces(ctx context.Context, pool *pgxpool.Pool, requested string) (
 // namespace names before it counts the rest.
 const unpullableNamespaceListed = 10
 
-// unpullableNamespaceError refuses a requested namespace that does not exist
+// missingNamespaceRefusal refuses a requested namespace that does not exist
 // and names the schemas the pull can read, so the caller picks one rather than
-// retrying a name that is refused every time.
-func unpullableNamespaceError(ctx context.Context, pool *pgxpool.Pool, cause error) error {
+// retrying a name that is refused every time. The refusal carries a
+// MissingNamespaceError, so a caller that maps namespaces can reword it.
+func missingNamespaceRefusal(ctx context.Context, pool *pgxpool.Pool, requested string) error {
+	missing := &engine.MissingNamespaceError{Namespace: requested}
 	available, err := pullNamespaces(ctx, pool, "")
 	if err != nil {
 		slog.Warn("PostgreSQL pull could not list the schemas it can pull; the refusal of the requested namespace will not name them",
-			"refusal", cause, "error", err)
-		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
-			"%s. Pull again without a namespace to get every schema", cause)}
+			"namespace", requested, "error", err)
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(missing,
+			"schema %q does not exist. Pull again without a namespace to get every schema", requested)}
 	}
+	missing.Available = available
 	if len(available) == 0 {
-		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
-			"%s, and the database has no schema SchemaBot can pull", cause)}
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(missing,
+			"schema %q does not exist, and the database has no schema SchemaBot can pull", requested)}
 	}
 	listed := available
 	more := ""
@@ -618,8 +638,8 @@ func unpullableNamespaceError(ctx context.Context, pool *pgxpool.Pool, cause err
 		listed = available[:unpullableNamespaceListed]
 		more = fmt.Sprintf(", and %d more", len(available)-unpullableNamespaceListed)
 	}
-	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
-		"%s. Pull one of %s%s, or pull without a namespace to get every schema", cause, strings.Join(listed, ", "), more)}
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(missing,
+		"schema %q does not exist. Pull one of %s%s, or pull without a namespace to get every schema", requested, strings.Join(listed, ", "), more)}
 }
 
 // inheritsFromAParent reports whether the table is a child of classic table
@@ -640,6 +660,7 @@ func inheritanceRefusal(namespace, table string) *tableRefusal {
 		namespace: namespace, table: table,
 		detail: "carries objects the declarative format does not represent: table inheritance",
 		reason: "schema files cannot describe its table inheritance",
+		cause:  errInheritedTable,
 	}
 }
 

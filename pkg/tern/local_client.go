@@ -977,6 +977,9 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 	}
 	resp, err := puller.PullSchema(ctx, engineReq)
 	if err != nil {
+		if missing, ok := errors.AsType[*engine.MissingNamespaceError](err); ok && engineReq != req {
+			return nil, c.missingMappedNamespaceRefusal(canonical, missing, err)
+		}
 		return nil, fmt.Errorf("engine pull schema for database %s type %s: %w", c.config.Database, c.config.Type, err)
 	}
 	if resp == nil {
@@ -991,6 +994,21 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 		resp.Namespaces = map[string]*ternv1.PulledNamespace{canonical: pulled}
 	}
 	return resp, nil
+}
+
+// missingMappedNamespaceRefusal rewords the engine's refusal of a schema that
+// does not exist for a target that maps namespaces through schema overrides.
+// The engine names the physical schemas it can read, but this target accepts
+// only the namespaces its overrides map, and pulling without a namespace picks
+// the same mapping again, so neither of the engine's suggestions resolves the
+// request. The fix is to create the mapped schema or correct the override.
+func (c *LocalClient) missingMappedNamespaceRefusal(namespace string, missing *engine.MissingNamespaceError, cause error) error {
+	c.logger.Warn("PostgreSQL pull refused: the schema a schema override maps to does not exist on the target",
+		"database", c.config.Database, "namespace", namespace, "physical_schema", missing.Namespace, "error", cause)
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+		"namespace %q maps to schema %q through the target's schema overrides, and that schema does not exist on the target. "+
+			"Create schema %q on the target, or correct the schema override for %q in the server config",
+		namespace, missing.Namespace, missing.Namespace, namespace)}
 }
 
 func (c *LocalClient) pullAllNamespaces(ctx context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {

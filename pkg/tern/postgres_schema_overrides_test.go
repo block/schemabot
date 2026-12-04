@@ -2,6 +2,7 @@ package tern
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 
@@ -22,6 +23,7 @@ type namespaceCaptureEngine struct {
 	planResult     *engine.PlanResult
 	progressResult *engine.ProgressResult
 	pullRequest    *ternv1.PullSchemaRequest
+	pullErr        error
 }
 
 func (e *namespaceCaptureEngine) Name() string { return "postgres" }
@@ -45,6 +47,9 @@ func (e *namespaceCaptureEngine) Progress(context.Context, *engine.ProgressReque
 
 func (e *namespaceCaptureEngine) PullSchema(_ context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
 	e.pullRequest = req
+	if e.pullErr != nil {
+		return nil, e.pullErr
+	}
 	return &ternv1.PullSchemaResponse{
 		Namespaces: map[string]*ternv1.PulledNamespace{req.GetNamespace(): {Tables: map[string]string{"users.sql": "CREATE TABLE users (id bigint);"}}},
 	}, nil
@@ -113,6 +118,30 @@ func TestPostgresPullRemapsRequestedAndDiscoveredNamespace(t *testing.T) {
 
 // The namespaces of the whole import reach the engine by their physical
 // names too, so the engine's managed set holds the schemas it reads.
+// A pull whose namespace maps through a schema override to a schema that does
+// not exist on the target is refused with the fix that applies to the
+// override: create the mapped schema or correct the override. The engine's own
+// suggestions name physical schemas and a namespace-less pull, and neither
+// resolves a request this target can only route through its overrides.
+func TestPostgresPullRefusesAMissingMappedSchemaWithTheOverrideFix(t *testing.T) {
+	for _, namespace := range []string{"svc", ""} {
+		t.Run("namespace="+namespace, func(t *testing.T) {
+			fake := &namespaceCaptureEngine{pullErr: &engine.PlanRefusedError{Err: engine.OperatorErrorf(
+				&engine.MissingNamespaceError{Namespace: "svc-database-qa", Available: []string{"public"}},
+				`schema "svc-database-qa" does not exist. Pull one of public, or pull without a namespace to get every schema`)}}
+			client := postgresOverrideClient(fake)
+
+			response, err := client.pullSchemaFromEngine(t.Context(), &ternv1.PullSchemaRequest{Namespace: namespace})
+			assert.Nil(t, response)
+			refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
+			require.True(t, ok, "the pull is refused, not failed: %v", err)
+			text, _ := refusal.AuthoredText()
+			assert.Equal(t, `namespace "svc" maps to schema "svc-database-qa" through the target's schema overrides, and that schema does not exist on the target. `+
+				`Create schema "svc-database-qa" on the target, or correct the schema override for "svc" in the server config`, text)
+		})
+	}
+}
+
 func TestPostgresPullRemapsImportNamespaces(t *testing.T) {
 	fake := &namespaceCaptureEngine{}
 	client := postgresOverrideClient(fake)
