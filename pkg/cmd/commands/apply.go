@@ -1108,11 +1108,14 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			log.emitAt(recorded(result.StartedAt), "msg", "Apply started", "apply_id", result.ApplyID)
 			log.applyID = result.ApplyID
 		}
-		// Emit deploy request URL once when it first appears
+		// Emit deploy request URL once when it first appears. The apply does
+		// not record when the deploy request was created, so a replay stamps
+		// it with the apply's start, which keeps the URL in the replayed
+		// timeline without a time from after the apply finished.
 		if log.deployRequestURL == "" {
 			if url := ui.TerminalSafeLine(result.Metadata["deploy_request_url"]); url != "" {
 				log.deployRequestURL = url
-				log.emit("msg", "Deploy request", "url", url)
+				log.emitAt(recorded(result.StartedAt), "msg", "Deploy request", "url", url)
 			}
 		}
 		if applyStart.IsZero() {

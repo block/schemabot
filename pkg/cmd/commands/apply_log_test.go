@@ -755,3 +755,24 @@ func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes
 	assert.Contains(t, output, "10:00:02 Table complete table=orders_kind_idx duration=2s")
 	assert.Regexp(t, `10:00:02 Apply completed duration=2s`, output, "the summary reports how long the apply ran")
 }
+
+// Replaying a finished PlanetScale apply keeps its deploy request URL, stamped
+// with the apply's recorded start rather than the time of the replay, so every
+// line of the replay carries a time from the apply itself.
+func TestWatchApplyProgressLog_ReplaysTheDeployRequestAtTheRecordedStart(t *testing.T) {
+	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:05:00Z"
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-ps", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypeVitess,
+		StartedAt: started, CompletedAt: finished,
+		Metadata: map[string]string{"deploy_request_url": "https://app.planetscale.com/org/db/deploy-requests/7"},
+		Tables: []*apitypes.TableProgressResponse{{
+			TaskID: "task-001", TableName: "orders", Status: state.Apply.Completed, ChangeType: "alter",
+			StartedAt: started, CompletedAt: finished, DDL: "ALTER TABLE orders ADD COLUMN note text",
+		}},
+	})
+
+	assert.Contains(t, output, "10:00:00 Deploy request url=https://app.planetscale.com/org/db/deploy-requests/7", output)
+	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
+		assert.Regexp(t, `^10:0[05]:00 `, line, "every replayed line carries a time the apply recorded")
+	}
+}
