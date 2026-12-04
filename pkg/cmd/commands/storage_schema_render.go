@@ -347,8 +347,11 @@ func storageSchemaChanges(statements []apitypes.StorageSchemaStatement) ([]templ
 		}
 		changes = append(changes, templates.DDLChange{
 			ChangeType: changeType,
-			TableName:  ui.TerminalSafeLine(statement.Table),
-			DDL:        ui.TerminalSafe(statement.DDL),
+			// Raw: WriteSQLChanges groups and combines statements by table, so
+			// a name that differs only by a control rune must stay distinct.
+			// It removes control runes from the name and the DDL as it prints.
+			TableName: statement.Table,
+			DDL:       statement.DDL,
 		})
 	}
 	return changes, nil

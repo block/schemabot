@@ -7,12 +7,15 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/checkstate"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/schema"
@@ -106,7 +109,7 @@ func hostileProgressMetadata(t *testing.T) map[string]string {
 		"existing_branch":                      hostileServerText,
 		"revert_expires_at":                    hostileServerText,
 		apitypes.ProgressStepMetadataKey:       "1",
-		apitypes.ProgressStepsTotalMetadataKey: "1",
+		apitypes.ProgressStepsTotalMetadataKey: "2",
 		apitypes.ProgressStatementMetadataKey:  hostileServerText,
 		apitypes.VSchemaChangesMetadataKey:     vschema,
 		hostileServerText:                      hostileServerText,
@@ -390,6 +393,94 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 		require.NoError(t, err)
 		assertNoServerControlRunes(t, output)
 	})
+}
+
+// The statement in flight keeps its line breaks but not a bidirectional
+// override, which would reverse the text after it on the progress line.
+func TestProgressStatementDropsBidiControls(t *testing.T) {
+	data := templates.ParseProgressResponse(&apitypes.ProgressResponse{
+		State: state.Apply.Running,
+		Metadata: map[string]string{
+			apitypes.ProgressStepMetadataKey:       "1",
+			apitypes.ProgressStepsTotalMetadataKey: "2",
+			apitypes.ProgressStatementMetadataKey:  "ALTER TABLE t\u202e\nADD c INT",
+		},
+	})
+	assert.Equal(t, "ALTER TABLE t\nADD c INT", data.Statement)
+}
+
+// A log-mode line is one line per event: the message the engine wrote and a
+// value with no space or quote in it, such as a table name, reach the
+// terminal without the runes it would act on.
+func TestLogfmtLineDropsControlRunesFromMessageAndUnquotedValues(t *testing.T) {
+	line := logfmtLine(time.Unix(0, 0).UTC(), false,
+		"msg", "building\x1b[2J\nnext",
+		"table", "t\u009b2J",
+		"target", "a\u202eb")
+	assert.Equal(t, `00:00:00 building[2J next table="t2J" target="ab"`, line)
+}
+
+// `checks show` decides what holds the gate from the values as sent, and
+// only cleans them where it prints them. A status that differs from
+// "completed" only by a control rune is not a completed run, and a missing
+// name that differs from a contested one only by a tab is not the same name.
+func TestChecksShowDecidesOnTheValuesAsSent(t *testing.T) {
+	response := func() *apitypes.ChecksInspectResponse {
+		return &apitypes.ChecksInspectResponse{
+			Repo: "octo/repo", PullRequest: 7, HeadSHA: "43da12bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", PRState: "open",
+			ChecksEnabled: true,
+			Rows: []apitypes.InspectedCheck{{
+				Environment: "staging", Database: "widgets", RecordedSHA: "43da12bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", CoversHead: true,
+				Status: checkstate.StatusCompleted, Conclusion: checkstate.ConclusionSuccess,
+			}},
+		}
+	}
+	render := func(response *apitypes.ChecksInspectResponse) string {
+		var out bytes.Buffer
+		require.NoError(t, renderChecksInspection(&out, response))
+		return out.String()
+	}
+
+	t.Run("a status that only looks completed holds the gate", func(t *testing.T) {
+		r := response()
+		r.CheckRunsOnHead = []apitypes.InspectedCheckRun{{Name: "SchemaBot", Status: checkstate.StatusCompleted + "\u202e", Conclusion: checkstate.ConclusionSuccess}}
+		rendered := render(r)
+		assert.Contains(t, rendered, "branch protection is, on 43da12bb")
+		assert.NotContains(t, rendered, "Nothing is holding the merge gate open.")
+		assert.NotContains(t, rendered, "\u202e")
+	})
+	t.Run("a contested name is not the missing name it looks like", func(t *testing.T) {
+		r := response()
+		r.CheckRunsOnHead = []apitypes.InspectedCheckRun{{Name: "gate", Status: checkstate.StatusCompleted, Conclusion: checkstate.ConclusionSuccess}}
+		r.MissingCheckRunNames = []string{"gate\t"}
+		r.UntrustedConflictNames = []string{"gate"}
+		rendered := render(r)
+		assert.Contains(t, rendered, "Answered by another app too on 43da12bb: gate.")
+		assert.NotContains(t, rendered, "Held by another app")
+	})
+}
+
+// A storage schema plan groups and combines its statements by table before
+// it prints them, so two tables whose names differ only by a control rune
+// stay two tables: two ALTERs and a summary that counts both.
+func TestStorageSchemaPlanKeepsTablesThatDifferOnlyByAControlRune(t *testing.T) {
+	report := &apitypes.StorageSchemaReport{
+		Dialect:  string(schema.DialectMySQL),
+		Database: "schemabot",
+		Outstanding: []apitypes.StorageSchemaStatement{
+			{Table: "orders", Operation: "alter_table", DDL: "ALTER TABLE `orders` ADD COLUMN `a` int"},
+			{Table: "ord\u202eers", Operation: "alter_table", DDL: "ALTER TABLE `ord\u202eers` ADD COLUMN `b` int"},
+		},
+	}
+	var err error
+	output := captureOutput(t, func() {
+		err = outputStorageSchemaPlan(report, false, nil, nil)
+	})
+	require.NoError(t, err)
+	plain := cliColorPattern.ReplaceAllString(output, "")
+	assert.Equal(t, 2, strings.Count(plain, "ALTER TABLE `orders`"), "each table keeps its own ALTER")
+	assert.Contains(t, plain, "📋 Plan: 2 tables to alter")
+	assert.NotContains(t, plain, "\u202e")
 }
 
 // The lines a watch prints as it ends name the apply, its deploy request and
