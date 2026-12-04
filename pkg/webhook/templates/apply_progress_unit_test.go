@@ -1,8 +1,11 @@
 package templates
 
 import (
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/stretchr/testify/assert"
 )
@@ -31,6 +34,19 @@ func TestProgressUnit(t *testing.T) {
 			{Namespace: "public", TableName: "users"},
 			{Namespace: "public", TableName: "orders"},
 		}, "statement"},
+		{"a row that changes a type is a statement", []TableProgressData{
+			{Namespace: "public", TableName: "order_kind", ChangeType: "create_type"},
+			{Namespace: "public", TableName: "order_status", ChangeType: "alter_type"},
+			{Namespace: "public", TableName: "orders", ChangeType: "alter"},
+		}, "statement"},
+		{"a row that builds an index is a statement", []TableProgressData{
+			{Namespace: "public", TableName: "orders", ChangeType: "create_index"},
+		}, "statement"},
+		{"table changes of every kind are tables", []TableProgressData{
+			{Namespace: "public", TableName: "users", ChangeType: "create"},
+			{Namespace: "public", TableName: "orders", ChangeType: "alter"},
+			{Namespace: "public", TableName: "carts", ChangeType: "drop"},
+		}, "table"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,4 +143,26 @@ func TestRenderApplySummaryComment_OneStatementPerTableCountsTables(t *testing.T
 
 	assert.Contains(t, out, "1 of 2 tables completed before failure.")
 	assert.NotContains(t, out, "2 statements")
+}
+
+// A step that creates several objects in one transaction waits on another
+// session's lock once, so the wait renders under its first statement only,
+// not again under every statement after it.
+func TestRenderApplyStatusComment_StepLockWaitRendersOnce(t *testing.T) {
+	body := RenderApplyStatusComment(ApplyStatusCommentData{
+		ApplyID:  "apply-example-1",
+		Database: "app",
+		State:    state.Apply.Running,
+		Engine:   "postgres",
+		BuildWork: apitypes.BuildWork{HolderWait: apitypes.LockHolderWait{
+			PID: 9433, Table: "app.customers", Waited: 7944 * time.Millisecond, Limit: 30 * time.Second,
+		}},
+		Tables: []TableProgressData{
+			{Namespace: "app", TableName: "order_kind", DDL: "CREATE TYPE app.order_kind AS ENUM ('x')", Status: state.Task.Running, ChangeType: "create_type", Started: true},
+			{Namespace: "app", TableName: "orders", DDL: "CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind)", Status: state.Task.Running, ChangeType: "create", Started: true, ContinuesStep: true},
+		},
+	})
+
+	assert.Equal(t, 1, strings.Count(body, "Waiting for session 9433"), body)
+	assert.Contains(t, body, "**`order_kind`**: ⏳ Waiting for session 9433")
 }

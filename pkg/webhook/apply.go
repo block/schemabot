@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -392,7 +393,10 @@ func planetScaleDisplay(ctx context.Context, stor storage.Storage, apply *storag
 // databaseFallback is used as a task's namespace when the task has none, so the
 // single-deployment and per-deployment builders render table identities the same
 // way. shardsByTable (keyed by shardCommentTableKey on the raw namespace) supplies
-// each table's per-shard breakdown when present.
+// each table's per-shard breakdown when present. A task that runs several
+// statements as one step, such as tables created together in one transaction,
+// renders one row per statement, each named for the object its statement
+// changes, so the comment names and counts every table the step created.
 func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shardsByTable map[string][]*storage.Task) []templates.TableProgressData {
 	if len(tasks) == 0 {
 		return nil
@@ -403,7 +407,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 		if ns == "" {
 			ns = databaseFallback
 		}
-		out = append(out, templates.TableProgressData{
+		row := templates.TableProgressData{
 			Namespace:           ns,
 			TableName:           t.TableName,
 			DDL:                 t.DDL,
@@ -423,9 +427,93 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Started:             t.StartedAt != nil,
 			ErrorMessage:        t.ErrorMessage,
 			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
-		})
+		}
+		out = append(out, rowsPerStatement(t, row)...)
 	}
 	return out
+}
+
+// rowsPerStatement expands a task whose DDL is a set of new objects, run as
+// one transaction, into one row per statement, each named after the object it
+// creates or alters. Every row carries the task's state, since the statements
+// commit or roll back together. The task's progress, error and shards stay on
+// its first row, and the later rows are marked as continuing it, so the
+// comment shows them once. Any other task keeps its single row, named as the
+// task is: one statement, a task with shards, a table created with its
+// indexes (whose statements commit one at a time), or DDL the dialect's
+// parser cannot read as a set.
+func rowsPerStatement(t *storage.Task, row templates.TableProgressData) []templates.TableProgressData {
+	if t.Shard != "" || len(row.Shards) > 0 {
+		return []templates.TableProgressData{row}
+	}
+	parser, err := ddl.ParserForDialect(schema.DialectForDatabaseType(t.DatabaseType))
+	if err != nil {
+		slog.Warn("comment renders a task as one row: no statement parser for its database type",
+			append(t.LogAttrs(), "error", err)...)
+		return []templates.TableProgressData{row}
+	}
+	set, isSet, err := ddl.ReadNewObjectSet(parser, t.DDL)
+	if err != nil {
+		slog.Warn("comment renders a task as one row: its DDL could not be read as a set of new objects",
+			append(t.LogAttrs(), "error", err)...)
+		return []templates.TableProgressData{row}
+	}
+	if !isSet {
+		return []templates.TableProgressData{row}
+	}
+	rows := make([]templates.TableProgressData, 0, len(set.Statements))
+	for i, stmt := range set.Statements {
+		name, err := statementObjectName(parser, stmt, set.StatementType(i))
+		if err != nil {
+			slog.Warn("comment renders a task as one row: a statement in its set names no object",
+				append(t.LogAttrs(), "statement_index", i, "error", err)...)
+			return []templates.TableProgressData{row}
+		}
+		changeType := ddl.StatementTypeToOp(set.StatementType(i))
+		if i == 0 {
+			first := row
+			first.TableName = name
+			first.DDL = stmt
+			first.ChangeType = changeType
+			rows = append(rows, first)
+			continue
+		}
+		rows = append(rows, templates.TableProgressData{
+			Namespace:     row.Namespace,
+			TableName:     name,
+			DDL:           stmt,
+			Status:        row.Status,
+			IsInstant:     row.IsInstant,
+			ChangeType:    changeType,
+			Started:       row.Started,
+			ContinuesStep: true,
+		})
+	}
+	return rows
+}
+
+// statementObjectName returns the object a statement of a set creates or
+// alters: the index a CREATE INDEX creates, whose classified name is its
+// table, and otherwise the type or table the statement names.
+func statementObjectName(parser ddl.StatementParser, stmt string, stmtType ddl.StatementType) (string, error) {
+	if stmtType == ddl.StatementCreateIndex {
+		index, _, _, err := parser.CreateIndex(stmt)
+		if err != nil {
+			return "", fmt.Errorf("read the index a CREATE INDEX creates: %w", err)
+		}
+		if index == "" {
+			return "", fmt.Errorf("the CREATE INDEX names no index")
+		}
+		return index, nil
+	}
+	_, name, err := parser.Classify(stmt)
+	if err != nil {
+		return "", fmt.Errorf("classify the statement: %w", err)
+	}
+	if name == "" {
+		return "", fmt.Errorf("the statement names no object")
+	}
+	return name, nil
 }
 
 // shardProgressForTable returns the per-shard summary rows for a table, sorted by
