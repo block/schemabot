@@ -130,14 +130,7 @@ type rowSecurityReferenceError struct {
 }
 
 func (e *rowSecurityReferenceError) Error() string {
-	names := make([]string, len(e.referenced))
-	for i, name := range e.referenced {
-		names[i] = "`" + name + "`"
-	}
-	list := names[0]
-	if len(names) > 1 {
-		list = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
-	}
+	list := backtickList(e.referenced)
 	return fmt.Sprintf("`%s` references %s, which this change creates with row security in a change of its own. Apply %s first, then `%s`.", e.table, list, list, e.table)
 }
 
@@ -188,4 +181,57 @@ func (e *newTableCycleError) key() string {
 		quoted[i] = strconv.Quote(table)
 	}
 	return strings.Join(quoted, ",")
+}
+
+// rowSecurityReferrerRefusal returns the refusal for a file that declares row
+// security and a foreign key to a table this change creates. The file is
+// planned as one row security operation against the tables the target
+// already holds, so the table it references has to exist first. It returns
+// nil when the file references no new table.
+func (r newTableReferences) rowSecurityReferrerRefusal(definition pgstatement.DesiredSchema) error {
+	var referenced []string
+	for _, name := range definition.ReferencedTables() {
+		if r.creates(name) {
+			referenced = append(referenced, name)
+		}
+	}
+	if len(referenced) == 0 {
+		return nil
+	}
+	return &rowSecurityReferrerError{table: definition.Table(), referenced: referenced}
+}
+
+// creates reports whether this change creates table, with or without row
+// security.
+func (r newTableReferences) creates(table string) bool {
+	if r.rowSecurity[table] {
+		return true
+	}
+	return slices.ContainsFunc(r.tables, func(t pgstatement.DesiredSchema) bool { return t.Table() == table })
+}
+
+// rowSecurityReferrerError refuses a foreign key from a file with row
+// security to tables this change creates.
+type rowSecurityReferrerError struct {
+	table      string
+	referenced []string
+}
+
+func (e *rowSecurityReferrerError) Error() string {
+	list := backtickList(e.referenced)
+	return fmt.Sprintf("`%s` declares row security and references %s, which this change creates. Apply %s first, then `%s`.", e.table, list, list, e.table)
+}
+
+func (e *rowSecurityReferrerError) Unwrap() error { return schemadiff.ErrReferencedTableNotFound }
+
+// backtickList joins names as `a`, `b` and `c`.
+func backtickList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = "`" + name + "`"
+	}
+	if len(quoted) == 1 {
+		return quoted[0]
+	}
+	return strings.Join(quoted[:len(quoted)-1], ", ") + " and " + quoted[len(quoted)-1]
 }

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -63,6 +64,21 @@ type violatingRows struct {
 	// parent is the quoted table a foreign key references.
 	parent string
 	query  string
+}
+
+// namesViolatingRows reports whether the failure is existing rows breaking
+// the constraint or index the step adds or validates. pg-sprite reports such
+// a failure as a data fault, which the refusal taxonomy words generically;
+// the apply's failure path names the rows' fault and a query that lists
+// them instead, so the owner can find the rows to fix. An index build that
+// rows broke keeps its refusal, which names the index, what became of its
+// leftover, and the query that lists the duplicates.
+func namesViolatingRows(err error, step failedStep) bool {
+	if _, ok := errors.AsType[*executor.InvalidIndexError](err); ok {
+		return false
+	}
+	_, ok := findViolatingRows(err, step)
+	return ok
 }
 
 // findViolatingRows reports how the table's rows broke the step, from the

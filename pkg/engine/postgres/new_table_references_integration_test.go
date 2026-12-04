@@ -128,25 +128,35 @@ func TestEngineAddsAKeyFromAnExistingTableToANewOne(t *testing.T) {
 }
 
 // Row security keeps a foreign key and the new table it references out of one
-// change. A file that declares row security cannot declare a foreign key, so
-// a key from it to a new table is refused as the file is read. A new table
-// that references a new table with row security is refused naming the table
-// to apply first, since that table is created in a change of its own.
+// change. A file that declares row security is planned against the tables the
+// target already holds, so a key from it to a new table is refused naming the
+// table to apply first, and every such file is listed in the one refusal. A
+// new table that references a new table with row security is refused naming
+// the table to apply first, since that table is created in a change of its
+// own.
 func TestEnginePlanRefusesAKeyRowSecurityKeepsFromItsNewTable(t *testing.T) {
 	t.Run("referring file declares row security", func(t *testing.T) {
 		files := map[string]string{
 			"documents.sql": "CREATE TABLE documents (id bigint PRIMARY KEY, folder_id bigint REFERENCES folders (id));\n" +
 				"ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON documents FOR SELECT USING (id = 1);\n",
+			"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, folder_id bigint REFERENCES folders (id));\n" +
+				"ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n" +
+				"CREATE POLICY readers ON notes FOR SELECT USING (id = 1);\n",
 			"folders.sql": "CREATE TABLE folders (id bigint PRIMARY KEY);",
 		}
 		_, _, _, _, err := planSetAgainst(t, "rls_referrer_new_table_test", `
   CREATE TABLE public.documents (id bigint PRIMARY KEY);
   ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
-  CREATE POLICY readers ON public.documents FOR SELECT USING (id = 1);`, files)
+  CREATE POLICY readers ON public.documents FOR SELECT USING (id = 1);
+  CREATE TABLE public.notes (id bigint PRIMARY KEY);
+  ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY readers ON public.notes FOR SELECT USING (id = 1);`, files)
 		require.Error(t, err)
-		assert.True(t, engine.IsPlanRefused(err))
-		assert.Contains(t, err.Error(), "public/documents.sql: SchemaBot doesn't manage row security on a table that declares a foreign key yet.")
+		assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed: %v", err)
+		assert.Contains(t, err.Error(), "`documents` declares row security and references `folders`, which this change creates. Apply `folders` first, then `documents`.")
+		assert.Contains(t, err.Error(), "`notes` declares row security and references `folders`, which this change creates. Apply `folders` first, then `notes`.")
+		assert.NotContains(t, err.Error(), "add a schema file")
 	})
 
 	t.Run("referenced table declares row security", func(t *testing.T) {

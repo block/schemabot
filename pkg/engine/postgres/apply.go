@@ -131,8 +131,12 @@ type nativeApply struct {
 	// table from its file confirms the target still has exactly these, then
 	// resolves against them.
 	extensionSchemas []string
-	rowSecurity      *pgstatement.DesiredWithRowSecurity
-	reviewedSecurity []string
+	// foreignKeySchemas are the schemas other than its own the plan let the
+	// table file's foreign keys reference. An apply that rebuilds the table
+	// from its file binds those keys the same way.
+	foreignKeySchemas []string
+	rowSecurity       *pgstatement.DesiredWithRowSecurity
+	reviewedSecurity  []string
 	// createsTable marks a row security apply that creates its table, in
 	// the same transaction as the row security.
 	createsTable     bool
@@ -382,11 +386,17 @@ func validateOptimisticApply(req *engine.ApplyRequest) (nativeApply, error) {
 		slog.Warn("PostgreSQL apply admission could not read the plan's extension schemas", "database", req.Database, "table", tc.Table, "error", err)
 		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: the plan's record of its extension schemas is unreadable; re-plan", tc.Table)
 	}
+	foreignKeySchemas, err := plannedForeignKeySchemas(tc)
+	if err != nil {
+		slog.Warn("PostgreSQL apply admission could not read the plan's foreign key schemas", "database", req.Database, "table", tc.Table, "error", err)
+		return nativeApply{}, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the schemas its foreign keys reach is unreadable; re-plan", tc.Table)
+	}
 	change, err := validateOptimisticShape(req, tc)
 	if err != nil {
 		return nativeApply{}, err
 	}
 	change.extensionSchemas = extensions
+	change.foreignKeySchemas = foreignKeySchemas
 	return change, nil
 }
 
@@ -738,7 +748,7 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 		return
 	}
 
-	if r := classifyRefusal(err, change.table); r != nil {
+	if r := classifyRefusal(err, change.table); r != nil && !namesViolatingRows(err, change.failedStep(err)) {
 		// The taxonomy's reason survives in the operator-facing detail; no
 		// metadata carries it because nothing downstream consumes one yet.
 		// The server error is what identifies the occupant or the missing
@@ -785,8 +795,9 @@ func (e *Engine) runOptimisticApply(ctx context.Context, conn targetConn, change
 const stepCancelledDetail = "Cancelled before the statement committed; this step left the table unchanged"
 
 // applyFailure is the drive-facing disposition of an operational apply
-// failure: the operator detail and whether a retry can succeed. Refusals never
-// reach it — classifyRefusal consumes them first.
+// failure: the operator detail and whether a retry can succeed. classifyRefusal
+// consumes refusals first, except a refused row fault, which ends the apply
+// here as a data fault that no retry can clear.
 type applyFailure struct {
 	detail          string
 	retryable       bool
@@ -2808,6 +2819,7 @@ func executeOptimistic(ctx context.Context, conn targetConn, change nativeApply,
 		if err != nil {
 			return fmt.Errorf("apply table %q.%q with its row security: resolve against extension schemas %v: %w", change.namespace, change.table, change.extensionSchemas, err)
 		}
+		widened = widened.WithForeignKeySchemas(change.foreignKeySchemas...)
 		change.rowSecurity = &widened
 	}
 

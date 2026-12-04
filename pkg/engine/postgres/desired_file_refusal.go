@@ -151,20 +151,12 @@ func refusedStatementMessage(err error) string {
 		return "An index goes in the file of the table it indexes. Move this CREATE INDEX to that file."
 	case errors.Is(err, statement.ErrEnumTypeAlone):
 		return "An enum type's file holds its CREATE TYPE and nothing else. Move this statement to the file it belongs in."
-	case errors.Is(err, statement.ErrRowSecurityForeignKey):
-		return rowSecurityForeignKeyMessage
 	default:
 		// pg-sprite's sentinels name the rule the statement breaks, such as
 		// a policy that reads the table it is defined on.
 		return sentence(err.Error()) + " Change the statement, then plan again."
 	}
 }
-
-// rowSecurityForeignKeyMessage refuses a file that declares row security and
-// a foreign key. The row security path builds the file's table with no
-// stand-in for a referenced table, so it manages no table that declares a
-// foreign key, as it manages no live table in one.
-const rowSecurityForeignKeyMessage = "SchemaBot doesn't manage row security on a table that declares a foreign key yet. Remove either the foreign key or the row security statements from the file."
 
 // disallowedStatementMessage says where a statement a schema file may not
 // hold belongs instead, by the object it declares. Objects SchemaBot does not
@@ -220,8 +212,6 @@ func refusedFileMessage(err error) string {
 		return "The file holds no statements. Declare a table or an enum type in it, or delete the file."
 	case errors.Is(err, statement.ErrNoCreateTable):
 		return "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to."
-	case errors.Is(err, statement.ErrRowSecurityForeignKey):
-		return rowSecurityForeignKeyMessage
 	default:
 		return sentence(err.Error()) + " Correct the file, then plan again."
 	}

@@ -306,9 +306,10 @@ func TestEngineApplyDropsATableWhoseLastReferenceThePlanDrops(t *testing.T) {
 
 // An operator deletes the schema file of a table while a kept table's file
 // still declares a foreign key that references it: the key unchanged,
-// replaced under its name, or new. The kept table references the table once
-// the plan's other steps run, so PostgreSQL would refuse its drop, and the
-// plan blocks the drop and names the file to change instead.
+// replaced under its name, or new, in a file with or without row security.
+// The kept table references the table once the plan's other steps run, so
+// PostgreSQL would refuse its drop, and the plan blocks the drop and names
+// the file to change instead.
 func TestEnginePlanBlocksATableDropADeclaredForeignKeyReferences(t *testing.T) {
 	for _, tt := range []struct{ name, live, orders string }{
 		{
@@ -325,6 +326,21 @@ func TestEnginePlanBlocksATableDropADeclaredForeignKeyReferences(t *testing.T) {
 			name:   "the key is new",
 			live:   "CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint)",
 			orders: "CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint REFERENCES users (id))",
+		},
+		{
+			name: "a row security file creates the table with the key",
+			orders: `CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint REFERENCES users (id));
+				ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON orders FOR SELECT USING (true);`,
+		},
+		{
+			name: "a row security file adds the key to a live table with the same row security",
+			live: `CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint);
+				ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON public.orders FOR SELECT USING (true)`,
+			orders: `CREATE TABLE orders (id bigint PRIMARY KEY, user_id bigint REFERENCES users (id));
+				ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON orders FOR SELECT USING (true);`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

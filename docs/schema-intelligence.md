@@ -2427,8 +2427,8 @@ and is omitted when every entry matched.
 
 An apply can be rolled back only if the plan saved the namespace's current
 schema as schema files. When a live table carries something a schema file
-cannot declare, such as a PostgreSQL table with both row-level security and a
-foreign key, the plan still applies but cannot save that schema. The change
+cannot declare, such as a PostgreSQL unlogged table, the plan still applies
+but cannot save that schema. The change
 lists each such table in `rollback_blockers` with the reason:
 
 ```json
@@ -2436,7 +2436,7 @@ lists each such table in `rollback_blockers` with the reason:
   "namespace": "public",
   "table_changes": [{"table_name": "users", "ddl": "ALTER TABLE users ADD COLUMN email text", "change_type": "alter"}],
   "rollback_blockers": [
-    {"table": "documents", "reason": "foreign keys are not supported in desired row security"}
+    {"table": "events", "reason": "unlogged tables cannot be rendered as a desired schema"}
   ]
 }
 ```

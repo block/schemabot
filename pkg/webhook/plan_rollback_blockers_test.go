@@ -36,7 +36,7 @@ func (c *rollbackBlockersTernClient) Plan(context.Context, *ternv1.PlanRequest) 
 			}},
 			RollbackBlockers: []*ternv1.SkippedTable{{
 				Table:  "orders",
-				Reason: "foreign keys are not supported in desired row security",
+				Reason: "unlogged tables cannot be rendered as a desired schema",
 			}},
 		}},
 	}, nil
@@ -79,5 +79,5 @@ func TestPlanComment_SaysWhyTheApplyCannotBeRolledBack(t *testing.T) {
 	assert.Contains(t, comment, "ALTER TABLE users ADD COLUMN email text")
 	assert.Contains(t, comment,
 		"⚠️ No rollback for namespace `public`: rollback needs a schema file for every table the plan manages, and SchemaBot can't write one yet for the tables below. The apply still runs. To undo it, revert the schema files in a new pull request.\n\n"+
-			"- `orders`: foreign keys are not supported in desired row security\n")
+			"- `orders`: unlogged tables cannot be rendered as a desired schema\n")
 }
