@@ -294,15 +294,39 @@ func (s *Service) memberPullNamespaces(req apitypes.PullSchemaRequest, target ro
 	return selected
 }
 
-// membersRouted counts the targets a pull asks for at least one namespace: a
-// target whose entry selects none of the requested namespaces is not read.
-func membersRouted(targets []routing.ExecutionTarget, namespaces []string) int {
+// memberRouted reports whether a pull asks target for at least one namespace.
+// A target whose entry selects none of the requested namespaces is not read.
+func memberRouted(target routing.ExecutionTarget, namespaces []string) bool {
 	if len(namespaces) == 1 && namespaces[0] == "" {
-		return len(targets)
+		return true
 	}
-	return len(slices.DeleteFunc(slices.Clone(targets), func(target routing.ExecutionTarget) bool {
-		return len(target.Namespaces) > 0 && !slices.ContainsFunc(namespaces, target.Holds)
-	}))
+	return len(target.Namespaces) == 0 || slices.ContainsFunc(namespaces, target.Holds)
+}
+
+// membersRouted counts the targets a pull asks for at least one namespace.
+func membersRouted(targets []routing.ExecutionTarget, namespaces []string) int {
+	routed := 0
+	for _, target := range targets {
+		if memberRouted(target, namespaces) {
+			routed++
+		}
+	}
+	return routed
+}
+
+// slowestRoutedMember returns the index of the routed member whose read took
+// longest, or -1 when the pull routed to none.
+func slowestRoutedMember(targets []routing.ExecutionTarget, namespaces []string, durations []time.Duration) int {
+	slowest := -1
+	for i, target := range targets {
+		if !memberRouted(target, namespaces) {
+			continue
+		}
+		if slowest < 0 || durations[i] > durations[slowest] {
+			slowest = i
+		}
+	}
+	return slowest
 }
 
 // requireSelectablePullNamespaces refuses an explicitly requested namespace that
@@ -419,8 +443,12 @@ func (s *Service) pullRolloutMembers(
 			if err != nil {
 				return fmt.Errorf("pull rollout member %s: %w", target.MemberID(), err)
 			}
-			durations[i] = time.Since(memberStart)
-			finished.Add(1)
+			// A member the pull does not route to reads nothing, so it neither
+			// counts as finished nor competes for the slowest read.
+			if memberRouted(target, namespaces) {
+				durations[i] = time.Since(memberStart)
+				finished.Add(1)
+			}
 			memberTables, err := canonicalTablesByNamespace(parser, memberSchema)
 			if err != nil {
 				return fmt.Errorf("canonicalize schema of rollout member %s: %w", target.MemberID(), err)
@@ -448,15 +476,19 @@ func (s *Service) pullRolloutMembers(
 			"error", err)
 		return nil, nil, err
 	}
-	slowest := slices.Index(durations, slices.Max(durations))
-	s.logger.Info("ExecutePullSchema: rollout members pulled",
+	summary := []any{
 		"database", req.Database,
 		"environment", req.Environment,
 		"member_count", len(targets),
 		"members_routed", routed,
 		"duration_ms", time.Since(start).Milliseconds(),
-		"slowest_target", targets[slowest].MemberID(),
-		"slowest_duration_ms", durations[slowest].Milliseconds())
+	}
+	if slowest := slowestRoutedMember(targets, namespaces, durations); slowest >= 0 {
+		summary = append(summary,
+			"slowest_target", targets[slowest].MemberID(),
+			"slowest_duration_ms", durations[slowest].Milliseconds())
+	}
+	s.logger.Info("ExecutePullSchema: rollout members pulled", summary...)
 
 	// Every member is planned from the same schema files, so a table one member
 	// skipped has no file on any of them. It is skipped for the environment:

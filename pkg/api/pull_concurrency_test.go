@@ -257,7 +257,7 @@ func TestExecutePullSchema_LogsEachReadMemberAndTheRouting(t *testing.T) {
 	require.Len(t, summary, 1, logs.String())
 	assert.Contains(t, summary[0], "member_count=3")
 	assert.Contains(t, summary[0], "members_routed=1")
-	assert.Contains(t, summary[0], "slowest_target=")
+	assert.Contains(t, summary[0], "slowest_target=eu/testapp-001", "only a member the pull read can be the slowest")
 
 	assert.Len(t, linesContaining(lines, "msg=\"ExecutePullSchema: calling PullSchema\""), 1,
 		"only the member that holds the namespace is called")
@@ -290,6 +290,33 @@ func TestExecutePullSchema_StoppedPullLogsHowFarItGot(t *testing.T) {
 	assert.Contains(t, stopped[0], fmt.Sprintf("members_routed=%d", members))
 	assert.Contains(t, stopped[0], "members_finished=0")
 	assert.NotContains(t, logs.String(), "msg=\"ExecutePullSchema: rollout members pulled\"")
+}
+
+// A stopped pull counts only the members it routed to as finished: a member
+// whose entry selects none of the requested namespaces reads nothing, so it
+// never shows up as progress.
+func TestExecutePullSchema_StoppedPullCountsOnlyRoutedMembers(t *testing.T) {
+	client := namespacePullClient(map[string]map[string]map[string]string{
+		"testapp-001": {"testapp_a": {"users": pullUsersDDL}},
+	})
+	svc := pullTargetService(t, EnvironmentConfig{Deployment: "eu", Targets: []TargetEntry{
+		{Target: "testapp-001", Namespaces: []string{"testapp_a"}},
+		{Target: "testapp-002", Namespaces: []string{"testapp_b"}},
+		{Target: "testapp-003", Namespaces: []string{"testapp_b"}},
+		{Target: "testapp-004", Namespaces: []string{"testapp_a"}},
+	}}, map[string]tern.Client{"eu/production": client})
+	logs := capturePullLogs(svc)
+
+	req := pullRequest()
+	req.Namespaces = []string{"testapp_a"}
+	_, err := svc.ExecutePullSchema(t.Context(), req)
+	require.ErrorContains(t, err, "testapp-004")
+
+	stopped := linesContaining(strings.Split(logs.String(), "\n"), "rollout member pull stopped before every member finished")
+	require.Len(t, stopped, 1, logs.String())
+	assert.Contains(t, stopped[0], "member_count=4")
+	assert.Contains(t, stopped[0], "members_routed=2")
+	assert.Regexp(t, `members_finished=[01] `, stopped[0], "only the routed member that succeeded can have finished")
 }
 
 // linesContaining returns the log lines that contain substr.
