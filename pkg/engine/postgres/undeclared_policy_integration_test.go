@@ -82,7 +82,26 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 					CREATE POLICY readers ON invoices FOR SELECT USING (true);`,
 			}}},
 			table: "accounts",
-			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; this plan also drops the policy, since its table's schema file leaves it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; its table's schema file also asks to drop the policy by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+		},
+		{
+			name: "a policy its table's refused row security file leaves out",
+			live: `CREATE TABLE public.accounts (id bigint PRIMARY KEY, region text);
+				CREATE TABLE public.invoices (id bigint PRIMARY KEY, account_id bigint);
+				ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY readers ON public.invoices FOR SELECT USING (true);
+				CREATE POLICY eu_only ON public.invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'))`,
+			files: schema.SchemaFiles{"public": {Files: map[string]string{
+				"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);",
+				// Leaving the policy out and adding a column in the same file
+				// changes row security and the table together, so this file is
+				// refused too and the plan carries no policy drop.
+				"invoices.sql": `CREATE TABLE invoices (id bigint PRIMARY KEY, account_id bigint, note text);
+					ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+					CREATE POLICY readers ON invoices FOR SELECT USING (true);`,
+			}}},
+			table: "accounts",
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; its table's schema file also asks to drop the policy by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

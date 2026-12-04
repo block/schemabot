@@ -601,8 +601,12 @@ func leftOutPolicyDropCause(d planner.Decision, policies *declaredPolicies, left
 	if k > 0 {
 		policy = plural(len(leftOut), "the policy ", "the policies ") + listing(leftOut)
 	}
-	drop := fmt.Sprintf("this plan also drops %s, since %s, so move that drop to a pull request of its own that keeps the column and apply it first",
-		policy, plural(len(leftOut), "its table's schema file leaves it out", "their tables' schema files leave them out"))
+	// The wording follows the file rather than the plan: when the policy's
+	// own file is refused, the plan does not carry the drop, but the file
+	// still asks for it.
+	drop := fmt.Sprintf("%s also %s %s by leaving %s out, so move that drop to a pull request of its own that keeps the column and apply it first",
+		plural(len(leftOut), "its table's schema file", "their tables' schema files"),
+		plural(len(leftOut), "asks to drop", "ask to drop"), policy, plural(len(leftOut), "it", "them"))
 	blocks := fmt.Sprintf("it drops a column that %s %s; ", named, plural(n, "reads", "read"))
 	if k > 0 {
 		blocks += fmt.Sprintf("first change %s so %s no longer %s the column; ",
