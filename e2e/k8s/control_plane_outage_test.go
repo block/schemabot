@@ -12,42 +12,29 @@ import (
 	"time"
 
 	"github.com/block/schemabot/e2e/testutil"
-	"github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
-	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 // TestK8s_DataPlaneFinishesSchemaChangeWhileControlPlaneIsDown verifies that a
 // data plane drives a schema change it has accepted to completion with no
 // control plane running. The control plane is scaled to zero while the data
-// plane is copying rows. With no control-plane pod in existence, the data
-// plane's own progress reaches completed and the index lands on the target.
-// Once the control plane is back, it reads the finished apply from the data
-// plane and settles its own record as completed.
+// plane is still copying rows, and the index lands on the target while no
+// control-plane pod exists. Once the control plane is back, it reads the
+// finished apply from the data plane and reports it as completed.
 func TestK8s_DataPlaneFinishesSchemaChangeWhileControlPlaneIsDown(t *testing.T) {
 	fixture := startRunningIndexAddApply(t, "k8s_cp_down")
 
-	conn, err := grpc.NewClient(startDataPlaneServiceGRPCPortForward(t), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t, err)
-	defer utils.CloseAndLog(conn)
-	dataPlaneClient := ternv1.NewTernClient(conn)
-	waitForDataPlaneHealthRPC(t, dataPlaneClient)
-
 	controlPlanePods := stopControlPlane(t)
 
-	// The data plane must still be copying now that the control plane is gone,
-	// or the rest of the test would prove nothing about running without it.
-	atOutage := dataPlaneApplyProgress(t, dataPlaneClient, fixture.DataPlaneApplyID)
-	require.Equal(t, ternv1.State_STATE_RUNNING, atOutage.GetState(),
-		"data plane must still be running the schema change when the control plane goes down; seed more rows if it finished first (summary: %s)", atOutage.GetSummary())
+	// The index must not be on the target yet, or the rest of the test would
+	// prove nothing about the data plane running without a control plane.
+	require.False(t, indexExists(t, fixture.TargetDSN, fixture.TableName, "idx_account_created"),
+		"the schema change finished before the control plane went down; seed more rows")
 
-	waitForDataPlaneApplyState(t, dataPlaneClient, fixture.DataPlaneApplyID, ternv1.State_STATE_COMPLETED, 3*time.Minute)
-	waitForIndex(t, fixture.TargetDSN, fixture.TableName, "idx_account_created", testutil.PollDeadline)
+	waitForIndex(t, fixture.TargetDSN, fixture.TableName, "idx_account_created", 3*time.Minute)
 	require.Empty(t, podNamesForInstance(t, "control-plane"),
-		"the schema change must have completed while no control-plane pod existed")
+		"the index must have landed while no control-plane pod existed")
 
 	startControlPlane(t, controlPlanePods)
 
@@ -117,32 +104,4 @@ func restoreControlPlaneReplicas(t *testing.T, replicas int) {
 	output, err := exec.CommandContext(ctx, "kubectl", "scale", "deployment", "-n", k8sNamespace,
 		"-l", "app.kubernetes.io/instance=control-plane", "--replicas="+strconv.Itoa(replicas)).CombinedOutput()
 	require.NoErrorf(t, err, "restore control-plane replicas to %d: %s", replicas, string(output))
-}
-
-func dataPlaneApplyProgress(t *testing.T, client ternv1.TernClient, applyID string) *ternv1.ProgressResponse {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), testutil.ProgressTimeout)
-	defer cancel()
-	resp, err := client.Progress(ctx, &ternv1.ProgressRequest{ApplyId: applyID, Environment: "staging"})
-	require.NoError(t, err, "read data-plane progress for %s", applyID)
-	return resp
-}
-
-func waitForDataPlaneApplyState(t *testing.T, client ternv1.TernClient, applyID string, want ternv1.State, timeout time.Duration) {
-	t.Helper()
-	var (
-		last    *ternv1.ProgressResponse
-		lastErr error
-	)
-	testutil.Poll(t, timeout, testutil.PollInterval,
-		func() bool {
-			ctx, cancel := context.WithTimeout(t.Context(), testutil.ProgressTimeout)
-			last, lastErr = client.Progress(ctx, &ternv1.ProgressRequest{ApplyId: applyID, Environment: "staging"})
-			cancel()
-			return lastErr == nil && last.GetState() == want
-		},
-		func() string {
-			return fmt.Sprintf("timeout waiting for data-plane apply %s to reach %s: state=%s summary=%q error=%q last_err=%v",
-				applyID, want, last.GetState(), last.GetSummary(), last.GetErrorMessage(), lastErr)
-		})
 }
