@@ -1754,8 +1754,11 @@ A refused command prints no acknowledgement. It writes the refusal to stdout
 as the JSON error shown above and exits non-zero.
 
 `cancel --json` needs `--auto-approve`, since it cannot ask, and a cancel
-cannot be undone. It waits briefly for the cancel to settle, as it does
-without `--json`, and reports the state the apply ended in as `end_state`:
+cannot be undone. The step running now may decline a cancel. In that case,
+without `--auto-approve`, it sends nothing and reports `declined` with the
+step's `reason` rather than asking for the flag. Once it sends the cancel, it
+waits briefly for the cancel to settle, as it does without `--json`, and
+reports the state the apply ended in as `end_state`:
 
 | `outcome` | Meaning |
 |---|---|

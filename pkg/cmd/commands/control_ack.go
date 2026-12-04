@@ -34,7 +34,8 @@ const (
 	// cancel acted.
 	controlOutcomeOvertaken = "overtaken"
 	// controlOutcomeDeclined means the schema change declined the cancel and
-	// keeps running.
+	// keeps running. A cancel without --auto-approve that the running step
+	// would decline is reported the same way, and is never sent.
 	controlOutcomeDeclined = "declined"
 )
 
