@@ -2136,7 +2136,7 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		if t.TableName == "" {
 			continue
 		}
-		data.Tables = append(data.Tables, TableProgressData{
+		row := TableProgressData{
 			TableName:       t.TableName,
 			DDL:             t.DDL,
 			Status:          state.NormalizeState(t.Status),
@@ -2157,10 +2157,55 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 			Shards:              shardProgressFromResponse(t.Shards),
 			PlannedShards:       int(t.PlannedShards),
 			Started:             t.StartedAt != "",
-		})
+		}
+		rows, err := RowsPerStatement(resp.DatabaseType, t.TableName, row)
+		if err != nil {
+			slog.Warn("progress comment renders a table as one row: its DDL could not be read as one row per statement",
+				"apply_id", resp.ApplyID, "table", t.TableName, "error", err)
+			rows = []TableProgressData{row}
+		}
+		data.Tables = append(data.Tables, rows...)
 	}
 
 	return data
+}
+
+// RowsPerStatement expands one step's row into one row per statement when
+// the step is a set of new objects run as one transaction, as
+// presentation.StepStatements reads it, and returns the row alone otherwise,
+// or when the row carries shards. table is the step's own table. Every row
+// carries the step's state, since the statements commit or roll back
+// together. The step's progress, error and shards stay on the row for its own
+// table, which the apply's error names, and the other rows are marked as
+// continuing the step, so they render once. The CLI splits its rows from the
+// same reading.
+func RowsPerStatement(databaseType, table string, row TableProgressData) ([]TableProgressData, error) {
+	if len(row.Shards) > 0 {
+		return []TableProgressData{row}, nil
+	}
+	stmts, err := presentation.StepStatements(databaseType, table, row.DDL)
+	if err != nil {
+		return nil, err
+	}
+	if stmts == nil {
+		return []TableProgressData{row}, nil
+	}
+	rows := make([]TableProgressData, 0, len(stmts))
+	for _, stmt := range stmts {
+		r := row
+		if !stmt.CarriesStep {
+			r = TableProgressData{
+				Namespace:     row.Namespace,
+				Status:        row.Status,
+				IsInstant:     row.IsInstant,
+				Started:       row.Started,
+				ContinuesStep: true,
+			}
+		}
+		r.TableName, r.DDL, r.ChangeType = stmt.Object, stmt.DDL, stmt.ChangeType
+		rows = append(rows, r)
+	}
+	return rows, nil
 }
 
 // shardProgressFromResponse is a table's per-shard progress as the progress

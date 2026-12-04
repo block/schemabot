@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -356,4 +357,30 @@ func TestFormatSummaryCommentNamesAndCountsEveryObjectAStepChanged(t *testing.T)
 		assert.Contains(t, body, "Apply details (3 statements)")
 		assert.NotContains(t, body, "tables)")
 	})
+}
+
+// A step creates the order_kind type and the orders table in one transaction,
+// and the transaction fails. The apply's error names the step's table, so the
+// error stays on the orders row: it reads once, and the type's row shows only
+// the step's failed state.
+func TestFormatSummaryCommentKeepsAFailedSetsErrorOnItsTable(t *testing.T) {
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-example-2",
+		Database:        "app",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Engine:          "postgres",
+		Environment:     "staging",
+		State:           state.Apply.Failed,
+		ErrorMessage:    presentation.TableFailedReason("orders", "column kind is of a type that is not allowed here"),
+	}
+	body := formatSummaryComment(apply, []*storage.Task{{
+		DatabaseType: storage.DatabaseTypePostgres, Namespace: "app", TableName: "orders", DDLAction: "create", State: state.Task.Failed,
+		DDL:          "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL);",
+		ErrorMessage: "column kind is of a type that is not allowed here",
+	}}, nil, "")
+
+	assert.Contains(t, body, "**`order_kind`**")
+	assert.Contains(t, body, "**`orders`**")
+	assert.Equal(t, 1, strings.Count(body, "column kind is of a type that is not allowed here"), "the step's error reads once:\n%s", body)
+	assert.Contains(t, body, "table orders failed: column kind")
 }
