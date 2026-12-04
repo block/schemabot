@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // ProgressCmd watches schema change progress for a specific apply.
@@ -48,6 +49,9 @@ func (cmd *ProgressCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	if cmd.JSON {
+		// A set of new objects reads as one row per statement, as it does in
+		// the terminal view and the PR comment.
+		result.Tables = presentation.ProgressRowsPerStatement(result.DatabaseType, result.ApplyID, result.Tables)
 		return writeJSON(result)
 	}
 

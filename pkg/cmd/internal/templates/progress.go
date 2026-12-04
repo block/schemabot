@@ -25,7 +25,7 @@ const indentTable = "     " // 5 spaces — matches "  ── " in FormatKeyspac
 // progressSymbol returns a Terraform-style prefix for the change type.
 func progressSymbol(changeType string) string {
 	switch ddl.OpToStatementType(changeType) {
-	case ddl.StatementCreateTable:
+	case ddl.StatementCreateTable, ddl.StatementCreateType:
 		return "+ "
 	case ddl.StatementDropTable:
 		return "- "

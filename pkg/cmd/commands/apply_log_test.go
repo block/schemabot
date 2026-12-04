@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // captureOutput captures stdout during fn execution.
@@ -223,7 +224,7 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 			}
 
 			output := captureOutput(t, func() {
-				e.emitTableStateChange(tbl, tt.status, ts)
+				e.emitTableStateChange(tbl, tt.status, ts, time.Time{})
 			})
 			plain := stripANSI(output)
 
@@ -353,7 +354,7 @@ func TestLogEmitter_EmitApplySummary(t *testing.T) {
 		}
 
 		output := captureOutput(t, func() {
-			e.emitApplySummary("completed", tableStates, time.Now().Add(-2*time.Minute), "")
+			e.emitApplySummary("completed", tableStates, time.Now().Add(-2*time.Minute), time.Time{}, time.Time{}, "")
 		})
 		plain := stripANSI(output)
 
@@ -372,7 +373,7 @@ func TestLogEmitter_EmitApplySummary(t *testing.T) {
 		}
 
 		output := captureOutput(t, func() {
-			e.emitApplySummary("failed", tableStates, time.Now().Add(-30*time.Second), "schema change failed: syntax error")
+			e.emitApplySummary("failed", tableStates, time.Now().Add(-30*time.Second), time.Time{}, time.Time{}, "schema change failed: syntax error")
 		})
 		plain := stripANSI(output)
 
@@ -391,7 +392,7 @@ func TestLogEmitter_EmitApplySummary(t *testing.T) {
 		}
 
 		output := captureOutput(t, func() {
-			e.emitApplySummary("stopped", tableStates, time.Now(), "")
+			e.emitApplySummary("stopped", tableStates, time.Now(), time.Time{}, time.Time{}, "")
 		})
 		plain := stripANSI(output)
 
@@ -726,4 +727,31 @@ func TestMsgColor(t *testing.T) {
 	assert.Equal(t, ansiYellow, msgColor("Table started"))
 	assert.Equal(t, ansiYellow, msgColor("Cutting over"))
 	assert.Equal(t, "", msgColor("Copying rows"))
+}
+
+// An apply that created an enum type, a table that uses it and an index in
+// one transaction finished two seconds after it started. Replaying its log
+// prints one row per statement, as the terminal view and the PR comment do,
+// stamps each line with the time the apply recorded, and reports the two
+// seconds it ran rather than the time since it started.
+func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes(t *testing.T) {
+	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-set", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		StartedAt: started, CompletedAt: finished,
+		Tables: []*apitypes.TableProgressResponse{{
+			TaskID: "task-001", TableName: "orders", Status: state.Apply.Completed, ChangeType: "create",
+			StartedAt: started, CompletedAt: finished,
+			DDL: "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);",
+		}},
+	})
+
+	for _, object := range []string{"order_kind", "orders", "orders_kind_idx"} {
+		assert.Equal(t, 1, strings.Count(output, "Table started table="+object+" "), "one started line per statement: %s", output)
+		assert.Equal(t, 1, strings.Count(output, "Table complete table="+object+" "), "one complete line per statement: %s", output)
+	}
+	assert.Contains(t, output, `tables="3/3 succeeded"`)
+	assert.Contains(t, output, "10:00:00 Table started table=order_kind")
+	assert.Contains(t, output, "10:00:02 Table complete table=orders_kind_idx duration=2s")
+	assert.Regexp(t, `10:00:02 Apply completed duration=2s`, output, "the summary reports how long the apply ran")
 }
