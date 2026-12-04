@@ -454,9 +454,10 @@ func TestEngineApplyEnumLabelRefusedWithoutOwnership(t *testing.T) {
 
 // A types file the live type cannot converge onto has no plan that reaches
 // it: PostgreSQL cannot drop or move an enum label, and a plan never
-// replaces a type. Each case fails the plan with an error naming the
-// schema file, the type, and what blocks it, as a problem of that file, and
-// returns no partial plan, not even the labels it could add.
+// replaces a type. Each case blocks the type with a reason naming the schema
+// file, the type, and what blocks it, as a problem of that file, and plans
+// no partial change to the type, not even the labels it could add. The
+// other files still plan.
 func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
 	ordersTable := func(labels string) string {
 		return `CREATE TYPE public.order_status AS ENUM ` + labels + `;
@@ -502,10 +503,16 @@ func TestEnginePlanEnumTypeFileRefusals(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := planEnumFilesAgainst(t, tt.database, tt.setup, tt.files)
-			require.Error(t, err)
-			assert.Nil(t, result, "a refused types file returns no partial plan")
-			assert.ErrorContains(t, err, "- public/order_status.sql: unsupported schema change: "+tt.reason)
-			assert.NotContains(t, err.Error(), "plan PostgreSQL schema in", "the refusal names the file, not the planner's wraps")
+			require.NoError(t, err, "a refused types file blocks its type, not the plan")
+			blocked := blockedReasons(t, result)
+			require.Contains(t, blocked, "order_status")
+			assert.Contains(t, blocked["order_status"], "public/order_status.sql: unsupported schema change: "+tt.reason)
+			assert.NotContains(t, blocked["order_status"], "plan PostgreSQL schema in", "the refusal names the file, not the planner's wraps")
+			for _, change := range result.Changes {
+				for _, tc := range change.TableChanges {
+					assert.Empty(t, tc.DDL, "the refused type plans no partial change, and the other files plan none: %s", tc.Table)
+				}
+			}
 		})
 	}
 }
