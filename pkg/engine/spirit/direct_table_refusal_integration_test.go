@@ -163,20 +163,144 @@ func TestEngine_Plan_ForeignKeyTablesRouteDirect(t *testing.T) {
 	assert.Empty(t, changes["fk_standalone"].ModeReason)
 }
 
-// A table the copy process refuses but direct execution cannot take, because
-// it is above the policy's bound, is not blocked: the engine may still
-// complete the statement with MySQL's native DDL, so the plan leaves it on
-// the default path with no verdict, as it did before the table check existed.
-func TestEngine_Plan_ForeignKeyTablesAboveBoundStayOnEngine(t *testing.T) {
+// Above the policy's bound, a table the copy process refuses is blocked only
+// when the engine's default path is certain to fail it. The child holds a
+// foreign key of its own, which only its own statement could drop, and a
+// TIMESTAMP to DATETIME change requires a copy, so the plan blocks it and says
+// why. The parent is refused only because the child's
+// foreign key references it, which a direct statement on the child can drop
+// before the engine runs, so it stays on the default path with no verdict, as
+// does the table outside the relationship.
+func TestEngine_Plan_ForeignKeyTablesAboveBound(t *testing.T) {
 	dsn, db := setupTestMySQL(t)
 	createForeignKeyPair(t, db)
 
 	changes := planForeignKeyPair(t, dsn, byteBoundPolicyMetadata(1))
 
-	for table, change := range changes {
-		assert.Empty(t, change.ExecutionMode, "table %s", table)
-		assert.Empty(t, change.ModeReason, "table %s", table)
+	assert.Equal(t, engine.ExecutionModeBlocked, changes["fk_owners"].ExecutionMode)
+	assert.Equal(t, "tables with existing foreign key constraints are not supported, "+
+		"and the schema change engine cannot make the change with native MySQL DDL either, because it changes the type of column `created_at`; "+
+		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
+		changes["fk_owners"].ModeReason)
+	for _, table := range []string{"fk_groups", "fk_standalone"} {
+		assert.Empty(t, changes[table].ExecutionMode, "table %s", table)
+		assert.Empty(t, changes[table].ModeReason, "table %s", table)
 	}
+}
+
+// ownersWithColumns is the child's declared schema with its foreign key kept
+// and the given column definitions between id and the key.
+func ownersWithColumns(columns string) map[string]string {
+	files := foreignKeyPairSchema()
+	files["fk_groups.sql"] = "CREATE TABLE fk_groups (id BIGINT NOT NULL AUTO_INCREMENT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (id))"
+	files["fk_owners.sql"] = "CREATE TABLE fk_owners (id BIGINT NOT NULL AUTO_INCREMENT, " + columns + ", " +
+		"PRIMARY KEY (id), KEY idx_group_id (group_id), " +
+		"CONSTRAINT fk_owners_group_id FOREIGN KEY (group_id) REFERENCES fk_groups (id) ON DELETE CASCADE)"
+	files["fk_standalone.sql"] = "CREATE TABLE fk_standalone (id BIGINT NOT NULL AUTO_INCREMENT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (id))"
+	return files
+}
+
+// columnOrder returns table's column names in their order on the target.
+func columnOrder(t *testing.T, db *sql.DB, table string) []string {
+	t.Helper()
+	rows, err := db.QueryContext(t.Context(), `
+		SELECT COLUMN_NAME FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`, table)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(rows)
+	var columns []string
+	for rows.Next() {
+		var column string
+		require.NoError(t, rows.Scan(&column))
+		columns = append(columns, column)
+	}
+	require.NoError(t, rows.Err())
+	return columns
+}
+
+// Reordering a column of a foreign key's child above the policy's bound is
+// blocked at plan time: the copy process refuses the table, the move requires a
+// copy, and direct execution cannot take a table that large.
+// The plan says so before the operator confirms, instead of the apply failing
+// part-way through.
+func TestEngine_Plan_ForeignKeyChildReorderAboveBoundBlocked(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	createForeignKeyPair(t, db)
+
+	changes := planTables(t, dsn, byteBoundPolicyMetadata(1),
+		ownersWithColumns("created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, group_id BIGINT NOT NULL"))
+	require.Len(t, changes, 1, "the plan alters only the child")
+	change := changes["fk_owners"]
+	assert.Contains(t, change.DDL, "AFTER")
+	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
+	assert.Regexp(t, "^tables with existing foreign key constraints are not supported, "+
+		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `(group_id|created_at)`; "+
+		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes$",
+		change.ModeReason)
+}
+
+// A metadata-only change on the same child stays on the engine's default path
+// and completes there: an added nullable column is INSTANT, so MySQL's native
+// DDL finishes it before the copy process would refuse the table.
+func TestEngine_ForeignKeyChildMetadataChangeAboveBoundCompletesOnEngine(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	createForeignKeyPair(t, db)
+
+	changes := planTables(t, dsn, byteBoundPolicyMetadata(1),
+		ownersWithColumns("group_id BIGINT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, note VARCHAR(20) DEFAULT NULL"))
+	require.Len(t, changes, 1, "the plan alters only the child")
+	assert.Contains(t, changes["fk_owners"].DDL, "ADD COLUMN `note`")
+	assert.Empty(t, changes["fk_owners"].ExecutionMode)
+	assert.Empty(t, changes["fk_owners"].ModeReason)
+
+	database := applyAlters(t, dsn, changes, []string{"fk_owners"}, directPolicy{Enabled: true, MaxTableBytes: 1})
+
+	assert.Equal(t, "varchar(20)", columnType(t, db, "fk_owners", "note"))
+	assert.Equal(t, 2, rowCount(t, db, "fk_owners"))
+	assert.Equal(t, 1, foreignKeyCount(t, db, database, "fk_owners"), "the foreign key is untouched")
+}
+
+// A parent refused only because a child's foreign key references it stays on
+// the default path even for a change that requires a copy: a direct
+// statement on the child in the same apply may drop that foreign key before
+// the engine runs, so the failure is not certain at plan time.
+func TestEngine_Plan_ForeignKeyParentReorderAboveBoundStaysOnEngine(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	createForeignKeyPair(t, db)
+
+	files := ownersWithColumns("group_id BIGINT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP")
+	files["fk_groups.sql"] = "CREATE TABLE fk_groups (created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, id BIGINT NOT NULL AUTO_INCREMENT, PRIMARY KEY (id))"
+	changes := planTables(t, dsn, byteBoundPolicyMetadata(1), files)
+	require.Len(t, changes, 1, "the plan alters only the parent")
+	assert.Contains(t, changes["fk_groups"].DDL, "FIRST")
+	assert.Empty(t, changes["fk_groups"].ExecutionMode)
+	assert.Empty(t, changes["fk_groups"].ModeReason)
+}
+
+// The apply re-judges every ALTER before running any. A reorder on the child,
+// above the bound, fails the apply before the table outside the relationship
+// is altered, with a reason the pull request can show, and both tables are as
+// they were.
+func TestEngine_ExecuteAlterPhase_ForeignKeyChildReorderAboveBoundRefused(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	createForeignKeyPair(t, db)
+	before := columnOrder(t, db, "fk_owners")
+
+	_, state, errorMessage := runAlters(t, dsn, []string{"fk_standalone", "fk_owners"},
+		[]string{
+			"ALTER TABLE `fk_standalone` MODIFY COLUMN `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP",
+			"ALTER TABLE `fk_owners` MODIFY COLUMN `group_id` bigint NOT NULL AFTER `created_at`",
+		},
+		directPolicy{Enabled: true, MaxTableBytes: 1})
+
+	require.Equal(t, engine.StateFailed, state)
+	assert.Equal(t, `Statement on table "fk_owners" cannot run on the schema change engine or directly: `+
+		"tables with existing foreign key constraints are not supported, "+
+		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `group_id`; "+
+		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
+		errorMessage)
+	assert.Equal(t, before, columnOrder(t, db, "fk_owners"), "the child is untouched")
+	assert.Equal(t, "timestamp", columnType(t, db, "fk_standalone", "created_at"), "no other table ran")
 }
 
 // Without a direct execution policy the table check does not apply, and the

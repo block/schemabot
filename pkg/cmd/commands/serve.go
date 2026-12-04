@@ -16,7 +16,8 @@ import (
 
 // ServeCmd starts the SchemaBot HTTP API server.
 type ServeCmd struct {
-	Tunnel bool `help:"Give the webhook endpoint a public address through a tunnel and point the GitHub App at it, for a server with no public address of its own. Only the webhook endpoint is reachable through the tunnel."`
+	Tunnel bool `xor:"deliveries" help:"Give the webhook endpoint a public address through a tunnel and point the GitHub App at it, for a server with no public address of its own. Only the webhook endpoint is reachable through the tunnel."`
+	Poll   bool `xor:"deliveries" help:"Read the GitHub App's events from its delivery log instead of receiving webhooks, for a server GitHub cannot reach, such as one on a laptop. The server only makes requests to GitHub, with nothing in between."`
 }
 
 // Run loads the server configuration from the environment and starts the
@@ -53,6 +54,9 @@ func (cmd *ServeCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	if provider != nil {
 		opts = append(opts, serve.WithWebhookTunnel(*provider))
+	}
+	if cmd.Poll {
+		opts = append(opts, serve.WithDeliveryPolling())
 	}
 	return serve.Run(ctx, serverConfig, opts...)
 }

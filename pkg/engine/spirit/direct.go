@@ -661,6 +661,14 @@ const (
 	// permits, and otherwise stays on the default path, as it would without
 	// the check.
 	tableRefused
+	// tableRefusedAndCopyRequired: the copy process refuses the table because
+	// the table holds a foreign key of its own (check.TableRefusal), and the
+	// statement requires a copy (check.RequiresCopy), so the engine's default
+	// path fails it whatever else the apply runs. Only the statement itself
+	// could drop the table's own foreign key, and it is the statement the copy
+	// would run. It runs directly when the policy permits, and is blocked
+	// otherwise, as a statementRefused one is.
+	tableRefusedAndCopyRequired
 )
 
 // classifyRefusal judges stmt on table against the target. The statement
@@ -691,10 +699,42 @@ func classifyRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarge
 	if err != nil {
 		return "", notRefused, tableCheckReadError(table, err)
 	}
-	if refused {
-		return reason, tableRefused, nil
+	if !refused {
+		return "", notRefused, nil
 	}
-	return "", notRefused, nil
+	requires, copyReason, err := copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable)
+	if err != nil {
+		return "", notRefused, fmt.Errorf("judge whether the statement on table %q requires a copy: %w", table, err)
+	}
+	if requires {
+		logger.Info("the copy process refuses a table whose statement requires a copy",
+			"database", database, "table", table, "reason", reason, "copy_required_by", copyReason)
+		return fmt.Sprintf("%s, and the schema change engine cannot make the change with native MySQL DDL either, because it %s", reason, copyReason), tableRefusedAndCopyRequired, nil
+	}
+	return reason, tableRefused, nil
+}
+
+// copyRequiredOnOwnForeignKeyTable reports whether stmt requires a copy
+// (check.RequiresCopy) on a table whose current definition declares a foreign
+// key of its own, and the clause that requires it. On such a table the copy
+// process refuses the statement whatever else the apply runs, so the engine's
+// default path fails it. A table that is refused only because other tables'
+// foreign keys reference it, or because of its triggers, answers false: it can
+// be accepted by the time the engine runs, since a direct statement on a child
+// that drops its foreign key runs first. A false answer from RequiresCopy
+// leaves the statement on the default path.
+func copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable string) (requires bool, reason string, err error) {
+	if currentCreateTable == "" {
+		return false, "", nil
+	}
+	current, err := statement.ParseCreateTable(currentCreateTable)
+	if err != nil {
+		return false, "", fmt.Errorf("parse the current table definition: %w", err)
+	}
+	if !current.Constraints.HasForeignKeys() {
+		return false, "", nil
+	}
+	return check.RequiresCopy(stmt, currentCreateTable)
 }
 
 // tableCheckReadError is the failure of reading table's foreign keys and
@@ -794,6 +834,9 @@ func (e *Engine) routeAlterStatements(ctx context.Context, target *lazyTargetDB,
 			// with no sentence around it to establish which engine is meant.
 			if !policy.Enabled {
 				return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q is not supported by the schema change engine and direct execution is not enabled for this database: %s", table, reason)
+			}
+			if kind == tableRefusedAndCopyRequired {
+				return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q cannot run on the schema change engine or directly: %s", table, decision.modeReason)
 			}
 			return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q cannot run directly: %s", table, decision.modeReason)
 		}

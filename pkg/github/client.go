@@ -88,7 +88,8 @@ type Client struct {
 
 	// appTransportBase is the transport requests signed with the App JWT go
 	// out on (the slug fetch, installation lookups, the installation list).
-	// Nil means http.DefaultTransport; tests set it to answer without GitHub.
+	// Nil means http.DefaultTransport; WithAppTransport sets it, and tests set
+	// it to answer without GitHub.
 	appTransportBase http.RoundTripper
 
 	// slugFetchMu serialises slug-fetch attempts so concurrent
@@ -150,6 +151,15 @@ type ClientOption func(*Client)
 func WithTrustedCheckAppSlugs(slugs []string) ClientOption {
 	return func(c *Client) {
 		c.trustedCheckAppSlugs = slugs
+	}
+}
+
+// WithAppTransport sets the transport that requests signed with the App
+// JWT go out on, such as the delivery log reads. Nil keeps
+// http.DefaultTransport.
+func WithAppTransport(transport http.RoundTripper) ClientOption {
+	return func(c *Client) {
+		c.appTransportBase = transport
 	}
 }
 
