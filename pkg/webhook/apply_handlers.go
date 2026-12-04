@@ -1754,7 +1754,9 @@ func (h *Handler) unlockedAppliedChange(ctx context.Context, repo string, pr int
 			"lock_repository", lock.Repository, "lock_pr", lock.PullRequest, "error", err)
 		return nil
 	}
-	standing := standingAppliesBy(applies, lock)
+	standing := standingAppliesBy(applies, lock, func(source *storage.Apply) rollbackRemainder {
+		return h.rollbackRemainder(ctx, source)
+	})
 	if len(standing) == 0 {
 		h.logger.Debug("released lock's holder has no applied change on the database", "repo", repo, "pr", pr,
 			"database", lock.DatabaseName, "database_type", lock.DatabaseType, "lock_repository", lock.Repository, "lock_pr", lock.PullRequest)
@@ -1797,7 +1799,11 @@ func (h *Handler) unlockedAppliedChange(ctx context.Context, repo string, pr int
 // in one environment are replayed in order: an apply stands, and a rollback
 // undoes the most recent one still standing. A PR that applied twice and
 // rolled back only the second still has the first standing.
-func standingAppliesBy(applies []*storage.Apply, lock *storage.Lock) []templates.StandingApply {
+//
+// A rollback reverses table changes only, so an apply whose rollback kept a
+// change, or whose rollback's remainder could not be read (remainderOf), is
+// still named when nothing else stands in its environment.
+func standingAppliesBy(applies []*storage.Apply, lock *storage.Lock, remainderOf func(*storage.Apply) rollbackRemainder) []templates.StandingApply {
 	byEnvironment := map[string][]*storage.Apply{}
 	for _, a := range applies {
 		if a.Database != lock.DatabaseName || !strings.EqualFold(a.Repository, lock.Repository) || a.PullRequest != lock.PullRequest {
@@ -1813,20 +1819,88 @@ func standingAppliesBy(applies []*storage.Apply, lock *storage.Lock) []templates
 		completed := byEnvironment[environment]
 		slices.SortFunc(completed, func(a, b *storage.Apply) int { return cmp.Compare(a.ID, b.ID) })
 		var stack []*storage.Apply
+		// partlyUndone is the latest rolled-back apply whose rollback left
+		// part of its change, or may have, on the database.
+		var partlyUndone *templates.StandingApply
 		for _, a := range completed {
 			if !a.IsRollback() {
 				stack = append(stack, a)
 				continue
 			}
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				continue
+			}
+			source := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			switch remainderOf(source) {
+			case rollbackKeptChanges:
+				partlyUndone = &templates.StandingApply{ApplyID: source.ApplyIdentifier, Environment: environment, RollbackKept: true}
+			case rollbackRemainderUnknown:
+				partlyUndone = &templates.StandingApply{ApplyID: source.ApplyIdentifier, Environment: environment, RollbackUnchecked: true}
+			case rollbackUndidAll:
+				// The rollback restored everything, so nothing of source stands.
 			}
 		}
-		if len(stack) > 0 {
+		switch {
+		case len(stack) > 0:
 			standing = append(standing, templates.StandingApply{ApplyID: stack[len(stack)-1].ApplyIdentifier, Environment: environment})
+		case partlyUndone != nil:
+			standing = append(standing, *partlyUndone)
 		}
 	}
 	return standing
+}
+
+// rollbackRemainder is what a completed rollback left of the apply it rolled
+// back.
+type rollbackRemainder int
+
+const (
+	// rollbackUndidAll is a rollback that restored everything the apply changed.
+	rollbackUndidAll rollbackRemainder = iota
+	// rollbackKeptChanges is a rollback that kept PostgreSQL types the apply
+	// created or changed.
+	rollbackKeptChanges
+	// rollbackRemainderUnknown is a rollback whose remainder could not be read.
+	rollbackRemainderUnknown
+)
+
+// rollbackRemainder reads what a rollback of source kept. A rollback reverses
+// table changes only, so on PostgreSQL it keeps the types source created or
+// changed, which source's stored plan lists. Other engines have no such
+// changes. A plan that cannot be read is logged and reported as unknown, so
+// the confirmation never calls a database free that may still carry the
+// change.
+func (h *Handler) rollbackRemainder(ctx context.Context, source *storage.Apply) rollbackRemainder {
+	if source.DatabaseType != storage.DatabaseTypePostgres {
+		return rollbackUndidAll
+	}
+	if source.PlanID == 0 {
+		h.logger.Warn("unlock confirmation cannot read what a rollback kept: the rolled-back apply has no stored plan",
+			append(source.LogAttrs(), "operation", "unlock")...)
+		return rollbackRemainderUnknown
+	}
+	plan, err := h.service.Storage().Plans().GetByID(ctx, source.PlanID)
+	if err != nil {
+		h.logger.Warn("unlock confirmation cannot read what a rollback kept: plan lookup failed",
+			append(source.LogAttrs(), "operation", "unlock", "error", err)...)
+		return rollbackRemainderUnknown
+	}
+	if plan == nil {
+		h.logger.Warn("unlock confirmation cannot read what a rollback kept: the rolled-back apply's plan is missing",
+			append(source.LogAttrs(), "operation", "unlock")...)
+		return rollbackRemainderUnknown
+	}
+	kept, err := plan.RollbackKeptChanges()
+	if err != nil {
+		h.logger.Warn("unlock confirmation cannot read what a rollback kept: the plan's changes could not be read",
+			append(source.LogAttrs(), "operation", "unlock", "plan_id", plan.PlanIdentifier, "error", err)...)
+		return rollbackRemainderUnknown
+	}
+	if len(kept) == 0 {
+		return rollbackUndidAll
+	}
+	return rollbackKeptChanges
 }
 
 // lockedDatabaseApplyForComment looks up the running apply for a lock-conflict

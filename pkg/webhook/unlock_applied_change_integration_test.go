@@ -201,3 +201,98 @@ func TestE2EUnlockWithoutTheHoldersMergeStateDoesNotClaimItIsOpen(t *testing.T) 
 	body := unlockPRAndReadComment(t, svc, holderUnreadable)
 	assert.Contains(t, body, "⚠️ This PR applied `apply-8b9c0d1e2f3a4b5c` in staging to this database. If it has not merged, other PRs plan to undo that change until it does, so merge it before another PR applies here.")
 }
+
+// seedPostgresApplyWithPlan stores a completed PostgreSQL apply by
+// octocat/hello-world#1, with a stored plan of changes when changes is not
+// nil, and returns nothing: the unlock reads both back.
+func seedPostgresApplyWithPlan(t *testing.T, svc *api.Service, dbName, applyID string, options storage.ApplyOptions, changes []storage.TableChange) {
+	t.Helper()
+	var planID int64
+	if changes != nil {
+		var err error
+		planID, err = svc.Storage().Plans().Create(t.Context(), &storage.Plan{
+			PlanIdentifier: "plan-" + applyID,
+			Database:       dbName,
+			DatabaseType:   storage.DatabaseTypePostgres,
+			Repository:     "octocat/hello-world",
+			PullRequest:    1,
+			Environment:    "staging",
+			HeadSHA:        "abc123",
+			CreatedAt:      time.Now(),
+			Namespaces:     map[string]*storage.NamespacePlanData{"public": {Tables: changes}},
+		})
+		require.NoError(t, err)
+	}
+	_, err := svc.Storage().Applies().Create(t.Context(), &storage.Apply{
+		ApplyIdentifier: applyID,
+		PlanID:          planID,
+		Database:        dbName,
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Repository:      "octocat/hello-world",
+		PullRequest:     1,
+		Environment:     "staging",
+		Engine:          storage.EnginePostgres,
+		State:           state.Apply.Completed,
+		Options:         storage.MarshalApplyOptions(options),
+	})
+	require.NoError(t, err)
+}
+
+// lockHelloWorldPostgres gives octocat/hello-world#1 the PostgreSQL
+// database's lock.
+func lockHelloWorldPostgres(t *testing.T, svc *api.Service, dbName string) {
+	t.Helper()
+	acquireSettledLock(t, svc, &storage.Lock{
+		DatabaseName: dbName, DatabaseType: storage.DatabaseTypePostgres, Repository: "octocat/hello-world", PullRequest: 1, Owner: "octocat/hello-world#1",
+	})
+}
+
+// A PostgreSQL PR added an enum label and a column in one apply, then rolled
+// it back. The rollback dropped the column but kept the label, since a
+// rollback reverses table changes only, so the PR's change is still on the
+// database and the confirmation names the apply and what its rollback kept.
+func TestE2EUnlockAfterAPostgresRollbackThatKeptATypeNamesTheApply(t *testing.T) {
+	dbName := "webhook_unlock_rollback_kept_type"
+	svc := setupE2EService(t, dbName)
+	lockHelloWorldPostgres(t, svc, dbName)
+	seedPostgresApplyWithPlan(t, svc, dbName, "apply-9c0d1e2f3a4b5c6d", storage.ApplyOptions{}, []storage.TableChange{
+		{Table: "order_status", Operation: "alter_type", DDL: "ALTER TYPE public.order_status ADD VALUE 'refunded'"},
+		{Table: "orders", Operation: "alter", DDL: "ALTER TABLE public.orders ADD COLUMN note text"},
+	})
+	seedPostgresApplyWithPlan(t, svc, dbName, "apply-0d1e2f3a4b5c6d7e", storage.ApplyOptions{Rollback: true}, nil)
+
+	body := unlockPRAndReadComment(t, svc, holderOpen)
+	assert.Contains(t, body, "⚠️ This PR applied `apply-9c0d1e2f3a4b5c6d` in staging (its rollback kept the PostgreSQL types it changed) to this database. Until it merges, other PRs plan to undo that change, so merge it before another PR applies here.")
+	assert.NotContains(t, body, "now available for schema changes")
+}
+
+// A PostgreSQL apply that changed tables only is fully undone by its
+// rollback, so unlocking afterwards confirms as usual.
+func TestE2EUnlockAfterAPostgresRollbackOfTablesOnlyConfirmsAsUsual(t *testing.T) {
+	dbName := "webhook_unlock_rollback_tables_only"
+	svc := setupE2EService(t, dbName)
+	lockHelloWorldPostgres(t, svc, dbName)
+	seedPostgresApplyWithPlan(t, svc, dbName, "apply-1e2f3a4b5c6d7e8f", storage.ApplyOptions{}, []storage.TableChange{
+		{Table: "orders", Operation: "alter", DDL: "ALTER TABLE public.orders ADD COLUMN note text"},
+	})
+	seedPostgresApplyWithPlan(t, svc, dbName, "apply-2f3a4b5c6d7e8f9a", storage.ApplyOptions{Rollback: true}, nil)
+
+	body := unlockPRAndReadComment(t, svc, holderOpen)
+	assert.Contains(t, body, "The database is now available for schema changes.")
+	assert.NotContains(t, body, "⚠️")
+}
+
+// When the plan of a rolled-back PostgreSQL apply cannot be read, the
+// confirmation cannot tell whether the rollback kept a type, so it names the
+// apply and says so rather than calling the database free.
+func TestE2EUnlockAfterAPostgresRollbackWithoutItsPlanSaysItCouldNotCheck(t *testing.T) {
+	dbName := "webhook_unlock_rollback_unread_plan"
+	svc := setupE2EService(t, dbName)
+	lockHelloWorldPostgres(t, svc, dbName)
+	seedPostgresApplyWithPlan(t, svc, dbName, "apply-3a4b5c6d7e8f9a0b", storage.ApplyOptions{}, nil)
+	seedPostgresApplyWithPlan(t, svc, dbName, "apply-4b5c6d7e8f9a0b1c", storage.ApplyOptions{Rollback: true}, nil)
+
+	body := unlockPRAndReadComment(t, svc, holderOpen)
+	assert.Contains(t, body, "⚠️ This PR applied `apply-3a4b5c6d7e8f9a0b` in staging (SchemaBot could not read what its rollback kept) to this database.")
+	assert.NotContains(t, body, "now available for schema changes")
+}

@@ -442,6 +442,29 @@ type UnlockedAppliedChange struct {
 type StandingApply struct {
 	ApplyID     string
 	Environment string
+	// RollbackKept reports that the apply was rolled back and the rollback
+	// kept the PostgreSQL types the apply created or changed, since a
+	// rollback reverses table changes only.
+	RollbackKept bool
+	// RollbackUnchecked reports that the apply was rolled back and what the
+	// rollback kept could not be read, so the change may still be there.
+	RollbackUnchecked bool
+}
+
+// standingApplyName names a standing apply for the unlock confirmation, with
+// what its rollback kept when one ran.
+func standingApplyName(a StandingApply) string {
+	name := fmt.Sprintf("`%s`", a.ApplyID)
+	if a.Environment != "" {
+		name += " in " + a.Environment
+	}
+	switch {
+	case a.RollbackKept:
+		name += " (its rollback kept the PostgreSQL types it changed)"
+	case a.RollbackUnchecked:
+		name += " (SchemaBot could not read what its rollback kept)"
+	}
+	return name
 }
 
 // RenderUnlockSuccess renders a confirmation when a lock is released. When
@@ -464,11 +487,7 @@ func RenderUnlockSuccess(database, environment, releasedBy string, applied *Unlo
 	}
 	names := make([]string, 0, len(applied.Applies))
 	for _, a := range applied.Applies {
-		name := fmt.Sprintf("`%s`", a.ApplyID)
-		if a.Environment != "" {
-			name += " in " + a.Environment
-		}
-		names = append(names, name)
+		names = append(names, standingApplyName(a))
 	}
 	change := "that change"
 	if len(names) > 1 {

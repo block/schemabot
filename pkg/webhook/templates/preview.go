@@ -1917,6 +1917,16 @@ func PreviewCommentUnlockAppliedChange() string {
 	})
 }
 
+// PreviewCommentUnlockRollbackKept renders a sample "lock released"
+// confirmation on a PostgreSQL PR whose rollback kept the types its apply
+// changed.
+func PreviewCommentUnlockRollbackKept() string {
+	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy, &UnlockedAppliedChange{
+		Applies:  []StandingApply{{ApplyID: "apply-a1b2c3d4e5f6", Environment: "staging", RollbackKept: true}},
+		HolderPR: 42, ThisPR: true,
+	})
+}
+
 // PreviewCommentApplyBlockedByOtherPR renders a sample "blocked by other PR" comment.
 func PreviewCommentApplyBlockedByOtherPR() string {
 	return RenderApplyBlockedByOtherPR(ApplyLockConflictData{

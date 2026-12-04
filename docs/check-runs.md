@@ -754,7 +754,8 @@ and still has an applied change on the database, the confirmation names the
 latest such apply in each environment and says that other PRs plan to undo the
 change until the PR merges. A rollback undoes only the latest change still
 standing, so a PR that applied twice and rolled back once still has its first
-change. Unlock does not
+change. On PostgreSQL a rollback keeps the types its apply created or changed,
+so an apply whose rollback kept one is still named. Unlock does not
 make the required aggregate check pass; if the PR still contains unapplied schema changes, the
 aggregate remains blocked until a new plan shows no changes or the changes are
 applied.

@@ -31,4 +31,14 @@ func TestRenderUnlockSuccessNamesTheHoldersAppliedChange(t *testing.T) {
 
 	unknown := RenderUnlockSuccess("testapp", "", "octocat", &UnlockedAppliedChange{Applies: staging, HolderPR: 171, ThisPR: true, MergeUnknown: true})
 	assert.Contains(t, unknown, "\n⚠️ This PR applied `apply-a1b2` in staging to this database. If it has not merged, other PRs plan to undo that change until it does, so merge it before another PR applies here.\n")
+
+	kept := RenderUnlockSuccess("testapp", "", "octocat", &UnlockedAppliedChange{
+		Applies: []StandingApply{{ApplyID: "apply-a1b2", Environment: "staging", RollbackKept: true}}, HolderPR: 171, ThisPR: true,
+	})
+	assert.Contains(t, kept, "\n⚠️ This PR applied `apply-a1b2` in staging (its rollback kept the PostgreSQL types it changed) to this database. Until it merges, other PRs plan to undo that change, so merge it before another PR applies here.\n")
+
+	unchecked := RenderUnlockSuccess("testapp", "", "octocat", &UnlockedAppliedChange{
+		Applies: []StandingApply{{ApplyID: "apply-a1b2", Environment: "staging", RollbackUnchecked: true}}, HolderPR: 171, ThisPR: true,
+	})
+	assert.Contains(t, unchecked, "\n⚠️ This PR applied `apply-a1b2` in staging (SchemaBot could not read what its rollback kept) to this database.")
 }
