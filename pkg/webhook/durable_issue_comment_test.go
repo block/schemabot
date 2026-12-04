@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // durableIssueCommentPayload renders an issue_comment created payload carrying
@@ -140,24 +143,33 @@ func durableIssueCommentEvent(comment string) *storage.WebhookEvent {
 
 // With durable dispatch enabled, a durably dispatched command acks fast by
 // persisting an inbox row rather than dispatching an in-process goroutine,
-// so a deploy after the ACK cannot drop the acknowledged command.
+// so a deploy after the ACK cannot drop the acknowledged command. Every
+// command the driver has a core for is queued here, so a command added to
+// the driver's table without a case here fails.
 func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 	tests := []struct {
 		name    string
+		command string
 		comment string
 		message string
 	}{
-		{name: "apply", comment: "schemabot apply -e production", message: "apply queued"},
-		{name: "apply-confirm", comment: "schemabot apply-confirm -e production", message: "apply-confirm queued"},
-		{name: "unlock", comment: "schemabot unlock", message: "unlock queued"},
-		{name: "rollback", comment: "schemabot rollback apply_123 -e production", message: "rollback queued"},
-		{name: "revert", comment: "schemabot revert apply_123 -e production", message: "revert queued"},
-		{name: "skip-revert", comment: "schemabot skip-revert apply_123 -e production", message: "skip-revert queued"},
-		{name: "rollback-confirm", comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
-		{name: "cutover", comment: "schemabot cutover apply_123 -e production", message: "cutover queued"},
-		{name: "release", comment: "schemabot release apply_123 -e production", message: "release queued"},
-		{name: "freeze approve", comment: "schemabot freeze approve ovr-1a2b3c", message: "freeze queued"},
+		{name: "apply", command: action.Apply, comment: "schemabot apply -e production", message: "apply queued"},
+		{name: "apply-confirm", command: action.ApplyConfirm, comment: "schemabot apply-confirm -e production", message: "apply-confirm queued"},
+		{name: "unlock", command: action.Unlock, comment: "schemabot unlock", message: "unlock queued"},
+		{name: "rollback", command: action.Rollback, comment: "schemabot rollback apply_123 -e production", message: "rollback queued"},
+		{name: "revert", command: action.Revert, comment: "schemabot revert apply_123 -e production", message: "revert queued"},
+		{name: "skip-revert", command: action.SkipRevert, comment: "schemabot skip-revert apply_123 -e production", message: "skip-revert queued"},
+		{name: "rollback-confirm", command: action.RollbackConfirm, comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
+		{name: "cutover", command: action.Cutover, comment: "schemabot cutover apply_123 -e production", message: "cutover queued"},
+		{name: "release", command: action.Release, comment: "schemabot release apply_123 -e production", message: "release queued"},
+		{name: "freeze approve", command: action.Freeze, comment: "schemabot freeze approve ovr-1a2b3c", message: "freeze queued"},
 	}
+	tested := make([]string, 0, len(tests))
+	for _, tt := range tests {
+		tested = append(tested, tt.command)
+	}
+	require.ElementsMatch(t, slices.Collect(maps.Keys(durableIssueCommentCores)), tested,
+		"every command the driver has a core for needs a case here")
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			events := newRecordingWebhookEventStore()
@@ -182,6 +194,21 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 			require.Equal(t, "12345", event.TenantID)
 			require.NotEmpty(t, event.Payload)
 		})
+	}
+}
+
+// Every PR comment command is either durably dispatched through a driver core
+// or deliberately handled in process, never neither: a command added to the
+// parser without a route in either place fails here rather than in review.
+func TestEveryCommentCommandHasOneDispatchRoute(t *testing.T) {
+	inProcess := []string{action.Plan, action.Help, action.Stop, action.Cancel, action.Start, action.FixLint}
+	for _, name := range CommandNames() {
+		_, durable := durableIssueCommentCores[name]
+		assert.NotEqual(t, durable, slices.Contains(inProcess, name),
+			"command %q must be in exactly one of durableIssueCommentCores and the in-process list", name)
+	}
+	for name := range durableIssueCommentCores {
+		assert.Contains(t, CommandNames(), name, "durableIssueCommentCores routes %q, which the parser does not know", name)
 	}
 }
 
@@ -577,6 +604,27 @@ func TestDurableIssueCommentDriverAnswersApplyThroughCore(t *testing.T) {
 	}
 	require.Empty(t, store.failed)
 	body := requireComment(t, comments, "environment-not-configured apply answer")
+	require.Contains(t, body, "## ❌ Apply Failed")
+	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+}
+
+// A routed apply-confirm command must reach its own core, not apply's: the
+// driver takes the enqueued row to the apply-confirm answer, whose heading
+// names apply-confirm, and completes the delivery.
+func TestDurableIssueCommentDriverAnswersApplyConfirmThroughCore(t *testing.T) {
+	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot apply-confirm -e staging"))
+	h, comments := newDurableIssueCommentCoreHarness(t, store, durableIssueCommentCoreConfig(), nil)
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the driven apply-confirm command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "environment-not-configured apply-confirm answer")
+	require.Contains(t, body, "## ❌ Apply-confirm Failed")
 	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
 }
 
@@ -1309,6 +1357,61 @@ func TestDurableIssueCommentDriverCancelledUnlockStopsLockReleases(t *testing.T)
 		require.FailNow(t, "expected the cancelled run to release its claim for re-drive")
 	}
 	require.Empty(t, store.completed, "a cancelled run must not complete the delivery")
+}
+
+// A driven unlock measures "acquired after the command" from when the delivery
+// reached SchemaBot, however late the driver claims it. A lock its owner held
+// before then is released; a lock acquired between receipt and the drive is
+// kept, and the PR is told to comment the command again.
+func TestDurableIssueCommentDriverUnlockReleasesOnlyLocksOlderThanTheDelivery(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name       string
+		receivedAt time.Time
+		lockedAt   time.Time
+		released   int
+		answer     string
+	}{
+		{
+			name:       "a lock held before the delivery arrived is released",
+			receivedAt: now,
+			lockedAt:   now.Add(-time.Hour),
+			released:   1,
+		},
+		{
+			name:       "a lock acquired after the delivery arrived is kept",
+			receivedAt: now.Add(-2 * time.Hour),
+			lockedAt:   now.Add(-time.Hour),
+			released:   0,
+			answer:     unlockStaleCommandMessage,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			event := durableIssueCommentEvent("schemabot unlock")
+			event.ReceivedAt = tt.receivedAt
+			store := newScriptedWebhookEventStore(event)
+			lock := prOwnedOrdersLock()
+			lock.CreatedAt = tt.lockedAt
+			lock.UpdatedAt = tt.lockedAt
+			locks := &cancelOnLookupLockStore{cancel: func() {}, locks: []*storage.Lock{lock}}
+			st := &durableWebhookTestStorage{webhookEvents: store, locks: locks, applies: &noActiveAppliesStore{}}
+			h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the driven unlock to complete its delivery")
+			}
+			assert.Equal(t, tt.released, locks.released)
+			if tt.answer != "" {
+				body := requireComment(t, comments, "stale unlock answer")
+				assert.Contains(t, body, tt.answer)
+			}
+		})
+	}
 }
 
 // Cancelling the driver's context (shutdown or lease loss) must reach the
