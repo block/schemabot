@@ -1692,11 +1692,89 @@ func TestFetchConfigRejectsUnusableExclusionEntries(t *testing.T) {
 			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			_, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
 
-			require.Error(t, err)
+			require.ErrorIs(t, err, ErrInvalidConfig)
 			assert.Contains(t, err.Error(), "invalid schemabot.yaml")
 			assert.Contains(t, err.Error(), tc.want)
 		})
 	}
+}
+
+// A schemabot.yaml that was read and is not a valid config is the answer for
+// that commit, since its content never changes, so every such failure matches
+// ErrInvalidConfig and keeps its own message. A file GitHub could not return
+// says nothing about the config, so it never matches ErrInvalidConfig and stays
+// a read failure a caller can retry.
+func TestFetchConfigReportsInvalidConfigsApartFromReadFailures(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml string
+		want string
+	}{
+		"yaml that does not parse": {
+			yaml: "database: [payments\n",
+			want: "invalid schemabot.yaml at schema/schemabot.yaml: yaml:",
+		},
+		"unknown field": {
+			yaml: "database: payments\ntype: mysql\nenvironment: staging\n",
+			want: "invalid schemabot.yaml at schema/schemabot.yaml: yaml:",
+		},
+		"missing database": {
+			yaml: "type: mysql\n",
+			want: "invalid schemabot.yaml at schema/schemabot.yaml: database is required",
+		},
+		"missing type": {
+			yaml: "database: payments\n",
+			want: "invalid schemabot.yaml at schema/schemabot.yaml: type is required",
+		},
+		"unknown type": {
+			yaml: "database: payments\ntype: SQLite\n",
+			want: "invalid schemabot.yaml at schema/schemabot.yaml: unknown type 'SQLite'",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, mux := setupConfigTestGitHubServer(t)
+			registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml", tc.yaml)
+
+			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			_, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
+
+			require.ErrorIs(t, err, ErrInvalidConfig)
+			assert.Contains(t, err.Error(), tc.want)
+			_, isRead := errors.AsType[*ConfigReadError](err)
+			assert.False(t, isRead)
+		})
+	}
+
+	// The plan, unlock, and error-comment paths find a PR's configs through
+	// FindConfigsForPRFiles, so a changed schemabot.yaml that is not valid must
+	// reach them as ErrInvalidConfig, not as a generic discovery failure.
+	t.Run("a changed config in the PR", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml", "database: payments\ntype: mysql\nenvironment: staging\n")
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		_, err := ic.FindConfigsForPRFiles(t.Context(), "octocat/hello-world", "abc123", []PRFile{{Filename: "schema/schemabot.yaml", Status: "modified"}})
+
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		assert.Contains(t, err.Error(), "invalid schemabot.yaml at schema/schemabot.yaml")
+	})
+
+	t.Run("GitHub cannot return the file", func(t *testing.T) {
+		setGitHubUnavailableReadRetryDelay(t, time.Millisecond)
+		client, mux := setupConfigTestGitHubServer(t)
+		mux.HandleFunc("GET /repos/octocat/hello-world/contents/schema/schemabot.yaml", func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		})
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		_, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "schema/schemabot.yaml", "abc123")
+
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrInvalidConfig)
+		require.ErrorIs(t, err, ErrGitHubUnavailable)
+		readErr, ok := errors.AsType[*ConfigReadError](err)
+		require.True(t, ok, "want a *ConfigReadError, got %v", err)
+		assert.Equal(t, "schema/schemabot.yaml", readErr.Path)
+	})
 }
 
 // widgetsSchemaDirWithUnreadableConfig lays out the widgets database's schema

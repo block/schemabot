@@ -714,8 +714,12 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The overlap is a plan refusal the repository fixes in schemabot.yaml, so
+	// it is answered as every other refusal is, 422 schema_refused.
 	if err := refuseDropTablesAlsoIgnored(req.DropTables, req.IgnoreTables); err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
+		if !s.refusedSchema(w, req, err) {
+			s.writeError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 

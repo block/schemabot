@@ -555,13 +555,20 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 				"action", event.Action, "repo", event.Repository, "pr", event.PullRequest,
 				"attempts", event.Attempts, "failure_reason", string(failureReason), "origin", origin, "error", processErr,
 			}
-			if failureReason == metrics.WebhookFailurePRFileCap {
+			switch failureReason {
+			case metrics.WebhookFailurePRFileCap:
 				// The PR itself is the cause. A redelivery replays the same
 				// truncated file list, so the fix is a smaller PR, not an
 				// operator retry.
 				h.logger.Warn("durable webhook delivery is dead-lettered because the pull request changes more files than GitHub lists; reduce the PR so SchemaBot can read its full diff",
 					deadLetterAttrs...)
-			} else {
+			case metrics.WebhookFailureInvalidConfig:
+				// The PR's own schemabot.yaml is the cause. A redelivery reads
+				// the same file at the same commit, so the fix is a push that
+				// corrects it, not an operator retry.
+				h.logger.Warn("durable webhook delivery is dead-lettered because a schemabot.yaml at the pull request's head is not valid; the author fixes the file and pushes a commit",
+					append(deadLetterAttrs, "head_sha", event.HeadSHA)...)
+			default:
 				h.logger.Error("durable webhook delivery failed permanently and is dead-lettered; re-run it with GitHub Redeliver for an organic delivery, or a new head push / SchemaBot check re-run for a synthesized one",
 					deadLetterAttrs...)
 			}
@@ -1169,18 +1176,32 @@ var errAutoPlanHeadMoved = errors.New("the pull request's head moved past the de
 // deterministic for the delivery's head, so retrying the same head cannot
 // succeed and the delivery must dead-letter instead of burning its retry
 // budget. Discovery failures default to retryable — they are typically
-// transient GitHub API errors. The permanent class is GitHub's per-PR
-// file-listing cap (ErrPRFilesIncomplete): every retry repeats the identical
-// truncated listing, and the head already carries a failing config discovery
-// check telling the author the change is too large to review. The outcome is
-// near-deterministic rather than strictly so: the listing is computed against
-// the merge base, which can move without a new push (for example when a
-// stacked base PR merges) and drop the head back under the cap — but no
-// covered pull_request event fires for that, so recovering such a head still
-// takes a new push, a check re-run, or an explicit redelivery. That is an
-// accepted cost of not burning retry budget on the common case.
+// transient GitHub API errors. The permanent causes below are each fixed by
+// the PR's author, and the auto-plan posts its failing config discovery check
+// on the head before it returns the error that dead-letters the delivery. When
+// that check is not posted, the auto-plan returns an error that matches
+// neither cause, so the delivery stays retryable until the check lands.
 func autoPlanFailureIsPermanent(err error) bool {
-	return errors.Is(err, ghclient.ErrPRFilesIncomplete)
+	switch {
+	case errors.Is(err, ghclient.ErrPRFilesIncomplete):
+		// GitHub's per-PR file-listing cap: every retry repeats the identical
+		// truncated listing. The outcome is near-deterministic rather than
+		// strictly so: the listing is computed against the merge base, which
+		// can move without a new push (for example when a stacked base PR
+		// merges) and drop the head back under the cap — but no covered
+		// pull_request event fires for that, so recovering such a head still
+		// takes a new push, a check re-run, or an explicit redelivery. That is
+		// an accepted cost of not burning retry budget on the common case.
+		return true
+	case errors.Is(err, ghclient.ErrInvalidConfig):
+		// A schemabot.yaml at the head that was read and does not parse or
+		// validate. A file's content at a commit never changes, so every retry
+		// reads the same invalid file; the author fixes it with a new push.
+		// A config GitHub could not return is a read failure, not this.
+		return true
+	default:
+		return false
+	}
 }
 
 // refusalIsUncharged reports whether a refusal by the quota reserve or by
