@@ -1,0 +1,74 @@
+package termui
+
+import (
+	"io"
+	"regexp"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/stretchr/testify/assert"
+)
+
+var ansi = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+func TestElapsed(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0:                       "0.0s",
+		340 * time.Millisecond:  "0.3s",
+		9940 * time.Millisecond: "9.9s",
+		12 * time.Second:        "12s",
+		59 * time.Second:        "59s",
+		61 * time.Second:        "1m 01s",
+		12*time.Minute + 5e9:    "12m 05s",
+	} {
+		assert.Equal(t, want, Elapsed(d), "%s", d)
+	}
+}
+
+// Without color every helper returns its text with no escapes, so a pipe or
+// NO_COLOR gets plain text.
+func TestWithoutColorEverythingIsPlain(t *testing.T) {
+	s := New(io.Discard, false)
+	assert.Equal(t, "SchemaBot  /  sample database", s.Brand("sample database"))
+	assert.Equal(t, "enter continue · esc cancel", s.Keys("enter", "continue", "esc", "cancel"))
+	for frame := range 40 {
+		assert.Equal(t, "Reading your live schema", s.Shimmer("Reading your live schema", frame))
+	}
+}
+
+// The shimmer's band crosses the line and then rests: every frame keeps the
+// text, and the coloring changes from frame to frame while the band passes.
+func TestShimmerMovesAcrossTheText(t *testing.T) {
+	s := New(io.Discard, true)
+	line := "Reading your live schema"
+	seen := map[string]bool{}
+	for frame := range len(line) + 2*shimmerWidth {
+		out := s.Shimmer(line, frame)
+		assert.Equal(t, line, ansi.ReplaceAllString(out, ""))
+		seen[out] = true
+	}
+	assert.Greater(t, len(seen), len(line)/2, "the band moves")
+}
+
+func TestBlendEnds(t *testing.T) {
+	from, to := parseHex("#000000"), parseHex("#FFFFFF")
+	assert.Equal(t, "#000000", blend(from, to, 0).hex())
+	assert.Equal(t, "#FFFFFF", blend(from, to, 1).hex())
+	assert.Equal(t, "#808080", blend(from, to, 0.5).hex())
+}
+
+func TestSpinnerCycles(t *testing.T) {
+	assert.Equal(t, Spinner(0), Spinner(1), "the spinner turns once every SpinnerSlowdown ticks")
+	assert.NotEqual(t, Spinner(0), Spinner(SpinnerSlowdown))
+	assert.Equal(t, Spinner(0), Spinner(10*SpinnerSlowdown))
+}
+
+// Plain styles carry no foreground color, since rendering an adaptive color
+// asks the terminal for its background even when the output is plain.
+func TestPlainStylesHaveNoColor(t *testing.T) {
+	s := New(io.Discard, false)
+	for _, style := range []lipgloss.Style{s.Accent, s.Success, s.Warning, s.Danger, s.Muted} {
+		assert.Equal(t, lipgloss.NoColor{}, style.GetForeground())
+	}
+}

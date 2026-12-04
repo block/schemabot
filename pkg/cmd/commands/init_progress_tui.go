@@ -5,17 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
@@ -24,17 +26,39 @@ import (
 type initStageMsg string
 
 // initDetailMsg replaces the line shown under the current step, such as how
-// far a download has come. A new step clears it.
-type initDetailMsg string
+// far a download has come. A new step clears it. Fraction is how much of the
+// step's work is done, from 0 to 1, or below 0 when that is not known; a
+// known fraction draws a bar beside the text.
+type initDetailMsg struct {
+	text     string
+	fraction float64
+}
+
+type initTickMsg struct{}
+
 type initFinishedMsg struct {
 	result *initResult
 	err    error
+	// stopped is whether the operator stopped the setup, by the cancel key
+	// or by a signal, rather than it failing.
+	stopped bool
 }
+
+// initStep is one step of a setup as the display shows it.
+type initStep struct {
+	title   string
+	started time.Time
+	ended   time.Time
+}
+
 type initProgress struct {
 	heading  string
-	spinner  spinner.Model
-	stages   []string
-	detail   string
+	styles   termui.Styles
+	steps    []initStep
+	detail   initDetailMsg
+	shown    float64 // the bar's drawn fraction, easing toward detail.fraction
+	frame    int
+	now      func() time.Time
 	run      tea.Cmd
 	cancel   context.CancelFunc
 	stopping bool
@@ -42,60 +66,170 @@ type initProgress struct {
 	width    int
 }
 
-func (m *initProgress) Init() tea.Cmd { return tea.Batch(m.spinner.Tick, m.run) }
+func newInitProgress(heading string, styles termui.Styles, cancel context.CancelFunc) *initProgress {
+	return &initProgress{heading: heading, styles: styles, cancel: cancel, now: time.Now, width: 72, detail: initDetailMsg{fraction: -1}}
+}
+
+// initPlainTick is how often a display without color redraws: often enough
+// for the running step's time, and nothing on it moves in between.
+const initPlainTick = time.Second
+
+func (m *initProgress) tick() tea.Cmd {
+	interval := termui.TickInterval
+	if !m.styles.Color {
+		interval = initPlainTick
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg { return initTickMsg{} })
+}
+
+func (m *initProgress) Init() tea.Cmd { return tea.Batch(m.tick(), m.run) }
 func (m *initProgress) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = max(20, min(72, msg.Width-4))
 	case initStageMsg:
-		m.stages = append(m.stages, string(msg))
-		m.detail = ""
+		now := m.now()
+		if n := len(m.steps); n > 0 {
+			m.steps[n-1].ended = now
+		}
+		m.steps = append(m.steps, initStep{title: string(msg), started: now})
+		m.detail = initDetailMsg{fraction: -1}
+		m.shown = 0
 	case initDetailMsg:
-		m.detail = string(msg)
+		if msg.fraction < m.detail.fraction {
+			// A new download restarts the bar rather than draining it.
+			m.shown = 0
+		}
+		m.detail = msg
+		if !m.styles.Color {
+			// Without color nothing moves, so the bar shows each report as
+			// it arrives.
+			m.shown = max(0, msg.fraction)
+		}
 	case initFinishedMsg:
+		if n := len(m.steps); n > 0 {
+			m.steps[n-1].ended = m.now()
+		}
 		m.finished = &msg
 		return m, tea.Quit
+	case initTickMsg:
+		if m.styles.Color {
+			m.frame++
+			if m.detail.fraction >= 0 {
+				// Ease toward the reported fraction, so the bar glides
+				// between reports instead of jumping.
+				m.shown += (m.detail.fraction - m.shown) * 0.25
+			}
+		}
+		return m, m.tick()
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" || msg.String() == "esc" {
 			m.stopping = true
 			m.cancel()
 		}
 	}
-	var c tea.Cmd
-	m.spinner, c = m.spinner.Update(msg)
-	return m, c
-}
-func (m *initProgress) View() string {
-	if m.finished != nil {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("SchemaBot  /  " + m.heading + "\n\n")
-	for i, s := range m.stages {
-		marker := "✓"
-		if i == len(m.stages)-1 {
-			marker = m.spinner.View()
-		}
-		b.WriteString(marker + " " + s + "\n")
-	}
-	if m.detail != "" && len(m.stages) > 0 {
-		b.WriteString("  " + initDetailStyle.Render(m.detail) + "\n")
-	}
-	if m.stopping {
-		b.WriteString("\nFinishing cleanup…\n")
-	} else {
-		b.WriteString("\nYour application’s schema stays as it is.\nesc cancel\n")
-	}
-	return "\n" + lipgloss.NewStyle().Width(m.width).PaddingLeft(2).Render(b.String())
+	return m, nil
 }
 
-var initDetailStyle = lipgloss.NewStyle().Faint(true)
+// initBarWidth is how many columns the download bar under a step takes.
+const initBarWidth = 20
+
+func (m *initProgress) View() string {
+	if m.finished != nil {
+		return m.settledView()
+	}
+	s := m.styles
+	var b strings.Builder
+	b.WriteString(s.Brand(m.heading) + "\n\n")
+	for i, step := range m.steps {
+		if i < len(m.steps)-1 {
+			b.WriteString(m.stepLine(s.Success.Render(termui.GlyphDone), step.title, step.ended.Sub(step.started), false) + "\n")
+			continue
+		}
+		running := m.now().Sub(step.started)
+		marker := termui.GlyphRunning
+		if s.Color {
+			marker = termui.Spinner(m.frame)
+		}
+		b.WriteString(m.stepLine(s.Accent.Render(marker), step.title, running, true) + "\n")
+		if m.detail.text != "" {
+			line := "  " + s.Muted.Render("└ ")
+			if m.detail.fraction >= 0 {
+				line += m.bar(m.shown) + " "
+			}
+			b.WriteString(line + s.Muted.Render(m.detail.text) + "\n")
+		}
+	}
+	if m.stopping {
+		b.WriteString("\n" + s.Warning.Render("Stopping. Setup finishes cleaning up first.") + "\n")
+	} else {
+		b.WriteString("\n" + s.Muted.Render("Your application’s schema stays as it is.") + "\n" + s.Keys("esc", "cancel") + "\n")
+	}
+	return "\n" + s.Renderer.NewStyle().Width(m.width+2).PaddingLeft(2).Render(b.String())
+}
+
+// settledView is what stays on the screen after the setup ends: every step
+// with its time, the last one marked by how the setup ended.
+func (m *initProgress) settledView() string {
+	if len(m.steps) == 0 {
+		return ""
+	}
+	s := m.styles
+	var b strings.Builder
+	b.WriteString(s.Brand(m.heading) + "\n\n")
+	for i, step := range m.steps {
+		glyph := s.Success.Render(termui.GlyphDone)
+		if i == len(m.steps)-1 && m.finished.err != nil {
+			glyph = s.Danger.Render(termui.GlyphFailed)
+			if m.stopping || m.finished.stopped {
+				glyph = s.Warning.Render(termui.GlyphStopped)
+			}
+		}
+		b.WriteString(m.stepLine(glyph, step.title, step.ended.Sub(step.started), false) + "\n")
+	}
+	return "\n" + s.Renderer.NewStyle().Width(m.width+2).PaddingLeft(2).Render(b.String()) + "\n"
+}
+
+// stepLine is one step: its glyph, its title cut to fit, and its time against
+// the right edge. The running step's title shimmers, and its time shows once
+// it has run for a second.
+func (m *initProgress) stepLine(glyph, title string, elapsed time.Duration, running bool) string {
+	s := m.styles
+	title = initStepTitle(title)
+	timing := termui.Elapsed(elapsed)
+	if elapsed < 50*time.Millisecond || (running && elapsed < time.Second) {
+		// A step that took no measurable time has nothing to say beside it.
+		timing = ""
+	}
+	room := max(8, m.width-2-len("0m 00s")-2)
+	if runes := []rune(title); len(runes) > room {
+		title = string(runes[:room-1]) + "…"
+	}
+	pad := strings.Repeat(" ", room-len([]rune(title))+2+len("0m 00s")-len(timing))
+	if running {
+		title = s.Shimmer(title, m.frame)
+	}
+	return glyph + " " + title + pad + s.Muted.Render(timing)
+}
+
+// initStepTitle is a step's message as a title: the trailing ellipsis that
+// says it is under way goes, since the spinner says that.
+func initStepTitle(message string) string {
+	return strings.TrimRight(strings.TrimSuffix(message, "…"), ".")
+}
+
+// bar draws how much of a step is done as a run of filled cells over a muted
+// track. Without color it is the same cells, so the bar still reads.
+func (m *initProgress) bar(fraction float64) string {
+	filled := int(math.Round(max(0, min(1, fraction)) * initBarWidth))
+	return m.styles.Accent.Render(strings.Repeat("━", filled)) + m.styles.Muted.Render(strings.Repeat("─", initBarWidth-filled))
+}
 
 func (cmd *InitCmd) initializeWithUI(ctx context.Context, g *Globals) (*initResult, error) {
 	if !cmd.interactive {
 		return cmd.initialize(ctx, g)
 	}
-	return runInitProgress(ctx, "connect and verify", func(runCtx context.Context, report, _ func(string)) (*initResult, error) {
+	return runInitProgress(ctx, "connect and verify", func(runCtx context.Context, report func(string), _ func(string, float64)) (*initResult, error) {
 		cmd.progress = report
 		defer func() { cmd.progress = nil }()
 		return cmd.initialize(runCtx, g)
@@ -103,8 +237,9 @@ func (cmd *InitCmd) initializeWithUI(ctx context.Context, g *Globals) (*initResu
 }
 
 // initProgressSetup is a setup run under the progress display: step starts a
-// new step and detail replaces the line under the current one.
-type initProgressSetup func(ctx context.Context, step, detail func(string)) (*initResult, error)
+// new step and detail replaces the line under the current one, with how much
+// of the step is done (below 0 when that is not known).
+type initProgressSetup func(ctx context.Context, step func(string), detail func(text string, fraction float64)) (*initResult, error)
 
 type initProgressProgram interface {
 	Run() (tea.Model, error)
@@ -131,12 +266,9 @@ var errInitDisplayClosed = errors.New("setup display closed")
 func runInitProgressProgram(ctx context.Context, initialize initProgressSetup, newProgram func(tea.Model) initProgressProgram) (*initResult, error) {
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(errInitDisplayClosed)
-	s := spinner.New()
-	s.Spinner = spinner.Dot
-	s.Style = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#0969DA", Dark: "#79C0FF"})
 	// The display's cancel key is the operator stopping the setup, so it
 	// cancels with no cause of its own.
-	m := &initProgress{spinner: s, cancel: func() { cancel(nil) }, width: 72}
+	m := newInitProgress("", termui.New(os.Stdout, ui.Colors), func() { cancel(nil) })
 	p := newProgram(m)
 	started := make(chan struct{})
 	finished := make(chan struct{})
@@ -159,7 +291,8 @@ func runInitProgressProgram(ctx context.Context, initialize initProgressSetup, n
 		initialized = true
 		outcome.result, outcome.err = initialize(runCtx,
 			func(stage string) { p.Send(initStageMsg(stage)) },
-			func(detail string) { p.Send(initDetailMsg(detail)) })
+			func(text string, fraction float64) { p.Send(initDetailMsg{text: text, fraction: fraction}) })
+		outcome.stopped = initStoppedByOperator(runCtx, outcome.err)
 	}()
 	m.run = func() tea.Msg { close(started); <-finished; return outcome }
 	_, runErr := p.Run()

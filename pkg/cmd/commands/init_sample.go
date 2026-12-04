@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/localdemo"
 	"github.com/block/schemabot/pkg/ui"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 // A sample is provisioned only after an explicit choice. The ordinary init
@@ -72,10 +72,10 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 		return provisionErr
 	}
 	if !cmd.NonInteractive && !cmd.JSON && ui.IsTerminal(os.Stdin) && ui.IsTerminal(os.Stdout) {
-		_, err = runInitProgress(setupCtx, "sample database", func(runCtx context.Context, step, detail func(string)) (*initResult, error) {
+		_, err = runInitProgress(setupCtx, "sample database", func(runCtx context.Context, step func(string), detail func(string, float64)) (*initResult, error) {
 			return nil, provision(runCtx, localdemo.Progress{
 				Step: step,
-				Pull: func(p localdemo.PullProgress) { detail(formatSamplePull(p)) },
+				Pull: func(p localdemo.PullProgress) { detail(formatSamplePull(p), samplePullFraction(p)) },
 			})
 		}, tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout))
 	} else {
@@ -130,7 +130,7 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 		}
 	}
 	if !cmd.JSON {
-		heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#3FB950"}).Render("✓ Sample database connected")
+		heading := termui.ForOutput(os.Stdout).Success.Bold(true).Render("✓ Sample database connected")
 		detail := "Docker container: " + sample.Name
 		if cmd.Type == "vitess" {
 			detail = fmt.Sprintf("Docker container: %s\n  Keyspace %s is split across %d shards", sample.Name, sample.Namespace, localdemo.SampleShards)
@@ -145,7 +145,7 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 // by their signal or by the screen's cancel key, is a stopped init: nothing
 // has been acted on yet.
 func chooseInitStart(ctx context.Context, options ...tea.ProgramOption) (*initStartChoice, error) {
-	m := &initStartChoice{}
+	m := &initStartChoice{styles: termui.ForOutput(os.Stdout)}
 	_, err := tea.NewProgram(m, append(options, tea.WithContext(ctx))...).Run()
 	// The program reports how it ended in its own terms, so the context's own
 	// error is the one that says whether the operator's signal ended it.
@@ -162,6 +162,7 @@ func chooseInitStart(ctx context.Context, options ...tea.ProgramOption) (*initSt
 }
 
 type initStartChoice struct {
+	styles         termui.Styles
 	choice         int
 	sample         bool
 	choosingEngine bool
@@ -224,8 +225,11 @@ func (m *initStartChoice) View() string {
 	if m.confirmed {
 		return ""
 	}
-	blue := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#0969DA", Dark: "#79C0FF"})
-	muted := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#59636E", Dark: "#9DA7B3"})
+	s := m.styles
+	if s.Renderer == nil {
+		s = termui.New(io.Discard, false)
+	}
+	blue, muted := s.Accent.Bold(true), s.Muted
 	var b strings.Builder
 	title := "What would you like to try?"
 	choices := []struct{ label, hint string }{{"Connect my database", "Bring an existing database into your project."}, {"Try a sample database", "A local Docker database with a few tables to explore."}}
@@ -236,7 +240,7 @@ func (m *initStartChoice) View() string {
 			choices = append(choices, struct{ label, hint string }{e.label, e.hint})
 		}
 	}
-	b.WriteString("\n  " + lipgloss.NewStyle().Bold(true).Render(title) + "\n\n")
+	b.WriteString("\n  " + s.Brand("get started") + "\n\n  " + s.Bold.Render(title) + "\n\n")
 	for i, choice := range choices {
 		label := "  " + choice.label
 		if i == m.choice {
@@ -244,11 +248,11 @@ func (m *initStartChoice) View() string {
 		}
 		b.WriteString("  " + label + "\n    " + muted.Render(choice.hint) + "\n\n")
 	}
-	controls := "↑/↓ choose · enter continue"
+	controls := []string{"↑/↓ choose", "enter continue"}
 	if m.choosingEngine {
-		controls += " · shift+tab back"
+		controls = append(controls, "shift+tab back")
 	}
-	b.WriteString("  " + muted.Render(controls+" · esc cancel") + "\n")
+	b.WriteString("  " + s.Hints(append(controls, "esc cancel")...) + "\n")
 	return b.String()
 }
 
@@ -262,6 +266,23 @@ func formatSamplePull(p localdemo.PullProgress) string {
 		return fmt.Sprintf("%s of %s · %d%%", ui.FormatBytesBinary(p.Downloaded), ui.FormatBytesBinary(p.Total), p.Downloaded*100/p.Total)
 	default:
 		return fmt.Sprintf("%s downloaded · %d of %d layers", ui.FormatBytesBinary(p.Downloaded), p.Fetched, p.Layers)
+	}
+}
+
+// samplePullFraction is how much of the current phase of a sample image
+// download is done: the bytes once Docker has given the image's size, the
+// layers fetched before that, and the layers unpacked once all are fetched.
+// It is -1 before Docker has said how many layers there are.
+func samplePullFraction(p localdemo.PullProgress) float64 {
+	switch {
+	case p.Layers <= 0:
+		return -1
+	case p.Unpacking():
+		return float64(p.Unpacked) / float64(p.Layers)
+	case p.Total > 0:
+		return float64(p.Downloaded) / float64(p.Total)
+	default:
+		return float64(p.Fetched) / float64(p.Layers)
 	}
 }
 

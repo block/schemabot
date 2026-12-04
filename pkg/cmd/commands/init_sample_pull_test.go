@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/localdemo"
@@ -85,25 +84,20 @@ func TestSamplePullMilestonesStartOverForEachDownload(t *testing.T) {
 		"    Unpacking 3 layers\n", out.String())
 }
 
-// The line under a step shows how far its download has come, and goes away
-// when the next step starts.
-func TestInitProgressShowsADetailUnderTheCurrentStepOnly(t *testing.T) {
-	m := &initProgress{heading: "sample database", spinner: spinner.New(), width: 72, cancel: func() {}}
-	m.Update(initStageMsg("Downloading ghcr.io/acme/app:1.0"))
-	m.Update(initDetailMsg("1.1 GiB of 2.4 GiB · 45%"))
-	view := trimLineEnds(stripANSI(m.View()))
-	assert.Contains(t, view, "Downloading ghcr.io/acme/app:1.0\n    1.1 GiB of 2.4 GiB · 45%")
-
-	m.Update(initStageMsg("Starting your sample cluster"))
-	view = trimLineEnds(stripANSI(m.View()))
-	assert.NotContains(t, view, "45%")
-	assert.Contains(t, view, "✓ Downloading ghcr.io/acme/app:1.0")
-}
-
 func trimLineEnds(s string) string {
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
 		lines[i] = strings.TrimRight(line, " ")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// The bar under a download follows the bytes once Docker has given the
+// image's size, the layers fetched before that, and the layers unpacked once
+// every layer is fetched. Before Docker names the layers there is no bar.
+func TestSamplePullFractionFollowsTheDownloadsPhase(t *testing.T) {
+	assert.InDelta(t, -1, samplePullFraction(localdemo.PullProgress{}), 0)
+	assert.InDelta(t, 0.25, samplePullFraction(localdemo.PullProgress{Downloaded: 1 << 20, Layers: 4, Fetched: 1}), 0.001)
+	assert.InDelta(t, 0.5, samplePullFraction(localdemo.PullProgress{Downloaded: 1 << 30, Total: 2 << 30, Layers: 4, Fetched: 1}), 0.001)
+	assert.InDelta(t, 0.75, samplePullFraction(localdemo.PullProgress{Downloaded: 2 << 30, Total: 2 << 30, Layers: 4, Fetched: 4, Unpacked: 3}), 0.001)
 }

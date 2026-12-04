@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -41,6 +42,7 @@ type initWizard struct {
 	spinner                                  spinner.Model
 	input                                    textinput.Model
 	renderer                                 *lipgloss.Renderer
+	styles                                   termui.Styles
 	err                                      string
 	confirmed, cancelled                     bool
 	ctx                                      context.Context
@@ -61,7 +63,8 @@ func newInitWizard(cmd *InitCmd, profile string, output io.Writer) *initWizard {
 		}
 		return s
 	}
-	m := &initWizard{width: 72, height: 24, renderer: lipgloss.NewRenderer(output), fields: []initField{
+	styles := termui.ForOutput(output)
+	m := &initWizard{width: 72, height: 24, renderer: styles.Renderer, styles: styles, fields: []initField{
 		{"Database engine", "Which database are you working with?", value(cmd.Type, "mysql")},
 		{"Database name", "Give your database a name, like shop or analytics.", cmd.Database},
 		{"Environment", "Where are you working? Start with development if you’re trying things out.", value(cmd.Environment, "development")},
@@ -84,7 +87,7 @@ func newInitWizard(cmd *InitCmd, profile string, output io.Writer) *initWizard {
 	m.originalNamespaces = slices.Clone(cmd.Namespaces)
 	m.spinner = spinner.New()
 	m.spinner.Spinner = spinner.Dot
-	m.spinner.Style = m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#0969DA", Dark: "#79C0FF"})
+	m.spinner.Style = styles.Accent
 	m.input = textinput.New()
 	m.input.Prompt = "› "
 	m.input.CharLimit = 1024
@@ -284,7 +287,7 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if (m.step == 3 || m.step == 4) && !m.connectionChecked {
-				return m, tea.Batch(m.checkConnection(), m.spinner.Tick)
+				return m, tea.Batch(m.checkConnection(), m.spin())
 			}
 			if m.step != 0 {
 				m.fields[m.step].value = strings.TrimSpace(m.input.Value())
@@ -319,9 +322,8 @@ func (m *initWizard) contentView() string {
 	if m.cancelled {
 		return ""
 	}
-	blue := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#0969DA", Dark: "#79C0FF"})
-	bold := m.renderer.NewStyle().Bold(true)
-	muted := m.renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#59636E", Dark: "#9DA7B3"})
+	s := m.styles
+	blue, bold, muted := s.Accent.Bold(true), s.Bold, s.Muted
 	wrap := m.renderer.NewStyle().Width(m.width)
 	var b strings.Builder
 	stage := "connect"
@@ -331,7 +333,7 @@ func (m *initWizard) contentView() string {
 	if m.step > 5 {
 		stage = "review setup"
 	}
-	b.WriteString(bold.Render("SchemaBot") + muted.Render("  /  "+stage) + "\n\n")
+	b.WriteString(s.Brand(stage) + "\n\n")
 	if m.confirmed {
 		return ""
 	}
@@ -371,30 +373,30 @@ func (m *initWizard) contentView() string {
 				b.WriteString(wrap.Render(m.connectionSummary) + "\n\n")
 				b.WriteString(muted.Render("Credentials stay in your environment.") + "\n\n")
 				if m.checkingConnection {
-					b.WriteString(m.spinner.View() + " Checking connection…\n\n")
+					b.WriteString(m.waiting() + " Checking connection…\n\n")
 				}
 				if m.connectionChecked {
-					b.WriteString(blue.Render("✓ Connected") + "\n\n")
+					b.WriteString(s.Success.Render("✓ Connected") + "\n\n")
 				}
 			}
 		}
 		if m.err != "" {
-			b.WriteString(wrap.Render(m.renderer.NewStyle().Foreground(lipgloss.Color("1")).Render(m.err)) + "\n\n")
+			b.WriteString(wrap.Render(s.Danger.Render(m.err)) + "\n\n")
 			if m.step == 3 || m.step == 4 {
 				b.WriteString(wrap.Render("Private network? Connect your VPN or tunnel, then retry here.") + "\n\n")
 			}
 		}
-		help := "enter continue · shift+tab back · esc cancel"
+		help := s.Hints("enter continue", "shift+tab back", "esc cancel")
 		if (m.step == 3 || m.step == 4) && !m.connectionChecked {
-			help = "enter check connection · shift+tab back · esc cancel"
+			help = s.Keys("enter", "check connection", "shift+tab", "back", "esc", "cancel")
 		}
 		if m.step == 0 {
-			help = "↑/↓ choose · enter continue · esc cancel"
+			help = s.Hints("↑/↓ choose", "enter continue", "esc cancel")
 		}
 		if m.step == 5 && !m.explicitNamespaces {
-			help = "shift+tab back · esc cancel"
+			help = s.Hints("shift+tab back", "esc cancel")
 		}
-		b.WriteString(muted.Render(help))
+		b.WriteString(help)
 	} else {
 		b.WriteString(bold.Render("Review your setup") + "\n\n")
 		row := func(label, value string) {
@@ -413,9 +415,27 @@ func (m *initWizard) contentView() string {
 			b.WriteString("\nCredentials will be saved outside your project in private, unencrypted\nfiles under ~/.schemabot/credentials.\n")
 		}
 		b.WriteString("\n" + wrap.Render("We’ll set up SchemaBot and verify your schema files.") + "\n\n")
-		b.WriteString(blue.Render("enter finish setup") + muted.Render(" · shift+tab back · esc cancel"))
+		b.WriteString(s.Keys("enter", "finish setup", "shift+tab", "back", "esc", "cancel"))
 	}
 	return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String())
+}
+
+// spin starts the spinner while the wizard waits on a check. Without color
+// nothing on the screen moves, so it starts nothing.
+func (m *initWizard) spin() tea.Cmd {
+	if !m.styles.Color {
+		return nil
+	}
+	return m.spinner.Tick
+}
+
+// waiting is the marker beside a check the wizard waits on: the spinner, or
+// a fixed marker without color.
+func (m *initWizard) waiting() string {
+	if !m.styles.Color {
+		return m.styles.Accent.Render(termui.GlyphRunning)
+	}
+	return m.spinner.View()
 }
 
 func (m *initWizard) View() string {
@@ -425,7 +445,7 @@ func (m *initWizard) View() string {
 	if len(lines) > m.height-2 {
 		available := m.height - 4
 		offset := min(m.scroll, len(lines)-available)
-		content = strings.Join(lines[offset:offset+available], "\n") + "\n" + wrap.Render("  pgup/pgdown scroll · shift+tab back · esc cancel")
+		content = strings.Join(lines[offset:offset+available], "\n") + "\n" + wrap.Render("  "+m.styles.Hints("pgup/pgdown scroll", "shift+tab back", "esc cancel"))
 	}
 	return "\n" + content + "\n"
 }

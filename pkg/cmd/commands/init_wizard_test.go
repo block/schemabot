@@ -19,6 +19,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 )
 
 func wizardKey(m *initWizard, k tea.KeyType) { m.Update(tea.KeyMsg{Type: k}) }
@@ -560,7 +561,7 @@ func (r initBrokenTerminal) Read([]byte) (int, error) {
 
 func TestInitTerminalFailureJoinsCleanup(t *testing.T) {
 	started, cleaned := make(chan struct{}), make(chan struct{})
-	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report, _ func(string)) (*initResult, error) {
+	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report func(string), _ func(string, float64)) (*initResult, error) {
 		defer close(cleaned)
 		close(started)
 		<-ctx.Done()
@@ -582,7 +583,7 @@ func TestInitTerminalFailureJoinsCleanup(t *testing.T) {
 // registration, and prints no interrupt notice.
 func TestInitTerminalFailureAfterRegistrationExitsOne(t *testing.T) {
 	started := make(chan struct{})
-	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report, _ func(string)) (*initResult, error) {
+	_, err := runInitProgress(t.Context(), "connect and verify", func(ctx context.Context, report func(string), _ func(string, float64)) (*initResult, error) {
 		close(started)
 		<-ctx.Done()
 		return nil, retainedInitError(ctx, fmt.Errorf("import live schema: %w", ctx.Err()))
@@ -622,7 +623,7 @@ func (initCancelKeyProgram) Send(tea.Msg) {}
 // with the interrupt status.
 func TestInitProgressCancelKeyAfterRegistrationExitsInterrupted(t *testing.T) {
 	running := make(chan struct{})
-	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report, _ func(string)) (*initResult, error) {
+	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report func(string), _ func(string, float64)) (*initResult, error) {
 		close(running)
 		<-ctx.Done()
 		return nil, retainedInitError(ctx, fmt.Errorf("import live schema: %w", ctx.Err()))
@@ -645,7 +646,7 @@ func (initStartupFailure) Send(tea.Msg)            {}
 
 func TestInitTerminalStartupFailureDoesNotInitialize(t *testing.T) {
 	called := false
-	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report, _ func(string)) (*initResult, error) {
+	_, err := runInitProgressProgram(t.Context(), func(ctx context.Context, report func(string), _ func(string, float64)) (*initResult, error) {
 		called = true
 		return nil, nil
 	}, func(tea.Model) initProgressProgram { return initStartupFailure{} })
@@ -658,7 +659,7 @@ func TestInitCancelledBeforeWorkReturnsError(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	called := false
-	result, err := runInitProgress(ctx, "connect and verify", func(context.Context, func(string), func(string)) (*initResult, error) {
+	result, err := runInitProgress(ctx, "connect and verify", func(context.Context, func(string), func(string, float64)) (*initResult, error) {
 		called = true
 		return &initResult{}, nil
 	}, tea.WithInput(nil), tea.WithOutput(io.Discard), tea.WithoutRenderer())
@@ -759,7 +760,8 @@ func TestInitWizardDetectsExistingProjectBeforeReview(t *testing.T) {
 func TestInitProgressHeading(t *testing.T) {
 	for _, heading := range []string{"sample database", "connect and verify"} {
 		t.Run(heading, func(t *testing.T) {
-			m := &initProgress{heading: heading, width: 72, stages: []string{"A stage whose wording can change"}}
+			m := newInitProgress(heading, termui.New(io.Discard, false), func() {})
+			m.Update(initStageMsg("A stage whose wording can change"))
 			require.Contains(t, m.View(), "SchemaBot  /  "+heading)
 		})
 	}
