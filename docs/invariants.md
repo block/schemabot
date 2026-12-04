@@ -2189,7 +2189,7 @@ belongs to the target that will run the statement: a deployment that applies a p
 plan itself re-plans against its own live schema and judges the apply on that verdict, not the
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for MySQL the engine's refusal checks, including
 the judgement that a statement on a table the online copy refuses requires a copy, in
-`classifyRefusal` in `pkg/engine/spirit/direct.go`, run by both the plan and the apply's
+`judgeStatement` in `pkg/engine/spirit/direct.go`, run by both the plan and the apply's
 routing; for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
 table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals and
