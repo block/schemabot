@@ -156,3 +156,58 @@ func TestHandlePlanAnswers504WhenARolloutMemberOutlastsTheBudget(t *testing.T) {
 	assert.Equal(t, `plan for database "payments" in environment "production" did not finish within 50ms, the longest a plan may take. `+
 		"Retry it, and if it runs out again, contact your SchemaBot operators.", resp.Error)
 }
+
+// stallingFreezeStore holds every freeze listing until its context ends, the
+// way a freeze store that has stopped answering does.
+type stallingFreezeStore struct {
+	storage.FreezeStore
+}
+
+func (stallingFreezeStore) List(ctx context.Context, _ string, _ int) (*storage.FreezeListing, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// stallingFreezeStorage is dropTablesStorage with a freeze store that never
+// answers.
+type stallingFreezeStorage struct {
+	*dropTablesStorage
+}
+
+func (stallingFreezeStorage) Freezes() storage.FreezeStore { return stallingFreezeStore{} }
+
+// A plan that finishes within its budget reaches the caller even when the
+// freeze store stops answering: the freeze lookup shares the plan's budget,
+// so it ends before the write deadline and the plan is sent without the
+// freezes, which the apply checks again.
+func TestHandlePlanDeliversThePlanWhenTheFreezeStoreStalls(t *testing.T) {
+	client := &budgetedPlanClient{mockTernClient: mockTernClient{isRemote: true, planResp: &ternv1.PlanResponse{PlanId: "plan-new"}}}
+	svc := withheldDropService(&capturingPlanStore{}, client)
+	svc.storage = stallingFreezeStorage{dropTablesStorage: svc.storage.(*dropTablesStorage)}
+	svc.planBudget = 100 * time.Millisecond
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Config.WriteTimeout = 20 * time.Millisecond
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	body, err := json.Marshal(redactionPlanRequest())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/plan", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err, "the plan arrives instead of waiting on the freeze store")
+	defer resp.Body.Close()
+	answer, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(answer))
+	var decoded apitypes.PlanResponse
+	require.NoError(t, json.Unmarshal(answer, &decoded))
+	assert.Equal(t, "plan-new", decoded.PlanID)
+	assert.Empty(t, decoded.Freezes)
+}
