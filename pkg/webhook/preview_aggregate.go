@@ -166,6 +166,14 @@ func PreviewAggregateCheckQuotaReserved() string {
 		"\n\n**When the check has to be re-run**\n\n" + render(false)
 }
 
+// PreviewCommandWaitingForQuotaReset renders the note a PR comment command
+// gets when the quota reserve refuses its reads and the durable driver defers
+// it to the quota reset, through the renderer the driver uses.
+func PreviewCommandWaitingForQuotaReset() string {
+	resetAt := time.Date(2026, 1, 15, 15, 4, 30, 0, time.UTC)
+	return templates.RenderCommandWaitingForQuotaReset(action.Apply, "production", quotaResetTime(resetAt))
+}
+
 // PreviewRollbackConfirmPlanWithoutRouting renders the refusal of a
 // rollback-confirm whose pinned rollback plan was stored without the
 // deployment it routes to, through the renderer rollback-confirm uses.

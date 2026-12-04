@@ -689,8 +689,13 @@ func writeNarrowedTo(planResult *apitypes.PlanResponse) {
 // rollout-wide apply (apitypes.ApplyRequest.RendersRollout). Each caller
 // decides it for its own output, so a new caller has to decide it rather than
 // inherit it.
+//
+// lockID is the lock row the caller's acquire reported, sent with the apply
+// so the server refuses it when that lock is no longer held rather than
+// running it with no lock. It is zero under --no-lock and from a server that
+// does not report the row, and then names no lock.
 func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResponse, rendersRollout bool, database, environment, caller, override, operation string,
-	deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
+	lockID int64, deferCutover, deferDeploy, skipRevert, allowUnsafe bool, branch string, watch bool, format OutputFormat, logHeartbeat time.Duration) (string, error) {
 
 	if planResult.PlanID == "" {
 		return "", &notSubmittedError{err: fmt.Errorf("no plan_id in response")}
@@ -706,7 +711,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 		var applyErr error
 		// A narrowed plan is applied to the member it was made for and nowhere
 		// else; the server refuses to run it rollout-wide.
-		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, options)
+		applyResult, applyErr = client.CallApplyAPIWithOverride(ep, planResult.PlanID, environment, caller, planResult.NarrowedTo, rendersRollout, override, lockID, options)
 		return applyErr
 	})
 	err = reportChangeGate(err, environment, operation, strings.TrimSpace(override) != "", format == OutputFormatJSON)
@@ -739,7 +744,7 @@ func applyAndWatch(ctx context.Context, ep string, planResult *apitypes.PlanResp
 
 	label := strings.ToUpper(operation[:1]) + operation[1:]
 	if applyID != "" {
-		fmt.Printf("\n%s started: %s\n", label, applyID)
+		fmt.Printf("\n%s started: %s\n", label, ui.TerminalSafeLine(applyID))
 	} else {
 		fmt.Printf("\n%s started successfully.\n", label)
 	}
@@ -913,14 +918,16 @@ func sameLockHeldBefore(before, lock *client.LockInfo) bool {
 // planErrorsRefusal refuses a plan the server reported errors for. Under JSON
 // output the error itself names each plan error, as the other refusals do
 // there; otherwise the errors are listed on stdout and the error says only
-// that the plan has errors. what names the plan, such as "rollback plan".
+// that the plan has errors. what names the plan, such as "rollback plan". A
+// plan error can quote the schema files, so the listed errors have their
+// control runes removed and keep their line breaks.
 func planErrorsRefusal(what string, planErrors []string, format OutputFormat) error {
 	if format == OutputFormatJSON {
 		return fmt.Errorf("%s has errors: %s", what, strings.Join(planErrors, "; "))
 	}
 	fmt.Println("Errors:")
 	for _, e := range planErrors {
-		fmt.Printf("  - %s\n", e)
+		fmt.Printf("  - %s\n", ui.TerminalSafe(e))
 	}
 	return fmt.Errorf("%s has errors", what)
 }
@@ -949,10 +956,11 @@ func buildApplyOptions(planResult *apitypes.PlanResponse, deferCutover, deferDep
 	return options
 }
 
-// printWatchInstructions prints the "To watch and manage" hint.
+// printWatchInstructions prints the "To watch and manage" hint. The apply ID
+// is the one the server answered with, so control runes are removed from it.
 func printWatchInstructions(applyID, database, environment string) {
 	if applyID != "" {
-		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(applyID, environment))
+		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(ui.TerminalSafeLine(applyID), environment))
 	} else {
 		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
 	}

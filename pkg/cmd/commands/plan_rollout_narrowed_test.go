@@ -63,9 +63,10 @@ func TestWritePlanBody_NarrowedPlanIsNotPresentedAsTheRollout(t *testing.T) {
 }
 
 // applyRecordingServer answers /api/plan with plan and /api/status with an
-// environment with no active schema change, and records the body of the
-// /api/apply request, answering it with a server error so the command stops
-// once the request is made.
+// environment with no active schema change, reports no lock held on testdb and
+// creates lock row 42 for an acquire, and records the body of the /api/apply
+// request, answering it with a server error so the command stops once the
+// request is made.
 func applyRecordingServer(t *testing.T, plan *apitypes.PlanResponse) (*httptest.Server, func() (apitypes.ApplyRequest, bool)) {
 	t.Helper()
 	body, err := json.Marshal(plan)
@@ -81,6 +82,10 @@ func applyRecordingServer(t *testing.T, plan *apitypes.PlanResponse) (*httptest.
 			writeTestJSON(t, w, body)
 		case "/api/status":
 			writeTestJSON(t, w, []byte(`{}`))
+		case "/api/locks/testdb/mysql":
+			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+		case "/api/locks/acquire":
+			writeTestJSON(t, w, []byte(`{"lock":{"id":42,"database":"testdb","database_type":"mysql"},"created":true}`))
 		case "/api/apply":
 			applied = true
 			assert.NoError(t, json.NewDecoder(r.Body).Decode(&applyReq))
@@ -141,4 +146,22 @@ func TestApplyCmd_RolloutWideApplySendsNoTarget(t *testing.T) {
 	assert.Equal(t, "plan-orders-1", req.PlanID)
 	assert.Empty(t, req.Target)
 	assert.True(t, req.RendersRollout, "the apply says the CLI rendered the rollout")
+	assert.Nil(t, req.LockID, "an apply under --no-lock names no lock")
+}
+
+// An apply under the lock the command took names that lock row, so the server
+// refuses the apply if the lock is released before it records the apply,
+// rather than running it with no lock.
+func TestApplyCmd_ApplyNamesTheLockItTook(t *testing.T) {
+	server, applyRequest := applyRecordingServer(t, &apitypes.PlanResponse{PlanID: "plan-orders-1", Engine: "mysql", Changes: addColumnTo("region")})
+
+	cmd := ApplyCmd{SchemaDir: writeTestSchemaDir(t), Environment: "production", AutoApprove: true}
+	var runErr error
+	out := stripAnsi(captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) }))
+
+	require.Error(t, runErr, "the recording server fails the apply once it is requested")
+	req, applied := applyRequest()
+	require.True(t, applied, "the apply is requested:\n%s", out)
+	require.NotNil(t, req.LockID, "the apply names the lock it took:\n%s", out)
+	assert.Equal(t, int64(42), *req.LockID)
 }
