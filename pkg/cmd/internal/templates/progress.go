@@ -218,7 +218,7 @@ func WriteProgress(data ProgressData) {
 	// display metadata, rather than from a synthetic task in the table list.
 	if changes, err := apitypes.ParseVSchemaChanges(data.Metadata); err != nil {
 		slog.Warn("failed to parse VSchema changes from progress metadata", "error", err)
-	} else if vs := FormatVSchemaStatus(changes); vs != "" {
+	} else if vs := FormatVSchemaStatus(terminalSafeVSchemaChanges(changes)); vs != "" {
 		fmt.Print(vs)
 	}
 
@@ -381,6 +381,21 @@ func FormatVSchemaStatus(changes []apitypes.VSchemaChange) string {
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// terminalSafeVSchemaChanges removes control runes from the VSchema changes
+// decoded from progress metadata: the keyspace and the status, which print on
+// one line, and the diff, which keeps its line breaks.
+func terminalSafeVSchemaChanges(changes []apitypes.VSchemaChange) []apitypes.VSchemaChange {
+	safe := make([]apitypes.VSchemaChange, 0, len(changes))
+	for _, c := range changes {
+		safe = append(safe, apitypes.VSchemaChange{
+			Namespace: ui.TerminalSafeLine(c.Namespace),
+			Status:    ui.TerminalSafeLine(c.Status),
+			Diff:      ui.TerminalSafe(c.Diff),
+		})
+	}
+	return safe
 }
 
 // FormatVSchemaDiff returns a VSchema diff with colorized +/- lines as a string,

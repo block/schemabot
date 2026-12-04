@@ -2,6 +2,9 @@ package commands
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"regexp"
 	"testing"
@@ -12,6 +15,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -82,11 +86,34 @@ func assertNoServerControlRunes(t *testing.T, output string) {
 	}
 }
 
+// hostileProgressMetadata is progress metadata with every key progress
+// prints set to hostile text: the deploy request URL, the latest setup event,
+// the branch being refreshed, the statement in flight and the VSchema changes,
+// whose JSON carries the hostile text escaped.
+func hostileProgressMetadata(t *testing.T) map[string]string {
+	t.Helper()
+	vschema, err := apitypes.EncodeVSchemaChanges([]apitypes.VSchemaChange{{
+		Namespace: hostileServerText, Status: hostileServerText, Diff: hostileServerText,
+	}})
+	require.NoError(t, err)
+	return map[string]string{
+		"deploy_request_url":                   hostileServerText,
+		"status_detail":                        hostileServerText,
+		"existing_branch":                      hostileServerText,
+		apitypes.ProgressStepMetadataKey:       "1",
+		apitypes.ProgressStepsTotalMetadataKey: "1",
+		apitypes.ProgressStatementMetadataKey:  hostileServerText,
+		apitypes.VSchemaChangesMetadataKey:     vschema,
+		hostileServerText:                      hostileServerText,
+	}
+}
+
 // hostileProgress is a progress response with every string hostile, in the
 // apply state given, with that state on each operation, table and shard, so
 // the rendering takes that state's branch.
-func hostileProgress(applyState string, sharded bool, operations int) *apitypes.ProgressResponse {
+func hostileProgress(t *testing.T, applyState string, sharded bool, operations int) *apitypes.ProgressResponse {
 	result := hostile[apitypes.ProgressResponse]()
+	result.Metadata = hostileProgressMetadata(t)
 	result.Sharded = sharded
 	result.Operations = result.Operations[:operations]
 	if applyState == "" {
@@ -110,13 +137,22 @@ func hostileProgress(applyState string, sharded bool, operations int) *apitypes.
 // the operator's terminal without its control runes, whichever field it is
 // in: the only escapes left in the output are the CLI's own colors. The
 // responses are filled field by field by reflection, so a field added later is
-// checked without this test changing. It covers progress (the progress
-// command, status of one apply, and the watch view), the status list in each
-// of its views, a database's history, the databases list, the refusal of an
-// apply while another is active, and a stored plan's header.
+// checked without this test changing; the engine metadata progress prints, such
+// as the deploy request URL, is filled key by key. It covers progress (the
+// progress command, status of one apply, and the watch view), the status list
+// in each of its views, a database's history, the databases list, the refusal
+// of an apply while another is active, a stored plan's header, `checks show`,
+// a storage schema plan and convergence, and the source labels and warnings of
+// data-plane logs. Hyperlinks are on, so a server URL that would break out of
+// one is shown as plain text instead.
 func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
+	setHyperlinks(t, true)
 	applyStates := []string{
 		"", // every string hostile, the state included
+		state.Apply.PreparingBranch,
+		state.Apply.ApplyingBranchChanges,
+		state.Apply.CreatingDeployRequest,
+		state.Apply.WaitingForDeploy,
 		state.Apply.Running,
 		state.Apply.WaitingForCutover,
 		state.Apply.Failed,
@@ -135,14 +171,14 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 					name += " rollout"
 				}
 				t.Run(name, func(t *testing.T) {
-					result := hostileProgress(applyState, sharded, operations)
+					result := hostileProgress(t, applyState, sharded, operations)
 					output := captureOutput(t, func() {
 						templates.WriteProgress(templates.ParseProgressResponse(result))
 					})
 					assertNoServerControlRunes(t, output)
 				})
 				t.Run("watch "+name, func(t *testing.T) {
-					result := hostileProgress(applyState, sharded, operations)
+					result := hostileProgress(t, applyState, sharded, operations)
 					m, _ := NewWatchModel("http://localhost:8080", "", "", false).Update(parseProgressResult(result))
 					assertNoServerControlRunes(t, m.View())
 				})
@@ -222,6 +258,116 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			writeStoredPlanHeader(result)
 		})
 		require.NotEmpty(t, output)
+		assertNoServerControlRunes(t, output)
+	})
+
+	checksViews := map[string]func(response *apitypes.ChecksInspectResponse){
+		"blocking rows": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.Rows[0].Blocking, response.Rows[0].SelfConverging = true, true
+			response.Rows[1].Blocking = true
+		},
+		"coverage unknown": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+		},
+		"missing check run": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.CoverageError = ""
+		},
+		"another app answers": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.CoverageError = ""
+			response.MissingCheckRunNames = nil
+		},
+		"check run holds the gate": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.CoverageError = ""
+			response.MissingCheckRunNames, response.UntrustedConflictNames = nil, nil
+		},
+		"nothing in the environment holds the gate": func(response *apitypes.ChecksInspectResponse) {
+			response.ChecksEnabled = true
+			response.CoverageError = ""
+			response.CheckRunsOnHead = nil
+			response.MissingCheckRunNames, response.UntrustedConflictNames, response.UnreadableCheckRunNames = nil, nil, nil
+		},
+		"checks disabled": func(*apitypes.ChecksInspectResponse) {},
+		"no rows": func(response *apitypes.ChecksInspectResponse) {
+			response.Rows = nil
+		},
+	}
+	for name, view := range checksViews {
+		t.Run("checks show "+name, func(t *testing.T) {
+			response := hostile[apitypes.ChecksInspectResponse]()
+			view(response)
+			var output bytes.Buffer
+			require.NoError(t, renderChecksInspection(&output, response))
+			assertNoServerControlRunes(t, output.String())
+		})
+	}
+
+	hostileStorageReport := func() *apitypes.StorageSchemaReport {
+		report := hostile[apitypes.StorageSchemaReport]()
+		report.Dialect = string(schema.DialectMySQL)
+		for _, statements := range [][]apitypes.StorageSchemaStatement{report.Outstanding, report.Destructive, report.Manual} {
+			for i := range statements {
+				statements[i].Operation = "alter_table"
+			}
+		}
+		return report
+	}
+	storageViews := map[string]func() error{
+		"plan": func() error {
+			report := hostileStorageReport()
+			report.ConvergenceInFlight = true
+			return outputStorageSchemaPlan(report, false, nil, storageSchemaPlanHints(report))
+		},
+		"apply refused": func() error {
+			report := hostileStorageReport()
+			report.Manual = nil
+			return outputStorageSchemaPlan(report, true, []string{"storage", "apply", "--allow-unsafe"}, nil)
+		},
+		"apply allowed": func() error {
+			report := hostileStorageReport()
+			report.Manual = nil
+			report.DestructiveAllowed = true
+			return outputStorageSchemaPlan(report, true, nil, nil)
+		},
+		"convergence": func() error {
+			return outputStorageSchemaConvergence(hostileStorageReport(), hostileStorageReport(), false, nil)
+		},
+		"convergence with its plan": func() error {
+			return outputStorageSchemaConvergence(hostileStorageReport(), hostileStorageReport(), true, nil)
+		},
+	}
+	for name, view := range storageViews {
+		t.Run("storage schema "+name, func(t *testing.T) {
+			var err error
+			output := captureOutput(t, func() {
+				err = view()
+			})
+			require.NoError(t, err)
+			assertNoServerControlRunes(t, output)
+		})
+	}
+
+	t.Run("data-plane logs", func(t *testing.T) {
+		response := hostile[apitypes.DeploymentLogsResponse]()
+		for _, source := range response.Sources {
+			for _, entry := range source.Logs {
+				// Metadata is raw JSON, which the filler cannot make valid.
+				entry.Metadata = nil
+			}
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			assert.NoError(t, json.NewEncoder(w).Encode(response))
+		}))
+		t.Cleanup(server.Close)
+		var err error
+		output := captureOutput(t, func() {
+			err = showDeploymentLogs(t.Context(), server.URL, "apply-a", "region-a", client.LogScope{}, 10, false)
+		})
+		require.NoError(t, err)
 		assertNoServerControlRunes(t, output)
 	})
 }

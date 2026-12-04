@@ -663,8 +663,8 @@ func watchAfterCutover(poller *progressPoller) error {
 		if len(tables) > 0 && !headerPrinted {
 			// Calculate max table name length for alignment
 			for _, tbl := range tables {
-				if len(tbl.TableName) > maxTableNameLen {
-					maxTableNameLen = len(tbl.TableName)
+				if name := ui.TerminalSafeLine(tbl.TableName); len(name) > maxTableNameLen {
+					maxTableNameLen = len(name)
 				}
 			}
 			headerPrinted = true
@@ -1073,7 +1073,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		}
 		// Emit deploy request URL once when it first appears
 		if log.deployRequestURL == "" {
-			if url := result.Metadata["deploy_request_url"]; url != "" {
+			if url := ui.TerminalSafeLine(result.Metadata["deploy_request_url"]); url != "" {
 				log.deployRequestURL = url
 				log.emit("msg", "Deploy request", "url", url)
 			}

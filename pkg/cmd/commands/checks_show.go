@@ -13,6 +13,7 @@ import (
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/checkstate"
 	cmdclient "github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // ChecksShowCmd answers "why is this pull request's SchemaBot check saying
@@ -88,6 +89,7 @@ func (cmd *ChecksShowCmd) target() (string, int, error) {
 }
 
 func renderChecksInspection(w io.Writer, response *apitypes.ChecksInspectResponse) error {
+	response = terminalSafeChecksInspection(response)
 	if _, err := fmt.Fprintf(w, "%s#%d is %s at %s.\n", response.Repo, response.PullRequest, response.PRState, shortSHA(response.HeadSHA)); err != nil {
 		return err
 	}
@@ -117,6 +119,56 @@ func renderChecksInspection(w io.Writer, response *apitypes.ChecksInspectRespons
 		return err
 	}
 	return writeChecksBlockingSection(w, response)
+}
+
+// terminalSafeChecksInspection copies the response with control runes removed
+// from every string the text output prints. The repository, the commits, the
+// environments, the databases, the Check Run names and the apply come from the
+// server and from GitHub, so a value cannot start a line of its own or break
+// the table's columns. The prose fields, such as a row's summary and remedy,
+// keep their words apart on the one line they print on.
+func terminalSafeChecksInspection(response *apitypes.ChecksInspectResponse) *apitypes.ChecksInspectResponse {
+	safe := *response
+	safe.Repo = ui.TerminalSafeLine(response.Repo)
+	safe.HeadSHA = ui.TerminalSafeLine(response.HeadSHA)
+	safe.PRState = ui.TerminalSafeLine(response.PRState)
+	safe.Environment = ui.TerminalSafeLine(response.Environment)
+	safe.CoverageError = ui.TerminalSafeInline(response.CoverageError)
+	safe.MissingCheckRunNames = terminalSafeLines(response.MissingCheckRunNames)
+	safe.UnreadableCheckRunNames = terminalSafeLines(response.UnreadableCheckRunNames)
+	safe.UntrustedConflictNames = terminalSafeLines(response.UntrustedConflictNames)
+	safe.CheckRunsOnHead = make([]apitypes.InspectedCheckRun, 0, len(response.CheckRunsOnHead))
+	for _, run := range response.CheckRunsOnHead {
+		run.Name = ui.TerminalSafeLine(run.Name)
+		run.Status = ui.TerminalSafeLine(run.Status)
+		run.Conclusion = ui.TerminalSafeLine(run.Conclusion)
+		run.StartedAt = ui.TerminalSafeLine(run.StartedAt)
+		safe.CheckRunsOnHead = append(safe.CheckRunsOnHead, run)
+	}
+	safe.Rows = make([]apitypes.InspectedCheck, 0, len(response.Rows))
+	for _, row := range response.Rows {
+		row.Environment = ui.TerminalSafeLine(row.Environment)
+		row.Database = ui.TerminalSafeLine(row.Database)
+		row.RecordedSHA = ui.TerminalSafeLine(row.RecordedSHA)
+		row.Status = ui.TerminalSafeLine(row.Status)
+		row.Conclusion = ui.TerminalSafeLine(row.Conclusion)
+		row.ApplyIdentifier = ui.TerminalSafeLine(row.ApplyIdentifier)
+		row.ApplyState = ui.TerminalSafeLine(row.ApplyState)
+		row.BlockingReason = ui.TerminalSafeInline(row.BlockingReason)
+		row.Reason = ui.TerminalSafeInline(row.Reason)
+		row.Summary = ui.TerminalSafeInline(row.Summary)
+		row.Remedy = ui.TerminalSafeInline(row.Remedy)
+		safe.Rows = append(safe.Rows, row)
+	}
+	return &safe
+}
+
+func terminalSafeLines(values []string) []string {
+	safe := make([]string, 0, len(values))
+	for _, value := range values {
+		safe = append(safe, ui.TerminalSafeLine(value))
+	}
+	return safe
 }
 
 // writeCheckRunLines reports the Check Runs branch protection actually gates
