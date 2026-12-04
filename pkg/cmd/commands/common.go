@@ -644,13 +644,15 @@ func populateControlDisplayFields(database *string, progressResult *apitypes.Pro
 		return
 	}
 	if *database == "" {
-		// Only printed, and the name is the server's, so its control runes
-		// are removed.
-		*database = ui.TerminalSafeLine(progressResult.Database)
+		// Kept as the server sent it, because the --json acknowledgement
+		// reports it to scripts; every human-readable print removes its
+		// control runes.
+		*database = progressResult.Database
 	}
 }
 
 func formatControlTarget(applyID, database, environment string) string {
+	database = ui.TerminalSafeLine(database)
 	if database != "" {
 		return fmt.Sprintf("%s/%s (apply %s)", database, environment, applyID)
 	}
@@ -964,7 +966,7 @@ func printWatchInstructions(applyID, database, environment string) {
 	if applyID != "" {
 		fmt.Printf("To watch and manage: %s\n", templates.ProgressCommand(ui.TerminalSafeLine(applyID), environment))
 	} else {
-		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
+		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", ui.TerminalSafeLine(database), "-e", environment))
 	}
 }
 

@@ -954,7 +954,7 @@ type StopData struct {
 func WriteStopSuccess(data StopData) {
 	fmt.Printf("%s%s⏹️  Schema change stopped%s\n", ANSIBold, ANSIYellow, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.StartWithdrawn {
 		fmt.Println()
@@ -988,7 +988,7 @@ type CancelData struct {
 func WriteCancelSuccess(data CancelData) {
 	fmt.Printf("%s%s✖ Schema change cancelled%s\n", ANSIBold, ANSIOrange, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
 		fmt.Printf("Cancelled:   %d table(s)\n", data.CancelledCount)
@@ -1026,7 +1026,7 @@ type CancelPendingData struct {
 func WriteCancelPending(data CancelPendingData) {
 	fmt.Printf("%s%s⏳ Cancel requested%s\n", ANSIBold, ANSIYellow, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
 		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
@@ -1036,7 +1036,7 @@ func WriteCancelPending(data CancelPendingData) {
 	case data.LookupErr != nil:
 		fmt.Printf("The cancel is recorded, but its state could not be read: %v\n", data.LookupErr)
 	case data.EndState != "":
-		fmt.Printf("The cancel is recorded. The schema change ended %s, and the cancel ends any part still running when SchemaBot next picks it up.\n", data.EndState)
+		fmt.Printf("The cancel is recorded. The schema change ended %s, and the cancel ends any part still running when SchemaBot next picks it up.\n", ui.TerminalSafeLine(data.EndState))
 	case data.DatabaseType == storage.DatabaseTypePostgres:
 		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.")
 	default:
@@ -1063,11 +1063,11 @@ type CancelDeclinedData struct {
 func WriteCancelDeclined(data CancelDeclinedData) {
 	fmt.Printf("%s%s%s Cancel did not take effect%s\n", ANSIBold, ANSIYellow, glyph.Refused, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	if data.Reason != "" {
-		fmt.Println(data.Reason)
+		fmt.Println(ui.TerminalSafeInline(data.Reason))
 	}
 	fmt.Println("The schema change keeps running and finishes on its own.")
 	fmt.Println()
@@ -1086,9 +1086,9 @@ type CancelOvertakenData struct {
 // WriteCancelOvertaken writes the output of a cancel that arrived after the
 // schema change had already reached another terminal state.
 func WriteCancelOvertaken(data CancelOvertakenData) {
-	fmt.Printf("%sSchema change ended as %s before the cancel took effect%s\n", ANSIBold, data.State, ANSIReset)
+	fmt.Printf("%sSchema change ended as %s before the cancel took effect%s\n", ANSIBold, ui.TerminalSafeLine(data.State), ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	fmt.Print(FormatNextCommand("To see how it ended", ControlCommand("progress", data.ApplyID, data.Environment)))
@@ -1100,10 +1100,10 @@ func WriteCancelOvertaken(data CancelOvertakenData) {
 func WriteCancelTookEffect(data CancelOvertakenData) {
 	fmt.Printf("%s%s✖ Cancel took effect%s\n", ANSIBold, ANSIOrange, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
-	fmt.Printf("The parts still running were cancelled. The schema change ended %s because another part had already failed.\n", data.State)
+	fmt.Printf("The parts still running were cancelled. The schema change ended %s because another part had already failed.\n", ui.TerminalSafeLine(data.State))
 	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
 	fmt.Println()
 	fmt.Print(FormatNextCommand("To see what failed", ControlCommand("progress", data.ApplyID, data.Environment)))
@@ -1122,7 +1122,7 @@ type StartData struct {
 func WriteStartSuccess(data StartData) {
 	fmt.Printf("%s%s▶️  Schema change resumed%s\n", ANSIBold, ANSIGreen, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.StartedCount > 0 {
 		fmt.Printf("Resumed:     %d table(s)\n", data.StartedCount)
@@ -1155,7 +1155,7 @@ func WriteStartNoWatch(applyID, database, environment string) {
 	if applyID != "" {
 		fmt.Printf("To watch and manage: %s\n", ProgressCommand(applyID, environment))
 	} else {
-		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
+		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", ui.TerminalSafeLine(database), "-e", environment))
 	}
 }
 
@@ -1170,7 +1170,7 @@ type ReleaseData struct {
 func WriteReleaseSuccess(data ReleaseData) {
 	fmt.Printf("%s%s▶️  Paused rollout released%s\n", ANSIBold, ANSIGreen, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	if data.ApplyID != "" {

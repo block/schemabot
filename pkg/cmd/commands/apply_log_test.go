@@ -539,6 +539,15 @@ func TestWatchApplyProgressLogDropsTerminalEscapesFromServerText(t *testing.T) {
 	}
 }
 
+// The msg value is the engine's summary and is written unquoted, so a line
+// break in it is written as \n: a summary cannot start a log line of its own
+// that a reader would take for a real event.
+func TestLogfmtLineKeepsAServerSummaryOnOneLine(t *testing.T) {
+	line := logfmtLine(time.Unix(0, 0).UTC(), false, "msg", "Preparing branch\n12:00:05 msg=Apply completed\tdone"+terminalAttack)
+
+	assert.Equal(t, `00:00:00 Preparing branch\n12:00:05 msg=Apply completed\tdone`+terminalAttackCleaned, line)
+}
+
 func TestWatchApplyProgressLog_SeparateTasks(t *testing.T) {
 	tests := []struct {
 		name   string

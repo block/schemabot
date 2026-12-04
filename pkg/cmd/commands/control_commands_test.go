@@ -219,6 +219,48 @@ func TestCancelCmdDropsTerminalEscapesFromTheServerDatabaseName(t *testing.T) {
 	}
 }
 
+// The --json acknowledgement reports the database name to scripts, so it keeps
+// the name exactly as the server sent it. JSON encoding already escapes its
+// control runes without changing the decoded value.
+func TestCancelJSONAckKeepsTheServerDatabaseName(t *testing.T) {
+	server, _ := serveControlTestStub(t, controlTestStub{
+		applyState:        state.Apply.Running,
+		controlPath:       "/api/cancel",
+		controlBody:       apitypes.CancelResponse{Accepted: true},
+		stateAfterControl: state.Apply.Cancelled,
+		database:          "orders\tarchive" + terminalAttack,
+	})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, JSON: true}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.NoError(t, err)
+
+	var ack controlAck
+	require.NoError(t, json.Unmarshal([]byte(out), &ack))
+	assert.Equal(t, "orders\tarchive"+terminalAttack, ack.Database)
+}
+
+// The reason an engine gives for declining a cancel is free text from the
+// server, so it is printed on one line and without its control runes.
+func TestCancelCmdDropsTerminalEscapesFromADeclinedReason(t *testing.T) {
+	server, _ := serveControlTestStub(t, controlTestStub{
+		applyState:  state.Apply.Running,
+		controlPath: "/api/cancel",
+		controlBody: apitypes.CancelResponse{Accepted: true, CancelledCount: 1},
+		controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+			{Operation: "cancel", Status: "failed", ErrorMessage: "cannot be cancelled" + terminalAttack + "\nThe schema change was cancelled."},
+		},
+	})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: time.Second, settlePollInterval: 10 * time.Millisecond}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.ErrorIs(t, err, ErrSilent)
+	assert.Contains(t, out, "\ncannot be cancelled"+terminalAttackCleaned+" The schema change was cancelled.\n")
+	for _, r := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+		assert.NotContains(t, out, r)
+	}
+}
+
 // An operator who cancels a schema change that is no longer running is told
 // why there is nothing to cancel, and the CLI sends no cancel request.
 func TestCancelCmdSendsNothingWhenThereIsNothingToCancel(t *testing.T) {

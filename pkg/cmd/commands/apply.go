@@ -959,7 +959,9 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 		key, val := kvs[i], ui.TerminalSafe(kvs[i+1])
 		line = append(line, ' ')
 		if key == "msg" {
-			// Message is rendered as just the value, with color
+			// Message is rendered as just the value, with color. It is not
+			// quoted, so its line breaks and tabs are escaped here.
+			val = logfmtMsgEscaper.Replace(val)
 			c := msgColor(val)
 			line = paint(line, c)
 			line = append(line, val...)
@@ -1013,6 +1015,10 @@ func collapseDDL(ddl string) string {
 	}
 	return strings.TrimSpace(b.String())
 }
+
+// logfmtMsgEscaper writes the line breaks and tabs of an unquoted msg value
+// as \n and \t, so the message stays on its own line.
+var logfmtMsgEscaper = strings.NewReplacer("\n", `\n`, "\t", `\t`)
 
 // logfmtEscape appends val to b, escaping backslashes, quotes, and control characters.
 func logfmtEscape(b []byte, val string) []byte {
