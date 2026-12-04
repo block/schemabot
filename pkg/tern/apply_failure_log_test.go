@@ -85,7 +85,7 @@ func TestMarkApplyRetryableWithTasksRecordsTheRemainingBudget(t *testing.T) {
 	entry := logs.entries[0]
 	assert.Equal(t, storage.LogLevelWarn, entry.Level, "a paused attempt is not yet a permanent failure")
 	assert.Contains(t, entry.Message,
-		fmt.Sprintf("%d of %d recovery attempts remaining", storage.MaxRecoveryAttempts-3, storage.MaxRecoveryAttempts))
+		fmt.Sprintf("Apply will retry (%d of %d recovery attempts left)", storage.MaxRecoveryAttempts-3, storage.MaxRecoveryAttempts))
 	assert.Contains(t, entry.Message, "target refused the connection")
 	assert.Equal(t, state.Apply.Running, entry.OldState)
 	assert.Equal(t, state.Apply.FailedRetryable, entry.NewState)
@@ -102,7 +102,8 @@ func TestMarkApplyRetryableWithTasksReportsAnExhaustedBudget(t *testing.T) {
 
 	require.Len(t, logs.entries, 1)
 	assert.Contains(t, logs.entries[0].Message,
-		fmt.Sprintf("0 of %d recovery attempts remaining", storage.MaxRecoveryAttempts))
+		fmt.Sprintf("Apply has used all %d recovery attempts and will fail", storage.MaxRecoveryAttempts))
+	assert.NotContains(t, logs.entries[0].Message, "will retry", "an exhausted budget is never announced as a retry")
 }
 
 // An apply that another driver already settled is not this drive's to fail: the
@@ -156,7 +157,7 @@ func TestFinalizeSequentialApplyRecordsARetryablePause(t *testing.T) {
 	entry := logs.entries[0]
 	assert.Equal(t, storage.LogLevelWarn, entry.Level)
 	assert.Contains(t, entry.Message,
-		fmt.Sprintf("%d of %d recovery attempts remaining", storage.MaxRecoveryAttempts-3, storage.MaxRecoveryAttempts))
+		fmt.Sprintf("Apply will retry (%d of %d recovery attempts left)", storage.MaxRecoveryAttempts-3, storage.MaxRecoveryAttempts))
 	assert.Contains(t, entry.Message, "target refused the connection")
 	assert.Equal(t, state.Apply.FailedRetryable, entry.NewState)
 }

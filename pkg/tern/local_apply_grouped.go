@@ -135,7 +135,7 @@ func (c *LocalClient) executeGroupedApply(ctx context.Context, apply *storage.Ap
 			if pauseErr := c.markApplyRetryableWithTasks(ctx, apply, tasks, err.Error()); pauseErr != nil {
 				return pauseErr
 			}
-			logger.Warn("apply paused for operator retry", append(apply.MutableLogAttrs(), "mode", mode, "error", err)...)
+			logger.Warn("apply paused; recovery retries it automatically", append(apply.MutableLogAttrs(), "mode", mode, "error", err)...)
 			return nil
 		}
 		if failErr := c.failApplyAndNotify(ctx, apply, tasks, err.Error()); failErr != nil {
@@ -1381,7 +1381,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		}
 		switch {
 		case retryableFailure:
-			logger.Warn("apply paused for operator retry",
+			logger.Warn("apply paused; recovery retries it automatically",
 				"mode", groupedApplyMode(apply, options), "error", apply.ErrorMessage, "task_count", len(tasks))
 		case state.IsState(apply.State, state.Apply.Failed):
 			logger.Error("apply failed",
@@ -1392,7 +1392,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		}
 		eventMessage := fmt.Sprintf("Apply completed with state: %s", apply.State)
 		if retryableFailure {
-			eventMessage = "Apply paused for operator retry after retryable engine failure"
+			eventMessage = retryPauseMessage(storage.MaxRecoveryAttempts-apply.Attempt, apply.ErrorMessage)
 		}
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 			eventMessage, ps.lastTaskState, apply.State)

@@ -1826,6 +1826,32 @@ func TestClassifyApplyFailureSynchronousStandbyMissing(t *testing.T) {
 	assert.NotContains(t, failure.detail, "replica_a")
 }
 
+// A session that holds its lock for the whole wait ends the step before it
+// requests its own lock, and the drive retries it. Every attempt's detail
+// names that session and what pg_stat_activity showed of it, says the step
+// left the table's reads and writes alone, and says when it runs, instead of
+// pointing at the server log. The session's application name, which its
+// client sets, stays out of the detail.
+func TestClassifyApplyFailureLingeringHolder(t *testing.T) {
+	idle := fmt.Errorf("run step: %w", &executor.LingeringHolderError{
+		PID: 72617, Table: "public.accounts", Watched: 30 * time.Second,
+		State: "idle in transaction", TransactionAge: 40 * time.Second, ApplicationName: "report_job",
+	})
+	failure := classifyApplyFailure(idle, failedStep{table: "accounts"})
+	assert.True(t, failure.retryable, "the step runs once the session finishes")
+	assert.True(t, failure.lockBudget, "the drive logs it as a lost lock budget")
+	assert.Equal(t, "session 72617 (idle in transaction, transaction open for 40s) held a lock on public.accounts for the whole 30s the step waited, "+
+		"so the step did not run and did not block the table's reads or writes; an idle transaction keeps its lock until its client commits or rolls back. "+
+		"SchemaBot retries the step a limited number of times, and it runs once session 72617 commits or rolls back. If the retries run out first, apply again once it does", failure.detail)
+	assert.NotContains(t, failure.detail, "report_job")
+
+	unseen := &executor.LingeringHolderError{PID: 30338, Table: "public.orders", Watched: 30 * time.Second}
+	failure = classifyApplyFailure(unseen, failedStep{table: "orders"})
+	assert.True(t, failure.retryable)
+	assert.Equal(t, "session 30338 held a lock on public.orders for the whole 30s the step waited, so the step did not run and did not block the table's reads or writes. "+
+		"SchemaBot retries the step a limited number of times, and it runs once session 30338 commits or rolls back. If the retries run out first, apply again once it does", failure.detail)
+}
+
 func TestClassifyApplyFailureCommittedCreatePrefix(t *testing.T) {
 	err := &executor.SequenceStepError{Step: 2, Total: 3, Err: errors.New("server failure")}
 
