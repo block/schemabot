@@ -42,6 +42,12 @@ var httpClient = &http.Client{Timeout: 30 * time.Second, Transport: authTranspor
 // database. Matches the server's own budget for these routes.
 var operatorHTTPClient = &http.Client{Timeout: 15 * time.Minute, Transport: authTransport}
 
+// planHTTPClient serves the requests that plan schema files before
+// answering: plan, apply, and rollback plan. Planning grows with the number of
+// tables, so it waits as long as the server's plan budget allows rather than
+// the default client timeout, which a large schema outlasts.
+var planHTTPClient = clientForBudget(apitypes.PlanRequestBudget)
+
 // clientForBudget builds a client for one request whose server-side work is
 // bounded by a budget the caller named, rather than by a fixed one this package
 // can know in advance.
