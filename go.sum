@@ -119,8 +119,8 @@ github.com/block/mysql v0.0.0-20261122231317-2d9dfd496f60 h1:fn0DYVsZJbL/JxrSy5g
 github.com/block/mysql v0.0.0-20261122231317-2d9dfd496f60/go.mod h1:wDg8WaLyE0hOWL/WteFihtvn6+Rm4vkeuFwiiggfvP4=
 github.com/block/pg-sprite v0.5.10-0.20261203220740-0c482d278596 h1:IDnxO6lBnD7Y/5TsOdGFPjhNxeKg0Rgky+hbDYdD/E0=
 github.com/block/pg-sprite v0.5.10-0.20261203220740-0c482d278596/go.mod h1:njsomKrR01lKdnVta5GXDhyZcPF5VZm/KdXfLcBWJyE=
-github.com/block/spirit v0.20.1-0.20261204012236-fa874f386bc9 h1:sOH8MSZYk6IdfpYZqbTvzaCmLK3W5RGJOCGUuSupKDU=
-github.com/block/spirit v0.20.1-0.20261204012236-fa874f386bc9/go.mod h1:icWWuD26jj7I/jtiMo6LZB6aDbCGzNcZbBvmbRw9+OU=
+github.com/block/spirit v0.20.1-0.20261204153222-1fbcdeb00b3d h1:SaKLkEbgW32D7Rd006yYpZB935iZFZiOVM+w34crMdE=
+github.com/block/spirit v0.20.1-0.20261204153222-1fbcdeb00b3d/go.mod h1:icWWuD26jj7I/jtiMo6LZB6aDbCGzNcZbBvmbRw9+OU=
 github.com/block/vitess v0.0.0-20261127151041-736af1367a3e h1:Pn0FrWRZb83JxBZcBiiuio04z/CIgRX1UDWZw+oQDBQ=
 github.com/block/vitess v0.0.0-20261127151041-736af1367a3e/go.mod h1:16jJQLcXZFKulnQzkHYvJBnbE7+AfQFgbeUdtp/mwns=
 github.com/bndr/gotabulate v1.1.2 h1:yC9izuZEphojb9r+KYL4W9IJKO/ceIO8HDwxMA24U4c=
