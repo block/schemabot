@@ -974,9 +974,22 @@ func TestDurableWebhookDriverDeadLettersInvalidConfigOnlyAfterTheCheckIsPosted(t
 					"type": "file", "encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte("database: [orders\n")),
 				}))
 			})
+			type checkRun struct {
+				Conclusion string `json:"conclusion"`
+				Output     struct {
+					Summary string `json:"summary"`
+				} `json:"output"`
+			}
 			var checkPosts atomic.Int64
-			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, _ *http.Request) {
+			checkRuns := make(chan checkRun, 4)
+			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
 				checkPosts.Add(1)
+				var posted checkRun
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted))
+				select {
+				case checkRuns <- posted:
+				default:
+				}
 				w.WriteHeader(tc.checkRunStatus)
 				_, err := w.Write([]byte(`{"id": 99}`))
 				assert.NoError(t, err)
@@ -989,8 +1002,17 @@ func TestDurableWebhookDriverDeadLettersInvalidConfigOnlyAfterTheCheckIsPosted(t
 			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 
 			require.Positive(t, checkPosts.Load(), "the auto-plan must try to post the failing check")
+			// The check the author sees fails closed, tells them to push a
+			// fix, and never carries the parser's text.
+			posted := <-checkRuns
+			assert.Equal(t, checkConclusionFailure, posted.Conclusion)
+			assert.Equal(t, invalidConfigBlock.message, posted.Output.Summary)
+			assert.NotContains(t, posted.Output.Summary, "database: [orders")
 			assert.Equal(t, tc.wantDeadLetter, checks.upsertCalls > 0, "only a posted check is stored")
 			if tc.wantDeadLetter {
+				require.Len(t, checks.upserted, 1)
+				assert.Equal(t, invalidConfigBlock.blockingReason, checks.upserted[0].BlockingReason)
+				assert.Equal(t, checkConclusionFailure, checks.upserted[0].Conclusion)
 				select {
 				case failure := <-store.failedPermanent:
 					require.Contains(t, failure.errMsg, "invalid schemabot.yaml at schemabot.yaml")

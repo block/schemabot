@@ -1744,6 +1744,20 @@ func TestFetchConfigReportsInvalidConfigsApartFromReadFailures(t *testing.T) {
 		})
 	}
 
+	// The plan, unlock, and error-comment paths find a PR's configs through
+	// FindConfigsForPRFiles, so a changed schemabot.yaml that is not valid must
+	// reach them as ErrInvalidConfig, not as a generic discovery failure.
+	t.Run("a changed config in the PR", func(t *testing.T) {
+		client, mux := setupConfigTestGitHubServer(t)
+		registerFileContent(t, mux, "/repos/octocat/hello-world/contents/schema/schemabot.yaml", "database: payments\ntype: mysql\nenvironment: staging\n")
+
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		_, err := ic.FindConfigsForPRFiles(t.Context(), "octocat/hello-world", "abc123", []PRFile{{Filename: "schema/schemabot.yaml", Status: "modified"}})
+
+		require.ErrorIs(t, err, ErrInvalidConfig)
+		assert.Contains(t, err.Error(), "invalid schemabot.yaml at schema/schemabot.yaml")
+	})
+
 	t.Run("GitHub cannot return the file", func(t *testing.T) {
 		setGitHubUnavailableReadRetryDelay(t, time.Millisecond)
 		client, mux := setupConfigTestGitHubServer(t)

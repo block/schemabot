@@ -1091,6 +1091,8 @@ func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclie
 		// keeps it out of the discovery-error signal.
 		block = prFileCapExceededBlock
 		discoveryStatus = "blocked"
+	case errors.Is(discoveryErr, ghclient.ErrInvalidConfig):
+		block = invalidConfigBlock
 	case discoveryRanOutOfTime(ctx, discoveryErr):
 		block = configDiscoveryTimedOutBlock
 	case ghclient.IsUnavailableError(discoveryErr):

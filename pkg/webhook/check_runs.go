@@ -116,6 +116,16 @@ var configDiscoveryFailedBlock = checkBlockReason{
 	message:        "SchemaBot failed this check closed because it could not determine the managed schema configuration for this PR. Review the SchemaBot configuration and retry the check.",
 }
 
+// invalidConfigBlock is used when a schemabot.yaml at the head was read and is
+// not a valid config. The file's content at a commit never changes, so
+// re-running the check reads the same file and fails the same way; the message
+// tells the author to push a fix instead of asking them to retry. It keeps the
+// discovery-failed reason because it is the same block to every reader.
+var invalidConfigBlock = checkBlockReason{
+	blockingReason: checkstate.BlockConfigDiscoveryFailed,
+	message:        "SchemaBot failed this check closed because a schemabot.yaml at this commit is not a valid config. Fix the file and push a commit; re-running this check reads the same file.",
+}
+
 // githubQuotaReservedBlock is used when the installation's GitHub quota is
 // down to the reserve SchemaBot holds back for check runs, so the reads that
 // discover the PR's schema changes were not sent. Nothing is wrong with the
