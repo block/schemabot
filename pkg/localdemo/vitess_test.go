@@ -26,7 +26,8 @@ import (
 func TestSampleImageFollowsReleaseVersion(t *testing.T) {
 	require.Equal(t, localscaleRepository+":v1.2.3", localscaleImage("v1.2.3"))
 	require.Equal(t, localscaleRepository+":v0.1.89", localscaleImage("v0.1.89"))
-	for _, version := range []string{"", "dev", "v1.2.3-rc1", "v1.2", "84ae863"} {
+	require.Equal(t, localscaleRepository+":v1.2.3-rc.1", localscaleImage("v1.2.3-rc.1"))
+	for _, version := range []string{"", "dev", "v1.2", "84ae863", "v1.2.3-"} {
 		require.Equal(t, localscaleRepository+":latest", localscaleImage(version), version)
 	}
 }

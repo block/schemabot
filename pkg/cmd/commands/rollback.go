@@ -75,8 +75,12 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		return nil
 	}
 	templates.WriteRollbackPlan(planResult, cmd.ApplyID)
-	templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
-	templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+	// A rollback the engine refuses does not run, so what it would leave in
+	// place is not listed; the refusal below names what no PR can undo.
+	if !planResult.HasBlockedChanges() {
+		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
+		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+	}
 
 	// A rollback plan gets the same execution verdicts as an apply plan, and
 	// the server refuses to submit a blocked one, so it is refused here,
@@ -87,6 +91,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 			return err
 		}
 		templates.WriteBlockedChanges(templates.BlockedChangeNotices(planResult), presentation.RollbackBlockedChangesHeading, presentation.RollbackBlockedChangesRemedy)
+		templates.WriteRejectedRollbackLabels(planResult)
 		return err
 	}
 

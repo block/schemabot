@@ -1820,9 +1820,9 @@ func BlockedChangeError(planIdentifier string, changes []TableChange) error {
 	// Independent causes are listed one per line so an operator fixing the
 	// first is not surprised by the second on the next attempt.
 	if causes := engine.BlockedCauses(reason); len(causes) > 1 {
-		return fmt.Errorf("stored plan %s contains a blocked change for table %q:\n- %s", planIdentifier, change.Table, strings.Join(causes, "\n- "))
+		return fmt.Errorf("stored plan %s contains a blocked change for table %q:\n- %s", planIdentifier, change.Table, strings.Join(engine.BlockedCauseTexts(causes, "    "), "\n- "))
 	}
-	return fmt.Errorf("stored plan %s contains a blocked change for table %q: %s", planIdentifier, change.Table, reason)
+	return fmt.Errorf("stored plan %s contains a blocked change for table %q: %s", planIdentifier, change.Table, engine.BlockedCauseText(reason, "  "))
 }
 
 // HasOriginalFilesCapture reports whether every stored namespace has an

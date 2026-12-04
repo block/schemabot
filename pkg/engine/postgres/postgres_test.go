@@ -319,6 +319,24 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events"))
 }
 
+// The drop of a changed partitioned index's old definition, which the plan
+// writes after building the replacement, runs. A partitioned index the file
+// removes outright stays refused, since nothing replaces what it enforced.
+func TestExecutionVerdictRunsOnlyAReplacedPartitionedIndexDrop(t *testing.T) {
+	drop := pgplan.Statement{
+		SQL:         "DROP INDEX public.events_id_day_uq",
+		ExecSQL:     []string{"DROP INDEX public.events_id_day_uq"},
+		Disposition: router.DispositionRefuse,
+		Execution:   planner.ExecutionBlockingIndexDrop,
+		Drops:       &schemadiff.DroppedObject{Kind: schemadiff.DroppedIndex, Name: "events_id_day_uq", Definition: "CREATE UNIQUE INDEX events_id_day_uq ON ONLY public.events USING btree (id, day)"},
+	}
+	assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: blockingIndexDropReason("events")},
+		executionVerdict(pgplan.FormatVersion, "", drop, "public", "events"))
+
+	drop.Replacement = &schemadiff.IndexReplacement{Index: "events_id_day_uq_new", Def: "CREATE UNIQUE INDEX events_id_day_uq_new ON ONLY public.events USING btree (id, day) INCLUDE (kind)"}
+	assert.Equal(t, stepVerdict{}, executionVerdict(pgplan.FormatVersion, "", drop, "public", "events"))
+}
+
 // Every execution contract the planner can attach either runs or is blocked
 // with a sentence written for it; only a contract outside the planner's
 // closed set is reported as vocabulary that moved.
@@ -482,8 +500,7 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 }
 
 // A foreign key that references a table the target does not have fails the
-// plan with the fix appended: the referenced table must already exist on the
-// target. The remedy matches through wrapping, and any other failure gets
+// plan with the fix appended: declare the referenced table. The remedy matches through wrapping, and any other failure gets
 // none, a referenced table the planning role cannot read or reference
 // included, since that refusal leads with its grant.
 func TestReferencedTableRemedy(t *testing.T) {
@@ -493,7 +510,7 @@ func TestReferencedTableRemedy(t *testing.T) {
 		want string
 	}{
 		{"not found", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotFound),
-			"; a foreign key can reference only a table that already exists on the target, so apply the referenced table first, then add the foreign key to the file in a later change"},
+			"; a foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table"},
 		{"not readable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReadable), ""},
 		{"not referenceable", fmt.Errorf("plan: %w: public.customers", schemadiff.ErrReferencedTableNotReferenceable), ""},
 		{"other failure", errors.New("connection reset"), ""},
@@ -797,9 +814,9 @@ func TestBlockMissingPrivilegesAppendsCauseToFullyBlockedPlan(t *testing.T) {
 
 	changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 	require.NoError(t, err)
-	assert.Equal(t, "planner refused a table rewrite"+clauseSeparator+reason, changes[0].ModeReason)
-	assert.Equal(t, "planner refused a lock shape"+clauseSeparator+reason, changes[1].ModeReason)
-	assert.Equal(t, changes[0].ModeReason, sanitizeReasonText(changes[0].ModeReason), "the combined reason must render whole rather than being clamped")
+	assert.Equal(t, engine.JoinBlockedCauses([]string{"planner refused a table rewrite", reason}), changes[0].ModeReason, "the missing access is a cause of its own")
+	assert.Equal(t, engine.JoinBlockedCauses([]string{"planner refused a lock shape", reason}), changes[1].ModeReason, "the missing access is a cause of its own")
+	assert.Equal(t, []string{"planner refused a table rewrite", reason}, engine.BlockedCauses(changes[0].ModeReason), "each cause decodes whole")
 	assert.Greater(t, len(changes[0].ModeReason), maxStatementMetadataLen)
 }
 
@@ -829,7 +846,7 @@ func TestBlockMissingPrivilegesChecksOnlyTheCreateTierOnBlockedGreenfieldPlan(t 
 	changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 	require.NoError(t, err)
 	assert.Equal(t, []preflight.Tier{preflight.TierCreateTable}, checked)
-	assert.Equal(t, "creation shape verdict"+clauseSeparator+classifyRefusal(privilegeErr, report.Table).detail, changes[0].ModeReason)
+	assert.Equal(t, engine.JoinBlockedCauses([]string{"creation shape verdict", classifyRefusal(privilegeErr, report.Table).detail}), changes[0].ModeReason, "the missing access is a cause of its own")
 	assert.Equal(t, "depends on the create", changes[1].ModeReason)
 }
 
@@ -926,8 +943,8 @@ func TestBlockMissingPrivilegesNamesGrantOnPlannerBlockedPlan(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []preflight.Tier{preflight.TierAlterInPlace, preflight.TierIndexBuild}, checked)
 	grant := classifyRefusal(privilegeErr, report.Table).detail
-	assert.Equal(t, plannerReasons[0]+clauseSeparator+grant, changes[0].ModeReason)
-	assert.Equal(t, plannerReasons[1]+clauseSeparator+grant, changes[1].ModeReason)
+	assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReasons[0], grant}), changes[0].ModeReason, "the missing access is a cause of its own")
+	assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReasons[1], grant}), changes[1].ModeReason, "the missing access is a cause of its own")
 	assert.Equal(t, plannerReasons[2], changes[2].ModeReason)
 }
 
@@ -950,7 +967,7 @@ func TestBlockMissingPrivilegesNamesSchemaCreateOnPlannerBlockedGreenfieldPlan(t
 	changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 	require.NoError(t, err)
 	assert.Equal(t, []preflight.Tier{preflight.TierCreateTable}, checked)
-	assert.Equal(t, plannerReasons[0]+clauseSeparator+classifyRefusal(privilegeErr, report.Table).detail, changes[0].ModeReason)
+	assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReasons[0], classifyRefusal(privilegeErr, report.Table).detail}), changes[0].ModeReason, "the missing access is a cause of its own")
 	assert.Equal(t, plannerReasons[1], changes[1].ModeReason)
 }
 
@@ -1004,7 +1021,7 @@ func TestBlockMissingPrivilegesNamesProvisionableRefusalOnPlannerBlockedGreenfie
 			changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 			require.NoError(t, err)
 			assert.Equal(t, []preflight.Tier{preflight.TierCreateTable}, checked)
-			assert.Equal(t, plannerReasons[0]+clauseSeparator+classifyRefusal(checkErr, report.Table).detail, changes[0].ModeReason)
+			assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReasons[0], classifyRefusal(checkErr, report.Table).detail}), changes[0].ModeReason, "the missing access is a cause of its own")
 			assert.Equal(t, plannerReasons[1], changes[1].ModeReason)
 		})
 	}
@@ -1032,7 +1049,7 @@ func TestBlockMissingPrivilegesProbesCreateWhenDependentsLeaveNothingExecutable(
 	changes, err := blockMissingPrivilegesWithCheck(t.Context(), nil, "orders_db", report, changes, tiers, "app_owner", checkTier)
 	require.NoError(t, err)
 	assert.Equal(t, []preflight.Tier{preflight.TierCreateTable}, checked)
-	assert.Equal(t, plannerReason+clauseSeparator+classifyRefusal(privilegeErr, report.Table).detail, changes[0].ModeReason)
+	assert.Equal(t, engine.JoinBlockedCauses([]string{plannerReason, classifyRefusal(privilegeErr, report.Table).detail}), changes[0].ModeReason, "the missing access is a cause of its own")
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[1].ExecutionMode)
 	assert.Contains(t, changes[1].ModeReason, "depends on the statement that creates it")
 }
@@ -1270,12 +1287,12 @@ func TestBlockRewriteStepsKeepsEarlierVerdictsAndIndexBuilds(t *testing.T) {
 	assert.Equal(t, "size verdict", changes[1].ModeReason)
 }
 
-// TestBlockRewriteStepsKeepsConcurrentIndexDrops proves the size verdict
-// leaves a concurrent index drop executable on a table over the ceiling: the
-// drop reads no rows and rewrites nothing, so the table's size does not bound
-// it. A blocking index drop and a drop of several indexes stay under the
-// ceiling.
-func TestBlockRewriteStepsKeepsConcurrentIndexDrops(t *testing.T) {
+// TestBlockRewriteStepsKeepsIndexDrops proves the size verdict leaves a drop
+// of one index executable on a table over the ceiling, concurrent or the
+// plain drop of a changed partitioned index's old definition: neither reads
+// rows or rewrites anything, so the table's size does not bound it. A drop of
+// several indexes stays under the ceiling.
+func TestBlockRewriteStepsKeepsIndexDrops(t *testing.T) {
 	changes := []engine.TableChange{
 		{Table: "orders", DDL: "DROP INDEX CONCURRENTLY public.orders_status_idx"},
 		{Table: "orders", DDL: "DROP INDEX public.orders_status_idx"},
@@ -1285,8 +1302,8 @@ func TestBlockRewriteStepsKeepsConcurrentIndexDrops(t *testing.T) {
 	require.NoError(t, blockRewriteSteps(changes, "size verdict", nil, nil, nil))
 	assert.Empty(t, changes[0].ExecutionMode)
 	assert.Empty(t, changes[0].ModeReason)
-	assert.Equal(t, engine.ExecutionModeBlocked, changes[1].ExecutionMode)
-	assert.Equal(t, "size verdict", changes[1].ModeReason)
+	assert.Empty(t, changes[1].ExecutionMode)
+	assert.Empty(t, changes[1].ModeReason)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[2].ExecutionMode)
 	assert.Equal(t, "size verdict", changes[2].ModeReason)
 }
@@ -1779,6 +1796,33 @@ func TestCatalogOnlyStepsRequiresEveryDecisionProven(t *testing.T) {
 	assert.Equal(t, map[string]bool{"ALTER TABLE a ADD COLUMN x text": true}, catalogOnlySteps(report))
 }
 
+// A SET NOT NULL over a validated check of another name is catalog-only as
+// written, but pg-sprite runs it as a sequence that adds its own helper and
+// validates it against every row. Only the steps the decision lists are
+// catalog-only, so the validation stays under the size ceiling and is never
+// labelled catalog-only.
+func TestCatalogOnlyStepsOfASubstitutedStatementAreTheDecisionsSteps(t *testing.T) {
+	const (
+		setNotNull = `ALTER TABLE public.t ALTER COLUMN v SET NOT NULL`
+		add        = `ALTER TABLE "public"."t" ADD CONSTRAINT "t_v_not_null_check" CHECK ("v" IS NOT NULL) NOT VALID`
+		validate   = `ALTER TABLE "public"."t" VALIDATE CONSTRAINT "t_v_not_null_check"`
+		flip       = `ALTER TABLE "public"."t" ALTER COLUMN "v" SET NOT NULL`
+		drop       = `ALTER TABLE "public"."t" DROP CONSTRAINT "t_v_not_null_check"`
+	)
+	report := pgplan.NewReport(pgplan.SourceDiff)
+	report.Statements = []pgplan.Statement{{
+		SQL:     setNotNull,
+		ExecSQL: []string{add, validate, flip, drop},
+		Decisions: []planner.Decision{{
+			ProvenCatalogOnly: true,
+			SaferSQL:          []string{add, validate, flip, drop},
+			CatalogOnlySteps:  []string{add, flip, drop},
+		}},
+	}}
+
+	assert.Equal(t, map[string]bool{add: true, flip: true, drop: true}, catalogOnlySteps(report))
+}
+
 // An executable step without a named target fails the plan closed because a
 // size check cannot answer for an unidentified table.
 func TestBlockOversizedTableRequiresTargetTable(t *testing.T) {
@@ -2162,10 +2206,11 @@ func TestPlanRefusesDropTablesBeforeConnecting(t *testing.T) {
 }
 
 // A type change that dozens of views block still tells the operator,
-// within the length every surface clamps a cause to, what the one
-// transaction blocks and everything to restore with each view. The views
-// that read the column are counted rather than named twice, and the drop
-// order, the only part whose length grows with the views, comes last.
+// within the length every surface clamps each line of a cause to, what the
+// one transaction blocks and everything to restore with each view. The
+// views that read the column are counted rather than named twice, and the
+// drop order, the only line whose length grows with the views, is a step of
+// its own, so clamping it cuts nothing from the other steps.
 func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) {
 	var order []string
 	for i := range 40 {
@@ -2179,13 +2224,69 @@ func TestExecutionVerdictForManyViewsKeepsTheRecipeWithinTheClamp(t *testing.T) 
 	}
 	got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders")
 	require.Nil(t, got.unrecognized)
-	verdict := got.reason
-	require.Greater(t, len(verdict), presentation.MaxBlockedCauseLen, "the drop order alone outgrows the clamp")
-	clamped := presentation.InlineBlockedCause(verdict)
-	assert.Contains(t, clamped, `it changes the type of a column that 8 views and 2 materialized views read; `)
-	assert.Contains(t, clamped, `in one transaction that blocks the table's reads and writes until it commits, through the materialized views' queries, `)
-	assert.Contains(t, clamped, `restoring the views' grants, comments, owners, `+"options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults"+`, and the materialized views' grants, comments, owners, options, and indexes; drop the views in this order: "reporting"."order_rollup_by_region_00", then`)
-	assert.Equal(t, 1, strings.Count(clamped, `"reporting"."order_rollup_by_region_00"`), "each view is named once")
+	causes := presentation.InlineBlockedCauses(got.reason)
+	require.Len(t, causes, 1)
+	cause := causes[0]
+	assert.Equal(t, `statement for table "orders" is refused: it changes the type of a column that 8 views and 2 materialized views read; outside SchemaBot, in one transaction:`, cause.Headline)
+	require.Len(t, cause.Steps, 4)
+	assert.Greater(t, len(engine.BlockedCauses(got.reason)[0]), presentation.MaxBlockedCauseLen, "the drop order alone outgrows the clamp")
+	assert.True(t, strings.HasPrefix(cause.Steps[0], "Drop the views, each one only after every view that reads it. The order is too long to show in full, so list which views read which before you drop or recreate anything. It begins: "+`"reporting"."order_rollup_by_region_00", then `), cause.Steps[0])
+	assert.Equal(t, 1, strings.Count(cause.Steps[0], `"reporting"."order_rollup_by_region_00"`), "each view is named once")
+	assert.Equal(t, "Change the column.", cause.Steps[1])
+	assert.Contains(t, cause.Steps[2], `restoring the views' grants, comments, owners, `+"options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults"+`, and the materialized views' grants, comments, owners, options, and indexes.`)
+	assert.Equal(t, "Commit, then plan again. The table's reads and writes wait until the commit, through the materialized views' queries.", cause.Steps[3])
+}
+
+// A drop order long enough to be clamped costs the operator only the order,
+// and says before it begins that it is cut, so the operator lists the full
+// dependency order before dropping or recreating anything.
+// The one-transaction path drops the other blockers in a step of its own,
+// and the path that moves the readers to a new column keeps the
+// recreation, what to restore, and the materialized views' wait ahead of the
+// order in its one-transaction step.
+func TestExecutionVerdictClampsOnlyTheDropOrder(t *testing.T) {
+	var order []string
+	for i := range 40 {
+		order = append(order, fmt.Sprintf(`"reporting"."order_rollup_by_region_%02d"`, i))
+	}
+	views := func(fix planner.DependentFix) planner.Decision {
+		return planner.Decision{
+			Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: fix,
+			DependentViews:             order[30:],
+			DependentViewDropOrder:     order,
+			DependentMaterializedViews: order[38:],
+		}
+	}
+	verdictSteps := func(d planner.Decision) []string {
+		got := executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}, "public", "orders")
+		require.Nil(t, got.unrecognized)
+		causes := presentation.InlineBlockedCauses(got.reason)
+		require.Len(t, causes, 1)
+		return causes[0].Steps
+	}
+
+	t.Run("one transaction", func(t *testing.T) {
+		d := views(planner.DependentFixRecreateAroundChange)
+		d.DependentPolicies = []string{`row security policy "owner_only" ON "public"."orders"`}
+		steps := verdictSteps(d)
+		require.Len(t, steps, 5)
+		assert.True(t, strings.HasPrefix(steps[0], "Drop the views, each one only after every view that reads it. The order is too long to show in full, so list which views read which before you drop or recreate anything. It begins: "), steps[0])
+		assert.Equal(t, "Drop the policy.", steps[1])
+		assert.Equal(t, "Change the column.", steps[2])
+	})
+
+	t.Run("readers moved to a new column", func(t *testing.T) {
+		d := views(planner.DependentFixExpandContract)
+		d.DependentTriggers = []string{`trigger "audit" ON "public"."orders"`}
+		steps := verdictSteps(d)
+		require.Len(t, steps, 5)
+		move := steps[2]
+		assert.Less(t, len(move), len(strings.Join(order, ", then ")), "the step is clamped")
+		assert.True(t, strings.HasPrefix(move, "Outside SchemaBot, in one transaction, drop the views and recreate them in reverse order reading the new column, restoring the views' grants,"), move)
+		assert.Contains(t, move, "Readers of the materialized views wait while their query runs again before commit.")
+		assert.Contains(t, move, ` Drop each view only after every view that reads it. The order is too long to show in full, so list which views read which before you drop or recreate anything. It begins: "reporting"."order_rollup_by_region_00", then `)
+		assert.Equal(t, "Move the application's reads to the new column.", steps[3])
+	})
 }
 
 // A column change PostgreSQL refuses because other objects read the column
@@ -2198,22 +2299,35 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 	cases := []struct {
 		name     string
 		decision planner.Decision
-		want     string
+		want     []string
 	}{
 		{
 			name:     "a view",
 			decision: planner.Decision{Reason: planner.ReasonDependentView, DependentViews: []string{`"public"."order_remarks"`}},
-			want:     `statement for table "orders" is refused: it changes or drops a column that view "public"."order_remarks" reads; drop or redefine the view outside SchemaBot, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes or drops a column that view "public"."order_remarks" reads; drop or redefine the view outside SchemaBot, then plan again`,
+			},
 		},
 		{
 			name:     "a view over a retyped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange, DependentViews: []string{`"public"."order_remarks"`}},
-			want:     `statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" reads; outside SchemaBot, in one transaction, drop the view, change the column, and recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" reads; outside SchemaBot, in one transaction:`,
+				`  1. Drop the view.`,
+				`  2. Change the column.`,
+				`  3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  4. Commit, then plan again.`,
+			},
 		},
 		{
 			name:     "two views over a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpDropColumn, DependentViews: []string{`"public"."a"`, `"public"."b"`}},
-			want:     `statement for table "orders" is refused: it drops a column that views "public"."a", "public"."b" read; outside SchemaBot, in one transaction, drop the views, then recreate them so they no longer read the column, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that views "public"."a", "public"."b" read; outside SchemaBot, in one transaction:`,
+				`  1. Drop the views.`,
+				`  2. Recreate them so they no longer read the column, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  3. Commit, then plan again.`,
+			},
 		},
 		{
 			name: "a view another view reads, and a materialized view",
@@ -2223,12 +2337,24 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 				DependentViewDropOrder:     []string{`"public"."report"`, `"public"."totals"`, `"public"."daily"`},
 				DependentMaterializedViews: []string{`"public"."daily"`},
 			},
-			want: `statement for table "orders" is refused: it changes the type of a column that a view and a materialized view read; outside SchemaBot, in one transaction that blocks the table's reads and writes until it commits, through the materialized view's query, drop the views, change the column, and recreate the views, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes; drop the views in this order: "public"."report", then "public"."totals", then "public"."daily", and recreate them in reverse, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that a view and a materialized view read; outside SchemaBot, in one transaction:`,
+				`  1. Drop the views in this order: "public"."report", then "public"."totals", then "public"."daily".`,
+				`  2. Change the column.`,
+				`  3. Recreate the views in reverse order, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes. Readers of the materialized view wait while its query runs again before commit.`,
+				`  4. Commit, then plan again. The table's reads and writes wait until the commit, through the materialized view's query.`,
+			},
 		},
 		{
 			name:     "a view over a retype that rewrites the table",
 			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract, DependentViews: []string{`"public"."order_remarks"`}},
-			want:     `statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" reads and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the view outside SchemaBot to read the new column, move the application's reads to it, and drop the old column once unused, each as its own change; change the view in one transaction, dropping and recreating it and restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" reads and rewrites the table, which SchemaBot cannot run yet; move its reader to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Outside SchemaBot, in one transaction, drop the view and recreate it reading the new column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  3. Move the application's reads to the new column.`,
+				`  4. Drop the old column once nothing uses it.`,
+			},
 		},
 		{
 			name: "a view, a policy, and a generated column over a retyped column",
@@ -2238,7 +2364,14 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 				DependentPolicies:         []string{`"owner_only" ON "public"."orders"`},
 				DependentGeneratedColumns: []string{`"public"."orders"."total"`},
 			},
-			want: `statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks", row security policy "owner_only" ON "public"."orders", and generated column "public"."orders"."total" read; outside SchemaBot, in one transaction that blocks the table's reads and writes until it commits, through a rewrite when a generated column added back is stored, drop the view first, then the policy and the generated column, change the column, and recreate them, the view last, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks", row security policy "owner_only" ON "public"."orders", and generated column "public"."orders"."total" read; outside SchemaBot, in one transaction:`,
+				`  1. Drop the view.`,
+				`  2. Drop the policy and the generated column.`,
+				`  3. Change the column.`,
+				`  4. Recreate the policy and the generated column, then the view last, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  5. Commit, then plan again. The table's reads and writes wait until the commit, through a rewrite when a generated column added back is stored.`,
+			},
 		},
 		{
 			name: "views and a trigger over a retype that rewrites the table",
@@ -2248,7 +2381,14 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 				DependentMaterializedViews: []string{`"public"."daily"`},
 				DependentTriggers:          []string{`"audit" ON "public"."orders"`},
 			},
-			want: `statement for table "orders" is refused: it changes the type of a column that view "public"."totals", materialized view "public"."daily", and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the trigger, the view, and the materialized view outside SchemaBot to read the new column, move the application's reads to it, and drop the old column once unused, each as its own change; change the view and the materialized view in one transaction, dropping and recreating them and restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes; readers of the materialized view wait while its query runs again before commit, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."totals", materialized view "public"."daily", and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the trigger outside SchemaBot to read the new column.`,
+				`  3. Outside SchemaBot, in one transaction, drop the view and the materialized view and recreate them reading the new column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes. Readers of the materialized view wait while its query runs again before commit.`,
+				`  4. Move the application's reads to the new column.`,
+				`  5. Drop the old column once nothing uses it.`,
+			},
 		},
 		{
 			name: "a view another view reads, and a policy, over a retyped column",
@@ -2258,7 +2398,14 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 				DependentViewDropOrder: []string{`"public"."report"`, `"public"."totals"`},
 				DependentPolicies:      []string{`"owner_only" ON "public"."orders"`},
 			},
-			want: `statement for table "orders" is refused: it changes the type of a column that a view and row security policy "owner_only" ON "public"."orders" read; outside SchemaBot, in one transaction, drop the views first, then the policy, change the column, and recreate them, the views last, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults; drop the views in this order: "public"."report", then "public"."totals", and recreate them in reverse, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that a view and row security policy "owner_only" ON "public"."orders" read; outside SchemaBot, in one transaction:`,
+				`  1. Drop the views in this order: "public"."report", then "public"."totals".`,
+				`  2. Drop the policy.`,
+				`  3. Change the column.`,
+				`  4. Recreate the policy, then the views last in reverse order, restoring the views' grants, comments, owners, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  5. Commit, then plan again.`,
+			},
 		},
 		{
 			name: "a view over a dropped column that a materialized view reads too",
@@ -2267,132 +2414,215 @@ func TestExecutionVerdictNamesTheObjectsThatBlockAColumnChange(t *testing.T) {
 				DependentViews:             []string{`"public"."totals"`, `"public"."daily"`},
 				DependentMaterializedViews: []string{`"public"."daily"`},
 			},
-			want: `statement for table "orders" is refused: it drops a column that view "public"."totals" and materialized view "public"."daily" read; outside SchemaBot, in one transaction, drop the view and the materialized view, then recreate them so they no longer read the column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes; readers of the materialized view wait while its query runs again before commit, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that view "public"."totals" and materialized view "public"."daily" read; outside SchemaBot, in one transaction:`,
+				`  1. Drop the view and the materialized view.`,
+				`  2. Recreate them so they no longer read the column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, and the materialized view's grants, comment, owner, options, and indexes. Readers of the materialized view wait while its query runs again before commit.`,
+				`  3. Commit, then plan again.`,
+			},
 		},
 		{
 			name:     "two views",
 			decision: planner.Decision{Reason: planner.ReasonDependentView, DependentViews: []string{`"public"."a"`, `"public"."b"`}},
-			want:     `statement for table "orders" is refused: it changes or drops a column that views "public"."a", "public"."b" read; drop or redefine the views outside SchemaBot, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes or drops a column that views "public"."a", "public"."b" read; drop or redefine the views outside SchemaBot, then plan again`,
+			},
 		},
 		{
 			name: "a policy on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders" reads; first change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders" reads; first change the policy in the schema file that declares it so it no longer reads the column, then plan again`,
+			},
 		},
 		{
 			name: "a policy on a type change that runs in place",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that row security policy "owner_only" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop the policy, change the column, and recreate it in one transaction, which never leaves the table without it, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that row security policy "owner_only" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so make it outside SchemaBot, through a separately reviewed process, in one transaction that never leaves the table without it:`,
+				`  1. Drop the policy.`,
+				`  2. Change the column.`,
+				`  3. Recreate the policy.`,
+				`  4. Commit, then plan again.`,
+			},
 		},
 		{
 			name: "a policy and a trigger on a type change that rewrites the table",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that row security policy "owner_only" ON "public"."orders" and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the policy in the schema file that declares it and the trigger outside SchemaBot to read the new column and move the application's reads to it, and drop the old column once unused, each as its own change, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that row security policy "owner_only" ON "public"."orders" and trigger "audit" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the policy in the schema file that declares it and the trigger outside SchemaBot to read the new column.`,
+				`  3. Move the application's reads to the new column.`,
+				`  4. Drop the old column once nothing uses it.`,
+			},
 		},
 		{
 			name: "a trigger on a type change that rewrites the table",
 			decision: planner.Decision{Reason: planner.ReasonDependentTrigger, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
 				DependentTriggers: []string{`"audit" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that trigger "audit" ON "public"."orders" reads and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the trigger outside SchemaBot to read the new column and move the application's reads to it, and drop the old column once unused, each as its own change, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that trigger "audit" ON "public"."orders" reads and rewrites the table, which SchemaBot cannot run yet; move its reader to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the trigger outside SchemaBot to read the new column.`,
+				`  3. Move the application's reads to the new column.`,
+				`  4. Drop the old column once nothing uses it.`,
+			},
 		},
 		{
 			name: "two triggers on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentTrigger, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentTriggers: []string{`"audit" ON "public"."orders"`, `"stamp" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it drops a column that triggers "audit" ON "public"."orders", "stamp" ON "public"."orders" read; first change the triggers outside SchemaBot so they no longer read the column, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that triggers "audit" ON "public"."orders", "stamp" ON "public"."orders" read; first change the triggers outside SchemaBot so they no longer read the column, then plan again`,
+			},
 		},
 		{
 			name: "a rule on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentRule, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it drops a column that rule "soft_delete" ON "public"."orders" reads; first change the rule outside SchemaBot so it no longer reads the column, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that rule "soft_delete" ON "public"."orders" reads; first change the rule outside SchemaBot so it no longer reads the column, then plan again`,
+			},
 		},
 		{
 			name: "a rule on a type change that runs in place",
 			decision: planner.Decision{Reason: planner.ReasonDependentRule, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange,
 				DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that rule "soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so outside SchemaBot, through a separately reviewed process, drop the rule, change the column, and recreate it in one transaction, which never leaves the table without it; in the same transaction, use ALTER TABLE to set each recreated rule back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that rule "soft_delete" ON "public"."orders" reads, which SchemaBot cannot run yet; the change does not rewrite the table, so make it outside SchemaBot, through a separately reviewed process, in one transaction that never leaves the table without it:`,
+				`  1. Drop the rule.`,
+				`  2. Change the column.`,
+				`  3. Recreate the rule.`,
+				`  4. Set each recreated rule back to the firing mode it had (disabled, replica or always) with ALTER TABLE, since a recreated one fires in the default mode.`,
+				`  5. Commit, then plan again.`,
+			},
 		},
 		{
 			name: "a policy, a trigger, and a rule on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it, the trigger outside SchemaBot, and the rule outside SchemaBot so they no longer read the column, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders", trigger "audit" ON "public"."orders", and rule "soft_delete" ON "public"."orders" read; first change the policy in the schema file that declares it, the trigger outside SchemaBot, and the rule outside SchemaBot so they no longer read the column, then plan again`,
+			},
 		},
 		{
 			name: "a view and a rule over a retype that rewrites the table",
 			decision: planner.Decision{Reason: planner.ReasonDependentView, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
 				DependentViews: []string{`"public"."order_remarks"`}, DependentRules: []string{`"soft_delete" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" and rule "soft_delete" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; add a column of the new type, have the application write to both while you backfill it, change the rule and the view outside SchemaBot to read the new column, move the application's reads to it, and drop the old column once unused, each as its own change; change the view in one transaction, dropping and recreating it and restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that view "public"."order_remarks" and rule "soft_delete" ON "public"."orders" read and rewrites the table, which SchemaBot cannot run yet; move its readers to a new column, one change per step:`,
+				`  1. Add a column of the new type, and have the application write to both while you backfill it.`,
+				`  2. Change the rule outside SchemaBot to read the new column.`,
+				`  3. Outside SchemaBot, in one transaction, drop the view and recreate it reading the new column, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.`,
+				`  4. Move the application's reads to the new column.`,
+				`  5. Drop the old column once nothing uses it.`,
+			},
 		},
 		{
 			name: "a policy and a trigger on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentTriggers: []string{`"audit" ON "public"."orders"`}},
-			want: `statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders" and trigger "audit" ON "public"."orders" read; first change the policy in the schema file that declares it and the trigger outside SchemaBot so they no longer read the column, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policy "owner_only" ON "public"."orders" and trigger "audit" ON "public"."orders" read; first change the policy in the schema file that declares it and the trigger outside SchemaBot so they no longer read the column, then plan again`,
+			},
 		},
 		{
 			name: "two policies on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"tenant_only" ON "public"."invoices"`}},
-			want: `statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."invoices" read; first change the policies in the schema files that declare them so they no longer read the column, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "tenant_only" ON "public"."invoices" read; first change the policies in the schema files that declare them so they no longer read the column, then plan again`,
+			},
 		},
 		{
 			name: "a generated column on a type change",
 			decision: planner.Decision{Reason: planner.ReasonDependentGeneratedColumn, Kind: pgstatement.OpAlterColumnType,
 				DependentGeneratedColumns: []string{`"public"."orders"."total"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that generated column "public"."orders"."total" reads, which SchemaBot cannot run yet: PostgreSQL refuses the change while it stands; to keep it, outside SchemaBot, through a separately reviewed process, drop it, change the column, and add it back in one transaction, which blocks reads and writes until it commits, through a rewrite of the table when a generated column added back is stored, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that generated column "public"."orders"."total" reads, which SchemaBot cannot run yet; to keep it, make the change outside SchemaBot, through a separately reviewed process, in one transaction:`,
+				`  1. Drop the generated column.`,
+				`  2. Change the column.`,
+				`  3. Add the generated column back.`,
+				`  4. Commit, then plan again. The table's reads and writes wait until the commit, through a rewrite of the table when a generated column added back is stored.`,
+			},
 		},
 		{
 			name: "a policy and a generated column on a type change that rewrites the table",
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixExpandContract,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`}, DependentGeneratedColumns: []string{`"public"."orders"."total"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that row security policy "owner_only" ON "public"."orders" and generated column "public"."orders"."total" read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop the policy and the generated column, change the column, and recreate them in one transaction, which blocks reads and writes while the table is rewritten, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that row security policy "owner_only" ON "public"."orders" and generated column "public"."orders"."total" read, which SchemaBot cannot run yet; to keep them, make the change outside SchemaBot, through a separately reviewed process, in one transaction:`,
+				`  1. Drop the policy and the generated column.`,
+				`  2. Change the column.`,
+				`  3. Recreate the policy and the generated column.`,
+				`  4. Commit, then plan again. The table's reads and writes wait until the commit, through the table's rewrite.`,
+			},
 		},
 		{
 			name: "a trigger and two generated columns on a type change that runs in place",
 			decision: planner.Decision{Reason: planner.ReasonDependentTrigger, Kind: pgstatement.OpAlterColumnType, DependentFix: planner.DependentFixRecreateAroundChange,
 				DependentTriggers: []string{`"audit" ON "public"."orders"`}, DependentGeneratedColumns: []string{`"public"."orders"."net"`, `"public"."orders"."total"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that trigger "audit" ON "public"."orders" and generated columns "public"."orders"."net", "public"."orders"."total" read, which SchemaBot cannot run yet: PostgreSQL refuses the change while any of them stands; to keep them, outside SchemaBot, through a separately reviewed process, drop the trigger and the generated columns, change the column, and recreate them in one transaction, which blocks reads and writes until it commits, through a rewrite of the table when a generated column added back is stored; in the same transaction, use ALTER TABLE to set each recreated trigger back to the firing mode it had (disabled, replica or always), since a recreated one fires in the default mode, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that trigger "audit" ON "public"."orders" and generated columns "public"."orders"."net", "public"."orders"."total" read, which SchemaBot cannot run yet; to keep them, make the change outside SchemaBot, through a separately reviewed process, in one transaction:`,
+				`  1. Drop the trigger and the generated columns.`,
+				`  2. Change the column.`,
+				`  3. Recreate the trigger and the generated columns.`,
+				`  4. Set each recreated trigger back to the firing mode it had (disabled, replica or always) with ALTER TABLE, since a recreated one fires in the default mode.`,
+				`  5. Commit, then plan again. The table's reads and writes wait until the commit, through a rewrite of the table when a generated column added back is stored.`,
+			},
 		},
 		{
 			name: "a generated column on a change of no named kind",
 			decision: planner.Decision{Reason: planner.ReasonDependentGeneratedColumn,
 				DependentGeneratedColumns: []string{`"public"."orders"."total"`}},
-			want: `statement for table "orders" is refused: it changes or drops a column that generated column "public"."orders"."total" reads, which SchemaBot cannot run yet; make the change outside SchemaBot through a separately reviewed process, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes or drops a column that generated column "public"."orders"."total" reads, which SchemaBot cannot run yet; make the change outside SchemaBot through a separately reviewed process, then plan again`,
+			},
 		},
 		{
 			name: "a generated column on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentGeneratedColumn, Kind: pgstatement.OpDropColumn,
 				DependentGeneratedColumns: []string{`"public"."orders"."total"`}},
-			want: `statement for table "orders" is refused: it drops a column that generated column "public"."orders"."total" reads; if it should go too, remove it from the file and apply that first, or to keep it, make the change outside SchemaBot through a separately reviewed process, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that generated column "public"."orders"."total" reads; if it should go too, remove it from the file and apply that first, or to keep it, make the change outside SchemaBot through a separately reviewed process, then plan again`,
+			},
 		},
 		{
 			name: "a publication on a dropped column",
 			decision: planner.Decision{Reason: planner.ReasonDependentPublication, Kind: pgstatement.OpDropColumn,
 				DependentPublications: []string{`"orders_feed"`}},
-			want: `statement for table "orders" is refused: it drops a column that publication "orders_feed" names in a column list or row filter, which PostgreSQL refuses; take the column out of the publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it drops a column that publication "orders_feed" names in a column list or row filter, which PostgreSQL refuses; take the column out of the publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, then plan again`,
+			},
 		},
 		{
 			name: "two publications on a type change",
 			decision: planner.Decision{Reason: planner.ReasonDependentPublication, Kind: pgstatement.OpAlterColumnType,
 				DependentPublications: []string{`"orders_feed"`, `"search_feed"`}},
-			want: `statement for table "orders" is refused: it changes the type of a column that publications "orders_feed", "search_feed" name in a column list or row filter, which PostgreSQL refuses; take the column out of each publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, and put it back once this change has run; until it is back, subscribers do not receive the column, or receive rows the row filter would have held back, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes the type of a column that publications "orders_feed", "search_feed" name in a column list or row filter, which PostgreSQL refuses:`,
+				`  1. Take the column out of each publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE.`,
+				`  2. Plan and apply this change.`,
+				`  3. Put the column back. Until it is back, subscribers do not receive the column, or receive rows the row filter would have held back.`,
+			},
 		},
 		{
 			name:     "a partition key",
 			decision: planner.Decision{Reason: planner.ReasonPartitionKey, PartitionKeyTables: []string{`"public"."orders"`}},
-			want:     `statement for table "orders" is refused: it changes or drops a column in the partition key of "public"."orders", which PostgreSQL never allows; create a new partitioned table with the new key and move the rows into it, then plan again`,
+			want: []string{
+				`statement for table "orders" is refused: it changes or drops a column in the partition key of "public"."orders", which PostgreSQL never allows; create a new partitioned table with the new key and move the rows into it, then plan again`,
+			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := executionVerdict(pgplan.FormatVersion, "", refused(tc.decision), "public", "orders")
 			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
-			assert.Equal(t, tc.want, got.reason)
+			assert.Equal(t, tc.want, strings.Split(readableReason(got.reason), "\n"))
 			assert.Nil(t, got.unrecognized)
 		})
 	}

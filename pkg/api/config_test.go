@@ -6471,7 +6471,7 @@ postgres:
 `), 0o600))
 
 		_, err := LoadServerConfigFromFile(path)
-		require.ErrorContains(t, err, "parse config file")
+		require.ErrorContains(t, err, "parse config:")
 		require.ErrorContains(t, err, "cannot unmarshal")
 	})
 }

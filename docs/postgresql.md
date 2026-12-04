@@ -246,12 +246,22 @@ any size, so the size limit does not apply to them.
 | `ADD COLUMN` | pg-sprite proves against the live table that it neither rewrites nor scans the rows, its default is absent or runs only built-in code, and its type is built in or an enum |
 | `ALTER COLUMN ... SET DEFAULT` | The new default runs only built-in code |
 | `ALTER COLUMN ... TYPE` | The new type is binary-coercible from the old one, such as a wider `varchar` or a larger `numeric` precision at the same scale, and no index, key, or `CHECK` reads the column |
-| `ALTER COLUMN ... SET NOT NULL` | A validated `CHECK (col IS NOT NULL)` already covers every row, on every partition |
 | `ADD CONSTRAINT ... NOT VALID` | A `CHECK` that runs only built-in code, or any `FOREIGN KEY` |
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
-The plan comment and `schemabot plan` mark each of these with
-`ℹ️ Changes the catalog only; no table rewrite.` beneath the statement.
+The plan comment and `schemabot plan` mark a change made only of these with
+`ℹ️ Changes the catalog only; no table rewrite.` beneath it.
+
+A change SchemaBot runs in several steps, such as a `NOT NULL` or a foreign
+key added through a validation, shows as one SQL block holding every step in
+the order the apply runs them. The line beneath it names the step that does
+the work on the rows: `VALIDATE CONSTRAINT` scans the table while reads
+and writes continue, and `CREATE INDEX CONCURRENTLY` builds while they
+continue. Neither rewrites the table, so the change is not labelled
+catalog-only. A `SET NOT NULL` always runs this way, even when a validated
+`CHECK (col IS NOT NULL)` already covers every row: its steps add and
+validate a check of their own, and only the steps around that validation
+are catalog-only.
 
 Everything else that runs in place counts against the size limit. That
 includes a default, type, or `CHECK` that runs a user's function or a
@@ -597,14 +607,23 @@ with `schemabot init` is left out of the table's schema file, and listed with
 its fix (see [indexes a pull leaves out](schema-intelligence.md#indexes-a-pull-leaves-out)).
 Declaring it in the file builds it again through the recovery above.
 
+A plan never builds or drops an invalid index that no schema file declares.
+It warns about each one on a table a schema file declares instead, even when
+it has no changes to run. The warning says whether writes still update the
+index and ends with how to keep it or drop it. A copy a `REINDEX CONCURRENTLY`
+left beside a valid index (`<index>_ccnew` or `<index>_ccold`) is offered only
+as one to drop, or, while the reindex runs, as one it removes itself. An index pg-sprite set aside after an abandoned build is
+not listed, because pg-sprite drops it itself.
+
 ### Partitioned index builds
 
 PostgreSQL cannot build an index on a partitioned table's parent
 concurrently, and a plain `CREATE INDEX` on the parent blocks writes to every
 partition until it finishes. So when a schema file adds an index to a
 partitioned table, the plan shows the parent's statement, such as
-`CREATE INDEX events_kind_idx ON ONLY public.events USING btree (kind)`, and
-the apply runs it through pg-sprite's partitioned index build:
+`CREATE INDEX events_kind_idx ON ONLY public.events USING btree (kind)`, with
+a note that it builds on each partition, and the apply runs it through
+pg-sprite's partitioned index build:
 
 1. Create the index on the parent only. It starts invalid.
 2. For each partition, build its index concurrently and attach it to the
@@ -778,8 +797,8 @@ parent.
 A schema file declares the parent only, so a new partitioned table has no
 partitions. It holds no rows itself, so every insert into it fails until a
 partition exists. The plan creates it and warns
-(`partitioned_table_without_partitions`), and every later plan repeats the
-warning while the table still has no partitions. Create its partitions outside
+(`partitioned_table_without_partitions`), and a later plan that changes the
+table repeats the warning while it still has no partitions. Create its partitions outside
 SchemaBot, with `CREATE TABLE ... PARTITION OF`, before the application writes
 to it. The partitions stay out of the schema files, and SchemaBot never plans
 to drop them.
@@ -817,7 +836,7 @@ plan creates a type and new tables in the same schema use it, the type and
 those tables are one change: the type first, then each table with its
 indexes, in one transaction. Either all of them exist afterwards or none do.
 Tables that share a type, directly or through another type, land in the same
-change. Some tables that use the new type cannot join it, and the plan refuses
+change, and so do the new tables their foreign keys connect them to. Some tables that use the new type cannot join it, and the plan refuses
 each one and names the type to apply first:
 
 - a table that already exists;
@@ -950,9 +969,11 @@ gives its name to a new one in that moment, the new one is dropped. The apply
 detects this and fails. Inspect the table's indexes and recreate the dropped
 one if it should stay.
 
-An index of a partitioned table is blocked, because PostgreSQL cannot drop it
-concurrently. Drop it outside SchemaBot when a lock on every partition is
-acceptable, then plan again.
+An index of a partitioned table that the schema file removes is blocked,
+because PostgreSQL cannot drop it concurrently. Drop it outside SchemaBot when
+a lock on every partition is acceptable, then plan again. A partitioned
+table's index whose definition changes is replaced instead: see
+[Changing an index](#changing-an-index).
 
 ### Changing an index
 
@@ -981,8 +1002,26 @@ already gone, the plan is the rename alone. If another index or a
 constraint already holds `<name>_new`, the plan is refused: rename that
 object first.
 
-An index on a partitioned table, and an index on a table whose plan also
-drops or changes the type of a column, is still dropped and built again.
+**On a partitioned table**, the same three steps run with the forms
+PostgreSQL has for a partitioned index:
+
+1. `CREATE INDEX <name>_new ON ONLY` runs through the
+   [partitioned index build](#partitioned-index-builds): the new definition is
+   built on each partition concurrently and attached. The old index keeps
+   enforcing every partition until the new one is valid on all of them.
+2. `DROP INDEX <name>` is a plain drop, since PostgreSQL cannot drop a
+   partitioned index concurrently. It changes only the catalog, but it locks
+   the table and every partition, so it runs under the 3-second
+   `lock_timeout` and drops nothing if it cannot take the lock in time. Under
+   that lock, before dropping, the apply checks that `<name>_new` is still
+   valid with the definition it built. If it is not, the old index is kept
+   and the apply stops: plan again.
+3. The rename, as on any table. It also renames each partition index whose
+   name the build derived from `<name>_new`, so the next change to the index
+   can build under those names again.
+
+An index on a table whose plan also drops or changes the type of a column is
+still dropped and built again.
 
 A unique index that a foreign key references is refused, whether the plan
 would change it or drop it. The refusal names the foreign key: drop or change
@@ -1191,8 +1230,19 @@ written as `public.<table>` from a file in `public`, because every plan reads
 `public` on its search path. Keep the referenced table in the file's own
 namespace, and in a file in `public` reference it unqualified.
 
-The referenced table must already exist on the target. A table the same plan
-creates does not count: create the referenced table first, then add the key.
+The referenced table must already exist on the target, or be a new table
+another file of the same namespace declares. New tables whose keys reference
+each other are one change: each table is created after the tables it
+references, in one transaction, so either all of them exist afterwards or none
+do. An existing table can gain a key to a new table in the same plan, because
+the new table is created first. Two exceptions:
+
+- New tables whose keys form a cycle, such as `teams` and `users` that each
+  reference the other, have no order to be created in. The plan refuses them
+  and names every table of the cycle. Leave one of the keys out, apply, then
+  add that key in a later change.
+- A new table with row-level security is created in a change of its own, so a
+  key to it from another table is refused, naming the table to apply first.
 
 **How an added key runs.** Each step commits on its own:
 

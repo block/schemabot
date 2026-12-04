@@ -495,3 +495,25 @@ func TestCompareChangeSets_VSchemaUnexpectedDirection(t *testing.T) {
 	require.Equal(t, []string{"testapp"}, diff.UnexpectedVSchema)
 	assert.Empty(t, diff.MissingVSchema)
 }
+
+// Two targets that refuse the same schema file as written, for the same
+// reason, match: neither carries a statement, so the refusal is what they are
+// compared on. Targets that refuse it for different reasons differ, so a
+// rollout never reads one target's refusal as another's.
+func TestCompareChangeSets_RefusedSchemaFileComparedByItsReason(t *testing.T) {
+	refused := func(reason string) ChangeSet {
+		return protoNonShardedSet(&ternv1.TableChange{
+			TableName: "accounts", Namespace: "testapp",
+			ExecutionMode: "blocked", ModeReason: reason,
+		})
+	}
+	const sequence = "testapp/accounts.sql: unsupported schema change: run ALTER SEQUENCE testapp.accounts_id_seq AS bigint on the target first"
+
+	diff, err := CompareChangeSets(schema.DialectPostgres, refused(sequence), refused(sequence))
+	require.NoError(t, err)
+	assert.True(t, diff.Empty(), "the same refusal matches: %+v", diff)
+
+	diff, err = CompareChangeSets(schema.DialectPostgres, refused(sequence), refused("testapp/accounts.sql: PostgreSQL rejects this statement"))
+	require.NoError(t, err)
+	assert.False(t, diff.Empty(), "different refusals differ")
+}

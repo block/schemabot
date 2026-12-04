@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/state"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -266,7 +268,40 @@ func TestPlanOutputDropsTerminalEscapesFromSchemaFiles(t *testing.T) {
 			render: func() {
 				WriteSQLChanges([]DDLChange{{ChangeType: "CREATE", TableName: "orders", DDL: "CREATE TABLE `orders` (`id` bigint COMMENT 'x" + schemaFileAttack + "')"}}, schema.DialectMySQL)
 			},
-			want:    "x" + schemaFileAttackCleaned + "'",
+			// The MySQL formatter writes the carriage return back as the
+			// escape `\r`, which the terminal shows as text.
+			want:    "x" + schemaFileAttackCleaned + `\r'`,
+			colored: true,
+		},
+		// The formatters decode some of a literal's escapes, so text that is
+		// clean in the schema file becomes a control rune once formatted.
+		"a PostgreSQL escape string literal": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "ALTER", TableName: "orders", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`}}, schema.DialectPostgres)
+			},
+			want:    "[2Jb",
+			colored: true,
+		},
+		"a MySQL backslash escape": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `note` varchar(8) DEFAULT 'a\\bb'"}}, schema.DialectMySQL)
+			},
+			want:    "'ab'",
+			colored: true,
+		},
+		"a progress table and statement": {
+			render: func() {
+				fmt.Print(FormatTableProgress(TableProgress{TableName: "orders" + schemaFileAttack, ChangeType: "alter", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`, Dialect: schema.DialectPostgres, Status: state.Apply.Running}))
+			},
+			want: "orders" + schemaFileAttackCleaned,
+		},
+		"a rollback table and statement": {
+			render: func() {
+				WriteRollbackPlan(&apitypes.PlanResponse{Database: "shop", DatabaseType: "postgres", Environment: "staging", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
+					{TableName: "orders" + schemaFileAttack, ChangeType: "alter", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`},
+				}}}}, "apply-example-85")
+			},
+			want:    "orders" + schemaFileAttackCleaned + " (alter):",
 			colored: true,
 		},
 		"a lint finding's table": {

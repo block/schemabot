@@ -62,7 +62,7 @@ func TestRenderPlanComment_UnsafeShownOnPlanNotOnRunningApply(t *testing.T) {
 	assert.NotContains(t, apply, "DROP COLUMN is destructive")
 	assert.NotContains(t, apply, glyph.Tip+" Before allowing a destructive drop")
 	assert.Contains(t, apply, "DROP COLUMN `email`", "the DDL itself stays visible on the apply comment")
-	assert.Contains(t, apply, "**Applying automatically**")
+	assert.Contains(t, apply, "**Applying now**")
 }
 
 // A sharded plan whose shards diverge renders "what applies where": one DDL

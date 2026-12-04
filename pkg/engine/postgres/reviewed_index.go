@@ -28,6 +28,23 @@ const reviewedAdoptionMetadataKey = "postgres_reviewed_adoption"
 // that definition, so the table is never left without the desired index.
 const indexReplacementMetadataKey = "postgres_index_replacement"
 
+// indexRenameMetadataKey is the engine.TableChange.Metadata key under which
+// the plan records, on an ALTER INDEX ... RENAME TO step, the index it renames
+// and the definition the planner read for it. The apply renames the index
+// only while it still has that definition, and renames with it the partition
+// indexes of a partitioned index that carry names derived from the old one,
+// so a later build under the old name finds those names free.
+const indexRenameMetadataKey = "postgres_index_rename"
+
+// renamesIndex reports whether sql is one ALTER INDEX ... RENAME TO.
+func renamesIndex(sql string) (bool, error) {
+	statement, err := pgstatement.ParseOne(sql)
+	if err != nil {
+		return false, fmt.Errorf("parse statement: %w", err)
+	}
+	return statement.Kind() == pgstatement.KindRenameIndex, nil
+}
+
 // adoptedIndex returns the index sql takes over with ADD CONSTRAINT ... USING
 // INDEX, and "" for a step that takes over none.
 func adoptedIndex(sql string) (string, error) {
@@ -87,6 +104,26 @@ func stepReplacementMetadata(statement pgplan.Statement, sql string) (map[string
 	return map[string]string{indexReplacementMetadataKey: string(raw)}, nil
 }
 
+// stepRenameMetadata returns the metadata an index rename step carries: the
+// planner's record of the index it renames. Every other step carries none.
+func stepRenameMetadata(statement pgplan.Statement, sql string) (map[string]string, error) {
+	if statement.Renames == nil {
+		return nil, nil
+	}
+	renames, err := renamesIndex(sql)
+	if err != nil {
+		return nil, err
+	}
+	if !renames {
+		return nil, nil
+	}
+	raw, err := json.Marshal(*statement.Renames)
+	if err != nil {
+		return nil, fmt.Errorf("encode the rename of index %q: %w", statement.Renames.Index, err)
+	}
+	return map[string]string{indexRenameMetadataKey: string(raw)}, nil
+}
+
 // reviewedAdoptionForApply returns the plan's record of the index a statement
 // takes over with ADD CONSTRAINT ... USING INDEX, and nil for any other
 // statement. An adoption is admitted only with a record that names that
@@ -133,6 +170,32 @@ func indexReplacementForApply(database string, tc engine.TableChange, dropped *s
 		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index that replaces %q is unreadable; re-plan and apply again", tc.Table, dropped.Name)
 	}
 	return &replacement, nil
+}
+
+// indexRenameForApply returns the plan's record of the index an ALTER INDEX
+// ... RENAME TO statement renames, and nil for any other statement or for a
+// rename planned without one. A record must name an index and its
+// definition.
+func indexRenameForApply(database string, tc engine.TableChange, statement string) (*schemadiff.IndexRename, error) {
+	raw, ok := tc.Metadata[indexRenameMetadataKey]
+	if !ok {
+		return nil, nil
+	}
+	renames, err := renamesIndex(statement)
+	if err != nil {
+		slog.Warn("PostgreSQL apply admission could not classify a planned index rename", "database", database, "table", tc.Table, "error", err)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: planned statement could not be classified", tc.Table)
+	}
+	if !renames {
+		slog.Warn("PostgreSQL apply admission refused an index rename record on a statement that renames no index", "database", database, "table", tc.Table)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan records an index rename on a statement that renames no index; re-plan and apply again", tc.Table)
+	}
+	var rename schemadiff.IndexRename
+	if err := json.Unmarshal([]byte(raw), &rename); err != nil || rename.Index == "" || rename.Def == "" {
+		slog.Warn("PostgreSQL apply admission rejected the index rename record", "database", database, "table", tc.Table, "error", err)
+		return nil, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement renames is unreadable; re-plan and apply again", tc.Table)
+	}
+	return &rename, nil
 }
 
 // mergeStepMetadata copies each of extra into metadata, allocating it when

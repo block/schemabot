@@ -348,8 +348,12 @@ func renderApplyStatusCommentBody(data ApplyStatusCommentData, includeLastUpdate
 	return sb.String()
 }
 
+// writeApplyStep writes the running statement's place in the engine's step
+// sequence. A sequence of one step is left out: the running row already shows
+// its statement, and "step 1 of 1" above rows that count several tasks would
+// read as the apply having one step.
 func writeApplyStep(sb *strings.Builder, data ApplyStatusCommentData) {
-	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 0 {
+	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 1 {
 		return
 	}
 	fmt.Fprintf(sb, "\nstep %d of %d", data.Step, data.StepsTotal)
@@ -1121,8 +1125,9 @@ func sortRowsByTable(rows []TableProgressData, statePriority func(tableStatus st
 // renderTableProgress renders a single table's progress as markdown.
 // Mirrors the CLI's writeTableProgressWithState logic but outputs markdown
 // instead of ANSI. applyError is the apply-level error message the comment
-// renders as its own block, so a failed table's identical error is not
-// repeated below the row.
+// renders as its own block, so a failed table's error is not repeated below
+// the row when the block already carries it, verbatim or prefixed with the
+// table's name.
 func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table TableProgressData, applyState string, applyAttempt int, applyError string, work apitypes.BuildWork, budget *ddlBlockBudget) {
 	// Normalize to canonical Task state for consistent matching.
 	status := state.NormalizeTaskStatus(table.Status)
@@ -1178,21 +1183,15 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.Failed:
-		// A progress bar asserts that row copy happened. When the engine failed
-		// before copying a single row (e.g. a preflight check rejected the
-		// change), a red 0% bar reads as a copy that started and stalled — render
-		// the failure without one. An instant DDL change has no row copy phase
-		// at all, so its failure label does not mention one.
-		switch pct := ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied); {
-		case pct > 0:
-			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", inlineCode(table.TableName), ui.ProgressBarFailed(pct))
-		case table.IsInstant:
+		// A table that failed before copying a row renders without a bar, as
+		// the CLI's does. The DDL line below names the step that failed.
+		if bar := ui.FailedRowCopyBar(table.PercentComplete, table.RowsCopied); bar != "" {
+			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", inlineCode(table.TableName), bar)
+		} else {
 			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed\n", inlineCode(table.TableName))
-		default:
-			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed (before row copy started)\n", inlineCode(table.TableName))
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
-		if taskErrorAddsDetail(table.ErrorMessage, applyError) {
+		if taskErrorAddsDetail(table.TableName, table.ErrorMessage, applyError) {
 			writeTableErrorLine(sb, glyph.Failed, table.ErrorMessage)
 		}
 
@@ -1470,11 +1469,14 @@ func dialectForEngine(engine, applyID string) schema.Dialect {
 }
 
 // writeDDLLine writes the DDL statement as a sql code block below the table
-// name, drawing on the comment's shared DDL budget.
+// name, drawing on the comment's shared DDL budget. A long one-clause ALTER
+// TABLE wraps as it does in the plan comment, so the block's copy button never
+// covers it. Each step keeps a row of its own here, since each reports its own
+// status.
 func writeDDLLine(sb *strings.Builder, dialect schema.Dialect, rawDDL string, budget *ddlBlockBudget) {
 	if rawDDL != "" {
 		sb.WriteString("\n")
-		writeSQLFencedBlock(sb, ddl.FormatDDLForDialect(dialect, rawDDL), budget)
+		writeSQLFencedBlock(sb, ddl.WrapLongAlterClause(dialect, ddl.FormatDDLForDialect(dialect, rawDDL), sqlBlockLineWidth), budget)
 	}
 }
 

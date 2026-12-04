@@ -13,6 +13,32 @@ import (
 // read as "no changes" on a safety-critical surface — and its create/alter/drop
 // and vschema counts must match the plan comment's summary.
 func TestSummarizeChanges(t *testing.T) {
+	t.Run("counts a refused statement apart from the work", func(t *testing.T) {
+		const refused = "ALTER TABLE users ALTER COLUMN email TYPE citext"
+		data := PlanCommentData{
+			DatabaseType: "postgres",
+			Changes: []KeyspaceChangeData{{
+				Keyspace:   "public",
+				Statements: []string{"ALTER TABLE orders ADD COLUMN note text", refused},
+				Refused:    map[string]bool{refused: true},
+			}},
+		}
+		assert.Equal(t, "1 alter, 1 refused", SummarizeChanges(data))
+	})
+
+	t.Run("counts refusals for a database type with no parser", func(t *testing.T) {
+		const refused = "ALTER TABLE users ADD COLUMN email text"
+		data := PlanCommentData{
+			DatabaseType: "unknown",
+			Changes: []KeyspaceChangeData{{
+				Keyspace:   "app",
+				Statements: []string{"ALTER TABLE orders ADD COLUMN note text", refused},
+				Refused:    map[string]bool{refused: true},
+			}},
+		}
+		assert.Equal(t, "1 DDL statement, 1 refused", SummarizeChanges(data))
+	})
+
 	t.Run("counts create, alter, drop", func(t *testing.T) {
 		data := PlanCommentData{
 			DatabaseType: "mysql",
@@ -149,6 +175,25 @@ func TestSummarizeChanges(t *testing.T) {
 		assert.Equal(t, 2, counts.Created)
 		assert.Equal(t, 1, counts.TypesCreated)
 		assert.Zero(t, counts.IndexesCreated)
+		assert.Zero(t, counts.Other)
+	})
+
+	t.Run("counts a PostgreSQL table created with its row security as a table to create", func(t *testing.T) {
+		// The create and its row security run as one change. A reviewer reads
+		// it as one table to create, as the CLI counts it, not as another DDL
+		// statement.
+		changes := []KeyspaceChangeData{{
+			Keyspace: "app",
+			Statements: []string{
+				"CREATE TABLE app.categories (id bigint PRIMARY KEY, name text NOT NULL)",
+				"CREATE TABLE app.notes (id bigint PRIMARY KEY, owner text NOT NULL);\n" +
+					"ALTER TABLE \"app\".\"notes\" ENABLE ROW LEVEL SECURITY;\n" +
+					"ALTER TABLE \"app\".\"notes\" NO FORCE ROW LEVEL SECURITY;\n" +
+					"CREATE POLICY \"notes_owner\" ON \"app\".\"notes\" AS PERMISSIVE FOR ALL TO PUBLIC USING ((owner = CURRENT_USER))",
+			},
+		}}
+		counts := countStatementTypes(changes, "postgres")
+		assert.Equal(t, 2, counts.Created)
 		assert.Zero(t, counts.Other)
 	})
 

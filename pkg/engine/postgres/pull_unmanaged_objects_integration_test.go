@@ -19,7 +19,7 @@ import (
 // unaffected, and a namespace with none lists nothing.
 func TestEnginePullSchemaNamesUnmanagedObjects(t *testing.T) {
 	const database = "pull_unmanaged_objects_test"
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE SCHEMA app;
 		CREATE TABLE app.orders (id bigint PRIMARY KEY, status text NOT NULL, updated_at timestamptz);

@@ -234,6 +234,33 @@ func TestPlanFingerprint_RefusalSetsPlansApart(t *testing.T) {
 
 	assert.NotEqual(t, staging, production, "a refusal on one environment only sets the plans apart")
 	assert.NotEqual(t, production, otherReason, "refusals for different reasons set the plans apart")
+
+	// Two environments that plan the same statements but refuse a different
+	// one on the same table, for the same reason, name different statements.
+	kind := &apitypes.TableChangeResponse{DDL: "ALTER TABLE events ADD COLUMN kind text", ChangeType: "ALTER", TableName: "events"}
+	note := &apitypes.TableChangeResponse{DDL: "ALTER TABLE events ADD COLUMN note text", ChangeType: "ALTER", TableName: "events"}
+	refuse := func(tc *apitypes.TableChangeResponse) *apitypes.TableChangeResponse {
+		blocked := *tc
+		blocked.ExecutionMode, blocked.ModeReason = "blocked", "the change needs a full copy of the table"
+		return &blocked
+	}
+	refusesKind := planFingerprint(planWithTables(refuse(kind), note))
+	refusesNote := planFingerprint(planWithTables(kind, refuse(note)))
+	assert.NotEqual(t, refusesKind, refusesNote, "refusing different statements sets the plans apart")
+}
+
+// A plan that only refuses schema files runs no statement, yet it is not a
+// plan with no changes: environments that refuse different files, or the
+// same file for different reasons, render apart.
+func TestPlanFingerprint_RefusedOnlyPlansAreNotNoChanges(t *testing.T) {
+	refused := func(reason string) *apitypes.PlanResponse {
+		return planWithTables(&apitypes.TableChangeResponse{TableName: "accounts", ExecutionMode: "blocked", ModeReason: reason})
+	}
+	staging := planFingerprint(refused("public/accounts.sql: run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first"))
+	production := planFingerprint(refused("public/accounts.sql, line 3: function public.next_id() does not exist"))
+
+	assert.NotEqual(t, "no-changes", staging)
+	assert.NotEqual(t, staging, production, "different fixes for the same file set the plans apart")
 }
 
 // Each environment proves a change catalog-only against its own catalog, and

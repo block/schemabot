@@ -2915,6 +2915,14 @@ func (ic *InstallationClient) PRFilesProposedAgainstDefaultBranch(ctx context.Co
 	// One cache serves both refs: it is keyed by tree SHA, and the two refs
 	// share the subtrees they have in common.
 	levelCache := make(map[string][]TreeEntry)
+	// Every current path is compared up front, together, so the comparison
+	// takes as long as the deepest path rather than as long as every level
+	// read one after another. The vacated paths below are rare and walk the
+	// levels this already cached.
+	currentDiffers, err := ic.pathsDifferFromDefaultBranch(ctx, repo, headSHA, defaultTipSHA, comparedCurrentPaths(files), levelCache)
+	if err != nil {
+		return nil, defaultTipSHA, err
+	}
 	proposed = make([]PRFile, 0, len(files))
 	for _, file := range files {
 		if !isDiscoveryInputPRFile(file) {
@@ -2926,12 +2934,8 @@ func (ic *InstallationClient) PRFilesProposedAgainstDefaultBranch(ctx context.Co
 		// rename the default branch already holds without proposing the
 		// removal again.
 		keep := false
-		if file.Symlink || isDiscoveryInputFile(file.Filename) {
-			differs, err := ic.pathDiffersFromDefaultBranch(ctx, repo, headSHA, defaultTipSHA, file.Filename, levelCache)
-			if err != nil {
-				return nil, defaultTipSHA, err
-			}
-			keep = differs
+		if comparesCurrentPath(file) {
+			keep = currentDiffers[file.Filename]
 		}
 		// A rename proposes vacating its previous schema or config path only
 		// when the head lacks that path and the default branch still declares
@@ -2954,6 +2958,25 @@ func (ic *InstallationClient) PRFilesProposedAgainstDefaultBranch(ctx context.Co
 		}
 	}
 	return proposed, defaultTipSHA, nil
+}
+
+// comparesCurrentPath reports whether a discovery input's current path is
+// compared with the default branch tip: a schema file or config, or a symlink,
+// which can stand in for either.
+func comparesCurrentPath(file PRFile) bool {
+	return file.Symlink || isDiscoveryInputFile(file.Filename)
+}
+
+// comparedCurrentPaths returns the current path of every changed file
+// comparesCurrentPath measures.
+func comparedCurrentPaths(files []PRFile) []string {
+	var paths []string
+	for _, file := range files {
+		if isDiscoveryInputPRFile(file) && comparesCurrentPath(file) {
+			paths = append(paths, file.Filename)
+		}
+	}
+	return paths
 }
 
 // renamedAwayDiscoveryInputPath reports the path a rename vacated when that
@@ -3140,7 +3163,8 @@ type CheckRunResult struct {
 	Status     string // "queued", "in_progress", "completed"
 	Conclusion string // "success", "failure", "neutral", "action_required"
 	// Title is the run's output title; empty when the run has none.
-	Title string
+	Title   string
+	Summary string
 	// StartedAt is when the Check Run was started; zero when GitHub did not
 	// report a start time. Lets callers judge how long a run that never
 	// completed has been sitting.
@@ -3212,6 +3236,7 @@ func (ic *InstallationClient) FindCheckRunByName(ctx context.Context, repo, head
 						Status:     run.GetStatus(),
 						Conclusion: run.GetConclusion(),
 						Title:      run.GetOutput().GetTitle(),
+						Summary:    run.GetOutput().GetSummary(),
 						StartedAt:  run.GetStartedAt().Time,
 					}
 				}
@@ -3699,21 +3724,14 @@ func (ic *InstallationClient) resolveGitTreeEntry(ctx context.Context, repo, ref
 // SHA, or a ref for its root tree), from the per-change levelCache, then the
 // client's cache of immutable tree levels, then one shallow tree read.
 func (ic *InstallationClient) treeLevel(ctx context.Context, repo, treeSHA string, levelCache map[string][]TreeEntry) ([]TreeEntry, error) {
-	levelEntries, cached := levelCache[treeSHA]
-	if !cached {
-		levelEntries, cached = ic.treeLevels.get(repo, treeSHA)
+	if levelEntries, cached := ic.cachedTreeLevel(repo, treeSHA, levelCache); cached {
+		return levelEntries, nil
 	}
-	if !cached {
-		var err error
-		levelEntries, _, err = ic.fetchGitTreeShallow(ctx, repo, treeSHA)
-		if err != nil {
-			return nil, err
-		}
-		ic.treeLevels.put(repo, treeSHA, levelEntries)
+	levelEntries, _, err := ic.fetchGitTreeShallow(ctx, repo, treeSHA)
+	if err != nil {
+		return nil, err
 	}
-	if levelCache != nil {
-		levelCache[treeSHA] = levelEntries
-	}
+	ic.storeTreeLevel(repo, treeSHA, levelEntries, levelCache)
 	return levelEntries, nil
 }
 

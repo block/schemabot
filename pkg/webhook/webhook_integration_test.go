@@ -130,7 +130,7 @@ func TestMain(m *testing.M) {
 		log.Fatalf("Failed to build SchemaBot storage DSN: %v", err)
 	}
 
-	code := m.Run()
+	code := testutil.RunWithSharedPostgres(m)
 
 	if os.Getenv("DEBUG") == "" {
 		_ = targetContainer.Terminate(ctx)

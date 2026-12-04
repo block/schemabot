@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -133,7 +133,7 @@ func TestTopLevelHelpSections(t *testing.T) {
 	sections := helpSections(t, helpCommandListing(t, renderHelp(t)))
 
 	want := []helpSection{
-		{"Set up the CLI:", []string{"init", "configure", "login", "local"}},
+		{"Set up the CLI:", []string{"init", "configure", "login", "local", "version"}},
 		{"Explore your databases:", []string{"databases", "pull", "onboard", "status", "list-plans", "logs"}},
 		{"Plan and apply a change:", []string{"plan", "apply"}},
 		{"Follow and control a change:", []string{"progress", "stop", "start", "cutover", "cancel", "release", "revert", "skip-revert", "rollback"}},

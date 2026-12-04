@@ -478,7 +478,7 @@ func TestRenderMultiDeploymentApplyComment_PreflightFailureHasNoProgressBar(t *t
 		},
 	})
 
-	assert.Contains(t, out, "**`profiles`**: ❌ Failed (before row copy started)")
+	assert.Contains(t, out, "**`profiles`**: ❌ Failed\n")
 	assert.NotContains(t, out, "🟥")
 	assert.NotContains(t, out, "⬜")
 }

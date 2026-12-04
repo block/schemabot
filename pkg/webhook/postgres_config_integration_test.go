@@ -32,7 +32,7 @@ const postgresConfigFixtureDeadline = 30 * time.Second
 // native-safe plan to the configured target.
 func TestPostgresConfigFixturePlansAndAppliesNativeSafeChange(t *testing.T) {
 	fixture := loadPostgresConfigFixture(t, "postgres")
-	dsn, db := testutil.StartPostgres(t, fixture.config.Database)
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
 	createFixtureUsersTable(t, db)
 
 	svc := setupE2EServiceOpts(t, fixture.config.Database, e2eServiceOpts{
@@ -81,7 +81,7 @@ func TestPostgresConfigFixturePlansAndAppliesNativeSafeChange(t *testing.T) {
 func TestPostgresConfigFixtureKeepsAllStatementsForOneTable(t *testing.T) {
 	fixture := loadPostgresConfigFixture(t, "postgres")
 	fixture.schema = "CREATE TABLE users (\n    id bigint PRIMARY KEY,\n    email text\n);\nCREATE INDEX idx_users_email ON users (email);\n"
-	dsn, db := testutil.StartPostgres(t, fixture.config.Database)
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
 	createFixtureUsersTable(t, db)
 
 	svc := setupE2EServiceOpts(t, fixture.config.Database, e2eServiceOpts{
@@ -120,7 +120,7 @@ func TestPostgresConfigFixtureKeepsAllStatementsForOneTable(t *testing.T) {
 func TestPostgresConfigFixtureAppliesEveryStatementForOneTable(t *testing.T) {
 	fixture := loadPostgresConfigFixture(t, "postgres")
 	fixture.schema = "CREATE TABLE users (\n    id bigint PRIMARY KEY,\n    email text,\n    name text\n);\n"
-	dsn, db := testutil.StartPostgres(t, fixture.config.Database)
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
 	createFixtureUsersTable(t, db)
 
 	svc := setupE2EServiceOpts(t, fixture.config.Database, e2eServiceOpts{
@@ -177,7 +177,7 @@ func TestPostgresConfigFixtureAppliesEveryStatementForOneTable(t *testing.T) {
 // refuses to queue it when an apply is attempted anyway.
 func TestPostgresConfigFixtureSurfacesBlockedPlan(t *testing.T) {
 	fixture := loadPostgresConfigFixture(t, "postgres-blocked")
-	dsn, db := testutil.StartPostgres(t, fixture.config.Database)
+	dsn, db := testutil.StartSharedPostgres(t, fixture.config.Database)
 	_, err := db.ExecContext(t.Context(), "CREATE TABLE public.users (id bigint PRIMARY KEY, email text)")
 	require.NoError(t, err)
 

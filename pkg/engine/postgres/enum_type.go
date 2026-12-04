@@ -64,7 +64,7 @@ func planEnumType(ctx context.Context, pool *pgxpool.Pool, database, namespace s
 
 // linterEnumLabelKept names the warning for a live enum label the file no
 // longer lists.
-const linterEnumLabelKept = "enum_label_kept"
+const linterEnumLabelKept = presentation.LinterEnumLabelKept
 
 // enumLabelKeptWarnings warns for each label the live type carries that the
 // file no longer lists. PostgreSQL cannot drop an enum label, so the plan
