@@ -44,20 +44,53 @@ func pressKey(t *testing.T, m WatchModel, msg tea.KeyMsg) (WatchModel, tea.Cmd) 
 func runeKey(r rune) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}} }
 
 // An operator watching a PostgreSQL index build presses c. A cancel cannot be
-// resumed and throws the build's work away, so the first c asks, and only a
-// second c sends the cancel.
+// resumed and throws the build's work away, so c asks, and only y sends the
+// cancel.
 func TestWatcherAsksBeforeCancelling(t *testing.T) {
 	m := cancellableIndexBuild(t)
 
 	asked, cmd := pressKey(t, m, runeKey('c'))
-	assert.Nil(t, cmd, "one c sends nothing")
+	assert.Nil(t, cmd, "c sends nothing")
 	assert.False(t, asked.stopTriggered)
 	assert.Contains(t, stripANSI(asked.View()), cancelConfirmationPrompt)
 
-	cancelled, cmd := pressKey(t, asked, runeKey('c'))
-	assert.NotNil(t, cmd, "the second c sends the cancel")
+	cancelled, cmd := pressKey(t, asked, runeKey('y'))
+	assert.NotNil(t, cmd, "y sends the cancel")
 	assert.True(t, cancelled.stopTriggered)
 	assert.False(t, cancelled.cancelConfirming)
+}
+
+// A held c reaches the watcher as many identical key events, since the
+// terminal repeats it. However many arrive, none sends the cancel, and the
+// question stays up until the operator answers it.
+func TestWatcherNeverCancelsOnARepeatedC(t *testing.T) {
+	m, _ := pressKey(t, cancellableIndexBuild(t), runeKey('c'))
+	for range 20 {
+		var cmd tea.Cmd
+		m, cmd = pressKey(t, m, runeKey('c'))
+		require.Nil(t, cmd, "a repeated c sends nothing")
+		require.False(t, m.stopTriggered)
+		require.True(t, m.cancelConfirming, "a repeated c leaves the question up")
+	}
+}
+
+// y does nothing until c has asked, so a stray y never cancels.
+func TestWatcherIgnoresYWithoutTheQuestion(t *testing.T) {
+	m, cmd := pressKey(t, cancellableIndexBuild(t), runeKey('y'))
+	assert.Nil(t, cmd)
+	assert.False(t, m.stopTriggered)
+	assert.False(t, m.cancelConfirming)
+}
+
+// Ctrl+C detaches from the watch while the question is up, as it does at any
+// other time, and sends no cancel.
+func TestWatcherDetachesOnCtrlCWhileAsking(t *testing.T) {
+	asked, _ := pressKey(t, cancellableIndexBuild(t), runeKey('c'))
+	detached, cmd := pressKey(t, asked, tea.KeyMsg{Type: tea.KeyCtrlC})
+	assert.NotNil(t, cmd, "Ctrl+C quits the watch")
+	assert.True(t, detached.detached)
+	assert.False(t, detached.stopTriggered)
+	assert.False(t, detached.cancelConfirming)
 }
 
 // Any other key answers the question with "keep it running" and does nothing
@@ -65,6 +98,7 @@ func TestWatcherAsksBeforeCancelling(t *testing.T) {
 // watch the operator was answering.
 func TestWatcherKeepsTheApplyRunningOnAnyOtherKey(t *testing.T) {
 	for name, msg := range map[string]tea.KeyMsg{
+		"n":     runeKey('n'),
 		"x":     runeKey('x'),
 		"s":     runeKey('s'),
 		"Enter": {Type: tea.KeyEnter},
@@ -87,12 +121,12 @@ func TestWatcherKeepsTheApplyRunningOnAnyOtherKey(t *testing.T) {
 }
 
 // When the apply moves past the point a cancel acts on while the watcher is
-// asking, the question is withdrawn, so a late second c sends nothing.
+// asking, the question is withdrawn, so a late y sends nothing.
 func TestWatcherWithdrawsTheQuestionWhenTheApplyMovesOn(t *testing.T) {
 	asked, _ := pressKey(t, cancellableIndexBuild(t), runeKey('c'))
 	moved, _ := asked.Update(progressMsg{state: state.Apply.Completed, tables: asked.tables})
 	assert.False(t, moved.(WatchModel).cancelConfirming)
-	_, cmd := pressKey(t, moved.(WatchModel), runeKey('c'))
+	_, cmd := pressKey(t, moved.(WatchModel), runeKey('y'))
 	assert.Nil(t, cmd)
 }
 
@@ -127,8 +161,8 @@ func TestEndedExitContextOffersStatus(t *testing.T) {
 // The question shows whatever footer the apply's state draws: after a
 // PlanetScale deployment was started with Enter, the watcher shows its
 // deploying line instead of the key footer, and a rollout whose deployments
-// all wait for cutover shows no stop key, yet a second c still cancels in
-// both, so the question must be on screen.
+// all wait for cutover shows no stop key, yet y still cancels in both, so
+// the question must be on screen.
 func TestWatcherShowsTheQuestionWhateverFooterTheStateDraws(t *testing.T) {
 	deploying := cancellableIndexBuild(t)
 	deploying.engine = "planetscale"
@@ -154,5 +188,5 @@ func TestWatcherWrapsTheQuestionToTheWindow(t *testing.T) {
 	for line := range strings.SplitSeq(strings.TrimSpace(footer), "\n") {
 		assert.LessOrEqual(t, len([]rune(line)), 80, line)
 	}
-	assert.Contains(t, strings.Join(strings.Fields(footer), " "), "Press c again to cancel, or any other key to keep it running.")
+	assert.Contains(t, strings.Join(strings.Fields(footer), " "), "Press y to cancel it, or any other key to keep it running.")
 }

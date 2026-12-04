@@ -382,11 +382,10 @@ func (m WatchModel) formatFooter() string {
 	}
 }
 
-// cancelConfirmationFooter asks the operator to press c again before the
-// watcher sends a cancel, which cannot be resumed, and is empty when no
-// question is pending. Every view renders it on its own, whatever footer its
-// state shows, since the second c cancels whether or not the question was
-// seen. It is wrapped to the window because the inline renderer cuts long
+// cancelConfirmationFooter asks the operator to press y before the watcher
+// sends a cancel, which cannot be resumed, and is empty when no question is
+// pending. Every view renders it on its own, whatever footer its state shows,
+// since y cancels whether or not the question was seen. It is wrapped to the window because the inline renderer cuts long
 // lines, which would hide how to answer.
 func (m WatchModel) cancelConfirmationFooter() string {
 	if !m.cancelConfirming {
@@ -396,8 +395,8 @@ func (m WatchModel) cancelConfirmationFooter() string {
 	return "\n" + warn.Render(m.wrapToWindow(cancelConfirmationPrompt)) + "\n"
 }
 
-// cancelConfirmationPrompt is the question a first c asks.
-const cancelConfirmationPrompt = "Cancel this apply? It cannot be resumed, and the work done so far is lost. Press c again to cancel, or any other key to keep it running."
+// cancelConfirmationPrompt is the question c asks.
+const cancelConfirmationPrompt = "Cancel this apply? It cannot be resumed, and the work done so far is lost. Press y to cancel it, or any other key to keep it running."
 
 // stopCommand names the command the watcher offers for the work in flight:
 // stop on the s key, cancel on the c key, or none where the engine can end

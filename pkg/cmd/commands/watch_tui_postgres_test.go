@@ -85,7 +85,7 @@ func TestTUIPostgresOffersOnlyTheCommandItsEngineAccepts(t *testing.T) {
 			assert.False(t, asked.(WatchModel).stopTriggered, "one c only asks, since a cancel cannot be resumed")
 			assert.Nil(t, askCmd)
 			assert.Equal(t, tt.cancelKey, asked.(WatchModel).cancelConfirming)
-			afterCancel, cancelCmd := asked.(WatchModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+			afterCancel, cancelCmd := asked.(WatchModel).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 			assert.Equal(t, tt.cancelKey, afterCancel.(WatchModel).stopTriggered)
 			assert.Equal(t, tt.cancelKey, cancelCmd != nil)
 		})

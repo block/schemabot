@@ -30,9 +30,9 @@ type WatchModel struct {
 	skipRevertTriggered bool
 	skipRevertAt        time.Time // When skip-revert was triggered (for timeout)
 	stopTriggered       bool
-	// cancelConfirming is whether the operator pressed c once and the
-	// watcher is asking them to press it again. A cancel cannot be resumed,
-	// so one keystroke never sends it.
+	// cancelConfirming is whether the operator pressed c and the watcher is
+	// asking them to press y. A cancel cannot be resumed, so it takes two
+	// different keys, and a held c that the terminal repeats never sends it.
 	cancelConfirming bool
 	// changeGateAnswer is what the freeze gate said to the last start or
 	// cutover this watcher sent, as lines the footer shows. It outlives
@@ -179,11 +179,10 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
-		if m.cancelConfirming && msg.String() != "c" && msg.String() != "ctrl+c" {
-			// Any key but c keeps the apply running, and does nothing else:
-			// a stray Enter must not start a cutover the operator never asked for.
-			m.cancelConfirming = false
-			return m, nil
+		if m.cancelConfirming {
+			if model, cmd, handled := m.answerCancelConfirmation(msg); handled {
+				return model, cmd
+			}
 		}
 		if isEnterKey(msg) {
 			return m.handleEnterKey()
@@ -204,11 +203,10 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "s", "c":
 			// Stop or cancel the schema change, whichever its engine accepts
 			if m.stopKeyAvailable() && !m.stopTriggered && m.keyRequestsStopCommand(msg.String()) {
-				if m.stopCommand() == presentation.StopCommandCancel && !m.cancelConfirming {
+				if m.stopCommand() == presentation.StopCommandCancel {
 					m.cancelConfirming = true
 					return m, nil
 				}
-				m.cancelConfirming = false
 				m.stopTriggered = true
 				return m, m.triggerStop()
 			}
@@ -268,7 +266,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.stepsTotal = msg.stepsTotal
 		if m.cancelConfirming && (!m.stopKeyAvailable() || m.stopCommand() != presentation.StopCommandCancel) {
 			// The apply moved past the point a cancel acts on, so the
-			// question no longer applies and a second c must not send one.
+			// question no longer applies and a late y must not send one.
 			m.cancelConfirming = false
 		}
 
@@ -538,4 +536,27 @@ func exitContext(applyID, deployRequestURL, environment, commandLabel string) st
 	fmt.Fprintf(&b, "  %-10s %s\n", commandLabel, templates.ProgressCommand(applyID, environment))
 	b.WriteString("\n")
 	return b.String()
+}
+
+// answerCancelConfirmation handles a key pressed while the watcher asks
+// whether to cancel, and reports whether it consumed the key. y sends the
+// cancel. c leaves the question up, so a held c that the terminal repeats
+// neither cancels nor withdraws the question. Ctrl+C is not consumed: it
+// withdraws the question and detaches as it always does. Any other key keeps
+// the apply running and does nothing else, so a stray Enter cannot start a
+// cutover the operator never asked for.
+func (m WatchModel) answerCancelConfirmation(msg tea.KeyMsg) (WatchModel, tea.Cmd, bool) {
+	switch msg.String() {
+	case "y":
+		m.cancelConfirming = false
+		m.stopTriggered = true
+		return m, m.triggerStop(), true
+	case "c":
+		return m, nil, true
+	case "ctrl+c":
+		return m, nil, false
+	default:
+		m.cancelConfirming = false
+		return m, nil, true
+	}
 }
