@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // Bounds on how long cancel waits for the schema change to end once the server
@@ -71,7 +72,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 		if cmd.JSON {
 			return writeControlAck(cancelOperation, cmd.ControlFlags, controlOutcomeNoChange, curState)
 		}
-		fmt.Printf("Schema change already finished (%s), so there is nothing to cancel.\n", curState)
+		fmt.Printf("Schema change already finished (%s), so there is nothing to cancel.\n", ui.TerminalSafeLine(curState))
 		return nil
 	}
 
@@ -80,7 +81,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	// (non-terminal, or stopped) states are cancellable.
 	if !cmd.AutoApprove {
 		fmt.Printf("About to permanently cancel the schema change for %s (state: %s).\n",
-			formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment), curState)
+			formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment), ui.TerminalSafeLine(curState))
 		confirmed, err := confirmAction(
 			"This cannot be resumed. Only 'yes' will be accepted: ",
 			"\nCancel aborted.",

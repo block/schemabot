@@ -49,6 +49,9 @@ type controlTestStub struct {
 	// progressDelayAfterControl, when set, holds every progress lookup made
 	// after the control request has arrived for that long before answering.
 	progressDelayAfterControl time.Duration
+	// database is the database name the progress lookup reports; empty
+	// reports "orders".
+	database string
 	// databaseType is the database type the progress lookup reports.
 	databaseType string
 	// tables are the tables the progress lookup reports.
@@ -77,6 +80,10 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 	currentState := stub.applyState
 	progressStatus := stub.progressStatus
 	controlRequests := stub.controlRequests
+	database := stub.database
+	if database == "" {
+		database = "orders"
+	}
 	var progressDelay time.Duration
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -101,7 +108,7 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 			}
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
 				State:           currentState,
-				Database:        "orders",
+				Database:        database,
 				DatabaseType:    stub.databaseType,
 				ApplyID:         controlTestApplyID,
 				ControlRequests: controlRequests,
@@ -175,6 +182,82 @@ func controlCmdCases(t *testing.T) map[string]controlCmdCase {
 		"cancel":  {state.Apply.Running, "/api/cancel", (&CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true}).Run, "Schema change cancelled"},
 		"start":   {state.Apply.Stopped, "/api/start", withCommandContext(t, (&StartCmd{ControlFlags: controlTestFlags()}).Run), "Schema change resumed"},
 		"release": {state.Apply.Paused, "/api/release", withCommandContext(t, (&ReleaseCmd{ControlFlags: controlTestFlags()}).Run), "Paused rollout released"},
+	}
+}
+
+// The database name a control command prints comes from the server, so a
+// name carrying terminal escapes is printed without them.
+func TestCancelCmdDropsTerminalEscapesFromTheServerDatabaseName(t *testing.T) {
+	cases := map[string]struct {
+		applyState string
+		body       apitypes.CancelResponse
+	}{
+		"no active schema change": {applyState: state.NoActiveChange, body: apitypes.CancelResponse{Accepted: true}},
+		"cancel accepted":         {applyState: state.Apply.Running, body: apitypes.CancelResponse{Accepted: true}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			stub := controlTestStub{
+				applyState:  tc.applyState,
+				controlPath: "/api/cancel",
+				controlBody: tc.body,
+				database:    "orders" + terminalAttack,
+			}
+			if tc.body.Accepted {
+				stub.stateAfterControl = state.Apply.Cancelled
+			}
+			server, _ := serveControlTestStub(t, stub)
+
+			cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true}
+			out, err := runControlCmd(server.URL, cmd.Run)
+			require.NoError(t, err)
+			assert.Contains(t, out, "orders"+terminalAttackCleaned)
+			for _, r := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+				assert.NotContains(t, out, r)
+			}
+		})
+	}
+}
+
+// The --json acknowledgement reports the database name to scripts, so it keeps
+// the name exactly as the server sent it. JSON encoding already escapes its
+// control runes without changing the decoded value.
+func TestCancelJSONAckKeepsTheServerDatabaseName(t *testing.T) {
+	server, _ := serveControlTestStub(t, controlTestStub{
+		applyState:        state.Apply.Running,
+		controlPath:       "/api/cancel",
+		controlBody:       apitypes.CancelResponse{Accepted: true},
+		stateAfterControl: state.Apply.Cancelled,
+		database:          "orders\tarchive" + terminalAttack,
+	})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, JSON: true}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.NoError(t, err)
+
+	var ack controlAck
+	require.NoError(t, json.Unmarshal([]byte(out), &ack))
+	assert.Equal(t, "orders\tarchive"+terminalAttack, ack.Database)
+}
+
+// The reason an engine gives for declining a cancel is free text from the
+// server, so it is printed on one line and without its control runes.
+func TestCancelCmdDropsTerminalEscapesFromADeclinedReason(t *testing.T) {
+	server, _ := serveControlTestStub(t, controlTestStub{
+		applyState:  state.Apply.Running,
+		controlPath: "/api/cancel",
+		controlBody: apitypes.CancelResponse{Accepted: true, CancelledCount: 1},
+		controlRequestsAfterControl: []apitypes.ControlRequestOutcome{
+			{Operation: "cancel", Status: "failed", ErrorMessage: "cannot be cancelled" + terminalAttack + "\nThe schema change was cancelled."},
+		},
+	})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), AutoApprove: true, settleTimeout: time.Second, settlePollInterval: 10 * time.Millisecond}
+	out, err := runControlCmd(server.URL, cmd.Run)
+	require.ErrorIs(t, err, ErrSilent)
+	assert.Contains(t, out, "\ncannot be cancelled"+terminalAttackCleaned+" The schema change was cancelled.\n")
+	for _, r := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+		assert.NotContains(t, out, r)
 	}
 }
 
