@@ -175,6 +175,10 @@ func WriteProgress(data ProgressData) {
 		fmt.Printf("\n%s", callout)
 	} else if (data.State == state.Apply.Failed || data.Sharded) && data.ErrorMessage != "" {
 		fmt.Printf("\n  %s%s%s\n", ANSIRed, data.ErrorMessage, ANSIReset)
+	} else if state.IsState(data.State, state.Apply.FailedRetryable) && data.ErrorMessage != "" {
+		// The attempt that just failed says why, and SchemaBot retries it on
+		// its own, so the reason reads as a warning rather than a failure.
+		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow, data.ErrorMessage, ANSIReset)
 	}
 	writeStoppedByFreeze(data)
 	writeLeftConstraints(data, false)
