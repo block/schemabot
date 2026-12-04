@@ -563,6 +563,24 @@ func TestPrintProgressRetry_CauseStaysOnOneLineAsPlainText(t *testing.T) {
 	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: refused]8;;evil by the server today[2J\n", stderr)
 }
 
+// A proxy's error page that spans several lines reaches the retry warning
+// through the CLI's HTTP client, which has already removed its control runes
+// but kept its line breaks. The warning still prints it on its own line.
+func TestPrintProgressRetry_MultiLineServerPageStaysOnOneLine(t *testing.T) {
+	poller, _ := proxiedProgressPoller(t,
+		proxyResponse{status: http.StatusServiceUnavailable, body: "<html><body>\n<h1>503\x1b[2J Service Unavailable</h1>\n</body></html>"},
+		proxyResponse{status: http.StatusOK, body: runningProgressBody()},
+	)
+
+	var err error
+	stderr := captureStderr(t, func() {
+		_, err = poller.next(printProgressRetry)
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: HTTP 503: <html><body> <h1>503[2J Service Unavailable</h1> </body></html>\n", stderr)
+}
+
 // The log watch reports a capped Retry-After header as its own field, names a
 // delay past a day only as more than a day, and leaves the field out when the
 // header was within the bound.
