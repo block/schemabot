@@ -1077,6 +1077,27 @@ func (c *LocalClient) discoverPullNamespaces(ctx context.Context) ([]string, err
 	return namespaces, nil
 }
 
+// pullConnectionLimit is how many connections one namespace read may hold open
+// to the target. A caller pulling several namespaces of a target at once sends
+// its share of the target's budget; with no limit set, the read gets as many
+// connections as the table reads it overlaps.
+func pullConnectionLimit(req *ternv1.PullSchemaRequest) int {
+	if limit := req.GetMaxConnections(); limit > 0 {
+		return int(limit)
+	}
+	return spirittable.SchemaLoadConcurrency
+}
+
+// limitPullConnections caps a pull's pool at limit and keeps that many
+// connections idle between reads. The table reads overlap up to the cap, and
+// a connection a finished read returns is reused by the next one instead of
+// being closed and dialled again, which against a distant target costs more
+// than the read itself.
+func limitPullConnections(db *sql.DB, limit int) {
+	db.SetMaxOpenConns(limit)
+	db.SetMaxIdleConns(limit)
+}
+
 func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullSchemaRequest, namespace string) (*ternv1.PullSchemaResponse, error) {
 	if c.config.Type == storage.DatabaseTypeVitess {
 		return c.pullVitessSchemaNamespace(ctx, req, namespace)
@@ -1105,6 +1126,7 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 		return nil, fmt.Errorf("open database %s namespace %s for schema pull: %w", c.config.Database, namespace, err)
 	}
 	defer utils.CloseAndLog(db)
+	limitPullConnections(db, pullConnectionLimit(req))
 
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
