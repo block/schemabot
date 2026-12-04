@@ -163,6 +163,13 @@ own environment's data planes, so staging still holds nothing that can reach pro
 | Runs | Webhooks, checks, comments and the driver that sends work out | Plans, and the engine that runs each change |
 | Reaches a database | Never | Only the ones in its own config |
 
+**A data plane keeps running when its control plane is down.** It records each apply in its
+own storage and drives it from there, so a schema change it has already started runs to
+completion on its own. What waits for the control plane is whatever goes through it: new
+applies, PR comments and checks, and commands such as stop or cutover. When the control plane
+comes back, it reads the result from the data plane and settles its own record. The
+Kubernetes e2e suite holds this by scaling the control plane to zero partway through a copy.
+
 Both planes run the same released image. What makes a process a data plane is its config and
 a gRPC port. The control plane routes its environment to a data plane through
 `tern_deployments`, and names its target instead of carrying a connection string:
@@ -235,7 +242,8 @@ control plane drives them all. A schema change is thousands of round trips to th
 over hours. The data plane makes them next to the database, so none of them pays cross-region
 latency. Only instructions and progress cross regions, between the control plane and each
 data plane. Each region's credentials stay in that region, and an outage in one region stays
-there.
+there. If the control plane goes down, a region that is already running keeps running. Work
+that waits on the control plane, such as starting the next region, waits until it is back.
 
 ![One production apply reaches data planes in three regions, under each cutover policy](../assets/deployment-regional-rollout.gif)
 
