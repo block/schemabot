@@ -1134,6 +1134,13 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		DirectExecution: resolvedDirectExecution(directExecution),
 		NarrowedTo:      narrowedTo,
 	}
+	if client.IsRemote() {
+		if err := s.refuseOversizedApplyRequest(req, resp, route); err != nil {
+			span.RecordError(err)
+			span.SetStatus(otelcodes.Error, "apply request over the size limit")
+			return nil, nil, err
+		}
+	}
 	if err := s.storePlanResponse(ctx, req, resp, route); err != nil {
 		return nil, nil, err
 	}
@@ -1461,6 +1468,31 @@ func (s *Service) storePlan(ctx context.Context, req PlanRequest, planIdentifier
 	if planIdentifier == "" {
 		return fmt.Errorf("store plan for database %s deployment %q target %q: plan has no identifier", req.Database, route.Deployment, route.Target)
 	}
+	s.normalizePlanExecutionVerdicts(changes, shards, req.Database, route.Deployment)
+	storedPlan, err := planRow(req, planIdentifier, changes, shards, route)
+	if err != nil {
+		return err
+	}
+	// An identifier the planner supplied can already name a stored row when a
+	// plan is delivered twice, or when the planner stored the row itself, and
+	// re-storing it keeps that row rather than failing. A member's identifier is
+	// minted here per call, so it never collides and this only ever forgives the
+	// supplied kind.
+	_, err = s.storage.Plans().Create(ctx, storedPlan)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, storage.ErrPlanIDExists):
+		return s.keepStoredPlanOnRoute(ctx, storedPlan)
+	default:
+		return fmt.Errorf("store plan %s: %w", planIdentifier, err)
+	}
+}
+
+// planRow builds the plan row storePlan writes for one rollout member. An
+// apply is dispatched from this row, so it is also what the apply request a
+// plan would produce is measured from (refuseOversizedApplyRequest).
+func planRow(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaChange, shards []*ternv1.ShardPlan, route storedPlanRoute) (*storage.Plan, error) {
 	prInt := 0
 	if req.PullRequest != nil {
 		prInt = int(*req.PullRequest)
@@ -1473,14 +1505,13 @@ func (s *Service) storePlan(ctx context.Context, req PlanRequest, planIdentifier
 	if req.HeadSHA != nil {
 		headSHA = *req.HeadSHA
 	}
-	s.normalizePlanExecutionVerdicts(changes, shards, req.Database, route.Deployment)
 	namespaces, err := protoChangesToNamespaces(changes, req.SchemaFiles)
 	if err != nil {
-		return fmt.Errorf("convert plan namespaces: %w", err)
+		return nil, fmt.Errorf("convert plan namespaces: %w", err)
 	}
 	storedShards, err := protoShardPlansToStorage(shards)
 	if err != nil {
-		return fmt.Errorf("convert plan shards: %w", err)
+		return nil, fmt.Errorf("convert plan shards: %w", err)
 	}
 	storedPlan := &storage.Plan{
 		PlanIdentifier:        planIdentifier,
@@ -1503,20 +1534,7 @@ func (s *Service) storePlan(ctx context.Context, req PlanRequest, planIdentifier
 	}
 	storedPlan.RecordIgnoreTables(req.IgnoreTables)
 	storedPlan.RecordDropTables(req.DropTables)
-	// An identifier the planner supplied can already name a stored row when a
-	// plan is delivered twice, or when the planner stored the row itself, and
-	// re-storing it keeps that row rather than failing. A member's identifier is
-	// minted here per call, so it never collides and this only ever forgives the
-	// supplied kind.
-	_, err = s.storage.Plans().Create(ctx, storedPlan)
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, storage.ErrPlanIDExists):
-		return s.keepStoredPlanOnRoute(ctx, storedPlan)
-	default:
-		return fmt.Errorf("store plan %s: %w", planIdentifier, err)
-	}
+	return storedPlan, nil
 }
 
 // keepStoredPlanOnRoute holds the row already stored under a plan's identifier

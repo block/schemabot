@@ -386,6 +386,57 @@ func TestGRPCClient_VSchemaOnlyDispatchOverSizeLimit(t *testing.T) {
 	})
 }
 
+// A plan is refused at plan time when the apply request it would produce is
+// over the data plane's limit, so the size measured then has to be the size
+// the dispatch sends. The dispatch carries the same schema files and changes
+// the measurement counts, and what it adds when it is sent fits in the room
+// the measurement keeps for it.
+func TestApplyRequestSizeMeasuresWhatTheDispatchSends(t *testing.T) {
+	oversized := &ternv1.ApplyResponse{Accepted: true, ApplyId: "remote-running", ErrorMessage: strings.Repeat("x", 8*1024)}
+	server := &capturingTernServer{applyResponse: oversized}
+	client := newSizeLimitedGRPCClient(t, server, nil, []grpc.CallOption{grpc.MaxCallRecvMsgSize(1024)})
+
+	apply := &storage.Apply{
+		ID: 61, ApplyIdentifier: "apply-measured", PlanID: 610, Database: "testdb",
+		DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Pending,
+	}
+	ddl := "ALTER TABLE `users` ADD COLUMN `notes` varchar(255)"
+	task := &storage.Task{
+		ID: 62, TaskIdentifier: "task-measured", ApplyID: apply.ID, TableName: "users",
+		DDL: ddl, DDLAction: "alter", Namespace: "app", State: state.Task.Pending,
+	}
+	plan := &storage.Plan{
+		ID: apply.PlanID, PlanIdentifier: "plan-measured", Database: apply.Database,
+		DatabaseType: apply.DatabaseType, Environment: apply.Environment,
+		SchemaFiles: schema.SchemaFiles{"app": {Files: map[string]string{
+			"users.sql": "CREATE TABLE `users` (`id` bigint NOT NULL, `notes` varchar(255), PRIMARY KEY (`id`))",
+		}}},
+		Namespaces: map[string]*storage.NamespacePlanData{"app": {Tables: []storage.TableChange{
+			{Namespace: "app", Table: "users", DDL: ddl, Operation: "alter"},
+		}}},
+	}
+	client.storage = &mockStorage{
+		applies: &mockApplyStore{apply: apply},
+		tasks:   &mockTaskStore{tasks: []*storage.Task{task}},
+		logs:    &mockApplyLogStore{},
+		plans:   &mockPlanStore{plan: plan},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := client.ResumeApply(ctx, apply)
+	require.Error(t, err, "the oversized answer leaves the dispatch unresolved, after the handler has seen the request")
+	sent := server.getApplyRequest()
+	require.NotNil(t, sent, "the Apply handler ran and recorded the request")
+
+	measured := ApplyRequestSize(plan)
+	counted := &ternv1.ApplyRequest{SchemaFiles: schemaFilesToProto(plan.SchemaFiles), DdlChanges: planToProtoTableChanges(plan)}
+	carried := &ternv1.ApplyRequest{SchemaFiles: sent.GetSchemaFiles(), DdlChanges: sent.GetDdlChanges()}
+	assert.True(t, proto.Equal(counted, carried), "the dispatch carries the schema files and changes the measurement counts: counted %v, sent %v", counted, carried)
+	assert.GreaterOrEqual(t, proto.Size(sent), measured, "the measurement leaves out only fields the dispatch adds")
+	assert.LessOrEqual(t, proto.Size(sent), measured+ApplyDispatchReserveBytes, "what the dispatch adds fits in the room kept for it")
+}
+
 // setUpFinalizerDispatch stores a pending group_finalizer operation whose plan
 // carries one namespace's VSchema, padded with padding.
 func setUpFinalizerDispatch(t *testing.T, client *GRPCClient, padding string) (*storage.Apply, *storage.ApplyOperation) {
