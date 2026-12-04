@@ -30,8 +30,13 @@ module "schemabot" {
 {{- with .GitHub}}
   github_app = {
     app_id         = "{{.AppID}}"
+{{- if $.Exported}}
+    private_key    = var.github_private_key
+    webhook_secret = trimspace(var.github_webhook_secret)
+{{- else}}
     private_key    = file({{hcl .PrivateKeyFile}})
     webhook_secret = trimspace(file({{hcl .WebhookSecretFile}}))
+{{- end}}
   }
 {{- end}}
 
@@ -47,6 +52,23 @@ module "schemabot" {
     }
   }
 }
+
+{{- if and .Exported .GitHub}}
+
+# The GitHub App's credentials. SchemaBot keeps them in Secrets Manager; set
+# these from wherever you keep them, such as TF_VAR_github_private_key.
+variable "github_private_key" {
+  description = "The GitHub App's private key, in PEM"
+  type        = string
+  sensitive   = true
+}
+
+variable "github_webhook_secret" {
+  description = "The GitHub App's webhook secret"
+  type        = string
+  sensitive   = true
+}
+{{- end}}
 
 locals {
   database   = module.schemabot.database

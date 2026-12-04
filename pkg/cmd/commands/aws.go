@@ -66,6 +66,10 @@ const awsProfileName = "aws"
 type awsSetup struct {
 	awsdeploy.Settings
 	Profile string `json:"profile"`
+	// Demo is a demo pull request create has yet to finish. It is recorded
+	// before the steps that can fail, so a later create picks the demo up
+	// where it stopped.
+	Demo *awsDemo `json:"demo,omitempty"`
 	// ExportedTo is the folder export copied the Terraform to. From then on
 	// Terraform runs there, and the CLI no longer changes the setup.
 	ExportedTo string `json:"exported_to,omitempty"`
@@ -122,6 +126,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	if previous != nil {
 		// A connected App stays connected when create runs again.
 		setup.GitHub = previous.GitHub
+		setup.Demo = previous.Demo
 	}
 	if setup.Profile == "" {
 		setup.Profile = awsProfileName
@@ -234,13 +239,35 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 				return err
 			}
 		} else {
-			_, _ = fmt.Fprintf(out, "\nTo connect GitHub, %s and run `%s aws create` again.\n", missing, cliname.Name())
+			_, _ = fmt.Fprintf(out, "\nTo connect GitHub, %s and run `%s` again.\n", missing, cmd.rerunCommand())
 		}
 	} else if setup.GitHub == nil {
 		_, _ = fmt.Fprintf(out, "\nWebhook URL for a GitHub App: %s\n", outputs.WebhookURL)
 	}
+	if setup.Demo != nil {
+		// An earlier create connected the App but stopped before SchemaBot
+		// planned the demo pull request.
+		if ready, missing := githubReady(ctx, exec.LookPath); ready {
+			_, _ = fmt.Fprintln(out, "\nFinishing the demo pull request.")
+			if err := runDemo(ctx, out, runGH, &setup, dir, outputs.LogGroup); err != nil {
+				return err
+			}
+		} else {
+			_, _ = fmt.Fprintf(out, "\nTo finish the demo pull request, %s and run `%s` again.\n", missing, cmd.rerunCommand())
+		}
+	}
 	_, _ = fmt.Fprintf(out, "Terraform folder: %s\n", dir)
 	return nil
+}
+
+// rerunCommand is the create command that picks this setup up again, with
+// the name and region it was given, so following it never starts another.
+func (cmd *AWSCreateCmd) rerunCommand() string {
+	command := cliname.Name() + " aws create" + cmd.nameFlag()
+	if cmd.Region != "" {
+		command += " --region " + shellQuoteArg(cmd.Region)
+	}
+	return command
 }
 
 // connectsGitHub reports whether create connects a GitHub App this run: the
@@ -427,7 +454,7 @@ func (cmd *AWSExportCmd) Run() error {
 	if err != nil {
 		return fmt.Errorf("resolve %s: %w", cmd.Dir, err)
 	}
-	if err := awsdeploy.Export(dir, target); err != nil {
+	if err := awsdeploy.Export(dir, target, setup.Settings); err != nil {
 		return err
 	}
 	setup.ExportedTo = target
@@ -436,7 +463,14 @@ func (cmd *AWSExportCmd) Run() error {
 	}
 	_, _ = fmt.Fprintf(out, "Exported %s to %s\n", setup.Name, target)
 	_, _ = fmt.Fprintf(out, "It keeps the same state in s3://%s, so a plan there shows no changes:\n\n", setup.Bucket)
-	_, _ = fmt.Fprintf(out, "  cd %s\n  terraform init\n  terraform plan\n\n", target)
+	_, _ = fmt.Fprintf(out, "  cd %s\n", target)
+	if app := setup.GitHub; app != nil {
+		// The folder takes the App's credentials as variables, so it runs
+		// on any machine; on this one they are in the files create-app saved.
+		_, _ = fmt.Fprintf(out, "  export TF_VAR_github_private_key=\"$(cat %s)\"\n", shellQuoteArg(app.PrivateKeyFile))
+		_, _ = fmt.Fprintf(out, "  export TF_VAR_github_webhook_secret=\"$(cat %s)\"\n", shellQuoteArg(app.WebhookSecretFile))
+	}
+	_, _ = fmt.Fprint(out, "  terraform init\n  terraform plan\n\n")
 	_, _ = fmt.Fprintf(out, "From now on, change it there; `%s aws create` and `destroy` leave it alone.\n", cliname.Name())
 	_, _ = fmt.Fprintln(out, "README.md in that folder lists the steps to take it to production.")
 	return nil

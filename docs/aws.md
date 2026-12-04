@@ -81,6 +81,8 @@ Exported schemabot to /Users/alex/schemabot-terraform
 It keeps the same state in s3://schemabot-tfstate-123456789012-us-west-2, so a plan there shows no changes:
 
   cd /Users/alex/schemabot-terraform
+  export TF_VAR_github_private_key="$(cat /Users/alex/.schemabot/credentials/schemabot-alex/private-key.pem)"
+  export TF_VAR_github_webhook_secret="$(cat /Users/alex/.schemabot/credentials/schemabot-alex/webhook-secret)"
   terraform init
   terraform plan
 
@@ -88,7 +90,7 @@ From now on, change it there; `schemabot aws create` and `destroy` leave it alon
 README.md in that folder lists the steps to take it to production.
 ```
 
-The folder holds `main.tf`, which calls the module, and a README with the checklist for production: pin a release, use your own network, give each database its own server and a `production` environment, keep credentials in Secrets Manager, connect your organization's GitHub App, and remove the sample. Each step is a change to `main.tf` that `terraform plan` shows first. Commit the folder to a repository and run it like the rest of your infrastructure.
+The folder holds `main.tf`, which calls the module, and a README with the checklist for production: pin a release, use your own network, give each database its own server and a `production` environment, keep credentials in Secrets Manager, connect your organization's GitHub App, and remove the sample. Each step is a change to `main.tf` that `terraform plan` shows first. `main.tf` takes the GitHub App's credentials as the variables `github_private_key` and `github_webhook_secret`, so the folder runs on any machine. Commit it to a repository and run it like the rest of your infrastructure.
 
 ## Delete it
 

@@ -74,19 +74,63 @@ func connectGitHub(ctx context.Context, out io.Writer, setup *awsSetup, dir stri
 		return nil
 	}
 
-	pr, err := openDemoPR(ctx, runGH, saved.TestRepo.FullName, setup.Engine)
-	if err != nil {
-		return fmt.Errorf("open the demo pull request in %s: %w", saved.TestRepo.FullName, err)
+	// Record the demo before the steps that can fail, so a later create
+	// finishes it instead of leaving it half done.
+	setup.Demo = &awsDemo{Repo: saved.TestRepo.FullName, AppSlug: saved.App.Slug}
+	if err := writeAWSSetup(dir, *setup); err != nil {
+		return err
 	}
-	_, _ = fmt.Fprintf(out, "\nOpened %s, which adds a note column to orders. Waiting for SchemaBot's plan...\n", pr.URL)
-	commentCtx, cancelComment := context.WithTimeout(ctx, demoCommentTimeout)
-	defer cancelComment()
-	if err := waitForAppComment(commentCtx, runGH, saved.TestRepo.FullName, pr.Number, saved.App.Slug); err != nil {
-		slog.Warn("SchemaBot did not comment on the demo pull request in time", "repository", saved.TestRepo.FullName, "pr", pr.Number, "error", err)
-		_, _ = fmt.Fprintf(out, "SchemaBot has not commented yet. Its logs are in %s; the pull request is %s\n", outputs.LogGroup, pr.URL)
+	return runDemo(ctx, out, runGH, setup, dir, outputs.LogGroup)
+}
+
+// awsDemo is a demo pull request create has yet to finish: the test
+// repository it goes in, the App that plans it, and the pull request once it
+// is open.
+type awsDemo struct {
+	Repo    string  `json:"repo"`
+	AppSlug string  `json:"app_slug"`
+	PR      *demoPR `json:"pr,omitempty"`
+}
+
+// runDemo opens the demo pull request, unless an earlier create already
+// did, and waits for SchemaBot's plan of it. The setup's record keeps the
+// demo until SchemaBot has planned it, so a create that stops part-way picks
+// it up again.
+func runDemo(ctx context.Context, out io.Writer, gh ghCLI, setup *awsSetup, dir, logGroup string) error {
+	demo := setup.Demo
+	if demo.PR == nil {
+		pr, err := openDemoPR(ctx, gh, demo.Repo, setup.Engine)
+		if err != nil {
+			return fmt.Errorf("open the demo pull request in %s: %w", demo.Repo, err)
+		}
+		demo.PR = &pr
+		if err := writeAWSSetup(dir, *setup); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(out, "\nOpened %s, which adds a note column to orders.", pr.URL)
+	}
+	_, _ = fmt.Fprintf(out, "\nWaiting for SchemaBot's plan of %s...\n", demo.PR.URL)
+	planCtx, cancel := context.WithTimeout(ctx, demoCommentTimeout)
+	defer cancel()
+	conclusion, err := waitForPlan(planCtx, gh, demo.Repo, demo.PR.Number, demo.AppSlug)
+	if err != nil {
+		slog.Warn("SchemaBot did not plan the demo pull request in time", "repository", demo.Repo, "pr", demo.PR.Number, "error", err)
+		_, _ = fmt.Fprintf(out, "SchemaBot has not planned it yet. Its logs are in %s; the pull request is %s\n", logGroup, demo.PR.URL)
 		return nil
 	}
-	_, _ = fmt.Fprintf(out, "SchemaBot planned the change: %s\nComment `schemabot apply -e staging` on the pull request to apply it.\n", pr.URL)
+	url := demo.PR.URL
+	setup.Demo = nil
+	if err := writeAWSSetup(dir, *setup); err != nil {
+		return err
+	}
+	switch conclusion {
+	case checkConclusionActionRequired:
+		_, _ = fmt.Fprintf(out, "SchemaBot planned the change: %s\nComment `schemabot apply -e staging` on the pull request to apply it.\n", url)
+	case checkConclusionSuccess:
+		_, _ = fmt.Fprintf(out, "SchemaBot found nothing to change: %s\n", url)
+	default:
+		_, _ = fmt.Fprintf(out, "SchemaBot could not plan the change. Its comment on the pull request says why: %s\n", url)
+	}
 	return nil
 }
 
@@ -156,30 +200,78 @@ func openDemoPR(ctx context.Context, gh ghCLI, fullName, engine string) (demoPR,
 	return pr, nil
 }
 
-// waitForAppComment waits until the App comments on the pull request.
-func waitForAppComment(ctx context.Context, gh ghCLI, fullName string, number int, appSlug string) error {
-	login := appSlug + "[bot]"
+// The conclusions SchemaBot's checks end a plan with: changes to apply,
+// nothing to change, or a plan that failed.
+const (
+	checkConclusionActionRequired = "action_required"
+	checkConclusionSuccess        = "success"
+)
+
+// waitForPlan waits until every check the App runs on the pull request's head
+// commit has completed, and returns the worst conclusion among them: a failed
+// plan, then changes to apply, then nothing to change. A comment alone does
+// not say the plan succeeded, since SchemaBot also comments when planning
+// fails.
+func waitForPlan(ctx context.Context, gh ghCLI, fullName string, number int, appSlug string) (string, error) {
 	for {
-		var comments []struct {
-			User struct {
-				Login string `json:"login"`
-			} `json:"user"`
-		}
-		err := ghJSON(ctx, gh, nil, &comments, "api", fmt.Sprintf("repos/%s/issues/%d/comments", fullName, number))
-		if err != nil {
-			slog.Debug("could not read the demo pull request's comments; trying again", "repository", fullName, "pr", number, "error", err)
-		}
-		for _, comment := range comments {
-			if comment.User.Login == login {
-				return nil
-			}
+		conclusion, done, err := planConclusion(ctx, gh, fullName, number, appSlug)
+		switch {
+		case err != nil:
+			slog.Debug("could not read the demo pull request's checks; trying again", "repository", fullName, "pr", number, "error", err)
+		case done:
+			return conclusion, nil
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("no comment from %s on %s#%d: %w", login, fullName, number, ctx.Err())
+			return "", fmt.Errorf("no completed plan from %s on %s#%d: %w", appSlug, fullName, number, ctx.Err())
 		case <-time.After(5 * time.Second):
 		}
 	}
+}
+
+// planConclusion reads the App's checks on the pull request's head commit.
+// done is false until there is at least one and all have completed.
+func planConclusion(ctx context.Context, gh ghCLI, fullName string, number int, appSlug string) (conclusion string, done bool, err error) {
+	var pr struct {
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := ghJSON(ctx, gh, nil, &pr, "api", fmt.Sprintf("repos/%s/pulls/%d", fullName, number)); err != nil {
+		return "", false, fmt.Errorf("read the pull request: %w", err)
+	}
+	var runs struct {
+		CheckRuns []struct {
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			App        struct {
+				Slug string `json:"slug"`
+			} `json:"app"`
+		} `json:"check_runs"`
+	}
+	if err := ghJSON(ctx, gh, nil, &runs, "api", fmt.Sprintf("repos/%s/commits/%s/check-runs", fullName, pr.Head.SHA)); err != nil {
+		return "", false, fmt.Errorf("read the checks on %s: %w", pr.Head.SHA, err)
+	}
+	rank := map[string]int{checkConclusionSuccess: 0, checkConclusionActionRequired: 1}
+	worst, found := checkConclusionSuccess, false
+	for _, run := range runs.CheckRuns {
+		if run.App.Slug != appSlug {
+			continue
+		}
+		found = true
+		if run.Status != "completed" {
+			return "", false, nil
+		}
+		r, known := rank[run.Conclusion]
+		if !known {
+			// Anything else, such as failure, is a plan that did not succeed.
+			return run.Conclusion, true, nil
+		}
+		if r > rank[worst] {
+			worst = run.Conclusion
+		}
+	}
+	return worst, found, nil
 }
 
 // githubReady reports whether create can connect GitHub from here: someone

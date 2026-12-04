@@ -65,6 +65,10 @@ type Settings struct {
 	DeletionProtection bool
 	// GitHub is the App SchemaBot runs as, once create has connected one.
 	GitHub *GitHubApp `json:",omitempty"`
+	// Exported writes the root folder for export: the App's credentials come
+	// from Terraform variables instead of files on the machine that created
+	// the setup, so the folder runs anywhere.
+	Exported bool `json:"-"`
 }
 
 // GitHubApp points at the credentials `schemabot github create-app` saved.

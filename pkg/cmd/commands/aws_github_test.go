@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/block/schemabot/pkg/awsdeploy"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,9 +18,11 @@ import (
 // fakeGitHub answers the gh api calls the demo pull request makes, and
 // records what was sent.
 type fakeGitHub struct {
-	calls    []string
-	bodies   map[string]map[string]any
-	comments []string
+	calls  []string
+	bodies map[string]map[string]any
+	// checks are the check runs on the pull request's head commit, as
+	// app slug, status and conclusion.
+	checks [][3]string
 }
 
 func (f *fakeGitHub) gh(_ context.Context, stdin []byte, args ...string) ([]byte, error) {
@@ -47,12 +51,14 @@ func (f *fakeGitHub) gh(_ context.Context, stdin []byte, args ...string) ([]byte
 		return []byte(`{}`), nil
 	case "api --method POST repos/alex/schemabot-test/pulls --input -":
 		return []byte(`{"number":1,"html_url":"https://github.com/alex/schemabot-test/pull/1"}`), nil
-	case "api repos/alex/schemabot-test/issues/1/comments":
-		var comments []map[string]any
-		for _, login := range f.comments {
-			comments = append(comments, map[string]any{"user": map[string]any{"login": login}})
+	case "api repos/alex/schemabot-test/pulls/1":
+		return []byte(`{"head":{"sha":"head789"}}`), nil
+	case "api repos/alex/schemabot-test/commits/head789/check-runs":
+		var runs []map[string]any
+		for _, c := range f.checks {
+			runs = append(runs, map[string]any{"app": map[string]any{"slug": c[0]}, "status": c[1], "conclusion": c[2]})
 		}
-		return json.Marshal(comments)
+		return json.Marshal(map[string]any{"check_runs": runs})
 	}
 	return nil, fmt.Errorf("unexpected gh call: %s", call)
 }
@@ -80,14 +86,93 @@ func TestOpenDemoPR(t *testing.T) {
 	assert.Equal(t, "main", pull["base"])
 }
 
-// The wait ends at the App's first comment, not at anyone else's.
-func TestWaitForAppComment(t *testing.T) {
-	fake := &fakeGitHub{comments: []string{"alex", "schemabot-alex[bot]"}}
-	require.NoError(t, waitForAppComment(t.Context(), fake.gh, "alex/schemabot-test", 1, "schemabot-alex"))
+// The wait ends once every check the App runs on the pull request has
+// completed, and reports the worst of them. Other apps' checks do not count.
+func TestWaitForPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		checks [][3]string
+		want   string
+	}{
+		{"changes to apply", [][3]string{{"other-ci", "completed", "failure"}, {"schemabot-alex", "completed", "action_required"}, {"schemabot-alex", "completed", "success"}}, "action_required"},
+		{"nothing to change", [][3]string{{"schemabot-alex", "completed", "success"}}, "success"},
+		{"a failed plan", [][3]string{{"schemabot-alex", "completed", "action_required"}, {"schemabot-alex", "completed", "failure"}}, "failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeGitHub{checks: tc.checks}
+			got, err := waitForPlan(t.Context(), fake.gh, "alex/schemabot-test", 1, "schemabot-alex")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 
-	fake = &fakeGitHub{comments: []string{"alex"}}
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	err := waitForAppComment(ctx, fake.gh, "alex/schemabot-test", 1, "schemabot-alex")
-	require.ErrorContains(t, err, "no comment from schemabot-alex[bot] on alex/schemabot-test#1")
+	for name, checks := range map[string][][3]string{
+		"no check yet":      {{"other-ci", "completed", "success"}},
+		"still in progress": {{"schemabot-alex", "completed", "action_required"}, {"schemabot-alex", "in_progress", ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeGitHub{checks: checks}
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			_, err := waitForPlan(ctx, fake.gh, "alex/schemabot-test", 1, "schemabot-alex")
+			require.ErrorContains(t, err, "no completed plan from schemabot-alex on alex/schemabot-test#1")
+		})
+	}
+}
+
+// A demo a create stopped part-way through is kept in the setup's record and
+// finished by the next create: a pull request already open is not opened
+// again, and the record drops the demo once SchemaBot has planned it.
+func TestRunDemoFinishesADemoAnEarlierCreateOpened(t *testing.T) {
+	dir := t.TempDir()
+	setup := awsSetup{Settings: testAWSSettings(), Demo: &awsDemo{
+		Repo: "alex/schemabot-test", AppSlug: "schemabot-alex",
+		PR: &demoPR{Number: 1, URL: "https://github.com/alex/schemabot-test/pull/1"},
+	}}
+	require.NoError(t, writeAWSSetup(dir, setup))
+	fake := &fakeGitHub{checks: [][3]string{{"schemabot-alex", "completed", "action_required"}}}
+	var out strings.Builder
+
+	require.NoError(t, runDemo(t.Context(), &out, fake.gh, &setup, dir, "/ecs/schemabot"))
+
+	assert.NotContains(t, fake.calls, "api --method POST repos/alex/schemabot-test/pulls --input -", "the open pull request is reused")
+	assert.Contains(t, out.String(), "SchemaBot planned the change: https://github.com/alex/schemabot-test/pull/1")
+	assert.Contains(t, out.String(), "Comment `schemabot apply -e staging`")
+	saved, err := readAWSSetup(dir)
+	require.NoError(t, err)
+	assert.Nil(t, saved.Demo, "a planned demo leaves the record")
+}
+
+// A plan that failed is reported as one, not as a change ready to apply.
+func TestRunDemoReportsAFailedPlan(t *testing.T) {
+	dir := t.TempDir()
+	setup := awsSetup{Settings: testAWSSettings(), Demo: &awsDemo{Repo: "alex/schemabot-test", AppSlug: "schemabot-alex"}}
+	fake := &fakeGitHub{checks: [][3]string{{"schemabot-alex", "completed", "failure"}}}
+	var out strings.Builder
+
+	require.NoError(t, runDemo(t.Context(), &out, fake.gh, &setup, dir, "/ecs/schemabot"))
+
+	assert.Contains(t, out.String(), "Opened https://github.com/alex/schemabot-test/pull/1")
+	assert.Contains(t, out.String(), "SchemaBot could not plan the change")
+	assert.NotContains(t, out.String(), "schemabot apply")
+}
+
+// testAWSSettings are the settings of a PostgreSQL setup named schemabot.
+func testAWSSettings() awsdeploy.Settings {
+	return awsdeploy.Settings{
+		Name: "schemabot", Region: "us-west-2", Engine: "postgres", Bucket: "schemabot-tfstate-123456789012-us-west-2",
+		ModuleSource: "github.com/block/schemabot//terraform/aws?ref=v1.2.3", Image: "ghcr.io/block/schemabot:v1.2.3",
+		DeletionProtection: true,
+	}
+}
+
+// The command create suggests running again picks up the same setup: it
+// carries the setup's name and region when they are not the defaults.
+func TestAWSCreateRerunCommandNamesTheSetup(t *testing.T) {
+	cmd := &AWSCreateCmd{}
+	cmd.Name = defaultAWSSetupName
+	assert.Equal(t, "schemabot aws create", cmd.rerunCommand())
+
+	cmd.Name, cmd.Region = "trial", "eu-west-1"
+	assert.Equal(t, "schemabot aws create --name trial --region eu-west-1", cmd.rerunCommand())
 }
