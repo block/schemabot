@@ -913,14 +913,16 @@ func sameLockHeldBefore(before, lock *client.LockInfo) bool {
 // planErrorsRefusal refuses a plan the server reported errors for. Under JSON
 // output the error itself names each plan error, as the other refusals do
 // there; otherwise the errors are listed on stdout and the error says only
-// that the plan has errors. what names the plan, such as "rollback plan".
+// that the plan has errors. what names the plan, such as "rollback plan". A
+// plan error can quote the schema files, so the listed errors have their
+// control runes removed and keep their line breaks.
 func planErrorsRefusal(what string, planErrors []string, format OutputFormat) error {
 	if format == OutputFormatJSON {
 		return fmt.Errorf("%s has errors: %s", what, strings.Join(planErrors, "; "))
 	}
 	fmt.Println("Errors:")
 	for _, e := range planErrors {
-		fmt.Printf("  - %s\n", e)
+		fmt.Printf("  - %s\n", ui.TerminalSafe(e))
 	}
 	return fmt.Errorf("%s has errors", what)
 }

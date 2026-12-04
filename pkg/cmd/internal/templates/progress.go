@@ -36,11 +36,17 @@ func progressSymbol(changeType string) string {
 
 // formatProgressDDLForDialect renders a DDL statement under the dialect's own
 // grammar with syntax highlighting, indented under the table name.
+//
+// The DDL comes from the schema files, so control runes are removed from the
+// formatted statement: the formatter decodes a literal's escapes, such as
+// PostgreSQL's E'\x1b' or MySQL's '\b', into the characters themselves. They
+// are removed before the highlighting, so the CLI's own colors stay, and line
+// breaks are kept.
 func formatProgressDDLForDialect(dialect schema.Dialect, rawDDL string) string {
 	if rawDDL == "" {
 		return ""
 	}
-	return IndentSQL(ddl.FormatDDLForDialect(dialect, rawDDL), indentContent) + "\n"
+	return IndentSQL(ui.TerminalSafe(ddl.FormatDDLForDialect(dialect, rawDDL)), indentContent) + "\n"
 }
 
 // formatTableDDL renders a table's DDL under its name, headed by the targets
@@ -514,7 +520,7 @@ func isInstantAlter(t TableProgress) bool {
 // format renders it. A table rolled up across targets counts its targets in
 // the list under it, so the line carries only the table's own state.
 func writeTableLine(b *strings.Builder, t TableProgress, format string, args ...any) {
-	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", t.TableName)
+	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", ui.TerminalSafeLine(t.TableName))
 	fmt.Fprintf(b, format, args...)
 	b.WriteString("\n")
 }
