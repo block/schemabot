@@ -640,17 +640,25 @@ func TestEngineApplyEnumTypeCreateRefusedWhenTheNameIsTaken(t *testing.T) {
 	assert.Equal(t, []string{"draft"}, liveLabels(t, db))
 }
 
-// A change creates an enum type, an existing table starts using it, and a new
-// table that uses it also declares row security. Neither can join the type's
-// create in one transaction, so each is refused, one line per table, naming
-// the type and saying to apply it first. A table that does not use the type
-// plans as usual and does not appear.
+// A change creates an enum type. An existing table adds a column of it and
+// indexes that column, another adds a NOT NULL column of it with no default,
+// and a new table that uses it also declares row security. None of them can
+// join the type's create in one transaction, so each is refused, one line per
+// table, naming the type and saying to apply it first. A table that does not
+// use the type plans as usual and does not appear.
 func TestEnginePlanRefusesTablesThatUseATypeTheSameChangeCreates(t *testing.T) {
-	_, err := planEnumFilesAgainst(t, "plan_enum_new_type_tables_test", `CREATE TABLE public.customers (id bigint PRIMARY KEY)`, map[string]string{
+	_, err := planEnumFilesAgainst(t, "plan_enum_new_type_tables_test", `
+		CREATE TABLE public.customers (id bigint PRIMARY KEY);
+		CREATE TABLE public.accounts (id bigint PRIMARY KEY)`, map[string]string{
+		"accounts.sql": `CREATE TABLE accounts (
+    id bigint PRIMARY KEY,
+    status order_status NOT NULL
+);`,
 		"customers.sql": `CREATE TABLE customers (
     id bigint PRIMARY KEY,
     last_status order_status
-);`,
+);
+CREATE INDEX customers_last_status_idx ON customers (last_status);`,
 		"notes.sql":        `CREATE TABLE notes (id bigint PRIMARY KEY, body text);`,
 		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
 		"orders.sql": ordersTableFile + `
@@ -661,7 +669,170 @@ CREATE POLICY orders_read ON orders FOR SELECT USING (true);`,
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refused)
 	assert.Equal(t, "`customers` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.\n"+
-		"`orders` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.", err.Error())
+		"`orders` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.\n"+
+		"`accounts` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.", err.Error())
+}
+
+// A change creates an enum type, a new table that uses it, and a column of it
+// on an existing table. The plan shows one change that creates the type, then
+// the table, then adds the column, and the apply runs all three in one
+// transaction.
+func TestEngineApplyAddsAColumnOfANewTypeToAnExistingTableWithTheTypesCreate(t *testing.T) {
+	const database = "apply_enum_new_type_live_column_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.customers (id bigint PRIMARY KEY);
+		INSERT INTO public.customers (id) VALUES (1)`)
+	require.NoError(t, err)
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+		"orders.sql":       ordersTableFile,
+	}}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	change := plan.Changes[0].TableChanges[0]
+	assert.Equal(t, "orders", change.Table)
+	assert.Equal(t, ddl.StatementCreateTable, change.Operation)
+	assert.Empty(t, change.ExecutionMode)
+	assert.Equal(t, []string{
+		"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
+		"CREATE TABLE public.orders (id bigint PRIMARY KEY, status order_status NOT NULL)",
+		"ALTER TABLE public.customers ADD COLUMN last_status order_status",
+	}, splitStatements(t, change.DDL))
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	assert.Equal(t, []string{"new", "shipped"}, liveLabels(t, db))
+	_, err = db.ExecContext(t.Context(), `UPDATE public.customers SET last_status = 'shipped' WHERE id = 1`)
+	require.NoError(t, err, "the existing table takes the type's labels")
+	_, err = db.ExecContext(t.Context(), `INSERT INTO public.orders (id, status) VALUES (1, 'new')`)
+	require.NoError(t, err, "the new table takes the type's labels")
+}
+
+// A change creates an enum type and adds a column of it to an existing table,
+// and between the plan and the apply someone adds a column of that name by
+// hand. The column add fails inside the set's transaction, so the type's
+// create rolls back with it and the database is left as the plan found it.
+func TestEngineApplyLeavesNoTypeWhenTheExistingTableRefusesItsColumn(t *testing.T) {
+	const database = "apply_enum_new_type_live_column_fails_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.customers (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+	}}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	change := plan.Changes[0].TableChanges[0]
+	assert.Equal(t, "customers", change.Table)
+	assert.Equal(t, ddl.StatementAlterTable, change.Operation)
+	assert.Equal(t, []string{
+		"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
+		"ALTER TABLE public.customers ADD COLUMN last_status order_status",
+	}, splitStatements(t, change.DDL))
+	_, err = db.ExecContext(t.Context(), `ALTER TABLE public.customers ADD COLUMN last_status text`)
+	require.NoError(t, err)
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateFailed, outcomes[0].State)
+	assert.Equal(t, "PostgreSQL schema change failed (SQLSTATE 42701); see server logs", outcomes[0].ErrorMessage)
+	var types int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_type WHERE typname = 'order_status'`).Scan(&types))
+	assert.Zero(t, types, "the type's create rolled back with the column add")
+}
+
+// A change creates an enum type and adds a column of it to an existing table
+// larger than the engine's table size limit. Adding a nullable column is a
+// catalog-only change, so neither the plan nor the apply refuses the table
+// for its size, and the apply runs the type and the column together.
+func TestEngineApplyAddsAColumnOfANewTypeToATableOverTheSizeLimit(t *testing.T) {
+	const database = "apply_enum_new_type_large_table_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.customers (id bigint PRIMARY KEY);
+		INSERT INTO public.customers (id) SELECT generate_series(1, 1000)`)
+	require.NoError(t, err)
+	eng := NewWithTableSizeLimit(1)
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+	}}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	assert.Empty(t, plan.Changes[0].TableChanges[0].ExecutionMode, "a catalog-only column passes the size gate")
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	assert.Equal(t, []string{"new", "shipped"}, liveLabels(t, db))
+}
+
+// A change creates an enum type and adds two columns to an existing table: one
+// of the new type and a plain one. The differ writes one ALTER TABLE per
+// column, and the table's changes are judged together, so both columns join
+// the type's set and the apply adds them in one transaction.
+func TestEngineApplyAddsAPlainColumnBesideAColumnOfANewType(t *testing.T) {
+	const database = "apply_enum_new_type_mixed_columns_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.customers (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status,
+    note text
+);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+	}}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	change := plan.Changes[0].TableChanges[0]
+	assert.Equal(t, ddl.StatementAlterTable, change.Operation)
+	assert.Empty(t, change.ExecutionMode)
+	statements := splitStatements(t, change.DDL)
+	require.Len(t, statements, 3)
+	assert.Equal(t, "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')", statements[0])
+	assert.ElementsMatch(t, []string{
+		"ALTER TABLE public.customers ADD COLUMN last_status order_status",
+		"ALTER TABLE public.customers ADD COLUMN note text",
+	}, statements[1:])
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	_, err = db.ExecContext(t.Context(), `UPDATE public.customers SET last_status = 'new', note = 'first'`)
+	require.NoError(t, err, "both columns exist")
+}
+
+// splitStatements splits a planned change's DDL into its statements.
+func splitStatements(t *testing.T, script string) []string {
+	t.Helper()
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+	statements, err := parser.Split(script)
+	require.NoError(t, err)
+	return statements
 }
 
 // The type on its own plans and applies, and the table that uses it then
@@ -731,4 +902,102 @@ func TestEnginePlanRefusesAnEnumTypeThatShadowsAPublicType(t *testing.T) {
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, err, &refused)
 	assert.Equal(t, "`order_status` already names a type in schema `public`, which this namespace's files also resolve names against. Creating `app.order_status` would change which type `order_status` means in a table file. Rename the new type.", err.Error())
+}
+
+// A change creates an enum type and adds a column of it to two existing
+// tables, and another session holds a lock on the table altered last. The
+// lock is one a maintenance command takes, which the set does not wait out
+// before its transaction the way it waits out long-lived reads and writes. The
+// first table's exclusive lock is held while the second alter waits, since
+// the set runs in one transaction. When the wait runs out, the transaction
+// rolls back: the first table has no new column and the type does not exist,
+// and the step fails as lock contention the drive retries. Once the lock is
+// released, applying again completes.
+func TestEngineApplyRollsBackTheFirstAlterWhenALaterTablesLockWaitRunsOut(t *testing.T) {
+	const database = "apply_enum_new_type_second_table_locked_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.accounts (id bigint PRIMARY KEY);
+		CREATE TABLE public.customers (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+		"accounts.sql": `CREATE TABLE accounts (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status
+);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+	}}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	statements := splitStatements(t, plan.Changes[0].TableChanges[0].DDL)
+	require.Len(t, statements, 3)
+	assert.Equal(t, "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')", statements[0])
+	first, second := alteredTable(t, statements[1]), alteredTable(t, statements[2])
+	require.ElementsMatch(t, []string{"accounts", "customers"}, []string{first, second})
+
+	holder, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(holder)
+	tx, err := holder.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	released := false
+	defer func() {
+		if !released {
+			_ = tx.Rollback()
+		}
+	}()
+	_, err = tx.ExecContext(t.Context(), "LOCK TABLE public."+second+" IN SHARE UPDATE EXCLUSIVE MODE")
+	require.NoError(t, err)
+
+	done := make(chan []*engine.ProgressResult, 1)
+	go func() { done <- applyPlannedSteps(t, eng, dsn, plan) }()
+	require.Eventually(t, func() bool {
+		var held bool
+		err := db.QueryRowContext(t.Context(), `
+			SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+			WHERE c.relname = $1 AND l.mode = 'AccessExclusiveLock' AND l.granted)`, first).Scan(&held)
+		return err == nil && held
+	}, 30*time.Second, 20*time.Millisecond, "the first table's lock is held while the second alter waits")
+
+	var outcomes []*engine.ProgressResult
+	select {
+	case outcomes = <-done:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the apply did not end after its lock waits ran out")
+	}
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateFailed, outcomes[0].State)
+	assert.True(t, outcomes[0].Retryable, "lock contention is retried: %s", outcomes[0].ErrorMessage)
+	var types, columns int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_type WHERE typname = 'order_status'`).Scan(&types))
+	assert.Zero(t, types, "the type's create rolled back with the alters")
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'last_status'`).Scan(&columns))
+	assert.Zero(t, columns, "the first table's column add rolled back with the second's lock wait")
+
+	require.NoError(t, tx.Rollback())
+	released = true
+	outcomes = applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'last_status'`).Scan(&columns))
+	assert.Equal(t, 2, columns)
+}
+
+// alteredTable returns the unqualified table an ALTER TABLE statement on the
+// public schema names.
+func alteredTable(t *testing.T, statement string) string {
+	t.Helper()
+	rest, ok := strings.CutPrefix(statement, "ALTER TABLE public.")
+	require.True(t, ok, "an ALTER TABLE on the public schema: %s", statement)
+	table, _, ok := strings.Cut(rest, " ")
+	require.True(t, ok, statement)
+	return table
 }

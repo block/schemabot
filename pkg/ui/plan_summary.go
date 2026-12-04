@@ -43,14 +43,18 @@ type planTableKey struct {
 }
 
 // AddNewObjects counts each enum type and each table a set of new objects
-// creates in one transaction. A new table's indexes are part of its create, so
-// they are not counted on their own.
-func (c *PlanCounts) AddNewObjects(namespace string, types, tables []string) {
+// creates in one transaction, and each existing table it adds columns to. A
+// new table's indexes are part of its create, so they are not counted on their
+// own.
+func (c *PlanCounts) AddNewObjects(namespace string, types, tables, alters []string) {
 	for _, name := range types {
 		c.AddTable(namespace, "create_type", name)
 	}
 	for _, name := range tables {
 		c.AddTable(namespace, "create", name)
+	}
+	for _, name := range alters {
+		c.AddTable(namespace, "alter", name)
 	}
 }
 

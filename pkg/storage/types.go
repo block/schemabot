@@ -1535,15 +1535,17 @@ func (p *Plan) FlatDDLChanges() []TableChange {
 // of the plan runs them. A rollback of that apply leaves every one in place:
 // the originals a plan captures describe only the namespace's tables, so the
 // rollback restores tables, and PostgreSQL cannot drop an enum label at all.
-// A type created together with the new tables that use it travels inside that
-// change's DDL, so each such type is returned as a change of its own.
+// A type created together with the tables that use it travels inside that
+// change's DDL, so each such type is returned as a change of its own. A set
+// that creates no table is stored as an alter of the first existing table it
+// adds a column to, so an alter is read for types the same way.
 func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 	var kept []TableChange
 	for _, tc := range p.FlatDDLChanges() {
 		switch ddl.OpToStatementType(tc.Operation) {
 		case ddl.StatementCreateType, ddl.StatementAlterType:
 			kept = append(kept, tc)
-		case ddl.StatementCreateTable:
+		case ddl.StatementCreateTable, ddl.StatementAlterTable:
 			types, err := p.typesCreatedWith(tc)
 			if err != nil {
 				return nil, err
@@ -1555,8 +1557,8 @@ func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 }
 
 // typesCreatedWith returns a create type change for each enum type a set of
-// new objects creates along with tc's table. A change that is not such a set
-// creates no type.
+// new objects creates along with tc's table, whether the set creates the table
+// or adds columns to it. A change that is not such a set creates no type.
 func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
 	set, isSet, err := ReadNewObjectSet(p.DatabaseType, tc.DDL)
 	if err != nil {
@@ -1564,7 +1566,7 @@ func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
 	}
 	if !isSet {
 		// A create that starts with its table, alone or with its indexes,
-		// creates no type.
+		// creates no type, and neither does a plain alter.
 		return nil, nil
 	}
 	types := make([]TableChange, 0, len(set.Types))

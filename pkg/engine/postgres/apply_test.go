@@ -1298,9 +1298,6 @@ func TestPartitionedKeyAndDetachOutcomesNameTheirRemedies(t *testing.T) {
 		{code: executor.CodePartitionedKeyParentConflict, reason: "partitioned-key-parent-conflict",
 			cause:  `partitioned table "users" already has the key's name in use, or a primary key`,
 			remedy: "rename the key in the schema file, or free the name, then re-plan against the current schema"},
-		{code: executor.CodePartitionedKeySubPartitioned, reason: "unsupported-statement-shape",
-			cause:  `a partition of "users" is itself partitioned, which the key build does not run`,
-			remedy: "add the key to that partition by hand, then re-plan against the current schema"},
 	}
 	for _, tt := range tests {
 		t.Run(string(tt.code), func(t *testing.T) {

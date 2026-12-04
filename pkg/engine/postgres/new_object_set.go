@@ -16,12 +16,17 @@ import (
 )
 
 // newObjectSetMember is a new table that uses an enum type the same plan
-// creates, or shares a foreign key with another new table. It is created in
-// one transaction with the types it uses and the new tables its foreign keys
+// creates or shares a foreign key with another new table, or an existing
+// table that adds columns of a type the same plan creates. It runs in one
+// transaction with the types it uses and the new tables its foreign keys
 // connect it to, so a failure part-way leaves none of them behind.
 type newObjectSetMember struct {
-	table  string
+	table string
+	// change is a new table's create. An existing table has none.
 	change engine.TableChange
+	// alters are an existing table's changes, each adding columns. A new
+	// table has none.
+	alters []engine.TableChange
 	types  []string
 	// references are the other new tables the member's foreign keys
 	// reference.
@@ -51,6 +56,33 @@ func newObjectSetMemberFor(table string, changes []engine.TableChange, types, re
 	return newObjectSetMember{table: table, change: change, types: types, references: references}, nil
 }
 
+// newObjectSetAlterMemberFor admits an existing table's planned changes as a
+// member of a set of new objects. Every change must be an ALTER TABLE the
+// engine runs as is; pg-sprite decides, once the set is assembled, whether
+// each adds only columns it can run with the types' creates.
+func newObjectSetAlterMemberFor(table string, changes []engine.TableChange, types []string) (newObjectSetMember, error) {
+	if len(changes) == 0 {
+		return newObjectSetMember{}, fmt.Errorf("existing table %q plans no change", table)
+	}
+	for _, change := range changes {
+		switch {
+		case change.Operation != ddl.StatementAlterTable:
+			return newObjectSetMember{}, fmt.Errorf("existing table %q plans %s, not an ALTER TABLE", table, change.Operation)
+		case change.ExecutionMode != "":
+			return newObjectSetMember{}, fmt.Errorf("existing table %q plans an ALTER TABLE with execution mode %q", table, change.ExecutionMode)
+		case change.IsUnsafe:
+			return newObjectSetMember{}, fmt.Errorf("existing table %q plans an unsafe ALTER TABLE", table)
+		}
+	}
+	return newObjectSetMember{table: table, alters: changes, types: types}, nil
+}
+
+// altersLiveTable reports whether the member changes an existing table rather
+// than creating one.
+func (m newObjectSetMember) altersLiveTable() bool {
+	return len(m.alters) > 0
+}
+
 // newObjectSet is one set of new objects: the enum types and the new tables,
 // connected through the types they share and the foreign keys among them.
 type newObjectSet struct {
@@ -65,8 +97,9 @@ type newObjectSet struct {
 // foreign key connects, are one set.
 // It returns the enum type changes no member uses, unchanged and in order,
 // and the sets in the order their first table was planned. A member whose
-// type does not plan as a create the engine runs is refused, naming the type
-// to apply first.
+// type does not plan as a create the engine runs, or an existing table whose
+// change pg-sprite would not run with the types' creates, is refused, naming
+// the type to apply first.
 func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []engine.TableChange, members []newObjectSetMember) ([]engine.TableChange, []engine.TableChange, []error, error) {
 	if len(members) == 0 {
 		return enumChanges, nil, nil, nil
@@ -86,6 +119,14 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 				"namespace", namespace, "table", member.table, "enum_types", blocked)
 			refusals = append(refusals, &newEnumTypeUseError{table: member.table, types: blocked})
 			continue
+		}
+		if member.altersLiveTable() {
+			if err := admitNewObjectSetAlters(namespace, member, creates); err != nil {
+				slog.Info("PostgreSQL plan refuses an existing table whose change pg-sprite would not run with the creates of the enum types it uses",
+					"namespace", namespace, "table", member.table, "enum_types", member.types, "reason", err)
+				refusals = append(refusals, &newEnumTypeUseError{table: member.table, types: member.types})
+				continue
+			}
 		}
 		joined := &newObjectSet{types: map[string]bool{}, first: i}
 		kept := sets[:0]
@@ -149,9 +190,11 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 }
 
 // newObjectSetChange renders one set as a single change: its enum types in
-// the order the plan created them, then each table with its indexes in the
-// order pg-sprite runs the tables. The change is named after its first table.
-// A set pg-sprite would refuse comes back as a refusal instead.
+// the order the plan created them, then each new table with its indexes in
+// the order pg-sprite runs the tables, then each existing table's added
+// columns in the order the tables were planned. The change is named after its
+// first new table, or its first existing table when it creates none. A set
+// pg-sprite would refuse comes back as a refusal instead.
 func newObjectSetChange(namespace string, parser ddl.StatementParser, enumChanges []engine.TableChange, set *newObjectSet) (engine.TableChange, *newObjectSetRefusal, error) {
 	var typeStatements, notes []string
 	for _, change := range enumChanges {
@@ -160,44 +203,112 @@ func newObjectSetChange(namespace string, parser ddl.StatementParser, enumChange
 			notes = append(notes, change.Notes...)
 		}
 	}
-	order, refusal, err := newObjectSetRunOrder(namespace, parser, typeStatements, set.members)
+	var creates, alters []newObjectSetMember
+	for _, member := range set.members {
+		if member.altersLiveTable() {
+			alters = append(alters, member)
+			continue
+		}
+		creates = append(creates, member)
+	}
+	var alterStatements []string
+	for _, member := range alters {
+		for _, change := range member.alters {
+			alterStatements = append(alterStatements, strings.TrimSuffix(strings.TrimSpace(change.DDL), ";"))
+		}
+	}
+	order, refusal, err := newObjectSetRunOrder(namespace, parser, typeStatements, creates, alterStatements)
 	if err != nil || refusal != nil {
 		return engine.TableChange{}, refusal, err
 	}
-	slices.SortStableFunc(set.members, func(a, b newObjectSetMember) int {
+	slices.SortStableFunc(creates, func(a, b newObjectSetMember) int {
 		return slices.Index(order, a.table) - slices.Index(order, b.table)
 	})
 	statements := slices.Clone(typeStatements)
 	tables := make([]string, 0, len(set.members))
-	for _, member := range set.members {
+	for _, member := range creates {
 		statements = append(statements, strings.TrimSuffix(strings.TrimSpace(member.change.DDL), ";"))
 		notes = append(notes, member.change.Notes...)
+		tables = append(tables, member.table)
+	}
+	statements = append(statements, alterStatements...)
+	for _, member := range alters {
+		for _, change := range member.alters {
+			notes = append(notes, change.Notes...)
+		}
 		tables = append(tables, member.table)
 	}
 	script := strings.Join(statements, ";\n")
 	// The rendered set is parsed back the way every reader of the plan
 	// parses it, so a set the apply would refuse fails the plan instead.
 	if _, err := ddl.ParseNewObjectSet(parser, script); err != nil {
-		return engine.TableChange{}, nil, fmt.Errorf("render the new tables %v in namespace %q with the enum types they use as one change: %w", tables, namespace, err)
+		return engine.TableChange{}, nil, fmt.Errorf("render the tables %v in namespace %q with the enum types they use as one change: %w", tables, namespace, err)
 	}
-	first := set.members[0].change
+	first, operation := newObjectSetNamesake(creates, alters)
 	return engine.TableChange{
 		Table:     first.Table,
-		Operation: ddl.StatementCreateTable,
+		Operation: operation,
 		DDL:       script,
 		Notes:     notes,
 		Metadata:  maps.Clone(first.Metadata),
 	}, nil, nil
 }
 
-// newObjectSetRunOrder returns a set's tables in the order pg-sprite runs
+// newObjectSetNamesake returns the planned change a set is named after and
+// the operation it reports: its first new table's create, or, for a set that
+// creates no table, its first existing table's first alter.
+func newObjectSetNamesake(creates, alters []newObjectSetMember) (engine.TableChange, ddl.StatementType) {
+	if len(creates) > 0 {
+		return creates[0].change, ddl.StatementCreateTable
+	}
+	return alters[0].alters[0], ddl.StatementAlterTable
+}
+
+// admitNewObjectSetAlters asks pg-sprite whether an existing table's changes
+// can run with the creates of the enum types it uses, so a change it would
+// refuse at apply, such as a NOT NULL column with no default, is refused at
+// plan time instead, naming the types to apply first.
+func admitNewObjectSetAlters(namespace string, member newObjectSetMember, creates map[string]engine.TableChange) error {
+	types := make([]pgstatement.Statement, 0, len(member.types))
+	for _, name := range member.types {
+		st, err := pgstatement.ParseOne(strings.TrimSuffix(strings.TrimSpace(creates[name].DDL), ";"))
+		if err != nil {
+			return fmt.Errorf("parse planned create of enum type %q in namespace %q: %w", name, namespace, err)
+		}
+		types = append(types, st)
+	}
+	alters, err := parseNewObjectSetAlters(namespace, member)
+	if err != nil {
+		return err
+	}
+	if _, err := executor.PlanCreateSetWithAlters(namespace, types, nil, alters); err != nil {
+		return fmt.Errorf("add the columns of table %q with the enum types %v: %w", member.table, member.types, err)
+	}
+	return nil
+}
+
+// parseNewObjectSetAlters parses an existing table's planned changes.
+func parseNewObjectSetAlters(namespace string, member newObjectSetMember) ([]pgstatement.Statement, error) {
+	alters := make([]pgstatement.Statement, 0, len(member.alters))
+	for _, change := range member.alters {
+		st, err := pgstatement.ParseOne(strings.TrimSuffix(strings.TrimSpace(change.DDL), ";"))
+		if err != nil {
+			return nil, fmt.Errorf("parse planned change of table %q in namespace %q: %w", member.table, namespace, err)
+		}
+		alters = append(alters, st)
+	}
+	return alters, nil
+}
+
+// newObjectSetRunOrder returns a set's new tables in the order pg-sprite runs
 // them: each after the set's tables it references, and the tables that
 // reference a live table after the rest. The plan lists them in that order
-// because the apply runs only the reviewed sequence. A set pg-sprite refuses
-// from its statements alone, such as two tables that claim one index name,
-// comes back as a refusal, so the plan does not show a change whose apply
-// would fail.
-func newObjectSetRunOrder(namespace string, parser ddl.StatementParser, typeStatements []string, members []newObjectSetMember) ([]string, *newObjectSetRefusal, error) {
+// because the apply runs only the reviewed sequence. The changes to existing
+// tables run after every new table, in the order given. A set pg-sprite
+// refuses from its statements alone, such as two tables that claim one index
+// name, comes back as a refusal, so the plan does not show a change whose
+// apply would fail.
+func newObjectSetRunOrder(namespace string, parser ddl.StatementParser, typeStatements []string, members []newObjectSetMember, alterStatements []string) ([]string, *newObjectSetRefusal, error) {
 	types := make([]pgstatement.Statement, 0, len(typeStatements))
 	for _, sql := range typeStatements {
 		st, err := pgstatement.ParseOne(sql)
@@ -220,7 +331,15 @@ func newObjectSetRunOrder(namespace string, parser ddl.StatementParser, typeStat
 		tables = append(tables, desired)
 		names = append(names, member.table)
 	}
-	planned, err := executor.PlanCreateSet(namespace, types, tables)
+	alters := make([]pgstatement.Statement, 0, len(alterStatements))
+	for _, sql := range alterStatements {
+		st, err := pgstatement.ParseOne(sql)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse planned change of an existing table in namespace %q: %w", namespace, err)
+		}
+		alters = append(alters, st)
+	}
+	planned, err := executor.PlanCreateSetWithAlters(namespace, types, tables, alters)
 	if err != nil {
 		return nil, &newObjectSetRefusal{tables: names, withTypes: len(types) > 0, err: err}, nil
 	}

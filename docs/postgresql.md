@@ -214,7 +214,7 @@ If your tables belong to a dedicated owner role, read
 | Changing an index's definition | Replaced in three steps: the new definition is built concurrently as `<name>_new`, the old index is dropped, and the new one takes its name. The old index keeps serving until the new one is valid. The drop needs `--allow-unsafe`. See [Changing an index](#changing-an-index) |
 | Changing a constraint's definition | Replaced so the old rule keeps enforcing until the new one is in place. A primary key or unique constraint builds its new index concurrently, then swaps it in. A `CHECK` or foreign key is swapped to the new rule `NOT VALID`, then validated. The swap needs `--allow-unsafe`. See [Changing a constraint](#changing-a-constraint) |
 | A new table, with its indexes | Runs together: the table, then its indexes, built without `CONCURRENTLY` because nothing reads the table yet. See [Greenfield tables](#greenfield-tables) |
-| A new enum type, or a new label on an existing one | A new type runs as one `CREATE TYPE ... AS ENUM`. Each new label runs as `ALTER TYPE ... ADD VALUE`, one per step. Both run before the table changes. A new type and the new tables that use it run as one transaction; an existing table that starts using a new type is refused until the type is applied. A label the file leaves out stays on the type, and the plan warns. See [Enum types](#enum-types) |
+| A new enum type, or a new label on an existing one | A new type runs as one `CREATE TYPE ... AS ENUM`. Each new label runs as `ALTER TYPE ... ADD VALUE`, one per step. Both run before the table changes. A new type, the new tables that use it, and an existing table that only adds columns of it run as one transaction, with the existing table's `ALTER TABLE` last. An existing table that does anything else with a new type is refused until the type is applied. A label the file leaves out stays on the type, and the plan warns. See [Enum types](#enum-types) |
 | Row-level security policies on an existing table | Run in one transaction, after you explicitly approve them, because they change who can read rows. See [Row-level security](#row-level-security) |
 | A new table with row-level security | Runs in one transaction: the table, its RLS setting, and its policies, so the table never exists without them. It holds no rows, so it needs no approval. See [Row-level security](#row-level-security) |
 | Adding a foreign key | Runs in two steps: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT`, which checks existing rows while writes continue. See [Foreign keys](#foreign-keys) |
@@ -838,10 +838,25 @@ plan creates a type and new tables in the same schema use it, the type and
 those tables are one change: the type first, then each table with its
 indexes, in one transaction. Either all of them exist afterwards or none do.
 Tables that share a type, directly or through another type, land in the same
-change, and so do the new tables their foreign keys connect them to. Some tables that use the new type cannot join it, and the plan refuses
+change, and so do the new tables their foreign keys connect them to.
+
+An existing table that only adds columns of the new type joins the same
+change. Its `ALTER TABLE ... ADD COLUMN` runs last in the transaction, after
+every create. Each alter takes its table's exclusive lock, and PostgreSQL
+holds that lock until the transaction commits or rolls back, including while
+a later alter waits for another table's lock. Each wait for a lock is bounded
+by the step's lock timeout, so a change that adds columns to several tables
+holds the first table's lock for at most that bound per table after it. If
+an alter fails or its lock wait runs out, the whole transaction rolls back:
+the type, the new tables, and every column added before it. A lock wait that
+runs out is retried.
+
+Some tables that use the new type cannot join it, and the plan refuses
 each one and names the type to apply first:
 
-- a table that already exists;
+- an existing table whose change does more than add columns, such as an
+  index or a retyped column, or adds one that is not a metadata-only change,
+  such as `NOT NULL` without a default;
 - a new table with row-level security;
 - a new table whose create the plan blocks or flags as unsafe.
 

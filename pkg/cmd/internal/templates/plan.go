@@ -481,9 +481,9 @@ func ddlSummaryParts(changes []DDLChange) []string {
 		// ChangeType arrives either bare ("ALTER") or with the proto enum
 		// prefix ("CHANGE_TYPE_ALTER"); both name the same operation.
 		op := strings.ToLower(strings.TrimPrefix(strings.ToUpper(c.ChangeType), "CHANGE_TYPE_"))
-		if op == ddl.StatementTypeToOp(ddl.StatementCreateTable) {
+		if newObjectSetOperation(op) {
 			if set, ok := newObjectSetIn(c); ok {
-				counts.AddNewObjects(c.Namespace, set.Types, set.Tables)
+				counts.AddNewObjects(c.Namespace, set.Types, set.Tables, set.Alters)
 				continue
 			}
 		}
@@ -492,11 +492,18 @@ func ddlSummaryParts(changes []DDLChange) []string {
 	return ui.PlanSummaryParts(counts, len(changes), false)
 }
 
-// newObjectSetIn reports whether a create change is a PostgreSQL set of new
-// objects: new enum types and tables created together in one transaction,
-// stored under the first table. Only the PostgreSQL planner emits one, and no
-// MySQL or Vitess create parses as one, so every other create is counted as
-// the single table it names.
+// newObjectSetOperation reports whether a change of op can be a PostgreSQL set
+// of new objects: one stored under its first new table reports a create, and
+// one that creates no table, stored under its first altered table, an alter.
+func newObjectSetOperation(op string) bool {
+	return op == ddl.StatementTypeToOp(ddl.StatementCreateTable) || op == ddl.StatementTypeToOp(ddl.StatementAlterTable)
+}
+
+// newObjectSetIn reports whether a change is a PostgreSQL set of new objects:
+// new enum types and tables created together in one transaction, with any
+// columns of those types added to existing tables. Only the PostgreSQL planner
+// emits one, and no MySQL or Vitess change parses as one, so every other
+// change is counted as the single table it names.
 func newObjectSetIn(c DDLChange) (ddl.NewObjectSet, bool) {
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {

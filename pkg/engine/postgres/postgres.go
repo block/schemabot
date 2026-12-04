@@ -639,13 +639,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					continue
 				}
 				if err != nil {
-					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, newTables.tables)
+					planned, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, newTables.tables)
 					if usedErr != nil {
 						return nil, usedErr
-					}
-					if refusal != nil {
-						typeRefusals = append(typeRefusals, refusal)
-						continue
 					}
 					if planned == nil {
 						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
@@ -700,6 +696,17 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			result.LintViolations = append(result.LintViolations, partitionWarnings...)
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
+			}
+			if len(usedTypes) > 0 && !isGreenfieldTable(report) {
+				member, err := newObjectSetAlterMemberFor(table, changes, usedTypes)
+				if err != nil {
+					slog.Info("PostgreSQL plan refuses an existing table that uses an enum type the same plan creates, because its change does more than add columns; planning the other files to list every such table",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", table, "enum_types", usedTypes, "reason", err)
+					typeRefusals = append(typeRefusals, &newEnumTypeUseError{table: table, types: usedTypes})
+					continue
+				}
+				setMembers = append(setMembers, member)
+				continue
 			}
 			if len(usedTypes) > 0 {
 				member, err := newObjectSetMemberFor(table, changes, usedTypes, newTables.references[table])
@@ -2005,6 +2012,11 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			mode:   engine.ExecutionModeBlocked,
 			reason: onlineAttachReason(table),
 		}, false
+	case planner.ExecutionOnlineCreatePartition:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: onlineCreatePartitionReason(table),
+		}, false
 	case planner.ExecutionUnfinishedPartitionedIndexDrop:
 		return stepVerdict{
 			mode:   engine.ExecutionModeBlocked,
@@ -2057,6 +2069,14 @@ func partitionedKeyBuildReason(table string) string {
 // new table and build its indexes while reads and writes on it wait.
 func onlineAttachReason(table string) string {
 	return fmt.Sprintf("statement for table %s attaches a partition, which SchemaBot cannot yet do without blocking reads and writes on the new partition while PostgreSQL scans it and builds its indexes; attach the partition outside SchemaBot, then re-plan", quoteName(table))
+}
+
+// onlineCreatePartitionReason is the sentence for creating a partition of a
+// live partitioned table. Run as written, the CREATE TABLE ... PARTITION OF
+// blocks reads and writes on the parent; only pg-sprite's online create,
+// which SchemaBot does not run, creates the table on its own and attaches it.
+func onlineCreatePartitionReason(table string) string {
+	return fmt.Sprintf("statement for table %s creates a partition of a live table, which SchemaBot cannot yet do without blocking reads and writes on the parent table; create the partition outside SchemaBot, then re-plan", quoteName(table))
 }
 
 // unfinishedPartitionedIndexDropReason is the sentence for dropping the
