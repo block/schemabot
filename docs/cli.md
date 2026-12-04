@@ -946,10 +946,13 @@ was still pending to end its other parts. A new apply is refused until then. Whe
 the cancel, for example a PostgreSQL step that commits or fails on its own, it
 prints `Cancel did not take effect` with the engine's reason: the change keeps
 running and finishes on its own, and the command exits 1. When the apply's
-progress already says the running step cannot be cancelled and no step is
-queued behind it, `cancel` prints that before asking for confirmation and sends
-nothing; `-y` still sends it. With a step still queued, it asks as usual: the
-cancel waits for the running step and ends the change before the next one starts. It also exits 1 when
+progress already says the running step cannot be cancelled and no table is
+pending behind it, `cancel` prints `Cancel not sent` with the engine's reason
+before asking for confirmation, and sends nothing. That reads the progress the
+drive last saved, so the output also names `cancel -y`, which sends the cancel
+anyway for the engine to decide. With a table still pending, it asks as usual:
+the cancel waits for the running table and ends the change before the next one
+starts. It also exits 1 when
 the confirmation is not answered `yes`, since nothing is cancelled. When another part of a rollout had already
 failed, the cancel ends the parts still running and the apply ends `failed`; it
 prints `Cancel took effect` and the `progress` command that shows what failed.

@@ -1074,6 +1074,37 @@ func WriteCancelDeclined(data CancelDeclinedData) {
 	fmt.Print(FormatNextCommand("To watch it finish", ControlCommand("progress", data.ApplyID, data.Environment)))
 }
 
+// CancelNotSentData contains data for rendering a cancel the CLI did not send
+// because the apply's last progress update says the running step would
+// decline it.
+type CancelNotSentData struct {
+	Database    string
+	Environment string
+	ApplyID     string
+	// Reason is the engine's reason it declines a cancel of the running step.
+	Reason string
+}
+
+// WriteCancelNotSent writes the output of a cancel the CLI refused before
+// asking for confirmation. Nothing was sent or recorded on the apply. The
+// refusal reads the progress the drive last saved, so the step may have moved
+// on since; the output names the command that sends the cancel anyway.
+func WriteCancelNotSent(data CancelNotSentData) {
+	fmt.Printf("%s%s%s Cancel not sent%s\n", ANSIBold, ANSIYellow, glyph.Refused, ANSIReset)
+	fmt.Println()
+	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Environment: %s\n", data.Environment)
+	fmt.Println()
+	if data.Reason != "" {
+		fmt.Println(data.Reason)
+	}
+	fmt.Println("Nothing was sent. The schema change keeps running and finishes on its own.")
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To send the cancel anyway, if the step has moved on since the last progress update", ControlCommand("cancel", data.ApplyID, data.Environment)+" -y"))
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To watch it finish", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
 // CancelOvertakenData contains data for rendering a cancel the schema change
 // finished before acting on.
 type CancelOvertakenData struct {

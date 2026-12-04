@@ -1153,17 +1153,15 @@ once the holder releases its lock or the wait ends:
 While a PostgreSQL step runs that a cancel cannot interrupt, `metadata` carries
 `cancel_decline`: the reason the engine gives when it declines a cancel of that
 step. A statement other than an index build commits or fails on its own, and a
-constraint validation ends within its bound. A step that holds no lock yet, and
-an index build, can be cancelled, so the key is absent while either runs. The
-key describes the running step only: with a step still queued, a cancel waits
-for the running one and ends the change before the next starts. The CLI refuses
-a cancel before asking for confirmation only when the key is set and no table
-reports a step that has not started:
+constraint validation ends within its bound. The key is absent while an index
+build runs, and while a single-transaction step waits on a lock holder, since a
+cancel ends either one. It describes the running table only: with another
+table still pending, a cancel waits for the running table and ends the change
+before the next table starts. The CLI refuses a cancel before asking for
+confirmation only when the key is set and no table is pending:
 
 ```json
 "metadata": {
-  "step": "2",
-  "steps_total": "3",
   "cancel_decline": "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
 }
 ```

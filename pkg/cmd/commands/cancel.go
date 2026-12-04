@@ -83,7 +83,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	// sent and gets the engine's answer when it arrives.
 	if !cmd.AutoApprove {
 		if reason := cancelDeclinedNow(result); reason != "" {
-			templates.WriteCancelDeclined(templates.CancelDeclinedData{
+			templates.WriteCancelNotSent(templates.CancelNotSentData{
 				Database:    cmd.Database,
 				Environment: cmd.Environment,
 				ApplyID:     cmd.ApplyID,
