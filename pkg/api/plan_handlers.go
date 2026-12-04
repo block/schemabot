@@ -2126,14 +2126,25 @@ func isRecordedLockGone(err error) bool {
 // was created.
 type applyLockReleasedError struct {
 	Database string
-	Err      error
+	// NamedLockID is the lock row the caller named, or 0 when it named none.
+	NamedLockID int64
+	Err         error
 }
 
 // Error names which of the two happened, since they need different next steps:
 // a released lock has to be taken again, and a lock taken again may now be
-// someone else's.
+// someone else's. A caller that named its lock row is the command that took
+// it, and taking it is that command's first step, so it is told to run the
+// command again and shown the row it named rather than how the lock was lost.
 func (e *applyLockReleasedError) Error() string {
-	if errors.Is(e.Err, storage.ErrLockReplaced) {
+	replaced := errors.Is(e.Err, storage.ErrLockReplaced)
+	if e.NamedLockID != 0 && replaced {
+		return fmt.Sprintf("this apply names lock row %d, but another lock is held on database %q now, so nothing was queued; run the command again to see who holds it", e.NamedLockID, e.Database)
+	}
+	if e.NamedLockID != 0 {
+		return fmt.Sprintf("this apply names lock row %d, but no lock is held on database %q now, so nothing was queued; run the command again", e.NamedLockID, e.Database)
+	}
+	if replaced {
 		return fmt.Sprintf("the lock on database %q was released and taken again while this apply was being queued, so nothing was queued; check who holds it with `schemabot locks`, then apply again", e.Database)
 	}
 	return fmt.Sprintf("the lock on database %q was released while this apply was being queued, so nothing was queued; take the lock again, then apply again", e.Database)
@@ -2152,11 +2163,11 @@ func refuseNamedLockNotHeld(database, databaseType string, namedLockID *int64, h
 		return nil
 	}
 	if held == nil {
-		return &applyLockReleasedError{Database: database, Err: fmt.Errorf(
+		return &applyLockReleasedError{Database: database, NamedLockID: *namedLockID, Err: fmt.Errorf(
 			"the apply names lock row %d for %s/%s, but no lock is held: %w", *namedLockID, database, databaseType, storage.ErrLockNotFound)}
 	}
 	if held.ID != *namedLockID {
-		return &applyLockReleasedError{Database: database, Err: fmt.Errorf(
+		return &applyLockReleasedError{Database: database, NamedLockID: *namedLockID, Err: fmt.Errorf(
 			"the apply names lock row %d for %s/%s, but lock row %d is held: %w", *namedLockID, database, databaseType, held.ID, storage.ErrLockReplaced)}
 	}
 	return nil
@@ -2798,7 +2809,11 @@ func (s *Service) createStoredApply(
 	storedApplyID, err := s.storage.Applies().CreateWithGroupedOperations(ctx, apply, groups)
 	if err != nil {
 		if isRecordedLockGone(err) {
-			return nil, 0, &applyLockReleasedError{Database: plan.Database, Err: err}
+			released := &applyLockReleasedError{Database: plan.Database, Err: err}
+			if req.LockID != nil {
+				released.NamedLockID = *req.LockID
+			}
+			return nil, 0, released
 		}
 		if isApplyCreationStorageRefusal(err) {
 			return nil, 0, fmt.Errorf("store apply and tasks: %w", err)

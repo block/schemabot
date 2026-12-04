@@ -648,8 +648,8 @@ A database lock can also block a new apply. Inspect the owner and ongoing
 work before releasing it. `apply` and `rollback` send the lock they hold with
 the schema change. If that lock was released, or released and taken again,
 before the server records the apply, the server refuses it and queues nothing,
-rather than running it with no lock; take the lock again and rerun the
-command. `apply` and `rollback` release a lock they took
+rather than running it with no lock; run the command again, and it takes the
+lock again. `apply` and `rollback` release a lock they took
 themselves when the schema change was never submitted: the server refused it,
 or you pressed Ctrl-C before it was sent. A server error or a lost connection
 leaves it unknown whether the apply started, so the lock stays held. A lock

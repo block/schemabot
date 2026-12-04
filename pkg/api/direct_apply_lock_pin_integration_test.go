@@ -240,11 +240,15 @@ func (l lockLostAfterReadLocks) Get(ctx context.Context, database, dbType string
 // An operator runs `schemabot apply` under the lock they took, and the lock is
 // released, or released and taken again, after the server read it and before
 // it created the apply. The apply is refused and nothing is stored, so no
-// apply runs under a lock row that no longer exists.
+// apply runs under a lock row that no longer exists. A caller that named its
+// lock row, as `schemabot apply` does, is told to run the command again, the
+// same as when the lock was gone before the server read it.
 func TestHandleApply_DirectApplyRefusedWhenLockReleasedBeforeCreate(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		reacquire bool
+		namesLock bool
+		// wantError takes the named lock row's ID when namesLock is set.
 		wantError string
 	}{
 		{
@@ -257,6 +261,17 @@ func TestHandleApply_DirectApplyRefusedWhenLockReleasedBeforeCreate(t *testing.T
 			reacquire: true,
 			wantError: "apply rejected: the lock on database \"testapp\" was released and taken again while this apply was being queued, so nothing was queued; check who holds it with `schemabot locks`, then apply again",
 		},
+		{
+			name:      "named lock released",
+			namesLock: true,
+			wantError: `apply rejected: this apply names lock row %d, but no lock is held on database "testapp" now, so nothing was queued; run the command again`,
+		},
+		{
+			name:      "named lock released and acquired again",
+			reacquire: true,
+			namesLock: true,
+			wantError: `apply rejected: this apply names lock row %d, but another lock is held on database "testapp" now, so nothing was queued; run the command again to see who holds it`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -264,11 +279,18 @@ func TestHandleApply_DirectApplyRefusedWhenLockReleasedBeforeCreate(t *testing.T
 			svc := f.newService(t, &lockLostAfterReadStorage{Storage: f.st, reacquire: tc.reacquire})
 			t.Cleanup(func() { utils.CloseAndLog(svc) })
 
-			rec := postDirectApply(ctx, svc)
+			var rec *httptest.ResponseRecorder
+			want := tc.wantError
+			if tc.namesLock {
+				rec = postDirectApplyNamingLock(ctx, svc, f.lock.ID)
+				want = fmt.Sprintf(tc.wantError, f.lock.ID)
+			} else {
+				rec = postDirectApply(ctx, svc)
+			}
 			require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 			var resp apitypes.ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-			assert.Equal(t, tc.wantError, resp.Error)
+			assert.Equal(t, want, resp.Error)
 			assert.Equal(t, apitypes.ErrCodeLockChanged, resp.ErrorCode)
 
 			var applies int
@@ -296,17 +318,18 @@ func TestHandleApply_DirectApplyRefusedWhenNamedLockReleasedBeforeRead(t *testin
 	for _, tc := range []struct {
 		name      string
 		reacquire bool
+		// wantError takes the named lock row's ID.
 		wantError string
 	}{
 		{
 			name:      "released",
 			reacquire: false,
-			wantError: `apply rejected: the lock on database "testapp" was released while this apply was being queued, so nothing was queued; take the lock again, then apply again`,
+			wantError: `apply rejected: this apply names lock row %d, but no lock is held on database "testapp" now, so nothing was queued; run the command again`,
 		},
 		{
 			name:      "released and acquired again",
 			reacquire: true,
-			wantError: "apply rejected: the lock on database \"testapp\" was released and taken again while this apply was being queued, so nothing was queued; check who holds it with `schemabot locks`, then apply again",
+			wantError: `apply rejected: this apply names lock row %d, but another lock is held on database "testapp" now, so nothing was queued; run the command again to see who holds it`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -328,7 +351,7 @@ func TestHandleApply_DirectApplyRefusedWhenNamedLockReleasedBeforeRead(t *testin
 			require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 			var resp apitypes.ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-			assert.Equal(t, tc.wantError, resp.Error)
+			assert.Equal(t, fmt.Sprintf(tc.wantError, f.lock.ID), resp.Error)
 			assert.Equal(t, apitypes.ErrCodeLockChanged, resp.ErrorCode)
 
 			var applies int
