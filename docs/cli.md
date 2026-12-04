@@ -484,6 +484,11 @@ Planning does not apply DDL, but it stores a proposed change and requires
 write access. Leaving out `-e` plans for all environments registered for the
 database. Specify it when you want to review one target.
 
+Planning time grows with the number of tables, so a schema with thousands of
+tables can take minutes to plan. A plan, apply, or rollback plan may take up to
+10 minutes. One that takes longer stops, and the server answers that it ran out
+of time rather than failing with a bare timeout.
+
 ![CLI plan and progress through a completed schema change](../assets/cli-plan-apply.gif)
 
 ### Apply and verify

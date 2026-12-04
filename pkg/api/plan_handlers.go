@@ -747,8 +747,14 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	primaryPlan, resp, err := s.ExecutePlanProto(r.Context(), req)
+	ctx, cancel := s.extendOperatorWriteDeadline(w, r, s.planBudget)
+	defer cancel()
+	primaryPlan, resp, err := s.ExecutePlanProto(ctx, req)
 	if err != nil {
+		if planBudgetExceeded(ctx) {
+			s.writePlanBudgetExceeded(w, req, err)
+			return
+		}
 		if _, refused := errors.AsType[*PRSchemaAdmissionError](err); refused {
 			s.writeError(w, http.StatusConflict, err.Error())
 			return
@@ -808,8 +814,12 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	// A plan that cannot say what an apply of it refuses fails, rather than
 	// returning an empty refusal list that reads as nothing being refused. The
 	// error says which step failed.
-	rollout, err := s.planRollout(r.Context(), req, primaryPlan, resp)
+	rollout, err := s.planRollout(ctx, req, primaryPlan, resp)
 	if err != nil {
+		if planBudgetExceeded(ctx) {
+			s.writePlanBudgetExceeded(w, req, err)
+			return
+		}
 		if s.refusedSchema(w, req, err) {
 			return
 		}
@@ -1638,7 +1648,9 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req.viaHTTP = true
-	resp, applyID, err := s.ExecuteApply(r.Context(), req)
+	ctx, cancel := s.extendOperatorWriteDeadline(w, r, s.planBudget)
+	defer cancel()
+	resp, applyID, err := s.ExecuteApply(ctx, req)
 	if err != nil {
 		if _, refused := errors.AsType[*PRSchemaAdmissionError](err); refused {
 			s.writeError(w, http.StatusConflict, err.Error())
@@ -2041,6 +2053,30 @@ func callerAbandonedPull(requestCtx context.Context, err error) bool {
 func pullBudgetExceededMessage(database, environment string, budget time.Duration) string {
 	return fmt.Sprintf("pull schema for database %q in environment %q did not finish within %s. "+
 		"Pull fewer namespaces with --namespace, or retry in a moment.", database, environment, budget)
+}
+
+// planBudgetExceeded reports whether a plan failed because the plan budget on
+// ctx ran out, whatever error the planner returned on its way out: a remote
+// data plane reports the deadline as its own status rather than as
+// context.DeadlineExceeded.
+func planBudgetExceeded(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+// writePlanBudgetExceeded answers a plan that did not finish within the plan
+// budget with a 504 that says so, rather than a 500 that reads as a fault.
+func (s *Service) writePlanBudgetExceeded(w http.ResponseWriter, req PlanRequest, err error) {
+	s.logger.Error("plan did not finish within the plan budget",
+		"database", req.Database, "environment", req.Environment, "repository", req.Repository,
+		"budget", s.planBudget, "error", err)
+	s.writeError(w, http.StatusGatewayTimeout, planBudgetExceededMessage("plan", req.Database, req.Environment, s.planBudget))
+}
+
+// planBudgetExceededMessage is the 504 body of a plan that did not finish
+// within the plan budget.
+func planBudgetExceededMessage(operation, database, environment string, budget time.Duration) string {
+	return fmt.Sprintf("%s for database %q in environment %q did not finish within %s, the longest a plan may take. "+
+		"Retry it, and if it runs out again, contact your SchemaBot operators.", operation, database, environment, budget)
 }
 
 // pullUnavailableMessage is the 503 body of a pull whose remote deployment

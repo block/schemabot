@@ -204,6 +204,11 @@ type Service struct {
 	// apitypes.PullBudget; a test shortens it to watch the budget end a pull.
 	pullBudget time.Duration
 
+	// planBudget bounds one plan, apply, or rollback plan request. New sets it
+	// to apitypes.PlanRequestBudget; a test shortens it to watch the budget end
+	// a plan.
+	planBudget time.Duration
+
 	// checksInspectLimiter bounds GET /api/checks/inspect per caller. Nil when
 	// the endpoint's rate limiting is disabled; built and rebuilt alongside
 	// the pull limiters.
@@ -494,6 +499,7 @@ func New(st storage.Storage, config *ServerConfig, ternClients map[string]tern.C
 		clock:                clock.Real{},
 		operatorPollInterval: OperatorPollInterval,
 		pullBudget:           apitypes.PullBudget,
+		planBudget:           apitypes.PlanRequestBudget,
 		strandedReaperEvery:  StrandedReaperInterval,
 		retryableExpiryEvery: RetryableExpiryInterval,
 		remoteHealthInterval: RemoteDeploymentHealthCheckInterval,

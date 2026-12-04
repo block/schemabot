@@ -3827,9 +3827,17 @@ func (s *Service) handleRollbackPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.ExecuteRollbackPlanForApply(r.Context(), apply)
+	ctx, cancel := s.extendOperatorWriteDeadline(w, r, s.planBudget)
+	defer cancel()
+	resp, err := s.ExecuteRollbackPlanForApply(ctx, apply)
 	if err != nil {
 		metrics.RecordControlOperation(r.Context(), "rollback_plan", apply.Database, apply.Deployment, apply.Environment, "error")
+		if planBudgetExceeded(ctx) {
+			s.logger.Error("rollback plan did not finish within the plan budget",
+				append(apply.LogAttrs(), "budget", s.planBudget, "error", err)...)
+			s.writeError(w, http.StatusGatewayTimeout, planBudgetExceededMessage("rollback plan", apply.Database, apply.Environment, s.planBudget))
+			return
+		}
 		s.writeControlError(w, "rollback plan", apply, err)
 		return
 	}

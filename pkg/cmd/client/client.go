@@ -329,7 +329,7 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 		req.PullRequest = &prVal
 	}
 	var result apitypes.PlanResponse
-	if err := doPostIntoWithClient(ctx, httpClient, endpoint, "/api/plan", req, &result); err != nil {
+	if err := doPostIntoWithClient(ctx, planHTTPClient, endpoint, "/api/plan", req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -343,7 +343,7 @@ func CallRollbackPlanAPI(endpoint, applyID, environment string) (*apitypes.PlanR
 		"environment": environment,
 	}
 	var result apitypes.PlanResponse
-	if err := doPostInto(endpoint, "/api/rollback/plan", body, &result); err != nil {
+	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/rollback/plan", body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -387,7 +387,7 @@ func CallApplyAPIWithOverride(endpoint, planID, environment, caller, target stri
 		req.LockID = &lockID
 	}
 	var result apitypes.ApplyResponse
-	if err := doPostInto(endpoint, "/api/apply", req, &result); err != nil {
+	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/apply", req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil

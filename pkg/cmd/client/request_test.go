@@ -722,3 +722,12 @@ func TestNoTokenAllowedOverInsecureRemote(t *testing.T) {
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrInsecureTokenTransport)
 }
+
+// The client that sends plan, apply, and rollback plan waits longer than the
+// server's plan budget, so a large schema's plan reaches the operator as the
+// server's answer, including its 504 when the budget runs out, rather than as
+// a client timeout that cannot say whether anything happened.
+func TestPlanClientOutlastsTheServerPlanBudget(t *testing.T) {
+	assert.Greater(t, planHTTPClient.Timeout, apitypes.PlanRequestBudget)
+	assert.Greater(t, planHTTPClient.Timeout, httpClient.Timeout, "a plan waits longer than an ordinary request")
+}
