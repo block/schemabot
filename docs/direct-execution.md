@@ -129,12 +129,15 @@ engine accepts the statement, but the copy refuses the table
 ```
 
 A statement is blocked on three facts. The copy process refuses the table
-because it holds a foreign key of its own. The statement requires a copy: MySQL
-cannot make it without rebuilding the table, on any version the engine supports.
-And direct execution cannot take it, because the table's size is unavailable or
-above the bound. Moving a column with `FIRST` or `AFTER`, changing a column's
-type, character set or collation, making a nullable column `NOT NULL`, adding an
-index, and rebuilding the table with `ENGINE=` or `FORCE` all require a copy.
+because it holds a foreign key of its own. The statement requires a copy: the
+schema change engine cannot make it with native MySQL DDL, on any version it
+supports. And direct execution cannot take it, because the table's size is
+unavailable or above the bound. Moving a column with `FIRST` or `AFTER`,
+changing a column's type, character set or collation, making a nullable column
+`NOT NULL`, adding an index, and rebuilding the table with `ENGINE=` or `FORCE`
+all require a copy. MySQL itself can add an index in place, but the engine runs
+its native attempt in place only for changes it considers safe, and an index
+add is not one of them.
 MySQL can move a column in the same statement that adds or drops one, so a move
 alone does not block such a statement.
 
@@ -148,9 +151,9 @@ A blocked verdict names the foreign key refusal, the clause that requires a
 copy, and the limit that kept the table off direct execution, for example:
 
 > `feed_items`: tables with existing foreign key constraints are not supported,
-> and the change cannot run as native MySQL DDL either because it moves column
-> \`type\`; direct execution is enabled but the table is above the configured
-> limit of 100.0 MiB of data and indexes
+> and the schema change engine cannot make the change with native MySQL DDL
+> either, because it moves column \`type\`; direct execution is enabled but the
+> table is above the configured limit of 100.0 MiB of data and indexes
 
 Only a table with a foreign key of its own is blocked, because only its own
 statement could drop that key, and that statement is the one the copy would

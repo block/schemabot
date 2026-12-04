@@ -179,7 +179,7 @@ func TestEngine_Plan_ForeignKeyTablesAboveBound(t *testing.T) {
 
 	assert.Equal(t, engine.ExecutionModeBlocked, changes["fk_owners"].ExecutionMode)
 	assert.Equal(t, "tables with existing foreign key constraints are not supported, "+
-		"and the change cannot run as native MySQL DDL either because it changes the type of column `created_at`; "+
+		"and the schema change engine cannot make the change with native MySQL DDL either, because it changes the type of column `created_at`; "+
 		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
 		changes["fk_owners"].ModeReason)
 	for _, table := range []string{"fk_groups", "fk_standalone"} {
@@ -234,7 +234,7 @@ func TestEngine_Plan_ForeignKeyChildReorderAboveBoundBlocked(t *testing.T) {
 	assert.Contains(t, change.DDL, "AFTER")
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Regexp(t, "^tables with existing foreign key constraints are not supported, "+
-		"and the change cannot run as native MySQL DDL either because it moves column `(group_id|created_at)`; "+
+		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `(group_id|created_at)`; "+
 		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes$",
 		change.ModeReason)
 }
@@ -296,7 +296,7 @@ func TestEngine_ExecuteAlterPhase_ForeignKeyChildReorderAboveBoundRefused(t *tes
 	require.Equal(t, engine.StateFailed, state)
 	assert.Equal(t, `Statement on table "fk_owners" cannot run on the schema change engine or directly: `+
 		"tables with existing foreign key constraints are not supported, "+
-		"and the change cannot run as native MySQL DDL either because it moves column `group_id`; "+
+		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `group_id`; "+
 		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
 		errorMessage)
 	assert.Equal(t, before, columnOrder(t, db, "fk_owners"), "the child is untouched")

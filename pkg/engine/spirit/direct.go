@@ -709,7 +709,7 @@ func classifyRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarge
 	if requires {
 		logger.Info("the copy process refuses a table whose statement requires a copy",
 			"database", database, "table", table, "reason", reason, "copy_required_by", copyReason)
-		return fmt.Sprintf("%s, and the change cannot run as native MySQL DDL either because it %s", reason, copyReason), tableRefusedAndCopyRequired, nil
+		return fmt.Sprintf("%s, and the schema change engine cannot make the change with native MySQL DDL either, because it %s", reason, copyReason), tableRefusedAndCopyRequired, nil
 	}
 	return reason, tableRefused, nil
 }
