@@ -473,8 +473,8 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	// aggregate block when the PR is within the database limit, so its retry
 	// does not lift the block and the check asks for a re-run instead.
 	retriedAtReset := durableRetryAtQuotaReset(ctx) && !opts.schemaExceptionEvent
-	postDiscoveryFailure := func(err error) {
-		h.postConfigDiscoveryFailure(ctx, client, repo, pr, headSHA, err, retriedAtReset)
+	postDiscoveryFailure := func(err error) bool {
+		return h.postConfigDiscoveryFailure(ctx, client, repo, pr, headSHA, err, retriedAtReset)
 	}
 	// Snapshot the base ref before anything is read, so the publish-time check
 	// below covers the whole of discovery. A base that moves mid-discovery
@@ -530,8 +530,18 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		discovery, err = h.readPRPlanDiscovery(ctx, client, repo, pr, prInfo, source, deliveryID)
 		if err != nil {
 			h.logConfigDiscoveryFailure("discover PR planning inputs", repo, pr, headSHA, source, deliveryID, err)
-			postDiscoveryFailure(err)
+			posted := postDiscoveryFailure(err)
 			h.retireStalePlanCommentsForPR(ctx, client, repo, pr, headSHA)
+			if !posted && autoPlanFailureIsPermanent(err) {
+				// A permanent cause dead-letters the delivery, and the dead
+				// letter covers the head, so nothing would post the check
+				// later. Until the author can see the failure, the run ends
+				// with an error that keeps the cause in its message but out
+				// of its chain, which leaves the delivery retryable.
+				h.logger.Warn("auto-plan could not post the failing check for a discovery failure its author must fix; the delivery stays retryable until the check is posted",
+					"repo", repo, "pr", pr, "head_sha", headSHA, "source", source, "delivery_id", deliveryID, "error", err)
+				return autoPlanDispatch{message: "config discovery failed"}, fmt.Errorf("the failing check for %s#%d at %s was not posted, so the delivery stays retryable; discovery failed: %s", repo, pr, headSHA, err.Error())
+			}
 			return autoPlanDispatch{message: "config discovery failed"}, err
 		}
 	}
@@ -1031,8 +1041,9 @@ func (h *Handler) filterManagedDiscoveredConfigs(ctx context.Context, repo strin
 // severity its cause deserves, naming the discovery step that failed. A PR past
 // GitHub's per-PR changed-file cap is deterministic — GitHub reports the same
 // oversized diff the same truncated way on every attempt — so it is a warning
-// about the PR, not a SchemaBot or GitHub error an operator can act on. Every
-// other cause stays an error worth investigating.
+// about the PR, not a SchemaBot or GitHub error an operator can act on. An
+// invalid schemabot.yaml at the head is the same: the author fixes the file.
+// Every other cause stays an error worth investigating.
 func (h *Handler) logConfigDiscoveryFailure(step, repo string, pr int, headSHA, source, deliveryID string, err error) {
 	attrs := []any{
 		"step", step, "repo", repo, "pr", pr, "head_sha", headSHA,
@@ -1040,6 +1051,10 @@ func (h *Handler) logConfigDiscoveryFailure(step, repo string, pr int, headSHA, 
 	}
 	if errors.Is(err, ghclient.ErrPRFilesIncomplete) {
 		h.logger.Warn("auto-plan will not plan this PR because it changes more files than GitHub will report for a single pull request; SchemaBot cannot see the full diff and fails the check closed", attrs...)
+		return
+	}
+	if errors.Is(err, ghclient.ErrInvalidConfig) {
+		h.logger.Warn("auto-plan will not plan this PR because a schemabot.yaml at its head is not valid; the author fixes the file and pushes a commit", attrs...)
 		return
 	}
 	h.logger.Error("auto-plan config discovery failed", attrs...)
@@ -1056,7 +1071,10 @@ func discoveryRanOutOfTime(ctx context.Context, discoveryErr error) bool {
 // could not finish. retriedAtReset reports whether the caller's durable
 // delivery re-runs this discovery when a quota reserve refusal lifts, which
 // decides whether the check says SchemaBot retries or asks for a re-run.
-func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, discoveryErr error, retriedAtReset bool) {
+// It reports whether the author can see the failure: the failing check was
+// posted, or the repository publishes no checks, so no later attempt could
+// post one either.
+func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, discoveryErr error, retriedAtReset bool) bool {
 	// The causes stay apart because operators triage them differently: GitHub
 	// being unavailable is an outage to wait out, a discovery that ran out of
 	// the run's time points at a slow repository rather than an outage, the
@@ -1098,8 +1116,9 @@ func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclie
 		logAttrs = append(logAttrs, "retried_at_reset", retriedAtReset, "reset_time", refusal.ResetAt.UTC())
 	}
 	h.logger.Info("posting failing aggregate for config discovery failure", logAttrs...)
-	h.postFailingAggregatesWithBlock(ctx, client, repo, pr, headSHA,
+	posted := h.postFailingAggregatesWithBlock(ctx, client, repo, pr, headSHA,
 		h.aggregateMessagesForAllEnvironments(block.message), block)
+	return posted || !h.config().AreChecksEnabled(repo)
 }
 
 // postPlanPublishVerificationFailure blocks the aggregate when the PR could not
