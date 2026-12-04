@@ -39,6 +39,9 @@ type initTickMsg struct{}
 type initFinishedMsg struct {
 	result *initResult
 	err    error
+	// stopped is whether the operator stopped the setup, by the cancel key
+	// or by a signal, rather than it failing.
+	stopped bool
 }
 
 // initStep is one step of a setup as the display shows it.
@@ -67,11 +70,19 @@ func newInitProgress(heading string, styles termui.Styles, cancel context.Cancel
 	return &initProgress{heading: heading, styles: styles, cancel: cancel, now: time.Now, width: 72, detail: initDetailMsg{fraction: -1}}
 }
 
-func initTick() tea.Cmd {
-	return tea.Tick(termui.TickInterval, func(time.Time) tea.Msg { return initTickMsg{} })
+// initPlainTick is how often a display without color redraws: often enough
+// for the running step's time, and nothing on it moves in between.
+const initPlainTick = time.Second
+
+func (m *initProgress) tick() tea.Cmd {
+	interval := termui.TickInterval
+	if !m.styles.Color {
+		interval = initPlainTick
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg { return initTickMsg{} })
 }
 
-func (m *initProgress) Init() tea.Cmd { return tea.Batch(initTick(), m.run) }
+func (m *initProgress) Init() tea.Cmd { return tea.Batch(m.tick(), m.run) }
 func (m *initProgress) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -90,6 +101,11 @@ func (m *initProgress) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.shown = 0
 		}
 		m.detail = msg
+		if !m.styles.Color {
+			// Without color nothing moves, so the bar shows each report as
+			// it arrives.
+			m.shown = max(0, msg.fraction)
+		}
 	case initFinishedMsg:
 		if n := len(m.steps); n > 0 {
 			m.steps[n-1].ended = m.now()
@@ -97,13 +113,15 @@ func (m *initProgress) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.finished = &msg
 		return m, tea.Quit
 	case initTickMsg:
-		m.frame++
-		if m.detail.fraction >= 0 {
-			// Ease toward the reported fraction, so the bar glides between
-			// reports instead of jumping.
-			m.shown += (m.detail.fraction - m.shown) * 0.25
+		if m.styles.Color {
+			m.frame++
+			if m.detail.fraction >= 0 {
+				// Ease toward the reported fraction, so the bar glides
+				// between reports instead of jumping.
+				m.shown += (m.detail.fraction - m.shown) * 0.25
+			}
 		}
-		return m, initTick()
+		return m, m.tick()
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" || msg.String() == "esc" {
 			m.stopping = true
@@ -129,7 +147,11 @@ func (m *initProgress) View() string {
 			continue
 		}
 		running := m.now().Sub(step.started)
-		b.WriteString(m.stepLine(s.Accent.Render(termui.Spinner(m.frame)), step.title, running, true) + "\n")
+		marker := termui.GlyphRunning
+		if s.Color {
+			marker = termui.Spinner(m.frame)
+		}
+		b.WriteString(m.stepLine(s.Accent.Render(marker), step.title, running, true) + "\n")
 		if m.detail.text != "" {
 			line := "  " + s.Muted.Render("└ ")
 			if m.detail.fraction >= 0 {
@@ -159,7 +181,7 @@ func (m *initProgress) settledView() string {
 		glyph := s.Success.Render(termui.GlyphDone)
 		if i == len(m.steps)-1 && m.finished.err != nil {
 			glyph = s.Danger.Render(termui.GlyphFailed)
-			if m.stopping {
+			if m.stopping || m.finished.stopped {
 				glyph = s.Warning.Render(termui.GlyphStopped)
 			}
 		}
@@ -270,6 +292,7 @@ func runInitProgressProgram(ctx context.Context, initialize initProgressSetup, n
 		outcome.result, outcome.err = initialize(runCtx,
 			func(stage string) { p.Send(initStageMsg(stage)) },
 			func(text string, fraction float64) { p.Send(initDetailMsg{text: text, fraction: fraction}) })
+		outcome.stopped = initStoppedByOperator(runCtx, outcome.err)
 	}()
 	m.run = func() tea.Msg { close(started); <-finished; return outcome }
 	_, runErr := p.Run()

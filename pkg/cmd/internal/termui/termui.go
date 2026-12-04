@@ -64,13 +64,15 @@ func New(out io.Writer, color bool) Styles {
 	return Styles{
 		Renderer: r,
 		Color:    color,
-		dark:     r.HasDarkBackground(),
-		Accent:   r.NewStyle().Foreground(accent),
-		Success:  r.NewStyle().Foreground(success),
-		Warning:  r.NewStyle().Foreground(warning),
-		Danger:   r.NewStyle().Foreground(danger),
-		Muted:    r.NewStyle().Foreground(muted),
-		Bold:     r.NewStyle().Bold(true),
+		// Asking the terminal for its background can wait seconds for an
+		// answer, and without color nothing uses it.
+		dark:    color && r.HasDarkBackground(),
+		Accent:  r.NewStyle().Foreground(accent),
+		Success: r.NewStyle().Foreground(success),
+		Warning: r.NewStyle().Foreground(warning),
+		Danger:  r.NewStyle().Foreground(danger),
+		Muted:   r.NewStyle().Foreground(muted),
+		Bold:    r.NewStyle().Bold(true),
 	}
 }
 
@@ -126,6 +128,9 @@ const (
 	GlyphFailed  = "✗"
 	GlyphStopped = "■"
 	GlyphPending = "·"
+	// GlyphRunning marks the running step where nothing may move, in place
+	// of the spinner.
+	GlyphRunning = "›"
 )
 
 // Spinner is the frame of the running step's spinner at a tick count.
