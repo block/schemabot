@@ -13,6 +13,7 @@ import (
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/checkstate"
 	cmdclient "github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // ChecksShowCmd answers "why is this pull request's SchemaBot check saying
@@ -87,8 +88,16 @@ func (cmd *ChecksShowCmd) target() (string, int, error) {
 	}
 }
 
+// renderChecksInspection writes the text report. The repository, the commits,
+// the environments, the databases, the Check Run names and the apply come
+// from the server and from GitHub, so each is printed with its control runes
+// removed and held to one line, and the prose fields, such as a row's summary
+// and remedy, keep their words apart on the one line they print on. Every
+// decision the report makes reads the values as sent, so two names that
+// differ only by a control rune stay apart and an empty value stays empty.
 func renderChecksInspection(w io.Writer, response *apitypes.ChecksInspectResponse) error {
-	if _, err := fmt.Fprintf(w, "%s#%d is %s at %s.\n", response.Repo, response.PullRequest, response.PRState, shortSHA(response.HeadSHA)); err != nil {
+	if _, err := fmt.Fprintf(w, "%s#%d is %s at %s.\n",
+		ui.TerminalSafeLine(response.Repo), response.PullRequest, ui.TerminalSafeLine(response.PRState), shortSHA(response.HeadSHA)); err != nil {
 		return err
 	}
 	if err := writeCheckRunLines(w, response); err != nil {
@@ -109,7 +118,8 @@ func renderChecksInspection(w io.Writer, response *apitypes.ChecksInspectRespons
 			commit += " (older)"
 		}
 		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			row.Environment, row.Database, commit, row.Status, orDash(row.Conclusion), row.Reason); err != nil {
+			ui.TerminalSafeLine(row.Environment), ui.TerminalSafeLine(row.Database), commit, ui.TerminalSafeLine(row.Status),
+			orDash(ui.TerminalSafeLine(row.Conclusion)), ui.TerminalSafeInline(row.Reason)); err != nil {
 			return err
 		}
 	}
@@ -117,6 +127,16 @@ func renderChecksInspection(w io.Writer, response *apitypes.ChecksInspectRespons
 		return err
 	}
 	return writeChecksBlockingSection(w, response)
+}
+
+// safeNames joins names from the server or GitHub for one line of the report,
+// each with its control runes removed.
+func safeNames(names []string) string {
+	safe := make([]string, 0, len(names))
+	for _, name := range names {
+		safe = append(safe, ui.TerminalSafeLine(name))
+	}
+	return strings.Join(safe, ", ")
 }
 
 // writeCheckRunLines reports the Check Runs branch protection actually gates
@@ -130,18 +150,18 @@ func renderChecksInspection(w io.Writer, response *apitypes.ChecksInspectRespons
 // single line would hide the one an operator has to act on.
 func writeCheckRunLines(w io.Writer, response *apitypes.ChecksInspectResponse) error {
 	if response.CoverageError != "" {
-		if _, err := fmt.Fprintln(w, "Check coverage unavailable: "+response.CoverageError); err != nil {
+		if _, err := fmt.Fprintln(w, "Check coverage unavailable: "+ui.TerminalSafeInline(response.CoverageError)); err != nil {
 			return err
 		}
 	}
 
 	for _, run := range response.CheckRunsOnHead {
-		line := fmt.Sprintf("Check Run %q on %s: %s", run.Name, shortSHA(response.HeadSHA), run.Status)
+		line := fmt.Sprintf("Check Run %q on %s: %s", ui.TerminalSafeLine(run.Name), shortSHA(response.HeadSHA), ui.TerminalSafeLine(run.Status))
 		if run.Conclusion != "" {
-			line += " / " + run.Conclusion
+			line += " / " + ui.TerminalSafeLine(run.Conclusion)
 		}
 		if run.StartedAt != "" {
-			line += fmt.Sprintf(" (started %s)", run.StartedAt)
+			line += fmt.Sprintf(" (started %s)", ui.TerminalSafeLine(run.StartedAt))
 		}
 		if _, err := fmt.Fprintln(w, line+"."); err != nil {
 			return err
@@ -178,13 +198,13 @@ func writeUntrustedConflictLine(w io.Writer, response *apitypes.ChecksInspectRes
 	absent, present := partitionConflictsByOwnRun(response)
 	if len(absent) > 0 {
 		if _, err := fmt.Fprintf(w, "Held by another app on %s: %s. A backfill recreates SchemaBot's run but cannot touch the other app's, so remove or rename it, or add its app to the trusted apps, before expecting the gate to move.\n",
-			shortSHA(response.HeadSHA), strings.Join(absent, ", ")); err != nil {
+			shortSHA(response.HeadSHA), safeNames(absent)); err != nil {
 			return err
 		}
 	}
 	if len(present) > 0 {
 		if _, err := fmt.Fprintf(w, "Answered by another app too on %s: %s. SchemaBot's own run is already there, so a backfill has nothing to recreate; remove or rename the other app's run, or add its app to the trusted apps, before expecting the gate to move.\n",
-			shortSHA(response.HeadSHA), strings.Join(present, ", ")); err != nil {
+			shortSHA(response.HeadSHA), safeNames(present)); err != nil {
 			return err
 		}
 	}
@@ -217,7 +237,7 @@ func partitionConflictsByOwnRun(response *apitypes.ChecksInspectResponse) (absen
 func writeChecksDisabledLine(w io.Writer, response *apitypes.ChecksInspectResponse) error {
 	if len(response.CheckRunsOnHead) == 0 {
 		_, err := fmt.Fprintf(w, "This deployment does not publish Check Runs for %s (enable_checks: false), so there is none on %s.\n",
-			response.Repo, shortSHA(response.HeadSHA))
+			ui.TerminalSafeLine(response.Repo), shortSHA(response.HeadSHA))
 		return err
 	}
 	subject := "the run above is not one"
@@ -225,7 +245,7 @@ func writeChecksDisabledLine(w io.Writer, response *apitypes.ChecksInspectRespon
 		subject = "the runs above are not ones"
 	}
 	_, err := fmt.Fprintf(w, "This deployment does not publish Check Runs for %s (enable_checks: false), so %s it maintains.\n",
-		response.Repo, subject)
+		ui.TerminalSafeLine(response.Repo), subject)
 	return err
 }
 
@@ -241,14 +261,14 @@ func writeMissingCheckRunLine(w io.Writer, response *apitypes.ChecksInspectRespo
 	if len(response.MissingCheckRunNames) == 0 {
 		return nil
 	}
-	missing := strings.Join(response.MissingCheckRunNames, ", ")
+	missing := safeNames(response.MissingCheckRunNames)
 	if unconcluded := unconcludedCheckRunNames(response); len(unconcluded) > 0 {
 		_, err := fmt.Fprintf(w, "Missing on %s: %s. `sq schemabot checks backfill %s` will not recreate %s while %s has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.\n",
-			shortSHA(response.HeadSHA), missing, response.Repo, recreatesPronoun(response.MissingCheckRunNames), strings.Join(unconcluded, ", "))
+			shortSHA(response.HeadSHA), missing, ui.TerminalSafeLine(response.Repo), recreatesPronoun(response.MissingCheckRunNames), strings.Join(unconcluded, ", "))
 		return err
 	}
 	_, err := fmt.Fprintf(w, "Missing on %s: %s. `sq schemabot checks backfill %s` recreates %s.\n",
-		shortSHA(response.HeadSHA), missing, response.Repo, recreatesPronoun(response.MissingCheckRunNames))
+		shortSHA(response.HeadSHA), missing, ui.TerminalSafeLine(response.Repo), recreatesPronoun(response.MissingCheckRunNames))
 	return err
 }
 
@@ -266,7 +286,7 @@ func writeUnreadableCheckRunLine(w io.Writer, response *apitypes.ChecksInspectRe
 		return err
 	}
 	_, err := fmt.Fprintf(w, "Could not read %s on %s; see server logs. Whether %s on the head is not known.\n",
-		strings.Join(response.UnreadableCheckRunNames, ", "), shortSHA(response.HeadSHA), presencePronoun(response.UnreadableCheckRunNames))
+		safeNames(response.UnreadableCheckRunNames), shortSHA(response.HeadSHA), presencePronoun(response.UnreadableCheckRunNames))
 	return err
 }
 
@@ -331,7 +351,7 @@ func writeChecksNothingBlockingLine(w io.Writer, response *apitypes.ChecksInspec
 
 	if len(response.MissingCheckRunNames) > 0 && response.ChecksEnabled {
 		if _, err := fmt.Fprintf(w, "\nNo stored row is holding the merge gate open, but a missing Check Run is: branch protection cannot pass without %s.\n",
-			strings.Join(response.MissingCheckRunNames, ", ")); err != nil {
+			safeNames(response.MissingCheckRunNames)); err != nil {
 			return err
 		}
 		if err := writeAlsoContestedLine(w, response); err != nil {
@@ -341,7 +361,7 @@ func writeChecksNothingBlockingLine(w io.Writer, response *apitypes.ChecksInspec
 	}
 	if len(response.UntrustedConflictNames) > 0 {
 		if _, err := fmt.Fprintf(w, "\nNo stored row is holding the merge gate open, but another app answers under %s on %s, so which run branch protection reads is not SchemaBot's to say.\n",
-			strings.Join(response.UntrustedConflictNames, ", "), shortSHA(response.HeadSHA)); err != nil {
+			safeNames(response.UntrustedConflictNames), shortSHA(response.HeadSHA)); err != nil {
 			return err
 		}
 		return writeOwnRunAlsoHoldingGateLine(w, response)
@@ -353,11 +373,11 @@ func writeChecksNothingBlockingLine(w io.Writer, response *apitypes.ChecksInspec
 	}
 	if len(response.UnreadableCheckRunNames) > 0 {
 		_, err := fmt.Fprintf(w, "\nNo stored row is holding the merge gate open, but %s could not be read on GitHub, so whether the gate is clear is not known; see server logs.\n",
-			strings.Join(response.UnreadableCheckRunNames, ", "))
+			safeNames(response.UnreadableCheckRunNames))
 		return err
 	}
 	if response.Environment != "" {
-		_, err := fmt.Fprintf(w, "\nNothing in %s is holding the merge gate open. Other environments were not read.\n", response.Environment)
+		_, err := fmt.Fprintf(w, "\nNothing in %s is holding the merge gate open. Other environments were not read.\n", ui.TerminalSafeLine(response.Environment))
 		return err
 	}
 	_, err := fmt.Fprintln(w, "\nNothing is holding the merge gate open.")
@@ -375,7 +395,7 @@ func writeAlsoContestedLine(w io.Writer, response *apitypes.ChecksInspectRespons
 		return nil
 	}
 	_, err := fmt.Fprintf(w, "Another app also answers under %s on %s, so recreating SchemaBot's run does not settle which one branch protection reads.\n",
-		strings.Join(response.UntrustedConflictNames, ", "), shortSHA(response.HeadSHA))
+		safeNames(response.UntrustedConflictNames), shortSHA(response.HeadSHA))
 	return err
 }
 
@@ -411,9 +431,9 @@ func checkRunNamesHoldingGate(response *apitypes.ChecksInspectResponse) []string
 	for _, run := range response.CheckRunsOnHead {
 		switch {
 		case run.Status != checkstate.StatusCompleted:
-			names = append(names, fmt.Sprintf("%q is %s", run.Name, run.Status))
+			names = append(names, fmt.Sprintf("%q is %s", ui.TerminalSafeLine(run.Name), ui.TerminalSafeLine(run.Status)))
 		case !checkstate.ConclusionClearsGate(run.Conclusion):
-			names = append(names, fmt.Sprintf("%q concluded %s", run.Name, orDash(run.Conclusion)))
+			names = append(names, fmt.Sprintf("%q concluded %s", ui.TerminalSafeLine(run.Name), orDash(ui.TerminalSafeLine(run.Conclusion))))
 		}
 	}
 	return names
@@ -426,7 +446,7 @@ func unconcludedCheckRunNames(response *apitypes.ChecksInspectResponse) []string
 	var names []string
 	for _, run := range response.CheckRunsOnHead {
 		if run.Status != checkstate.StatusCompleted {
-			names = append(names, fmt.Sprintf("%q (%s)", run.Name, run.Status))
+			names = append(names, fmt.Sprintf("%q (%s)", ui.TerminalSafeLine(run.Name), ui.TerminalSafeLine(run.Status)))
 		}
 	}
 	return names
@@ -440,20 +460,22 @@ func writeChecksRowDetail(w io.Writer, heading string, rows []apitypes.Inspected
 		return err
 	}
 	for _, row := range rows {
-		if _, err := fmt.Fprintf(w, "  %s/%s: %s\n", row.Environment, row.Database, row.Summary); err != nil {
+		if _, err := fmt.Fprintf(w, "  %s/%s: %s\n",
+			ui.TerminalSafeLine(row.Environment), ui.TerminalSafeLine(row.Database), ui.TerminalSafeInline(row.Summary)); err != nil {
 			return err
 		}
 		if row.ApplyIdentifier != "" {
-			if _, err := fmt.Fprintf(w, "    apply: %s (%s)\n", row.ApplyIdentifier, orDash(row.ApplyState)); err != nil {
+			if _, err := fmt.Fprintf(w, "    apply: %s (%s)\n",
+				ui.TerminalSafeLine(row.ApplyIdentifier), orDash(ui.TerminalSafeLine(row.ApplyState))); err != nil {
 				return err
 			}
 		}
 		if row.BlockingReason != "" {
-			if _, err := fmt.Fprintf(w, "    blocking reason: %s\n", row.BlockingReason); err != nil {
+			if _, err := fmt.Fprintf(w, "    blocking reason: %s\n", ui.TerminalSafeInline(row.BlockingReason)); err != nil {
 				return err
 			}
 		}
-		if _, err := fmt.Fprintf(w, "    do: %s\n", row.Remedy); err != nil {
+		if _, err := fmt.Fprintf(w, "    do: %s\n", ui.TerminalSafeInline(row.Remedy)); err != nil {
 			return err
 		}
 	}
@@ -464,6 +486,7 @@ func writeChecksRowDetail(w io.Writer, heading string, rows []apitypes.Inspected
 // abbreviation is printed whole rather than padded, so a test fixture or an
 // empty head reads as itself.
 func shortSHA(sha string) string {
+	sha = ui.TerminalSafeLine(sha)
 	const abbrev = 8
 	if len(sha) <= abbrev {
 		if sha == "" {

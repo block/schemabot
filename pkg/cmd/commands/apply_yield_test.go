@@ -207,6 +207,9 @@ func TestYieldLock_ServerErrorLeavesTheReleaseUnknown(t *testing.T) {
 		"500 from the server": {status: http.StatusInternalServerError, body: `{"error":"internal error"}`},
 		"502 from a gateway":  {status: http.StatusBadGateway, body: `<html>502 Bad Gateway</html>`},
 		"504 from a gateway":  {status: http.StatusGatewayTimeout, body: `<html>504 Gateway Timeout</html>`},
+		// The server reads the release and hangs up without answering, so
+		// the release may have happened.
+		"no answer": {status: hangUpWithoutAnswering},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -217,7 +220,7 @@ func TestYieldLock_ServerErrorLeavesTheReleaseUnknown(t *testing.T) {
 			require.ErrorContains(t, err, "release lock for testdb")
 			assert.Equal(t, int32(1), releases.Load(), out)
 			assert.Contains(t, out, "🔒 Lock for testdb (mysql) may still be held: the release request failed, so its result is unknown.\n"+
-				"   Release it if it is still held: schemabot unlock -d testdb -t mysql\n")
+				"   Release it once nothing is left to run, if it is still held: schemabot unlock -d testdb -t mysql\n")
 			assert.NotContains(t, out, "Lock kept")
 			assert.NotContains(t, out, "Lock released")
 		})
@@ -232,6 +235,10 @@ func TestYieldLock_EmptyApplyIDReturnsError(t *testing.T) {
 	assert.Contains(t, out, "the server returned no apply ID to check")
 }
 
+// hangUpWithoutAnswering is a releaseStatus that makes settledYieldServer close
+// the connection after reading the release, without sending a response.
+const hangUpWithoutAnswering = -1
+
 // settledYieldServer answers a completed apply's progress and a lock release
 // with releaseStatus and releaseBody, and counts the releases it is sent.
 func settledYieldServer(t *testing.T, releaseStatus int, releaseBody string) (*httptest.Server, *atomic.Int32) {
@@ -245,6 +252,12 @@ func settledYieldServer(t *testing.T, releaseStatus int, releaseBody string) (*h
 			assert.NoError(t, err)
 		case "DELETE /api/locks":
 			releases.Add(1)
+			if releaseStatus == hangUpWithoutAnswering {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				require.NoError(t, err)
+				assert.NoError(t, conn.Close())
+				return
+			}
 			w.WriteHeader(releaseStatus)
 			_, err := w.Write([]byte(releaseBody))
 			assert.NoError(t, err)

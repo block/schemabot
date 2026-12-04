@@ -781,7 +781,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		return nil, fmt.Errorf("plan database %s: %w", database, err)
 	}
 	if err := drops.RefuseIgnored(ignored); err != nil {
-		return nil, &engine.PlanRefusedError{Err: fmt.Errorf("plan database %s: %w", database, err)}
+		return nil, fmt.Errorf("plan database %s: %w", database, err)
 	}
 	current, err := e.fetchCurrentSchema(ctx, req.Credentials.DSN, database, ignored, drops)
 	if err != nil {

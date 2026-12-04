@@ -45,12 +45,14 @@ func WriteLockKept(database, dbType, reason string) {
 
 // WriteLockReleaseUnknown writes the message when --yield's request to
 // release the lock of a settled apply failed in a way that leaves the result
-// unknown, so the lock may or may not still be held. Unlock is right either
-// way: it releases a lock that is still held and reports that none is found
-// otherwise.
+// unknown, so the lock may or may not still be held. The release --yield sent
+// deletes the lock only while nothing runs under it, but unlock does not
+// check, and another apply from the same owner may still be running under
+// the lock. So the second line keeps the same condition as WriteLockKept
+// before it names unlock.
 func WriteLockReleaseUnknown(database, dbType string) {
 	fmt.Printf("🔒 Lock for %s (%s) may still be held: the release request failed, so its result is unknown.\n", database, dbType)
-	fmt.Printf("   Release it if it is still held: %s\n", cliname.Command("unlock", "-d", database, "-t", dbType))
+	fmt.Printf("   Release it once nothing is left to run, if it is still held: %s\n", cliname.Command("unlock", "-d", database, "-t", dbType))
 }
 
 // WriteUnsubmittedLockKept writes the message when the lock a command took

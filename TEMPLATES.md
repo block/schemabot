@@ -5099,7 +5099,7 @@ Do you want to apply these changes and take over that lock? Only 'yes' will be a
 ```
 
 🔒 Lock for testapp (mysql) may still be held: the release request failed, so its result is unknown.
-   Release it if it is still held: schemabot unlock -d testapp -t mysql
+   Release it once nothing is left to run, if it is still held: schemabot unlock -d testapp -t mysql
 
 ```
 </details>
