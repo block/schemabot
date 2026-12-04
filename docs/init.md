@@ -99,6 +99,11 @@ The wizard asks **Where should SchemaBot store its own data?**
 Integrated setup refuses to adopt an existing `schemabot` database silently. If you already
 prepared one for SchemaBot, choose Standalone and provide its connection explicitly.
 
+Another database on the same server joins the runtime that already keeps its state there.
+Choose Integrated again, with a connection that uses the same host and port. If another
+runtime already keeps its state in the server's `schemabot` database, init names that
+runtime and the `--runtime` flag that adds this database to it.
+
 You can move state to another server later, but this is an operator-managed transfer, not a
 wizard toggle: drain in-flight work, stop the runtime, transfer the complete state database,
 update its connection configuration, and verify it before restarting. Keep the original state

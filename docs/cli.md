@@ -43,8 +43,12 @@ $ schemabot init -d shop -e staging --type mysql --dsn env:APP_DSN --storage-dsn
 ```
 
 Keep the connection variable names stable on retries. Correct their values for
-credential or address mistakes. To use a different state database, choose a new
-`--runtime` and `--profile`; an existing runtime's durable state is never replaced.
+credential or address mistakes. A runtime keeps one state database and never
+replaces it. A second database on the server that holds the runtime's
+`--integrated` state joins that runtime: run `init --integrated` again with its
+own `--dsn`, naming the same host and port. Every database's connection
+variable then has to be set wherever the runtime starts. To keep a database's
+state somewhere else, choose a new `--runtime` and `--profile`.
 Use a local filesystem that supports exclusive directory rename for `--schema-dir`.
 
 ## Manage a local runtime

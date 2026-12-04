@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 
 	"github.com/block/mysql"
@@ -21,6 +22,11 @@ func (c *ServerConfig) ValidateStorageIsolation() error {
 	if err != nil {
 		return fmt.Errorf("resolve storage dialect: %w", err)
 	}
+	if c.Storage.DSNFrom == nil {
+		if name, unset := unsetEnvReference(c.Storage.DSN); unset {
+			return fmt.Errorf("storage: environment variable %s is not set", name)
+		}
+	}
 	dsn, err := c.StorageDSN()
 	if err != nil {
 		return fmt.Errorf("resolve storage: %w", err)
@@ -36,6 +42,11 @@ func (c *ServerConfig) ValidateStorageIsolation() error {
 				slog.Debug("storage isolation requires a resolved target connection and namespace", "database", name, "environment", environment)
 				continue
 			}
+			if target.DSNFrom == nil && target.resolvedLocalDSN == "" {
+				if variable, unset := unsetEnvReference(target.DSN); unset {
+					return fmt.Errorf("database %q environment %q: environment variable %s is not set", name, environment, variable)
+				}
+			}
 			targetDSN, err := target.ResolveDSN(db.Type)
 			if err != nil {
 				return fmt.Errorf("resolve database %q environment %q: %w", name, environment, err)
@@ -50,6 +61,18 @@ func (c *ServerConfig) ValidateStorageIsolation() error {
 		}
 	}
 	return nil
+}
+
+// unsetEnvReference names the variable an env: connection reference reads when
+// that variable is unset. An unset variable resolves to an empty connection
+// string, which would otherwise surface as a connection that names no
+// database, leaving the reader to work out that the variable is the cause.
+func unsetEnvReference(ref string) (string, bool) {
+	name, ok := strings.CutPrefix(ref, "env:")
+	if !ok || os.Getenv(name) != "" {
+		return "", false
+	}
+	return name, true
 }
 
 // Parse failures deliberately omit connection material from operator errors.
