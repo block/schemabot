@@ -31,6 +31,19 @@ func TestProgressUnit(t *testing.T) {
 			{Namespace: "public", TableName: "users"},
 			{Namespace: "public", TableName: "orders"},
 		}, "statement"},
+		{"a row that changes a type is a statement", []TableProgressData{
+			{Namespace: "public", TableName: "order_kind", ChangeType: "create_type"},
+			{Namespace: "public", TableName: "order_status", ChangeType: "alter_type"},
+			{Namespace: "public", TableName: "orders", ChangeType: "alter"},
+		}, "statement"},
+		{"a row that builds an index is a statement", []TableProgressData{
+			{Namespace: "public", TableName: "orders", ChangeType: "create_index"},
+		}, "statement"},
+		{"table changes of every kind are tables", []TableProgressData{
+			{Namespace: "public", TableName: "users", ChangeType: "create"},
+			{Namespace: "public", TableName: "orders", ChangeType: "alter"},
+			{Namespace: "public", TableName: "carts", ChangeType: "drop"},
+		}, "table"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

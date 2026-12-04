@@ -291,3 +291,45 @@ func TestTableProgressFromTasks_CarriesWhetherTheTaskStarted(t *testing.T) {
 	assert.Equal(t, "users", rows[1].TableName)
 	assert.False(t, rows[1].Started, "a task with no start time never began its table")
 }
+
+// A PostgreSQL apply creates two tables that reference each other in one
+// transaction, which runs as one step, and adds a column to a third table.
+// The applied summary heads each created table with its own name and counts
+// three tables. A second apply creates an enum type, adds a value to another,
+// and adds a column: the summary counts three statements, not three tables.
+func TestFormatSummaryCommentNamesAndCountsEveryObjectAStepChanged(t *testing.T) {
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-example-1",
+		Database:        "app",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Engine:          "postgres",
+		Environment:     "staging",
+		State:           state.Apply.Completed,
+	}
+	task := func(table, action, ddl string) *storage.Task {
+		return &storage.Task{DatabaseType: storage.DatabaseTypePostgres, Namespace: "app", TableName: table, DDLAction: action, DDL: ddl, State: state.Task.Completed}
+	}
+
+	t.Run("tables created in one step", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("owners", "create", "CREATE TABLE app.owners (id bigint PRIMARY KEY); CREATE TABLE app.items (id bigint PRIMARY KEY, owner_id bigint NOT NULL REFERENCES app.owners (id));"),
+			task("orders", "alter", "ALTER TABLE app.orders ADD COLUMN note text;"),
+		}, nil, "")
+
+		assert.Contains(t, body, "Apply details (3 tables)")
+		assert.Contains(t, body, "**`owners`**\n```sql\nCREATE TABLE app.owners")
+		assert.Contains(t, body, "**`items`**\n```sql\nCREATE TABLE app.items")
+		assert.Contains(t, body, "**`orders`**\n```sql\nALTER TABLE app.orders")
+	})
+
+	t.Run("types beside a table", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("order_kind", "create_type", "CREATE TYPE app.order_kind AS ENUM ('x', 'y');"),
+			task("order_status", "alter_type", "ALTER TYPE app.order_status ADD VALUE 'held';"),
+			task("orders", "alter", "ALTER TABLE app.orders ADD COLUMN note text;"),
+		}, nil, "")
+
+		assert.Contains(t, body, "Apply details (3 statements)")
+		assert.NotContains(t, body, "tables)")
+	})
+}

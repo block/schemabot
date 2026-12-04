@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -392,7 +393,10 @@ func planetScaleDisplay(ctx context.Context, stor storage.Storage, apply *storag
 // databaseFallback is used as a task's namespace when the task has none, so the
 // single-deployment and per-deployment builders render table identities the same
 // way. shardsByTable (keyed by shardCommentTableKey on the raw namespace) supplies
-// each table's per-shard breakdown when present.
+// each table's per-shard breakdown when present. A task that runs several
+// statements as one step, such as tables created together in one transaction,
+// renders one row per statement, each named for the object its statement
+// changes, so the comment names and counts every table the step created.
 func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shardsByTable map[string][]*storage.Task) []templates.TableProgressData {
 	if len(tasks) == 0 {
 		return nil
@@ -403,7 +407,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 		if ns == "" {
 			ns = databaseFallback
 		}
-		out = append(out, templates.TableProgressData{
+		row := templates.TableProgressData{
 			Namespace:           ns,
 			TableName:           t.TableName,
 			DDL:                 t.DDL,
@@ -423,9 +427,64 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Started:             t.StartedAt != nil,
 			ErrorMessage:        t.ErrorMessage,
 			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
-		})
+		}
+		out = append(out, rowsPerStatement(t, row)...)
 	}
 	return out
+}
+
+// rowsPerStatement splits the row of a task that runs several statements into
+// one row per statement. Every row carries the task's state, since the
+// statements succeed or fail as one step. The task's progress, error and
+// shards stay on its first row, so the comment shows them once. A task with
+// one statement, with shards, or whose DDL the dialect's parser cannot split
+// or classify keeps its single row, named as the task is.
+func rowsPerStatement(t *storage.Task, row templates.TableProgressData) []templates.TableProgressData {
+	if t.Shard != "" || len(row.Shards) > 0 {
+		return []templates.TableProgressData{row}
+	}
+	parser, err := ddl.ParserForDialect(schema.DialectForDatabaseType(t.DatabaseType))
+	if err != nil {
+		slog.Warn("comment renders a task as one row: no statement parser for its database type",
+			append(t.LogAttrs(), "error", err)...)
+		return []templates.TableProgressData{row}
+	}
+	statements, err := parser.Split(t.DDL)
+	if err != nil {
+		slog.Warn("comment renders a task as one row: its DDL could not be split into statements",
+			append(t.LogAttrs(), "error", err)...)
+		return []templates.TableProgressData{row}
+	}
+	if len(statements) < 2 {
+		return []templates.TableProgressData{row}
+	}
+	rows := make([]templates.TableProgressData, 0, len(statements))
+	for i, stmt := range statements {
+		stmtType, name, err := parser.Classify(stmt)
+		if err != nil || name == "" {
+			slog.Warn("comment renders a task as one row: a statement in its DDL names no object",
+				append(t.LogAttrs(), "statement_index", i, "error", err)...)
+			return []templates.TableProgressData{row}
+		}
+		if i == 0 {
+			first := row
+			first.TableName = name
+			first.DDL = stmt
+			first.ChangeType = ddl.StatementTypeToOp(stmtType)
+			rows = append(rows, first)
+			continue
+		}
+		rows = append(rows, templates.TableProgressData{
+			Namespace:  row.Namespace,
+			TableName:  name,
+			DDL:        stmt,
+			Status:     row.Status,
+			IsInstant:  row.IsInstant,
+			ChangeType: ddl.StatementTypeToOp(stmtType),
+			Started:    row.Started,
+		})
+	}
+	return rows
 }
 
 // shardProgressForTable returns the per-shard summary rows for a table, sorted by

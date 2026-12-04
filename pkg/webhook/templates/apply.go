@@ -94,21 +94,40 @@ func tableKey(namespace, table string) string {
 }
 
 // progressUnit names what one row counts as in the comment's totals. Every row
-// is one DDL statement, so the totals say "table" only while each row is a
-// distinct (namespace, table) — the shape of any plan that emits one statement
-// per table, whatever the engine. Once a table contributes several rows, the
-// totals say "statement", so a count never claims more tables than the plan
-// touches. Both nouns hold in the first case; only "statement" holds in the
-// second, so the choice never overstates.
+// is one DDL statement, so the totals say "table" only while each row changes
+// a table and is a distinct (namespace, table) — the shape of any plan that
+// emits one statement per table, whatever the engine. Once a table contributes
+// several rows, or a row changes a type, view or index, the totals say
+// "statement", so a count never claims more tables than the plan touches. Both
+// nouns hold in the first case; only "statement" holds in the second, so the
+// choice never overstates.
 func progressUnit(tables []TableProgressData) string {
 	distinct := make(map[string]struct{}, len(tables))
 	for _, t := range tables {
+		if !changesTable(t) {
+			return "statement"
+		}
 		distinct[tableKey(t.Namespace, t.TableName)] = struct{}{}
 	}
 	if len(distinct) == len(tables) {
 		return "table"
 	}
 	return "statement"
+}
+
+// changesTable reports whether a row's statement changes a table. A row with
+// no recorded action predates the action column and is read as a table, as it
+// always was.
+func changesTable(t TableProgressData) bool {
+	if t.ChangeType == "" {
+		return true
+	}
+	switch ddl.OpToStatementType(t.ChangeType) {
+	case ddl.StatementCreateTable, ddl.StatementAlterTable, ddl.StatementDropTable,
+		ddl.StatementRenameTable, ddl.StatementTruncateTable:
+		return true
+	}
+	return false
 }
 
 // countReadyForCutover returns how many rows are parked at the cutover
