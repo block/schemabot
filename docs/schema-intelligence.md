@@ -1150,6 +1150,21 @@ once the holder releases its lock or the wait ends:
 }
 ```
 
+While a PostgreSQL step runs that a cancel cannot interrupt, `metadata` carries
+`cancel_decline`: the reason the engine gives when it declines a cancel of that
+step. A statement other than an index build commits or fails on its own, and a
+constraint validation ends within its bound. A step that holds no lock yet, and
+an index build, can be cancelled, so the key is absent while either runs. The
+CLI reads it to refuse a cancel before asking for confirmation:
+
+```json
+"metadata": {
+  "step": "2",
+  "steps_total": "3",
+  "cancel_decline": "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
+}
+```
+
 `engine` names the engine running the apply, in one of two forms depending on
 where the response comes from. While the data plane reports the apply's
 progress, it is the engine's display name: `Spirit`, `PlanetScale`, `Strata`, or

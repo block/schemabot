@@ -945,7 +945,9 @@ watches it end. That includes a rollout that ended `failed` while the cancel
 was still pending to end its other parts. A new apply is refused until then. When the engine declines
 the cancel, for example a PostgreSQL step that commits or fails on its own, it
 prints `Cancel did not take effect` with the engine's reason: the change keeps
-running and finishes on its own, and the command exits 1. It also exits 1 when
+running and finishes on its own, and the command exits 1. When the apply's
+progress already says the running step cannot be cancelled, `cancel` prints
+that before asking for confirmation and sends nothing; `-y` still sends it. It also exits 1 when
 the confirmation is not answered `yes`, since nothing is cancelled. When another part of a rollout had already
 failed, the cancel ends the parts still running and the apply ends `failed`; it
 prints `Cancel took effect` and the `progress` command that shows what failed.
