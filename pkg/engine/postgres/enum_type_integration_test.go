@@ -786,6 +786,45 @@ func TestEngineApplyAddsAColumnOfANewTypeToATableOverTheSizeLimit(t *testing.T) 
 	assert.Equal(t, []string{"new", "shipped"}, liveLabels(t, db))
 }
 
+// A change creates an enum type and adds two columns to an existing table: one
+// of the new type and a plain one. The differ writes one ALTER TABLE per
+// column, and the table's changes are judged together, so both columns join
+// the type's set and the apply adds them in one transaction.
+func TestEngineApplyAddsAPlainColumnBesideAColumnOfANewType(t *testing.T) {
+	const database = "apply_enum_new_type_mixed_columns_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.customers (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_status order_status,
+    note text
+);`,
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+	}}}, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 1)
+	change := plan.Changes[0].TableChanges[0]
+	assert.Equal(t, ddl.StatementAlterTable, change.Operation)
+	assert.Empty(t, change.ExecutionMode)
+	statements := plannedStatements(t, change.DDL)
+	require.Len(t, statements, 3)
+	assert.Equal(t, "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')", statements[0])
+	assert.ElementsMatch(t, []string{
+		"ALTER TABLE public.customers ADD COLUMN last_status order_status",
+		"ALTER TABLE public.customers ADD COLUMN note text",
+	}, statements[1:])
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
+	_, err = db.ExecContext(t.Context(), `UPDATE public.customers SET last_status = 'new', note = 'first'`)
+	require.NoError(t, err, "both columns exist")
+}
+
 // plannedStatements splits a planned change's DDL into its statements.
 func plannedStatements(t *testing.T, script string) []string {
 	t.Helper()
