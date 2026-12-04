@@ -1,7 +1,13 @@
 package awsdeploy
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,4 +51,90 @@ func TestParseOutputs(t *testing.T) {
 func TestParseOutputsOfAnEmptyState(t *testing.T) {
 	_, err := parseOutputs([]byte(`{}`))
 	require.ErrorIs(t, err, ErrNoOutputs)
+}
+
+// Terraform's machine-readable apply output names each resource as it
+// starts and finishes, which is what create's progress bar counts.
+func TestParseApplyEvent(t *testing.T) {
+	start, err := ParseApplyEvent([]byte(`{"@level":"info","@message":"module.schemabot.aws_db_instance.database: Creating...","type":"apply_start","hook":{"resource":{"addr":"module.schemabot.aws_db_instance.database","resource_type":"aws_db_instance"},"action":"create"}}`))
+	require.NoError(t, err)
+	assert.Equal(t, "apply_start", start.Type)
+	assert.Equal(t, "module.schemabot.aws_db_instance.database: Creating...", start.Message)
+	assert.Equal(t, "module.schemabot.aws_db_instance.database", start.Address)
+	assert.Equal(t, "aws_db_instance", start.ResourceType)
+	assert.Equal(t, "create", start.Action)
+	assert.True(t, start.Changes())
+
+	progress, err := ParseApplyEvent([]byte(`{"type":"apply_progress","hook":{"resource":{"addr":"a.b","resource_type":"aws_db_instance"},"action":"create","elapsed_seconds":130}}`))
+	require.NoError(t, err)
+	assert.Equal(t, 130*time.Second, progress.Elapsed)
+
+	read, err := ParseApplyEvent([]byte(`{"type":"apply_start","hook":{"resource":{"addr":"data.aws_vpc.default","resource_type":"aws_vpc"},"action":"read"}}`))
+	require.NoError(t, err)
+	assert.False(t, read.Changes(), "a data source read changes nothing")
+
+	plan, err := ParseApplyEvent([]byte(`{"type":"change_summary","changes":{"add":28,"change":2,"import":0,"remove":1,"operation":"plan"}}`))
+	require.NoError(t, err)
+	assert.Equal(t, 31, plan.Planned)
+	applied, err := ParseApplyEvent([]byte(`{"type":"change_summary","changes":{"add":28,"change":2,"import":0,"remove":1,"operation":"apply"}}`))
+	require.NoError(t, err)
+	assert.Zero(t, applied.Planned, "only the plan's summary says how many resources the apply changes")
+
+	diagnostic, err := ParseApplyEvent([]byte(`{"@level":"error","type":"diagnostic","diagnostic":{"severity":"error","summary":"creating RDS DB Instance","detail":"quota exceeded"}}`))
+	require.NoError(t, err)
+	assert.Equal(t, "error", diagnostic.Severity)
+	assert.Equal(t, "creating RDS DB Instance", diagnostic.Summary)
+	assert.Equal(t, "quota exceeded", diagnostic.Detail)
+
+	_, err = ParseApplyEvent([]byte(`Terraform crashed!`))
+	require.Error(t, err)
+	_, err = ParseApplyEvent([]byte(`{"@message":"no type"}`))
+	require.Error(t, err)
+}
+
+// fakeTerraform is a terraform that prints script's output and exits with
+// code.
+func fakeTerraform(t *testing.T, output string, code int) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "output"), []byte(output), 0o600))
+	script := fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\ncat %q\nexit %d\n",
+		filepath.Join(dir, "args"), filepath.Join(dir, "output"), code)
+	binary := filepath.Join(dir, "terraform")
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	return binary
+}
+
+// The apply hands each event to the caller as it happens and writes the
+// line Terraform would print to the log.
+func TestApplyJSON_ReportsEachEventAndLogsTheMessage(t *testing.T) {
+	binary := fakeTerraform(t, `{"type":"change_summary","@message":"Plan: 2 to add","changes":{"add":2,"operation":"plan"}}
+{"type":"apply_start","@message":"x: Creating...","hook":{"resource":{"addr":"x","resource_type":"aws_ecs_cluster"},"action":"create"}}
+{"type":"apply_complete","@message":"x: Creation complete","hook":{"resource":{"addr":"x","resource_type":"aws_ecs_cluster"},"action":"create"}}
+`, 0)
+	var log bytes.Buffer
+	var types []string
+	err := Terraform{Binary: binary, Dir: t.TempDir(), Stdout: &log, Stderr: io.Discard}.ApplyJSON(t.Context(), func(e ApplyEvent) {
+		types = append(types, e.Type)
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"change_summary", "apply_start", "apply_complete"}, types)
+	assert.Equal(t, "Plan: 2 to add\nx: Creating...\nx: Creation complete\n", log.String())
+	args, err := os.ReadFile(filepath.Join(filepath.Dir(binary), "args"))
+	require.NoError(t, err)
+	assert.Equal(t, "apply -input=false -auto-approve -json\n", string(args))
+}
+
+// A failed apply names Terraform's errors, so the person sees why without
+// opening the log.
+func TestApplyJSON_NamesTheErrorsOfAFailedApply(t *testing.T) {
+	binary := fakeTerraform(t, `{"type":"diagnostic","@message":"Error: creating RDS DB Instance","diagnostic":{"severity":"error","summary":"creating RDS DB Instance","detail":"quota exceeded"}}
+{"type":"diagnostic","@message":"Warning: deprecated","diagnostic":{"severity":"warning","summary":"deprecated"}}
+`, 1)
+	var log bytes.Buffer
+	err := Terraform{Binary: binary, Dir: t.TempDir(), Stdout: &log, Stderr: io.Discard}.ApplyJSON(t.Context(), func(ApplyEvent) {})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "creating RDS DB Instance")
+	assert.NotContains(t, err.Error(), "deprecated")
+	assert.Contains(t, log.String(), "Error: creating RDS DB Instance\n")
 }
