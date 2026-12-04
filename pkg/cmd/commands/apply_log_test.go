@@ -522,17 +522,20 @@ func TestWatchApplyProgressLogDropsTerminalEscapesFromServerText(t *testing.T) {
 	}))
 
 	require.ErrorIs(t, watchErr, ErrSilent, "a failed apply ends the watch after printing its failure")
+	// A value holding control runes is quoted, so logfmtEscape drops the runes
+	// a terminal acts on and writes its carriage return as the text \r.
+	const quotedCleaned = `]0;owned[2J\r31m"`
 	for _, want := range []string{
-		"apply_id=apply-7f3a" + terminalAttackCleaned,
+		`apply_id="apply-7f3a` + quotedCleaned,
 		"url=https://example.test/dr/1" + terminalAttackCleaned,
-		"table=orders" + terminalAttackCleaned,
-		"keyspace=commerce" + terminalAttackCleaned,
-		"deployment=eu" + terminalAttackCleaned,
-		"target=shop-001" + terminalAttackCleaned,
+		`table="orders` + quotedCleaned,
+		`keyspace="commerce` + quotedCleaned,
+		`deployment="eu` + quotedCleaned,
+		`target="shop-001` + quotedCleaned,
 		// The DDL is collapsed to one line first, so its carriage return
 		// becomes a space rather than disappearing.
 		"text]0;owned[2J 31m\"",
-		`error="copy failed` + terminalAttackCleaned + `"`,
+		`error="copy failed` + quotedCleaned,
 	} {
 		assert.Contains(t, output, want)
 	}
@@ -541,13 +544,13 @@ func TestWatchApplyProgressLogDropsTerminalEscapesFromServerText(t *testing.T) {
 	}
 }
 
-// The msg value is the engine's summary and is written unquoted, so a line
-// break in it is written as \n: a summary cannot start a log line of its own
-// that a reader would take for a real event.
+// The msg value is the engine's summary and is written unquoted, so its line
+// breaks and tabs become single spaces: a summary cannot start a log line of
+// its own that a reader would take for a real event.
 func TestLogfmtLineKeepsAServerSummaryOnOneLine(t *testing.T) {
 	line := logfmtLine(time.Unix(0, 0).UTC(), false, "msg", "Preparing branch\n12:00:05 msg=Apply completed\tdone"+terminalAttack)
 
-	assert.Equal(t, `00:00:00 Preparing branch\n12:00:05 msg=Apply completed\tdone`+terminalAttackCleaned, line)
+	assert.Equal(t, "00:00:00 Preparing branch 12:00:05 msg=Apply completed done"+terminalAttackCleaned, line)
 }
 
 func TestWatchApplyProgressLog_SeparateTasks(t *testing.T) {

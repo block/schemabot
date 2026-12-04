@@ -663,8 +663,8 @@ func watchAfterCutover(poller *progressPoller) error {
 		if len(tables) > 0 && !headerPrinted {
 			// Calculate max table name length for alignment
 			for _, tbl := range tables {
-				if len(tbl.TableName) > maxTableNameLen {
-					maxTableNameLen = len(tbl.TableName)
+				if name := ui.TerminalSafeLine(tbl.TableName); len(name) > maxTableNameLen {
+					maxTableNameLen = len(name)
 				}
 			}
 			headerPrinted = true
@@ -938,11 +938,6 @@ func (e *logEmitter) emit(kvs ...string) {
 // writes to stdout and one to stderr, and either can be redirected without the
 // other. Without color the line is the same bytes minus the escapes, which is
 // what makes a redirected log readable and a scraper's job the same either way.
-//
-// The values come from the server: table and deployment names, DDL, errors,
-// URLs. Their control runes are removed, so the only escapes in a line are the
-// colors it adds itself. Line breaks and tabs stay and are written as \n and
-// \t, so a multi-line value still reads as one line.
 func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 	paint := func(line []byte, code string) []byte {
 		if !colors || code == "" {
@@ -956,12 +951,12 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 	line = paint(line, ansiReset)
 
 	for i := 0; i+1 < len(kvs); i += 2 {
-		key, val := kvs[i], ui.TerminalSafe(kvs[i+1])
+		key, val := kvs[i], kvs[i+1]
 		line = append(line, ' ')
 		if key == "msg" {
-			// Message is rendered as just the value, with color. It is not
-			// quoted, so its line breaks and tabs are escaped here.
-			val = logfmtMsgEscaper.Replace(val)
+			// Message is rendered as just the value, with color. It can carry
+			// engine text, so it is held to one line without control runes.
+			val = ui.TerminalSafeInline(val)
 			c := msgColor(val)
 			line = paint(line, c)
 			line = append(line, val...)
@@ -986,6 +981,8 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 }
 
 // logfmtNeedsQuoting returns true if the value needs quoting in logfmt output.
+// A value holding any rune the terminal would act on is quoted, so it goes
+// through logfmtEscape, which removes it.
 func logfmtNeedsQuoting(s string) bool {
 	if s == "" {
 		return true
@@ -995,7 +992,7 @@ func logfmtNeedsQuoting(s string) bool {
 			return true
 		}
 	}
-	return false
+	return ui.TerminalSafeLine(s) != s
 }
 
 // collapseDDL collapses a multi-line DDL statement into a single line for log output.
@@ -1015,10 +1012,6 @@ func collapseDDL(ddl string) string {
 	}
 	return strings.TrimSpace(b.String())
 }
-
-// logfmtMsgEscaper writes the line breaks and tabs of an unquoted msg value
-// as \n and \t, so the message stays on its own line.
-var logfmtMsgEscaper = strings.NewReplacer("\n", `\n`, "\t", `\t`)
 
 // logfmtEscape appends val to b, escaping backslashes, quotes, line breaks and
 // tabs. Values carry server text, so every other rune a terminal acts on (ESC,
@@ -1085,7 +1078,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		}
 		// Emit deploy request URL once when it first appears
 		if log.deployRequestURL == "" {
-			if url := result.Metadata["deploy_request_url"]; url != "" {
+			if url := ui.TerminalSafeLine(result.Metadata["deploy_request_url"]); url != "" {
 				log.deployRequestURL = url
 				log.emit("msg", "Deploy request", "url", url)
 			}
