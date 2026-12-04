@@ -538,14 +538,14 @@ func verdictApplies(stmtType ddl.StatementType) bool {
 // definition.
 func (v *ExecutionVerdicts) record(ctx context.Context, change *engine.TableChange, currentCreateTable string) error {
 	logger := v.engine.logger
-	reason, kind, err := classifyRefusal(ctx, logger, v.target, v.policy, v.database, change.Table, change.DDL, currentCreateTable)
+	verdict, err := v.engine.judgeStatement(ctx, logger, v.target, v.policy, v.database, change.Table, change.DDL, currentCreateTable)
 	if err != nil {
 		return fmt.Errorf("execution verdict for table %q in database %q: %w", change.Table, v.database, err)
 	}
-	if kind == notRefused {
+	if verdict.kind == notRefused {
 		return nil
 	}
-	decision := v.engine.resolveRefusedMode(ctx, v.target, v.policy, v.database, change.Table, reason)
+	reason, kind, decision := verdict.reason, verdict.kind, verdict.decision
 	if kind == tableRefused && decision.mode != engine.ExecutionModeDirect {
 		// Not a verdict: the engine may still complete the statement with
 		// MySQL's native DDL, so the plan leaves it on the default path, as
@@ -661,13 +661,15 @@ const (
 	// permits, and otherwise stays on the default path, as it would without
 	// the check.
 	tableRefused
-	// tableRefusedAndCopyRequired: the copy process refuses the table because
-	// the table holds a foreign key of its own (check.TableRefusal), and the
-	// statement requires a copy (check.RequiresCopy), so the engine's default
-	// path fails it whatever else the apply runs. Only the statement itself
-	// could drop the table's own foreign key, and it is the statement the copy
-	// would run. It runs directly when the policy permits, and is blocked
-	// otherwise, as a statementRefused one is.
+	// tableRefusedAndCopyRequired: a tableRefused statement that direct
+	// execution cannot take, on a table that holds a foreign key of its own,
+	// and that requires a copy on the target (check.RequiresCopyOnServer), so
+	// the engine's default path fails it whatever else the apply runs. Only
+	// the statement itself could drop the table's own foreign key, and it is
+	// the statement the copy would run. It is blocked, as a statementRefused
+	// one is. judgeStatement assigns it, after the policy's decision, since
+	// whether the statement requires a copy matters only when direct
+	// execution cannot take the table.
 	tableRefusedAndCopyRequired
 )
 
@@ -702,28 +704,83 @@ func classifyRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarge
 	if !refused {
 		return "", notRefused, nil
 	}
-	requires, copyReason, err := copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable)
-	if err != nil {
-		return "", notRefused, fmt.Errorf("judge whether the statement on table %q requires a copy: %w", table, err)
-	}
-	if requires {
-		logger.Info("the copy process refuses a table whose statement requires a copy",
-			"database", database, "table", table, "reason", reason, "copy_required_by", copyReason)
-		return fmt.Sprintf("%s, and the schema change engine cannot make the change with native MySQL DDL either, because it %s", reason, copyReason), tableRefusedAndCopyRequired, nil
-	}
 	return reason, tableRefused, nil
 }
 
-// copyRequiredOnOwnForeignKeyTable reports whether stmt requires a copy
-// (check.RequiresCopy) on a table whose current definition declares a foreign
-// key of its own, and the clause that requires it. On such a table the copy
-// process refuses the statement whatever else the apply runs, so the engine's
-// default path fails it. A table that is refused only because other tables'
+// statementVerdict is how the engine routes one statement: what refuses it,
+// if anything, and for a refused one, the policy's decision.
+type statementVerdict struct {
+	reason   string
+	kind     refusalKind
+	decision refusedModeDecision
+}
+
+// judgeStatement classifies stmt on table (classifyRefusal) and, for a
+// refused statement, resolves the policy's decision. For a table-refused
+// statement that direct execution cannot take, it then reads whether the
+// statement requires a copy on the target, which makes the default path's
+// failure certain (tableRefusedAndCopyRequired). That read waits for the
+// decision because only then does its answer change the route: a statement
+// direct execution takes runs with MySQL's native DDL whatever the copy would
+// need, so its route never depends on the read, and never fails on it.
+func (e *Engine) judgeStatement(ctx context.Context, logger *slog.Logger, target *lazyTargetDB, policy directPolicy, database, table, stmt, currentCreateTable string) (statementVerdict, error) {
+	reason, kind, err := classifyRefusal(ctx, logger, target, policy, database, table, stmt, currentCreateTable)
+	if err != nil {
+		return statementVerdict{}, err
+	}
+	if kind == notRefused {
+		return statementVerdict{kind: notRefused}, nil
+	}
+	decision := e.resolveRefusedMode(ctx, target, policy, database, table, reason)
+	if kind != tableRefused || decision.mode == engine.ExecutionModeDirect {
+		return statementVerdict{reason: reason, kind: kind, decision: decision}, nil
+	}
+	db, err := target.get(ctx)
+	if err != nil {
+		return statementVerdict{}, copyCheckReadError(table, fmt.Errorf("connect to the target: %w", err))
+	}
+	requires, copyReason, err := copyRequiredOnOwnForeignKeyTable(ctx, db, database, stmt, currentCreateTable)
+	if err != nil {
+		return statementVerdict{}, copyCheckReadError(table, err)
+	}
+	if !requires {
+		return statementVerdict{reason: reason, kind: kind, decision: decision}, nil
+	}
+	restated := fmt.Sprintf("%s, and the schema change engine cannot make the change with native MySQL DDL either, because it %s", reason, copyReason)
+	decision, err = decision.restateRefusal(reason, restated)
+	if err != nil {
+		return statementVerdict{}, fmt.Errorf("judge statement on table %q in database %q: %w", table, database, err)
+	}
+	logger.Info("the copy process refuses a table whose statement requires a copy",
+		"database", database, "table", table, "reason", reason, "copy_required_by", copyReason)
+	return statementVerdict{reason: restated, kind: tableRefusedAndCopyRequired, decision: decision}, nil
+}
+
+// restateRefusal replaces the refusal a blocked decision's reason leads with
+// (see refusedModeDecision.modeReason) by restated, keeping what the policy
+// added after it. refusal is the reason the decision was resolved with.
+func (d refusedModeDecision) restateRefusal(refusal, restated string) (refusedModeDecision, error) {
+	rest, ok := strings.CutPrefix(d.modeReason, engine.SanitizeBlockedCause(refusal))
+	if !ok {
+		return refusedModeDecision{}, fmt.Errorf("blocked reason %q does not lead with the refusal it was resolved with", d.modeReason)
+	}
+	d.modeReason = engine.SanitizeBlockedCause(restated) + rest
+	return d, nil
+}
+
+// copyRequiredOnOwnForeignKeyTable reports whether stmt requires a copy on
+// the target (check.RequiresCopyOnServer) for a table whose current definition
+// declares a foreign key of its own, and the clause that requires it. On such
+// a table the copy process refuses the statement whatever else the apply runs,
+// so the engine's default path fails it. The judgement reads the target's
+// version, and the table's instant row versions when the statement adds or
+// drops a column, so it covers a column change MySQL can no longer perform
+// natively once the table has used all its instant row versions. A table that is refused only because other tables'
 // foreign keys reference it, or because of its triggers, answers false: it can
 // be accepted by the time the engine runs, since a direct statement on a child
-// that drops its foreign key runs first. A false answer from RequiresCopy
-// leaves the statement on the default path.
-func copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable string) (requires bool, reason string, err error) {
+// that drops its foreign key runs first. A false answer leaves the statement
+// on the default path.
+func copyRequiredOnOwnForeignKeyTable(ctx context.Context, db *sql.DB, database, stmt, currentCreateTable string) (requires bool, reason string, err error) {
 	if currentCreateTable == "" {
 		return false, "", nil
 	}
@@ -734,7 +791,14 @@ func copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable string) (requires
 	if !current.Constraints.HasForeignKeys() {
 		return false, "", nil
 	}
-	return check.RequiresCopy(stmt, currentCreateTable)
+	return check.RequiresCopyOnServer(ctx, db, database, stmt)
+}
+
+// copyCheckReadError is the failure of judging whether a statement on table
+// requires a copy on the target. The message is fixed so a pull request never
+// shows the target's own error text; cause keeps it for the server logs.
+func copyCheckReadError(table string, cause error) error {
+	return engine.OperatorErrorf(cause, "SchemaBot could not read the definition, version and instant row versions of table %q on the target to judge whether its statement requires a copy, so no statement ran; see the server logs for the reason.", table)
 }
 
 // tableCheckReadError is the failure of reading table's foreign keys and
@@ -787,7 +851,7 @@ func (e *Engine) routeAlterStatements(ctx context.Context, target *lazyTargetDB,
 				"database", database, "table", table, "error", err)
 			return alterRouting{}, engine.OperatorErrorf(err, "SchemaBot could not read the current definition of table %q on the target; see the server logs for the reason.", table)
 		}
-		reason, kind, err := classifyRefusal(ctx, logger, target, policy, database, table, stmt, currentCreateTable)
+		verdict, err := e.judgeStatement(ctx, logger, target, policy, database, table, stmt, currentCreateTable)
 		if err != nil {
 			if ctx.Err() != nil {
 				return alterRouting{}, fmt.Errorf("route ALTER statement for table %q: %w", table, err)
@@ -800,13 +864,13 @@ func (e *Engine) routeAlterStatements(ctx context.Context, target *lazyTargetDB,
 				"database", database, "table", table, "error", err)
 			return alterRouting{}, fmt.Errorf("route ALTER statement for table %q: %w", table, err)
 		}
+		reason, kind, decision := verdict.reason, verdict.kind, verdict.decision
 		if kind == notRefused {
 			routing.spiritAlters = append(routing.spiritAlters, stmt)
 			routing.spiritTables = append(routing.spiritTables, table)
 			continue
 		}
 
-		decision := e.resolveRefusedMode(ctx, target, policy, database, table, reason)
 		if kind == tableRefused && decision.mode != engine.ExecutionModeDirect {
 			// The copy process refuses the table, but the engine may still
 			// complete the statement with MySQL's native DDL, so a table

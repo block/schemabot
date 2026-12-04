@@ -598,6 +598,7 @@ func captureStdout(t *testing.T, fn func()) string {
 
 func TestProgressSymbol(t *testing.T) {
 	assert.Equal(t, "+ ", progressSymbol("create"))
+	assert.Equal(t, "+ ", progressSymbol("create_type"), "a created type reads as an addition")
 	assert.Equal(t, "- ", progressSymbol("drop"))
 	assert.Equal(t, "~ ", progressSymbol("alter"))
 	assert.Equal(t, "~ ", progressSymbol(""))

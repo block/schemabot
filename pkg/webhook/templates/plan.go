@@ -2828,11 +2828,6 @@ func planChangeStatements(statements []string, tables map[string]string, dialect
 	return changes
 }
 
-// sqlBlockLineWidth is how long a one-clause ALTER TABLE in a PR comment's
-// SQL block may run on one line before its clause moves beneath the table
-// name, so the block's copy button never covers the statement.
-const sqlBlockLineWidth = 80
-
 // formatDDLBlocks formats each change as the content of its own SQL block,
 // as writePlanDDLBlocks describes, each statement starting a line of its own.
 func formatDDLBlocks(changes [][]string, dialect schema.Dialect) []string {
@@ -2852,7 +2847,7 @@ func formatDDLBlocks(changes [][]string, dialect schema.Dialect) []string {
 				}
 			}
 			for _, statementToFormat := range statementsToFormat {
-				formatted = append(formatted, ddl.WrapLongAlterClause(dialect, ddl.FormatDDLForDialect(dialect, statementToFormat), sqlBlockLineWidth))
+				formatted = append(formatted, ddl.FormatDDLForDialect(dialect, statementToFormat))
 			}
 		}
 		blocks = append(blocks, strings.Join(formatted, "\n"))
@@ -4069,12 +4064,53 @@ func unsafeFindingsShown(total, drops int) int {
 	return shown
 }
 
-// writeUnsafeAttributionDisclosure explains why another pull request's change
-// shows up as one to undo, when any finding carries an attribution note.
+// writeUnsafeAttributionDisclosure says what the attribution notes mean and
+// what to do about each kind the findings carry. Merging the base branch
+// brings in a named PR's change only once that PR merges into this
+// repository, so a PR from another repository gets its own remedy, and a
+// note whose lookup failed names none and gets the retry.
 func writeUnsafeAttributionDisclosure(sb *strings.Builder, changes []UnsafeChangeData, attributionNotes *unsafeAttribution) {
-	if slices.ContainsFunc(changes, attributionNotes.carriesNote) {
-		sb.WriteString("\nA plan diffs this PR's schema files against the live database, so a change another PR applied before merging shows up here as one to undo.\n")
+	kinds := attributionNotes.noteKinds(changes)
+	if kinds.sameRepository {
+		sb.WriteString("\nEach open PR from this repository named above applied its change to that object before merging, and this PR's schema files differ from that change. If this PR does not mean to change that work, wait for the named PR to merge, then merge the base branch into this branch.\n")
 	}
+	if kinds.otherRepository {
+		sb.WriteString("\nA PR named above from another repository applied its change before merging, and this PR's schema files differ from that change. Merging the base branch does not bring that change in, so if this PR does not mean to change that work, add it to this PR's schema files and plan again.\n")
+	}
+	if kinds.unresolved {
+		sb.WriteString("\nWhere ownership could not be established, SchemaBot could not check whether another open PR applied that change. Plan again to retry the lookup.\n")
+	}
+}
+
+// attributionNoteKinds is which kinds of attribution note the findings
+// carry, each with its own remedy.
+type attributionNoteKinds struct {
+	sameRepository, otherRepository, unresolved bool
+}
+
+// noteKinds reports which kinds of attribution note the findings of changes
+// carry: a named PR in the comment's repository, a named PR in another
+// repository, or a lookup that could not establish ownership, which names no
+// PR (noteFor).
+func (n *unsafeAttribution) noteKinds(changes []UnsafeChangeData) attributionNoteKinds {
+	var kinds attributionNoteKinds
+	for _, c := range changes {
+		for _, finding := range unsafeFindings(c) {
+			owners := n.ownersFor(c, finding)
+			if slices.ContainsFunc(owners, func(a AttributedChangeData) bool { return a.Unresolved }) {
+				kinds.unresolved = true
+				continue
+			}
+			for _, a := range owners {
+				if n.commentRepo != "" && a.Repository == n.commentRepo {
+					kinds.sameRepository = true
+				} else {
+					kinds.otherRepository = true
+				}
+			}
+		}
+	}
+	return kinds
 }
 
 // splitDestructiveDrops separates the unsafe changes that drop a table,

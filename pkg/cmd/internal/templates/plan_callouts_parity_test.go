@@ -45,7 +45,7 @@ func TestPlanSQLHoldsOnlyStatements(t *testing.T) {
 	blocks := sqlFence.FindAllStringSubmatch(comment, -1)
 	require.NotEmpty(t, blocks, comment)
 	for _, block := range blocks {
-		assert.Equal(t, stmt+";\n", block[1], "a SQL block holds more than its statement:\n%s", comment)
+		assert.Equal(t, "ALTER TABLE public.orders\n    ADD COLUMN note text;\n", block[1], "a SQL block holds more than its statement:\n%s", comment)
 	}
 	outside := sqlFence.ReplaceAllString(comment, "")
 	for _, line := range callouts {
@@ -61,7 +61,7 @@ func TestPlanSQLHoldsOnlyStatements(t *testing.T) {
 	lines := strings.Split(ansiEscape.ReplaceAllString(cli, ""), "\n")
 	stmtLine := -1
 	for i, line := range lines {
-		if strings.Contains(line, stmt) {
+		if strings.Contains(line, "ADD COLUMN note text") {
 			stmtLine = i
 		}
 		assert.False(t, strings.HasPrefix(strings.TrimSpace(line), "--"), "the CLI prints a SQL comment: %q", line)
@@ -86,7 +86,7 @@ func TestWriteSQLChangesPrintsAChangeOnceWithItsSteps(t *testing.T) {
 		}, schema.DialectPostgres)
 	})
 	plain := ansiEscape.ReplaceAllString(cli, "")
-	assert.Equal(t, 1, strings.Count(plain, "users\n"), "the table's name prints once:\n%s", plain)
+	assert.Equal(t, 1, strings.Count(plain, "~ users\n"), "the table's name prints once:\n%s", plain)
 	assert.Equal(t, 1, strings.Count(plain, scan), plain)
 	assert.NotContains(t, plain, "Changes the catalog only", "a change with a step that scans the table is not labelled catalog-only")
 	assert.Less(t, strings.Index(plain, "ADD CONSTRAINT"), strings.Index(plain, "VALIDATE CONSTRAINT"))

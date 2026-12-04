@@ -675,7 +675,7 @@ func TestRenderRollbackPlanCommentNamesWhatTheRollbackKeeps(t *testing.T) {
 		PlanID:  "plan_source",
 	}
 	rendered := RenderRollbackPlanComment(data)
-	keeps := "⚠️ **Rolling back `apply_8c2f4e1a` does not undo:**\n\n" +
+	keeps := "⚠️ **Rolling back `apply-8c2f4e1a` does not undo:**\n\n" +
 		"- the type `app.mood`: rollback reverses only table changes\n"
 	require.Contains(t, rendered, keeps)
 	assert.NotContains(t, rendered, "CREATE TYPE", "a kept change is named, not shown as SQL")
@@ -803,8 +803,26 @@ func TestRollbackUndoRemedyFitsTheRoomTheRefusalKeeps(t *testing.T) {
 	for _, pr := range []PRState{PRStateOpen, PRStateMerged, PRStateClosed} {
 		remedy := RollbackUndoRemedy(applyID, pr)
 		require.NotEmpty(t, remedy)
-		assert.Contains(t, remedy, "To undo apply "+applyID)
+		assert.Contains(t, remedy, "To undo "+applyID+",")
 		assert.LessOrEqual(t, utf8.RuneCountInString(". "+remedy), presentation.RollbackUndoReserve, remedy)
 	}
 	assert.Empty(t, RollbackUndoRemedy(applyID, PRStateUnknown))
+}
+
+// A rollback refusal that opens with the apply's identifier keeps it as
+// written, since a capitalized identifier would name a different apply. A
+// reason that opens with a word still starts with a capital.
+func TestRenderRollbackRejectedKeepsAnOpeningApplyIdentifier(t *testing.T) {
+	idFirst := RenderRollbackRejected(RollbackRejectedData{
+		ApplyID: "apply-8c2f4e1a",
+		Reason:  "apply-8c2f4e1a can't be rolled back: its plan didn't save the schema it started from",
+	})
+	assert.Contains(t, idFirst, "apply-8c2f4e1a can&#39;t be rolled back")
+	assert.NotContains(t, idFirst, "Apply-8c2f4e1a")
+
+	wordFirst := RenderRollbackRejected(RollbackRejectedData{
+		ApplyID: "apply-8c2f4e1a",
+		Reason:  "only the latest schema change can be rolled back",
+	})
+	assert.Contains(t, wordFirst, "Only the latest schema change can be rolled back")
 }

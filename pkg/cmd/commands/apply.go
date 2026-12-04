@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -879,6 +881,9 @@ type logEmitter struct {
 	applyID          string
 	deployRequestURL string           // emitted once when first seen
 	nowFunc          func() time.Time // override for testing/preview; defaults to time.Now().UTC()
+	// replay is set when the apply had already finished at the first poll,
+	// so the log is rebuilt from recorded times rather than watched live.
+	replay bool
 }
 
 // msgColor returns the ANSI color for a log message based on its content.
@@ -913,9 +918,19 @@ func kvColor(key string) string {
 
 // emit writes a colored structured log line: timestamp apply_id=... key=value...
 func (e *logEmitter) emit(kvs ...string) {
-	now := time.Now().UTC()
-	if e.nowFunc != nil {
-		now = e.nowFunc()
+	e.emitAt(time.Time{}, kvs...)
+}
+
+// emitAt writes one log line stamped at, or at the current time when at is
+// zero. A replay of a finished apply stamps each event with the time it was
+// recorded, not the time it is printed.
+func (e *logEmitter) emitAt(at time.Time, kvs ...string) {
+	now := at.UTC()
+	if at.IsZero() {
+		now = time.Now().UTC()
+		if e.nowFunc != nil {
+			now = e.nowFunc()
+		}
 	}
 	kept := make([]string, 0, len(kvs))
 	for i := 0; i+1 < len(kvs); i += 2 {
@@ -1055,6 +1070,10 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 	var lastGlobalState string
 	var lastSummary string
 	var applyStart time.Time
+	// replay is a watch of an apply that had already finished when it was
+	// first read, so its lines are stamped with the times the apply
+	// recorded rather than the time they are printed.
+	var replay, firstRead = false, true
 	var revertWindowStart time.Time
 	var lastRevertHeartbeat time.Time
 	pollInterval := 500 * time.Millisecond
@@ -1075,18 +1094,32 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		}
 
 		curState := result.State
+		if firstRead {
+			firstRead = false
+			replay = state.IsTerminalApplyState(curState)
+			log.replay = replay
+		}
+		recorded := func(stamp string) time.Time {
+			if !replay {
+				return time.Time{}
+			}
+			return parseRecordedTime(stamp)
+		}
 
 		// Capture apply ID and start time from first response
 		if log.applyID == "" && result.ApplyID != "" {
 			// Emit once before setting — subsequent lines filter apply_id
-			log.emit("msg", "Apply started", "apply_id", result.ApplyID)
+			log.emitAt(recorded(result.StartedAt), "msg", "Apply started", "apply_id", result.ApplyID)
 			log.applyID = result.ApplyID
 		}
-		// Emit deploy request URL once when it first appears
+		// Emit deploy request URL once when it first appears. The apply does
+		// not record when the deploy request was created, so a replay stamps
+		// it with the apply's start, which keeps the URL in the replayed
+		// timeline without a time from after the apply finished.
 		if log.deployRequestURL == "" {
 			if url := ui.TerminalSafeLine(result.Metadata["deploy_request_url"]); url != "" {
 				log.deployRequestURL = url
-				log.emit("msg", "Deploy request", "url", url)
+				log.emitAt(recorded(result.StartedAt), "msg", "Deploy request", "url", url)
 			}
 		}
 		if applyStart.IsZero() {
@@ -1095,7 +1128,9 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 					applyStart = t
 				}
 			}
-			if applyStart.IsZero() {
+			// Watched live, an apply with no recorded start is timed from when
+			// it was first seen. A replay leaves the start unknown instead.
+			if applyStart.IsZero() && !replay {
 				applyStart = time.Now()
 			}
 		}
@@ -1104,14 +1139,28 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			return noActiveChangeError(poller.applyID, poller.environment)
 		}
 
-		tables := result.Tables
+		// A set of new objects reads as one row per statement, as it does in
+		// the terminal view and the PR comment.
+		tables := presentation.ProgressRowsPerStatement(result.DatabaseType, result.ApplyID, result.Tables)
 
-		// Emit per-table events
+		// Emit per-table events. The rows a set of new objects reads as share
+		// the step's task, so each row after the first is told apart by its
+		// place in the step, which the statement order keeps stable.
+		rowsOfTask := make(map[string]int, len(tables))
 		for _, tbl := range tables {
 			key := tableLogKey(tbl)
+			if n := rowsOfTask[key]; n > 0 {
+				rowsOfTask[key]++
+				key = fmt.Sprintf("%s#%d", key, n)
+			} else {
+				rowsOfTask[key] = 1
+			}
 			ts, ok := tableStates[key]
 			if !ok {
 				ts = &tableLogState{startedAt: time.Now()}
+				if started := parseRecordedTime(tbl.StartedAt); !started.IsZero() {
+					ts.startedAt = started
+				}
 				tableStates[key] = ts
 			}
 
@@ -1126,12 +1175,12 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				if tbl.DDL != "" {
 					kvs = append(kvs, "ddl", collapseDDL(tbl.DDL))
 				}
-				log.emit(kvs...)
+				log.emitAt(recorded(tbl.StartedAt), kvs...)
 
 				// If already in a terminal state (instant DDL), emit completion immediately
 				if !isActiveStatus(tblStatus) {
 					ts.status = tblStatus
-					log.emitTableStateChange(tbl, tblStatus, ts)
+					log.emitTableStateChange(tbl, tblStatus, ts, recorded(tbl.CompletedAt))
 				} else {
 					ts.status = tblStatus
 				}
@@ -1142,7 +1191,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			if tblStatus != ts.status {
 				ts.status = tblStatus
 				ts.lastEmit = time.Now()
-				log.emitTableStateChange(tbl, tblStatus, ts)
+				log.emitTableStateChange(tbl, tblStatus, ts, recorded(tbl.CompletedAt))
 				continue
 			}
 
@@ -1216,7 +1265,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			if state.IsState(curState, state.Apply.Failed) {
 				errorMsg = result.ErrorMessage
 			}
-			log.emitApplySummary(state.NormalizeState(curState), tableStates, applyStart, errorMsg)
+			log.emitApplySummary(state.NormalizeState(curState), tableStates, applyStart, parseRecordedTime(result.CompletedAt), recorded(result.CompletedAt), errorMsg)
 			return terminalWatchExit(result)
 		}
 
@@ -1241,6 +1290,45 @@ func tableLogKey(tbl *apitypes.TableProgressResponse) string {
 		return "task:" + tbl.TaskID
 	}
 	return fmt.Sprintf("legacy:%q/%q/%q/%q", tbl.Keyspace, tbl.Deployment, tbl.Target, tbl.TableName)
+}
+
+// parseRecordedTime reads a time the API recorded, or the zero time when
+// none was recorded or it does not parse.
+func parseRecordedTime(stamp string) time.Time {
+	if stamp == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		slog.Debug("progress time does not parse; using the time it was observed", "time", stamp, "error", err)
+		return time.Time{}
+	}
+	return t
+}
+
+// tableDuration is how long a table's step ran: from its recorded start to
+// its recorded end when both are known. Watched live, it is otherwise from
+// when the step started or was first seen until now. A replay that lacks
+// either recorded time reports no duration, since the time of the replay says
+// nothing about how long the step ran.
+func (e *logEmitter) tableDuration(tbl *apitypes.TableProgressResponse, ts *tableLogState) (time.Duration, bool) {
+	end, start := parseRecordedTime(tbl.CompletedAt), parseRecordedTime(tbl.StartedAt)
+	if !end.IsZero() && !start.IsZero() {
+		return end.Sub(start), true
+	}
+	if e.replay {
+		slog.Debug("replayed step has no recorded start or end; its duration is left out", "table", tbl.TableName, "task_id", tbl.TaskID)
+		return 0, false
+	}
+	return time.Since(ts.startedAt), true
+}
+
+// withDuration appends the duration field when the duration is known.
+func withDuration(kvs []string, d time.Duration, known bool) []string {
+	if !known {
+		return kvs
+	}
+	return append(kvs, "duration", ui.FormatHumanDuration(d))
 }
 
 // tableKVs returns the common identity and provenance fields for a table log line.
@@ -1291,27 +1379,24 @@ func appendShardSummary(kvs []string, shards []*apitypes.ShardProgressResponse) 
 }
 
 // emitTableStateChange emits a log line for a table state transition.
-func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, tblStatus string, ts *tableLogState) {
-	dur := ui.FormatHumanDuration(time.Since(ts.startedAt))
+func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, tblStatus string, ts *tableLogState, at time.Time) {
+	dur, known := e.tableDuration(tbl, ts)
 
 	switch tblStatus {
 	case state.Apply.Completed:
-		kvs := tableKVs("Table complete", tbl, ts)
-		kvs = append(kvs, "duration", dur)
+		kvs := withDuration(tableKVs("Table complete", tbl, ts), dur, known)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.RevertWindow:
-		kvs := tableKVs("Table deployed — revert window open", tbl, ts)
-		kvs = append(kvs, "duration", dur)
+		kvs := withDuration(tableKVs("Table deployed — revert window open", tbl, ts), dur, known)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.Failed:
-		kvs := tableKVs("Table failed", tbl, ts)
-		e.emit(append(kvs, "duration", dur)...)
+		e.emitAt(at, withDuration(tableKVs("Table failed", tbl, ts), dur, known)...)
 	case state.Apply.WaitingForCutover:
 		kvs := tableKVs("Waiting for cutover", tbl, ts)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.Recovering:
 		kvs := tableKVs(recoveringLogMessage(tbl), tbl, ts)
 		if tbl.RowsTotal > 0 && tbl.PercentComplete < 100 {
@@ -1324,22 +1409,22 @@ func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, t
 			}
 		}
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.CuttingOver:
 		kvs := tableKVs("Cutting over", tbl, ts)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.Stopped:
 		kvs := tableKVs("Table stopped", tbl, ts)
 		if tbl.PercentComplete > 0 || tbl.RowsCopied > 0 {
 			kvs = append(kvs, "progress", ui.FormatRowCopyPercent(int(tbl.PercentComplete), tbl.RowsCopied, tbl.RowsTotal))
 		}
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	default:
 		kvs := tableKVs("Table status changed", tbl, ts)
 		kvs = append(kvs, "status", tblStatus)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	}
 }
 
@@ -1377,7 +1462,7 @@ func (e *logEmitter) emitProgressHeartbeat(tbl *apitypes.TableProgressResponse, 
 }
 
 // emitApplySummary emits the final summary line when an apply reaches a terminal state.
-func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*tableLogState, applyStart time.Time, errorMsg string) {
+func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*tableLogState, applyStart, applyEnd, at time.Time, errorMsg string) {
 	var succeeded, failed, stopped, cancelled, reverted int
 	for _, ts := range tableStates {
 		switch ts.status {
@@ -1394,14 +1479,17 @@ func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*ta
 		}
 	}
 
-	dur := ui.FormatHumanDuration(time.Since(applyStart))
+	// A replay without a recorded end, or without a recorded start, leaves
+	// the duration out rather than measuring to the time of the replay.
+	end, known := applyEnd, !applyStart.IsZero()
+	if end.IsZero() {
+		end = time.Now()
+		known = known && !e.replay
+	}
 
 	total := succeeded + failed + stopped + cancelled + reverted
-	kvs := []string{
-		"msg", "Apply " + outcome,
-		"duration", dur,
-		"tables", fmt.Sprintf("%d/%d succeeded", succeeded, total),
-	}
+	kvs := withDuration([]string{"msg", "Apply " + outcome}, end.Sub(applyStart), known)
+	kvs = append(kvs, "tables", fmt.Sprintf("%d/%d succeeded", succeeded, total))
 	if failed > 0 {
 		kvs = append(kvs, "failed", fmt.Sprintf("%d", failed))
 	}
@@ -1418,7 +1506,7 @@ func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*ta
 		kvs = append(kvs, "error", errorMsg)
 	}
 
-	e.emit(kvs...)
+	e.emitAt(at, kvs...)
 }
 
 // isActiveStatus returns true if the table status represents an active (non-terminal) state.

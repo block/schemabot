@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -56,4 +57,32 @@ func TestStepStatementsReadsASetAsOneRowPerObject(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invoices")
 	})
+}
+
+// The progress rows that JSON and log output print read a set of new objects
+// as one row per statement. The row on the step's own table keeps the step's
+// progress; the other rows carry its identity, state and times, and a step
+// that is not a set keeps its row as it came.
+func TestProgressRowsPerStatementSplitsASetIntoRows(t *testing.T) {
+	set := &apitypes.TableProgressResponse{
+		TaskID: "task-001", TableName: "orders", Keyspace: "app", Status: "completed", ChangeType: "create",
+		StartedAt: "2026-12-04T10:00:00Z", CompletedAt: "2026-12-04T10:00:02Z", ProgressDetail: "created",
+		DDL: "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);",
+	}
+	plain := &apitypes.TableProgressResponse{TaskID: "task-002", TableName: "notes", Status: "completed", DDL: "ALTER TABLE app.notes ADD COLUMN body text"}
+
+	rows := ProgressRowsPerStatement(storage.DatabaseTypePostgres, "apply-set", []*apitypes.TableProgressResponse{set, plain})
+	require.Len(t, rows, 4)
+	assert.Equal(t, []string{"order_kind", "orders", "orders_kind_idx", "notes"}, []string{rows[0].TableName, rows[1].TableName, rows[2].TableName, rows[3].TableName})
+	assert.Equal(t, []string{"create_type", "create", "create_index"}, []string{rows[0].ChangeType, rows[1].ChangeType, rows[2].ChangeType})
+	assert.Equal(t, "created", rows[1].ProgressDetail, "the step's own table carries its progress")
+	for _, row := range rows[:3] {
+		assert.Equal(t, "task-001", row.TaskID)
+		assert.Equal(t, "completed", row.Status)
+		assert.Equal(t, "app", row.Keyspace)
+		assert.Equal(t, "2026-12-04T10:00:02Z", row.CompletedAt)
+	}
+	assert.Empty(t, rows[0].ProgressDetail)
+	assert.Contains(t, rows[0].DDL, "CREATE TYPE app.order_kind")
+	assert.Same(t, plain, rows[3], "a step that is not a set keeps its row")
 }

@@ -920,7 +920,8 @@ Output excerpt:
 
 ```text
 ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-  ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32);
+  ALTER TABLE `orders`
+      ADD COLUMN `discount_code` varchar(32);
 ```
 
 <details>
@@ -1015,7 +1016,8 @@ live view:
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1029,7 +1031,12 @@ without choosing another dialect.
 
 While an apply runs, `GET /api/progress/apply/{apply_id}` is the live view.
 `schemabot progress <apply_id> --json` prints one snapshot of the same
-document and never opens the interactive watcher.
+document and never opens the interactive watcher. On PostgreSQL, a step that
+creates an enum type with the tables that use it runs as one transaction, and
+the API reports it as one entry on the step's table. The CLI's JSON splits it
+into one entry per statement, as the terminal view does: the type, each
+table, and each index. Every entry carries the step's `task_id`, `status` and
+times, and only the entry on the step's own table carries its progress.
 Table entries identify the DDL and task state. Available metrics depend on the
 engine and execution phase: copying can report rows and percent complete;
 `eta_seconds` is an estimate and may be omitted. Do not interpret an absent ETA
@@ -1162,7 +1169,7 @@ confirmation only when the key is set and no table is pending:
 
 ```json
 "metadata": {
-  "cancel_decline": "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
+  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
 }
 ```
 
@@ -1202,7 +1209,7 @@ ever sent, and when the requests cannot be read.
     "operation": "cancel",
     "status": "failed",
     "revision": 0,
-    "error_message": "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
+    "error_message": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
     "requested_by": "cli:alice",
     "settled_at": "2026-03-04T17:22:41Z"
   }
@@ -1545,7 +1552,8 @@ change shows its diff:
   ── shop_001 ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (1 of 4 shards)
-       ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_created_at`(`created_at`);
        • Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.00% · 620 / 1,000 rows · ETA: 3m 15s
@@ -1671,7 +1679,8 @@ Output excerpt:
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -2035,7 +2044,8 @@ plan-example-42
        DROP TABLE `old_order_events`;
 
      ~ orders
-       ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32);
+       ALTER TABLE `orders`
+           ADD COLUMN `discount_code` varchar(32);
 
 ⚠️ Unsafe Changes Detected:
   1. old_orders: Dropping a table permanently deletes its data
@@ -2081,7 +2091,8 @@ schemabot apply -s ./schema -e staging --allow-unsafe --yield
 
 Staging
      ~ users
-       ALTER TABLE `users` DROP PRIMARY KEY;
+       ALTER TABLE `users`
+           DROP PRIMARY KEY;
 
 📋 Plan: 1 change refused
 
@@ -2113,7 +2124,8 @@ carries it gets no size line. A change the engine refuses carries
 
 ```text
      ~ orders
-       ALTER TABLE public.orders ADD COLUMN note text;
+       ALTER TABLE public.orders
+           ADD COLUMN note text;
        ℹ️ Changes the catalog only; no table rewrite.
 ```
 

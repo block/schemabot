@@ -1496,14 +1496,13 @@ func dialectForEngine(engine, applyID string) schema.Dialect {
 }
 
 // writeDDLLine writes the DDL statement as a sql code block below the table
-// name, drawing on the comment's shared DDL budget. A long one-clause ALTER
-// TABLE wraps as it does in the plan comment, so the block's copy button never
-// covers it. Each step keeps a row of its own here, since each reports its own
-// status.
+// name, drawing on the comment's shared DDL budget. The statement is laid out
+// as it is in the plan comment, its clauses beneath the table name. Each step
+// keeps a row of its own here, since each reports its own status.
 func writeDDLLine(sb *strings.Builder, dialect schema.Dialect, rawDDL string, budget *ddlBlockBudget) {
 	if rawDDL != "" {
 		sb.WriteString("\n")
-		writeSQLFencedBlock(sb, ddl.WrapLongAlterClause(dialect, ddl.FormatDDLForDialect(dialect, rawDDL), sqlBlockLineWidth), budget)
+		writeSQLFencedBlock(sb, ddl.FormatDDLForDialect(dialect, rawDDL), budget)
 	}
 }
 
@@ -2002,8 +2001,16 @@ func writeSummaryTableListWithOptions(sb *strings.Builder, data ApplyStatusComme
 			sb.WriteString("\n")
 		}
 
+		// A table's rows stay together, so a heading the previous row already
+		// wrote is not repeated over each of the table's statements.
+		previous := ""
 		for _, t := range g.tables {
-			writeSummaryTableEntry(sb, dialect, t, labelCompleted, applyFailed, budget)
+			heading := summaryTableHeading(t, labelCompleted, applyFailed)
+			if heading != previous {
+				sb.WriteString(heading)
+			}
+			previous = heading
+			writeSummaryTableDDL(sb, dialect, t, budget)
 		}
 
 		if groupCollapsed {
@@ -2034,51 +2041,51 @@ func groupStateEmoji(tables []TableProgressData) string {
 	return "✅"
 }
 
-// writeSummaryTableEntry writes a single table with a text outcome label and
-// DDL block. No emoji — the header carries the group state. labelCompleted
+// summaryTableHeading is a table row's heading: its name with a text outcome
+// label. No emoji — the header carries the group state. labelCompleted
 // controls whether completed tables get a label too: on a summary for an
 // unsuccessful apply, each row must answer "did this table make it?", so
 // completed tables are labeled explicitly. On a successful apply the header
 // already says every table completed, so the label would be noise.
-func writeSummaryTableEntry(sb *strings.Builder, dialect schema.Dialect, t TableProgressData, labelCompleted, applyFailed bool, budget *ddlBlockBudget) {
+func summaryTableHeading(t TableProgressData, labelCompleted, applyFailed bool) string {
 	normalized := state.NormalizeTaskStatus(t.Status)
 
 	switch normalized {
 	case state.Task.Completed:
 		if labelCompleted {
-			fmt.Fprintf(sb, "**%s** — Completed\n", inlineCode(t.TableName))
-		} else {
-			fmt.Fprintf(sb, "**%s**\n", inlineCode(t.TableName))
+			return fmt.Sprintf("**%s** — Completed\n", inlineCode(t.TableName))
 		}
+		return fmt.Sprintf("**%s**\n", inlineCode(t.TableName))
 	case state.Task.Failed:
 		label := "Failed"
 		if t.PercentComplete > 0 || t.RowsCopied > 0 {
 			label = fmt.Sprintf("Failed at %s", ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
 		}
-		fmt.Fprintf(sb, "**%s** — %s\n", inlineCode(t.TableName), label)
+		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), label)
 	case state.Task.Stopped:
 		label := "Stopped"
 		if t.PercentComplete > 0 || t.RowsCopied > 0 {
 			label = fmt.Sprintf("Stopped at %s", ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
 		}
-		fmt.Fprintf(sb, "**%s** — %s\n", inlineCode(t.TableName), label)
+		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), label)
 	case state.Task.Reverted:
-		fmt.Fprintf(sb, "**%s** — Reverted\n", inlineCode(t.TableName))
+		return fmt.Sprintf("**%s** — Reverted\n", inlineCode(t.TableName))
 	case state.Task.Cancelled:
-		fmt.Fprintf(sb, "**%s** — %s\n", inlineCode(t.TableName), presentation.ReadCancelledTask(tableFacts(t, apitypes.BuildWork{}), tableBegan(t), applyFailed).Label)
+		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), presentation.ReadCancelledTask(tableFacts(t, apitypes.BuildWork{}), tableBegan(t), applyFailed).Label)
 	default:
 		// Unknown or in-flight statuses still get a visible label — a bare
 		// table name reads as success, which is wrong for anything but
 		// completed.
-		fmt.Fprintf(sb, "**%s** — %s\n", inlineCode(t.TableName), taskOutcomeLabel(normalized))
+		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), taskOutcomeLabel(normalized))
 	}
+}
 
+// writeSummaryTableDDL writes a table row's statement under its heading.
+func writeSummaryTableDDL(sb *strings.Builder, dialect schema.Dialect, t TableProgressData, budget *ddlBlockBudget) {
 	if t.DDL != "" {
 		writeSQLFencedBlock(sb, ddl.FormatDDLForDialect(dialect, t.DDL), budget)
-		sb.WriteString("\n")
-	} else {
-		sb.WriteString("\n")
 	}
+	sb.WriteString("\n")
 }
 
 // taskOutcomeLabel says where a table was left when the apply stopped running.

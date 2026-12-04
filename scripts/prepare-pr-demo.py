@@ -8,7 +8,7 @@ import json,re,runpy
 root=Path(__file__).resolve().parent.parent
 m=runpy.run_path(str(root/'scripts/render-pr-mockups.py'))
 sections=m['load_sections']();cache={}
-ddl='ALTER TABLE `users` ADD INDEX `idx_email_created`(`email`, `created_at`);'
+ddl='ALTER TABLE `users`\n    ADD INDEX `idx_email_created`(`email`, `created_at`);'
 def common(s):
  # The recording shows every comment at one demo time, whatever time the preview rendered.
  return re.sub(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC','2026-09-01 10:00:00 UTC',m['prepare'](s))

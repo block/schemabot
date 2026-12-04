@@ -1090,7 +1090,7 @@ func TestRenderMultiEnvPlanComment_SingleChangeInline(t *testing.T) {
 
 	assert.NotContains(t, rendered, "<details>", "a single change renders inline, not collapsed")
 	assert.Contains(t, rendered, "```sql")
-	assert.Contains(t, rendered, "ALTER TABLE `orders` ADD COLUMN `x` int")
+	assert.Contains(t, rendered, "ALTER TABLE `orders`\n    ADD COLUMN `x` int")
 	// The plan summary still appears (below the inline DDL).
 	assert.Contains(t, rendered, "📋 **Plan**")
 }

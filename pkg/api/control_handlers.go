@@ -132,9 +132,9 @@ func ControlOperationErrorCode(err error) string {
 // for each state the pull request can be in.
 func rollbackRevertRemedy(apply *storage.Apply) string {
 	if apply.Repository == "" || apply.PullRequest <= 0 {
-		return fmt.Sprintf("To undo apply %s, apply schema files without its change.", apply.ApplyIdentifier)
+		return fmt.Sprintf("To undo %s, apply schema files without its change.", apply.ApplyIdentifier)
 	}
-	return fmt.Sprintf("To undo apply %s, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", apply.ApplyIdentifier)
+	return fmt.Sprintf("To undo %s, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", apply.ApplyIdentifier)
 }
 
 // RollbackUndoError refuses a rollback for good: the apply cannot be rolled
@@ -185,11 +185,11 @@ func rollbackNotCapturedConflict(apply *storage.Apply, plan *storage.Plan) error
 		if data == nil || data.OriginalFilesCaptured || len(data.RollbackBlockers) == 0 {
 			continue
 		}
-		prefix := fmt.Sprintf("apply %s can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace %s: ",
+		prefix := fmt.Sprintf("%s can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace %s: ",
 			apply.ApplyIdentifier, namespace)
 		return rollbackUndoConflict(apply, prefix+rollbackBlockerList(data.RollbackBlockers, rollbackUndoBudget(apply, prefix)))
 	}
-	return rollbackUndoConflict(apply, fmt.Sprintf("apply %s can't be rolled back: its plan didn't save the schema it started from", apply.ApplyIdentifier))
+	return rollbackUndoConflict(apply, fmt.Sprintf("%s can't be rolled back: its plan didn't save the schema it started from", apply.ApplyIdentifier))
 }
 
 // rollbackBlockerList names a namespace's rollback blockers with why, as many
@@ -381,14 +381,14 @@ func (s *Service) notLatestApplyConflict(ctx context.Context, applyStore storage
 			append(apply.LogAttrs(), "latest_task_id", latestTask.TaskIdentifier)...)
 	}
 	if latest == nil {
-		return rollbackUndoConflict(apply, fmt.Sprintf("apply %s can't be rolled back: a later schema change completed on %s in %s, and only the latest one can be rolled back",
+		return rollbackUndoConflict(apply, fmt.Sprintf("%s can't be rolled back: a later schema change completed on %s in %s, and only the latest one can be rolled back",
 			apply.ApplyIdentifier, apply.Database, apply.Environment))
 	}
 	if latest.IsRollback() {
-		return rollbackUndoConflict(apply, fmt.Sprintf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s, a rollback; rolling it back redoes the change it undid",
+		return rollbackUndoConflict(apply, fmt.Sprintf("%s can't be rolled back: only the latest schema change on %s in %s can be, and that is %s%s, a rollback; rolling it back redoes the change it undid",
 			apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest)))
 	}
-	return rollbackUndoConflict(apply, fmt.Sprintf("apply %s can't be rolled back: only the latest schema change on %s in %s can be, and that is apply %s%s",
+	return rollbackUndoConflict(apply, fmt.Sprintf("%s can't be rolled back: only the latest schema change on %s in %s can be, and that is %s%s",
 		apply.ApplyIdentifier, apply.Database, apply.Environment, latest.ApplyIdentifier, applyPullRequestRef(latest)))
 }
 
@@ -469,25 +469,25 @@ func rollbackIncompleteRefusal(apply *storage.Apply) error {
 	id := apply.ApplyIdentifier
 	switch {
 	case apply.SupersededBy != "":
-		return controlConflictf("apply %s was superseded by apply %s, which took over its unfinished work, so it cannot be started or rolled back. Check apply %s for the outcome of this work, and roll that apply back once it completes.", id, apply.SupersededBy, apply.SupersededBy)
+		return controlConflictf("%s was superseded by %s, which took over its unfinished work, so it cannot be started or rolled back. Check %s for the outcome of this work, and roll it back once it completes.", id, apply.SupersededBy, apply.SupersededBy)
 	case state.IsState(apply.State, state.Apply.Reverted):
-		return controlConflictf("apply %s was reverted, so its change is already undone and there is nothing to roll back.", id)
+		return controlConflictf("%s was reverted, so its change is already undone and there is nothing to roll back.", id)
 	case state.IsState(apply.State, state.Apply.Stopped):
-		return controlConflictf("apply %s is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.", id)
+		return controlConflictf("%s is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.", id)
 	case state.IsState(apply.State, state.Apply.WaitingForDeploy):
-		return controlConflictf("apply %s is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.", id)
+		return controlConflictf("%s is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.", id)
 	case state.IsState(apply.State, state.Apply.WaitingForCutover):
-		return controlConflictf("apply %s is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.", id)
+		return controlConflictf("%s is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.", id)
 	case state.IsState(apply.State, state.Apply.RevertWindow):
-		return controlConflictf("apply %s is in its revert window; rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.", id)
+		return controlConflictf("%s is in its revert window; rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.", id)
 	case state.IsState(apply.State, state.Apply.Paused):
-		return controlConflictf("apply %s is paused after a failed deployment; rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.", id)
+		return controlConflictf("%s is paused after a failed deployment; rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.", id)
 	case state.IsState(apply.State, state.Apply.FailedRetryable):
-		return controlConflictf("apply %s is waiting for a retry; rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.", id)
+		return controlConflictf("%s is waiting for a retry; rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.", id)
 	case state.IsTerminalApplyState(apply.State):
-		return rollbackUndoConflict(apply, fmt.Sprintf("apply %s is %s; rollback requires a completed apply", id, apply.State))
+		return rollbackUndoConflict(apply, fmt.Sprintf("%s is %s; rollback requires a completed apply", id, apply.State))
 	default:
-		return controlConflictf("apply %s is %s; rollback requires a completed apply. Run the rollback again after it completes.", id, apply.State)
+		return controlConflictf("%s is %s; rollback requires a completed apply. Run the rollback again after it completes.", id, apply.State)
 	}
 }
 

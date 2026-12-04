@@ -840,7 +840,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		body := requireComment(t, comments, "revalidation rejection comment")
 		assert.Contains(t, body, "Rollback Not Allowed")
 		assert.Contains(t, body, "No completed schema change task found")
-		assert.Contains(t, body, "To undo apply apply-123, revert the change in the schema files of this PR", "the refusal names the next step for this open PR")
+		assert.Contains(t, body, "To undo apply-123, revert the change in the schema files of this PR", "the refusal names the next step for this open PR")
 		assert.NotContains(t, body, "if it merged", "the comment names only the open PR's way to undo the apply")
 	})
 
@@ -867,7 +867,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, retry)
 		body := requireComment(t, comments, "revalidation rejection comment")
-		assert.Contains(t, body, "To undo apply apply-123, apply schema files without its change: revert it in its open PR, or in a new PR if it merged")
+		assert.Contains(t, body, "To undo apply-123, apply schema files without its change: revert it in its open PR, or in a new PR if it merged")
 	})
 
 	// A failed release does not turn a deterministic rejection into a

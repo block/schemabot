@@ -43,12 +43,6 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	if err != nil {
 		return err
 	}
-	// --json leaves no room for a prompt, and a cancel cannot be resumed, so
-	// the operator's approval has to arrive as a flag.
-	if cmd.JSON && !cmd.AutoApprove {
-		return fmt.Errorf("cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply %s permanently", cmd.ApplyID)
-	}
-
 	var result *apitypes.ProgressResponse
 	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
 		var loadErr error
@@ -84,6 +78,9 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	// sent and gets the engine's answer when it arrives.
 	if !cmd.AutoApprove {
 		if reason := cancelDeclinedNow(result); reason != "" {
+			if cmd.JSON {
+				return cmd.writeDeclinedNowAck(curState, reason)
+			}
 			templates.WriteCancelNotSent(templates.CancelNotSentData{
 				Database:    cmd.Database,
 				Environment: cmd.Environment,
@@ -91,6 +88,13 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 				Reason:      reason,
 			})
 			return cancelNotCarriedOut()
+		}
+		// --json leaves no room for a prompt, and a cancel cannot be resumed,
+		// so the operator's approval has to arrive as a flag. This comes after
+		// the decline check, so the flag is never asked for a cancel the step
+		// would decline.
+		if cmd.JSON {
+			return fmt.Errorf("cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply %s permanently", cmd.ApplyID)
 		}
 		fmt.Printf("About to permanently cancel the schema change for %s (state: %s).\n",
 			formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment), ui.TerminalSafeLine(curState))
@@ -212,6 +216,25 @@ func (cmd *CancelCmd) writeSettledAck(before string, settled cancelSettlement, l
 		return cancelNotCarriedOut()
 	}
 	return nil
+}
+
+// writeDeclinedNowAck prints, for --json, a cancel that was not sent because
+// the step running now declines a cancel. It reads the same as a cancel the
+// step declined after it was sent: the schema change keeps running, and
+// nothing is left pending.
+func (cmd *CancelCmd) writeDeclinedNowAck(applyState, reason string) error {
+	if err := writeJSON(controlAck{
+		Operation:   cancelOperation,
+		ApplyID:     cmd.ApplyID,
+		Database:    cmd.Database,
+		Environment: cmd.Environment,
+		Outcome:     controlOutcomeDeclined,
+		State:       applyState,
+		Reason:      reason,
+	}); err != nil {
+		return err
+	}
+	return cancelNotCarriedOut()
 }
 
 // cancelNotCarriedOut is the status of a cancel that leaves the schema change

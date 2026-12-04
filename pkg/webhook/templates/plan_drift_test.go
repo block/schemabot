@@ -451,7 +451,7 @@ func TestRenderPlanComment_OneTargetPlanRendersOnceAndCountsTheTargets(t *testin
 
 	out := RenderPlanComment(data)
 	assert.NotContains(t, out, "### ", "one plan renders with no target heading")
-	assert.Contains(t, out, "```sql\nALTER TABLE `users` ADD COLUMN `email` varchar(255)")
+	assert.Contains(t, out, "```sql\nALTER TABLE `users`\n    ADD COLUMN `email` varchar(255)")
 	assert.Contains(t, out, "📋 **Plan**: **1** table to alter · rolling out to all 3 targets\n")
 
 	// Under a limit of two operations at once, the third target waits its
@@ -615,7 +615,7 @@ func TestRenderPlanComment_ConvergedPrimaryDoesNotReadAsNoOp(t *testing.T) {
 	out := RenderPlanComment(data)
 	assert.NotContains(t, out, "✅", "a rollout with work left is not all clear")
 	assert.NotContains(t, out, "### ", "one plan renders with no target heading")
-	assert.Contains(t, out, "```sql\nALTER TABLE `users` ADD COLUMN `email` varchar(255)")
+	assert.Contains(t, out, "```sql\nALTER TABLE `users`\n    ADD COLUMN `email` varchar(255)")
 	assert.Contains(t, out, "📋 **Plan**: **1** table to alter · rolling out to targets `primary/testapp_2`, `primary/testapp_3`\n")
 	assert.NotContains(t, out, "`primary/testapp_1`", "the target already there is not named")
 	assert.Contains(t, out, "▶️ **To apply**, comment:\n```\nschemabot apply -e production\n```\n",
@@ -640,7 +640,7 @@ func TestRenderPlanComment_ConvergedPrimaryApplyAsksForConfirmation(t *testing.T
 	out := RenderPlanComment(data)
 	cause := "⚠️ **The plan for target `primary/testapp_2` changed before this apply could start**\n" +
 		"- `users` (alter) now runs a different statement\n\n"
-	plan := "```sql\nALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	plan := "```sql\nALTER TABLE `users`\n    ADD COLUMN `email` varchar(255)"
 	require.Contains(t, out, cause)
 	require.Contains(t, out, plan)
 	assert.Less(t, strings.Index(out, cause), strings.Index(out, plan), "the cause leads the targets' plans")
@@ -700,7 +700,7 @@ func TestRenderPlanComment_ConvergedPrimaryWithRefusedMemberWorkOffersNoApply(t 
 	data.MemberApplyRefusal = `its plan carries changes its target's engine refuses`
 
 	out := RenderPlanComment(data)
-	assert.Contains(t, out, "```sql\nALTER TABLE `users` ADD COLUMN `email` varchar(255)",
+	assert.Contains(t, out, "```sql\nALTER TABLE `users`\n    ADD COLUMN `email` varchar(255)",
 		"the other targets' plans are still shown")
 	assert.Contains(t, out, "⚠️ **This PR cannot apply every target's plan**: target `primary/testapp_2`: its plan carries changes its target's engine refuses.")
 	assert.Contains(t, out, "The schema check keeps blocking merge until every target has the change.")
@@ -1225,7 +1225,7 @@ func TestRenderUnsafeChangesBlocked_NamesOtherTargetsChanges(t *testing.T) {
 
 	out := RenderUnsafeChangesBlocked(data)
 	assert.Contains(t, out, "Apply rejected**: 1 unsafe change detected\n1. `bikes` on targets `primary/testapp_2`, `primary/testapp_3`: has_timestamp: column created_at uses TIMESTAMP\n")
-	assert.Contains(t, out, "```sql\nALTER TABLE `users` ADD COLUMN `email` varchar(255);\n```\n",
+	assert.Contains(t, out, "```sql\nALTER TABLE `users`\n    ADD COLUMN `email` varchar(255);\n```\n",
 		"the refusal shows the plan the targets would run")
 	assert.Contains(t, out, "📋 **Plan**: **1** table to alter · rolling out to targets `primary/testapp_2`, `primary/testapp_3`\n")
 	assert.NotContains(t, out, "No schema changes detected\n\n---", "the refusal does not read as a no-op when other targets have work")

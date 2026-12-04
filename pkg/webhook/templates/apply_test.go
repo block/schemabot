@@ -8,14 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
-	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func withTemplateTimestamp(t *testing.T, timestamp string) {
@@ -2170,13 +2170,12 @@ func TestSummaryEntryReadsAFinishedCopyAsDone(t *testing.T) {
 		{status: state.Task.Cancelled, want: "**`users`** — Cancelled at 100.00%"},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
-			var sb strings.Builder
-			writeSummaryTableEntry(&sb, schema.DialectMySQL, TableProgressData{
+			heading := summaryTableHeading(TableProgressData{
 				TableName: "users", Status: tc.status,
 				RowsCopied: 3_261_100_506, RowsTotal: 3_291_032_158, PercentComplete: 100,
-			}, true, false, nil)
-			assert.Contains(t, sb.String(), tc.want)
-			assert.NotContains(t, sb.String(), "99.09%")
+			}, true, false)
+			assert.Contains(t, heading, tc.want)
+			assert.NotContains(t, heading, "99.09%")
 		})
 	}
 }
@@ -2971,7 +2970,7 @@ func TestRenderApplySummaryComment_Rollback(t *testing.T) {
 	assert.NotContains(t, completed, "Schema Change Applied")
 	assert.Contains(t, completed, "<details><summary>Apply details (1 table)</summary>")
 	assert.Contains(t, completed, "_Apply ID: `apply-123`_")
-	assert.Contains(t, completed, "ALTER TABLE `users` DROP INDEX `idx_email`")
+	assert.Contains(t, completed, "ALTER TABLE `users`\n    DROP INDEX `idx_email`")
 
 	plural := data
 	plural.Tables = append(plural.Tables,
@@ -3047,5 +3046,30 @@ func TestPriorCheckCommentsQuoteRequestedDatabase(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			assert.Contains(t, comment, "**Production database requested**: `` orders` old heading ``\n\n")
 		})
+	}
+}
+
+// A table that runs several statements in one apply, such as the steps that
+// add a NOT NULL online, keeps its rows together in the applied summary, and
+// its heading is written once above them rather than over each statement.
+func TestApplySummaryWritesATablesHeadingOnceOverItsStatements(t *testing.T) {
+	steps := []string{
+		"ALTER TABLE accounts ADD CONSTRAINT accounts_email_nn CHECK (email IS NOT NULL) NOT VALID",
+		"ALTER TABLE accounts VALIDATE CONSTRAINT accounts_email_nn",
+		"ALTER TABLE accounts ALTER COLUMN email SET NOT NULL",
+		"ALTER TABLE accounts DROP CONSTRAINT accounts_email_nn",
+	}
+	data := ApplyStatusCommentData{Database: "testapp", Environment: "staging", State: state.Apply.Completed, Engine: "PostgreSQL"}
+	for _, stmt := range steps {
+		data.Tables = append(data.Tables, TableProgressData{TableName: "accounts", Status: state.Task.Completed, DDL: stmt})
+	}
+	data.Tables = append(data.Tables, TableProgressData{TableName: "orders", Status: state.Task.Completed, DDL: "ALTER TABLE orders ADD COLUMN note text"})
+
+	out := RenderApplySummaryComment(data)
+
+	assert.Equal(t, 1, strings.Count(out, "**`accounts`**"), "one heading over the table's statements")
+	assert.Equal(t, 1, strings.Count(out, "**`orders`**"))
+	for _, stmt := range []string{"VALIDATE CONSTRAINT accounts_email_nn", "SET NOT NULL", "DROP CONSTRAINT accounts_email_nn"} {
+		assert.Contains(t, out, stmt, "every statement keeps its block")
 	}
 }

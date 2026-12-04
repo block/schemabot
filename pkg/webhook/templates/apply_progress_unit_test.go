@@ -84,9 +84,9 @@ func TestRenderApplySummaryComment_MultiStatementTableCountsStatements(t *testin
 
 		assert.Contains(t, out, "1 of 3 statements completed before failure.")
 		assert.NotContains(t, out, "3 tables")
-		assert.Contains(t, out, "ALTER TABLE users ADD COLUMN last_seen_at timestamptz")
-		assert.Contains(t, out, "CREATE INDEX CONCURRENTLY idx_users_last_seen_at ON users USING btree (last_seen_at);")
-		assert.Contains(t, out, "ALTER TABLE sessions ADD COLUMN payload jsonb")
+		assert.Contains(t, out, "ALTER TABLE users\n    ADD COLUMN last_seen_at timestamptz")
+		assert.Contains(t, out, "CREATE INDEX CONCURRENTLY idx_users_last_seen_at\n    ON users USING btree (last_seen_at);")
+		assert.Contains(t, out, "ALTER TABLE sessions\n    ADD COLUMN payload jsonb")
 	})
 
 	t.Run("stopped", func(t *testing.T) {
