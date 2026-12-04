@@ -59,7 +59,7 @@ func (e *Engine) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 	if e.pullCredentials == nil || e.pullCredentials.DSN == "" {
 		return nil, fmt.Errorf("pull PostgreSQL database %q: DSN credentials are required", e.pullDatabase)
 	}
-	pool, closePool, err := openTargetPool(ctx, e.pullCredentials)
+	pool, closePool, err := openTargetPoolWithLimit(ctx, e.pullCredentials, pullMaxConns(req))
 	if err != nil {
 		return nil, fmt.Errorf("pull PostgreSQL database %q: %w", e.pullDatabase, err)
 	}
@@ -244,6 +244,22 @@ func (p baselinePolicy) exclusionReason(table string) string {
 		return engine.ExemptReasonArchiveNaming
 	}
 	return ""
+}
+
+// minPullConns is the fewest connections a pull can run on: pg-sprite proves
+// session affinity on a second connection while it opens the pool.
+const minPullConns = 2
+
+// pullMaxConns is the pool size a pull's caller asked for, raised to the
+// fewest the pull can run on, or zero when the caller set no limit. The
+// introspection concurrency follows the pool's size, so the pull never holds
+// more connections than this.
+func pullMaxConns(req *ternv1.PullSchemaRequest) int32 {
+	limit := req.GetMaxConnections()
+	if limit == 0 {
+		return 0
+	}
+	return int32(max(limit, minPullConns))
 }
 
 // baselineIntrospectionConcurrency caps how many tables a baseline render

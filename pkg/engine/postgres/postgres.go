@@ -311,6 +311,14 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 // the caller wraps them with both. The returned close releases the pool and
 // the validation connection.
 func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Pool, func(), error) {
+	return openTargetPoolWithLimit(ctx, creds, 0)
+}
+
+// openTargetPoolWithLimit is openTargetPool with the pool capped at maxConns
+// connections, or at the pool's own default when maxConns is zero. The
+// validation connection does not count against the cap: it is closed as soon
+// as its ping returns, before the pool dials.
+func openTargetPoolWithLimit(ctx context.Context, creds *engine.Credentials, maxConns int32) (*pgxpool.Pool, func(), error) {
 	caPath, err := caCertPath(creds)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve PostgreSQL CA certificate: %w", err)
@@ -323,6 +331,10 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 	if err != nil {
 		return nil, nil, fmt.Errorf("open PostgreSQL connection: %w", err)
 	}
+	// The validation connection only proves the target accepts the session.
+	// With no idle slot it closes as soon as the ping returns, so it holds no
+	// session while the pool does the work.
+	db.SetMaxIdleConns(0)
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
 	if err := db.PingContext(ctx); err != nil {
@@ -334,6 +346,7 @@ func openTargetPool(ctx context.Context, creds *engine.Credentials) (*pgxpool.Po
 		utils.CloseAndLog(db)
 		return nil, nil, fmt.Errorf("build pg-sprite pool config: %w", err)
 	}
+	poolCfg.MaxConns = maxConns
 	pool, err := dbconn.NewPool(ctx, poolCfg)
 	if err != nil {
 		utils.CloseAndLog(db)
