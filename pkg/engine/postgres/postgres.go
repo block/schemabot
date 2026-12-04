@@ -423,9 +423,6 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// creates; any other table that uses a type or label this plan
 		// creates is refused, naming the type to apply first.
 		var enumChanges []engine.TableChange
-		// shapeRefusals are the tables whose row security the path cannot
-		// manage. Each is fixed in its own file, so the plan lists them all.
-		var shapeRefusals []error
 		// extensions are the schemas the namespace's files' unqualified
 		// names also resolve against, the way the target's own sessions
 		// resolve them. Each change a table file plans records them, so an
@@ -564,9 +561,12 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if !matched {
 					rlsChanges, rlsAdvisories, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
 					if errors.As(err, new(*rowSecurityShapeError)) {
-						slog.Info("PostgreSQL plan refuses a table's row security shape; planning the other files to list every such table",
+						slog.Info("PostgreSQL plan blocks a table whose row security shape the path cannot manage; planning the other files",
 							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
-						shapeRefusals = append(shapeRefusals, err)
+						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+							return nil, refusal
+						}
+						desiredTables[file.Table()] = true
 						continue
 					}
 					if err != nil {
@@ -740,7 +740,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err != nil {
 			return nil, err
 		}
-		refusals := slices.Concat(shapeRefusals, cycleRefusals, typeRefusals, setRefusals)
+		refusals := slices.Concat(cycleRefusals, typeRefusals, setRefusals)
 		if refusal := problems.refusal(); refusal != nil && len(refusals) > 0 {
 			slog.Info("PostgreSQL plan lists the schema files to fix; the tables refused for another reason are listed by the plan after them",
 				"database", req.Database, "namespace", namespace, "files", len(problems.problems), "other_refusals", len(refusals))
