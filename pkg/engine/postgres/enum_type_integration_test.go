@@ -705,7 +705,7 @@ func TestEngineApplyAddsAColumnOfANewTypeToAnExistingTableWithTheTypesCreate(t *
 		"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
 		"CREATE TABLE public.orders (id bigint PRIMARY KEY, status order_status NOT NULL)",
 		"ALTER TABLE public.customers ADD COLUMN last_status order_status",
-	}, plannedStatements(t, change.DDL))
+	}, splitStatements(t, change.DDL))
 
 	outcomes := applyPlannedSteps(t, eng, dsn, plan)
 	require.Len(t, outcomes, 1)
@@ -743,7 +743,7 @@ func TestEngineApplyLeavesNoTypeWhenTheExistingTableRefusesItsColumn(t *testing.
 	assert.Equal(t, []string{
 		"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
 		"ALTER TABLE public.customers ADD COLUMN last_status order_status",
-	}, plannedStatements(t, change.DDL))
+	}, splitStatements(t, change.DDL))
 	_, err = db.ExecContext(t.Context(), `ALTER TABLE public.customers ADD COLUMN last_status text`)
 	require.NoError(t, err)
 
@@ -810,7 +810,7 @@ func TestEngineApplyAddsAPlainColumnBesideAColumnOfANewType(t *testing.T) {
 	change := plan.Changes[0].TableChanges[0]
 	assert.Equal(t, ddl.StatementAlterTable, change.Operation)
 	assert.Empty(t, change.ExecutionMode)
-	statements := plannedStatements(t, change.DDL)
+	statements := splitStatements(t, change.DDL)
 	require.Len(t, statements, 3)
 	assert.Equal(t, "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')", statements[0])
 	assert.ElementsMatch(t, []string{
@@ -825,8 +825,8 @@ func TestEngineApplyAddsAPlainColumnBesideAColumnOfANewType(t *testing.T) {
 	require.NoError(t, err, "both columns exist")
 }
 
-// plannedStatements splits a planned change's DDL into its statements.
-func plannedStatements(t *testing.T, script string) []string {
+// splitStatements splits a planned change's DDL into its statements.
+func splitStatements(t *testing.T, script string) []string {
 	t.Helper()
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	require.NoError(t, err)
