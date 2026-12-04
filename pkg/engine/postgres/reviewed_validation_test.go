@@ -41,7 +41,7 @@ func TestTableChangesRecordsTheReviewedValidation(t *testing.T) {
 		report := pgplan.NewReport(pgplan.SourceDiff)
 		report.Table = "orders"
 		report.Statements = []pgplan.Statement{st}
-		changes, _, _, err := tableChanges(report, parser)
+		changes, _, _, err := tableChanges(report, parser, nil)
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		return changes[0]

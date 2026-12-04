@@ -75,7 +75,7 @@ func TestTableChangesRunsAForeignKeyDropAsAReviewedUnsafeStep(t *testing.T) {
 	drop.Destructive = true
 	drop.Drops = ordersUserFK()
 
-	changes, _, unrecognized, err := tableChanges(ordersReport(drop), parser)
+	changes, _, unrecognized, err := tableChanges(ordersReport(drop), parser, nil)
 	require.NoError(t, err)
 	assert.Empty(t, unrecognized)
 	require.Len(t, changes, 1)
@@ -180,7 +180,7 @@ func TestTableChangesNamesWhyAForeignKeyDropIsRefused(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			changes, _, unrecognized, err := tableChanges(tt.report, parser)
+			changes, _, unrecognized, err := tableChanges(tt.report, parser, nil)
 			require.NoError(t, err)
 			assert.Empty(t, unrecognized)
 			var drop *engine.TableChange

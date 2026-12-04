@@ -58,10 +58,10 @@ func commitStep(wait string) string {
 // A manual path the planner names that this build has no sentence for is
 // returned as unrecognized planner vocabulary, so the caller renders the
 // generic refusal and reports the value with the plan's identifiers.
-func dependentObjectCauses(decisions []planner.Decision) ([]refusalCause, *unrecognizedPlannerVocabulary) {
+func dependentObjectCauses(decisions []planner.Decision, policies *declaredPolicies) ([]refusalCause, *unrecognizedPlannerVocabulary) {
 	var causes []refusalCause
 	for _, d := range decisions {
-		blockers, unknown := blockingObjectCauses(d)
+		blockers, unknown := blockingObjectCauses(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
@@ -88,11 +88,11 @@ func dependentObjectCauses(decisions []planner.Decision) ([]refusalCause, *unrec
 // instead, since recreating them around it would block the table for the
 // whole rewrite. Views that read those views are dropped with them, in the
 // order PostgreSQL accepts.
-func viewsCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabulary) {
+func viewsCause(d planner.Decision, policies *declaredPolicies) (refusalCause, *unrecognizedPlannerVocabulary) {
 	switch d.Kind {
 	case pgstatement.OpAlterColumnType:
 		if retypeMovesDependentsToNewColumn(d) {
-			return expandContractWithViewsCause(d), nil
+			return expandContractWithViewsCause(d, policies), nil
 		}
 		wait, unknown := retypeWait(d)
 		if unknown != nil {
@@ -157,9 +157,9 @@ func recreateViewsStep(d planner.Decision, views, how string) string {
 // any of the others block gets one recipe that moves them all out of the
 // way at once, since PostgreSQL refuses the change while any of them
 // stands and a recipe per kind would each fail while the others stand.
-func blockingObjectCauses(d planner.Decision) ([]refusalCause, *unrecognizedPlannerVocabulary) {
+func blockingObjectCauses(d planner.Decision, policies *declaredPolicies) ([]refusalCause, *unrecognizedPlannerVocabulary) {
 	if retypeBlockedByViewsAndOthers(d) {
-		cause, unknown := retypeBlockedByViewsAndOthersCause(d)
+		cause, unknown := retypeBlockedByViewsAndOthersCause(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
@@ -167,13 +167,13 @@ func blockingObjectCauses(d planner.Decision) ([]refusalCause, *unrecognizedPlan
 	}
 	var causes []refusalCause
 	if len(d.DependentViews) > 0 {
-		cause, unknown := viewsCause(d)
+		cause, unknown := viewsCause(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
 		causes = append(causes, cause)
 	}
-	others, unknown := recreatableAndGeneratedCauses(d)
+	others, unknown := recreatableAndGeneratedCauses(d, policies)
 	if unknown != nil {
 		return nil, unknown
 	}
@@ -195,9 +195,9 @@ func retypeBlockedByViewsAndOthers(d planner.Decision) bool {
 // read a generated column the path drops. A change that rewrites the table
 // and that no generated column blocks moves the dependents to a new column
 // instead.
-func retypeBlockedByViewsAndOthersCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabulary) {
+func retypeBlockedByViewsAndOthersCause(d planner.Decision, policies *declaredPolicies) (refusalCause, *unrecognizedPlannerVocabulary) {
 	if retypeMovesDependentsToNewColumn(d) {
-		return expandContractWithViewsCause(d), nil
+		return expandContractWithViewsCause(d, policies), nil
 	}
 	wait, unknown := retypeWait(d)
 	if unknown != nil {
@@ -250,26 +250,12 @@ func expandContractSteps(move ...string) []string {
 // block: a new column of the new type takes the dependents over, each step
 // its own change. The views move to it in one transaction, so no reader
 // finds them missing.
-func expandContractWithViewsCause(d planner.Decision) refusalCause {
+func expandContractWithViewsCause(d planner.Decision, policies *declaredPolicies) refusalCause {
 	readers := append(viewReaderParts(d), recreatableDependentParts(d)...)
 	n := len(d.DependentViews) + len(d.DependentPolicies) + len(d.DependentTriggers) + len(d.DependentRules)
-	var outside []string
-	if k := len(d.DependentTriggers); k > 0 {
-		outside = append(outside, plural(k, "the trigger", "the triggers"))
-	}
-	if k := len(d.DependentRules); k > 0 {
-		outside = append(outside, plural(k, "the rule", "the rules"))
-	}
 	var move []string
-	var others []string
-	if k := len(d.DependentPolicies); k > 0 {
-		others = append(others, plural(k, "the policy in the schema file that declares it", "the policies in the schema files that declare them"))
-	}
-	if len(outside) > 0 {
-		others = append(others, listing(outside)+" outside SchemaBot")
-	}
-	if len(others) > 0 {
-		move = append(move, "Change "+listing(others)+" to read the new column.")
+	if others := recreatableDependentsWhere(d, policies); others != "" {
+		move = append(move, "Change "+others+" to read the new column.")
 	}
 	them := plural(viewsDropped(d), "it", "them")
 	recreate := fmt.Sprintf("Outside SchemaBot, in one transaction, drop %s and recreate %s%s reading the new column, restoring %s.%s",
@@ -462,7 +448,7 @@ func viewsRestore(d planner.Decision) string {
 // while any of them stands, so a type change they all block gets one recipe
 // that moves every one of them out of the way at once, rather than a recipe
 // per kind that each fails while the others stand.
-func recreatableAndGeneratedCauses(d planner.Decision) ([]refusalCause, *unrecognizedPlannerVocabulary) {
+func recreatableAndGeneratedCauses(d planner.Decision, policies *declaredPolicies) ([]refusalCause, *unrecognizedPlannerVocabulary) {
 	recreatable := len(d.DependentPolicies)+len(d.DependentTriggers)+len(d.DependentRules) > 0
 	generated := len(d.DependentGeneratedColumns) > 0
 	switch {
@@ -473,13 +459,13 @@ func recreatableAndGeneratedCauses(d planner.Decision) ([]refusalCause, *unrecog
 		}
 		return []refusalCause{cause}, nil
 	case recreatable && generated:
-		cause, unknown := recreatableDependentsCause(d)
+		cause, unknown := recreatableDependentsCause(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
 		return []refusalCause{cause, generatedColumnsCause(d.Kind, d.DependentGeneratedColumns)}, nil
 	case recreatable:
-		cause, unknown := recreatableDependentsCause(d)
+		cause, unknown := recreatableDependentsCause(d, policies)
 		if unknown != nil {
 			return nil, unknown
 		}
@@ -542,18 +528,23 @@ func recreatableDependentNounParts(d planner.Decision) []string {
 // recreatableDependentsWhere names the recreatable dependents with where
 // each is changed. SchemaBot manages a policy through the schema file that
 // declares its table, which for a policy that reads the column through a
-// subquery is another table's file, and never manages a trigger or a rewrite
-// rule, so those are changed outside SchemaBot.
-func recreatableDependentsWhere(d planner.Decision) string {
-	var parts []string
-	if k := len(d.DependentPolicies); k > 0 {
-		parts = append(parts, plural(k, "the policy in the schema file that declares it", "the policies in the schema files that declare them"))
+// subquery is another table's file. It never manages a policy no schema
+// file declares, a trigger, or a rewrite rule, so those are changed outside
+// SchemaBot.
+func recreatableDependentsWhere(d planner.Decision, policies *declaredPolicies) string {
+	parts, undeclared := policies.where(d.DependentPolicies)
+	var outside []string
+	if undeclared != "" {
+		outside = append(outside, undeclared)
 	}
 	if k := len(d.DependentTriggers); k > 0 {
-		parts = append(parts, plural(k, "the trigger outside SchemaBot", "the triggers outside SchemaBot"))
+		outside = append(outside, plural(k, "the trigger", "the triggers"))
 	}
 	if k := len(d.DependentRules); k > 0 {
-		parts = append(parts, plural(k, "the rule outside SchemaBot", "the rules outside SchemaBot"))
+		outside = append(outside, plural(k, "the rule", "the rules"))
+	}
+	if len(outside) > 0 {
+		parts = append(parts, listing(outside)+" outside SchemaBot")
 	}
 	return listing(parts)
 }
@@ -565,9 +556,9 @@ func recreatableDependentsWhere(d planner.Decision) string {
 // same transaction as the change, or moved to a new column that writes
 // keep in step with the old one, so the dependents never read a stale
 // value.
-func recreatableDependentsCause(d planner.Decision) (refusalCause, *unrecognizedPlannerVocabulary) {
+func recreatableDependentsCause(d planner.Decision, policies *declaredPolicies) (refusalCause, *unrecognizedPlannerVocabulary) {
 	named, n := recreatableDependents(d)
-	reads, them, noun, where := plural(n, "reads", "read"), plural(n, "it", "them"), recreatableDependentsNoun(d), recreatableDependentsWhere(d)
+	reads, them, noun, where := plural(n, "reads", "read"), plural(n, "it", "them"), recreatableDependentsNoun(d), recreatableDependentsWhere(d, policies)
 	switch d.DependentFix {
 	case planner.DependentFixRewriteDependents:
 		return refusalCause{blocks: fmt.Sprintf("it drops a column that %s %s; first change %s so %s no longer %s the column",
