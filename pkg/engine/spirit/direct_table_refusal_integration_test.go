@@ -291,7 +291,7 @@ func TestEngine_Plan_ForeignKeyChildAddColumnAtRowVersionLimitBlocked(t *testing
 	assert.Contains(t, change.DDL, "ADD COLUMN `note`")
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Equal(t, "tables with existing foreign key constraints are not supported, "+
-		"and the change cannot run as native MySQL DDL either because it adds or drops a column on a table that has used all 64 instant row versions MySQL "+version+" allows; "+
+		"and the schema change engine cannot make the change with native MySQL DDL either, because it adds or drops a column on a table that has used all 64 instant row versions MySQL "+version+" allows; "+
 		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
 		change.ModeReason)
 }
