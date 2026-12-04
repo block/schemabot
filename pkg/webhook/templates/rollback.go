@@ -207,19 +207,34 @@ func RenderRollbackRejected(data RollbackRejectedData) string {
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString("SchemaBot did not generate a rollback plan because it cannot safely prove this apply is the exact completed schema change that rollback would target.\n\n")
-	if reason := sanitizedRollbackRejectionReason(data.Reason); reason != "" {
-		fmt.Fprintf(&sb, "**Reason**: `%s`\n\n", reason)
+	// The reason names why this apply was refused and its one remedy, so it
+	// stands alone. The general rule is the fallback for a refusal that
+	// carries no reason.
+	if reason := presentation.InlineError(data.Reason); reason != "" {
+		sb.WriteString(errorDetailMarkdown(capitalizeFirst(reason)))
+		return sb.String()
 	}
-	sb.WriteString("Rollback is currently allowed only for the latest completed apply for this database and environment, and only when that apply has stored original schema. An operator should reconcile the target schema manually or retry with the latest eligible apply.")
+	sb.WriteString("Rollback is allowed only for the latest completed apply for this database and environment, and only when that apply stored the schema it started from. To undo this change, revert its schema files in a new pull request.")
 	return sb.String()
 }
 
-// sanitizedRollbackRejectionReason makes an untrusted rejection reason safe
-// inside the `**Reason**: `...“ code span: full inline sanitization plus
-// neutralizing backticks so the reason cannot close the span.
-func sanitizedRollbackRejectionReason(reason string) string {
-	return strings.ReplaceAll(presentation.InlineError(reason), "`", "'")
+// RollbackUndoRemedy is the way to undo apply applyID without a rollback, for
+// the state its pull request is in. It returns "" when the state is unknown,
+// so the caller keeps the server's wording, which names the way for every
+// state. Each wording fits in presentation.RollbackUndoReserve, the room the
+// server keeps for it beside the refusal's details.
+func RollbackUndoRemedy(applyID string, pr PRState) string {
+	const nonce = "a `# nonce` line in `schemabot.yaml`"
+	switch pr {
+	case PRStateOpen:
+		return fmt.Sprintf("To undo apply %s, revert the change in the schema files of this PR, add or toggle %s so the directory is still planned, and apply again.", applyID, nonce)
+	case PRStateMerged:
+		return fmt.Sprintf("To undo apply %s, open a PR that reverts the change in the schema files, and apply it there.", applyID)
+	case PRStateClosed:
+		return fmt.Sprintf("To undo apply %s, open a PR that only adds or toggles %s, and apply it there to bring the database back to the schema on the default branch.", applyID, nonce)
+	default:
+		return ""
+	}
 }
 
 // RenderRollbackBlockedByLock renders the message posted when a rollback cannot
