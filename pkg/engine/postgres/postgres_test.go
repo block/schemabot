@@ -2859,15 +2859,22 @@ func TestUnlabelBlockedChangesClearsOnlyBlockedSteps(t *testing.T) {
 // A policy on a table of a planned namespace that no schema file declares
 // goes with that table, which the same plan drops. The refusal says to apply
 // that drop first in a pull request of its own, never to change the policy
-// outside SchemaBot. A policy on a table the plan does not drop, because no
-// planned namespace holds it or the config withholds it, is still changed
-// outside SchemaBot.
+// outside SchemaBot, and names it beside a policy its row security file
+// leaves out, whose drop goes in the same pull request. A policy on a table
+// the plan does not drop, because no planned namespace holds it, the config
+// withholds it, it is an archive, or it is not a live table the drop planner
+// manages, such as a partition, is still changed outside SchemaBot.
 func TestExecutionVerdictSendsAPolicyOnADroppedTableToThatDrop(t *testing.T) {
 	ignored, err := engine.NewIgnoredTables([]string{"kept_regions"})
 	require.NoError(t, err)
-	policies := newDeclaredPolicies([]string{"public"}, ignored)
+	policies := newDeclaredPolicies()
+	for _, table := range []string{"orders", "regions", "kept_regions", "invoices_archive_2025"} {
+		policies.liveTable("public", table, ignored)
+	}
 	policies.declareTable("public", "orders")
 	policies.add("public", "orders", []string{"owner_only"})
+	policies.declareTable("public", "accounts")
+	policies.add("public", "accounts", nil)
 	dropColumn := func(dependents ...string) pgplan.Statement {
 		return pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{{
 			Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
@@ -2888,6 +2895,21 @@ func TestExecutionVerdictSendsAPolicyOnADroppedTableToThatDrop(t *testing.T) {
 			name:      "beside a declared policy",
 			statement: dropColumn(`"owner_only" ON "public"."orders"`, `"eu_only" ON "public"."regions"`),
 			want:      `statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."regions" read; first change the policy in the schema file that declares it so it no longer reads the column; no schema file declares "public"."regions", which holds the policy "eu_only" ON "public"."regions", so this change drops it too; move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+		},
+		{
+			name:      "beside a policy its table's row security file leaves out",
+			statement: dropColumn(`"tenant_only" ON "public"."accounts"`, `"eu_only" ON "public"."regions"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policies "tenant_only" ON "public"."accounts", "eu_only" ON "public"."regions" read; its table's schema file also asks to drop the policy "tenant_only" ON "public"."accounts" by leaving it out, and no schema file declares "public"."regions", which holds the policy "eu_only" ON "public"."regions", so this change drops it too; move both drops to a pull request of its own that keeps the column and apply it first, then plan again`,
+		},
+		{
+			name:      "a policy on an archive table no file declares",
+			statement: dropColumn(`"eu_only" ON "public"."invoices_archive_2025"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices_archive_2025" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+		{
+			name:      "a policy on a table that is not a live table the plan manages",
+			statement: dropColumn(`"eu_only" ON "public"."regions_2026_q1"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."regions_2026_q1" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
 		},
 		{
 			name:      "a policy on a table in a namespace the plan does not cover",

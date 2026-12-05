@@ -383,7 +383,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	// for a policy on a table no file declares, and outside SchemaBot for any
 	// other policy in the way. A policy on one namespace's table can read
 	// another's column through a subquery.
-	policies := newDeclaredPolicies(namespaces, ignored)
+	policies := newDeclaredPolicies()
 	for _, namespace := range namespaces {
 		for _, filename := range sortedKeys(req.SchemaFiles[namespace].Files) {
 			file := parsedFiles[namespace][filename]
@@ -395,16 +395,36 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 		}
 	}
+	for _, namespace := range namespaces {
+		if err := refuseTableDeclaredTwice(namespace, parsedFiles[namespace]); err != nil {
+			return nil, err
+		}
+		if err := refuseEnumTypeDeclaredTwice(namespace, parsedFiles[namespace]); err != nil {
+			return nil, err
+		}
+	}
+	// liveTables are the live tables the drop planner manages in each
+	// namespace. ListManagedTables omits partitions, which follow their
+	// parent, and extension-owned tables, which belong to their extension:
+	// no file can declare either, and the server refuses to drop an
+	// extension's table. A refusal reads them through policies to send the
+	// operator to a table's drop, so they are listed for every namespace
+	// before any is planned.
+	liveTables := map[string][]string{}
+	for _, namespace := range namespaces {
+		names, err := schemadiff.ListManagedTables(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("list declarable tables in namespace %q: %w", namespace, err)
+		}
+		liveTables[namespace] = names
+		for _, name := range names {
+			policies.liveTable(namespace, name, ignored)
+		}
+	}
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
 		parsed := parsedFiles[namespace]
-		if err := refuseTableDeclaredTwice(namespace, parsed); err != nil {
-			return nil, err
-		}
-		if err := refuseEnumTypeDeclaredTwice(namespace, parsed); err != nil {
-			return nil, err
-		}
 		schemaChange := engine.SchemaChange{Namespace: namespace}
 		invalidIndexes := &namespaceInvalidIndexes{pool: pool, namespace: namespace}
 		files := sortedKeys(ns.Files)
@@ -886,7 +906,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err != nil {
 			return nil, fmt.Errorf("read the constraint drops planned in namespace %q: %w", namespace, err)
 		}
-		drops, exempt, withheld, err := undeclaredTableDrops(ctx, pool, req.Database, namespace, desiredTables, declaredReferrers, droppedConstraints, ignored, parser)
+		drops, exempt, withheld, err := undeclaredTableDrops(ctx, pool, req.Database, namespace, liveTables[namespace], desiredTables, declaredReferrers, droppedConstraints, ignored, parser)
 		if err != nil {
 			return nil, fmt.Errorf("compare live tables against schema files in namespace %q: %w", namespace, err)
 		}
@@ -1725,6 +1745,37 @@ func singleIndexDropStatement(sql string) (bool, error) {
 	return statement.Kind() == pgstatement.KindDropIndex && statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
 }
 
+// undeclaredTableKeep says whether the plan drops a live table that no schema
+// file declares, or why it leaves the table in place.
+type undeclaredTableKeep int
+
+const (
+	// undeclaredTableDropped is a table the plan drops.
+	undeclaredTableDropped undeclaredTableKeep = iota
+	// undeclaredTableWithheld is a table an ignore_tables entry withholds.
+	undeclaredTableWithheld
+	// undeclaredTableArchived is an archive table, a retired copy kept
+	// outside declarative schema files.
+	undeclaredTableArchived
+)
+
+// undeclaredTableKept says whether the plan drops name, a live table of a
+// planned namespace that no schema file declares. The drop planner and a
+// refusal that sends an operator to that drop both ask it, so the two never
+// disagree about which tables the plan drops. The config's own entry is
+// reported ahead of the naming convention: an operator who wrote the table
+// down deserves to read their own reason back, not an incidental one the
+// table also happens to match.
+func undeclaredTableKept(name string, ignored engine.IgnoredTables) undeclaredTableKeep {
+	if ignored.Withholds(name) {
+		return undeclaredTableWithheld
+	}
+	if engine.IsArchiveTable(name) {
+		return undeclaredTableArchived
+	}
+	return undeclaredTableDropped
+}
+
 // undeclaredTableDrops surfaces every live table in the namespace that no
 // schema file declares, whether its file was deleted or it was never declared
 // at all. Desired state is declarative: an undeclared table converges only by
@@ -1745,14 +1796,7 @@ func singleIndexDropStatement(sql string) (bool, error) {
 // schema files. The naming convention is the per-table exemption;
 // ignore_namespaces is the per-namespace one. Each exempt table is logged
 // and returned on the plan so the PR comment discloses what the plan skipped.
-func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared map[string]bool, declaredReferrers map[string][]string, droppedConstraints map[string]map[string]bool, ignored engine.IgnoredTables, parser ddl.StatementParser) ([]engine.TableChange, []string, []string, error) {
-	// ListManagedTables omits partitions, which follow their parent, and
-	// extension-owned tables, which belong to their extension: no file can
-	// declare either, and the server refuses to drop an extension's table.
-	names, err := schemadiff.ListManagedTables(ctx, pool, namespace)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("list declarable tables in namespace %q: %w", namespace, err)
-	}
+func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, namespace string, names []string, declared map[string]bool, declaredReferrers map[string][]string, droppedConstraints map[string]map[string]bool, ignored engine.IgnoredTables, parser ddl.StatementParser) ([]engine.TableChange, []string, []string, error) {
 	models := map[string]schemadiff.Model{}
 	refused := map[string][]string{}
 	var exempt []string
@@ -1761,18 +1805,15 @@ func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, nam
 		if declared[name] {
 			continue
 		}
-		// The config's own entry is reported ahead of the naming conventions:
-		// an operator who wrote the table down deserves to read their own
-		// reason back, not an incidental one the table also happens to match.
-		if ignored.Withholds(name) {
+		switch undeclaredTableKept(name, ignored) {
+		case undeclaredTableWithheld:
 			slog.Info("live table withheld from the plan by ignore_tables",
 				"database", database,
 				"namespace", namespace,
 				"table", name)
 			withheld = append(withheld, name)
 			continue
-		}
-		if engine.IsArchiveTable(name) {
+		case undeclaredTableArchived:
 			slog.Info("PostgreSQL archive table has no schema file and is left in place rather than dropped",
 				"database", database,
 				"namespace", namespace,

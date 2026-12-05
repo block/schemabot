@@ -31,22 +31,25 @@ type declaredPolicies struct {
 	// tables are the tables with a row security file in the plan, keyed as
 	// the planner names a policy's table ("schema"."table").
 	tables map[string]bool
-	// namespaces are the planned namespaces, each as the prefix it gives a
-	// table key ("schema".).
-	namespaces map[string]bool
+	// droppable are the live tables of the planned namespaces that the plan
+	// drops when no schema file declares them, keyed as tables are.
+	droppable map[string]bool
 	// declaredTables are the tables the plan's schema files declare, keyed
 	// as tables are.
 	declaredTables map[string]bool
-	// ignored withholds live tables from the plan, which never drops them.
-	ignored engine.IgnoredTables
 }
 
-func newDeclaredPolicies(namespaces []string, ignored engine.IgnoredTables) *declaredPolicies {
-	p := &declaredPolicies{policies: map[string]bool{}, tables: map[string]bool{}, namespaces: map[string]bool{}, declaredTables: map[string]bool{}, ignored: ignored}
-	for _, namespace := range namespaces {
-		p.namespaces[pgx.Identifier{namespace}.Sanitize()+"."] = true
+func newDeclaredPolicies() *declaredPolicies {
+	return &declaredPolicies{policies: map[string]bool{}, tables: map[string]bool{}, droppable: map[string]bool{}, declaredTables: map[string]bool{}}
+}
+
+// liveTable records a live table of a planned namespace, which the plan
+// drops when no schema file declares it unless the drop planner leaves it in
+// place.
+func (p *declaredPolicies) liveTable(namespace, table string, ignored engine.IgnoredTables) {
+	if undeclaredTableKept(table, ignored) == undeclaredTableDropped {
+		p.droppable[pgx.Identifier{namespace, table}.Sanitize()] = true
 	}
-	return p
 }
 
 // declareTable records a table a schema file declares.
@@ -75,8 +78,8 @@ const (
 	// policyOutside is a policy no schema file manages.
 	policyOutside
 	// policyTableDropped is a policy on a table of a planned namespace that
-	// no schema file declares, so the plan drops the table and the policy
-	// with it.
+	// no schema file declares and that the drop planner does not leave in
+	// place, so the plan drops the table and the policy with it.
 	policyTableDropped
 )
 
@@ -103,25 +106,11 @@ func (p *declaredPolicies) place(policy string) policyPlace {
 }
 
 // dropsTable reports whether the plan drops table, keyed as the planner names
-// a policy's table: it is in a planned namespace, no schema file declares
-// it, and the config does not withhold it. The wording follows the files
-// rather than the plan, as for a policy a row security file leaves out.
+// a policy's table: the drop planner would drop it, and no schema file
+// declares it. The wording follows the files rather than the plan, as for a
+// policy a row security file leaves out.
 func (p *declaredPolicies) dropsTable(table string) bool {
-	if p.declaredTables[table] {
-		return false
-	}
-	for prefix := range p.namespaces {
-		if name, ok := strings.CutPrefix(table, prefix); ok {
-			return !p.ignored.Withholds(unquoteIdentifier(name))
-		}
-	}
-	return false
-}
-
-// unquoteIdentifier undoes pgx's quoting of one identifier.
-func unquoteIdentifier(quoted string) string {
-	name := strings.TrimSuffix(strings.TrimPrefix(quoted, `"`), `"`)
-	return strings.ReplaceAll(name, `""`, `"`)
+	return p.droppable[table] && !p.declaredTables[table]
 }
 
 // tablesOf lists the distinct tables that hold policies, keyed as the planner
