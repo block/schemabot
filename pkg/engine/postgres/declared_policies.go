@@ -1,9 +1,12 @@
 package postgres
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/block/schemabot/pkg/engine"
 )
 
 // declaredPolicies names the row security policies the plan's schema files
@@ -28,10 +31,30 @@ type declaredPolicies struct {
 	// tables are the tables with a row security file in the plan, keyed as
 	// the planner names a policy's table ("schema"."table").
 	tables map[string]bool
+	// droppable are the live tables of the planned namespaces that the plan
+	// drops when no schema file declares them, keyed as tables are.
+	droppable map[string]bool
+	// declaredTables are the tables the plan's schema files declare, keyed
+	// as tables are.
+	declaredTables map[string]bool
 }
 
 func newDeclaredPolicies() *declaredPolicies {
-	return &declaredPolicies{policies: map[string]bool{}, tables: map[string]bool{}}
+	return &declaredPolicies{policies: map[string]bool{}, tables: map[string]bool{}, droppable: map[string]bool{}, declaredTables: map[string]bool{}}
+}
+
+// liveTable records a live table of a planned namespace, which the plan
+// drops when no schema file declares it unless the drop planner leaves it in
+// place.
+func (p *declaredPolicies) liveTable(namespace, table string, ignored engine.IgnoredTables) {
+	if undeclaredTableKept(table, ignored) == undeclaredTableDropped {
+		p.droppable[pgx.Identifier{namespace, table}.Sanitize()] = true
+	}
+}
+
+// declareTable records a table a schema file declares.
+func (p *declaredPolicies) declareTable(namespace, table string) {
+	p.declaredTables[pgx.Identifier{namespace, table}.Sanitize()] = true
 }
 
 // add records a row security file: its table and the policies it declares.
@@ -54,6 +77,10 @@ const (
 	policyLeftOut
 	// policyOutside is a policy no schema file manages.
 	policyOutside
+	// policyTableDropped is a policy on a table of a planned namespace that
+	// no schema file declares and that the drop planner does not leave in
+	// place, so the plan drops the table and the policy with it.
+	policyTableDropped
 )
 
 // place reports where policy is changed.
@@ -64,10 +91,42 @@ func (p *declaredPolicies) place(policy string) policyPlace {
 	if p.policies[policy] {
 		return policyDeclared
 	}
-	if i := strings.LastIndex(policy, " ON "); i >= 0 && p.tables[policy[i+len(" ON "):]] {
+	i := strings.LastIndex(policy, " ON ")
+	if i < 0 {
+		return policyOutside
+	}
+	table := policy[i+len(" ON "):]
+	if p.tables[table] {
 		return policyLeftOut
 	}
+	if p.dropsTable(table) {
+		return policyTableDropped
+	}
 	return policyOutside
+}
+
+// dropsTable reports whether the plan drops table, keyed as the planner names
+// a policy's table: the drop planner would drop it, and no schema file
+// declares it. The wording follows the files rather than the plan, as for a
+// policy a row security file leaves out.
+func (p *declaredPolicies) dropsTable(table string) bool {
+	return p.droppable[table] && !p.declaredTables[table]
+}
+
+// tablesOf lists the distinct tables that hold policies, keyed as the planner
+// names them, in the order the policies give them.
+func tablesOf(policies []string) []string {
+	var tables []string
+	for _, policy := range policies {
+		i := strings.LastIndex(policy, " ON ")
+		if i < 0 {
+			continue
+		}
+		if table := policy[i+len(" ON "):]; !slices.Contains(tables, table) {
+			tables = append(tables, table)
+		}
+	}
+	return tables
 }
 
 // in lists the policies among policies changed at place, in the order the
@@ -82,6 +141,20 @@ func (p *declaredPolicies) in(policies []string, place policyPlace) []string {
 	return names
 }
 
+// outside lists the policies among policies that no schema file changes, in
+// the order the planner gave them: those no file manages, and those that go
+// with a table the plan drops. A refusal that cannot apply that drop first
+// sends the operator outside SchemaBot for both.
+func (p *declaredPolicies) outside(policies []string) []string {
+	var names []string
+	for _, policy := range policies {
+		if place := p.place(policy); place == policyOutside || place == policyTableDropped {
+			names = append(names, policy)
+		}
+	}
+	return names
+}
+
 // where names the policies among policies with where each is changed, one
 // part per place, as nouns for a list of objects to change. Outside is the
 // policies no schema file manages, for the caller to join with any other
@@ -89,7 +162,7 @@ func (p *declaredPolicies) in(policies []string, place policyPlace) []string {
 // another place are in the way too, so the operator can tell which policy is
 // changed where.
 func (p *declaredPolicies) where(policies []string) (inFiles []string, outside string) {
-	declared, leftOut, other := p.in(policies, policyDeclared), p.in(policies, policyLeftOut), p.in(policies, policyOutside)
+	declared, leftOut, other := p.in(policies, policyDeclared), p.in(policies, policyLeftOut), p.outside(policies)
 	mixed := countNonEmpty(declared, leftOut, other) > 1
 	noun := func(names []string) string {
 		if mixed {
