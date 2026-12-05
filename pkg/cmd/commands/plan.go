@@ -18,6 +18,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
@@ -236,8 +237,32 @@ func outputPlanRequestError(database, environment string, err error) bool {
 			fmt.Printf("  Error code: %s\n", apiErr.ErrorCode)
 		}
 	}
+	if apiErr != nil && apiErr.ErrorCode == apitypes.ErrCodeSchemaRefused && len(apiErr.Problems) > 0 {
+		printPlanProblems(apiErr.Problems, apiErr.ProblemsOmitted)
+		return true
+	}
 	fmt.Printf("  Error: %s\n", err.Error())
 	return true
+}
+
+// printPlanProblems lists a refusal of the schema files, each problem located
+// in its file with an excerpt of its statement beneath, as the PR comment
+// shows them, so the author can find the statement from the terminal alone.
+func printPlanProblems(problems []apitypes.PlanProblem, omitted int) {
+	fmt.Printf("  Error: SchemaBot can't plan the schema files. %s, then plan again:\n", engine.FixProblemsHeading(len(problems)+omitted))
+	for _, problem := range problems {
+		location := presentation.StripControlText(problem.File)
+		if problem.Line > 0 {
+			location += fmt.Sprintf(", line %d", problem.Line)
+		}
+		fmt.Printf("  - %s: %s\n", location, presentation.StripControlText(problem.Message))
+		if excerpt := presentation.StatementExcerpt(problem.Statement); excerpt != "" {
+			fmt.Printf("      %s\n", excerpt)
+		}
+	}
+	if omitted > 0 {
+		fmt.Printf("  …and %s not shown.\n", engine.MoreProblems(omitted))
+	}
 }
 
 // outputMultiEnvPlanResult prints plan results for multiple environments.
