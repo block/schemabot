@@ -90,16 +90,26 @@ func writeTargetRollup(sb *strings.Builder, data MultiDeploymentApplyData, g pre
 	writeFailedTargets(sb, data.Model, g)
 }
 
-// anyTargetThrottled reports whether the engine's throttler is holding back
-// any target's run of the table, so the rolled-up headline says so, as the
-// CLI's does.
-func anyTargetThrottled(cells []TableProgressData) bool {
-	for _, c := range cells {
-		if c.Throttled {
-			return true
-		}
+// targetsThrottle is the throttle of a table rolled up across the targets
+// that run it (presentation.ThrottleAcrossTargets), so the rolled-up line
+// marks and explains it as the CLI's does.
+func targetsThrottle(cells []TableProgressData) presentation.TableFacts {
+	throttles := make([]presentation.TargetThrottle, len(cells))
+	for i, c := range cells {
+		throttles[i] = presentation.TargetThrottle{Throttled: c.Throttled, Reason: c.ThrottleReason}
 	}
-	return false
+	var f presentation.TableFacts
+	f.Throttled, f.ThrottleReason = presentation.ThrottleAcrossTargets(throttles)
+	return f
+}
+
+// writeThrottleNote writes the reason the throttler gives for holding back a
+// table rolled up across targets (presentation.ThrottleNote), in the PR
+// comment's markup for a note.
+func writeThrottleNote(sb *strings.Builder, throttle presentation.TableFacts) {
+	if note, ok := presentation.ThrottleNote(throttle); ok {
+		writeTableDetails(sb, []presentation.TableDetail{note})
+	}
 }
 
 // lineRunsIndexBuild reports whether a target running the line's table is in
@@ -372,11 +382,13 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	pendingWord := presentation.PendingWord(settled)
 	coverage := presentation.TargetCoverage(done, running, pending, failed, retrying, presentation.RunningCopying, pendingWord)
 	status := presentation.RollupTaskStatus(statuses)
+	throttle := targetsThrottle(cells)
 	if indexBuild && running > 0 {
 		// The percent across targets is a whole-number mean of each target's
 		// whole percent, so it has no decimals to show.
-		fmt.Fprintf(sb, "**%s**: %s%s\n", name, ui.IndexBuildProgress(presentation.IndexBuildPercentAcrossTargets(parts), apitypes.BuildWork{}), ui.ThrottledSuffix(anyTargetThrottled(cells)))
+		fmt.Fprintf(sb, "**%s**: %s%s\n", name, ui.IndexBuildProgress(presentation.IndexBuildPercentAcrossTargets(parts), apitypes.BuildWork{}), ui.ThrottledSuffix(throttle.Throttled))
 		writeDDL()
+		writeThrottleNote(sb, throttle)
 		writeMemberList(sb, presentation.TargetNoun, strip, pendingWord, presentation.RunningApplying, budget)
 		return
 	}
@@ -389,11 +401,12 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 			// headline carries only the table's progress across all of them,
 			// the way a sharded table's does.
 			fmt.Fprintf(sb, "**%s**: %s %s%s\n", name, ui.ProgressBarRowCopy(pct),
-				presentation.AcrossTargetsPercent(pct, rows.Exact(len(cells)), rows.Copied, rows.Total), ui.ThrottledSuffix(anyTargetThrottled(cells)))
+				presentation.AcrossTargetsPercent(pct, rows.Exact(len(cells)), rows.Copied, rows.Total), ui.ThrottledSuffix(throttle.Throttled))
 			writeDDL()
 			if line := rows.RowsLine(len(cells), targetsTableBytes(cells)); line != "" {
 				sb.WriteString("- " + line + "\n")
 			}
+			writeThrottleNote(sb, throttle)
 			writeMemberList(sb, presentation.TargetNoun, strip, pendingWord, presentation.RunningCopying, budget)
 			return
 		}
