@@ -138,10 +138,11 @@ func TestEnginePlanBlocksEveryEnumTypeWhoseFileItRefusesAsWritten(t *testing.T) 
 }
 
 // An owner adds a schema the target does not have yet, with two new tables in
-// it where one references the other, and a new enum type with a table that
-// uses it. Every table is blocked until the schema exists, each naming it,
-// and the plan still plans the file in public: a missing schema is something
-// the operator supplies, not an error to retry.
+// it where one references the other, a new enum type with a table that uses
+// it, and an index name two of the tables share. Every table is blocked until
+// the schema exists, each naming it rather than the shared index name, and
+// the plan still plans the file in public: a missing schema is something the
+// operator supplies, not an error to retry.
 func TestEnginePlanBlocksTablesThatReachNewObjectsInAMissingSchema(t *testing.T) {
 	const database = "plan_missing_schema_new_objects_test"
 	dsn, db := testutil.StartSharedPostgres(t, database)
@@ -152,10 +153,10 @@ func TestEnginePlanBlocksTablesThatReachNewObjectsInAMissingSchema(t *testing.T)
 		Database: database,
 		SchemaFiles: schema.SchemaFiles{
 			"app": {Files: map[string]string{
-				"par.sql":    `CREATE TABLE par (a bigint, b bigint, PRIMARY KEY (a, b));`,
+				"par.sql":    `CREATE TABLE par (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE INDEX dup_idx ON par (b);`,
 				"ch1.sql":    `CREATE TABLE ch1 (id bigint PRIMARY KEY, a bigint, b bigint, FOREIGN KEY (a, b) REFERENCES par (a, b) MATCH FULL);`,
 				"status.sql": `CREATE TYPE status AS ENUM ('new', 'done');`,
-				"tasks.sql":  `CREATE TABLE tasks (id bigint PRIMARY KEY, state status);`,
+				"tasks.sql":  `CREATE TABLE tasks (id bigint PRIMARY KEY, state status); CREATE INDEX dup_idx ON tasks (state);`,
 			}},
 			"public": {Files: map[string]string{
 				"posts.sql": `CREATE TABLE posts (id bigint PRIMARY KEY, title text);`,

@@ -831,8 +831,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// tables that shared one set run apart and a name both create
 		// collides. The check runs again on what is left until it refuses
 		// nothing new; each round blocks at least one table, so it ends.
+		// A namespace whose schema the target lacks plans nothing, and its
+		// files are already blocked for that one reason; a name two of them
+		// claim must not replace it.
 		var claimRefusals []error
-		for {
+		for !absent {
 			refusals, claimed, err := refuseRelationNamesClaimedTwice(namespace, parser, plannedTables(schemaChange.TableChanges, referencedCreates, setMembers))
 			if err != nil {
 				return nil, err
