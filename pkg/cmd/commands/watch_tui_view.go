@@ -330,13 +330,14 @@ func cancelledNextStep(engine string) string {
 
 // retryingLine is why the apply is retrying, from the attempt that failed,
 // as the progress command prints it, or "" when the server gave no reason or
-// the last poll failed, since the fetch error line then explains the screen.
+// the last poll failed, since the fetch error then explains the screen. It
+// reads the apply's own error, never a poll or control request error.
 func (m WatchModel) retryingLine() string {
-	if m.errorMsg == "" || m.consecutiveErrors > 0 {
+	if m.applyError == "" || m.consecutiveErrors > 0 || m.followFailed {
 		return ""
 	}
 	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
-	return warn.Render(m.wrapToWindow("Retrying: " + m.errorMsg))
+	return warn.Render(m.wrapToWindow("Retrying: " + m.applyError))
 }
 
 // tableRetrying reports whether a table waits for SchemaBot to retry it.

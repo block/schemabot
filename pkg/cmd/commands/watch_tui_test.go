@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1321,4 +1322,25 @@ func TestWatchModel_RetryingApplyShowsTheReason(t *testing.T) {
 		}},
 	})
 	assert.Contains(t, running, "Retrying: another session held a conflicting lock on public.orders", "a table waiting to retry names why while the apply runs:\n%s", running)
+}
+
+// The retry reason is the apply's own error. A refused stop, or a poll that
+// failed, while a table waits to retry is never shown as why the attempt
+// failed.
+func TestWatchModel_RetryReasonIsOnlyTheAppliesError(t *testing.T) {
+	progress := &apitypes.ProgressResponse{
+		State: state.Apply.Running, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
+		Tables: []*apitypes.TableProgressResponse{{
+			Deployment: "data-plane", Keyspace: "public", TableName: "orders", ChangeType: "alter",
+			DDL: "ALTER TABLE public.orders ADD COLUMN note text", Status: state.Task.FailedRetryable,
+		}},
+	}
+	m := NewWatchModel("http://localhost:8080", "shop", "staging", false)
+	m.initialized = true
+	updated, _ := m.Update(parseProgressResult(progress))
+	updated, _ = updated.(WatchModel).Update(stopResultMsg{err: errors.New("stop refused: the apply is waiting to retry")})
+	assert.NotContains(t, updated.(WatchModel).View(), "Retrying: stop refused", "a refused control request is not a retry reason")
+
+	updated, _ = updated.(WatchModel).Update(progressMsg{failed: true, errorMsg: "apply not found"})
+	assert.NotContains(t, updated.(WatchModel).View(), "Retrying: apply not found", "a permanent poll failure is not a retry reason")
 }

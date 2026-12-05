@@ -153,7 +153,6 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 		name       string
 		status     string
 		pct        int32
-		reason     string
 		wantMsg    string
 		wantFields []string
 		skipFields []string
@@ -198,13 +197,6 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 		{
 			name:       "retrying",
 			status:     state.Apply.FailedRetryable,
-			reason:     "lock wait timeout exceeded on users",
-			wantMsg:    "Table retrying",
-			wantFields: []string{"table=users", "reason=\"lock wait timeout exceeded on users\""},
-		},
-		{
-			name:       "retrying before the reason is known",
-			status:     state.Apply.FailedRetryable,
 			wantMsg:    "Table retrying",
 			wantFields: []string{"table=users"},
 			skipFields: []string{"reason=", "status="},
@@ -227,7 +219,7 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			e := &logEmitter{applyID: "apply-test", retryReason: tt.reason}
+			e := &logEmitter{applyID: "apply-test"}
 			ts := &tableLogState{startedAt: time.Now().Add(-10 * time.Second), taskID: "task-abc"}
 			tbl := &apitypes.TableProgressResponse{
 				TableName:       "users",
@@ -491,6 +483,36 @@ func runLogProgress(t *testing.T, frames ...*apitypes.ProgressResponse) string {
 	require.NoError(t, watchErr)
 	require.Equal(t, len(frames), polls)
 	return stripANSI(output)
+}
+
+// The watch attaches while two PostgreSQL steps wait to retry, after one of
+// them waited out its lock budget. Each table says it is retrying from the
+// first poll, and the apply's reason prints once, as an apply line, since the
+// apply carries one error for the whole attempt rather than one per table.
+// The next attempt then completes.
+func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
+	const reason = "another session held a conflicting lock on public.orders"
+	retrying := func(name string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{TableName: name, Keyspace: "public", TaskID: "task-" + name, Status: state.Task.FailedRetryable}
+	}
+	completed := func(name string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{TableName: name, Keyspace: "public", TaskID: "task-" + name, Status: state.Task.Completed}
+	}
+	waiting := &apitypes.ProgressResponse{
+		ApplyID: "apply-retry", State: state.Apply.FailedRetryable, ErrorMessage: reason,
+		Tables: []*apitypes.TableProgressResponse{retrying("orders"), retrying("users")},
+	}
+	output := runLogProgress(t, waiting, waiting, &apitypes.ProgressResponse{
+		ApplyID: "apply-retry", State: state.Apply.Completed,
+		Tables: []*apitypes.TableProgressResponse{completed("orders"), completed("users")},
+	})
+
+	assert.Contains(t, output, "Table retrying table=orders")
+	assert.Contains(t, output, "Table retrying table=users")
+	assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
+	assert.Contains(t, output, `Retrying reason="`+reason+`"`)
+	assert.NotRegexp(t, `Table retrying[^\n]*reason=`, output, "no table is given the apply's reason")
+	assert.Contains(t, output, "Table complete table=users")
 }
 
 // The log-line watcher prints what the server sends: the apply ID, the deploy

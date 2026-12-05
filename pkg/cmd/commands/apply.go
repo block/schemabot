@@ -884,8 +884,8 @@ type logEmitter struct {
 	// replay is set when the apply had already finished at the first poll,
 	// so the log is rebuilt from recorded times rather than watched live.
 	replay bool
-	// retryReason is the apply's error from the latest poll, which says why
-	// a retrying table failed its last attempt.
+	// retryReason is the retry reason the log last printed, so each reason
+	// prints once while a table waits to retry.
 	retryReason string
 }
 
@@ -1142,8 +1142,6 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			return noActiveChangeError(poller.applyID, poller.environment)
 		}
 
-		log.retryReason = ui.TerminalSafeLine(result.ErrorMessage)
-
 		// A set of new objects reads as one row per statement, as it does in
 		// the terminal view and the PR comment.
 		tables := presentation.ProgressRowsPerStatement(result.DatabaseType, result.ApplyID, result.Tables)
@@ -1182,8 +1180,10 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				}
 				log.emitAt(recorded(tbl.StartedAt), kvs...)
 
-				// If already in a terminal state (instant DDL), emit completion immediately
-				if !isActiveStatus(tblStatus) {
+				// If already in a terminal state (instant DDL), emit completion
+				// immediately, and a table first seen waiting to retry says so,
+				// since later polls in the same state print nothing.
+				if !isActiveStatus(tblStatus) || state.IsState(tblStatus, state.Apply.FailedRetryable) {
 					ts.status = tblStatus
 					log.emitTableStateChange(tbl, tblStatus, ts, recorded(tbl.CompletedAt))
 				} else {
@@ -1219,6 +1219,16 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 						log.emit(kvs...)
 					}
 				}
+			}
+		}
+
+		// The apply's error names why its last attempt failed. It is the
+		// apply's, not any one table's, so it prints once per reason as an
+		// apply line while the apply or a table waits to retry.
+		if reason := retryReason(result, tables); reason != log.retryReason {
+			log.retryReason = reason
+			if reason != "" {
+				log.emit("msg", "Retrying", "reason", reason)
 			}
 		}
 
@@ -1337,6 +1347,20 @@ func withDuration(kvs []string, d time.Duration, known bool) []string {
 }
 
 // tableKVs returns the common identity and provenance fields for a table log line.
+// retryReason is why a retrying apply failed its last attempt, made safe for
+// a terminal, or "" when neither the apply nor any of its tables waits to
+// retry, or the server gave no reason.
+func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProgressResponse) string {
+	retrying := state.IsState(result.State, state.Apply.FailedRetryable)
+	for _, tbl := range tables {
+		retrying = retrying || state.IsState(tbl.Status, state.Task.FailedRetryable)
+	}
+	if !retrying {
+		return ""
+	}
+	return ui.TerminalSafeLine(result.ErrorMessage)
+}
+
 func tableKVs(msg string, tbl *apitypes.TableProgressResponse, ts *tableLogState) []string {
 	kvs := []string{"msg", msg, "table", tbl.TableName}
 	taskID := ts.taskID
@@ -1421,9 +1445,6 @@ func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, t
 		e.emitAt(at, kvs...)
 	case state.Apply.FailedRetryable:
 		kvs := tableKVs("Table retrying", tbl, ts)
-		if e.retryReason != "" {
-			kvs = append(kvs, "reason", e.retryReason)
-		}
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
 	case state.Apply.Stopped:
