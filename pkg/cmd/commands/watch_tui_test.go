@@ -1347,9 +1347,9 @@ func TestWatchModel_RetryReasonWithSeveralTablesRetrying(t *testing.T) {
 	m := NewWatchModel("http://localhost:8080", "shop", "staging", false)
 	m.initialized = true
 	updated, _ := m.Update(parseProgressResult(progress(presentation.TableFailedReason("orders", taskError))))
-	assert.Contains(t, updated.(WatchModel).View(), "Retrying: table orders failed: lock timeout")
+	assert.Contains(t, updated.(WatchModel).View().Content, "Retrying: table orders failed: lock timeout")
 	updated, _ = updated.(WatchModel).Update(parseProgressResult(progress(taskError)))
-	assert.Contains(t, updated.(WatchModel).View(), "Retrying: table orders failed: lock timeout", "the same error keeps its line")
+	assert.Contains(t, updated.(WatchModel).View().Content, "Retrying: table orders failed: lock timeout", "the same error keeps its line")
 
 	empty := watchView(t, progress(presentation.TableFailedReason("orders", "")))
 	assert.NotContains(t, empty, "Retrying:", "no reason, no line:\n%s", empty)
@@ -1370,8 +1370,8 @@ func TestWatchModel_RetryReasonIsOnlyTheAppliesError(t *testing.T) {
 	m.initialized = true
 	updated, _ := m.Update(parseProgressResult(progress))
 	updated, _ = updated.(WatchModel).Update(stopResultMsg{err: errors.New("stop refused: the apply is waiting to retry")})
-	assert.NotContains(t, updated.(WatchModel).View(), "Retrying: stop refused", "a refused control request is not a retry reason")
+	assert.NotContains(t, updated.(WatchModel).View().Content, "Retrying: stop refused", "a refused control request is not a retry reason")
 
 	updated, _ = updated.(WatchModel).Update(progressMsg{failed: true, errorMsg: "apply not found"})
-	assert.NotContains(t, updated.(WatchModel).View(), "Retrying: apply not found", "a permanent poll failure is not a retry reason")
+	assert.NotContains(t, updated.(WatchModel).View().Content, "Retrying: apply not found", "a permanent poll failure is not a retry reason")
 }
