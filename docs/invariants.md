@@ -302,8 +302,16 @@ operator's typo rather than a peer on a different release, and ignoring it would
 ([release.md](release.md)); strict decoding of the request body of every route `ConfigureRoutes` registers through
 `decodeStrictJSONBody` (`pkg/api/health_handlers.go`), whose strictness
 `TestDecodeStrictJSONBodyRefusesWhatItCannotActOnExactly` pins and which
-`TestEveryRequestBodyIsDecodedStrictly` holds every handler in `pkg/api` to; and on config load
-(`pkg/api/config.go`).
+`TestEveryRequestBodyIsDecodedStrictly` holds every handler in `pkg/api` to; on config load
+(`pkg/api/config.go`); and in the durable webhook inbox, where a queued PR comment command this
+release does not drive is put back for a release that does rather than completed unrun
+(`processDurableIssueComment` in `pkg/webhook/issue_comment.go`, `commandNotDrivenIsDeferred` in
+`pkg/webhook/durable_dispatch.go`), which
+`TestDurableIssueCommentDriverLeavesCommandsItDoesNotDriveForANewerRelease` pins.
+
+That inbox path is a deliberate, bounded weakening of the rule: a queued command that no running
+release drives within a bounded time after receipt ends `failed` and is logged for redelivery,
+so that a command no release will ever drive does not stay in the inbox forever.
 
 ### AV-7: An acknowledged delivery is a promise
 
