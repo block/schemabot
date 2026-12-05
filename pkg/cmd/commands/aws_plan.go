@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/muesli/termenv"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -28,28 +28,32 @@ type awsStyles struct {
 	amber    lipgloss.Style
 	red      lipgloss.Style
 	border   lipgloss.Style
+	sky      lipgloss.Style
+	violet   lipgloss.Style
+	pink     lipgloss.Style
 }
 
 func newAWSStyles(out io.Writer) awsStyles {
-	renderer := lipgloss.NewRenderer(out)
-	f, ok := out.(*os.File)
-	colors := ok && ui.SupportsColors(f)
-	if !colors {
-		renderer.SetColorProfile(termenv.Ascii)
-	}
-	fg := func(light, dark string) lipgloss.Style {
-		return renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: light, Dark: dark})
-	}
+	return awsStylesFrom(termui.ForOutput(out))
+}
+
+// awsStylesFrom draws with the CLI's shared palette, so the aws screens look
+// like the rest of the CLI. Without color every style is plain, and none of
+// them asks the terminal for its background.
+func awsStylesFrom(t termui.Styles) awsStyles {
 	return awsStyles{
-		renderer: renderer,
-		colors:   colors,
-		bold:     renderer.NewStyle().Bold(true),
-		faint:    fg("#59636E", "#9DA7B3"),
-		blue:     fg("#0969DA", "#79C0FF"),
-		green:    fg("#1A7F37", "#3FB950"),
-		amber:    fg("#9A6700", "#D29922"),
-		red:      fg("#CF222E", "#FF7B72"),
-		border:   fg("#D1D9E0", "#3D444D"),
+		renderer: t.Renderer,
+		colors:   t.Color,
+		bold:     t.Bold,
+		faint:    t.Muted,
+		blue:     t.Accent,
+		green:    t.Success,
+		amber:    t.Warning,
+		red:      t.Danger,
+		border:   t.Slate,
+		sky:      t.Sky,
+		violet:   t.Violet,
+		pink:     t.Pink,
 	}
 }
 
@@ -88,7 +92,12 @@ func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 	_, _ = fmt.Fprintf(&b, "  %s %-9s %s  %s\n", check, "Region", s.bold.Render(p.Setup.Region),
 		s.faint.Render(p.Identity.RegionSource+" · --region changes it"))
 	b.WriteString("\n")
+	b.WriteString(renderAWSPlanBox(s, p))
+	return b.String()
+}
 
+// renderAWSPlanBox draws the box of what create makes and what it costs.
+func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
 	sign, verb := s.green.Render("+"), "Creates"
 	if p.Updating {
 		sign, verb = s.amber.Render("~"), "Updates "+p.Setup.Name
@@ -116,20 +125,19 @@ func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 	var body []string
 	body = append(body, "")
 	for _, r := range rows {
-		left := fmt.Sprintf("%s %s %s", r.sign, s.bold.Render(padRight(r.name, 20)), s.faint.Render(r.detail))
-		body = append(body, joinEnds(left, r.cost, awsPlanWidth-4))
+		left := fmt.Sprintf("%s %s %s", r.sign, s.sky.Bold(true).Render(padRight(r.name, 20)), s.faint.Render(r.detail))
+		body = append(body, joinEnds(left, s.amber.Render(r.cost), awsPlanWidth-4))
 	}
 	body = append(body, "")
 	total := awsdeploy.TotalHourly(costs)
 	body = append(body, fmt.Sprintf("%s %s %s %s", s.faint.Render(padRight("Cost", 7)),
-		s.bold.Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
-		s.bold.Render(fmt.Sprintf("≈ $%.0f a month", total*awsdeploy.HoursPerMonth))))
+		s.amber.Bold(true).Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
+		s.amber.Bold(true).Render(fmt.Sprintf("≈ $%.0f a month", total*awsdeploy.HoursPerMonth))))
 	body = append(body, s.faint.Render(padRight("", 7)+" on-demand prices, billed to this account"))
 	body = append(body, s.faint.Render(padRight("Image", 7))+" "+p.Image)
-	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.blue.Render(p.Undo))
+	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.pink.Render(p.Undo))
 	body = append(body, "")
-	b.WriteString(drawBox(s, verb, body, awsPlanWidth))
-	return b.String()
+	return drawBox(s, verb, body, awsPlanWidth)
 }
 
 // monthly writes a monthly cost the way the plan shows it.
@@ -145,7 +153,7 @@ func monthly(dollars float64) string {
 func drawBox(s awsStyles, title string, lines []string, width int) string {
 	var b strings.Builder
 	top := "╭─ " + title + " " + strings.Repeat("─", max(0, width-lipgloss.Width(title)-3)) + "╮"
-	b.WriteString("  " + s.border.Render("╭─ ") + s.bold.Render(title) + s.border.Render(strings.TrimPrefix(top, "╭─ "+title)) + "\n")
+	b.WriteString("  " + s.border.Render("╭─ ") + s.blue.Bold(true).Render(title) + s.border.Render(strings.TrimPrefix(top, "╭─ "+title)) + "\n")
 	for _, line := range lines {
 		pad := max(0, width-2-lipgloss.Width(line))
 		b.WriteString("  " + s.border.Render("│") + "  " + line + strings.Repeat(" ", pad) + s.border.Render("│") + "\n")

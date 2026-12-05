@@ -10,12 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/progress"
-	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/muesli/termenv"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -72,16 +70,17 @@ type (
 		working     []awsResourceWork
 	}
 	awsStepsFinishedMsg struct{ err error }
+	awsStepTickMsg      struct{}
 )
 
-// awsStepList is the Bubble Tea model that draws the steps.
+// awsStepList is the Bubble Tea model that draws the steps: the same list,
+// spinner and shimmer as init's setup screen.
 type awsStepList struct {
-	styles   awsStyles
+	styles   termui.Styles
 	steps    []awsStep
 	states   []awsStepState
 	current  int
-	spinner  spinner.Model
-	bar      progress.Model
+	frame    int
 	done     int
 	total    int
 	working  []awsResourceWork
@@ -95,28 +94,31 @@ type awsStepList struct {
 	started chan struct{}
 }
 
-func newAWSStepList(s awsStyles, steps []awsStep, logPath string, cancel context.CancelFunc) *awsStepList {
-	spin := spinner.New()
-	spin.Spinner = spinner.MiniDot
-	spin.Style = s.blue
-	options := []progress.Option{progress.WithWidth(32), progress.WithoutPercentage(), progress.WithGradient("#79C0FF", "#3FB950")}
-	if !s.colors {
-		options = append(options, progress.WithColorProfile(termenv.Ascii))
-	}
+func newAWSStepList(s termui.Styles, steps []awsStep, logPath string, cancel context.CancelFunc) *awsStepList {
 	return &awsStepList{
 		styles:  s,
 		steps:   steps,
 		states:  make([]awsStepState, len(steps)),
 		current: -1,
-		spinner: spin,
-		bar:     progress.New(options...),
 		logPath: logPath,
 		cancel:  cancel,
 		now:     time.Now,
 	}
 }
 
-func (m *awsStepList) Init() tea.Cmd { return tea.Batch(m.spinner.Tick, m.ready) }
+// awsStepPlainTick redraws the times without color, where nothing else
+// moves.
+const awsStepPlainTick = time.Second
+
+func (m *awsStepList) tick() tea.Cmd {
+	interval := termui.TickInterval
+	if !m.styles.Color {
+		interval = awsStepPlainTick
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg { return awsStepTickMsg{} })
+}
+
+func (m *awsStepList) Init() tea.Cmd { return tea.Batch(m.tick(), m.ready) }
 
 // ready tells the steps the screen has started. It is nil in tests that
 // drive the model by hand.
@@ -129,6 +131,14 @@ func (m *awsStepList) ready() tea.Msg {
 
 func (m *awsStepList) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case awsStepTickMsg:
+		if m.finished {
+			return m, nil
+		}
+		if m.styles.Color {
+			m.frame++
+		}
+		return m, m.tick()
 	case awsStepStartMsg:
 		m.current = msg.index
 		m.states[msg.index] = awsStepState{status: awsStepRunning, started: m.now()}
@@ -155,9 +165,7 @@ func (m *awsStepList) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cancel()
 		}
 	}
-	var cmd tea.Cmd
-	m.spinner, cmd = m.spinner.Update(msg)
-	return m, cmd
+	return m, nil
 }
 
 // awsStepTitleWidth lines the elapsed times up in one column, after the
@@ -173,58 +181,75 @@ func (m *awsStepList) View() string {
 		var marker, title, right string
 		switch state.status {
 		case awsStepPending:
-			marker, title = s.faint.Render("○"), s.faint.Render(step.Title)
+			marker, title = s.Muted.Render(termui.GlyphPending), s.Muted.Render(step.Title)
 		case awsStepRunning:
-			marker, title = m.spinner.View(), s.bold.Render(step.Title)
-			right = s.faint.Render(formatStepDuration(m.now().Sub(state.started)))
+			marker, title = s.Running(m.frame), s.Shimmer(step.Title, m.frame)
+			if elapsed := m.now().Sub(state.started); elapsed >= time.Second {
+				right = s.Muted.Render(termui.Elapsed(elapsed))
+			}
 		case awsStepDone:
-			marker, title = s.green.Render("✓"), step.Title
-			right = s.faint.Render(formatStepDuration(state.finished.Sub(state.started)))
+			marker, title = s.Success.Render(termui.GlyphDone), step.Title
+			right = s.Muted.Render(termui.Elapsed(state.finished.Sub(state.started)))
 		case awsStepFailed:
-			marker, title = s.red.Render("✗"), s.red.Render(step.Title)
-			right = s.faint.Render(formatStepDuration(state.finished.Sub(state.started)))
+			marker, title = s.Danger.Render(termui.GlyphFailed), s.Danger.Render(step.Title)
+			if m.stopping {
+				marker, title = s.Warning.Render(termui.GlyphStopped), step.Title
+			}
+			right = s.Muted.Render(termui.Elapsed(state.finished.Sub(state.started)))
 		}
-		line := "  " + marker + " " + padRight(title, awsStepTitleWidth) + " " + padLeft(right, 6)
+		line := "  " + marker + " " + padRight(title, awsStepTitleWidth) + " " + padLeft(right, 7)
 		if state.note != "" {
-			line += "  " + s.faint.Render(state.note)
+			line += "  " + s.Muted.Render(state.note)
 		}
 		b.WriteString(strings.TrimRight(line, " ") + "\n")
 		if state.status == awsStepRunning {
 			b.WriteString(m.runningDetail(step))
 		}
 	}
-	b.WriteString("\n")
-	if m.stopping && !m.finished {
-		b.WriteString("  " + s.amber.Render("Stopping.") + " " + s.faint.Render("Terraform finishes the calls it started, then stops.") + "\n")
-	} else if !m.finished {
-		b.WriteString("  " + s.faint.Render("log  "+m.logPath) + "\n")
-		b.WriteString("  " + s.faint.Render("ctrl+c stops safely") + "\n")
+	switch {
+	case m.finished:
+	case m.stopping:
+		b.WriteString("\n  " + s.Warning.Render("Stopping.") + " " + s.Muted.Render("Terraform finishes the calls it started, then stops.") + "\n")
+	default:
+		b.WriteString("\n  " + s.Muted.Render("log "+m.logPath) + "\n")
+		b.WriteString("  " + s.Hints("ctrl+c stop safely") + "\n")
 	}
 	return b.String()
 }
 
-// runningDetail is drawn under the running step: Terraform's progress, the
-// resource it has worked on longest, and the step's hint.
+// runningDetail is drawn under the running step: Terraform's progress as a
+// bar, the resource it has worked on longest, and the step's hint.
 func (m *awsStepList) runningDetail(step awsStep) string {
 	s := m.styles
-	var b strings.Builder
+	var lines []string
 	if m.total > 0 {
 		fraction := float64(m.done) / float64(m.total)
-		b.WriteString("    " + m.bar.ViewAs(fraction) + "  " + s.faint.Render(fmt.Sprintf("%d of %d", m.done, m.total)) + "\n")
+		lines = append(lines, s.Bar(fraction, awsStepBarWidth)+" "+s.Muted.Render(fmt.Sprintf("%d of %d resources", m.done, m.total)))
 	}
 	if len(m.working) > 0 {
 		longest := m.working[0]
-		line := fmt.Sprintf("%s %s · %s", actionVerb(longest.Action), longest.Label, formatStepDuration(m.now().Sub(longest.Started)))
+		line := fmt.Sprintf("%s %s · %s", actionVerb(longest.Action), longest.Label, termui.Elapsed(m.now().Sub(longest.Started)))
 		if more := len(m.working) - 1; more > 0 {
-			line += fmt.Sprintf("  +%d more", more)
+			line += fmt.Sprintf(" · %d more", more)
 		}
-		b.WriteString("    " + s.faint.Render(line) + "\n")
+		lines = append(lines, s.Muted.Render(line))
 	}
 	if step.Hint != "" {
-		b.WriteString("    " + s.faint.Render(step.Hint) + "\n")
+		lines = append(lines, s.Muted.Render(step.Hint))
+	}
+	var b strings.Builder
+	for i, line := range lines {
+		branch := "│ "
+		if i == len(lines)-1 {
+			branch = "└ "
+		}
+		b.WriteString("    " + s.Muted.Render(branch) + line + "\n")
 	}
 	return b.String()
 }
+
+// awsStepBarWidth is how many columns the bar under the apply takes.
+const awsStepBarWidth = 24
 
 func actionVerb(action string) string {
 	switch action {
@@ -266,7 +291,7 @@ func runAWSSteps(ctx context.Context, out *os.File, logPath string, steps []awsS
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	model := newAWSStepList(newAWSStyles(out), steps, logPath, cancel)
+	model := newAWSStepList(termui.ForOutput(out), steps, logPath, cancel)
 	model.started = make(chan struct{})
 	program := tea.NewProgram(model, tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithoutSignalHandler())
 	return runAWSStepProgram(runCtx, cancel, steps, model.started, program)

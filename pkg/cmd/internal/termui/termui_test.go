@@ -3,6 +3,7 @@ package termui
 import (
 	"io"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,4 +72,38 @@ func TestPlainStylesHaveNoColor(t *testing.T) {
 	for _, style := range []lipgloss.Style{s.Accent, s.Success, s.Warning, s.Danger, s.Muted} {
 		assert.Equal(t, lipgloss.NoColor{}, style.GetForeground())
 	}
+}
+
+// The logo is five lines of drawing with the name and the task beside it.
+// Without color the drawing cannot be seen, so it is the one-line heading.
+func TestLogo(t *testing.T) {
+	plain := New(io.Discard, false)
+	assert.Equal(t, plain.Brand("create on AWS"), plain.Logo("create on AWS"))
+
+	logo := ansi.ReplaceAllString(New(io.Discard, true).Logo("create on AWS"), "")
+	lines := strings.Split(logo, "\n")
+	assert.Len(t, lines, 5)
+	assert.Contains(t, lines[0], "╭─")
+	assert.Contains(t, lines[0], "✓")
+	assert.True(t, strings.HasSuffix(lines[1], "SchemaBot"), lines[1])
+	assert.True(t, strings.HasSuffix(lines[2], "create on AWS"), lines[2])
+	assert.Contains(t, lines[4], "╰─")
+}
+
+// The running marker turns its color through the palette and keeps its
+// glyph; without color it is the fixed marker.
+func TestRunningMarker(t *testing.T) {
+	assert.Equal(t, GlyphRunning, New(io.Discard, false).Running(7))
+	s := New(io.Discard, true)
+	assert.Equal(t, Spinner(0), ansi.ReplaceAllString(s.Running(0), ""))
+	later := 2 * spinnerHueTicks
+	colorOf := func(frame int) string { return strings.Replace(s.Running(frame), Spinner(frame), "", 1) }
+	assert.NotEqual(t, colorOf(0), colorOf(later), "the color moves on")
+}
+
+// The bar fills its share of the cells, with or without color.
+func TestBar(t *testing.T) {
+	assert.Equal(t, "━━━━━━─────", New(io.Discard, false).Bar(0.55, 11))
+	assert.Equal(t, "━━━━━━─────", ansi.ReplaceAllString(New(io.Discard, true).Bar(0.55, 11), ""))
+	assert.Equal(t, "───", New(io.Discard, false).Bar(-1, 3))
 }
