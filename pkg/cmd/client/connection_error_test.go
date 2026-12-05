@@ -90,6 +90,26 @@ func truncatedOK(t *testing.T) *httptest.Server {
 	return truncatingServer(t, http.StatusOK)
 }
 
+// answering is a server that answers every request with status and body.
+func answering(t *testing.T, status int, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// acquireAgainst sends a lock acquire to a server that answers it with
+// status and body, and returns the acquire's error.
+func acquireAgainst(t *testing.T, status int, body string) error {
+	t.Helper()
+	_, _, err := AcquireLock(answering(t, status, body).URL, "orders", "mysql", "cli:alice@laptop", "", 0)
+	return err
+}
+
 // closedPortEndpoint returns an endpoint on a loopback port nothing listens on.
 func closedPortEndpoint(t *testing.T) string {
 	t.Helper()
@@ -186,6 +206,19 @@ func TestTruncatedGetCarriesNoWarning(t *testing.T) {
 	var readErr *ResponseReadError
 	require.ErrorAs(t, err, &readErr)
 	assert.Equal(t, "read response: unexpected EOF", err.Error())
+}
+
+// A lock acquire whose success the CLI cannot read warns that the server may
+// have taken the lock. Once a lookup has settled what happened, the warning
+// is dropped and the decoder's cause is all that remains.
+func TestUnreadableAcquireAnswerWarnsUntilChecked(t *testing.T) {
+	err := acquireAgainst(t, http.StatusOK, `{"lock":{"id":7,`)
+
+	var answerErr *UnreadableAnswerError
+	require.ErrorAs(t, err, &answerErr)
+	assert.Equal(t, "parse response: unexpected end of JSON input\n"+
+		"The server may already have acted on this request. Run 'schemabot locks' to check before you send it again.", err.Error())
+	assert.Equal(t, "parse response: unexpected end of JSON input", WithoutCheckAdvice(err).Error())
 }
 
 // The warning sends the operator to the command that shows the thing they
@@ -467,6 +500,21 @@ func TestServerMayHaveActedMatchesWhatTheFailureMessageSays(t *testing.T) {
 		{
 			name: "a lock release whose connection was refused",
 			err:  doSendBody(closedPortEndpoint(t), http.MethodDelete, "/api/locks", release),
+			want: false,
+		},
+		{
+			name: "a lock acquire answered with success in a body that does not decode",
+			err:  acquireAgainst(t, http.StatusOK, `{"lock":{"id":7,`),
+			want: true,
+		},
+		{
+			name: "a lock acquire answered with success that names no lock",
+			err:  acquireAgainst(t, http.StatusOK, `{"lock":null}`),
+			want: true,
+		},
+		{
+			name: "a read answered with success in a body that does not decode",
+			err:  doGetInto(answering(t, http.StatusOK, `{"locks":[`).URL, "/api/locks", &map[string]any{}),
 			want: false,
 		},
 		{

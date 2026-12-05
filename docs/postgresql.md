@@ -852,8 +852,9 @@ an alter fails or its lock wait runs out, the whole transaction rolls back:
 the type, the new tables, and every column added before it. A lock wait that
 runs out is retried.
 
-Some tables that use the new type cannot join it, and the plan refuses
-each one and names the type to apply first:
+Some tables that use the new type cannot join it. The plan lists each one
+under Cannot apply with its file and names the type to apply first, while the
+type's create and the other files still plan:
 
 - an existing table whose change does more than add columns, such as an
   index or a retyped column, or adds one that is not a metadata-only change,
@@ -861,8 +862,8 @@ each one and names the type to apply first:
 - a new table with row-level security;
 - a new table whose create the plan blocks or flags as unsafe.
 
-The same refusal names every table that uses a type whose create the plan
-blocks. Once the type is applied, the table plans in the next change. A table
+A table that uses a type whose create the plan blocks is listed the same way.
+Once the type is applied, the table plans in the next change. A table
 in another schema that uses the new type is not refused this way: its plan
 fails because the type does not exist yet. Apply the type first there too.
 
@@ -872,9 +873,20 @@ only the type, never a table that uses it. The connected role must be a member
 of the role that owns the type. Otherwise the plan blocks the steps and names
 the grant, and the apply checks again before each label.
 
-**Add a label before you use it.** Tables are planned against the live type,
-so a column default that names a new label fails the plan, even when the same
-plan adds the label. Apply the label first, then the table change.
+**A table can use a label the same plan adds.** A column default, a partial
+index predicate, or a `CHECK` can name the new label, and a new table can
+default to it. The table is planned against the type with the label added,
+and the label's step commits before the table changes run, since PostgreSQL
+refuses a label in the transaction that adds it. If a table change then
+fails, the label stays on the type, and the file still lists it.
+
+Two kinds of table are still planned against the live type, and a change
+that names the new label is blocked, naming the file: a table with
+row-level security, and a table in another schema than the type. A table
+that names the new label is blocked too when it also has a foreign key to a
+column of the type, or calls a function or cast declared on the type,
+because SchemaBot can't plan both in one change. Apply the label first, then
+the table change.
 
 **If the type changed after the plan,** the step is refused, names the labels
 involved, and asks you to plan again. Nothing is added. This covers another
@@ -1256,11 +1268,19 @@ do. An existing table can gain a key to a new table in the same plan, because
 the new table is created first. Two exceptions:
 
 - New tables whose keys form a cycle, such as `teams` and `users` that each
-  reference the other, have no order to be created in. The plan refuses them
-  and names every table of the cycle. Leave one of the keys out, apply, then
+  reference the other, have no order to be created in. The plan lists each
+  table of the cycle under Cannot apply and names the whole cycle, along with
+  any table whose key reaches the cycle. Leave one of the keys out, apply, then
   add that key in a later change.
 - A new table with row-level security is created in a change of its own, so a
-  key to it from another table is refused, naming the table to apply first.
+  table with a key to it is listed under Cannot apply, naming the table to
+  apply first.
+
+A table with a key to a new table the plan lists under Cannot apply, for any
+reason, is listed there too: the change does not create that table, so the
+key would have nothing to reference. Its entry names the table whose own
+refusal holds it back, even along a chain of keys. Do what that table's entry
+says, then plan again.
 
 **How an added key runs.** Each step commits on its own:
 
@@ -1558,10 +1578,12 @@ carries no such reason.
 SchemaBot does not manage RLS yet on some tables: one that another table's
 foreign key references, one whose own foreign key references its columns
 through a standalone unique index, an unlogged table, and a few other
-shapes. A table with RLS can declare its own foreign keys to other tables in
-its file. The plan lists each such table under Cannot apply with its file
-and reason, every such table in the schema at once, and the keys when a
-foreign key on an existing table is the reason. The other files plan as
+shapes. The plan lists each of these tables under Cannot apply with its file
+and reason, every one in the schema at once, and the keys when a foreign key
+on an existing table is the reason. A table with RLS can declare its own
+foreign keys to tables the target already has; a key to a table the same pull
+request creates is listed under Cannot apply too, naming that table to apply
+first. The other files plan as
 usual, and the PR can't merge until the table is fixed. To plan the table's
 other changes, remove the RLS statements from its file. If the table already
 has RLS, make the file's RLS statements match its current settings and

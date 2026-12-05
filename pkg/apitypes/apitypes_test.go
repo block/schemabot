@@ -796,8 +796,8 @@ func TestPlanResponse_BlockedChangesInShardedAndUnshardedNamespaces(t *testing.T
 		},
 	}
 	assert.Equal(t, []BlockedChange{
-		{Namespace: "commerce", Table: "commerce.events", Reason: "too large", Steps: 1, Shards: []string{"-80"}, TotalShards: 2},
-		{Namespace: "lookup", Table: "lookup.codes", Reason: "collation change", Steps: 1},
+		{Namespace: "commerce", Table: "commerce.events", TableName: "events", Reason: "too large", Steps: 1, Shards: []string{"-80"}, TotalShards: 2},
+		{Namespace: "lookup", Table: "lookup.codes", TableName: "codes", Reason: "collation change", Steps: 1, WithoutStatement: 1},
 	}, plan.BlockedChanges())
 }
 
@@ -813,8 +813,25 @@ func TestPlanResponse_BlockedChangesKeepNamespacesApart(t *testing.T) {
 		},
 	}
 	assert.Equal(t, []BlockedChange{
-		{Namespace: "public", Table: "public.events", Reason: "too large", Steps: 3},
-		{Namespace: "archive", Table: "archive.events", Reason: "too large", Steps: 1},
+		{Namespace: "public", Table: "public.events", TableName: "events", Reason: "too large", Steps: 3, WithoutStatement: 3},
+		{Namespace: "archive", Table: "archive.events", TableName: "events", Reason: "too large", Steps: 1, WithoutStatement: 1},
+	}, plan.BlockedChanges())
+}
+
+// A refused schema file is a blocked change with no statement. It counts
+// as one step, like a refused statement, and WithoutStatement says that no
+// statement stands for it, so a plan summary can count it as refused.
+func TestPlanResponse_BlockedChangesCountARefusalWithoutAStatement(t *testing.T) {
+	plan := &PlanResponse{
+		Database: "orders",
+		Changes: []*SchemaChangeResponse{{Namespace: "public", TableChanges: []*TableChangeResponse{
+			{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT gen_random_uuid()", ExecutionMode: "blocked", ModeReason: "volatile default"},
+			{TableName: "accounts", ExecutionMode: "blocked", ModeReason: "public/accounts.sql: unsupported schema change"},
+		}}},
+	}
+	assert.Equal(t, []BlockedChange{
+		{Namespace: "public", Table: "posts", TableName: "posts", Reason: "volatile default", Steps: 1},
+		{Namespace: "public", Table: "accounts", TableName: "accounts", Reason: "public/accounts.sql: unsupported schema change", Steps: 1, WithoutStatement: 1},
 	}, plan.BlockedChanges())
 }
 
@@ -830,7 +847,7 @@ func TestPlanResponse_BlockedChangesFallBackToTheNamespaceView(t *testing.T) {
 			{Namespace: "commerce", Shard: "-80", Changes: []*TableChangeResponse{{TableName: "events"}}},
 		},
 	}
-	assert.Equal(t, []BlockedChange{{Namespace: "commerce", Table: "events", Reason: "too large", Steps: 1}}, plan.BlockedChanges())
+	assert.Equal(t, []BlockedChange{{Namespace: "commerce", Table: "events", TableName: "events", Reason: "too large", Steps: 1, WithoutStatement: 1}}, plan.BlockedChanges())
 }
 
 // A sharded namespace lists the refusals its shard rows carry and, beside
@@ -853,9 +870,9 @@ func TestPlanResponse_BlockedChangesUnionShardAndNamespaceRefusals(t *testing.T)
 		},
 	}
 	assert.Equal(t, []BlockedChange{
-		{Namespace: "commerce", Table: "events", Reason: "too large", Steps: 1, Shards: []string{"-80", "80-"}, TotalShards: 2},
-		{Namespace: "commerce", Table: "codes", Reason: "collation change", Steps: 1},
-		{Namespace: "commerce", Table: "refunds", Reason: "type narrowing", Steps: 1},
+		{Namespace: "commerce", Table: "events", TableName: "events", Reason: "too large", Steps: 1, Shards: []string{"-80", "80-"}, TotalShards: 2},
+		{Namespace: "commerce", Table: "codes", TableName: "codes", Reason: "collation change", Steps: 1, WithoutStatement: 1},
+		{Namespace: "commerce", Table: "refunds", TableName: "refunds", Reason: "type narrowing", Steps: 1, WithoutStatement: 1},
 	}, plan.BlockedChanges())
 }
 

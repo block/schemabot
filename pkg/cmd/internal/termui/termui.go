@@ -1,23 +1,28 @@
 // Package termui holds the look the CLI's interactive screens share: one
 // palette, the brand heading, key hints, step glyphs, and the shimmer that
-// marks the step that is running. Every style comes from a renderer bound to
-// the stream it is written to, so a screen without color is plain text with
-// no escapes at all.
+// marks the step that is running. Every style is bound to the color profile
+// of the stream it is written to, so a screen without color is plain text
+// with no color escapes at all.
 package termui
 
 import (
 	"fmt"
+	"image/color"
 	"io"
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
-	"github.com/muesli/termenv"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 
 	"github.com/block/schemabot/pkg/ui"
 )
+
+// pair is a palette color as its light and dark background halves.
+type pair struct{ light, dark string }
 
 // The palette, as light and dark pairs, taken from the SchemaBot logo: teal
 // for the database, green for the check, slate for the braces, with violet,
@@ -25,25 +30,28 @@ import (
 // The dark values are the ones the gradients blend between on a dark
 // background.
 var (
-	accent  = lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#2DD4BF"}
-	success = lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
-	warning = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
-	danger  = lipgloss.AdaptiveColor{Light: "#B91C1C", Dark: "#F87171"}
-	muted   = lipgloss.AdaptiveColor{Light: "#59636E", Dark: "#9DA7B3"}
-	text    = lipgloss.AdaptiveColor{Light: "#1F2328", Dark: "#E6EDF3"}
-	violet  = lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#A78BFA"}
-	pink    = lipgloss.AdaptiveColor{Light: "#BE185D", Dark: "#F472B6"}
-	sky     = lipgloss.AdaptiveColor{Light: "#0369A1", Dark: "#7DD3FC"}
-	slate   = lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"}
+	accent  = pair{light: "#0F766E", dark: "#2DD4BF"}
+	success = pair{light: "#15803D", dark: "#4ADE80"}
+	warning = pair{light: "#B45309", dark: "#FBBF24"}
+	danger  = pair{light: "#B91C1C", dark: "#F87171"}
+	muted   = pair{light: "#59636E", dark: "#9DA7B3"}
+	text    = pair{light: "#1F2328", dark: "#E6EDF3"}
+	violet  = pair{light: "#6D28D9", dark: "#A78BFA"}
+	pink    = pair{light: "#BE185D", dark: "#F472B6"}
+	sky     = pair{light: "#0369A1", dark: "#7DD3FC"}
+	slate   = pair{light: "#64748B", dark: "#94A3B8"}
 )
 
 // spinnerHues are the colors the spinner turns through, one full turn every
 // few seconds.
-var spinnerHues = []lipgloss.AdaptiveColor{accent, sky, violet, pink}
+var spinnerHues = []pair{accent, sky, violet, pink}
 
 // Styles is the palette bound to one output stream.
 type Styles struct {
-	Renderer *lipgloss.Renderer
+	// Profile is the color profile of the stream. Styles render full color;
+	// a screen's program, or Writer, reduces it to this profile on the way
+	// out.
+	Profile colorprofile.Profile
 	// Color is whether the stream takes color. Without it every style
 	// renders its text unchanged and nothing moves.
 	Color bool
@@ -68,41 +76,47 @@ type Styles struct {
 // New binds the palette to out. color says whether out takes color; pass
 // ui.SupportsColors for the stream, so NO_COLOR and a redirect turn it off.
 func New(out io.Writer, color bool) Styles {
-	r := lipgloss.NewRenderer(out)
-	switch {
-	case !color:
-		r.SetColorProfile(termenv.Ascii)
-	case r.ColorProfile() == termenv.Ascii:
-		// The caller found color allowed (FORCE_COLOR, say) where the
-		// renderer saw no terminal, so it gets the widely supported 256
-		// colors rather than none.
-		r.SetColorProfile(termenv.ANSI256)
-	}
+	profile := Profile(out, color)
 	if !color {
-		// Plain styles carry no color at all. Rendering an adaptive color,
-		// even as plain text, asks the terminal for its background first,
-		// and that query can wait seconds for an answer.
-		plain := r.NewStyle()
+		// Plain styles carry no color at all, and nothing asks the terminal
+		// for its background: that query can wait seconds for an answer.
+		plain := lipgloss.NewStyle()
 		return Styles{
-			Renderer: r, Accent: plain, Success: plain, Warning: plain, Danger: plain, Muted: plain,
-			Bold: r.NewStyle().Bold(true), Violet: plain, Pink: plain, Sky: plain, Slate: plain,
+			Profile: profile, Accent: plain, Success: plain, Warning: plain, Danger: plain, Muted: plain,
+			Bold: lipgloss.NewStyle().Bold(true), Violet: plain, Pink: plain, Sky: plain, Slate: plain,
 		}
 	}
-	return Styles{
-		Renderer: r,
-		Color:    true,
-		dark:     r.HasDarkBackground(),
-		Accent:   r.NewStyle().Foreground(accent),
-		Success:  r.NewStyle().Foreground(success),
-		Warning:  r.NewStyle().Foreground(warning),
-		Danger:   r.NewStyle().Foreground(danger),
-		Muted:    r.NewStyle().Foreground(muted),
-		Bold:     r.NewStyle().Bold(true),
-		Violet:   r.NewStyle().Foreground(violet),
-		Pink:     r.NewStyle().Foreground(pink),
-		Sky:      r.NewStyle().Foreground(sky),
-		Slate:    r.NewStyle().Foreground(slate),
+	s := Styles{Profile: profile, Color: true, dark: hasDarkBackground(out)}
+	s.Accent = lipgloss.NewStyle().Foreground(s.color(accent))
+	s.Success = lipgloss.NewStyle().Foreground(s.color(success))
+	s.Warning = lipgloss.NewStyle().Foreground(s.color(warning))
+	s.Danger = lipgloss.NewStyle().Foreground(s.color(danger))
+	s.Muted = lipgloss.NewStyle().Foreground(s.color(muted))
+	s.Bold = lipgloss.NewStyle().Bold(true)
+	s.Violet = lipgloss.NewStyle().Foreground(s.color(violet))
+	s.Pink = lipgloss.NewStyle().Foreground(s.color(pink))
+	s.Sky = lipgloss.NewStyle().Foreground(s.color(sky))
+	s.Slate = lipgloss.NewStyle().Foreground(s.color(slate))
+	return s
+}
+
+// Profile is the color profile for out. color says whether out takes color,
+// as for New. Without color it is NoTTY, which strips every style escape,
+// bold included, so the text is byte-for-byte plain. Give it to a screen's
+// program with tea.WithColorProfile, so the program follows the CLI's color
+// decision rather than detecting its own.
+func Profile(out io.Writer, color bool) colorprofile.Profile {
+	if !color {
+		return colorprofile.NoTTY
 	}
+	profile := colorprofile.Detect(out, os.Environ())
+	if profile <= colorprofile.Ascii {
+		// The caller found color allowed (FORCE_COLOR, say) where detection
+		// saw no terminal, so it gets the widely supported 256 colors rather
+		// than none.
+		profile = colorprofile.ANSI256
+	}
+	return profile
 }
 
 // ForOutput binds the palette to out, with color when out is a terminal that
@@ -111,6 +125,40 @@ func New(out io.Writer, color bool) Styles {
 func ForOutput(out io.Writer) Styles {
 	f, ok := out.(*os.File)
 	return New(out, ok && ui.SupportsColors(f))
+}
+
+// Writer wraps w so that what is written through it is reduced to the
+// stream's color profile. Text printed outside a screen's program goes
+// through it.
+func (s Styles) Writer(w io.Writer) io.Writer {
+	return &colorprofile.Writer{Forward: w, Profile: s.Profile}
+}
+
+// darkBackgrounds caches each stream's answer to the background query, so a
+// process asks a terminal once however many screens it styles. On a terminal
+// that never replies, the query waits before giving up, and that wait should
+// happen once rather than once per screen.
+var darkBackgrounds = struct {
+	sync.Mutex
+	byFd map[uintptr]bool
+}{byFd: map[uintptr]bool{}}
+
+// hasDarkBackground asks the terminal behind out for its background. A
+// stream that is not a file has no terminal to ask, and gets the dark half,
+// which is also what the query answers when the terminal does not reply.
+func hasDarkBackground(out io.Writer) bool {
+	f, ok := out.(*os.File)
+	if !ok {
+		return true
+	}
+	darkBackgrounds.Lock()
+	defer darkBackgrounds.Unlock()
+	if dark, asked := darkBackgrounds.byFd[f.Fd()]; asked {
+		return dark
+	}
+	dark := lipgloss.HasDarkBackground(os.Stdin, f)
+	darkBackgrounds.byFd[f.Fd()] = dark
+	return dark
 }
 
 // Hints renders a screen's key hints from "key action" phrases such as
@@ -133,7 +181,7 @@ func (s Styles) Brand(task string) string {
 
 // Gradient renders text with its color moving from one palette color to
 // another across it. Without color it is the text unchanged.
-func (s Styles) Gradient(text string, from, to lipgloss.AdaptiveColor, bold bool) string {
+func (s Styles) Gradient(text string, from, to pair, bold bool) string {
 	if !s.Color {
 		return text
 	}
@@ -145,7 +193,7 @@ func (s Styles) Gradient(text string, from, to lipgloss.AdaptiveColor, bold bool
 		if len(runes) > 1 {
 			t = float64(i) / float64(len(runes)-1)
 		}
-		b.WriteString(s.Renderer.NewStyle().Bold(bold).Foreground(lipgloss.Color(blend(a, z, t).hex())).Render(string(r)))
+		b.WriteString(lipgloss.NewStyle().Bold(bold).Foreground(lipgloss.Color(blend(a, z, t).hex())).Render(string(r)))
 	}
 	return b.String()
 }
@@ -163,7 +211,7 @@ func (s Styles) Bar(fraction float64, width int) string {
 	var b strings.Builder
 	for i := range filled {
 		t := float64(i) / float64(max(1, width-1))
-		b.WriteString(s.Renderer.NewStyle().Foreground(lipgloss.Color(blend(a, z, t).hex())).Render("━"))
+		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(blend(a, z, t).hex())).Render("━"))
 	}
 	return b.String() + track
 }
@@ -171,9 +219,14 @@ func (s Styles) Bar(fraction float64, width int) string {
 // Keys renders key hints such as "enter", "continue", "esc", "cancel": each
 // key in bold pink and its action muted, joined by dots.
 func (s Styles) Keys(pairs ...string) string {
+	key := s.Pink
+	if s.Color {
+		// Bold only with color, so plain output stays plain byte for byte.
+		key = key.Bold(true)
+	}
 	var parts []string
 	for i := 0; i+1 < len(pairs); i += 2 {
-		parts = append(parts, s.Pink.Bold(true).Render(pairs[i])+" "+s.Muted.Render(pairs[i+1]))
+		parts = append(parts, key.Render(pairs[i])+" "+s.Muted.Render(pairs[i+1]))
 	}
 	return strings.Join(parts, s.Muted.Render(" · "))
 }
@@ -211,7 +264,7 @@ func (s Styles) Running(frame int) string {
 	to := spinnerHues[(step+1)%len(spinnerHues)]
 	t := float64(frame%spinnerHueTicks) / spinnerHueTicks
 	color := blend(s.pick(from), s.pick(to), t)
-	return s.Renderer.NewStyle().Bold(true).Foreground(lipgloss.Color(color.hex())).Render(Spinner(frame))
+	return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(color.hex())).Render(Spinner(frame))
 }
 
 // TickInterval is how often a screen with a running step redraws. The
@@ -250,7 +303,7 @@ func (s Styles) Shimmer(line string, frame int) string {
 			// A cosine falloff, so the band has no hard edge.
 			t = (1 + math.Cos(math.Pi*distance/shimmerWidth)) / 2
 		}
-		b.WriteString(s.Renderer.NewStyle().Foreground(lipgloss.Color(blend(base, peak, t).hex())).Render(string(r)))
+		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(blend(base, peak, t).hex())).Render(string(r)))
 	}
 	return b.String()
 }
@@ -269,12 +322,23 @@ func Elapsed(d time.Duration) string {
 	}
 }
 
-// pick is the half of a light and dark pair that suits the background.
-func (s Styles) pick(c lipgloss.AdaptiveColor) rgb {
+// half is the hex of a light and dark pair that suits the background.
+func (s Styles) half(c pair) string {
 	if s.dark {
-		return parseHex(c.Dark)
+		return c.dark
 	}
-	return parseHex(c.Light)
+	return c.light
+}
+
+// color is the palette color that suits the background.
+func (s Styles) color(c pair) color.Color {
+	return lipgloss.Color(s.half(c))
+}
+
+// pick is the half of a light and dark pair that suits the background, for
+// blending.
+func (s Styles) pick(c pair) rgb {
+	return parseHex(s.half(c))
 }
 
 type rgb struct{ r, g, b float64 }

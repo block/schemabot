@@ -1704,8 +1704,8 @@ $ schemabot databases --json
 }
 ```
 
-A `--json` command that fails exits non-zero and writes the error to stdout
-as JSON, in place of the text error on stderr. That includes a failure to
+A command run with `--json` or `-o json` that fails exits non-zero and writes
+the error to stdout as JSON, in place of the text error on stderr. That includes a failure to
 resolve the server or its token before the command runs. A command whose
 response already carries the failure, such as a refused `storage apply`, a
 `checks backfill` that needs attention, or a `plan` that apply would refuse,
@@ -1728,7 +1728,10 @@ $ echo $?
 
 `apply -o json` and `rollback -o json` control their progress stream; it is not
 a single JSON response for the entire command, which also prints the plan and
-other messages.
+other messages. A refusal or failure ends the stream with the JSON error above,
+written on one line like the stream's other objects. An unsafe
+change without `--allow-unsafe` is refused with the code
+`unsafe_opt_in_required`, the same code the API gives it.
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 

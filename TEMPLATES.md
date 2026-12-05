@@ -1309,7 +1309,7 @@ ALTER TABLE public.posts
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **1** table to alter
+📋 **Plan**: **1** table to alter, **2** changes refused
 
 
 ---

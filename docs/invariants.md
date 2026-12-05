@@ -1887,9 +1887,11 @@ Every plan summary derives its create, alter, drop, and other DDL totals through
 counter, fed from the statements that surface renders — for a sharded namespace, the distinct
 per-shard statements rather than the namespace-level collapse. The CLI and PR comment may style
 those totals differently, but they report the same table-level operations and unclassified
-statement count. *Enforced:* the shared plan counter and summary renderer
+statement count. When a summary counts a statement, its refused count is the number of changes
+its Cannot apply section counts, including a refusal that carries no statement. *Enforced:* the shared plan counter and summary renderer
 (`pkg/ui/plan_summary.go`); each surface's statement selection (`RenderedTables` in
-`pkg/apitypes/apitypes.go`, `keyspaceStatements` in `pkg/webhook/templates/plan.go`), and the
+`pkg/apitypes/apitypes.go`, `keyspaceStatements` in `pkg/webhook/templates/plan.go`), the count
+of refusals without a statement (`BlockedChange.WithoutStatement` in `pkg/apitypes/apitypes.go`), and the
 multi-environment CLI deduplication fingerprint (`planFingerprint` in `pkg/cmd/commands/plan.go`).
 
 ### UX-7: A table's copy progress across targets reads the same on every surface
@@ -2210,7 +2212,8 @@ blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan cr
 plan blocked, the refusals of tables that cannot be created with a new enum type they use or the
 new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
 `pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
-`pkg/engine/postgres/new_table_references.go`, and the
+`pkg/engine/postgres/new_table_references.go`, the refusal of tables keyed to a refused new table in
+`pkg/engine/postgres/refused_referrers.go`, and the
 apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
 `pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission

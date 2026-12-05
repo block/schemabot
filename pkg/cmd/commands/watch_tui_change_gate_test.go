@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -38,7 +37,7 @@ func waitingWatchModel(s string) WatchModel {
 // the program would.
 func pressEnter(t *testing.T, m WatchModel) WatchModel {
 	t.Helper()
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, cmd := m.Update(keyEnter)
 	require.NotNil(t, cmd, "Enter sent nothing")
 	updated, _ = updated.(WatchModel).Update(cmd())
 	return updated.(WatchModel)
@@ -62,7 +61,7 @@ func TestWatchModel_FreezeRefusedStartNamesTheOverrideCommand(t *testing.T) {
 	m := pressEnter(t, waitingWatchModel(state.Apply.WaitingForDeploy))
 
 	assert.False(t, m.deployTriggered, "a refused start must let Enter try again")
-	view := m.View()
+	view := m.View().Content
 	assert.Contains(t, view, "staging is frozen. This change did not start.")
 	assert.Contains(t, view, "freeze-abc  SEV-1234 payments latency")
 	assert.Contains(t, view, `start apply-abc123 -e staging --override "<reason>"`)
@@ -71,10 +70,10 @@ func TestWatchModel_FreezeRefusedStartNamesTheOverrideCommand(t *testing.T) {
 	// A poll in the same state clears errorMsg but keeps the refusal.
 	updated, _ := m.Update(progressMsg{state: state.Apply.WaitingForDeploy})
 	m = updated.(WatchModel)
-	assert.Contains(t, m.View(), `--override "<reason>"`)
+	assert.Contains(t, m.View().Content, `--override "<reason>"`)
 
 	// Enter tries again and clears the refusal while the request is in flight.
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, cmd := m.Update(keyEnter)
 	m = updated.(WatchModel)
 	require.NotNil(t, cmd)
 	assert.True(t, m.deployTriggered)
@@ -101,7 +100,7 @@ func TestWatchModel_FreezeRefusedCutoverCanBeRetried(t *testing.T) {
 
 	assert.False(t, m.cutoverTriggered, "a refused cutover did not begin")
 	assert.False(t, m.cuttingOver())
-	view := m.View()
+	view := m.View().Content
 	assert.NotContains(t, view, cutoverInProgressFooter)
 	assert.Contains(t, view, "staging is frozen. This cutover did not start.")
 	assert.Contains(t, view, `cutover apply-abc123 -e staging --override "<reason>"`)
@@ -121,7 +120,7 @@ func TestWatchModel_ChangeGateUnavailableCutoverCanBeRetried(t *testing.T) {
 	m := pressEnter(t, waitingWatchModel(state.Apply.WaitingForCutover))
 
 	assert.False(t, m.cutoverTriggered)
-	assert.Contains(t, m.View(), "could not check the freezes, so nothing started")
+	assert.Contains(t, m.View().Content, "could not check the freezes, so nothing started")
 }
 
 // Any other cutover error may mean the cutover is underway, so the watcher
@@ -151,7 +150,7 @@ func TestWatchModel_FreezeRefusalClearsWhenTheApplyMovesOn(t *testing.T) {
 	updated, _ = m.Update(progressMsg{state: state.Apply.CuttingOver})
 	m = updated.(WatchModel)
 	assert.Empty(t, m.changeGateAnswer)
-	assert.NotContains(t, m.View(), "is frozen")
+	assert.NotContains(t, m.View().Content, "is frozen")
 }
 
 // A rollout watched in the multi-deployment view shows the refusal too.
@@ -169,7 +168,7 @@ func TestWatchModel_MultiDeploymentViewShowsTheFreezeRefusal(t *testing.T) {
 	}
 	updated, _ := NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&progress))
 	updated, _ = updated.(WatchModel).Update(cutoverResultMsg{err: freezeRefusedAPIError()})
-	view := updated.(WatchModel).View()
+	view := updated.(WatchModel).View().Content
 
 	assert.NotContains(t, view, cutoverInProgressFooter)
 	assert.Contains(t, view, "staging is frozen. This cutover did not start.")
@@ -191,7 +190,7 @@ func TestWatchModel_StartRefusalClearsWhenTheApplyWaitsForCutover(t *testing.T) 
 	updated, _ = m.Update(progressMsg{state: state.Apply.WaitingForCutover})
 	m = updated.(WatchModel)
 	assert.Empty(t, m.changeGateAnswer)
-	assert.NotContains(t, m.View(), "start apply-abc123")
+	assert.NotContains(t, m.View().Content, "start apply-abc123")
 }
 
 // In an 80-column watch, which cuts wide lines, the override command still
@@ -236,7 +235,7 @@ func TestWatchModel_FreezeRefusedStartUnderTheReasonPolicy(t *testing.T) {
 		return nil, apiErr
 	}
 
-	view := pressEnter(t, waitingWatchModel(state.Apply.WaitingForDeploy)).View()
+	view := pressEnter(t, waitingWatchModel(state.Apply.WaitingForDeploy)).View().Content
 
 	assert.Contains(t, view, `start apply-abc123 -e staging --override "<reason>"`)
 	assert.Contains(t, view, changeGateOnReasonHint)
@@ -256,7 +255,7 @@ func TestWatchModel_CancelledApplyNamesLeftConstraints(t *testing.T) {
 	}}
 	single := apitypes.ProgressResponse{State: state.Apply.Cancelled, ApplyID: "apply-abc123", Database: "users", Environment: "staging", LeftConstraints: left}
 	updated, _ := NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&single))
-	view := updated.(WatchModel).View()
+	view := updated.(WatchModel).View().Content
 	assert.Contains(t, view, "Constraint users_name_not_null_check is still on public.users and rejects writes")
 	assert.Contains(t, view, "SchemaBot stopped retrying the drop because apply-2 was created on the same target. Drop it with:")
 	assert.Contains(t, view, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`)
@@ -267,7 +266,7 @@ func TestWatchModel_CancelledApplyNamesLeftConstraints(t *testing.T) {
 		{Deployment: "eu-west", Target: "users-eu", State: state.ApplyOperation.Cancelled, CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailureHalt},
 	}
 	updated, _ = NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&multi))
-	view = updated.(WatchModel).View()
+	view = updated.(WatchModel).View().Content
 	assert.Contains(t, view, "Constraint users_name_not_null_check is still on public.users on deployment eu-west and rejects writes")
 	assert.Contains(t, view, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`)
 }
@@ -284,7 +283,7 @@ func TestWatchModel_FailedApplyNamesLeftConstraints(t *testing.T) {
 	}}
 	single := apitypes.ProgressResponse{State: state.Apply.Failed, ApplyID: "apply-abc123", Database: "users", Environment: "staging", LeftConstraints: left}
 	updated, _ := NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&single))
-	view := updated.(WatchModel).View()
+	view := updated.(WatchModel).View().Content
 	assert.Contains(t, view, "Constraint users_name_not_null_check is still on public.users and rejects writes")
 	assert.Contains(t, view, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`)
 
@@ -294,7 +293,7 @@ func TestWatchModel_FailedApplyNamesLeftConstraints(t *testing.T) {
 		{Deployment: "eu-west", Target: "users-eu", State: state.ApplyOperation.Cancelled, CutoverPolicy: storage.CutoverPolicyRolling, OnFailure: storage.OnFailureHalt},
 	}
 	updated, _ = NewWatchModel("http://localhost:8080", "", "", true).Update(parseProgressResult(&multi))
-	view = updated.(WatchModel).View()
+	view = updated.(WatchModel).View().Content
 	assert.Contains(t, view, "Constraint users_name_not_null_check is still on public.users on deployment eu-west and rejects writes")
 	assert.Contains(t, view, `ALTER TABLE "public"."users" DROP CONSTRAINT "users_name_not_null_check"`)
 }

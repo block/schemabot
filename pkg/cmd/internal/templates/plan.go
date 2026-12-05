@@ -417,7 +417,15 @@ func extractAlterClause(ddl string) string {
 
 // WritePlanSummary writes the Terraform-style summary line.
 func WritePlanSummary(changes []DDLChange) {
-	parts := ddlSummaryParts(changes)
+	WritePlanSummaryRefusing(changes, 0)
+}
+
+// WritePlanSummaryRefusing writes the summary line of a plan that also
+// refuses withoutStatement changes carrying no statement, such as a schema
+// file the engine could not plan as written. The refused clause counts them
+// with the refused statements, so it agrees with Cannot apply.
+func WritePlanSummaryRefusing(changes []DDLChange, withoutStatement int) {
+	parts := ddlSummaryParts(changes, withoutStatement)
 	if len(parts) > 0 {
 		fmt.Printf("📋 Plan: %s\n", strings.Join(parts, ", "))
 	}
@@ -432,13 +440,15 @@ type VSchemaChange struct {
 
 // WritePlanSummaryWithVSchema writes a single plan summary line including VSchema changes.
 func WritePlanSummaryWithVSchema(ddlChanges []DDLChange, vschemaChanges []VSchemaChange) {
-	WritePlanSummaryWithKeyspaceUpdates(ddlChanges, vschemaChanges, 0)
+	WritePlanSummaryWithKeyspaceUpdates(ddlChanges, vschemaChanges, 0, 0)
 }
 
 // WritePlanSummaryWithKeyspaceUpdates writes a single plan summary line
 // including VSchema changes and the keyspaces whose only work is a finalize.
-func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes int) {
-	if parts := planSummaryParts(ddlChanges, vschemaChanges, finalizes); len(parts) > 0 {
+// withoutStatement counts refused changes that carry no statement, as
+// WritePlanSummaryRefusing does.
+func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes, withoutStatement int) {
+	if parts := planSummaryParts(ddlChanges, vschemaChanges, finalizes, withoutStatement); len(parts) > 0 {
 		fmt.Printf("📋 Plan: %s\n", strings.Join(parts, ", "))
 		fmt.Println()
 	}
@@ -447,8 +457,8 @@ func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges 
 // planSummaryParts builds the clauses of the plan summary: the table and
 // index clauses, then VSchema changes and keyspaces whose only work is a
 // finalize.
-func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes int) []string {
-	parts := ddlSummaryParts(ddlChanges)
+func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes, withoutStatement int) []string {
+	parts := ddlSummaryParts(ddlChanges, withoutStatement)
 	if len(vschemaChanges) > 0 {
 		word := "VSchema change"
 		if len(vschemaChanges) > 1 {
@@ -471,8 +481,10 @@ func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, fi
 // Statements outside every bucket (types, extensions, comments) still run, so
 // a mixed plan names them alongside the counted clauses, and a plan made only
 // of them reports its raw statement total so it never reads as "no changes".
-func ddlSummaryParts(changes []DDLChange) []string {
-	var counts ui.PlanCounts
+// withoutStatement counts refused changes that carry no statement, which the
+// refused clause names with the refused statements.
+func ddlSummaryParts(changes []DDLChange, withoutStatement int) []string {
+	counts := ui.PlanCounts{RefusedWithoutStatement: withoutStatement}
 	for _, c := range changes {
 		if c.Refused {
 			counts.AddRefused()

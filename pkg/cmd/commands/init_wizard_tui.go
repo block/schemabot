@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
-	"github.com/charmbracelet/bubbles/spinner"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 var initName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -41,7 +41,6 @@ type initWizard struct {
 	height, scroll                           int
 	spinner                                  spinner.Model
 	input                                    textinput.Model
-	renderer                                 *lipgloss.Renderer
 	styles                                   termui.Styles
 	err                                      string
 	confirmed, cancelled                     bool
@@ -64,7 +63,7 @@ func newInitWizard(cmd *InitCmd, profile string, output io.Writer) *initWizard {
 		return s
 	}
 	styles := termui.ForOutput(output)
-	m := &initWizard{width: 72, height: 24, renderer: styles.Renderer, styles: styles, fields: []initField{
+	m := &initWizard{width: 72, height: 24, styles: styles, fields: []initField{
 		{"Database engine", "Which database are you working with?", value(cmd.Type, "mysql")},
 		{"Database name", "Give your database a name, like shop or analytics.", cmd.Database},
 		{"Environment", "Where are you working? Start with development if you’re trying things out.", value(cmd.Environment, "development")},
@@ -197,9 +196,19 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.height = max(8, msg.Height)
 		m.width = max(20, min(72, msg.Width-4))
-		m.input.Width = max(10, m.width-4)
+		m.input.SetWidth(max(10, m.width-4))
 		m.keepSelectionInView()
-	case tea.KeyMsg:
+	case tea.PasteMsg:
+		if m.step == 5 && !m.explicitNamespaces {
+			return m.namespacePaste(msg)
+		}
+		if m.connectionMenuShown() {
+			// The menu takes no text, as connectionKey does for typed keys:
+			// its hidden input still holds the saved connection, and a paste
+			// there would be saved with it on shift+tab.
+			return m, nil
+		}
+	case tea.KeyPressMsg:
 		if (m.step == 3 || m.step == 4 && !m.choosingStorage) && (!m.checkingConnection || msg.String() == "shift+tab" || msg.String() == "esc" || msg.String() == "ctrl+c") {
 			if handled, cmd := m.connectionKey(msg); handled {
 				return m, cmd
@@ -376,7 +385,7 @@ func (m *initWizard) contentViewWith(heading func(task string) string) (string, 
 	}
 	s := m.styles
 	blue, bold, muted := s.Accent.Bold(true), s.Bold, s.Muted
-	wrap := m.renderer.NewStyle().Width(m.width)
+	wrap := lipgloss.NewStyle().Width(m.width)
 	var b strings.Builder
 	stage := "connect"
 	if m.step == 5 {
@@ -393,7 +402,7 @@ func (m *initWizard) contentViewWith(heading func(task string) string) (string, 
 	if m.step < len(m.fields) {
 		f := m.fields[m.step]
 		if m.step == 4 && m.choosingStorage {
-			return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String() + m.storageChoiceView()), none
+			return lipgloss.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String() + m.storageChoiceView()), none
 		}
 		if m.step == 0 {
 			b.WriteString(bold.Render("Let’s connect your database.") + "\n\n")
@@ -406,7 +415,7 @@ func (m *initWizard) contentViewWith(heading func(task string) string) (string, 
 		}
 		if m.step == 3 || m.step == 4 {
 			b.WriteString(bold.Render(f.label) + "\n\n" + wrap.Render(m.connectionEditorView()))
-			return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String()), none
+			return lipgloss.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String()), none
 		}
 		b.WriteString(bold.Render(f.label) + "\n" + wrap.Render(muted.Render(f.hint)) + "\n\n")
 		switch {
@@ -472,7 +481,7 @@ func (m *initWizard) contentViewWith(heading func(task string) string) (string, 
 		b.WriteString("\n" + wrap.Render("We’ll set up SchemaBot and verify your schema files.") + "\n\n")
 		b.WriteString(s.Keys("enter", "finish setup", "shift+tab", "back", "esc", "cancel"))
 	}
-	return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String()), selected
+	return lipgloss.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String()), selected
 }
 
 // spin starts the spinner while the wizard waits on a check. Without color
@@ -493,9 +502,14 @@ func (m *initWizard) waiting() string {
 	return m.spinner.View()
 }
 
-func (m *initWizard) View() string {
+// View is the screen as Bubble Tea draws it.
+func (m *initWizard) View() tea.View {
+	return tea.NewView(m.render())
+}
+
+func (m *initWizard) render() string {
 	content := m.contentView()
-	wrap := m.renderer.NewStyle().Width(m.width)
+	wrap := lipgloss.NewStyle().Width(m.width)
 	lines := strings.Split(content, "\n")
 	if len(lines) > m.height-2 {
 		available := m.height - 4
@@ -514,7 +528,7 @@ func (cmd *InitCmd) promptInputs(ctx context.Context, input io.Reader, output io
 	}
 	m := newInitWizard(cmd, initProfileName(cfg, g.Profile, cmd.Runtime), output)
 	m.ctx = ctx
-	_, err = tea.NewProgram(m, tea.WithInput(input), tea.WithOutput(output), tea.WithContext(ctx)).Run()
+	_, err = tea.NewProgram(m, tea.WithInput(input), tea.WithOutput(output), tea.WithContext(ctx), tea.WithColorProfile(m.styles.Profile)).Run()
 	// The program reports how it ended in its own terms, so the context's own
 	// error is the one that says whether the operator's signal ended it.
 	if endedByInterrupt(ctx, ctx.Err()) {

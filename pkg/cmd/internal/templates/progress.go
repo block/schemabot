@@ -175,10 +175,10 @@ func WriteProgress(data ProgressData) {
 		fmt.Printf("\n%s", callout)
 	} else if (data.State == state.Apply.Failed || data.Sharded) && data.ErrorMessage != "" {
 		fmt.Printf("\n  %s%s%s\n", ANSIRed, data.ErrorMessage, ANSIReset)
-	} else if state.IsState(data.State, state.Apply.FailedRetryable) && data.ErrorMessage != "" {
+	} else if reason := progressRetryReason(data); reason != "" {
 		// The attempt that just failed says why, and SchemaBot retries it on
 		// its own, so the reason reads as a warning rather than a failure.
-		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow, data.ErrorMessage, ANSIReset)
+		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow, reason, ANSIReset)
 	}
 	writeStoppedByFreeze(data)
 	writeLeftConstraints(data, false)
@@ -1799,4 +1799,22 @@ func maxLen(a, b int) int {
 		return b
 	}
 	return a
+}
+
+// progressRetryReason is why a retrying apply failed its last attempt, as
+// presentation.RetryReason shows it so every watcher reads the same, or ""
+// when the apply is not waiting to retry or the server gave no reason.
+func progressRetryReason(data ProgressData) string {
+	if !state.IsState(data.State, state.Apply.FailedRetryable) {
+		return ""
+	}
+	names := make([]string, len(data.Tables))
+	retrying := 0
+	for i, table := range data.Tables {
+		names[i] = table.TableName
+		if state.IsState(table.Status, state.Task.FailedRetryable) {
+			retrying++
+		}
+	}
+	return presentation.RetryReason(data.ErrorMessage, names, retrying)
 }
