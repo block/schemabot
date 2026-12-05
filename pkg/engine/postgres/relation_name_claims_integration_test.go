@@ -79,3 +79,85 @@ CREATE INDEX dup_idx ON tiered (tier);`,
 		blocked["customers"])
 	assert.Empty(t, plannedStatements(plan))
 }
+
+// The existing accounts table renames its index on email to dup_idx, and the
+// existing ledgers table renames its index on amount to dup_idx too. Each
+// rename is sound alone, but the second would fail after the first ran, so
+// both tables are blocked, naming dup_idx.
+func TestEnginePlanBlocksTwoTablesThatRenameAnIndexToOneName(t *testing.T) {
+	files := map[string]string{
+		"accounts.sql": `CREATE TABLE accounts (id bigint PRIMARY KEY, email text NOT NULL);
+CREATE INDEX dup_idx ON accounts (email);`,
+		"ledgers.sql": `CREATE TABLE ledgers (id bigint PRIMARY KEY, amount bigint NOT NULL);
+CREATE INDEX dup_idx ON ledgers (amount);`,
+	}
+	_, _, _, plan, err := planSetAgainst(t, "plan_relation_name_renames_test", `
+		CREATE TABLE public.accounts (id bigint PRIMARY KEY, email text NOT NULL);
+		CREATE INDEX accounts_email_idx ON public.accounts (email);
+		CREATE TABLE public.ledgers (id bigint PRIMARY KEY, amount bigint NOT NULL);
+		CREATE INDEX ledgers_amount_idx ON public.ledgers (amount)`, files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 2, "%v", blocked)
+	assert.Contains(t, blocked["accounts"], "`accounts` and `ledgers` each create the relation `dup_idx`")
+	assert.Contains(t, blocked["ledgers"], "`accounts` and `ledgers` each create the relation `dup_idx`")
+	assert.Empty(t, plannedStatements(plan))
+}
+
+// The existing accounts table renames its index on email to dup_idx, and the
+// new tiered table creates an index named dup_idx. The rename takes the name
+// as a create does, so both tables are blocked, and the unrelated notes
+// table still plans.
+func TestEnginePlanBlocksARenameAndACreateOfOneName(t *testing.T) {
+	files := map[string]string{
+		"accounts.sql": `CREATE TABLE accounts (id bigint PRIMARY KEY, email text NOT NULL);
+CREATE INDEX dup_idx ON accounts (email);`,
+		"tiered.sql": `CREATE TABLE tiered (id bigint PRIMARY KEY, tier text NOT NULL);
+CREATE INDEX dup_idx ON tiered (tier);`,
+		"notes.sql": `CREATE TABLE notes (id bigint PRIMARY KEY, body text);`,
+	}
+	_, _, _, plan, err := planSetAgainst(t, "plan_relation_name_rename_create_test", `
+		CREATE TABLE public.accounts (id bigint PRIMARY KEY, email text NOT NULL);
+		CREATE INDEX accounts_email_idx ON public.accounts (email)`, files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 2, "%v", blocked)
+	assert.Contains(t, blocked["accounts"], "`accounts` and `tiered` each create the relation `dup_idx`")
+	assert.Contains(t, blocked["tiered"], "`accounts` and `tiered` each create the relation `dup_idx`")
+	planned := plannedStatements(plan)
+	require.Len(t, planned, 1, "%v", planned)
+	assert.True(t, strings.HasPrefix(planned[0], "CREATE TABLE public.notes"), planned[0])
+}
+
+// a uses the new type a_kind and b the new type b_kind, and bridge uses
+// both, so the three plan as one set of new objects. a and b each create
+// dup_idx, which pg-sprite's set check would refuse with the set. bridge also
+// creates bridge_idx, which the separate notes table creates too, so bridge
+// and notes are blocked. Without bridge, a and b plan as two sets that run
+// apart, and their dup_idx collides across them: they are blocked too, and
+// no planned statement creates dup_idx.
+func TestEnginePlanBlocksTablesWhoseSetSplitsWhenAMemberIsBlocked(t *testing.T) {
+	files := map[string]string{
+		"a_kind.sql": `CREATE TYPE a_kind AS ENUM ('x', 'y');`,
+		"b_kind.sql": `CREATE TYPE b_kind AS ENUM ('x', 'y');`,
+		"a.sql": `CREATE TABLE a (id bigint PRIMARY KEY, kind a_kind NOT NULL);
+CREATE INDEX dup_idx ON a (kind);`,
+		"b.sql": `CREATE TABLE b (id bigint PRIMARY KEY, kind b_kind NOT NULL);
+CREATE INDEX dup_idx ON b (kind);`,
+		"bridge.sql": `CREATE TABLE bridge (id bigint PRIMARY KEY, a a_kind NOT NULL, b b_kind NOT NULL);
+CREATE INDEX bridge_idx ON bridge (a);`,
+		"notes.sql": `CREATE TABLE notes (id bigint PRIMARY KEY, body text);
+CREATE INDEX bridge_idx ON notes (body);`,
+	}
+	_, _, _, plan, err := planSetAgainst(t, "plan_relation_name_split_set_test", "", files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	assert.Contains(t, blocked["bridge"], "`bridge` and `notes` each create the relation `bridge_idx`")
+	assert.Contains(t, blocked["notes"], "`bridge` and `notes` each create the relation `bridge_idx`")
+	assert.Contains(t, blocked["a"], "`a` and `b` each create the relation `dup_idx`")
+	assert.Contains(t, blocked["b"], "`a` and `b` each create the relation `dup_idx`")
+	for _, statement := range plannedStatements(plan) {
+		assert.NotContains(t, statement, "dup_idx", "no planned statement creates the name a and b both claim")
+		assert.NotContains(t, statement, "bridge_idx", "no planned statement creates the name bridge and notes both claim")
+	}
+}

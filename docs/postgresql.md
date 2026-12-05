@@ -529,7 +529,8 @@ all.
 
 A schema holds one table, index or sequence of a name, so each name a plan
 creates in it belongs to one file. That covers the names PostgreSQL gives a
-key's index or a serial column's sequence. When two files would create the same
+key's index or a serial column's sequence, and the new name of an index the
+plan renames. When two files would create the same
 name, the plan lists both tables under Cannot apply, along with any table whose
 key references one of them that is new. Rename it in all but one of the files.
 

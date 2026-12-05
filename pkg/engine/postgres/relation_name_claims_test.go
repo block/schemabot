@@ -33,3 +33,20 @@ func TestRefuseRelationNamesClaimedTwice(t *testing.T) {
 	assert.Equal(t, map[string]bool{"a": true, "b": true}, refused)
 	assert.Equal(t, []error{&relationNameClaimError{name: "x_idx", tables: []string{"a", "b"}}}, refusals)
 }
+
+// A table named "set f" plans on its own and the set of new objects named
+// after f plans apart from it, so a name both create collides. Their keys
+// are distinct, so the check refuses them rather than read them as one unit.
+func TestRefuseRelationNamesClaimedTwiceKeepsATableApartFromASet(t *testing.T) {
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+	planned := []plannedTableChanges{
+		{table: "set f", changes: []engine.TableChange{{Table: "set f", DDL: `CREATE INDEX w_idx ON public."set f" (id)`}}},
+		{table: "f", set: "f", changes: []engine.TableChange{{Table: "f", DDL: "CREATE TABLE public.f (id bigint PRIMARY KEY); CREATE INDEX w_idx ON public.f (id)"}}},
+	}
+
+	refusals, refused, err := refuseRelationNamesClaimedTwice("public", parser, planned)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"f": true, "set f": true}, refused)
+	assert.Equal(t, []error{&relationNameClaimError{name: "w_idx", tables: []string{"f", "set f"}}}, refusals)
+}

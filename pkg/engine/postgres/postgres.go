@@ -799,18 +799,29 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// changes run one after another in one schema, so a relation name
 		// two of them create is refused here, before any of them runs, and
 		// so is every table keyed to a new table it refuses.
-		claimRefusals, claimed, err := refuseRelationNamesClaimedTwice(namespace, parser, plannedTables(schemaChange.TableChanges, referencedCreates, setMembers))
-		if err != nil {
-			return nil, err
+		// Blocking a table can split the set of new objects it joined, so two
+		// tables that shared one set run apart and a name both create
+		// collides. The check runs again on what is left until it refuses
+		// nothing new; each round blocks at least one table, so it ends.
+		var claimRefusals []error
+		for {
+			refusals, claimed, err := refuseRelationNamesClaimedTwice(namespace, parser, plannedTables(schemaChange.TableChanges, referencedCreates, setMembers))
+			if err != nil {
+				return nil, err
+			}
+			if len(refusals) == 0 {
+				break
+			}
+			claimRefusals = append(claimRefusals, refusals...)
+			blocked, err = referrers.blockRefused(namespace, refusals)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(blocked, claimed)
+			setMembers = withoutMembers(setMembers, blocked)
+			referencedCreates = withoutTables(referencedCreates, blocked)
+			schemaChange.TableChanges = withoutTables(schemaChange.TableChanges, blocked)
 		}
-		blocked, err = referrers.blockRefused(namespace, claimRefusals)
-		if err != nil {
-			return nil, err
-		}
-		maps.Copy(blocked, claimed)
-		setMembers = withoutMembers(setMembers, blocked)
-		referencedCreates = withoutTables(referencedCreates, blocked)
-		schemaChange.TableChanges = withoutTables(schemaChange.TableChanges, blocked)
 		enumChanges, sets, setRefusals, err := newObjectSets(namespace, parser, enumChanges, setMembers)
 		if err != nil {
 			return nil, err

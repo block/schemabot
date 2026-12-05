@@ -41,39 +41,48 @@ type plannedTableChanges struct {
 	set string
 }
 
+// claimUnit is one separately run unit of a namespace's plan: a table
+// planned on its own, or a set of new objects, named after its first table.
+// The two are distinct fields, so a table can never share a set's key.
+type claimUnit struct {
+	table string
+	set   string
+}
+
 // refuseRelationNamesClaimedTwice refuses every table whose planned changes
 // create a relation name another table's planned changes also create. It
 // returns the refusals and the refused tables; the caller blocks the tables
 // keyed to them (refusedReferrers).
 func refuseRelationNamesClaimedTwice(namespace string, parser ddl.StatementParser, planned []plannedTableChanges) ([]error, map[string]bool, error) {
 	claimants := map[string][]string{}
-	// sets are the sets of new objects each name's claimants join, so a name
-	// claimed only within one set is left to pg-sprite's set check.
-	sets := map[string]map[string]bool{}
+	// units are the separately run units each name's claimants plan in: a
+	// table on its own, or the set of new objects it joins. A name claimed
+	// only within one set is left to pg-sprite's set check.
+	units := map[string]map[claimUnit]bool{}
 	for _, table := range planned {
 		names, err := createdRelationNames(parser, table.changes)
 		if err != nil {
 			return nil, nil, fmt.Errorf("read the relation names table %q creates in namespace %q: %w", table.table, namespace, err)
 		}
-		unit := table.table
+		unit := claimUnit{table: table.table}
 		if table.set != "" {
-			unit = "set " + table.set
+			unit = claimUnit{set: table.set}
 		}
 		for _, name := range names {
 			if !slices.Contains(claimants[name], table.table) {
 				claimants[name] = append(claimants[name], table.table)
 			}
-			if sets[name] == nil {
-				sets[name] = map[string]bool{}
+			if units[name] == nil {
+				units[name] = map[claimUnit]bool{}
 			}
-			sets[name][unit] = true
+			units[name][unit] = true
 		}
 	}
 	var refusals []error
 	refused := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(claimants)) {
 		tables := claimants[name]
-		if len(sets[name]) < 2 {
+		if len(units[name]) < 2 {
 			continue
 		}
 		slices.Sort(tables)
