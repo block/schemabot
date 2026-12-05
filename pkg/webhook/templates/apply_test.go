@@ -80,7 +80,7 @@ func TestRenderApplyBlockedByCLILockUsesValidUnlockCommand(t *testing.T) {
 		assert.Contains(t, rendered, "Ask the lock holder to run `schemabot unlock -d example-db` from their CLI",
 			"the holder's own CLI unlock addresses its server directly and takes no tenant")
 	})
-	assert.Contains(t, rendered, "**Locked by**: `cli:testuser`")
+	assert.Contains(t, rendered, "**Locked by**: `testuser` from the CLI")
 	assert.NotContains(t, rendered, "example.local",
 		"the lock owner's machine is internal detail and stays out of PR markdown")
 }

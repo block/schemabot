@@ -27,6 +27,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 const (
@@ -1554,12 +1555,16 @@ func isOriginatingChange(check *storage.Check, req *storage.MergeGateRequest) bo
 
 // mergeGateNote renders the attribution line appended to a refreshed
 // check's stored change summary, so the aggregate's Change column says why an
-// unchanged PR was re-planned. RequestedBy is caller-influenced text, so the
+// unchanged PR was re-planned. RequestedBy is rendered as the person who
+// drove the apply, never the machine, and is caller-influenced text, so the
 // note is sanitized for markdown-table rendering and clamped to the column
 // width.
 func mergeGateNote(req *storage.MergeGateRequest) string {
-	return sanitizeSummaryCell(fmt.Sprintf("re-planned: schema for %s in %s changed (apply %s by %s)",
-		req.DatabaseName, req.Environment, req.ApplyIdentifier, req.RequestedBy))
+	note := fmt.Sprintf("re-planned: schema for %s in %s changed (apply %s", req.DatabaseName, req.Environment, req.ApplyIdentifier)
+	if requester := templates.CallerMarkdown(req.RequestedBy); requester != "" {
+		note += " by " + requester
+	}
+	return sanitizeSummaryCell(note + ")")
 }
 
 // appendRefreshNote joins a plan's own change summary with the refresh

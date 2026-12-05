@@ -162,6 +162,60 @@ func Short(caller string) string {
 	return caller
 }
 
+// Channel is how an operation was driven, as far as a caller attribution says.
+type Channel string
+
+const (
+	// ChannelUnknown is a caller with no recognized channel prefix, such as an
+	// authenticated subject attributed to a direct API request.
+	ChannelUnknown Channel = ""
+	// ChannelCLI is a caller recorded by the CLI.
+	ChannelCLI Channel = "cli"
+	// ChannelGitHub is a caller recorded by a pull request command.
+	ChannelGitHub Channel = "github"
+)
+
+// Person is the part of a caller that names who drove an operation, with
+// everything that locates them removed: no hostname, no repository, no pull
+// request number. It is what a surface visible to people other than the
+// operator, such as a pull request, may show.
+type Person struct {
+	// Name is the person's name as the caller records it, cut at the first
+	// "@" so an email-shaped subject names the person without the address's
+	// domain. Empty when the caller records no name.
+	Name string
+	// Channel is how the person drove the operation.
+	Channel Channel
+}
+
+// PersonOf reads the person out of a caller attribution for display on a
+// surface other than the operator's own. The full caller stays on the apply
+// record and in logs, where an operator triaging wants the machine; this is
+// the form for everywhere else.
+//
+// Each known form is read by its own rules: "cli:<user>@<host>" is a CLI
+// person, "github:<user>@<repo>#<pr>" and "github:<user>" are GitHub
+// people, and anything else is a person named by the whole caller. In every
+// form the name stops at the first "@", so a hostname, a repository, or an
+// email domain can never be part of the result, whatever shape a caller
+// arrives in.
+func PersonOf(caller string) Person {
+	caller = strings.TrimSpace(caller)
+	if rest, found := strings.CutPrefix(caller, CLIPrefix); found {
+		return Person{Name: beforeAt(rest), Channel: ChannelCLI}
+	}
+	if rest, found := strings.CutPrefix(caller, GitHubPrefix); found {
+		return Person{Name: beforeAt(rest), Channel: ChannelGitHub}
+	}
+	return Person{Name: beforeAt(caller), Channel: ChannelUnknown}
+}
+
+// beforeAt returns the text before the first "@".
+func beforeAt(s string) string {
+	name, _, _ := strings.Cut(s, "@")
+	return strings.TrimSpace(name)
+}
+
 // PullRequestURL renders the canonical github.com URL for a pull request.
 // Every surface that links a repo/PR pair — API responses, PR comment
 // markdown, CLI tables — builds the address here so the rendering never
