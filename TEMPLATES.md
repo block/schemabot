@@ -11302,8 +11302,8 @@ Stop command: User runs 'schemabot stop <apply_id> -e staging'
 
 Database:    myapp
 Environment: staging
-Stopped:     2 table(s)
-Skipped:     1 table(s) (already complete)
+Stopped:     2 tables
+Skipped:     1 table (already complete)
 
 Checkpoint saved.
 To resume from where it stopped:
@@ -11355,8 +11355,8 @@ Start command: User runs 'schemabot start <apply_id> -e staging'
 
 Database:    myapp
 Environment: staging
-Resumed:     2 table(s)
-Skipped:     1 table(s) (already complete)
+Resumed:     2 tables
+Skipped:     1 table (already complete)
 
 Resuming from checkpoint...
 

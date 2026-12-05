@@ -659,7 +659,13 @@ func TestWatchApplyProgressLog_SeparateTasks(t *testing.T) {
 
 			assert.Equal(t, 2, strings.Count(output, "Table started table=orders"), output)
 			assert.Equal(t, 2, strings.Count(output, "Table complete table=orders"), output)
-			assert.Contains(t, output, `tables="2/2 succeeded"`)
+			// Two steps on the same member's table are one table to the
+			// summary; the same table on two members or namespaces is two.
+			wantSummary := `tables="2/2 succeeded"`
+			if tt.first.Keyspace == tt.second.Keyspace && tt.first.Deployment == tt.second.Deployment && tt.first.Target == tt.second.Target {
+				wantSummary = `tables="1/1 succeeded"`
+			}
+			assert.Contains(t, output, wantSummary)
 			assert.NotContains(t, output, "Table status changed")
 			for _, tbl := range []*apitypes.TableProgressResponse{&tt.first, &tt.second} {
 				if tbl.Deployment != "" {
@@ -870,4 +876,48 @@ func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *
 
 	assert.Contains(t, output, "Apply completed", output)
 	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded a start")
+}
+
+// A staged table shows a row per step, and the summary counts it once: t1's
+// two steps both completed, t2's one step and t3's two steps were cancelled,
+// and a table whose first step completed before a later one was cancelled
+// counts as cancelled, not as a success.
+func TestLogEmitter_EmitApplySummaryCountsTablesNotSteps(t *testing.T) {
+	t1, t2, t3 := `"public"/""/""/"t1"`, `"public"/""/""/"t2"`, `"public"/""/""/"t3"`
+	cases := map[string]struct {
+		states map[string]*tableLogState
+		want   []string
+	}{
+		"cancelled while t1 validates": {
+			states: map[string]*tableLogState{
+				"task:1": {table: t1, status: state.Apply.Completed},
+				"task:2": {table: t1, status: state.Apply.Completed},
+				"task:3": {table: t2, status: state.Apply.Cancelled},
+				"task:4": {table: t3, status: state.Apply.Cancelled},
+				"task:5": {table: t3, status: state.Apply.Cancelled},
+			},
+			want: []string{`tables="1/3 succeeded"`, "cancelled=2"},
+		},
+		"cancelled after t1's first step": {
+			states: map[string]*tableLogState{
+				"task:1": {table: t1, status: state.Apply.Completed},
+				"task:2": {table: t1, status: state.Apply.Cancelled},
+				"task:3": {table: t2, status: state.Apply.Cancelled},
+				"task:4": {table: t3, status: state.Apply.Cancelled},
+				"task:5": {table: t3, status: state.Apply.Cancelled},
+			},
+			want: []string{`tables="0/3 succeeded"`, "cancelled=3"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := &logEmitter{applyID: "apply-test"}
+			plain := stripANSI(captureOutput(t, func() {
+				e.emitApplySummary("cancelled", tc.states, time.Now().Add(-time.Minute), time.Time{}, time.Time{}, "")
+			}))
+			for _, want := range tc.want {
+				assert.Contains(t, plain, want)
+			}
+		})
+	}
 }

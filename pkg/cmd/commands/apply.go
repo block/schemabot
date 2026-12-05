@@ -862,6 +862,7 @@ type tableLogState struct {
 	announced      bool      // whether the "started" line was emitted
 	startedAt      time.Time // when we first saw this table (for duration)
 	taskID         string    // task ID for this table (for correlation)
+	table          string    // the table this row belongs to, shared by the rows of its steps
 	heartbeatCount int       // number of progress heartbeats emitted
 }
 
@@ -1160,7 +1161,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			}
 			ts, ok := tableStates[key]
 			if !ok {
-				ts = &tableLogState{startedAt: time.Now()}
+				ts = &tableLogState{startedAt: time.Now(), table: fmt.Sprintf("%q/%q/%q/%q", tbl.Keyspace, tbl.Deployment, tbl.Target, tbl.TableName)}
 				if started := parseRecordedTime(tbl.StartedAt); !started.IsZero() {
 					ts.startedAt = started
 				}
@@ -1295,6 +1296,37 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			}
 		}
 	}
+}
+
+// tableOutcomes is each table's outcome from the rows of its steps. A table
+// succeeded only when every step completed; otherwise the step that did not
+// decides it, a failure first, then a cancel, a stop, and a revert. A row
+// with no table of its own counts as a table.
+func tableOutcomes(tableStates map[string]*tableLogState) map[string]string {
+	severity := []string{state.Apply.Failed, state.Apply.Cancelled, state.Apply.Stopped, state.Apply.Reverted}
+	steps := make(map[string][]string, len(tableStates))
+	for key, ts := range tableStates {
+		table := ts.table
+		if table == "" {
+			table = key
+		}
+		steps[table] = append(steps[table], ts.status)
+	}
+	outcomes := make(map[string]string, len(steps))
+	for table, statuses := range steps {
+		outcome := ""
+		for _, s := range severity {
+			if slices.Contains(statuses, s) {
+				outcome = s
+				break
+			}
+		}
+		if outcome == "" && !slices.ContainsFunc(statuses, func(s string) bool { return s != state.Apply.Completed }) {
+			outcome = state.Apply.Completed
+		}
+		outcomes[table] = outcome
+	}
+	return outcomes
 }
 
 // tableLogKey uses the durable task identity, which distinguishes repeated
@@ -1504,10 +1536,12 @@ func (e *logEmitter) emitProgressHeartbeat(tbl *apitypes.TableProgressResponse, 
 }
 
 // emitApplySummary emits the final summary line when an apply reaches a terminal state.
+// It counts tables, not rows: a table can show several rows, one per step of a
+// staged change, and it counts once, by the outcome of its steps together.
 func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*tableLogState, applyStart, applyEnd, at time.Time, errorMsg string) {
 	var succeeded, failed, stopped, cancelled, reverted int
-	for _, ts := range tableStates {
-		switch ts.status {
+	for _, status := range tableOutcomes(tableStates) {
+		switch status {
 		case state.Apply.Completed:
 			succeeded++
 		case state.Apply.Failed:
