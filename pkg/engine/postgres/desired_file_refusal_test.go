@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -168,4 +169,27 @@ func TestPlanSaysWhereAnAlterTableBelongs(t *testing.T) {
 	require.Len(t, refused.Problems, 1)
 	assert.Equal(t, 2, refused.Problems[0].Line)
 	assert.Equal(t, "A schema file declares each table as it should end up, not the steps that change it. Declare this column or constraint in the table's CREATE TABLE, in that table's file, and remove the ALTER TABLE.", refused.Problems[0].Message)
+}
+
+// A file that widens a serial key gets the whole path at once: the column's
+// retype rewrites the table, which SchemaBot does not run, and never retypes
+// the sequence, so both changes are made outside SchemaBot. A sequence that
+// alone differs from the file, or one the file narrows, keeps pg-sprite's
+// wording, which already names the one change that converges it.
+func TestSerialWideningMessage(t *testing.T) {
+	widened := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "integer", Desired: "bigint", ColumnRetyped: true}
+	message, ok := serialWideningMessage(widened)
+	require.True(t, ok)
+	assert.Equal(t, `unsupported schema change: column "id" is serial, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again`, message)
+
+	for name, serial := range map[string]*schemadiff.SerialSequenceType{
+		"no serial detail":               nil,
+		"a column widened outside first": {Column: "id", Sequence: "public.accounts_id_seq", Live: "integer", Desired: "bigint"},
+		"a narrowed serial":              {Column: "id", Sequence: "public.accounts_id_seq", Live: "bigint", Desired: "integer", ColumnRetyped: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, ok := serialWideningMessage(serial)
+			assert.False(t, ok)
+		})
+	}
 }

@@ -56,9 +56,9 @@ func TestEnginePlanBlocksEveryTableWhoseFileItRefusesAsWritten(t *testing.T) {
 	}
 	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, planned, "the file the planner accepts still plans, and no refused table is dropped")
 	require.Len(t, blocked, 3, "every refused file blocks its own table")
-	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.",
+	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" is serial, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again.",
 		blocked["accounts"])
-	assert.Contains(t, blocked["ledgers"], "run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first")
+	assert.Contains(t, blocked["ledgers"], "change the column to bigint, and run ALTER SEQUENCE public.ledgers_id_seq AS bigint")
 	assert.True(t, strings.HasPrefix(blocked["notes"], "public/notes.sql, at CREATE TABLE notes"), "a problem located by its statement names it: %s", blocked["notes"])
 	assert.Contains(t, blocked["notes"], "PostgreSQL rejects this statement: function nosuch279() does not exist")
 	for table, reason := range blocked {
