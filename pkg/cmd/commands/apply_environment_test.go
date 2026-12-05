@@ -1,0 +1,214 @@
+package commands
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/state"
+)
+
+// routeEnvironment records the routing flags of a CLI that picks its server by
+// environment: the run was routed to env, as a wrapper records it.
+func routeEnvironment(t *testing.T, spelling, env string) {
+	t.Helper()
+	cliname.SetRoute(cliname.Flag{Name: spelling, Value: env})
+	t.Cleanup(func() { cliname.SetRoute() })
+}
+
+// unknownApplyServer answers every request the way a server with no record of
+// the apply does.
+func unknownApplyServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, err := w.Write([]byte(`{"error":"apply not found","error_code":"not_found"}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// An operator whose CLI routed this run to staging asks for an apply that ran
+// in development. Status, logs, and progress each say the apply isn't in
+// staging and how to reach another environment, instead of a bare absence.
+func TestApplyReadsNameTheEnvironmentTheyCheckedWhenTheApplyIsNotThere(t *testing.T) {
+	routeEnvironment(t, "-e", "staging")
+	server := unknownApplyServer(t)
+	g := &Globals{Endpoint: server.URL}
+
+	runs := map[string]func() error{
+		"status": func() error { return (&StatusCmd{ApplyIDArg: controlTestApplyID, JSON: true}).Run(g) },
+		"logs": func() error {
+			return (&LogsCmd{ApplyIDArg: controlTestApplyID, Limit: 10, JSON: true}).Run(t.Context(), g)
+		},
+		"progress": func() error {
+			return (&ProgressCmd{ControlFlags: ControlFlags{ApplyID: controlTestApplyID}, Watch: true}).Run(t.Context(), g)
+		},
+	}
+	for name, run := range runs {
+		t.Run(name, func(t *testing.T) {
+			err := run()
+
+			var notFound *NotFoundError
+			require.ErrorAs(t, err, &notFound)
+			assert.Equal(t, "apply "+controlTestApplyID+" isn't in staging; it may have run in another environment. "+
+				"Rerun with -e <environment>, for example schemabot status "+controlTestApplyID+" -e development", err.Error())
+			assert.Equal(t, 1, ExitCodeFor(err))
+		})
+	}
+}
+
+// A CLI with no environment routing has one server per run, so -e would not
+// change where the apply is looked up. The absence says so, and sends the
+// operator to the applies the server lists, rather than naming an environment
+// nothing checked.
+func TestApplyReadsDoNotNameAnEnvironmentTheCLIDidNotRouteOn(t *testing.T) {
+	server := unknownApplyServer(t)
+
+	err := (&LogsCmd{ApplyIDArg: controlTestApplyID, Environment: "staging", Limit: 10}).Run(t.Context(), &Globals{Endpoint: server.URL})
+
+	var notFound *NotFoundError
+	require.ErrorAs(t, err, &notFound)
+	assert.Equal(t, `no schema change found for apply "`+controlTestApplyID+`" on this server; check the ID against the applies schemabot status lists`, err.Error())
+}
+
+// An operator runs progress for a development apply without -e. The watcher
+// opens on the environment the server reports for the apply, so its control
+// keys and the resume hint name development, and the command never errors for
+// the missing flag. An explicit -e stays as typed.
+func TestProgressWithoutAnEnvironmentWatchesInTheEnvironmentTheApplyRanIn(t *testing.T) {
+	watches := stubControlWatch(t)
+	server, _ := serveControlTestStub(t, controlTestStub{applyState: state.Apply.Running, environment: "development"})
+
+	cmd := ProgressCmd{ControlFlags: ControlFlags{ApplyID: controlTestApplyID}, Watch: true}
+	_, err := runControlCmd(server.URL, withCommandContext(t, cmd.Run))
+	require.NoError(t, err)
+	assert.Equal(t, []controlWatch{{server.URL, controlTestApplyID, "development", true}}, *watches)
+
+	*watches = nil
+	cmd = ProgressCmd{ControlFlags: ControlFlags{ApplyID: controlTestApplyID, Environment: "staging"}, Watch: true}
+	_, err = runControlCmd(server.URL, withCommandContext(t, cmd.Run))
+	require.NoError(t, err)
+	assert.Equal(t, []controlWatch{{server.URL, controlTestApplyID, "staging", true}}, *watches)
+}
+
+// An operator runs each control command with an apply ID and no -e. The
+// command changes the apply, so it still refuses to guess, and the refusal
+// names the environment the apply ran in and the flag to add. Nothing is sent
+// to the control endpoint.
+func TestControlCommandsWithoutAnEnvironmentNameTheEnvironmentTheApplyRanIn(t *testing.T) {
+	flags := ControlFlags{ApplyID: controlTestApplyID}
+	commands := map[string]struct {
+		path string
+		run  func(*Globals) error
+	}{
+		"stop":        {"/api/stop", (&StopCmd{ControlFlags: flags}).Run},
+		"cancel":      {"/api/cancel", (&CancelCmd{ControlFlags: flags, AutoApprove: true}).Run},
+		"start":       {"/api/start", withCommandContext(t, (&StartCmd{ControlFlags: flags}).Run)},
+		"release":     {"/api/release", withCommandContext(t, (&ReleaseCmd{ControlFlags: flags}).Run)},
+		"cutover":     {"/api/cutover", withCommandContext(t, (&CutoverCmd{ControlFlags: flags}).Run)},
+		"revert":      {"/api/revert", (&RevertCmd{ControlFlags: flags}).Run},
+		"skip-revert": {"/api/skip-revert", (&SkipRevertCmd{ControlFlags: flags}).Run},
+		"rollback":    {"/api/rollback", withCommandContext(t, (&RollbackCmd{ApplyID: controlTestApplyID}).Run)},
+	}
+	for name, tc := range commands {
+		t.Run(name, func(t *testing.T) {
+			server, requests := serveControlTestStub(t, controlTestStub{
+				applyState: state.Apply.Running, controlPath: tc.path, environment: "development",
+			})
+
+			_, err := runControlCmd(server.URL, tc.run)
+
+			require.Error(t, err)
+			assert.Equal(t, "--environment is required: apply "+controlTestApplyID+" ran in development. Rerun with -e development", err.Error())
+			assert.Empty(t, *requests)
+		})
+	}
+}
+
+// When the apply can't be read, the refusal still names the flag and where to
+// find the environment. When the server has no such apply it says so, rather
+// than asking for an environment that would not help.
+func TestControlEnvironmentRequiredWhenTheApplyCannotBeRead(t *testing.T) {
+	t.Run("server error", func(t *testing.T) {
+		server, _ := serveControlTestStub(t, controlTestStub{applyState: state.Apply.Running, progressStatus: http.StatusBadGateway})
+
+		_, err := resolveControlFlags(server.URL, "", controlTestApplyID, "")
+
+		require.Error(t, err)
+		assert.Equal(t, "--environment is required. Rerun with -e set to the environment apply "+controlTestApplyID+" ran in; schemabot status "+controlTestApplyID+" shows it", err.Error())
+	})
+
+	t.Run("no such apply", func(t *testing.T) {
+		server := unknownApplyServer(t)
+
+		_, err := resolveControlFlags(server.URL, "", controlTestApplyID, "")
+
+		var notFound *NotFoundError
+		require.ErrorAs(t, err, &notFound)
+	})
+
+	t.Run("apply with no environment on record", func(t *testing.T) {
+		server, _ := serveControlTestStub(t, controlTestStub{applyState: state.Apply.Running})
+
+		_, err := resolveControlFlags(server.URL, "", controlTestApplyID, "")
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--environment is required. Rerun with -e set to the environment")
+	})
+}
+
+var environmentFlag = regexp.MustCompile(`(^|\s)(-e|--environment)(\s|=)`)
+
+// A CLI that routes on -e records the environment of the run, and every hint
+// that names an environment of its own must not name it a second time, in
+// either spelling the CLI accepts.
+func TestHintsNameTheEnvironmentOnce(t *testing.T) {
+	for _, spelling := range []string{"-e", "--environment"} {
+		t.Run(spelling, func(t *testing.T) {
+			routeEnvironment(t, spelling, "development")
+			model := NewWatchModel("http://schemabot.test", "orders", "development", true)
+			model.applyID = "apply-7c2e"
+			stopped := captureStdout(func() {
+				templates.WriteStopSuccess(templates.StopData{Database: "orders", Environment: "development", ApplyID: "apply-7c2e"})
+			})
+			started := captureStdout(func() { templates.WriteStartNoWatch("apply-7c2e", "orders", "development") })
+			refusal, ok := stopUnsupportedRefusal(&client.APIError{ErrorCode: apitypes.ErrCodeStopUnsupportedCancel}, "apply-7c2e", "development")
+			require.True(t, ok)
+
+			hints := map[string]string{
+				"progress command":   templates.ProgressCommand("apply-7c2e", "development"),
+				"control command":    templates.ControlCommand("start", "apply-7c2e", "development"),
+				"resume hint":        resumeWatchHint("apply-7c2e", "development"),
+				"stopped notice":     progressStoppedMessage("apply-7c2e", "development"),
+				"exit context":       formatExitContext("apply-7c2e", "", "development"),
+				"ended exit context": formatEndedExitContext("apply-7c2e", "", "development"),
+				"status command":     model.statusCommand(),
+				"detached view":      model.detachedView(),
+				"stop success":       stopped,
+				"start no watch":     started,
+				"stop refusal":       refusal,
+			}
+			for name, hint := range hints {
+				commands := 0
+				for line := range strings.SplitSeq(hint, "\n") {
+					found := len(environmentFlag.FindAllString(line, -1))
+					assert.LessOrEqual(t, found, 1, "%s names the environment once per command: %q", name, line)
+					commands += found
+				}
+				assert.Positive(t, commands, "%s names the environment: %q", name, hint)
+			}
+		})
+	}
+}

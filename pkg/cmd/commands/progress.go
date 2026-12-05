@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // ProgressCmd watches schema change progress for a specific apply.
@@ -30,22 +31,32 @@ func (cmd *ProgressCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 
-	// JSON is for a caller that reads the output, so it takes one snapshot.
-	// The watcher is interactive, and its keys can stop the apply or run its
-	// cutover. Without a terminal, as under an agent or in CI, the schema
-	// change is followed as log lines until it settles instead.
-	if cmd.Watch && !cmd.JSON {
-		return followControlledApply(ctx, ep, cmd.ApplyID, cmd.Environment)
-	}
-
+	// One read of the apply, which the server answers by its ID alone, tells
+	// whether it exists and which environment it ran in. The watcher and the
+	// resume hint name that environment when -e was omitted.
 	var result *apitypes.ProgressResponse
 	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
 		var loadErr error
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
 	})
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(cmd.ApplyID)
+	}
 	if err != nil {
 		return err
+	}
+
+	// JSON is for a caller that reads the output, so it takes one snapshot.
+	// The watcher is interactive, and its keys can stop the apply or run its
+	// cutover. Without a terminal, as under an agent or in CI, the schema
+	// change is followed as log lines until it settles instead.
+	if cmd.Watch && !cmd.JSON {
+		environment := cmd.Environment
+		if environment == "" {
+			environment = ui.TerminalSafeLine(result.Environment)
+		}
+		return followControlledApply(ctx, ep, cmd.ApplyID, environment)
 	}
 
 	if cmd.JSON {

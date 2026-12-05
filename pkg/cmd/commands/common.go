@@ -580,15 +580,40 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	return update, stop
 }
 
+// errControlEnvironmentMissing is requireControlScope's refusal of a control
+// operation that names no environment.
+var errControlEnvironmentMissing = errors.New("--environment is required")
+
 // requireControlScope validates the explicit fields that scope a control operation.
 func requireControlScope(applyID, environment string) error {
 	if applyID == "" {
 		return fmt.Errorf("apply_id is required")
 	}
 	if environment == "" {
-		return fmt.Errorf("--environment is required")
+		return errControlEnvironmentMissing
 	}
 	return nil
+}
+
+// controlEnvironmentRequired is the refusal of a control operation that named
+// an apply but no environment. A control operation changes the apply, so the
+// environment stays explicit, but the operator should not have to look it up:
+// one read of the apply, which the server answers by its ID alone, says which
+// environment it ran in. When that read fails, the refusal says where to look.
+func controlEnvironmentRequired(endpoint, applyID string) error {
+	safeID := ui.TerminalSafeLine(applyID)
+	progress, err := client.GetProgress(endpoint, applyID)
+	switch {
+	case err == nil && ui.TerminalSafeLine(progress.Environment) != "":
+		environment := ui.TerminalSafeLine(progress.Environment)
+		return fmt.Errorf("--environment is required: apply %s ran in %s. Rerun with -e %s", safeID, environment, environment)
+	case serverHasNoSuchApply(err):
+		return applyNotFound(applyID)
+	case err != nil:
+		slog.Debug("could not read the apply to name its environment", "apply_id", applyID, "error", err)
+	}
+	return fmt.Errorf("--environment is required. Rerun with -e set to the environment apply %s ran in; %s shows it",
+		safeID, cliname.Command("status", safeID))
 }
 
 // acceptedResponse is an interface for API responses that have Accepted and ErrorMessage fields.
@@ -669,6 +694,9 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 		return "", err
 	}
 	if err := requireControlScope(applyID, environment); err != nil {
+		if errors.Is(err, errControlEnvironmentMissing) {
+			return "", controlEnvironmentRequired(ep, applyID)
+		}
 		return "", err
 	}
 	return ep, nil

@@ -52,6 +52,9 @@ type controlTestStub struct {
 	// database is the database name the progress lookup reports; empty
 	// reports "orders".
 	database string
+	// environment is the environment the progress lookup reports; empty
+	// reports none.
+	environment string
 	// databaseType is the database type the progress lookup reports.
 	databaseType string
 	// tables are the tables the progress lookup reports.
@@ -113,6 +116,7 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
 				State:           currentState,
 				Database:        database,
+				Environment:     stub.environment,
 				DatabaseType:    stub.databaseType,
 				ApplyID:         controlTestApplyID,
 				ControlRequests: controlRequests,

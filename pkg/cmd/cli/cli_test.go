@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,18 +25,20 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 )
 
+// Rollback changes the environment it names, so it refuses a run without -e
+// before it plans anything, with the same answer every control command gives.
+// The endpoint is unroutable, so only a command that skipped the check would
+// get past it, and it would fail there with a different error.
 func TestRollbackRequiresEnvironmentFlag(t *testing.T) {
 	var cli CLI
-	parser, err := kong.New(&cli,
-		kong.Name("schemabot"),
-		kong.Writers(io.Discard, io.Discard),
-		kong.Vars{"cli_name": "schemabot"},
-	)
+	ctx, err := newCLIParserInto(t, &cli).Parse([]string{"rollback", "apply_abc123", "--auto-approve", "--endpoint", "http://127.0.0.1:1"})
 	require.NoError(t, err)
+	ctx.BindTo(t.Context(), (*context.Context)(nil))
 
-	_, err = parser.Parse([]string{"rollback", "apply_abc123", "--auto-approve"})
+	err = ctx.Run(&cli.Globals)
 
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--environment is required")
 	assert.Contains(t, err.Error(), "-e")
 }
 

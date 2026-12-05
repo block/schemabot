@@ -291,7 +291,16 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 }
 
 // applyNotFound is the answer for an apply ID this server has no record of.
+// A server answers an apply ID without being told its environment, so the
+// absence is about the server this run reached. A CLI that picks the server by
+// environment records the one it picked, and then the answer names it and says
+// how to reach another; without one, -e would not change the server, so the
+// answer sends the operator to the applies the server does list.
 func applyNotFound(applyID string) error {
+	if environment, ok := cliname.RouteValue("-e"); ok && environment != "" {
+		return &NotFoundError{Message: fmt.Sprintf("apply %s isn't in %s; it may have run in another environment. Rerun with -e <environment>, for example %s",
+			ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment), cliname.Command("status", ui.TerminalSafeLine(applyID), "-e", "development"))}
+	}
 	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies %s lists",
 		applyID, cliname.Command("status"))}
 }

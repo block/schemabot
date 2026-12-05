@@ -1680,6 +1680,17 @@ $ schemabot version
 v0.1.91 (commit: 8b7a085f12fcf56cc7a288a316e95f29a916fa92)
 ```
 
+`status`, `logs` and `progress` find an apply by its ID alone and show the
+environment it ran in, so they need no `-e`. The commands that change an apply
+(`stop`, `start`, `cutover`, `cancel`, `release`, `revert`, `skip-revert` and
+`rollback`) still need `-e`, so a stale ID cannot act on the wrong
+environment. Without it they refuse and name the environment the apply ran in:
+
+```console
+$ schemabot cancel apply-0000000000000001 -y
+Error: --environment is required: apply apply-0000000000000001 ran in development. Rerun with -e development
+```
+
 Prefer structured output when another program consumes the result:
 
 | Commands | JSON option |

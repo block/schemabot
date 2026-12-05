@@ -30,7 +30,7 @@ const followFetchLimit = 500
 type LogsCmd struct {
 	ApplyIDArg  string `arg:"" optional:"" help:"Apply ID (positional)" name:"apply_id"`
 	Database    string `short:"d" help:"Database name (required unless apply_id provided)"`
-	Environment string `short:"e" help:"Target environment (required unless apply_id provided)"`
+	Environment string `short:"e" help:"Target environment (required unless apply_id provided; an apply_id is found without it)"`
 	ApplyID     string `short:"a" help:"Apply ID (e.g., apply_abc123)" name:"apply-id"`
 	Limit       int    `short:"n" help:"Show the newest N log entries" default:"50"`
 	Follow      bool   `short:"f" help:"Print the newest N entries, then poll for new ones until interrupted"`
@@ -69,6 +69,15 @@ func (cmd *LogsCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	scope := client.LogScope{Target: cmd.Target, Shard: cmd.Shard}
+	err = cmd.readLogs(ctx, ep, scope)
+	if cmd.ApplyID != "" && serverHasNoSuchApply(err) {
+		return applyNotFound(cmd.ApplyID)
+	}
+	return err
+}
+
+// readLogs reads or follows the logs the command asked for.
+func (cmd *LogsCmd) readLogs(ctx context.Context, ep string, scope client.LogScope) error {
 	switch {
 	case cmd.Follow && cmd.Deployment != "":
 		return followDeploymentLogs(ctx, ep, cmd.ApplyID, cmd.Deployment, scope, cmd.Limit)

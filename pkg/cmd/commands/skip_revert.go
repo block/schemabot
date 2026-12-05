@@ -22,7 +22,7 @@ func (cmd *SkipRevertCmd) Run(g *Globals) error {
 	}
 	ep, err := cmd.Resolve(g)
 	if err != nil {
-		return fmt.Errorf("resolve endpoint: %w", err)
+		return err
 	}
 
 	// Check current state
