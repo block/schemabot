@@ -257,8 +257,8 @@ func (s *recordingWebhookEventStore) InboxStats(context.Context) (*storage.Webho
 	return nil, errors.New("InboxStats not implemented by recordingWebhookEventStore")
 }
 
-func (s *recordingWebhookEventStore) DeleteTerminalOlderThan(context.Context, time.Duration, int) (int64, error) {
-	return 0, errors.New("DeleteTerminalOlderThan not implemented by recordingWebhookEventStore")
+func (s *recordingWebhookEventStore) DeleteTerminalOlderThan(_ context.Context, _ time.Duration, _ int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {
+	return 0, after, errors.New("DeleteTerminalOlderThan not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) CountTerminalOlderThan(context.Context, time.Duration) (int64, error) {
