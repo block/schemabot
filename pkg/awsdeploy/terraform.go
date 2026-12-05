@@ -1,15 +1,18 @@
 package awsdeploy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // minTerraform is the oldest Terraform the module supports: the S3 backend's
@@ -136,12 +139,155 @@ func parseOutputs(out []byte) (Outputs, error) {
 }
 
 func (t Terraform) run(ctx context.Context, args ...string) error {
-	cmd := exec.CommandContext(ctx, t.Binary, args...)
-	cmd.Dir = t.Dir
+	cmd := t.command(ctx, args...)
 	cmd.Stdout = t.Stdout
-	cmd.Stderr = t.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("terraform %s in %s: %w", args[0], t.Dir, err)
 	}
 	return nil
+}
+
+// command runs Terraform in the root folder. Cancelling ctx interrupts it
+// rather than killing it, so Terraform finishes the calls it has in flight,
+// records them in the state and releases the state lock before it exits.
+// The cancel is the only interrupt Terraform gets, since it runs in a
+// process group of its own.
+func (t Terraform) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, t.Binary, args...)
+	cmd.Dir = t.Dir
+	cmd.Stderr = t.Stderr
+	ownProcessGroup(cmd)
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	return cmd
+}
+
+// ApplyEvent is one event from Terraform's machine-readable apply output.
+type ApplyEvent struct {
+	// Type is Terraform's event type, such as apply_start, apply_progress,
+	// apply_complete, apply_errored, change_summary or diagnostic.
+	Type string
+	// Message is the line Terraform would print for a person.
+	Message string
+	// Address and ResourceType name the resource an apply_* event is about,
+	// and Action is what happens to it: create, update, delete or replace.
+	Address      string
+	ResourceType string
+	Action       string
+	// Elapsed is how long the resource has been changing.
+	Elapsed time.Duration
+	// Planned is how many resources the apply changes, on the
+	// change_summary of the plan the apply runs.
+	Planned int
+	// Severity, Summary and Detail describe a diagnostic.
+	Severity string
+	Summary  string
+	Detail   string
+}
+
+// Changes reports whether an apply event is about a resource that changes,
+// rather than a data source being read.
+func (e ApplyEvent) Changes() bool {
+	switch e.Action {
+	case "create", "update", "delete", "replace":
+		return true
+	}
+	return false
+}
+
+// ApplyJSON creates or updates everything in the root folder like Apply,
+// writes the line Terraform would print for each event to Stdout, and hands
+// each event to on as it happens. The caller has already asked the user to
+// confirm.
+func (t Terraform) ApplyJSON(ctx context.Context, on func(ApplyEvent)) error {
+	cmd := t.command(ctx, "apply", "-input=false", "-auto-approve", "-json")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("terraform apply in %s: %w", t.Dir, err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("terraform apply in %s: %w", t.Dir, err)
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var errored []string
+	for scanner.Scan() {
+		event, err := ParseApplyEvent(scanner.Bytes())
+		if err != nil {
+			// Terraform prints a line that is not an event only when
+			// something outside the JSON UI writes to stdout, such as a
+			// provider crash; keep it for the person reading the log.
+			_, _ = fmt.Fprintln(t.Stdout, scanner.Text())
+			continue
+		}
+		_, _ = fmt.Fprintln(t.Stdout, event.Message)
+		if event.Type == "diagnostic" && event.Detail != "" {
+			// The message is only the summary; the detail is what says why,
+			// and the log is where the operator is sent to find it.
+			_, _ = fmt.Fprintln(t.Stdout, event.Detail)
+		}
+		if event.Type == "diagnostic" && event.Severity == "error" {
+			errored = append(errored, event.Summary)
+		}
+		on(event)
+	}
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		if len(errored) > 0 {
+			return fmt.Errorf("terraform apply in %s: %s: %w", t.Dir, strings.Join(errored, "; "), waitErr)
+		}
+		return fmt.Errorf("terraform apply in %s: %w", t.Dir, waitErr)
+	}
+	if scanErr != nil {
+		return fmt.Errorf("read terraform apply output in %s: %w", t.Dir, scanErr)
+	}
+	return nil
+}
+
+// ParseApplyEvent reads one line of Terraform's machine-readable output.
+func ParseApplyEvent(line []byte) (ApplyEvent, error) {
+	var raw struct {
+		Type    string `json:"type"`
+		Message string `json:"@message"`
+		Hook    struct {
+			Resource struct {
+				Addr         string `json:"addr"`
+				ResourceType string `json:"resource_type"`
+			} `json:"resource"`
+			Action         string  `json:"action"`
+			ElapsedSeconds float64 `json:"elapsed_seconds"`
+		} `json:"hook"`
+		Changes struct {
+			Add       int    `json:"add"`
+			Change    int    `json:"change"`
+			Remove    int    `json:"remove"`
+			Operation string `json:"operation"`
+		} `json:"changes"`
+		Diagnostic struct {
+			Severity string `json:"severity"`
+			Summary  string `json:"summary"`
+			Detail   string `json:"detail"`
+		} `json:"diagnostic"`
+	}
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return ApplyEvent{}, fmt.Errorf("read terraform event: %w", err)
+	}
+	if raw.Type == "" {
+		return ApplyEvent{}, fmt.Errorf("read terraform event: no type")
+	}
+	event := ApplyEvent{
+		Type:         raw.Type,
+		Message:      raw.Message,
+		Address:      raw.Hook.Resource.Addr,
+		ResourceType: raw.Hook.Resource.ResourceType,
+		Action:       raw.Hook.Action,
+		Elapsed:      time.Duration(raw.Hook.ElapsedSeconds * float64(time.Second)),
+		Severity:     raw.Diagnostic.Severity,
+		Summary:      raw.Diagnostic.Summary,
+		Detail:       raw.Diagnostic.Detail,
+	}
+	if raw.Type == "change_summary" && raw.Changes.Operation == "plan" {
+		event.Planned = raw.Changes.Add + raw.Changes.Change + raw.Changes.Remove
+	}
+	return event, nil
 }

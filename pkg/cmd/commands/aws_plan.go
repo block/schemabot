@@ -164,6 +164,10 @@ func padRight(text string, width int) string {
 	return text + strings.Repeat(" ", max(0, width-lipgloss.Width(text)))
 }
 
+func padLeft(text string, width int) string {
+	return strings.Repeat(" ", max(0, width-lipgloss.Width(text))) + text
+}
+
 // awsConsentQuestion names the account and region, so the yes is to this
 // account and not just to the plan.
 func awsConsentQuestion(s awsStyles, p awsCreatePlan) string {
