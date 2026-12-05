@@ -68,3 +68,34 @@ func TestRenderPlanComment_RolloutSummaryCountsAFileRefusedBesideAStatement(t *t
 
 	assert.Contains(t, body, "**2** changes refused", body)
 }
+
+// In a rollout, the primary target orders_a refuses public/accounts.sql for
+// one reason, and orders_b refuses the same file for that reason and for a
+// second one. orders_b refuses the most of accounts, two changes, so the
+// summary counts two, as the CLI's rollout summary does (UX-6), and the
+// added change carries orders_b's second reason into Cannot apply.
+func TestRenderPlanComment_RolloutSummaryCountsATargetsRefusalsOfATableTogether(t *testing.T) {
+	posts := []KeyspaceChangeData{{Keyspace: "public", Statements: []string{"ALTER TABLE public.posts ADD COLUMN title text"}}}
+	unplanned := BlockedChangeData{Namespace: "public", Table: "accounts", Reason: "public/accounts.sql: the engine could not plan this file", WithoutStatement: 1}
+	keyedToRefused := BlockedChangeData{Namespace: "public", Table: "accounts", Reason: "public/accounts.sql: `accounts` has a foreign key to `ledgers`, which can't apply in this change, so it waits", WithoutStatement: 1}
+	data := PlanCommentData{
+		Database: "orders", Environment: "staging", DatabaseType: "postgres",
+		Changes:        posts,
+		BlockedChanges: []BlockedChangeData{unplanned},
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: []DeploymentDriftEntry{
+				{Deployment: "shop", Target: "orders_a", Primary: true, Class: "planned"},
+				{Deployment: "shop", Target: "orders_b", Class: "planned"},
+			},
+			Plans: []DeploymentPlanGroup{
+				{Members: []string{"shop/orders_a"}, Primary: true, Changes: posts, BlockedChanges: []BlockedChangeData{unplanned}},
+				{Members: []string{"shop/orders_b"}, Changes: posts, BlockedChanges: []BlockedChangeData{unplanned, keyedToRefused}},
+			},
+		},
+	}
+
+	assert.Equal(t, []BlockedChangeData{unplanned, keyedToRefused}, rolloutBlockedChanges(data))
+	body := RenderPlanComment(data)
+	assert.Contains(t, body, "📋 **Plan**: **1** table to alter, **2** changes refused", body)
+}

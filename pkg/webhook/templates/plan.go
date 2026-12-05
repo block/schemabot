@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"cmp"
 	"fmt"
 	"html"
 	"log/slog"
@@ -1725,28 +1726,74 @@ func (s *PlanCommentData) summarizeRollout(data PlanCommentData) {
 // no statement, such as a schema file a target could not plan, that another
 // target's group carries beyond the primary's. A refused statement is already
 // counted from the combined changes, so only the refusals with no statement
-// are added, each table counted at the most any one target refuses, as the
-// CLI counts them. A table the primary refuses only for a statement still
-// gains another target's refused file.
+// are added, each table counted at the most any one target refuses in total,
+// as the CLI counts them. A table the primary refuses only for a statement
+// still gains another target's refused file. A reason not yet named takes the
+// added count first, so each reason a target gives reaches Cannot apply.
 func rolloutBlockedChanges(data PlanCommentData) []BlockedChangeData {
 	out := slices.Clone(data.BlockedChanges)
 	counted := make(map[[2]string]int, len(out))
+	named := make(map[blockedReasonKey]bool, len(out))
 	for _, bc := range out {
 		counted[blockedTableKey(bc)] += bc.WithoutStatement
+		named[reasonKey(bc)] = true
 	}
 	for _, g := range data.DeploymentDrift.Plans {
+		var tables [][2]string
+		refusals := make(map[[2]string][]BlockedChangeData)
+		refused := make(map[[2]string]int)
 		for _, bc := range g.BlockedChanges {
-			key := blockedTableKey(bc)
-			if bc.WithoutStatement <= counted[key] {
+			if bc.WithoutStatement == 0 {
 				continue
 			}
-			extra := bc
-			extra.WithoutStatement = bc.WithoutStatement - counted[key]
-			counted[key] = bc.WithoutStatement
-			out = append(out, extra)
+			key := blockedTableKey(bc)
+			if _, seen := refusals[key]; !seen {
+				tables = append(tables, key)
+			}
+			refusals[key] = append(refusals[key], bc)
+			refused[key] += bc.WithoutStatement
+		}
+		for _, key := range tables {
+			extra := refused[key] - counted[key]
+			if extra <= 0 {
+				continue
+			}
+			counted[key] = refused[key]
+			entries := refusals[key]
+			slices.SortStableFunc(entries, func(a, b BlockedChangeData) int {
+				return cmp.Compare(boolRank(named[reasonKey(a)]), boolRank(named[reasonKey(b)]))
+			})
+			for _, bc := range entries {
+				if extra == 0 {
+					break
+				}
+				bc.WithoutStatement = min(bc.WithoutStatement, extra)
+				extra -= bc.WithoutStatement
+				named[reasonKey(bc)] = true
+				out = append(out, bc)
+			}
 		}
 	}
 	return out
+}
+
+// blockedReasonKey is a refusal's table, keyed as blockedTableKey keys it,
+// and its reason.
+type blockedReasonKey struct {
+	table  [2]string
+	reason string
+}
+
+func reasonKey(bc BlockedChangeData) blockedReasonKey {
+	return blockedReasonKey{table: blockedTableKey(bc), reason: bc.Reason}
+}
+
+// boolRank orders false before true.
+func boolRank(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // blockedTableKey keys a refusal by its namespace and its table's own name,

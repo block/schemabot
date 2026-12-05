@@ -697,7 +697,7 @@ type planSummary struct {
 	// finalize.
 	finalizes int
 	// withoutStatement counts the refused changes that carry no statement,
-	// each table once however many groups refuse it.
+	// each table at the most any one group refuses of it.
 	withoutStatement int
 }
 
