@@ -1044,7 +1044,14 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 	for i, statement := range report.Statements {
 		mode, reason, encoded := verdicts[i].mode, verdicts[i].reason, verdicts[i].encoded
 		rendered := statement.ExecSQL
-		if len(rendered) == 0 {
+		switch {
+		case len(rendered) > 0:
+		case statement.DropAndAdd != "":
+			// A server without SET EXPRESSION cannot run the statement the
+			// planner refused, so the step shows the drop and re-add that
+			// replaces the expression there. The step is blocked either way.
+			rendered = []string{statement.DropAndAdd}
+		default:
 			rendered = []string{statement.SQL}
 		}
 		for _, sql := range rendered {
@@ -1622,7 +1629,14 @@ func fullCopySteps(report pgplan.Report) map[string]bool {
 			continue
 		}
 		rendered := statement.ExecSQL
-		if len(rendered) == 0 {
+		switch {
+		case len(rendered) > 0:
+		case statement.DropAndAdd != "":
+			// A server without SET EXPRESSION cannot run the statement the
+			// planner refused, so the step shows the drop and re-add that
+			// replaces the expression there. The step is blocked either way.
+			rendered = []string{statement.DropAndAdd}
+		default:
 			rendered = []string{statement.SQL}
 		}
 		for _, sql := range rendered {
@@ -2048,7 +2062,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
-			return blocked(generatedExpressionRefusalReason(table, serverVersion))
+			return blocked(generatedExpressionRefusalReason(table, serverVersion, statement.DropAndAdd != ""))
 		}
 		reason, unknown, ok := operationRefusalReason(statement.Decisions, table, policies)
 		if ok {
@@ -2462,18 +2476,25 @@ func statementTypeFit(schema, table string, st pgplan.Statement) (pgstatement.Ro
 // declaring the live expression first, which plans no change. A blocked step
 // blocks the whole plan, and a new expression may use a column the same plan
 // adds, so changing it has the rest of the plan applied first. SET EXPRESSION
-// exists from PostgreSQL 17, so a server known to be older is told the way
-// it can run instead; an unknown version keeps both.
-func generatedExpressionRefusalReason(table, serverVersion string) string {
-	change := "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"
+// exists from PostgreSQL 17; on an older server the planner shows the drop
+// and re-add of the column instead (dropAndAdd), which takes the column's
+// indexes and constraints with it, so the remedy says the next plan adds back
+// the ones the file declares.
+func generatedExpressionRefusalReason(table, serverVersion string, dropAndAdd bool) string {
+	change := "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file"
 	major, ok := serverMajorVersion(serverVersion)
-	if !ok {
-		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy only", "table", table, "server_version", serverVersion)
+	if dropAndAdd {
+		server := "this server"
+		if ok {
+			server = fmt.Sprintf("PostgreSQL %d", major)
+		} else {
+			slog.Warn("server version unreadable; generated column refusal names no version", "table", table, "server_version", serverVersion)
+		}
+		change = fmt.Sprintf("run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; %s has no SET EXPRESSION, so the statement drops the column and adds it back, which drops the column's indexes and constraints too, and the next plan adds back the ones the file declares", server)
+	} else if !ok {
+		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy", "table", table, "server_version", serverVersion)
 	}
-	if ok && major < 17 {
-		change = fmt.Sprintf("drop the column and add it back with the new expression (PostgreSQL %d has no SET EXPRESSION) outside SchemaBot through a separately reviewed process", major)
-	}
-	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s and put the new expression back in the file", quoteName(table), change)
+	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s", quoteName(table), change)
 }
 
 // serverMajorVersion reads the major version from a server_version string
