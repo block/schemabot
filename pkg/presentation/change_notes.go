@@ -98,11 +98,12 @@ func ChangeCallouts(steps []ChangeStep) []string {
 }
 
 // SectionCallouts returns the lines shown beneath each change of one section
-// of a plan, as ChangeCallouts words them, except that a note shows only
-// beneath the first change that carries it. A note states a rule that holds
-// for every change it is attached to, such as what a rollback keeps, so a
-// section of many such changes reads it once rather than once per change. The
-// first change keeps it, so a section cut short for length still shows it.
+// of a plan, as ChangeCallouts words them, except that a rule a note states for
+// the whole plan (sectionWideNote) shows only beneath the first change that
+// carries it, so a section of many such changes reads it once rather than once
+// per change. The first change keeps it, so a section cut short for length
+// still shows it. Every other note describes its own change, such as the scan
+// a validation runs on its table, and stays beneath each change it is on.
 func SectionCallouts(changes [][]ChangeStep) [][]string {
 	callouts := make([][]string, len(changes))
 	shown := make(map[string]bool)
@@ -119,10 +120,19 @@ func SectionCallouts(changes [][]ChangeStep) [][]string {
 		}
 		for _, step := range unshown {
 			for _, note := range step.Notes {
-				shown[note] = true
+				if sectionWideNote(note) {
+					shown[note] = true
+				}
 			}
 		}
 		callouts[i] = ChangeCallouts(unshown)
 	}
 	return callouts
+}
+
+// sectionWideNote reports whether note states a rule that holds for the whole
+// plan rather than a fact about the change it is on: what a rollback of the
+// apply keeps.
+func sectionWideNote(note string) bool {
+	return note == RollbackKeepsTypeNote || note == RollbackKeepsLabelNote
 }

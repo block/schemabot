@@ -121,3 +121,29 @@ func TestPlanSaysOnceThatARollbackKeepsTheTypesItCreates(t *testing.T) {
 	cli := ansiEscape.ReplaceAllString(captureStdout(t, func() { WriteSQLChanges(changes, schema.DialectPostgres) }), "")
 	assert.Equal(t, 1, strings.Count(cli, presentation.RollbackKeepsTypeNote), cli)
 }
+
+// A note that describes its own change stays beneath each change it is on:
+// two tables that each validate a constraint each say that their validation
+// scans the table, on both the PR comment and the CLI.
+func TestPlanKeepsEachTablesWorkNote(t *testing.T) {
+	scan := "Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."
+	users := "ALTER TABLE public.users VALIDATE CONSTRAINT users_email_check"
+	orders := "ALTER TABLE public.orders VALIDATE CONSTRAINT orders_total_check"
+
+	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Database: "shop", Environment: "staging", DatabaseType: "postgres",
+		Changes: []webhooktemplates.KeyspaceChangeData{{
+			Keyspace: "public", Statements: []string{users, orders},
+			Notes: map[string][]string{users: {scan}, orders: {scan}},
+		}},
+	})
+	assert.Equal(t, 2, strings.Count(comment, scan), comment)
+
+	cli := ansiEscape.ReplaceAllString(captureStdout(t, func() {
+		WriteSQLChanges([]DDLChange{
+			{ChangeType: "ALTER", TableName: "users", DDL: users, Notes: []string{scan}},
+			{ChangeType: "ALTER", TableName: "orders", DDL: orders, Notes: []string{scan}},
+		}, schema.DialectPostgres)
+	}), "")
+	assert.Equal(t, 2, strings.Count(cli, scan), cli)
+}
