@@ -22,6 +22,10 @@ type awsCreateWizard struct {
 	stage  awsWizardStage
 	frame  int
 
+	// height is the terminal's, so a screen taller than it scrolls rather
+	// than losing its top rows; scroll is how far down it is.
+	height, scroll int
+
 	// whoAmI checks the AWS sign-in, and prepare works out the plan once the
 	// account and database are known. Both run off the screen's loop.
 	whoAmI  func() (awsIdentity, error)
@@ -119,11 +123,18 @@ func (m *awsCreateWizard) preparePlan() tea.Cmd {
 }
 
 func (m *awsCreateWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// Quitting is asynchronous, so a plan or a key can still arrive after
+	// the wizard ended. None of them may reopen it: a late plan followed by
+	// enter would otherwise turn a cancel into a create.
+	if m.stage == awsWizardEnded {
+		return m, nil
+	}
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.height = msg.Height
+		m.scroll = min(m.scroll, m.maxScroll())
+		return m, nil
 	case awsWizardTickMsg:
-		if m.stage == awsWizardEnded {
-			return m, nil
-		}
 		m.frame++
 		return m, m.tick()
 	case awsWizardSignedInMsg:
@@ -163,8 +174,15 @@ func (m *awsCreateWizard) signedIn(msg awsWizardSignedInMsg) tea.Cmd {
 }
 
 func (m *awsCreateWizard) key(key string) tea.Cmd {
-	if key == "ctrl+c" || key == "esc" {
+	switch key {
+	case "ctrl+c", "esc":
 		return m.end(awsWizardCancelled, nil)
+	case "pgup":
+		m.scroll = max(0, m.scroll-m.page())
+		return nil
+	case "pgdown":
+		m.scroll = min(m.scroll+m.page(), m.maxScroll())
+		return nil
 	}
 	switch m.stage {
 	case awsWizardSignInNeeded:
@@ -203,10 +221,51 @@ func (m *awsCreateWizard) end(outcome awsWizardOutcome, err error) tea.Cmd {
 	return tea.Quit
 }
 
+// View fits the screen to the terminal. The logo gives way to the one-line
+// heading when the screen would not fit with it, and a screen that still
+// does not fit shows a window onto it that pgup and pgdown move, with the
+// keys kept in view below it, so every row of the plan can be read before
+// saying yes. Once the wizard ends, the whole screen stays behind.
 func (m *awsCreateWizard) View() string {
+	lines := m.lines()
+	available := m.available()
+	if m.stage == awsWizardEnded || available <= 0 || len(lines) <= available+1 {
+		return strings.Join(lines, "\n")
+	}
+	offset := min(m.scroll, len(lines)-available)
+	hints := "  " + m.styles.Hints(append([]string{"pgup/pgdown scroll"}, m.stageHints()...)...)
+	return strings.Join(lines[offset:offset+available], "\n") + "\n" + hints
+}
+
+// available is how many rows of the screen fit above the scroll hints, or
+// 0 before the terminal has said how tall it is.
+func (m *awsCreateWizard) available() int {
+	if m.height == 0 {
+		return 0
+	}
+	return max(1, m.height-2)
+}
+
+func (m *awsCreateWizard) page() int { return max(1, m.available()) }
+
+func (m *awsCreateWizard) maxScroll() int {
+	return max(0, len(m.lines())-m.available())
+}
+
+// lines is the screen with the logo when it fits the terminal, and with the
+// one-line heading when it does not.
+func (m *awsCreateWizard) lines() []string {
+	lines := strings.Split(strings.TrimSuffix(m.content(m.styles.Logo), "\n"), "\n")
+	if m.height > 0 && len(lines) > m.height-1 {
+		lines = strings.Split(strings.TrimSuffix(m.content(m.styles.Brand), "\n"), "\n")
+	}
+	return lines
+}
+
+func (m *awsCreateWizard) content(heading func(task string) string) string {
 	s := m.styles
 	var b strings.Builder
-	b.WriteString("\n" + termui.Indent(s.Logo("create on AWS"), "  ") + "\n\n")
+	b.WriteString("\n" + termui.Indent(heading("create on AWS"), "  ") + "\n\n")
 	if m.identity.Account == "" {
 		b.WriteString(m.signInView())
 		return b.String()
@@ -241,7 +300,7 @@ func (m *awsCreateWizard) signInView() string {
 		var b strings.Builder
 		b.WriteString("  " + s.Warning.Render("!") + " " + s.Bold.Render("You are not signed in to AWS") + "  " + s.Muted.Render(m.signIn.reason()) + "\n")
 		b.WriteString("    " + s.Muted.Render("Profile "+m.profile+". Signing in runs ") + s.Accent.Render(strings.Join(m.signInCommand, " ")) + s.Muted.Render(", then setup continues.") + "\n\n")
-		b.WriteString("  " + s.Hints("enter sign in", "esc cancel") + "\n")
+		b.WriteString("  " + s.Hints(m.stageHints()...) + "\n")
 		return b.String()
 	case m.stage == awsWizardEnded && m.outcome == awsWizardFailed:
 		return "  " + s.Danger.Render(termui.GlyphFailed) + " Checking your AWS sign-in\n"
@@ -285,7 +344,7 @@ func (m *awsCreateWizard) databaseView() string {
 		}
 		b.WriteString("  " + label + "\n    " + s.Muted.Render(engine.hint) + "\n\n")
 	}
-	b.WriteString("  " + s.Hints("↑/↓ choose", "enter continue", "esc cancel") + "\n")
+	b.WriteString("  " + s.Hints(m.stageHints()...) + "\n")
 	return b.String()
 }
 
@@ -294,16 +353,28 @@ func (m *awsCreateWizard) confirmView() string {
 	var b strings.Builder
 	b.WriteString("\n" + renderAWSPlanBox(awsStylesFrom(s), m.plan))
 	b.WriteString(awsConsentQuestion(awsStylesFrom(s), m.plan) + "\n\n")
-	verb := "enter create"
-	if m.plan.Updating {
-		verb = "enter update"
-	}
-	hints := []string{verb}
-	if m.engineSource == "" {
-		hints = append(hints, "shift+tab back")
-	}
-	b.WriteString("  " + s.Hints(append(hints, "esc cancel")...) + "\n")
+	b.WriteString("  " + s.Hints(m.stageHints()...) + "\n")
 	return b.String()
+}
+
+// stageHints are the keys the current stage takes.
+func (m *awsCreateWizard) stageHints() []string {
+	switch m.stage {
+	case awsWizardSignInNeeded:
+		return []string{"enter sign in", "esc cancel"}
+	case awsWizardChoosingDatabase:
+		return []string{"↑/↓ choose", "enter continue", "esc cancel"}
+	case awsWizardConfirming:
+		hints := []string{"enter create"}
+		if m.plan.Updating {
+			hints[0] = "enter update"
+		}
+		if m.engineSource == "" {
+			hints = append(hints, "shift+tab back")
+		}
+		return append(hints, "esc cancel")
+	}
+	return []string{"esc cancel"}
 }
 
 // endedView is what stays on the screen once the wizard closes: the plan

@@ -164,6 +164,61 @@ func TestAWSWizardEnds(t *testing.T) {
 	assert.Equal(t, awsWizardEnded, cancelled.stage)
 }
 
+// Esc ends the wizard for good. A plan that finishes after it, and an
+// enter after that, arrive before the program has quit; neither reopens the
+// plan, so nothing is created.
+func TestAWSWizardStaysCancelledAfterLateMessages(t *testing.T) {
+	var prepared string
+	m := newTestAWSWizard(false, &prepared)
+	m.run(awsWizardSignedInMsg{identity: wizardIdentity})
+	_, prepare := m.Update(awsKey("enter"))
+	require.NotNil(t, prepare)
+	m.run(awsKey("esc"))
+	require.Equal(t, awsWizardEnded, m.stage)
+
+	m.run(prepare())
+	m.run(awsKey("enter"))
+	assert.Equal(t, awsWizardEnded, m.stage)
+	assert.Equal(t, awsWizardCancelled, m.outcome)
+}
+
+// On a terminal too short for the plan, the logo gives way to the one-line
+// heading, and the screen scrolls with the keys kept in view, so the
+// account at the top and the question at the bottom can both be read
+// before saying yes.
+func TestAWSWizardScrollsAPlanTallerThanTheTerminal(t *testing.T) {
+	var prepared string
+	m := newTestAWSWizard(false, &prepared)
+	m.run(tea.WindowSizeMsg{Width: 80, Height: 16})
+	m.run(awsWizardSignedInMsg{identity: wizardIdentity})
+	m.run(awsKey("enter"))
+	require.Equal(t, awsWizardConfirming, m.stage)
+
+	top := trimLineEnds(m.View())
+	lines := strings.Split(top, "\n")
+	assert.LessOrEqual(t, len(lines), 15, "the screen fits the terminal")
+	assert.Contains(t, top, "✓ Account   1234-5678-9012  acme-dev\n")
+	assert.Equal(t, "  pgup/pgdown scroll · enter create · shift+tab back · esc cancel", lines[len(lines)-1])
+
+	for range 5 {
+		m.run(tea.KeyMsg{Type: tea.KeyPgDown})
+	}
+	bottom := trimLineEnds(m.View())
+	assert.LessOrEqual(t, len(strings.Split(bottom, "\n")), 15)
+	assert.NotContains(t, bottom, "1234-5678-9012  acme-dev")
+	assert.Contains(t, bottom, "Create it in 1234-5678-9012 (acme-dev), us-west-2?")
+
+	m.run(tea.KeyMsg{Type: tea.KeyPgUp})
+	m.run(tea.KeyMsg{Type: tea.KeyPgUp})
+	m.run(tea.KeyMsg{Type: tea.KeyPgUp})
+	assert.Equal(t, top, trimLineEnds(m.View()), "pgup returns to the top")
+
+	m.run(tea.WindowSizeMsg{Width: 80, Height: 60})
+	tall := trimLineEnds(m.View())
+	assert.NotContains(t, tall, "pgup/pgdown scroll", "a tall terminal shows the whole plan")
+	assert.Contains(t, tall, "enter create · shift+tab back · esc cancel")
+}
+
 // Without color the wizard is plain text and still: no escapes, no ticks,
 // and a fixed marker on the check that is running.
 func TestAWSWizardWithoutColorIsPlainAndStill(t *testing.T) {
