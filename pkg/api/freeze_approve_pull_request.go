@@ -94,7 +94,13 @@ func approvalAlreadyLanded(ctx context.Context, overrides storage.FreezeOverride
 // comment names, as "github:<login>", and returns the approved request.
 //
 // Every rule is decided here, so none depends on the caller (AZ-10):
+//   - the commenter's login is set and trimmed, or the call fails with
+//     ErrPullRequestCommenterUnknown;
 //   - the ID has the shape of an override request ID;
+//   - the server has freeze override storage, or the call fails with
+//     ErrFreezeOverrideStorageUnavailable. Like the ID check, this reads no
+//     team membership and so reaches any commenter; it says only that the
+//     server cannot approve, which reveals nothing about any request;
 //   - the commenter is a freeze approver (in.IsApprover), checked after the
 //     lookup: on an aggregate repo a deployment that does not store the
 //     request stays silent, and it must decide that before reading any team

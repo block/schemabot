@@ -108,6 +108,12 @@ func (h *Handler) answerFreezeApproveFailure(repo string, pr int, installationID
 		h.logger.Info("skipping malformed override request ID reply for unscoped fan-out; the leader posts it once",
 			"repo", repo, "pr", pr, "requested_by", requestedBy)
 		return false, nil
+	case errors.Is(err, api.ErrPullRequestCommenterUnknown) && h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant):
+		// Every deployment reads the same payload, so each would post the
+		// same answer.
+		h.logger.Info("skipping unreadable commenter login reply for unscoped fan-out; the leader posts it once",
+			"repo", repo, "pr", pr, "override_request", result.OverrideID)
+		return false, nil
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 

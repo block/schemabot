@@ -210,20 +210,29 @@ func TestFreezeApproveCommandCoreAppResolutionFailureIsRecordedWithoutRedrive(t 
 }
 
 // On an aggregate participant, an unscoped command that names a request
-// stored elsewhere, or a malformed ID, is answered by another deployment: the
-// core stays silent and asks for no re-drive.
+// stored elsewhere, a malformed ID, or comes from a comment whose author login
+// cannot be read is answered by another deployment: the core stays silent and
+// asks for no re-drive.
 func TestFreezeApproveCommandCoreFanOutSilenceIsTerminal(t *testing.T) {
 	cases := map[string]struct {
 		overrides *freezeApproveOverrideStore
 		id        string
+		login     string
 	}{
 		"a request stored on another deployment": {
 			overrides: &freezeApproveOverrideStore{getErr: storage.ErrFreezeOverrideNotFound},
 			id:        "ovr-1a2b3c",
+			login:     "dave",
 		},
 		"a malformed ID": {
 			overrides: &freezeApproveOverrideStore{request: freezeApproveTestRequest()},
 			id:        "not-an-id",
+			login:     "dave",
+		},
+		"a comment whose author login cannot be read": {
+			overrides: &freezeApproveOverrideStore{request: freezeApproveTestRequest()},
+			id:        "ovr-1a2b3c",
+			login:     "",
 		},
 	}
 	for name, tc := range cases {
@@ -235,7 +244,7 @@ func TestFreezeApproveCommandCoreFanOutSilenceIsTerminal(t *testing.T) {
 			result := freezeApproveCommandResult(true)
 			result.OverrideID = tc.id
 
-			retry, err := h.freezeApproveCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "dave", result)
+			retry, err := h.freezeApproveCommandCore(t.Context(), "octocat/hello-world", 1, 12345, tc.login, result)
 
 			require.NoError(t, err)
 			assert.False(t, retry, "silence on a fan-out is the command's answer and must not be re-driven")
