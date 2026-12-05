@@ -3,6 +3,7 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
@@ -441,7 +443,7 @@ func runWatchModel(model WatchModel) (err error) {
 	}()
 
 	// Don't use alt-screen - render inline for seamless experience
-	p := tea.NewProgram(model)
+	p := tea.NewProgram(model, tea.WithColorProfile(termui.Profile(os.Stdout, ui.Colors)))
 	finalModel, err := p.Run()
 	return watchExit(model, finalModel, err)
 }

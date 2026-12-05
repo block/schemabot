@@ -196,6 +196,10 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = max(8, msg.Height)
 		m.width = max(20, min(72, msg.Width-4))
 		m.input.SetWidth(max(10, m.width-4))
+	case tea.PasteMsg:
+		if m.step == 5 && !m.explicitNamespaces {
+			return m.namespacePaste(msg)
+		}
 	case tea.KeyPressMsg:
 		if (m.step == 3 || m.step == 4 && !m.choosingStorage) && (!m.checkingConnection || msg.String() == "shift+tab" || msg.String() == "esc" || msg.String() == "ctrl+c") {
 			if handled, cmd := m.connectionKey(msg); handled {
@@ -463,7 +467,7 @@ func (cmd *InitCmd) promptInputs(ctx context.Context, input io.Reader, output io
 	}
 	m := newInitWizard(cmd, initProfileName(cfg, g.Profile, cmd.Runtime), output)
 	m.ctx = ctx
-	_, err = tea.NewProgram(m, tea.WithInput(input), tea.WithOutput(output), tea.WithContext(ctx)).Run()
+	_, err = tea.NewProgram(m, tea.WithInput(input), tea.WithOutput(output), tea.WithContext(ctx), tea.WithColorProfile(m.styles.Profile)).Run()
 	// The program reports how it ended in its own terms, so the context's own
 	// error is the one that says whether the operator's signal ended it.
 	if endedByInterrupt(ctx, ctx.Err()) {

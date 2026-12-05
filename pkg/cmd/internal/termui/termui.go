@@ -58,18 +58,12 @@ type Styles struct {
 // New binds the palette to out. color says whether out takes color; pass
 // ui.SupportsColors for the stream, so NO_COLOR and a redirect turn it off.
 func New(out io.Writer, color bool) Styles {
+	profile := Profile(out, color)
 	if !color {
 		// Plain styles carry no color at all, and nothing asks the terminal
 		// for its background: that query can wait seconds for an answer.
 		plain := lipgloss.NewStyle()
-		return Styles{Profile: colorprofile.Ascii, Accent: plain, Success: plain, Warning: plain, Danger: plain, Muted: plain, Bold: lipgloss.NewStyle().Bold(true)}
-	}
-	profile := colorprofile.Detect(out, os.Environ())
-	if profile <= colorprofile.Ascii {
-		// The caller found color allowed (FORCE_COLOR, say) where detection
-		// saw no terminal, so it gets the widely supported 256 colors rather
-		// than none.
-		profile = colorprofile.ANSI256
+		return Styles{Profile: profile, Accent: plain, Success: plain, Warning: plain, Danger: plain, Muted: plain, Bold: lipgloss.NewStyle().Bold(true)}
 	}
 	s := Styles{Profile: profile, Color: true, dark: hasDarkBackground(out)}
 	s.Accent = lipgloss.NewStyle().Foreground(s.color(accent))
@@ -79,6 +73,25 @@ func New(out io.Writer, color bool) Styles {
 	s.Muted = lipgloss.NewStyle().Foreground(s.color(muted))
 	s.Bold = lipgloss.NewStyle().Bold(true)
 	return s
+}
+
+// Profile is the color profile for out. color says whether out takes color,
+// as for New. Without color it is NoTTY, which strips every style escape,
+// bold included, so the text is byte-for-byte plain. Give it to a screen's
+// program with tea.WithColorProfile, so the program follows the CLI's color
+// decision rather than detecting its own.
+func Profile(out io.Writer, color bool) colorprofile.Profile {
+	if !color {
+		return colorprofile.NoTTY
+	}
+	profile := colorprofile.Detect(out, os.Environ())
+	if profile <= colorprofile.Ascii {
+		// The caller found color allowed (FORCE_COLOR, say) where detection
+		// saw no terminal, so it gets the widely supported 256 colors rather
+		// than none.
+		profile = colorprofile.ANSI256
+	}
+	return profile
 }
 
 // ForOutput binds the palette to out, with color when out is a terminal that

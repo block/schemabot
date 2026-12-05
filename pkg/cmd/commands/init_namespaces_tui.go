@@ -129,12 +129,27 @@ func (m *initWizard) namespaceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.fields[5].value = strings.Join(chosen, ", ")
 		return m, m.advance()
 	default:
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(msg)
-		m.cursor = 0
-		return m, cmd
+		return m.filterNamespaces(msg)
 	}
 	return m, nil
+}
+
+// namespacePaste filters the discovered namespaces by pasted text, as typing
+// it would.
+func (m *initWizard) namespacePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+	if m.discovering || len(m.names) == 0 {
+		return m, nil
+	}
+	return m.filterNamespaces(msg)
+}
+
+// filterNamespaces hands msg to the search field and moves the cursor to the
+// first match, since the list it pointed into has changed.
+func (m *initWizard) filterNamespaces(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	m.cursor = 0
+	return m, cmd
 }
 func (m *initWizard) namespaceView() string {
 	if m.discovering {

@@ -296,6 +296,25 @@ func TestInitWizardDiscoveryPickerKeepsSelectionAcrossSearch(t *testing.T) {
 	require.Equal(t, "analytics, reports", m.fields[5].value)
 	require.Equal(t, len(m.fields), m.step)
 }
+
+// A search pasted into the namespace picker filters it the way typing does,
+// and moves the cursor to the first match so it can be selected.
+func TestInitWizardDiscoveryPickerPastedSearchResetsTheCursor(t *testing.T) {
+	m := newInitWizard(&InitCmd{}, "default", io.Discard)
+	m.step = 5
+	m.generation = 1
+	m.loadField()
+	m.Update(initNamespacesMsg{generation: 1, names: []string{"analytics", "public", "reports"}})
+	wizardKey(m, keyDown)
+	wizardKey(m, keyDown)
+	require.Equal(t, 2, m.cursor)
+	m.Update(tea.PasteMsg{Content: "analytics"})
+	require.Equal(t, "analytics", m.input.Value())
+	require.Equal(t, 0, m.cursor)
+	m.Update(typed(" "))
+	wizardKey(m, keyEnter)
+	require.Equal(t, "analytics", m.fields[5].value)
+}
 func TestInitWizardDiscoveryFailureAndStaleResponse(t *testing.T) {
 	m := newInitWizard(&InitCmd{}, "default", io.Discard)
 	m.step = 5

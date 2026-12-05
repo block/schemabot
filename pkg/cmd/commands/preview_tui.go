@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"charm.land/lipgloss/v2"
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -144,7 +144,7 @@ func previewTUIStatic(scenario tuiPreviewScenario) {
 	model.errorMsg = msg.errorMsg
 	model.initialized = true
 
-	if _, err := lipgloss.Fprint(os.Stdout, model.render()); err != nil {
+	if _, err := fmt.Fprint(termui.ForOutput(os.Stdout).Writer(os.Stdout), model.render()); err != nil {
 		slog.Warn("print TUI preview", "error", err)
 	}
 }

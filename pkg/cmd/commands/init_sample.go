@@ -149,7 +149,7 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 // has been acted on yet.
 func chooseInitStart(ctx context.Context, options ...tea.ProgramOption) (*initStartChoice, error) {
 	m := &initStartChoice{styles: termui.ForOutput(os.Stdout)}
-	_, err := tea.NewProgram(m, append(options, tea.WithContext(ctx))...).Run()
+	_, err := tea.NewProgram(m, append(options, tea.WithContext(ctx), tea.WithColorProfile(m.styles.Profile))...).Run()
 	// The program reports how it ended in its own terms, so the context's own
 	// error is the one that says whether the operator's signal ended it.
 	if endedByInterrupt(ctx, ctx.Err()) {

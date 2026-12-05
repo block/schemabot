@@ -257,8 +257,9 @@ type initProgressProgram interface {
 func runInitProgress(ctx context.Context, heading string, initialize initProgressSetup, options ...tea.ProgramOption) (*initResult, error) {
 	options = append(options, tea.WithoutSignalHandler())
 	return runInitProgressProgram(ctx, initialize, func(model tea.Model) initProgressProgram {
-		model.(*initProgress).heading = heading
-		return tea.NewProgram(model, options...)
+		progress := model.(*initProgress)
+		progress.heading = heading
+		return tea.NewProgram(model, append(options, tea.WithColorProfile(progress.styles.Profile))...)
 	})
 }
 

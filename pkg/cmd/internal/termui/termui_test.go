@@ -3,11 +3,13 @@ package termui
 import (
 	"io"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
 	"charm.land/lipgloss/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var ansi = regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -71,4 +73,14 @@ func TestPlainStylesHaveNoColor(t *testing.T) {
 	for _, style := range []lipgloss.Style{s.Accent, s.Success, s.Warning, s.Danger, s.Muted} {
 		assert.Equal(t, lipgloss.NoColor{}, style.GetForeground())
 	}
+}
+
+// Text written through a colorless stream's writer is plain byte for byte:
+// bold and resets are stripped along with color.
+func TestWriterWithoutColorStripsEveryEscape(t *testing.T) {
+	s := New(io.Discard, false)
+	var b strings.Builder
+	_, err := io.WriteString(s.Writer(&b), s.Success.Bold(true).Render("✓ connected")+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("#FF0000")).Render("red"))
+	require.NoError(t, err)
+	assert.Equal(t, "✓ connected red", b.String())
 }
