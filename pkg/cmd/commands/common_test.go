@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/e2eutil"
@@ -168,6 +169,25 @@ func TestApplyChangeCountsSummaryNamesTypes(t *testing.T) {
 	}
 
 	assert.Equal(t, "Changes: 1 created, 1 altered, 1 type created, 1 type altered.", countTableProgressChanges(tables).summary())
+}
+
+// A type that gains two labels runs one task per label, and counts as one
+// type altered on every completion path, as the plan counts it. The same
+// type name in another namespace is another type.
+func TestApplyChangeCountsSummaryCountsATypeOnce(t *testing.T) {
+	tables := []templates.TableProgress{
+		{Namespace: "app", TableName: "bb_tier", ChangeType: "alter_type", DDL: "ALTER TYPE app.bb_tier ADD VALUE 'team'"},
+		{Namespace: "app", TableName: "bb_tier", ChangeType: "alter_type", DDL: "ALTER TYPE app.bb_tier ADD VALUE 'org'"},
+		{Namespace: "billing", TableName: "bb_tier", ChangeType: "CHANGE_TYPE_ALTER_TYPE", DDL: "ALTER TYPE billing.bb_tier ADD VALUE 'team'"},
+	}
+	responses := []*apitypes.TableProgressResponse{
+		{Keyspace: "app", TableName: "bb_tier", ChangeType: "alter_type"},
+		{Keyspace: "app", TableName: "bb_tier", ChangeType: "alter_type"},
+	}
+
+	assert.Equal(t, "Changes: 2 types altered.", countTableProgressChanges(tables).summary())
+	assert.Equal(t, "Changes: 2 types altered.", countRolloutTableChanges(tables).summary())
+	assert.Equal(t, "Changes: 1 type altered.", countProgressResponseChanges(responses).summary())
 }
 
 func TestApplyChangeCountsSummaryVSchemaOnly(t *testing.T) {

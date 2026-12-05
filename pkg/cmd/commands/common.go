@@ -1002,12 +1002,15 @@ type applyChangeCounts struct {
 	typesAltered   int
 	other          int
 	vschemaUpdates int
+	// countedTypes keys each type change counted, so a type that gains two
+	// labels, one task each, counts once, as the plan summary counts it.
+	countedTypes map[[3]string]bool
 }
 
 func countTableProgressChanges(tables []templates.TableProgress) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
-		counts.add(table.ChangeType)
+		counts.add(table.Namespace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
@@ -1024,7 +1027,7 @@ func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCount
 			continue
 		}
 		seen[key] = true
-		counts.add(table.ChangeType)
+		counts.add(table.Namespace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
@@ -1032,13 +1035,30 @@ func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCount
 func countProgressResponseChanges(tables []*apitypes.TableProgressResponse) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
-		counts.add(table.ChangeType)
+		counts.add(table.Keyspace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
 
-func (c *applyChangeCounts) add(changeType string) {
-	switch strings.ToUpper(changeType) {
+// add counts one task. A type create or alter is counted once per namespace,
+// operation, and type, since each label a type gains is a task of its own;
+// every other task counts as it comes.
+func (c *applyChangeCounts) add(namespace, name, changeType string) {
+	op := strings.ToUpper(changeType)
+	switch op {
+	case "CREATE_TYPE", "CHANGE_TYPE_CREATE_TYPE", "ALTER_TYPE", "CHANGE_TYPE_ALTER_TYPE":
+		if name != "" {
+			key := [3]string{namespace, strings.TrimPrefix(op, "CHANGE_TYPE_"), name}
+			if c.countedTypes[key] {
+				return
+			}
+			if c.countedTypes == nil {
+				c.countedTypes = make(map[[3]string]bool)
+			}
+			c.countedTypes[key] = true
+		}
+	}
+	switch op {
 	case "CREATE", "CHANGE_TYPE_CREATE":
 		c.created++
 	case "ALTER", "CHANGE_TYPE_ALTER":
