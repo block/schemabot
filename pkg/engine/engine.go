@@ -820,6 +820,20 @@ const MetadataNeedsFinalizer = "needs_finalizer"
 // no scheduling or safety gate reads it.
 const MetadataVSchemaGeneratedOnly = "vschema_generated_only"
 
+// InvalidIndexRebuildNotePrefix starts the first line of the note an engine
+// attaches to a statement that rebuilds an invalid index, which tells the
+// reviewer the create replaces an index an unfinished build left behind. The
+// control plane withholds that note from a statement an apply already running
+// on the database is making, because the apply, not this plan, then owns the
+// rebuild.
+const InvalidIndexRebuildNotePrefix = "Rebuilds invalid index "
+
+// IsInvalidIndexRebuildNote reports whether note is the invalid-index rebuild
+// note an engine attached to a statement.
+func IsInvalidIndexRebuildNote(note string) bool {
+	return strings.HasPrefix(note, InvalidIndexRebuildNotePrefix)
+}
+
 // NeedsFinalizer reports whether the engine asked for this change's namespace
 // to be finalized after its DDL.
 func (sc SchemaChange) NeedsFinalizer() bool {

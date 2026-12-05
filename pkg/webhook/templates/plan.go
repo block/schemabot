@@ -331,6 +331,11 @@ type PlanCommentData struct {
 	// comment offers no apply.
 	Freezes *PlanFreezeNotice
 
+	// RunningApply is the apply that held this environment's database when it
+	// was planned, nil when none did or when the lookup failed. A comment with
+	// work to run shows it above the changes.
+	RunningApply *RunningApplyNotice
+
 	// ScopedDatabase is the database this comment's copy-paste commands name,
 	// so the follow-up an operator is being asked for is one they can paste in
 	// a repository that configures several databases rather than one rejected
@@ -817,6 +822,9 @@ type KeyspaceChangeData struct {
 	// Notes names, by statement, the facts the engine reported about running
 	// it that the SQL does not show, each written as a comment above its SQL.
 	Notes map[string][]string
+	// BeingAppliedBy names, by statement, the running apply that is already
+	// making it, so the comment marks the statement as in flight.
+	BeingAppliedBy map[string]string
 	// Tables names, by statement, the table the engine planned it under. A
 	// statement the dialect's parser names no table for, such as a DROP INDEX,
 	// still groups with the other steps of its table's change.
@@ -853,6 +861,9 @@ type TableSizeData struct {
 type KeyspaceShardChange struct {
 	Shard      string
 	Statements []string
+	// BeingAppliedBy names, by statement, the running apply that is already
+	// making it on this shard.
+	BeingAppliedBy map[string]string
 	// Satisfied marks a shard that already matches the desired schema while
 	// sibling shards in the keyspace change — a partially-applied keyspace. It
 	// carries no Statements and renders as an "already applied" group, so the
@@ -901,6 +912,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	writeBaseSchema(&sb, data.BaseSchema)
 	writeWhoCanApplyIfApplyOffered(&sb, data)
 	writePlanFreezesIfApplyOffered(&sb, data)
+	writePlanRunningApply(&sb, data)
 	// Review-time deployment drift is shown before the change list — and before
 	// the no-changes short-circuit — because a non-primary deployment can drift
 	// even when the primary plan is a clean no-op.
@@ -2580,7 +2592,7 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 			if len(ks.Shards) > 0 {
 				writeShardedPlanDDL(sb, ks.Shards, dialect, budget)
 			} else {
-				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.Tables, ks.CatalogOnly, ks.Notes, dialect, budget)
+				writeLabeledPlanDDLBlocks(sb, ks.Statements, ks.Tables, ks.CatalogOnly, ks.Notes, ks.BeingAppliedBy, dialect, budget)
 			}
 		}
 	}
@@ -2885,8 +2897,9 @@ func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema
 // writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
 // each change's callouts (presentation.ChangeCallouts) as text beneath its
 // block. They stay outside the SQL, so the block holds only what the apply
-// runs (UX-10).
-func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables map[string]string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
+// runs (UX-10). A change a running apply is already making leads its callouts
+// with that apply.
+func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables map[string]string, catalogOnly map[string]bool, notes map[string][]string, beingAppliedBy map[string]string, dialect schema.Dialect, budget *ddlBlockBudget) {
 	changes := planChangeStatements(statements, tables, dialect)
 	callouts := make([]string, len(changes))
 	for i, change := range changes {
@@ -2894,7 +2907,8 @@ func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables 
 		for j, stmt := range change {
 			steps[j] = presentation.ChangeStep{CatalogOnly: catalogOnly[stmt], Notes: notes[stmt]}
 		}
-		if lines := presentation.ChangeCallouts(steps); len(lines) > 0 {
+		lines := append(runningApplyMarks(change, beingAppliedBy), presentation.ChangeCallouts(steps)...)
+		if len(lines) > 0 {
 			callouts[i] = "\n" + strings.Join(lines, "\n") + "\n"
 		}
 	}
@@ -2990,7 +3004,7 @@ func writeShardedPlanDDL(sb *strings.Builder, shards []KeyspaceShardChange, dial
 		// an empty code block.
 		if len(groups) == 1 && !groups[0].Satisfied {
 			writeShardGroupHeading(sb, groups[0].Shards, len(shards))
-			writePlanDDLBlocks(sb, groups[0].Statements, dialect, budget)
+			writeShardGroupDDL(sb, groups[0], dialect, budget)
 		}
 		return
 	}
@@ -3003,14 +3017,25 @@ func writeShardedPlanDDL(sb *strings.Builder, shards []KeyspaceShardChange, dial
 			sb.WriteString(groupNoChanges + "\n\n")
 			continue
 		}
-		writePlanDDLBlocks(sb, g.Statements, dialect, budget)
+		writeShardGroupDDL(sb, g, dialect, budget)
 	}
 }
 
+// writeShardGroupDDL writes the DDL the group's shards share, marking each
+// change a running apply is already making.
+func writeShardGroupDDL(sb *strings.Builder, g keyspaceShardGroup, dialect schema.Dialect, budget *ddlBlockBudget) {
+	if len(g.BeingAppliedBy) == 0 {
+		writePlanDDLBlocks(sb, g.Statements, dialect, budget)
+		return
+	}
+	writeLabeledPlanDDLBlocks(sb, g.Statements, nil, nil, nil, g.BeingAppliedBy, dialect, budget)
+}
+
 type keyspaceShardGroup struct {
-	Shards     []string
-	Statements []string
-	Satisfied  bool
+	Shards         []string
+	Statements     []string
+	BeingAppliedBy map[string]string
+	Satisfied      bool
 }
 
 // groupKeyspaceShardsByStatements buckets shards whose statement set and
@@ -3023,7 +3048,7 @@ func groupKeyspaceShardsByStatements(shards []KeyspaceShardChange) []keyspaceSha
 		sig := shardGroupSignature(s)
 		g := bySig[sig]
 		if g == nil {
-			g = &keyspaceShardGroup{Statements: s.Statements, Satisfied: s.Satisfied}
+			g = &keyspaceShardGroup{Statements: s.Statements, BeingAppliedBy: s.BeingAppliedBy, Satisfied: s.Satisfied}
 			bySig[sig] = g
 			order = append(order, sig)
 		}
@@ -3053,7 +3078,8 @@ func compareWorkFirst(aDone, bDone bool) int {
 }
 
 // shardGroupSignature keys shards into the same group only when they carry the
-// same planned statements and the same satisfied status. Keying on Satisfied —
+// same planned statements, the same running apply making each, and the same
+// satisfied status. Keying on Satisfied —
 // not just an empty statement set — keeps a satisfied shard from ever merging
 // with a changing shard, and ensures only a shard explicitly marked satisfied
 // renders as "already applied".
@@ -3062,7 +3088,11 @@ func shardGroupSignature(s KeyspaceShardChange) string {
 	if s.Satisfied {
 		status = "satisfied"
 	}
-	return status + "\x02" + strings.Join(s.Statements, "\x01")
+	var marks []string
+	for _, stmt := range s.Statements {
+		marks = append(marks, s.BeingAppliedBy[stmt])
+	}
+	return status + "\x02" + strings.Join(s.Statements, "\x01") + "\x02" + strings.Join(marks, "\x01")
 }
 
 // shardNamesInlineLimit caps how many member names render inline in a PR
@@ -5349,6 +5379,7 @@ func titleDatabaseType(databaseType string) string {
 func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, budget *ddlBlockBudget) {
 	writeBaseSchema(sb, plan.BaseSchema)
 	writePlanFreezesIfApplyOffered(sb, *plan)
+	writePlanRunningApply(sb, *plan)
 	// Deployment drift is shown before the change list and before the no-changes
 	// short-circuit: a non-primary deployment can drift even when this
 	// environment's primary plan is a clean no-op.

@@ -2063,6 +2063,8 @@ Output excerpt:
 
 The counts are the plan's own, as the PR comment reports them. The last clause says how many of them the running apply is already making. A statement is marked only when the running apply makes that exact change: the same namespace, table and statement, compared after the dialect's parser normalizes layout. A different statement on the same table, or the same statement on another table, is not marked. The apply is still refused, whatever the plan marks, until the running apply ends.
 
+A marked statement carries no invalid-index rebuild note, since the running apply owns that rebuild. An invalid index the running apply does not make keeps its note. The PR plan comment shows the same notice above the changes, and the same mark beneath each statement, in the environment whose database the apply holds.
+
 <details>
 <summary>API equivalent</summary>
 

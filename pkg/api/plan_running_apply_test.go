@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -265,4 +266,31 @@ func TestPlanRunningApplyNamesTheHolderWhenItsPlanCannotBeRead(t *testing.T) {
 			assert.Empty(t, resp.Changes[0].TableChanges[0].BeingAppliedBy)
 		})
 	}
+}
+
+// A statement the running apply already makes loses its invalid-index rebuild
+// note, because the running apply owns that rebuild, while an invalid index the
+// running apply does not cover keeps the note and any other note stays with its
+// statement.
+func TestMarkChangesBeingAppliedWithholdsRebuildNoteFromCoveredStatements(t *testing.T) {
+	const (
+		coveredDDL   = "CREATE INDEX CONCURRENTLY dq_w_idx ON public.dq USING btree (w)"
+		uncoveredDDL = "CREATE INDEX CONCURRENTLY dq_v_idx ON public.dq USING btree (v)"
+	)
+	rebuildNote := func(index string) string {
+		return engine.InvalidIndexRebuildNotePrefix + "`public." + index + "`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again."
+	}
+	const otherNote = "Builds the index without blocking writes."
+	running := []storage.TableChange{{Namespace: "public", Table: "dq", Operation: "alter", DDL: coveredDDL}}
+	covered := &apitypes.TableChangeResponse{TableName: "dq", DDL: coveredDDL, Notes: []string{rebuildNote("dq_w_idx"), otherNote}}
+	uncovered := &apitypes.TableChangeResponse{TableName: "dq", DDL: uncoveredDDL, Notes: []string{rebuildNote("dq_v_idx")}}
+	changes := []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{covered, uncovered}}}
+
+	marked := markChangesBeingApplied(storage.DatabaseTypePostgres, running, "apply-running", changes, nil)
+
+	assert.Equal(t, 1, marked)
+	assert.Equal(t, "apply-running", covered.BeingAppliedBy)
+	assert.Equal(t, []string{otherNote}, covered.Notes, "the covered index loses only the rebuild note")
+	assert.Empty(t, uncovered.BeingAppliedBy)
+	assert.Equal(t, []string{rebuildNote("dq_v_idx")}, uncovered.Notes, "an invalid index the running apply does not cover keeps its rebuild note")
 }

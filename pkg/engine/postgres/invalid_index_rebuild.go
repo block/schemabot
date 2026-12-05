@@ -9,6 +9,7 @@ import (
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
 
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -51,7 +52,7 @@ func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, pars
 		return nil, nil
 	}
 	lines := []string{
-		"Rebuilds invalid index " + qualifiedIndexName(schema, index) + ":",
+		engine.InvalidIndexRebuildNotePrefix + qualifiedIndexName(schema, index) + ":",
 		"Once no build is running on it, the apply drops the invalid copy and builds it again.",
 	}
 	if unique {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -13,6 +14,13 @@ import (
 // apply is refused while another holds the database, so a handful of rows is
 // every holder there can be.
 const runningApplyListLimit = 20
+
+// AnnotatePlanRunningApply sets resp.RunningApply and marks the statements it
+// covers, so the PR plan comment the webhook builds from resp tells the same
+// story as the plan the API returns. See planRunningApply.
+func (s *Service) AnnotatePlanRunningApply(ctx context.Context, req PlanRequest, resp *apitypes.PlanResponse) {
+	resp.RunningApply = s.planRunningApply(ctx, req, resp)
+}
 
 // planRunningApply names the apply that holds the database a plan was made
 // for, and marks each statement of the plan that apply is already making, so
@@ -118,6 +126,11 @@ func (s *Service) runningApplyChanges(ctx context.Context, apply *storage.Apply)
 // (statementsMatch): a different statement on a table the apply changes, the
 // same statement on another table, or a statement with no text is never
 // covered.
+//
+// A covered statement also loses its invalid-index rebuild note: the note says
+// the apply it belongs to drops and rebuilds the invalid copy, but the running
+// apply, not an apply of this plan, owns that rebuild, so the note would
+// contradict the mark. An uncovered statement keeps it.
 func markChangesBeingApplied(databaseType string, running []storage.TableChange, applyID string, changes []*apitypes.SchemaChangeResponse, shards []*apitypes.ShardPlanResponse) int {
 	marked := 0
 	mark := func(namespace string, change *apitypes.TableChangeResponse) {
@@ -128,6 +141,7 @@ func markChangesBeingApplied(databaseType string, running []storage.TableChange,
 			return
 		}
 		change.BeingAppliedBy = applyID
+		change.Notes = withoutInvalidIndexRebuildNotes(change.Notes)
 		marked++
 	}
 	for _, sc := range changes {
@@ -174,4 +188,16 @@ func statementsMatch(databaseType, a, b string) bool {
 		return false
 	}
 	return sameUnsafeStatement(databaseType, a, b)
+}
+
+// withoutInvalidIndexRebuildNotes returns notes without the invalid-index
+// rebuild note, and nil when nothing else is left.
+func withoutInvalidIndexRebuildNotes(notes []string) []string {
+	var kept []string
+	for _, note := range notes {
+		if !engine.IsInvalidIndexRebuildNote(note) {
+			kept = append(kept, note)
+		}
+	}
+	return kept
 }
