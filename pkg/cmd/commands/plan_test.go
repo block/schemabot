@@ -177,6 +177,38 @@ func TestPlanCmd_EnvironmentDiscoveryServerErrorHumanOutput(t *testing.T) {
 	assert.Contains(t, plainOutput, "database target unavailable")
 }
 
+// A refusal of the schema files lists each problem in its file, with an
+// excerpt of the statement beneath it, so the author can find the statement
+// from the terminal as from the PR comment. The HTTP status, which reads as a
+// server fault to retry, is left out.
+func TestOutputPlanRequestError_SchemaRefusedShowsTheStatement(t *testing.T) {
+	err := &client.APIError{
+		Status:    422,
+		ErrorCode: apitypes.ErrCodeSchemaRefused,
+		Message:   "SchemaBot can't plan the schema files.",
+		Problems: []apitypes.PlanProblem{{
+			File:      "public/typo.sql",
+			Line:      3,
+			Message:   `The parser stopped at column 19: syntax error at or near "NUL". Correct it in this file.`,
+			Statement: "    email text NUL,",
+		}},
+		ProblemsOmitted: 1,
+	}
+
+	var rendered bool
+	output := captureStdout(func() {
+		rendered = outputPlanRequestError("testdb", "staging", err)
+	})
+
+	require.True(t, rendered)
+	plainOutput := stripAnsi(output)
+	assert.Contains(t, plainOutput, "  Error: SchemaBot can't plan the schema files. Fix these 2 problems, then plan again:\n"+
+		"  - public/typo.sql, line 3: The parser stopped at column 19: syntax error at or near \"NUL\". Correct it in this file.\n"+
+		"      email text NUL,\n"+
+		"  …and 1 more problem not shown.\n")
+	assert.NotContains(t, plainOutput, "API status:")
+}
+
 func TestOutputPlanRequestError_ConnectionErrorHumanOutput(t *testing.T) {
 	err := client.FormatConnectionError("http://127.0.0.1:65535", errors.New("dial tcp 127.0.0.1:65535: connect: connection refused"))
 
