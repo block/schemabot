@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -43,7 +44,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		return planErr
 	})
 	if serverHasNoSuchApply(err) {
-		return applyNotFound(cmd.ApplyID)
+		return rollbackPlanNotFound(ep, cmd.ApplyID, err)
 	}
 	if err != nil {
 		return err
@@ -202,4 +203,20 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		return releaseUnsubmittedLock(ep, database, dbType, owner, lockID, err)
 	}
 	return err
+}
+
+// rollbackPlanNotFound explains a not_found from the rollback plan call. The
+// code can name the apply or something else, such as its database, so one read
+// of the apply, which the server answers by its ID alone, tells which. Only an
+// apply the server has no record of is reported as unknown; any other answer
+// is the plan call's own error, returned as the server sent it.
+func rollbackPlanNotFound(endpoint, applyID string, planErr error) error {
+	_, err := client.GetProgress(endpoint, applyID)
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(applyID)
+	}
+	if err != nil {
+		slog.Debug("could not read the apply to tell what the rollback plan did not find", "apply_id", applyID, "error", err)
+	}
+	return planErr
 }
