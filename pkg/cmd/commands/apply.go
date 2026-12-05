@@ -1213,7 +1213,13 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				if tbl.DDL != "" {
 					kvs = append(kvs, "ddl", collapseDDL(tbl.DDL))
 				}
-				log.emitAt(recorded(tbl.StartedAt), kvs...)
+				// A row that recorded an end but no start is stamped with its
+				// end, so its start never sorts after its completion.
+				startedAt := recorded(tbl.StartedAt)
+				if startedAt.IsZero() {
+					startedAt = recorded(tbl.CompletedAt)
+				}
+				log.emitAt(startedAt, kvs...)
 
 				// If already in a terminal state (instant DDL), emit completion
 				// immediately, and a table first seen waiting to retry says so,

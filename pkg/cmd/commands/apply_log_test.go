@@ -865,7 +865,9 @@ func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedEnd(t *te
 	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded an end")
 }
 
-// A replayed apply that recorded no start reports no apply duration.
+// A replayed apply that recorded no start reports no apply duration, and a
+// step that recorded only its end prints its start at that end, ahead of its
+// completion.
 func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *testing.T) {
 	output := runLogProgress(t, &apitypes.ProgressResponse{
 		ApplyID: "apply-no-start", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
@@ -878,4 +880,9 @@ func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *
 
 	assert.Contains(t, output, "Apply completed", output)
 	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded a start")
+	started := strings.Index(output, "10:00:02 Table started table=orders")
+	completed := strings.Index(output, "10:00:02 Table complete table=orders")
+	require.NotEqual(t, -1, started, "the start is stamped with the recorded end: %s", output)
+	require.NotEqual(t, -1, completed, output)
+	assert.Less(t, started, completed, "the start prints before the completion")
 }
