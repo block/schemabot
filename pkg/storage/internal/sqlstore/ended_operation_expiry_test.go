@@ -11,7 +11,6 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 func TestMySQLEndedOperationStopAndRetryExpiry(t *testing.T) {
@@ -22,7 +21,7 @@ func TestMySQLEndedOperationStopAndRetryExpiry(t *testing.T) {
 }
 
 func TestPostgresEndedOperationStopAndRetryExpiry(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "ended_operation_expiry")
+	db := startStoragePostgres(t, "ended_operation_expiry")
 	applyPostgresTestSchema(t, db)
 	testEndedOperationStopAndRetryExpiry(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

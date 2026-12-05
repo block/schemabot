@@ -11,7 +11,6 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 func TestMySQLRetryBudget(t *testing.T) {
@@ -22,7 +21,7 @@ func TestMySQLRetryBudget(t *testing.T) {
 }
 
 func TestPostgresRetryBudget(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "retry_budget")
+	db := startStoragePostgres(t, "retry_budget")
 	applyPostgresTestSchema(t, db)
 	testRetryBudget(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
