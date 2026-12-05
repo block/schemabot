@@ -378,13 +378,19 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	}
 	reach := newForeignKeyReachReader(pool, namespaces)
 	// policies are the row security policies the plan's files declare, in
-	// every namespace, so a refusal sends the operator to the file for those
-	// and outside SchemaBot for any other policy in the way. A policy on one
-	// namespace's table can read another's column through a subquery.
-	policies := newDeclaredPolicies()
+	// every namespace, and the tables they declare, so a refusal sends the
+	// operator to the file for a declared policy, to the drop of its table
+	// for a policy on a table no file declares, and outside SchemaBot for any
+	// other policy in the way. A policy on one namespace's table can read
+	// another's column through a subquery.
+	policies := newDeclaredPolicies(namespaces, ignored)
 	for _, namespace := range namespaces {
 		for _, filename := range sortedKeys(req.SchemaFiles[namespace].Files) {
-			if rowSecurity, ok := parsedFiles[namespace][filename].RowSecurity(); ok {
+			file := parsedFiles[namespace][filename]
+			if table := file.Table(); table != "" {
+				policies.declareTable(namespace, table)
+			}
+			if rowSecurity, ok := file.RowSecurity(); ok {
 				policies.add(namespace, rowSecurity.Table(), rowSecurity.Policies())
 			}
 		}
