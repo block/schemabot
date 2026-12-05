@@ -23,8 +23,13 @@ import (
 // are handled separately as atomic operations before reaching this function.
 // newEnumTypes are the enum types the same plan creates, which the planner
 // creates on its scratch schema first so a column of one binds to it.
+// alteredEnumTypes are the enum types the same plan adds labels to, which
+// the planner creates on its scratch schema with the labels added, so a
+// default, index predicate, or CHECK that names a new label binds to it.
+// The plan's label additions lead the namespace and each commits before the
+// table changes run, as PostgreSQL requires before a new label can be used.
 // INV: RV-4 — refuse unsupported changes before apply admission.
-func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (plan.Report, string, error) {
+func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes, alteredEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (plan.Report, string, error) {
 	reach, err := reachReader.read(ctx)
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w", desired.Table(), err)
@@ -35,7 +40,7 @@ func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace s
 	// Table-only declarations manage structure, not row security. This keeps
 	// existing files and pre-RLS rollback baselines compatible; the ordinary
 	// planner leaves live policies and settings unchanged.
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas(), NewEnumTypes: newEnumTypes, NewTables: newTables})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas(), NewEnumTypes: newEnumTypes, AlteredEnumTypes: alteredEnumTypes, NewTables: newTables})
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
 	}

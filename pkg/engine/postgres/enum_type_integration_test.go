@@ -325,21 +325,89 @@ func TestEngineApplyEnumLabelsBeforeTableChanges(t *testing.T) {
 	assert.True(t, replan.NoChanges, "the applied schema matches the files, got %+v", replan.Changes)
 }
 
-// A table is planned against the live type, so a table change that names a
-// label the type does not carry yet blocks that table, naming its file, even
-// when the same plan adds the label. The label lands in one apply and the
-// table change that uses it in the next.
-func TestEnginePlanTableChangeNamingANewLabelIsBlocked(t *testing.T) {
-	plan, err := planEnumFiles(t, "plan_enum_uses_new_label_test", `('new', 'shipped')`, map[string]string{
+// A plan that adds a label can use it in the same plan: a table's default,
+// a partial index predicate, and a CHECK name the new label, and a new table
+// defaults to it. Each table plans against the type as the label additions
+// leave it. The additions lead the namespace and each commits before the
+// table changes run, since PostgreSQL refuses a label in the transaction
+// that adds it, so the apply converges in one pass.
+func TestEngineApplyTableChangesThatNameALabelTheSamePlanAdds(t *testing.T) {
+	const database = "apply_enum_uses_new_label_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status NOT NULL);
+		INSERT INTO public.orders VALUES (1, 'new'), (2, 'shipped')`)
+	require.NoError(t, err)
+	files := schema.SchemaFiles{"public": {Files: map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
+		"orders.sql": `CREATE TABLE orders (
+    id bigint PRIMARY KEY,
+    status order_status NOT NULL DEFAULT 'paid',
+    CONSTRAINT orders_status_check CHECK (status <> 'paid' OR id > 0)
+);
+CREATE INDEX orders_paid_idx ON orders (id) WHERE status = 'paid';`,
+		"refunds.sql": `CREATE TABLE refunds (
+    id bigint PRIMARY KEY,
+    status order_status NOT NULL DEFAULT 'paid'
+);`,
+	}}}
+	eng := New()
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	var planned []string
+	for _, change := range plan.Changes[0].TableChanges {
+		assert.Empty(t, change.ExecutionMode, "%s: %s", change.DDL, change.ModeReason)
+		planned = append(planned, change.Table+": "+change.DDL)
+	}
+	require.NotEmpty(t, planned)
+	assert.Equal(t, "order_status: ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'", planned[0], "the label addition leads the namespace")
+	assert.ElementsMatch(t, []string{
+		"orders: ALTER TABLE public.orders ALTER COLUMN status SET DEFAULT 'paid'::order_status",
+		"orders: ALTER TABLE public.orders ADD CONSTRAINT orders_status_check CHECK (status <> 'paid'::order_status OR id > 0) NOT VALID",
+		`orders: ALTER TABLE "public"."orders" VALIDATE CONSTRAINT "orders_status_check"`,
+		"orders: CREATE INDEX CONCURRENTLY orders_paid_idx ON public.orders USING btree (id) WHERE status = 'paid'::order_status",
+		"refunds: CREATE TABLE public.refunds (id bigint PRIMARY KEY, status order_status NOT NULL DEFAULT 'paid')",
+	}, planned[1:])
+
+	outcomes := applyPlannedSteps(t, eng, dsn, plan)
+	require.Len(t, outcomes, len(planned))
+	for _, progress := range outcomes {
+		assert.Equal(t, engine.StateCompleted, progress.State, progress.ErrorMessage)
+	}
+	assert.Equal(t, []string{"new", "paid", "shipped"}, liveLabels(t, db))
+	_, err = db.ExecContext(t.Context(), `INSERT INTO public.orders (id) VALUES (3); INSERT INTO public.refunds (id) VALUES (1)`)
+	require.NoError(t, err, "both defaults name the new label")
+	var paid int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM public.orders WHERE status = 'paid'`).Scan(&paid))
+	assert.Equal(t, 1, paid)
+
+	replan, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	assert.True(t, replan.NoChanges, "the applied schema matches the files, got %+v", replan.Changes)
+}
+
+// A table with row-level security is planned against the live type, so a
+// change to it that names a label the same plan adds is blocked, naming its
+// file with PostgreSQL's answer. The label still plans: it lands in this
+// apply, and the table change that uses it in the next.
+func TestEnginePlanRowSecurityTableNamingANewLabelIsBlocked(t *testing.T) {
+	plan, err := planEnumFilesAgainst(t, "plan_enum_rls_new_label_test", `
+		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status NOT NULL);
+		ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY`, map[string]string{
 		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
 		"orders.sql": `CREATE TABLE orders (
     id bigint PRIMARY KEY,
     status order_status NOT NULL DEFAULT 'paid'
-);`,
+);
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;`,
 	})
 	require.NoError(t, err)
 	assert.Contains(t, blockedReasons(t, plan)["orders"], `PostgreSQL rejects this statement: invalid input value for enum order_status: "paid"`)
 	assert.True(t, strings.HasPrefix(blockedReasons(t, plan)["orders"], "public/orders.sql, at "), "the reason names the table's file")
+	assert.Contains(t, plannedStatements(plan), "ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'")
 }
 
 // Another session adds a planned label after the plan was made. The step

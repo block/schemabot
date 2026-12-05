@@ -872,9 +872,17 @@ only the type, never a table that uses it. The connected role must be a member
 of the role that owns the type. Otherwise the plan blocks the steps and names
 the grant, and the apply checks again before each label.
 
-**Add a label before you use it.** Tables are planned against the live type,
-so a column default that names a new label fails the plan, even when the same
-plan adds the label. Apply the label first, then the table change.
+**A table can use a label the same plan adds.** A column default, a partial
+index predicate, or a `CHECK` can name the new label, and a new table can
+default to it. The table is planned against the type with the label added,
+and the label's step commits before the table changes run, since PostgreSQL
+refuses a label in the transaction that adds it. If a table change then
+fails, the label stays on the type, and the file still lists it.
+
+Two kinds of table are still planned against the live type, and a change
+that names the new label is blocked, naming the file: a table with
+row-level security, and a table in another schema than the type. Apply the
+label first, then the table change.
 
 **If the type changed after the plan,** the step is refused, names the labels
 involved, and asks you to plan again. Nothing is added. This covers another
