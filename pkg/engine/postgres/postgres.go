@@ -560,6 +560,13 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						typeRefusals = append(typeRefusals, refusal)
 						continue
 					}
+					if refusal := refuseRowSecurityLabelUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
+						if !problems.add(file.Table(), refusal) {
+							return nil, refusal
+						}
+						desiredTables[file.Table()] = true
+						continue
+					}
 					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
@@ -580,6 +587,13 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					if err != nil {
 						if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
 							typeRefusals = append(typeRefusals, refusal)
+							continue
+						}
+						if refusal := refuseRowSecurityLabelUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
+							if !problems.add(file.Table(), refusal) {
+								return nil, refusal
+							}
+							desiredTables[file.Table()] = true
 							continue
 						}
 						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {

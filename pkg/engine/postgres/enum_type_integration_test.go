@@ -390,24 +390,36 @@ CREATE INDEX orders_paid_idx ON orders (id) WHERE status = 'paid';`,
 
 // A table with row-level security is planned against the live type, so a
 // change to it that names a label the same plan adds is blocked, naming its
-// file with PostgreSQL's answer. The label still plans: it lands in this
-// apply, and the table change that uses it in the next.
+// file, the enum, and the step that fixes it. That holds whether the live
+// table already has row security on or the file turns it on. The label
+// still plans: it lands in this apply, and the table change that uses it in
+// the next.
 func TestEnginePlanRowSecurityTableNamingANewLabelIsBlocked(t *testing.T) {
-	plan, err := planEnumFilesAgainst(t, "plan_enum_rls_new_label_test", `
-		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
-		CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status NOT NULL);
-		ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY`, map[string]string{
-		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
-		"orders.sql": `CREATE TABLE orders (
+	for _, tc := range []struct {
+		name, database, liveRowSecurity string
+	}{
+		{"row security already on", "plan_enum_rls_on_new_label_test", "ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY"},
+		{"the file turns row security on", "plan_enum_rls_turned_on_new_label_test", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := planEnumFilesAgainst(t, tc.database, `
+				CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+				CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status NOT NULL);
+				`+tc.liveRowSecurity, map[string]string{
+				"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
+				"orders.sql": `CREATE TABLE orders (
     id bigint PRIMARY KEY,
     status order_status NOT NULL DEFAULT 'paid'
 );
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;`,
-	})
-	require.NoError(t, err)
-	assert.Contains(t, blockedReasons(t, plan)["orders"], `PostgreSQL rejects this statement: invalid input value for enum order_status: "paid"`)
-	assert.True(t, strings.HasPrefix(blockedReasons(t, plan)["orders"], "public/orders.sql, at "), "the reason names the table's file")
-	assert.Contains(t, plannedStatements(plan), "ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'")
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "public/orders.sql: `orders` uses a label this change adds to the enum `order_status`. "+
+				"A table with row-level security is planned against the enum as it is now, so apply `order_status` first, then this table.",
+				blockedReasons(t, plan)["orders"])
+			assert.Contains(t, plannedStatements(plan), "ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'")
+		})
+	}
 }
 
 // Another session adds a planned label after the plan was made. The step
