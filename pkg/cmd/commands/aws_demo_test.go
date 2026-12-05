@@ -45,7 +45,7 @@ func TestAWSCreateDemo(t *testing.T) {
 		Identity:       identity,
 		Setup:          setup,
 		Image:          "ghcr.io/block/schemabot:v0.1.92",
-		ConnectsGitHub: false,
+		ConnectsGitHub: true,
 		Undo:           "schemabot aws destroy",
 	}
 	_, _ = fmt.Fprint(out, renderAWSPlan(style, plan))

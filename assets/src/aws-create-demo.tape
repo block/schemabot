@@ -7,7 +7,7 @@ Output assets/aws-create-demo.gif
 Set Shell "bash"
 Set FontSize 15
 Set Width 1100
-Set Height 760
+Set Height 840
 Set Padding 24
 Set Framerate 20
 Set PlaybackSpeed 1.0
