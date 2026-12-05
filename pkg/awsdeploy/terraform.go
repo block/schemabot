@@ -150,10 +150,13 @@ func (t Terraform) run(ctx context.Context, args ...string) error {
 // command runs Terraform in the root folder. Cancelling ctx interrupts it
 // rather than killing it, so Terraform finishes the calls it has in flight,
 // records them in the state and releases the state lock before it exits.
+// The cancel is the only interrupt Terraform gets, since it runs in a
+// process group of its own.
 func (t Terraform) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, t.Binary, args...)
 	cmd.Dir = t.Dir
 	cmd.Stderr = t.Stderr
+	ownProcessGroup(cmd)
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	return cmd
 }
@@ -217,6 +220,11 @@ func (t Terraform) ApplyJSON(ctx context.Context, on func(ApplyEvent)) error {
 			continue
 		}
 		_, _ = fmt.Fprintln(t.Stdout, event.Message)
+		if event.Type == "diagnostic" && event.Detail != "" {
+			// The message is only the summary; the detail is what says why,
+			// and the log is where the operator is sent to find it.
+			_, _ = fmt.Fprintln(t.Stdout, event.Detail)
+		}
 		if event.Type == "diagnostic" && event.Severity == "error" {
 			errored = append(errored, event.Summary)
 		}

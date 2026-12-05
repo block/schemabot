@@ -90,6 +90,9 @@ type awsStepList struct {
 	stopping bool
 	finished bool
 	now      func() time.Time
+	// started is closed once the screen runs, so no step starts behind a
+	// display that failed to open.
+	started chan struct{}
 }
 
 func newAWSStepList(s awsStyles, steps []awsStep, logPath string, cancel context.CancelFunc) *awsStepList {
@@ -113,7 +116,16 @@ func newAWSStepList(s awsStyles, steps []awsStep, logPath string, cancel context
 	}
 }
 
-func (m *awsStepList) Init() tea.Cmd { return m.spinner.Tick }
+func (m *awsStepList) Init() tea.Cmd { return tea.Batch(m.spinner.Tick, m.ready) }
+
+// ready tells the steps the screen has started. It is nil in tests that
+// drive the model by hand.
+func (m *awsStepList) ready() tea.Msg {
+	if m.started != nil {
+		close(m.started)
+	}
+	return nil
+}
 
 func (m *awsStepList) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -255,16 +267,44 @@ func runAWSSteps(ctx context.Context, out *os.File, logPath string, steps []awsS
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	model := newAWSStepList(newAWSStyles(out), steps, logPath, cancel)
+	model.started = make(chan struct{})
 	program := tea.NewProgram(model, tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithoutSignalHandler())
+	return runAWSStepProgram(runCtx, cancel, steps, model.started, program)
+}
+
+// awsStepProgram is the part of a Bubble Tea program the step runner uses,
+// so a test can stand in for the terminal.
+type awsStepProgram interface {
+	Run() (tea.Model, error)
+	Send(tea.Msg)
+}
+
+// runAWSStepProgram runs the steps behind the screen. The first step starts
+// only once the screen has started, so a terminal that fails to open runs no
+// step at all.
+func runAWSStepProgram(ctx context.Context, cancel context.CancelFunc, steps []awsStep, started <-chan struct{}, program awsStepProgram) error {
 	result := make(chan error, 1)
 	go func() {
-		err := runAWSStepSequence(runCtx, steps, program.Send)
+		select {
+		case <-started:
+		case <-ctx.Done():
+			result <- ctx.Err()
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			result <- err
+			return
+		}
+		err := runAWSStepSequence(ctx, steps, program.Send)
 		result <- err
 		program.Send(awsStepsFinishedMsg{err: err})
 	}()
 	if _, err := program.Run(); err != nil {
 		cancel()
-		return errors.Join(fmt.Errorf("draw the steps: %w", err), <-result)
+		if stepsErr := <-result; !errors.Is(stepsErr, context.Canceled) {
+			return errors.Join(fmt.Errorf("draw the steps: %w", err), stepsErr)
+		}
+		return fmt.Errorf("draw the steps: %w", err)
 	}
 	return <-result
 }

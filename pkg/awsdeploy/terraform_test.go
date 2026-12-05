@@ -125,8 +125,9 @@ func TestApplyJSON_ReportsEachEventAndLogsTheMessage(t *testing.T) {
 	assert.Equal(t, "apply -input=false -auto-approve -json\n", string(args))
 }
 
-// A failed apply names Terraform's errors, so the person sees why without
-// opening the log.
+// A failed apply names Terraform's errors, so the person sees what failed
+// without opening the log, and the log keeps each error's detail, which says
+// why.
 func TestApplyJSON_NamesTheErrorsOfAFailedApply(t *testing.T) {
 	binary := fakeTerraform(t, `{"type":"diagnostic","@message":"Error: creating RDS DB Instance","diagnostic":{"severity":"error","summary":"creating RDS DB Instance","detail":"quota exceeded"}}
 {"type":"diagnostic","@message":"Warning: deprecated","diagnostic":{"severity":"warning","summary":"deprecated"}}
@@ -136,5 +137,5 @@ func TestApplyJSON_NamesTheErrorsOfAFailedApply(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating RDS DB Instance")
 	assert.NotContains(t, err.Error(), "deprecated")
-	assert.Contains(t, log.String(), "Error: creating RDS DB Instance\n")
+	assert.Contains(t, log.String(), "Error: creating RDS DB Instance\nquota exceeded\n", "the log says why, not only what")
 }

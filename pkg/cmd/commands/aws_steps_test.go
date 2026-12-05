@@ -124,3 +124,48 @@ func TestFormatStepDuration(t *testing.T) {
 }
 
 func ctrlCKey() tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyCtrlC} }
+
+// fakeStepProgram stands in for the terminal: it fails to open, or it opens
+// and runs until the steps finish.
+type fakeStepProgram struct {
+	failToOpen error
+	started    chan struct{}
+	finished   chan struct{}
+}
+
+func (p *fakeStepProgram) Run() (tea.Model, error) {
+	if p.failToOpen != nil {
+		return nil, p.failToOpen
+	}
+	close(p.started)
+	<-p.finished
+	return nil, nil
+}
+
+func (p *fakeStepProgram) Send(msg tea.Msg) {
+	if _, ok := msg.(awsStepsFinishedMsg); ok {
+		close(p.finished)
+	}
+}
+
+// A screen that fails to open runs no step at all, so nothing in AWS is
+// touched behind a display that never appeared.
+func TestAWSStepsWaitForTheScreen(t *testing.T) {
+	ran := false
+	steps := []awsStep{{Title: "Prepare Terraform", Run: func(context.Context, awsStepReport) error {
+		ran = true
+		return nil
+	}}}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	failed := &fakeStepProgram{failToOpen: errors.New("no terminal"), started: make(chan struct{}), finished: make(chan struct{})}
+	err := runAWSStepProgram(ctx, cancel, steps, failed.started, failed)
+	require.EqualError(t, err, "draw the steps: no terminal")
+	assert.False(t, ran, "no step runs when the screen fails to open")
+
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	opened := &fakeStepProgram{started: make(chan struct{}), finished: make(chan struct{})}
+	require.NoError(t, runAWSStepProgram(ctx, cancel, steps, opened.started, opened))
+	assert.True(t, ran, "the steps run once the screen is up")
+}
