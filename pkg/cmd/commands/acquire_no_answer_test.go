@@ -168,6 +168,7 @@ func TestLockAcquireWithoutAReadableAnswerSaysWhatItLeftBehind(t *testing.T) {
 	}{
 		{"no answer", unsubmittedLockServer{dropAcquire: true}},
 		{"unreadable answer", unsubmittedLockServer{acquireStatus: http.StatusOK, acquireBody: `{"lock":{"id":7,`}},
+		{"answer naming no lock", unsubmittedLockServer{acquireStatus: http.StatusOK, acquireBody: `{"lock":null,"created":true}`}},
 	}
 	for _, command := range commands {
 		for _, failure := range failures {

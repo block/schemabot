@@ -901,6 +901,11 @@ func AcquireLock(endpoint, database, dbType, owner, repo string, pr int) (*LockI
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, false, &UnreadableAnswerError{Method: http.MethodPost, Path: "/api/locks/acquire", Err: err}
 	}
+	if result.Lock == nil {
+		// A success that names no lock says nothing about what the server
+		// did, so it is no more readable than a body that does not decode.
+		return nil, false, &UnreadableAnswerError{Method: http.MethodPost, Path: "/api/locks/acquire", Err: errors.New("the answer names no lock")}
+	}
 
 	return result.Lock, result.Created, nil
 }
