@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -54,7 +55,13 @@ func (s *planStore) Create(ctx context.Context, plan *storage.Plan) (int64, erro
 		return 0, fmt.Errorf("marshal plan direct execution policy: %w", err)
 	}
 
-	id, err := s.identity.InsertID(ctx, s.db, `
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, fmt.Errorf("begin transaction to store plan %s: %w", plan.PlanIdentifier, err)
+	}
+	defer rollbackTx(ctx, tx, "store plan")
+
+	id, err := s.identity.InsertID(ctx, tx, `
 		INSERT INTO plans (plan_identifier, database_name, database_type, deployment, target, repository, pull_request, schema_path, environment, schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, plan.PlanIdentifier, plan.Database, plan.DatabaseType, plan.Deployment, plan.Target, plan.Repository, plan.PullRequest, plan.SchemaPath, plan.Environment, string(schemaFilesJSON), string(planDataJSON), plan.HeadSHA, plan.PrimaryPlanIdentifier, directExecutionJSON, plan.NarrowedTo, plan.CreatedAt)
@@ -64,8 +71,71 @@ func (s *planStore) Create(ctx context.Context, plan *storage.Plan) (int64, erro
 		}
 		return 0, err
 	}
+	if err := s.recordPlannedNamespaces(ctx, tx, plan); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit plan %s: %w", plan.PlanIdentifier, err)
+	}
 
 	return id, nil
+}
+
+// plannedNamespacesBatch bounds the rows one statement records or reads, so a
+// plan that addresses very many namespaces stays under the bind-parameter
+// limits.
+const plannedNamespacesBatch = 200
+
+// The widths of the planned_namespaces columns, in bytes, as the DDL declares
+// them. They are narrower than the plan's own columns so the route's unique key
+// fits an index.
+const (
+	plannedNamespaceDeploymentWidth = 128
+	plannedNamespaceTargetWidth     = 128
+	plannedNamespaceNameWidth       = 128
+)
+
+// recordPlannedNamespaces records, for the plan's route, each namespace its
+// schema files address. A namespace recorded before is left as it is.
+//
+// The record only informs the namespace notice, so a value too wide for its
+// column skips that row and never fails the plan: a deployment or target that
+// is too wide skips every row of the plan, and a namespace that is too wide
+// skips that namespace. Each skip is logged, and the notice will not count this
+// plan for the namespaces skipped.
+func (s *planStore) recordPlannedNamespaces(ctx context.Context, exec queryExecer, plan *storage.Plan) error {
+	if len(plan.SchemaFiles) == 0 {
+		return nil
+	}
+	if s.plannedNamespaceTooWide(ctx, plan, "deployment", plan.Deployment, plannedNamespaceDeploymentWidth, "") ||
+		s.plannedNamespaceTooWide(ctx, plan, "target", plan.Target, plannedNamespaceTargetWidth, "") {
+		return nil
+	}
+	namespaces := make([]string, 0, len(plan.SchemaFiles))
+	for namespace := range plan.SchemaFiles {
+		if s.plannedNamespaceTooWide(ctx, plan, "namespace", namespace, plannedNamespaceNameWidth, namespace) {
+			continue
+		}
+		namespaces = append(namespaces, namespace)
+	}
+	sort.Strings(namespaces)
+
+	insertIfAbsent := s.dialect.InsertIfAbsent([]string{"database_name", "database_type", "environment", "deployment", "target", "namespace"})
+	for start := 0; start < len(namespaces); start += plannedNamespacesBatch {
+		batch := namespaces[start:min(start+plannedNamespacesBatch, len(namespaces))]
+		rows := strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?, ?, ?), ", len(batch)), ", ")
+		args := make([]any, 0, len(batch)*6)
+		for _, namespace := range batch {
+			args = append(args, plan.Database, plan.DatabaseType, plan.Environment, plan.Deployment, plan.Target, namespace)
+		}
+		if _, err := exec.ExecContext(ctx, `
+			INSERT`+insertIfAbsent.Modifier+` INTO planned_namespaces (database_name, database_type, environment, deployment, target, namespace)
+			VALUES `+rows+`
+			`+insertIfAbsent.Suffix, args...); err != nil {
+			return fmt.Errorf("record the namespaces of plan %s for database %q in %s: %w", plan.PlanIdentifier, plan.Database, plan.Environment, err)
+		}
+	}
+	return nil
 }
 
 // UpdateRoute restamps a stored plan's deployment, target and narrowing. The
@@ -90,7 +160,14 @@ func (s *planStore) UpdateRoute(ctx context.Context, planIdentifier, deployment,
 	if stored != narrowedTo {
 		return fmt.Errorf("update route of plan %s: the stored plan records narrowing %q, not %q, and was left unchanged", planIdentifier, stored, narrowedTo)
 	}
-	return nil
+	plan, err := s.Get(ctx, planIdentifier)
+	if err != nil {
+		return fmt.Errorf("read plan %s to record its namespaces for its new route: %w", planIdentifier, err)
+	}
+	if plan == nil {
+		return fmt.Errorf("update route of plan %s: the plan is gone before its namespaces were recorded", planIdentifier)
+	}
+	return s.recordPlannedNamespaces(ctx, s.db, plan)
 }
 
 // MarkPosting stamps posting_at on the plans a PR comment is about to render,
@@ -215,30 +292,76 @@ func (s *planStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storag
 	return plans, nil
 }
 
-// ListAddressedNamespaces returns the namespaces named in the schema_files of
-// the route's stored plans, as one query that expands the JSON object keys in
-// the database.
-func (s *planStore) ListAddressedNamespaces(ctx context.Context, route storage.PlanRoute) ([]string, error) {
-	query := s.dialect.JSONObjectKeys("plans", "schema_files",
-		"database_name = ? AND database_type = ? AND environment = ? AND deployment = ? AND target = ?") + " ORDER BY k"
-	rows, err := s.db.QueryContext(ctx, query,
-		storage.CanonicalKey(route.Database), storage.CanonicalKey(route.DatabaseType), storage.CanonicalKey(route.Environment),
-		route.Deployment, route.Target)
-	if err != nil {
-		return nil, fmt.Errorf("list namespaces addressed by the plans of database %q in %s: %w", route.Database, route.Environment, err)
+// ListAddressedNamespaces returns, sorted, those of namespaces that a plan of
+// the route was stored for. It reads planned_namespaces, which Create fills in
+// the plan's own transaction, by its route key: the plans' schema files, which
+// grow with every push, are never read.
+//
+// A plan stored before planned_namespaces existed is not in it, so a namespace
+// that was planned but never applied before then is not found here. Applied
+// namespaces are found through apply history, and the gap only affects whether
+// a plan discloses a deleted directory, never what it plans.
+func (s *planStore) ListAddressedNamespaces(ctx context.Context, route storage.PlanRoute, namespaces []string) ([]string, error) {
+	var found []string
+	for start := 0; start < len(namespaces); start += plannedNamespacesBatch {
+		batch := namespaces[start:min(start+plannedNamespacesBatch, len(namespaces))]
+		placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(batch)), ", ")
+		args := []any{
+			storage.CanonicalKey(route.Database), storage.CanonicalKey(route.DatabaseType), storage.CanonicalKey(route.Environment),
+			route.Deployment, route.Target,
+		}
+		for _, namespace := range batch {
+			args = append(args, namespace)
+		}
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT namespace FROM planned_namespaces
+			WHERE database_name = ? AND database_type = ? AND environment = ? AND deployment = ? AND target = ?
+			  AND namespace IN (`+placeholders+`)
+		`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("list namespaces planned for database %q in %s: %w", route.Database, route.Environment, err)
+		}
+		batchFound, err := scanPlannedNamespaces(rows)
+		if err != nil {
+			return nil, fmt.Errorf("read namespaces planned for database %q in %s: %w", route.Database, route.Environment, err)
+		}
+		found = append(found, batchFound...)
 	}
-	defer utils.CloseAndLog(rows)
+	sort.Strings(found)
+	return found, nil
+}
 
+// plannedNamespaceTooWide reports whether value is wider than its column, and
+// if so warns that the namespace notice will not count the plan for namespace
+// (every namespace of the plan when namespace is empty).
+func (s *planStore) plannedNamespaceTooWide(ctx context.Context, plan *storage.Plan, column, value string, width int, namespace string) bool {
+	if len(value) <= width {
+		return false
+	}
+	affected := "every namespace of this plan"
+	if namespace != "" {
+		affected = "this namespace"
+	}
+	slog.WarnContext(ctx, "planned namespace not recorded; the namespace notice will not count this plan for "+affected,
+		"database", plan.Database, "database_type", plan.DatabaseType, "environment", plan.Environment,
+		"deployment", plan.Deployment, "target", plan.Target, "namespace", namespace,
+		"column", column, "byte_length", len(value), "column_limit", width)
+	return true
+}
+
+// scanPlannedNamespaces reads the single namespace column of rows and closes it.
+func scanPlannedNamespaces(rows *sql.Rows) ([]string, error) {
+	defer utils.CloseAndLog(rows)
 	var namespaces []string
 	for rows.Next() {
 		var namespace string
 		if err := rows.Scan(&namespace); err != nil {
-			return nil, fmt.Errorf("scan a namespace addressed by the plans of database %q in %s: %w", route.Database, route.Environment, err)
+			return nil, fmt.Errorf("scan a namespace: %w", err)
 		}
 		namespaces = append(namespaces, namespace)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read namespaces addressed by the plans of database %q in %s: %w", route.Database, route.Environment, err)
+		return nil, err
 	}
 	return namespaces, nil
 }

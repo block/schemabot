@@ -169,7 +169,7 @@ func (m *mockPlanLookupStore) GetByPR(context.Context, string, int) ([]*storage.
 func (m *mockPlanLookupStore) List(context.Context, storage.ListPlansOptions) ([]*storage.Plan, error) {
 	return nil, nil
 }
-func (m *mockPlanLookupStore) ListAddressedNamespaces(context.Context, storage.PlanRoute) ([]string, error) {
+func (m *mockPlanLookupStore) ListAddressedNamespaces(context.Context, storage.PlanRoute, []string) ([]string, error) {
 	return nil, nil
 }
 func (m *mockPlanLookupStore) UpdateRoute(context.Context, string, string, string, string) error {

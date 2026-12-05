@@ -2328,7 +2328,8 @@ type appliedHistory struct {
 	completed []*storage.Apply // the completed applies, newest first
 	next      int              // the next apply in completed to read
 	found     map[string]*schema.Namespace
-	planned   map[string]bool // nil until the stored plans are first read
+	planned   map[string]bool // the namespaces a stored plan of this route addressed, among those asked about
+	asked     map[string]bool // the namespaces the stored plans have been asked about
 
 	// ignoredManaged holds the managed namespaces ignore_namespaces kept out
 	// of the disclosure.
@@ -2351,7 +2352,11 @@ func (c *LocalClient) newAppliedHistory(environment, target string) *appliedHist
 			"database", c.config.Database, "database_type", c.config.Type, "environment", environment)
 		return nil
 	}
-	return &appliedHistory{client: c, environment: environment, target: target, found: make(map[string]*schema.Namespace), ignoredManaged: make(map[string]bool)}
+	return &appliedHistory{
+		client: c, environment: environment, target: target,
+		found: make(map[string]*schema.Namespace), planned: make(map[string]bool), asked: make(map[string]bool),
+		ignoredManaged: make(map[string]bool),
+	}
 }
 
 // LastApplied is the plan's engine.AppliedSchemaFiles. namespace is the
@@ -2474,7 +2479,7 @@ func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unsel
 		unapplied = append(unapplied, canonical)
 	}
 	if len(unapplied) > 0 {
-		if err := h.readPlanned(ctx); err != nil {
+		if err := h.readPlanned(ctx, unapplied); err != nil {
 			return nil, err
 		}
 		for _, canonical := range unapplied {
@@ -2497,25 +2502,38 @@ func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unsel
 	return result, nil
 }
 
-// readPlanned remembers every namespace the stored plans of this route
-// addressed, in one query. The caller holds h.mu.
-func (h *appliedHistory) readPlanned(ctx context.Context) error {
-	if h.planned != nil {
+// readPlanned remembers which of namespaces a stored plan of this route
+// addressed, asking storage once about those it has not been asked about. The
+// stored record of planned namespaces holds only plans made since it was
+// introduced, so a namespace that was planned before then, never applied, and
+// has since lost its directory is not disclosed. Applied namespaces come from
+// apply history, and the gap changes only whether a plan discloses such a
+// namespace, never what the plan changes. The caller holds h.mu.
+func (h *appliedHistory) readPlanned(ctx context.Context, namespaces []string) error {
+	var unasked []string
+	for _, namespace := range namespaces {
+		if !h.asked[namespace] {
+			unasked = append(unasked, namespace)
+		}
+	}
+	if len(unasked) == 0 {
 		return nil
 	}
 	c := h.client
-	namespaces, err := c.storage.Plans().ListAddressedNamespaces(ctx, storage.PlanRoute{
+	addressed, err := c.storage.Plans().ListAddressedNamespaces(ctx, storage.PlanRoute{
 		Database:     c.config.Database,
 		DatabaseType: c.config.Type,
 		Environment:  h.environment,
 		Deployment:   c.config.Database,
 		Target:       h.target,
-	})
+	}, unasked)
 	if err != nil {
-		return fmt.Errorf("list the namespaces the stored plans of database %q in %s addressed: %w", c.config.Database, h.environment, err)
+		return fmt.Errorf("list the namespaces among %v that the stored plans of database %q in %s addressed: %w", unasked, c.config.Database, h.environment, err)
 	}
-	h.planned = make(map[string]bool, len(namespaces))
-	for _, namespace := range namespaces {
+	for _, namespace := range unasked {
+		h.asked[namespace] = true
+	}
+	for _, namespace := range addressed {
 		h.planned[namespace] = true
 	}
 	return nil

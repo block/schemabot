@@ -48,12 +48,6 @@ type Dialect interface {
 	// identifier object keys (letters, digits, and underscores), ordered from the
 	// root to the value. Implementations panic when a key is not a plain identifier.
 	JSONBooleanIsTrue(expression string, path []string) string
-	// JSONObjectKeys returns a query that selects, as the single column k, each
-	// distinct key of the JSON object in column across the rows of table that
-	// satisfy where. A row whose column is not an object contributes no keys.
-	// where is a predicate with its own placeholders, and column and table are
-	// plain identifiers.
-	JSONObjectKeys(table, column, where string) string
 	// IndexHint returns an optional table-level hint that directs lookups through
 	// index. The returned text includes any required leading whitespace and is
 	// placed immediately after a table name or alias; dialects without index-hint
@@ -280,13 +274,6 @@ func (MySQLDialect) JSONBooleanIsTrue(expression string, path []string) string {
 		jsonPath.WriteString(`."` + key + `"`)
 	}
 	return "(JSON_EXTRACT(" + expression + ", '" + jsonPath.String() + "') <=> CAST('true' AS JSON))"
-}
-
-// JSONObjectKeys expands each row's JSON_KEYS through JSON_TABLE. A column
-// that is not an object yields NULL keys, which expand to no rows.
-func (MySQLDialect) JSONObjectKeys(table, column, where string) string {
-	return "SELECT DISTINCT jt.k FROM " + table + ", JSON_TABLE(JSON_KEYS(" + table + "." + column +
-		"), '$[*]' COLUMNS (k VARCHAR(255) PATH '$')) AS jt WHERE " + where
 }
 
 // IndexHint returns a MySQL FORCE INDEX hint for the named index.
@@ -527,13 +514,6 @@ func (PostgresDialect) JSONBooleanIsTrue(expression string, path []string) strin
 		keys[i] = "'" + key + "'"
 	}
 	return "(jsonb_extract_path(" + expression + ", " + strings.Join(keys, ", ") + ") IS NOT DISTINCT FROM 'true'::jsonb)"
-}
-
-// JSONObjectKeys expands jsonb_object_keys over the rows whose column is an
-// object, since the function fails on any other JSONB value.
-func (PostgresDialect) JSONObjectKeys(table, column, where string) string {
-	return "SELECT DISTINCT jsonb_object_keys(" + column + ") AS k FROM " + table +
-		" WHERE jsonb_typeof(" + column + ") = 'object' AND (" + where + ")"
 }
 
 // IndexHint returns an empty string: PostgreSQL has no index-hint syntax and

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -32,8 +33,10 @@ type appliedHistoryStorage struct {
 	planReads int
 	// applyLoads counts the loads of the database's applies.
 	applyLoads int
-	// routes records the route of each addressed-namespace query.
+	// routes and asked record the route and the candidate namespaces of each
+	// addressed-namespace query.
 	routes []storage.PlanRoute
+	asked  [][]string
 }
 
 func (s *appliedHistoryStorage) Applies() storage.ApplyStore {
@@ -72,9 +75,16 @@ type appliedHistoryPlans struct {
 	storage *appliedHistoryStorage
 }
 
-func (p appliedHistoryPlans) ListAddressedNamespaces(_ context.Context, route storage.PlanRoute) ([]string, error) {
+func (p appliedHistoryPlans) ListAddressedNamespaces(_ context.Context, route storage.PlanRoute, namespaces []string) ([]string, error) {
 	p.storage.routes = append(p.storage.routes, route)
-	return p.storage.addressed, nil
+	p.storage.asked = append(p.storage.asked, namespaces)
+	var found []string
+	for _, namespace := range namespaces {
+		if slices.Contains(p.storage.addressed, namespace) {
+			found = append(found, namespace)
+		}
+	}
+	return found, nil
 }
 
 func (p appliedHistoryPlans) GetByID(_ context.Context, id int64) (*storage.Plan, error) {
@@ -374,7 +384,7 @@ func TestAppliedHistoryLoadsAppliesOncePerPlan(t *testing.T) {
 	assert.False(t, managed(t, applied, "c", nil, nil))
 	assert.False(t, managed(t, applied, "d", nil, nil))
 	assert.Equal(t, 1, history.applyLoads, "a history with no completed apply is still loaded once")
-	assert.Len(t, history.routes, 1, "the stored plans are read by one query however many namespaces ask")
+	assert.Equal(t, [][]string{{"c"}, {"d"}}, history.asked, "the stored plans are asked about each namespace once, never about the whole route")
 }
 
 // The stored plans are read for this deployment and target in this
@@ -405,4 +415,22 @@ func TestAppliedHistoryIsScopedToTheCurrentTargetAndDeployment(t *testing.T) {
 		Deployment:   "testapp",
 		Target:       "testapp-east",
 	}, history.routes[0], "the stored plans read are those of this route")
+}
+
+// The stored plans are asked only about the namespaces no completed apply
+// addressed, and never twice about the same one.
+func TestAppliedHistoryAsksStoredPlansOnlyAboutUnappliedNamespaces(t *testing.T) {
+	completed := time.Now()
+	history := &appliedHistoryStorage{
+		applies:   []*storage.Apply{{ID: 1, ApplyIdentifier: "apply-1", PlanID: 10, State: state.Apply.Completed, CompletedAt: &completed}},
+		plans:     map[int64]*storage.Plan{10: {SchemaFiles: schema.SchemaFiles{"applied": appliedNamespace("a.sql", "CREATE TABLE a (id bigint)")}}},
+		addressed: []string{"planned"},
+	}
+	applied := historyClient(history).newAppliedHistory("staging", "testapp")
+	require.NotNil(t, applied)
+
+	assert.Equal(t, []string{"applied", "planned"}, managedAmong(t, applied, []string{"applied", "planned", "unknown"}, nil, nil, nil))
+	assert.Equal(t, []string{"planned"}, managedAmong(t, applied, []string{"planned", "unknown"}, nil, nil, nil))
+	assert.Equal(t, [][]string{{"planned", "unknown"}}, history.asked,
+		"the applied namespace is not asked about, and nothing is asked twice")
 }

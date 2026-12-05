@@ -1129,7 +1129,8 @@ type PlanRoute struct {
 // PlanStore manages schema change plans.
 // Plans are created by Plan() and stored for Apply() and staleness detection.
 // Both GRPCClient and LocalClient are stateless - SchemaBot owns plan storage.
-// Create canonicalizes the provided plan's repository, environment, database, and database type in place before persisting.
+// Create canonicalizes the provided plan's repository, environment, database, and database type in place before persisting,
+// and records the namespaces the plan's schema files address in the same transaction.
 type PlanStore interface {
 	// Create stores a new plan and returns its ID. Returns error if plan_identifier already exists.
 	Create(ctx context.Context, plan *Plan) (int64, error)
@@ -1189,11 +1190,12 @@ type PlanStore interface {
 	// opts.PullRequest is set without opts.Repository.
 	List(ctx context.Context, opts ListPlansOptions) ([]*Plan, error)
 
-	// ListAddressedNamespaces returns, sorted, every namespace that some stored
-	// plan of the route was built from schema files for, whether or not the plan
-	// was ever applied. It is one query whatever the number of plans, and reads
-	// only the namespace names, never the files.
-	ListAddressedNamespaces(ctx context.Context, route PlanRoute) ([]string, error)
+	// ListAddressedNamespaces returns, sorted, those of namespaces that some plan
+	// of the route was stored for, whether or not the plan was ever applied. It
+	// reads a compact record Create writes alongside the plan, one indexed read
+	// of the candidates, never the plans' files. The record is not removed when a
+	// plan is deleted, and plans stored before it existed are not in it.
+	ListAddressedNamespaces(ctx context.Context, route PlanRoute, namespaces []string) ([]string, error)
 
 	// Delete removes a plan by ID.
 	Delete(ctx context.Context, id int64) error

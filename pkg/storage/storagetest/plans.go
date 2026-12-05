@@ -2,6 +2,7 @@ package storagetest
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,12 +59,11 @@ func TestPlans(t *testing.T, h Harness) {
 		assert.Nil(t, deleted)
 	})
 
-	t.Run("ListAddressedNamespaces_ReadsOneRouteWithoutTheFiles", func(t *testing.T) {
+	t.Run("ListAddressedNamespaces_ReadsTheRecordCreateWrites", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
-		create := func(identifier, environment, deployment, target string, files schema.SchemaFiles) {
-			t.Helper()
-			_, err := store.Plans().Create(ctx, &storage.Plan{
+		plan := func(identifier, environment, deployment, target string, files schema.SchemaFiles) *storage.Plan {
+			return &storage.Plan{
 				PlanIdentifier: identifier,
 				Database:       "orders",
 				DatabaseType:   storage.DatabaseTypePostgres,
@@ -74,7 +74,11 @@ func TestPlans(t *testing.T, h Harness) {
 				Environment:    environment,
 				SchemaFiles:    files,
 				CreatedAt:      time.Now().UTC().Truncate(time.Second),
-			})
+			}
+		}
+		create := func(identifier, environment, deployment, target string, files schema.SchemaFiles) {
+			t.Helper()
+			_, err := store.Plans().Create(ctx, plan(identifier, environment, deployment, target, files))
 			require.NoError(t, err)
 		}
 		files := func(namespaces ...string) schema.SchemaFiles {
@@ -84,23 +88,92 @@ func TestPlans(t *testing.T, h Harness) {
 			}
 			return out
 		}
+		route := storage.PlanRoute{Database: "ORDERS", DatabaseType: "Postgres", Environment: "Staging", Deployment: "primary", Target: "target-a"}
+		list := func(route storage.PlanRoute, candidates ...string) []string {
+			t.Helper()
+			got, err := store.Plans().ListAddressedNamespaces(ctx, route, candidates)
+			require.NoError(t, err)
+			return got
+		}
+
 		create("plan_a", "staging", "primary", "target-a", files("ns85", `quoted"ns`, "keep"))
+		// A second plan addressing a namespace already recorded leaves it as it is.
 		create("plan_b", "staging", "primary", "target-a", files("keep", "ns86"))
 		create("plan_other_target", "staging", "primary", "target-b", files("only_on_b"))
+		create("plan_other_deployment", "staging", "secondary", "target-a", files("only_on_secondary"))
 		create("plan_other_environment", "production", "primary", "target-a", files("only_in_production"))
 		create("plan_no_files", "staging", "primary", "target-a", schema.SchemaFiles{})
 
-		got, err := store.Plans().ListAddressedNamespaces(ctx, storage.PlanRoute{
-			Database: "ORDERS", DatabaseType: "Postgres", Environment: "Staging", Deployment: "primary", Target: "target-a",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, []string{"keep", "ns85", "ns86", `quoted"ns`}, got, "each namespace once, from this route's plans alone")
+		assert.Equal(t, []string{"keep", "ns85", "ns86", `quoted"ns`},
+			list(route, "ns86", "keep", "ns85", `quoted"ns`, "never_planned"),
+			"each candidate a plan of this route addressed, once, sorted")
+		assert.Equal(t, []string{"ns85"}, list(route, "ns85", "never_planned"), "only the candidates asked about are read")
+		assert.Empty(t, list(route), "no candidates read nothing")
+		assert.Empty(t, list(route, "NS85"), "namespace names compare exactly")
+		assert.Empty(t, list(route, "only_on_b", "only_on_secondary", "only_in_production"), "other routes' plans do not count")
 
-		none, err := store.Plans().ListAddressedNamespaces(ctx, storage.PlanRoute{
-			Database: "orders", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", Deployment: "primary", Target: "target-c",
-		})
-		require.NoError(t, err)
-		assert.Empty(t, none)
+		other := route
+		other.Target = "target-b"
+		assert.Equal(t, []string{"only_on_b"}, list(other, "only_on_b", "ns85"))
+		other = route
+		other.Target = "target-c"
+		assert.Empty(t, list(other, "ns85"))
+
+		// Storing the same plan identifier again fails and records nothing of
+		// the rejected plan.
+		_, err := store.Plans().Create(ctx, plan("plan_a", "staging", "primary", "target-a", files("ghost")))
+		require.ErrorIs(t, err, storage.ErrPlanIDExists)
+		assert.Empty(t, list(route, "ghost"), "a plan that was not stored records no namespaces")
+
+		// Restamping a stored plan to another member records its namespaces for
+		// that member too.
+		require.NoError(t, store.Plans().UpdateRoute(ctx, "plan_b", "primary", "target-c", ""))
+		other = route
+		other.Target = "target-c"
+		assert.Equal(t, []string{"keep", "ns86"}, list(other, "keep", "ns86", "ns85"))
+		require.NoError(t, store.Plans().UpdateRoute(ctx, "plan_b", "primary", "target-c", ""), "restamping again is idempotent")
+	})
+
+	t.Run("ListAddressedNamespaces_SkipsValuesTooWideForTheRecord", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		wide := strings.Repeat("x", 129)
+		create := func(identifier, deployment, target string, namespaces ...string) {
+			t.Helper()
+			files := schema.SchemaFiles{}
+			for _, namespace := range namespaces {
+				files[namespace] = &schema.Namespace{Files: map[string]string{"t.sql": "CREATE TABLE t (id bigint)"}}
+			}
+			_, err := store.Plans().Create(ctx, &storage.Plan{
+				PlanIdentifier: identifier, Database: "orders", DatabaseType: storage.DatabaseTypePostgres,
+				Deployment: deployment, Target: target, Repository: "acme/orders", PullRequest: 1, Environment: "staging",
+				SchemaFiles: files, CreatedAt: time.Now().UTC().Truncate(time.Second),
+			})
+			require.NoError(t, err, "a value too wide for the record never fails the plan")
+			stored, err := store.Plans().Get(ctx, identifier)
+			require.NoError(t, err)
+			require.NotNil(t, stored, "the plan is stored")
+		}
+		route := storage.PlanRoute{Database: "orders", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", Deployment: "primary", Target: "target-a"}
+		list := func(route storage.PlanRoute, candidates ...string) []string {
+			t.Helper()
+			got, err := store.Plans().ListAddressedNamespaces(ctx, route, candidates)
+			require.NoError(t, err)
+			return got
+		}
+
+		create("plan_wide_deployment", wide, "target-a", "ns1")
+		create("plan_wide_target", "primary", wide, "ns2")
+		create("plan_wide_namespace", "primary", "target-a", wide, "ns3")
+
+		wideRoute := route
+		wideRoute.Deployment = wide
+		assert.Empty(t, list(wideRoute, "ns1"), "a plan whose deployment is too wide records nothing")
+		wideRoute = route
+		wideRoute.Target = wide
+		assert.Empty(t, list(wideRoute, "ns2"), "a plan whose target is too wide records nothing")
+		assert.Equal(t, []string{"ns3"}, list(route, wide, "ns3", "ns1", "ns2"),
+			"only the namespace too wide is skipped; the plan's other namespaces are recorded")
 	})
 
 	t.Run("Create_And_Get", func(t *testing.T) {
