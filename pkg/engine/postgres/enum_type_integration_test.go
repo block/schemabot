@@ -457,6 +457,59 @@ func TestEnginePlanTableNamingANewLabelWithAKeyToTheTypeIsBlocked(t *testing.T) 
 	assert.Contains(t, planned[1], "CREATE TABLE public.notes")
 }
 
+// One plan creates the enum kind and adds 'paid' to order_status. A new
+// orders table has a kind column and a foreign key to a live column of
+// order_status, and names no new label. It is planned with kind against the
+// live order_status, which its key binds to, so it plans as one create with
+// kind's, as it would in a plan that adds no label.
+func TestEnginePlanTableUsingANewTypeKeepsItsKeyToAnAlteredType(t *testing.T) {
+	plan, err := planEnumFilesAgainst(t, "plan_enum_new_type_key_to_altered_test", `
+		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE TABLE public.statuses (status public.order_status PRIMARY KEY)`, map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
+		"kind.sql":         `CREATE TYPE kind AS ENUM ('retail', 'wholesale');`,
+		"statuses.sql": `CREATE TABLE statuses (
+    status order_status PRIMARY KEY
+);`,
+		"orders.sql": `CREATE TABLE orders (
+    id bigint PRIMARY KEY,
+    kind kind NOT NULL,
+    status order_status NOT NULL REFERENCES statuses (status)
+);`,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, blockedReasons(t, plan))
+	planned := plannedStatements(plan)
+	require.Len(t, planned, 2, "%v", planned)
+	assert.Equal(t, "ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'", planned[0])
+	assert.Contains(t, planned[1], "CREATE TYPE public.kind AS ENUM ('retail', 'wholesale')")
+	assert.Contains(t, planned[1], "CREATE TABLE public.orders")
+}
+
+// A table whose CHECK calls a function declared on the live enum type, and
+// whose default names a label the same plan adds, is blocked with its file:
+// the planner stands a different type in for order_status while planning
+// against the added label, and the function does not take it. The entry
+// names the enum and the step that fixes it, and the label still plans.
+func TestEnginePlanTableNamingANewLabelWithAFunctionOnTheTypeIsBlocked(t *testing.T) {
+	plan, err := planEnumFilesAgainst(t, "plan_enum_label_function_on_type_test", `
+		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE FUNCTION public.is_open(s public.order_status) RETURNS boolean
+			LANGUAGE sql IMMUTABLE AS $$ SELECT s = 'new' $$`, map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
+		"refunds.sql": `CREATE TABLE refunds (
+    id bigint PRIMARY KEY,
+    status order_status NOT NULL DEFAULT 'paid',
+    CONSTRAINT refunds_open_check CHECK (public.is_open(status) OR id > 0)
+);`,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"refunds": "public/refunds.sql: `refunds` uses a label this change adds to the enum `order_status`, and SchemaBot can't plan the table against that type as this change leaves it. Apply `order_status` first, then this table.",
+	}, blockedReasons(t, plan))
+	assert.Equal(t, []string{"ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'"}, plannedStatements(plan))
+}
+
 // A table with row-level security is planned against the live type, so a
 // change to it that names a label the same plan adds is blocked, naming its
 // file, the enum, and the step that fixes it. That holds whether the live

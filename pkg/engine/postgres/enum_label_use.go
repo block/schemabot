@@ -81,18 +81,13 @@ func enumTypesWithUsedLabels(ctx context.Context, pool *pgxpool.Pool, namespace 
 			"namespace", namespace, "table", definition.Table(), "error", err)
 		return nil
 	}
-	var used []string
-	for i, candidate := range alteredEnumTypes {
-		others := make([]statement.DesiredEnumType, 0, len(alteredEnumTypes)-1)
-		others = append(others, alteredEnumTypes[:i]...)
-		others = append(others, alteredEnumTypes[i+1:]...)
-		if _, _, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, newEnumTypes, others, nil); err != nil {
-			slog.Debug("PostgreSQL table needs a label this plan adds to an enum type",
-				"namespace", namespace, "table", definition.Table(), "enum_type", candidate.Name(), "error", err)
-			used = append(used, candidate.Name())
-		}
-	}
-	return used
+	return enumTypesNeeded(alteredEnumTypes, func(altered []statement.DesiredEnumType) error {
+		_, _, err := planPostgresDefinition(ctx, pool, namespace, definition, reach, newEnumTypes, altered, nil)
+		return err
+	}, func(name string, err error) {
+		slog.Debug("PostgreSQL table needs a label this plan adds to an enum type",
+			"namespace", namespace, "table", definition.Table(), "enum_type", name, "error", err)
+	})
 }
 
 // refuseRowSecurityLabelUse returns the refusal for a file with row-level
@@ -128,6 +123,10 @@ const sqlstateDatatypeMismatch = "42804"
 // planner stands a different type in for the live one, which, for one, a
 // foreign key to a live column of the type cannot reference. A label the
 // file misspells fails both plans the same way and keeps its own error.
+//
+// The cause is read from the two plans' SQLSTATEs. pg-sprite knows when a
+// listed type cannot bind a key or a function; a typed error from
+// diffplan.Plan saying so would retire this inference.
 func refuseAddedLabelUse(namespace, filename string, desired statement.DesiredSchema, alteredEnumTypes []statement.DesiredEnumType, liveErr, labelErr error) error {
 	if sqlstate(liveErr) != sqlstateInvalidTextRepresentation || sqlstate(labelErr) == sqlstateInvalidTextRepresentation {
 		return nil
