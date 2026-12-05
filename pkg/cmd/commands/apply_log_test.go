@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -489,6 +490,8 @@ func runLogProgress(t *testing.T, frames ...*apitypes.ProgressResponse) string {
 // them waited out its lock budget. Each table says it is retrying from the
 // first poll, and the apply's reason prints once, as an apply line, since the
 // apply carries one error for the whole attempt rather than one per table.
+// The server records that error first behind the failed table's name and then
+// bare, and the two still print as one reason.
 // The next attempt then completes.
 func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
 	const reason = "another session held a conflicting lock on public.orders"
@@ -498,11 +501,13 @@ func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
 	completed := func(name string) *apitypes.TableProgressResponse {
 		return &apitypes.TableProgressResponse{TableName: name, Keyspace: "public", TaskID: "task-" + name, Status: state.Task.Completed}
 	}
-	waiting := &apitypes.ProgressResponse{
-		ApplyID: "apply-retry", State: state.Apply.FailedRetryable, ErrorMessage: reason,
-		Tables: []*apitypes.TableProgressResponse{retrying("orders"), retrying("users")},
+	waiting := func(errorMessage string) *apitypes.ProgressResponse {
+		return &apitypes.ProgressResponse{
+			ApplyID: "apply-retry", State: state.Apply.FailedRetryable, ErrorMessage: errorMessage,
+			Tables: []*apitypes.TableProgressResponse{retrying("orders"), retrying("users")},
+		}
 	}
-	output := runLogProgress(t, waiting, waiting, &apitypes.ProgressResponse{
+	output := runLogProgress(t, waiting(presentation.TableFailedReason("orders", reason)), waiting(reason), &apitypes.ProgressResponse{
 		ApplyID: "apply-retry", State: state.Apply.Completed,
 		Tables: []*apitypes.TableProgressResponse{completed("orders"), completed("users")},
 	})
@@ -511,6 +516,7 @@ func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
 	assert.Contains(t, output, "Table retrying table=users")
 	assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
 	assert.Contains(t, output, `Retrying reason="`+reason+`"`)
+	assert.NotContains(t, output, "failed:", "the reason is the table's own error, without the failed table's name in front")
 	assert.NotRegexp(t, `Table retrying[^\n]*reason=`, output, "no table is given the apply's reason")
 	assert.Contains(t, output, "Table complete table=users")
 }

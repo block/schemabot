@@ -1348,7 +1348,8 @@ func withDuration(kvs []string, d time.Duration, known bool) []string {
 
 // tableKVs returns the common identity and provenance fields for a table log line.
 // retryReason is why a retrying apply failed its last attempt, made safe for
-// a terminal, or "" when neither the apply nor any of its tables waits to
+// a terminal and without the failed table's name in front, since the server
+// records the same attempt's error with and without it, or "" when neither the apply nor any of its tables waits to
 // retry, or the server gave no reason.
 func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProgressResponse) string {
 	retrying := state.IsState(result.State, state.Apply.FailedRetryable)
@@ -1358,7 +1359,11 @@ func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProg
 	if !retrying {
 		return ""
 	}
-	return ui.TerminalSafeLine(result.ErrorMessage)
+	names := make([]string, len(tables))
+	for i, tbl := range tables {
+		names[i] = tbl.TableName
+	}
+	return ui.TerminalSafeLine(presentation.TableTaskError(result.ErrorMessage, names...))
 }
 
 func tableKVs(msg string, tbl *apitypes.TableProgressResponse, ts *tableLogState) []string {

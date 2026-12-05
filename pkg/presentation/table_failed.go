@@ -1,6 +1,9 @@
 package presentation
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // TableFailedReason is an apply's failure reason when one of its tables
 // failed: the table's own error prefixed with the table's name. The data
@@ -8,4 +11,18 @@ import "fmt"
 // error against it to render the reason once.
 func TableFailedReason(tableName, taskError string) string {
 	return fmt.Sprintf("table %s failed: %s", tableName, taskError)
+}
+
+// TableTaskError is the table's own error inside an apply's failure reason:
+// reason without its TableFailedReason prefix when the prefix names one of
+// tableNames, and reason unchanged otherwise. A retrying apply records the
+// same attempt's error both ways as it moves between states, so a watcher
+// that compares reasons reads this form to see the error once.
+func TableTaskError(reason string, tableNames ...string) string {
+	for _, name := range tableNames {
+		if taskError, ok := strings.CutPrefix(reason, TableFailedReason(name, "")); ok {
+			return taskError
+		}
+	}
+	return reason
 }

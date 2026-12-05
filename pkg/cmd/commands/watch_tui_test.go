@@ -1315,13 +1315,14 @@ func TestWatchModel_RetryingApplyShowsTheReason(t *testing.T) {
 
 	running := watchView(t, &apitypes.ProgressResponse{
 		State: state.Apply.Running, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
-		ErrorMessage: reason,
+		ErrorMessage: presentation.TableFailedReason("orders", reason),
 		Tables: []*apitypes.TableProgressResponse{{
 			Deployment: "data-plane", Keyspace: "public", TableName: "orders", ChangeType: "alter",
 			DDL: "ALTER TABLE public.orders ADD COLUMN note text", Status: state.Task.FailedRetryable,
 		}},
 	})
 	assert.Contains(t, running, "Retrying: another session held a conflicting lock on public.orders", "a table waiting to retry names why while the apply runs:\n%s", running)
+	assert.NotContains(t, running, "table orders failed", "the reason reads the same whether or not the server put the table's name in front")
 }
 
 // The retry reason is the apply's own error. A refused stop, or a poll that
