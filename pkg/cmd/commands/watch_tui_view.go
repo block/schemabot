@@ -280,8 +280,25 @@ func (m WatchModel) progressSections() (string, string) {
 			f.WriteString("SchemaBot is recovering after restart.\n")
 			f.WriteString("Cutover will be available once recovery completes. (ESC to detach)\n")
 		}
+	case state.IsState(m.state, state.Apply.FailedRetryable):
+		// The attempt that just failed says why, and SchemaBot retries it on
+		// its own, so the reason reads as a warning rather than a failure.
+		// No stop or cancel acts until the retry starts, so the footer offers
+		// only detach.
+		f.WriteString("\n\n")
+		if line := m.retryingLine(); line != "" && shardFailureCallout == "" {
+			f.WriteString(line + "\n\n")
+		}
+		dimStyle := lipgloss.NewStyle().Faint(true)
+		f.WriteString(dimStyle.Render("ESC to detach"))
+		f.WriteString("\n")
 	case state.IsRunningApplyState(m.state):
 		f.WriteString("\n\n")
+		// A table waiting to retry while others run carries the same reason
+		// on the apply.
+		if line := m.retryingLine(); line != "" && shardFailureCallout == "" && tableRetrying(m.tables) {
+			f.WriteString(line + "\n\n")
+		}
 		f.WriteString(m.formatFooter())
 		f.WriteString("\n")
 		if m.sharded && templates.ShardFailedWhileRunning(m.state, m.operations, m.tables, m.released) {
@@ -315,6 +332,54 @@ func cancelledNextStep(engine string) string {
 		return "The deploy request has been cancelled. Start a new apply to make the change."
 	}
 	return "Start a new apply to make the change."
+}
+
+// retryingLine is why the apply is retrying, from the attempt that failed,
+// as the progress command prints it, or "" when the server gave no reason or
+// the last poll failed, since the fetch error then explains the screen. It
+// reads the apply's own error, never a poll or control request error, as
+// presentation.RetryReason shows it, the way the log-line watcher and the
+// progress command do.
+func (m WatchModel) retryingLine() string {
+	if m.consecutiveErrors > 0 || m.followFailed {
+		return ""
+	}
+	reason := presentation.RetryReason(m.applyError, tableNames(m.tables), retryingTables(m.tables))
+	if reason == "" {
+		return ""
+	}
+	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
+	return warn.Render(m.wrapToWindow("Retrying: " + reason))
+}
+
+// tableNames lists the tables' names.
+func tableNames(tables []templates.TableProgress) []string {
+	names := make([]string, len(tables))
+	for i, table := range tables {
+		names[i] = table.TableName
+	}
+	return names
+}
+
+// retryingTables counts the tables waiting for SchemaBot to retry them.
+func retryingTables(tables []templates.TableProgress) int {
+	retrying := 0
+	for _, table := range tables {
+		if state.IsState(table.Status, state.Task.FailedRetryable) {
+			retrying++
+		}
+	}
+	return retrying
+}
+
+// tableRetrying reports whether a table waits for SchemaBot to retry it.
+func tableRetrying(tables []templates.TableProgress) bool {
+	for _, table := range tables {
+		if state.IsState(table.Status, state.Task.FailedRetryable) {
+			return true
+		}
+	}
+	return false
 }
 
 // fetchErrorLine formats the fetch error with consecutive failure count.

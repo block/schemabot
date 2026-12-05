@@ -153,23 +153,18 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 		})
 	}
 
-	var remaining []engine.TableChange
+	combined := make([]engine.TableChange, 0, len(sets))
+	// used are the enum types a set's change creates, so each is created
+	// once. A refused set's types stay creates of their own: its tables are
+	// blocked, and the types are what the refusal says to apply first.
 	used := map[string]bool{}
 	for _, set := range sets {
-		maps.Copy(used, set.types)
-	}
-	for _, change := range enumChanges {
-		if change.Operation == ddl.StatementCreateType && used[change.Table] {
-			continue
-		}
-		remaining = append(remaining, change)
-	}
-	combined := make([]engine.TableChange, 0, len(sets))
-	for _, set := range sets {
 		if len(set.types) == 0 && len(set.members) == 1 {
-			// The tables this one shares a foreign key with were refused,
-			// so it is a create of its own; the plan is refused with them.
-			slog.Debug("PostgreSQL plan keeps a new table as its own create: the new tables it shares a foreign key with were refused",
+			// The new tables whose foreign keys reference this one were
+			// refused, so it is a create of its own, and they are blocked.
+			// A table it references was never refused here: its referrers
+			// are blocked before the sets are joined.
+			slog.Debug("PostgreSQL plan keeps a new table as its own create: the new tables that reference it were refused",
 				"namespace", namespace, "table", set.members[0].table)
 			combined = append(combined, set.members[0].change)
 			continue
@@ -184,7 +179,15 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 			refusals = append(refusals, refusal)
 			continue
 		}
+		maps.Copy(used, set.types)
 		combined = append(combined, change)
+	}
+	var remaining []engine.TableChange
+	for _, change := range enumChanges {
+		if change.Operation == ddl.StatementCreateType && used[change.Table] {
+			continue
+		}
+		remaining = append(remaining, change)
 	}
 	return remaining, combined, refusals, nil
 }
@@ -218,8 +221,16 @@ func newObjectSetChange(namespace string, parser ddl.StatementParser, enumChange
 		}
 	}
 	order, refusal, err := newObjectSetRunOrder(namespace, parser, typeStatements, creates, alterStatements)
-	if err != nil || refusal != nil {
-		return engine.TableChange{}, refusal, err
+	if err != nil {
+		return engine.TableChange{}, nil, err
+	}
+	if refusal != nil {
+		// An existing table's change runs only inside the set, so it is
+		// held back with the set and blocked beside the new tables.
+		for _, member := range alters {
+			refusal.alters = append(refusal.alters, member.table)
+		}
+		return engine.TableChange{}, refusal, nil
 	}
 	slices.SortStableFunc(creates, func(a, b newObjectSetMember) int {
 		return slices.Index(order, a.table) - slices.Index(order, b.table)
@@ -351,33 +362,45 @@ func newObjectSetRunOrder(namespace string, parser ddl.StatementParser, typeStat
 // together.
 type newObjectSetRefusal struct {
 	tables []string
+	// alters are the existing tables whose changes run only in the set,
+	// so they are blocked with it.
+	alters []string
 	// withTypes is true when the set creates enum types with its tables.
 	withTypes bool
 	err       error
 }
 
 func (e *newObjectSetRefusal) Error() string {
-	names := make([]string, len(e.tables))
-	for i, name := range e.tables {
-		names[i] = "`" + name + "`"
+	message := e.createMessage()
+	switch len(e.alters) {
+	case 0:
+		return message
+	case 1:
+		return fmt.Sprintf("%s %s adds columns of an enum type the same change creates, so it waits with those tables.", message, backtickList(e.alters))
+	default:
+		return fmt.Sprintf("%s %s add columns of an enum type the same change creates, so they wait with those tables.", message, backtickList(e.alters))
 	}
-	list := strings.Join(names, ", ")
-	if len(names) > 1 {
-		list = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
-	}
+}
+
+// createMessage names the new tables pg-sprite would not create together,
+// and the step that fixes them.
+func (e *newObjectSetRefusal) createMessage() string {
+	list := backtickList(e.tables)
 	if errors.Is(e.err, executor.ErrDuplicateCreateName) {
 		return fmt.Sprintf("%s can't be created in one change: %v. Rename the object in one of the files.", list, e.err)
 	}
 	if e.withTypes {
 		return fmt.Sprintf("%s can't be created in one change with the enum types they use: %v. Apply the types first, then these tables.", list, e.err)
 	}
-	if len(names) == 1 {
+	if len(e.tables) == 1 {
 		return fmt.Sprintf("%s can't be created in one change with the new tables it shares foreign keys with: %v. Apply the tables it references first, then this table.", list, e.err)
 	}
 	return fmt.Sprintf("%s can't be created in one change with the new tables they share foreign keys with: %v. Apply the tables they reference first, then these tables.", list, e.err)
 }
 
 func (e *newObjectSetRefusal) Unwrap() error { return e.err }
+
+func (e *newObjectSetRefusal) refusedTables() []string { return slices.Concat(e.tables, e.alters) }
 
 // blockedTypeCreates returns the types a member uses whose create the plan
 // does not run as is: blocked, or not planned as a create at all.

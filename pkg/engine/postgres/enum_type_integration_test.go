@@ -643,11 +643,12 @@ func TestEngineApplyEnumTypeCreateRefusedWhenTheNameIsTaken(t *testing.T) {
 // A change creates an enum type. An existing table adds a column of it and
 // indexes that column, another adds a NOT NULL column of it with no default,
 // and a new table that uses it also declares row security. None of them can
-// join the type's create in one transaction, so each is refused, one line per
-// table, naming the type and saying to apply it first. A table that does not
-// use the type plans as usual and does not appear.
-func TestEnginePlanRefusesTablesThatUseATypeTheSameChangeCreates(t *testing.T) {
-	_, err := planEnumFilesAgainst(t, "plan_enum_new_type_tables_test", `
+// join the type's create in one transaction, so each is blocked under Cannot
+// apply with its file, naming the type and saying to apply it first. The
+// type's create still plans, so the plan shows the step that unblocks them,
+// and a new table that does not use the type plans its create.
+func TestEnginePlanBlocksTablesThatUseATypeTheSameChangeCreates(t *testing.T) {
+	plan, err := planEnumFilesAgainst(t, "plan_enum_new_type_tables_test", `
 		CREATE TABLE public.customers (id bigint PRIMARY KEY);
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY)`, map[string]string{
 		"accounts.sql": `CREATE TABLE accounts (
@@ -665,12 +666,19 @@ CREATE INDEX customers_last_status_idx ON customers (last_status);`,
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 CREATE POLICY orders_read ON orders FOR SELECT USING (true);`,
 	})
-	require.Error(t, err)
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, "`customers` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.\n"+
-		"`orders` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.\n"+
-		"`accounts` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table.", err.Error())
+	require.NoError(t, err)
+	refusal := func(table string) string {
+		return "public/" + table + ".sql: `" + table + "` uses the enum `order_status`, which this change also creates. Apply `order_status` first, then this table."
+	}
+	assert.Equal(t, map[string]string{
+		"accounts":  refusal("accounts"),
+		"customers": refusal("customers"),
+		"orders":    refusal("orders"),
+	}, blockedReasons(t, plan))
+	assert.Equal(t, []string{
+		"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
+		"CREATE TABLE public.notes (id bigint PRIMARY KEY, body text)",
+	}, plannedStatements(plan), "neither existing table is dropped")
 }
 
 // A change creates an enum type, a new table that uses it, and a column of it

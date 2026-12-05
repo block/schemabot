@@ -68,6 +68,11 @@ type WatchModel struct {
 	// poll the watch is still retrying or a refused control request leaves it
 	// set while the watch carries on, so it does not decide the exit status.
 	errorMsg string
+	// applyError is the apply's own error from the latest poll that
+	// succeeded, which says why a retrying apply failed its last attempt.
+	// Unlike errorMsg, a failed poll or a refused control request never sets
+	// it.
+	applyError string
 	// followFailed is whether the watch ended because it could not follow the
 	// apply: the server answered with a permanent error, or polls kept failing
 	// until the watch gave up.
@@ -264,6 +269,12 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.stoppedByFreeze = msg.stoppedBy
 		m.leftConstraints = msg.left
 		m.errorMsg = msg.errorMsg
+		// The server records one attempt's error with and without the
+		// failed table's name in front, so the shown reason changes only
+		// when the error does, never between the two forms.
+		if presentation.TableTaskError(msg.errorMsg, tableNames(msg.tables)...) != presentation.TableTaskError(m.applyError, tableNames(msg.tables)...) {
+			m.applyError = msg.errorMsg
+		}
 		m.buildWork = msg.buildWork
 		m.stepsTotal = msg.stepsTotal
 		if m.cancelConfirming && (!m.stopKeyAvailable() || m.stopCommand() != presentation.StopCommandCancel) {

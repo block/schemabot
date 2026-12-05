@@ -166,6 +166,21 @@ A PostgreSQL pull that every retry would meet the same way answers `400` with
 }
 ```
 
+`schemabot pull` with `--json` or `-o json` writes such a refusal to stdout as
+one JSON error carrying the code, and exits non-zero:
+
+```console
+$ schemabot pull -d shop -e staging --namespace nosuch --json
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "pull schema for database shop environment staging: pull schema failed: schema \"nosuch\" does not exist. Pull one of billing, public, or pull without a namespace to get every schema"
+  }
+}
+$ echo $?
+1
+```
+
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
 failing, the server logs name the cause. A `501` means the database's engine

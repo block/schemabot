@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1292,4 +1293,85 @@ func TestWatchModel_ShardedApplyRetryingShardOffersNoRetry(t *testing.T) {
 	retrying := &apitypes.ProgressOperationResponse{State: state.ApplyOperation.FailedRetryable, ErrorMessage: "lost connection"}
 	view := watchView(t, shardedFailureProgress(state.Apply.Running, retrying))
 	assert.NotContains(t, view, presentation.RetryOnceSettledNote)
+}
+
+// A PostgreSQL step waited out its lock budget and SchemaBot will retry it.
+// Between attempts the watch shows why the last attempt failed under the
+// tables, as `progress --no-watch` does, and offers only detach, since no stop
+// or cancel acts until the retry starts.
+func TestWatchModel_RetryingApplyShowsTheReason(t *testing.T) {
+	const reason = "another session held a conflicting lock on public.orders for the whole wait; the step ran no DDL and runs again once that session finishes"
+	view := watchView(t, &apitypes.ProgressResponse{
+		State: state.Apply.FailedRetryable, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
+		ErrorMessage: reason,
+		Tables: []*apitypes.TableProgressResponse{{
+			Deployment: "data-plane", Keyspace: "public", TableName: "orders", ChangeType: "alter",
+			DDL: "ALTER TABLE public.orders ADD COLUMN note text", Status: state.Task.FailedRetryable,
+		}},
+	})
+	assert.Contains(t, view, "Retrying: another session held a conflicting lock on public.orders", view)
+	assert.Contains(t, view, "ESC to detach", view)
+	assert.NotContains(t, view, "c cancel", "no cancel acts while the apply waits to retry")
+
+	running := watchView(t, &apitypes.ProgressResponse{
+		State: state.Apply.Running, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
+		ErrorMessage: presentation.TableFailedReason("orders", reason),
+		Tables: []*apitypes.TableProgressResponse{{
+			Deployment: "data-plane", Keyspace: "public", TableName: "orders", ChangeType: "alter",
+			DDL: "ALTER TABLE public.orders ADD COLUMN note text", Status: state.Task.FailedRetryable,
+		}},
+	})
+	assert.Contains(t, running, "Retrying: another session held a conflicting lock on public.orders", "a table waiting to retry names why while the apply runs:\n%s", running)
+	assert.NotContains(t, running, "table orders failed", "the reason reads the same whether or not the server put the table's name in front")
+}
+
+// The server records one attempt's error behind the failed table's name and
+// then bare. With two tables retrying, the watcher keeps the name, since only
+// it says which table failed, and holds that line while the error is the
+// same, rather than flipping between the two forms. A failed table with no
+// error of its own shows no Retrying line at all.
+func TestWatchModel_RetryReasonWithSeveralTablesRetrying(t *testing.T) {
+	const taskError = "lock timeout"
+	progress := func(errorMessage string) *apitypes.ProgressResponse {
+		table := func(name string) *apitypes.TableProgressResponse {
+			return &apitypes.TableProgressResponse{
+				Deployment: "data-plane", Keyspace: "public", TableName: name, ChangeType: "alter",
+				DDL: "ALTER TABLE public." + name + " ADD COLUMN note text", Status: state.Task.FailedRetryable,
+			}
+		}
+		return &apitypes.ProgressResponse{
+			State: state.Apply.FailedRetryable, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
+			ErrorMessage: errorMessage, Tables: []*apitypes.TableProgressResponse{table("orders"), table("users")},
+		}
+	}
+	m := NewWatchModel("http://localhost:8080", "shop", "staging", false)
+	m.initialized = true
+	updated, _ := m.Update(parseProgressResult(progress(presentation.TableFailedReason("orders", taskError))))
+	assert.Contains(t, updated.(WatchModel).View(), "Retrying: table orders failed: lock timeout")
+	updated, _ = updated.(WatchModel).Update(parseProgressResult(progress(taskError)))
+	assert.Contains(t, updated.(WatchModel).View(), "Retrying: table orders failed: lock timeout", "the same error keeps its line")
+
+	empty := watchView(t, progress(presentation.TableFailedReason("orders", "")))
+	assert.NotContains(t, empty, "Retrying:", "no reason, no line:\n%s", empty)
+}
+
+// The retry reason is the apply's own error. A refused stop, or a poll that
+// failed, while a table waits to retry is never shown as why the attempt
+// failed.
+func TestWatchModel_RetryReasonIsOnlyTheAppliesError(t *testing.T) {
+	progress := &apitypes.ProgressResponse{
+		State: state.Apply.Running, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
+		Tables: []*apitypes.TableProgressResponse{{
+			Deployment: "data-plane", Keyspace: "public", TableName: "orders", ChangeType: "alter",
+			DDL: "ALTER TABLE public.orders ADD COLUMN note text", Status: state.Task.FailedRetryable,
+		}},
+	}
+	m := NewWatchModel("http://localhost:8080", "shop", "staging", false)
+	m.initialized = true
+	updated, _ := m.Update(parseProgressResult(progress))
+	updated, _ = updated.(WatchModel).Update(stopResultMsg{err: errors.New("stop refused: the apply is waiting to retry")})
+	assert.NotContains(t, updated.(WatchModel).View(), "Retrying: stop refused", "a refused control request is not a retry reason")
+
+	updated, _ = updated.(WatchModel).Update(progressMsg{failed: true, errorMsg: "apply not found"})
+	assert.NotContains(t, updated.(WatchModel).View(), "Retrying: apply not found", "a permanent poll failure is not a retry reason")
 }
