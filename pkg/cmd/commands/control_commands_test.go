@@ -482,7 +482,7 @@ func TestCancelCmdReportsASchemaChangeThatEndedFirst(t *testing.T) {
 // cancel or leaving the operator waiting for one. The command exits non-zero,
 // so a script never takes the running schema change for a cancelled one.
 func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
-	const reason = "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
+	const reason = "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"
 	server, requests := serveControlTestStub(t, controlTestStub{
 		applyState:  state.Apply.Running,
 		controlPath: "/api/cancel",
@@ -515,7 +515,7 @@ func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
 // also keeps the question, since the declined cancel stays pending and ends
 // the schema change before that step starts.
 func TestCancelCmdRefusesBeforeAskingWhenTheRunningStepCannotBeCancelled(t *testing.T) {
-	const reason = "A running constraint validation cannot be cancelled: it ends on its own within 1d, and leaves the constraint NOT VALID if the scan does not finish"
+	const reason = "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint NOT VALID if the scan runs out of time"
 	declining := map[string]string{apitypes.CancelDeclineMetadataKey: reason}
 
 	t.Run("refused before the prompt", func(t *testing.T) {

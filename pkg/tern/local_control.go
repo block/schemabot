@@ -886,6 +886,10 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 		engineTableProgress = c.snapshotEngineProgress(ctx, eng, stopCreds)
 	}
 
+	// The log counts tables, as the PR comment and the CLI do, read before the
+	// tasks move: a table can carry several tasks, such as the steps of a
+	// staged change or one task per shard.
+	stoppedTables, skippedTables := storage.ControlTableCounts(tasks)
 	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, terminalState)
 	if err != nil {
 		// Fail the stop rather than settling the apply on top of task rows that
@@ -896,10 +900,10 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	}
 
 	if applyID > 0 && stoppedCount > 0 {
-		eventMsg := fmt.Sprintf("Stop requested: %d tasks stopped, %d skipped", stoppedCount, skippedCount)
+		eventMsg := fmt.Sprintf("Stop requested: %s stopped, %d skipped", pluralizeTables(int(stoppedTables)), skippedTables)
 		eventType := storage.LogEventStopRequested
 		if terminalState == state.Task.Cancelled {
-			eventMsg = fmt.Sprintf("Cancel requested: %d tasks cancelled, %d skipped (deploy request cancelled)", stoppedCount, skippedCount)
+			eventMsg = fmt.Sprintf("Cancel requested: %s cancelled, %d skipped (deploy request cancelled)", pluralizeTables(int(stoppedTables)), skippedTables)
 			eventType = storage.LogEventCancelRequested
 		}
 		switch opLease, operationScoped := operationLeaseOnlyDrive(ctx); {
@@ -1056,6 +1060,7 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 			"database", c.config.Database, "type", c.config.Type)
 	}
 
+	cancelledTables, skippedTables := storage.ControlTableCounts(tasks)
 	cancelledCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled)
 	if err != nil {
 		// Same reasoning as the stop: an apply recorded as cancelled over task
@@ -1069,7 +1074,7 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 		} else if err := c.markApplyCancelled(ctx, applyID); err != nil {
 			return nil, err
 		}
-		eventMsg := fmt.Sprintf("Cancel requested: %d tasks cancelled, %d skipped", cancelledCount, skippedCount)
+		eventMsg := fmt.Sprintf("Cancel requested: %s cancelled, %d skipped", pluralizeTables(int(cancelledTables)), skippedTables)
 		if caller != "" {
 			eventMsg += callerApplyLogSuffix(caller)
 		}
@@ -2606,9 +2611,10 @@ func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Eng
 // preserving engine progress. Returns the marked count, the skipped count, an
 // apply ID for logging, and an error joining every refused write.
 //
-// The counts are landed writes, not attempts: they become the operator-facing
-// "N tasks stopped" event and response, and they gate the apply-level write
-// that follows. A refused task write is returned as an error rather than
+// The counts are landed writes, not attempts: they become the control
+// response, and they gate the apply-level write that follows. The apply log
+// counts tables instead (storage.ControlTableCounts), as the operator reads
+// it. A refused task write is returned as an error rather than
 // counted, because the apply lease and the operation lease are separate — a
 // stop can hold the first while a peer has taken the second, and marking the
 // apply settled on top of task rows that never moved detaches the apply from

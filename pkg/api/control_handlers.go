@@ -2071,7 +2071,7 @@ func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.A
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	cancelledCount, skippedCount := stopRequestCounts(tasks)
+	cancelledCount, skippedCount := storage.ControlTableCounts(tasks)
 	if cancelledCount == 0 && skippedCount == 0 {
 		// The apply owns no task rows: it was queued before its first drive
 		// created them, or it is a VSchema-only apply that never has any. The
@@ -2218,7 +2218,7 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 	if err != nil {
 		return nil, "", fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	stoppedCount, skippedCount := stopRequestCounts(tasks)
+	stoppedCount, skippedCount := storage.ControlTableCounts(tasks)
 	if state.IsState(apply.State, state.Apply.Stopped) {
 		resp, responseStatus, resumed, err := s.stopQueuedStart(ctx, apply, caller, stoppedCount, skippedCount)
 		if err != nil || resumed == nil {
@@ -2328,38 +2328,6 @@ func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, cal
 	default:
 		return nil, "", nil, fmt.Errorf("record stop against the queued start of stopped apply %s: unknown outcome %q", apply.ApplyIdentifier, outcome)
 	}
-}
-
-// stopRequestCounts counts the tables a stop or cancel acts on and the tables
-// it leaves alone because they already finished. It counts tables, not tasks:
-// one table can carry several tasks, such as the steps of a staged change or
-// one task per shard, and the operator reads the count as tables. A table is
-// acted on while any of its tasks is still active. A task that names no table
-// covers several tables at once and counts as one.
-func stopRequestCounts(tasks []*storage.Task) (int64, int64) {
-	type tableKey struct {
-		namespace string
-		table     string
-		taskID    int64
-	}
-	active := make(map[tableKey]bool)
-	for _, task := range tasks {
-		key := tableKey{namespace: task.Namespace, table: task.TableName}
-		if task.TableName == "" {
-			key.taskID = task.ID
-		}
-		active[key] = active[key] || !state.IsTerminalTaskState(task.State)
-	}
-	var stoppedCount int64
-	var skippedCount int64
-	for _, isActive := range active {
-		if isActive {
-			stoppedCount++
-			continue
-		}
-		skippedCount++
-	}
-	return stoppedCount, skippedCount
 }
 
 // controlRequestOutcome is what recording a control request did.
