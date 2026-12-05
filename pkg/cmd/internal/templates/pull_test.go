@@ -276,6 +276,47 @@ func TestWritePullSchema_LintAuditRendersAsComments(t *testing.T) {
 	assert.NotContains(t, unaudited, "-- Lint")
 }
 
+// A lint pull leaves out a namespace that holds no tables and nothing else to
+// report, since its section would only say that zero tables have no violations.
+// A namespace that holds a table, or anything else a section reports, keeps its
+// section, and a pull that did not ask for lint lists the empty namespace as it
+// always has.
+func TestWritePullSchemaLintSkipsEmptyNamespaces(t *testing.T) {
+	response := func(emptyLint []*apitypes.LintViolationResponse, emptyNamespace *apitypes.PulledNamespace) *apitypes.PullSchemaResponse {
+		emptyNamespace.Lint = emptyLint
+		return &apitypes.PullSchemaResponse{
+			Database: "orders", Type: "mysql", Environment: "production", TableCount: 1,
+			Namespaces: map[string]*apitypes.PulledNamespace{
+				"empty": emptyNamespace,
+				"orders": {
+					Tables: map[string]string{"users": "CREATE TABLE `users` (\n  `id` bigint NOT NULL\n)"},
+					Lint:   []*apitypes.LintViolationResponse{},
+				},
+			},
+		}
+	}
+
+	linted := captureStdout(t, func() {
+		WritePullSchema(response([]*apitypes.LintViolationResponse{}, &apitypes.PulledNamespace{}))
+	})
+	assert.NotContains(t, linted, "`empty`", "an empty namespace has no section in a lint pull")
+	assert.Contains(t, linted, "-- Namespace `orders` — 1 table\n-- Lint: no violations\n")
+
+	skipped := captureStdout(t, func() {
+		WritePullSchema(response([]*apitypes.LintViolationResponse{}, &apitypes.PulledNamespace{
+			SkippedTables: []apitypes.SkippedTable{{Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"}},
+		}))
+	})
+	assert.Contains(t, skipped, "-- Namespace `empty` — 0 tables\n-- Lint: no violations\n",
+		"a namespace that reports a skipped table keeps its section")
+
+	unlinted := captureStdout(t, func() {
+		WritePullSchema(response(nil, &apitypes.PulledNamespace{}))
+	})
+	assert.Contains(t, unlinted, "-- Namespace `empty` — 0 tables\n",
+		"a pull that did not ask for lint still lists the empty namespace")
+}
+
 // A pull that asked for a detailed catalog surfaces the part of it the DDL
 // cannot carry — the engine's row-count and size estimates — as a comment
 // above each table's CREATE statement, so the output stays executable SQL.

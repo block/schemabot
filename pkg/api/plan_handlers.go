@@ -315,6 +315,16 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 			s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, pullUnavailableMessage(req.Database, req.Environment))
 			return
 		}
+		// A namespace the target does not have is the caller's to correct, and
+		// no retry changes the answer, so it is a 404 that names the namespaces
+		// to ask for rather than a failure the caller is told to retry.
+		if missing, ok := errors.AsType[*engine.MissingNamespaceError](err); ok {
+			s.logger.Warn("pull schema rejected for a namespace the target does not have",
+				"database", req.Database, "environment", req.Environment, "namespace", missing.Namespace,
+				"available_count", len(missing.Available), "error", err)
+			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, missingPullNamespaceMessage(req.Database, missing))
+			return
+		}
 		// A refusal, such as a target reached through a transaction-mode
 		// pooler, is the request's answer: every retry meets the same target,
 		// so it is the owner's to fix and is answered with its own text.
@@ -2048,6 +2058,32 @@ const (
 func pullFailureMessage(database, environment string) string {
 	return fmt.Sprintf("pull schema failed for database %q in environment %q: SchemaBot hit an internal error while reading the live schema. "+
 		"Retry in a moment. %s", database, environment, retryFailureTail)
+}
+
+// pullMissingNamespaceListed is how many of a target's namespaces the answer to
+// a pull of a missing namespace names before it counts the rest.
+const pullMissingNamespaceListed = 10
+
+// missingPullNamespaceMessage is the 404 body of a pull of a namespace the
+// target does not have. It names the namespaces the target does have, in name
+// order and bounded, so the caller picks one instead of guessing again. A target
+// that could not list its namespaces gets the refusal without the list.
+func missingPullNamespaceMessage(database string, missing *engine.MissingNamespaceError) string {
+	available := slices.Sorted(slices.Values(missing.Available))
+	if len(available) == 0 {
+		return fmt.Sprintf("Namespace `%s` doesn't exist in `%s`.", missing.Namespace, database)
+	}
+	listed := available
+	more := ""
+	if len(available) > pullMissingNamespaceListed {
+		listed = available[:pullMissingNamespaceListed]
+		more = fmt.Sprintf(", and %d more", len(available)-pullMissingNamespaceListed)
+	}
+	names := make([]string, len(listed))
+	for i, name := range listed {
+		names[i] = "`" + name + "`"
+	}
+	return fmt.Sprintf("Namespace `%s` doesn't exist in `%s`. Namespaces: %s%s.", missing.Namespace, database, strings.Join(names, ", "), more)
 }
 
 // callerAbandonedPull reports whether a failed pull ended because the caller

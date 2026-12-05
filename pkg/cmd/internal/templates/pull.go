@@ -50,6 +50,9 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 
 	for _, name := range sortedKeys(resp.Namespaces) {
 		ns := resp.Namespaces[name]
+		if isEmptyLintedNamespace(ns) {
+			continue
+		}
 		fmt.Println()
 		fmt.Println(annotation(fmt.Sprintf("-- Namespace %s — %d %s",
 			emphasis("`"+name+"`"), len(ns.Tables), ui.Pluralize("table", len(ns.Tables)))))
@@ -78,6 +81,20 @@ func WritePullSchema(resp *apitypes.PullSchemaResponse) {
 			fmt.Println(body)
 		}
 	}
+}
+
+// isEmptyLintedNamespace reports whether a namespace of a lint pull holds
+// nothing to read: no tables, and none of the other objects a namespace section
+// reports. Its section would only say that zero tables have no violations, so
+// a lint pull leaves it out; a pull that did not ask for lint still lists it.
+func isEmptyLintedNamespace(ns *apitypes.PulledNamespace) bool {
+	return ns.Lint != nil &&
+		len(ns.Tables) == 0 &&
+		len(ns.Artifacts) == 0 &&
+		len(ns.EnumTypes) == 0 &&
+		len(ns.SkippedTables) == 0 &&
+		len(ns.LeftOutIndexes) == 0 &&
+		len(ns.UnmanagedObjects) == 0
 }
 
 // writePulledEnumTypes prints each namespace's enum types under a heading of

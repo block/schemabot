@@ -232,6 +232,18 @@ func (s *Server) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 				"namespace", req.GetNamespace(), "context_error", ctxErr, "error", err)
 			return nil, status.FromContextError(ctxErr).Err()
 		}
+		if missing, ok := errors.AsType[*engine.MissingNamespaceError](err); ok {
+			// The requested namespace does not exist, so every retry is refused
+			// the same way. The status names the namespaces the target has; its
+			// message is the refusal's own text when the engine worded one.
+			s.logger.WarnContext(ctx, "pull schema refused: the requested namespace does not exist on the target",
+				"database", req.GetDatabase(), "environment", req.GetEnvironment(), "namespace", missing.Namespace, "error", err)
+			text := missing.Error()
+			if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
+				text, _ = refusal.AuthoredText()
+			}
+			return nil, missingNamespaceStatusError(missing, text)
+		}
 		if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
 			// The target refused what the pull needs, and every retry meets the
 			// same target. The caller reads the refusal's own text; the wraps

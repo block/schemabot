@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -183,10 +184,11 @@ func TestPullSchemaHandlerKeepsServerFailuresOutOfInvalidRequest(t *testing.T) {
 }
 
 // A PostgreSQL target whose schema override maps one namespace serves only
-// that one, so a pull of any other namespace, such as a typo, is refused as
-// a request to correct: 400 invalid_request naming the namespace the target
-// serves, rather than an internal error the caller is told to retry.
-func TestPullSchemaHandlerRefusesANamespaceTheSchemaOverridesDoNotMap(t *testing.T) {
+// that one, so a pull of any other namespace, such as a typo, is answered as a
+// namespace the target does not have: 404 not_found naming the namespace the
+// target serves, rather than an internal error the caller is told to retry.
+// The physical schema stays server configuration.
+func TestPullSchemaHandlerAnswersANamespaceTheSchemaOverridesDoNotMapAsNotFound(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	client, err := tern.NewLocalClient(tern.LocalConfig{
 		Database:        "orders",
@@ -215,10 +217,57 @@ func TestPullSchemaHandlerRefusesANamespaceTheSchemaOverridesDoNotMap(t *testing
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
-	assert.Equal(t, `pull schema failed: namespace "appp" is not one this target serves. Pull "app" instead`, resp.Error)
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Equal(t, "Namespace `appp` doesn't exist in `orders`. Namespaces: `app`.", resp.Error)
 	assert.NotContains(t, resp.Error, "_production", "the physical schemas stay server configuration")
+}
+
+// A namespace the target does not have is answered 404 not_found with the
+// namespaces it does have, sorted and bounded, and never as a failure to
+// retry. The refusal reaches the handler through whatever wraps it on the way,
+// as it does from a remote data plane.
+func TestPullSchemaHandlerAnswersAMissingNamespaceAsNotFound(t *testing.T) {
+	many := make([]string, 0, 12)
+	for i := 12; i >= 1; i-- {
+		many = append(many, fmt.Sprintf("ns%02d", i))
+	}
+	tests := []struct {
+		name      string
+		missing   *engine.MissingNamespaceError
+		wantError string
+	}{
+		{
+			name:      "namespaces are listed in name order",
+			missing:   &engine.MissingNamespaceError{Namespace: "nope", Available: []string{"public", "billing", "app"}},
+			wantError: "Namespace `nope` doesn't exist in `orders`. Namespaces: `app`, `billing`, `public`.",
+		},
+		{
+			name:      "a long list is bounded and counts the rest",
+			missing:   &engine.MissingNamespaceError{Namespace: "nope", Available: many},
+			wantError: "Namespace `nope` doesn't exist in `orders`. Namespaces: `ns01`, `ns02`, `ns03`, `ns04`, `ns05`, `ns06`, `ns07`, `ns08`, `ns09`, `ns10`, and 2 more.",
+		},
+		{
+			name:      "a target that could not list its namespaces",
+			missing:   &engine.MissingNamespaceError{Namespace: "nope"},
+			wantError: "Namespace `nope` doesn't exist in `orders`.",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &mockTernClient{pullSchemaErr: fmt.Errorf("remote data plane has no namespace: %w", tt.missing)}
+			svc := newTypeVocabularyService(t, &mockStorage{}, client, "orders", storage.DatabaseTypePostgres, "primary")
+
+			rec := postJSON(t, svc.handlePullSchema, "/api/pull",
+				apitypes.PullSchemaRequest{Database: "orders", Environment: "production", Namespaces: []string{"nope"}})
+
+			require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			resp := decodeErrorResponse(t, rec)
+			assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+			assert.Equal(t, tt.wantError, resp.Error)
+			assert.NotContains(t, resp.Error, "Retry", "a missing namespace is not a failure to retry")
+		})
+	}
 }

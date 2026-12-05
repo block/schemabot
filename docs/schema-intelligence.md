@@ -150,8 +150,6 @@ target with the same text, answered as `422` with `error_code`
 A PostgreSQL pull that every retry would meet the same way answers `400` with
 `invalid_request` too, and the message says what to change:
 
-- A namespace that does not exist. The message names the schemas the pull can
-  read.
 - `catalog_detail: detailed`. PostgreSQL pulls support only `basic`, the
   default.
 - A namespace holding a table schema files cannot describe, without
@@ -170,15 +168,37 @@ A PostgreSQL pull that every retry would meet the same way answers `400` with
 one JSON error carrying the code, and exits non-zero:
 
 ```console
-$ schemabot pull -d shop -e staging --namespace nosuch --json
+$ schemabot pull -d shop -e staging --catalog-detail detailed --json
 {
   "error": {
     "code": "invalid_request",
-    "message": "pull schema for database shop environment staging: pull schema failed: schema \"nosuch\" does not exist. Pull one of billing, public, or pull without a namespace to get every schema"
+    "message": "pull schema for database shop environment staging: pull schema failed: PostgreSQL pulls support only basic catalog detail. Pull again with basic catalog detail, which is the default"
   }
 }
 $ echo $?
 1
+```
+
+A MySQL or PostgreSQL namespace the target does not have answers `404` with
+`error_code` `not_found`. Retrying cannot change the answer, so the message names
+the namespaces the target does have, in name order, and counts the rest after
+ten:
+
+```json
+{
+  "error": "Namespace `nosuch` doesn't exist in `shop`. Namespaces: `billing`, `public`.",
+  "error_code": "not_found"
+}
+```
+
+```console
+$ schemabot pull -d shop -e staging --namespace nosuch
+Pull failed
+  Database: shop
+  Environment: staging
+  API status: HTTP 404
+  Error code: not_found
+  Error: Namespace `nosuch` doesn't exist in `shop`. Namespaces: `billing`, `public`.
 ```
 
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
@@ -203,7 +223,8 @@ CREATE TABLE `orders` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
-To focus on a table, add `--table orders`; it filters names by substring.
+To focus on a table, add `--table orders`; it filters names by substring, so it
+matches `orders` and `orders_archive`, but not `order_items`.
 
 <details>
 <summary>API equivalent</summary>
@@ -365,6 +386,10 @@ Lint output excerpt:
 --   [warning] order_events: No primary key defined
 --     Every table should have an explicit primary key
 ```
+
+A lint pull leaves out a namespace that holds no tables, since there is nothing
+to audit in it. In the API response, such a namespace still carries an empty
+`lint` list.
 
 <details>
 <summary>API equivalent</summary>

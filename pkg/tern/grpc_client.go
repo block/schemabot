@@ -526,6 +526,11 @@ func (c *GRPCClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaReque
 	if err != nil && remotePullSchemaUnsupported(err) {
 		return nil, fmt.Errorf("remote data plane does not support pull schema for database %s: %w: %w", req.GetDatabase(), ErrPullSchemaUnsupportedType, err)
 	}
+	if err != nil {
+		if missing, ok := missingNamespaceFromStatus(err); ok {
+			return nil, fmt.Errorf("remote data plane has no namespace %q for database %s: %w: %w", req.GetNamespace(), req.GetDatabase(), missing, err)
+		}
+	}
 	return resp, err
 }
 
