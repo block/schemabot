@@ -986,8 +986,8 @@ func printWatchInstructions(applyID, database, environment string) {
 }
 
 // applyChangeCounts tallies the apply's tasks by change type for the
-// completion summary. Index builds and drops are counted in their own buckets,
-// matching the plan summary, so an apply made only of index tasks does not
+// completion summary. Index builds and drops, and type creates and alters, are
+// counted in their own buckets, matching the plan summary, so an apply made only of index tasks does not
 // complete with an empty summary and an index task is never reported as a
 // table alteration. Every task lands in some bucket: a change type outside the
 // named ones — including an empty one — counts as other DDL, so the summary
@@ -998,14 +998,19 @@ type applyChangeCounts struct {
 	dropped        int
 	indexesCreated int
 	indexesDropped int
+	typesCreated   int
+	typesAltered   int
 	other          int
 	vschemaUpdates int
+	// countedTypes keys each type change counted, so a type that gains two
+	// labels, one task each, counts once, as the plan summary counts it.
+	countedTypes map[[3]string]bool
 }
 
 func countTableProgressChanges(tables []templates.TableProgress) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
-		counts.add(table.ChangeType)
+		counts.add(table.Namespace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
@@ -1022,7 +1027,7 @@ func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCount
 			continue
 		}
 		seen[key] = true
-		counts.add(table.ChangeType)
+		counts.add(table.Namespace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
@@ -1030,13 +1035,30 @@ func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCount
 func countProgressResponseChanges(tables []*apitypes.TableProgressResponse) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
-		counts.add(table.ChangeType)
+		counts.add(table.Keyspace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
 
-func (c *applyChangeCounts) add(changeType string) {
-	switch strings.ToUpper(changeType) {
+// add counts one task. A type create or alter is counted once per namespace,
+// operation, and type, since each label a type gains is a task of its own;
+// every other task counts as it comes.
+func (c *applyChangeCounts) add(namespace, name, changeType string) {
+	op := strings.ToUpper(changeType)
+	switch op {
+	case "CREATE_TYPE", "CHANGE_TYPE_CREATE_TYPE", "ALTER_TYPE", "CHANGE_TYPE_ALTER_TYPE":
+		if name != "" {
+			key := [3]string{namespace, strings.TrimPrefix(op, "CHANGE_TYPE_"), name}
+			if c.countedTypes[key] {
+				return
+			}
+			if c.countedTypes == nil {
+				c.countedTypes = make(map[[3]string]bool)
+			}
+			c.countedTypes[key] = true
+		}
+	}
+	switch op {
 	case "CREATE", "CHANGE_TYPE_CREATE":
 		c.created++
 	case "ALTER", "CHANGE_TYPE_ALTER":
@@ -1047,6 +1069,10 @@ func (c *applyChangeCounts) add(changeType string) {
 		c.indexesCreated++
 	case "DROP_INDEX", "CHANGE_TYPE_DROP_INDEX":
 		c.indexesDropped++
+	case "CREATE_TYPE", "CHANGE_TYPE_CREATE_TYPE":
+		c.typesCreated++
+	case "ALTER_TYPE", "CHANGE_TYPE_ALTER_TYPE":
+		c.typesAltered++
 	case "VSCHEMA", "VSCHEMA_UPDATE", "CHANGE_TYPE_VSCHEMA":
 		c.vschemaUpdates++
 	default:
@@ -1070,6 +1096,12 @@ func (c applyChangeCounts) summary() string {
 	}
 	if c.indexesDropped > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s dropped", c.indexesDropped, ui.PluralizeNoun("index", c.indexesDropped)))
+	}
+	if c.typesCreated > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s created", c.typesCreated, ui.PluralizeNoun("type", c.typesCreated)))
+	}
+	if c.typesAltered > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s altered", c.typesAltered, ui.PluralizeNoun("type", c.typesAltered)))
 	}
 	if c.other > 0 {
 		parts = append(parts, fmt.Sprintf("%d other DDL %s", c.other, ui.PluralizeNoun("statement", c.other)))
