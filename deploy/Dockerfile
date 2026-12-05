@@ -53,7 +53,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -o /schemabot-e2e ./cmd/schemabot-e2e
 
 # Runtime stage
-FROM alpine:3.19
+FROM alpine:3.25
 
 # Retried for the reason given on the builder stage's apk add above.
 RUN for attempt in 1 2 3 4 5; do \

@@ -11,6 +11,10 @@ on:
   # planned PR-smoke / queue-full e2e split. Inert until a repo admin enables
   # the merge queue in branch protection.
   merge_group:
+# The tests only read the repository. Without this block every job would get
+# the repository's default token, which can write.
+permissions:
+  contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -100,6 +104,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -164,6 +170,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -251,6 +259,8 @@ jobs:
           - shard: per-package
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -375,6 +385,7 @@ jobs:
       # a sparse checkout, so the clone stays blobless across action bumps.
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
+          persist-credentials: false
           sparse-checkout: pkg/localscale
           filter: blob:none
       - name: "Generate shard matrix"
@@ -450,6 +461,8 @@ jobs:
         include: ${{ fromJson(needs.localscale-matrix.outputs.shards) }}
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -501,6 +514,8 @@ jobs:
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -558,6 +573,8 @@ jobs:
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -631,6 +648,8 @@ jobs:
             run: TestGRPCMultiDeploy_(TargetsRolloutThroughCLI)$$
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -697,6 +716,7 @@ jobs:
       # the sparse path must cover what the discovery step below greps.
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
+          persist-credentials: false
           sparse-checkout: e2e/local
           filter: blob:none
       - name: "Generate shard matrix"
@@ -766,6 +786,8 @@ jobs:
         include: ${{ fromJson(needs.e2e-vitess-matrix.outputs.shards) }}
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -826,6 +848,8 @@ jobs:
     timeout-minutes: 17
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -921,6 +945,8 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -1008,6 +1034,7 @@ jobs:
       # the sparse path must cover what the discovery step below greps.
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
+          persist-credentials: false
           sparse-checkout: e2e/k8s
           filter: blob:none
       - name: "Generate shard matrix"
@@ -1067,6 +1094,8 @@ jobs:
         include: ${{ fromJson(needs.e2e-k8s-multi-target-matrix.outputs.shards) }}
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
@@ -1158,6 +1187,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: "Configure Go"
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
         with:
