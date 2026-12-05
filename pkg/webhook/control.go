@@ -238,6 +238,9 @@ func runControlCommand[R any](
 		Environment: result.Environment,
 		Caller:      caller,
 		CommandID:   prControlCommandID(apply, result),
+		// GitHub stamps the comment when it is posted, so a start that waits
+		// to be delivered is ordered against a stop by when each was sent.
+		SentAt: result.RequestedAt,
 	}
 	if result.OverrideGiven {
 		request.Override = result.Override

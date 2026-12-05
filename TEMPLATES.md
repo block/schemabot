@@ -4364,6 +4364,19 @@ Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot 
 </details>
 
 <details>
+<summary><a name="start-sent-before-a-later-stop"></a><strong>Start Sent Before A Later Stop</strong></summary>
+
+
+## ℹ️ Nothing to Start
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging` again.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 

@@ -99,12 +99,14 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 		"the SchemaBot server logs have the cause.", command, applyID)
 }
 
-// nothingToControlMessage is the PR comment line for a stop or cancel refused
-// because the schema change has nothing left for it to act on, from the
-// refusal's error code and text. A finished schema change needs nothing more,
-// and the refusal says how it finished; a stopped one names the start that
-// resumes it.
+// nothingToControlMessage is the PR comment line for a control command refused
+// because there is nothing left for it to act on, from the refusal's error
+// code and text. A finished schema change needs nothing more, and the refusal
+// says how it finished; a stopped one names the start that resumes it. A start
+// sent before a later stop leaves the schema change stopped, and the line names
+// the new start that resumes it.
 func nothingToControlMessage(code, refusal, applyID, environment string) (string, bool) {
+	start := fmt.Sprintf("`schemabot start %s -e %s`", applyID, environment)
 	switch code {
 	case apitypes.ErrCodeAlreadyFinished:
 		if refusal == "" {
@@ -112,7 +114,9 @@ func nothingToControlMessage(code, refusal, applyID, environment string) (string
 		}
 		return capitalizeSentence(refusal), true
 	case apitypes.ErrCodeAlreadyStopped:
-		return fmt.Sprintf("Apply `%s` is already stopped. To resume it, comment `schemabot start %s -e %s`.", applyID, applyID, environment), true
+		return fmt.Sprintf("Apply `%s` is already stopped. To resume it, comment %s.", applyID, start), true
+	case apitypes.ErrCodeStoppedAfterStart:
+		return fmt.Sprintf("A stop sent after this start keeps apply `%s` stopped. To resume it, comment %s again.", applyID, start), true
 	default:
 		return "", false
 	}
