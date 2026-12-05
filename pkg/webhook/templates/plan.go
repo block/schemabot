@@ -1721,25 +1721,29 @@ func (s *PlanCommentData) summarizeRollout(data PlanCommentData) {
 	s.summaryRolloutOperations = plannedRolloutOperations(data)
 }
 
-// rolloutBlockedChanges is the primary plan's refusals plus each refusal
-// another target's group carries with no statement, such as a schema file
-// that target could not plan, each table once. A refused statement is
-// already counted from the combined changes, so only the refusals with no
-// statement are added, which keeps the summary's refused count over every
-// target, as the CLI's is.
+// rolloutBlockedChanges is the primary plan's refusals plus the refusals with
+// no statement, such as a schema file a target could not plan, that another
+// target's group carries beyond the primary's. A refused statement is already
+// counted from the combined changes, so only the refusals with no statement
+// are added, each table counted at the most any one target refuses, as the
+// CLI counts them. A table the primary refuses only for a statement still
+// gains another target's refused file.
 func rolloutBlockedChanges(data PlanCommentData) []BlockedChangeData {
 	out := slices.Clone(data.BlockedChanges)
-	seen := make(map[[2]string]bool, len(out))
+	counted := make(map[[2]string]int, len(out))
 	for _, bc := range out {
-		seen[blockedTableKey(bc)] = true
+		counted[blockedTableKey(bc)] += bc.WithoutStatement
 	}
 	for _, g := range data.DeploymentDrift.Plans {
 		for _, bc := range g.BlockedChanges {
-			if bc.WithoutStatement == 0 || seen[blockedTableKey(bc)] {
+			key := blockedTableKey(bc)
+			if bc.WithoutStatement <= counted[key] {
 				continue
 			}
-			seen[blockedTableKey(bc)] = true
-			out = append(out, bc)
+			extra := bc
+			extra.WithoutStatement = bc.WithoutStatement - counted[key]
+			counted[key] = bc.WithoutStatement
+			out = append(out, extra)
 		}
 	}
 	return out

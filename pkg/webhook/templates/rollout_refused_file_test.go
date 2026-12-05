@@ -33,3 +33,38 @@ func TestRenderPlanComment_RolloutSummaryCountsAnotherTargetsRefusedFile(t *test
 
 	assert.Contains(t, body, "📋 **Plan**: **1** table to alter, **1** change refused", body)
 }
+
+// In a rollout, the primary target orders_a refuses a volatile default added
+// to accounts, and orders_b refuses public/accounts.sql, a schema file it
+// could not plan. They are two refusals of one table, a statement and a file,
+// so the summary counts both, as the CLI's rollout summary does (UX-6).
+func TestRenderPlanComment_RolloutSummaryCountsAFileRefusedBesideAStatement(t *testing.T) {
+	refusedDefault := "ALTER TABLE public.accounts ADD COLUMN ref uuid DEFAULT gen_random_uuid()"
+	accounts := []KeyspaceChangeData{{
+		Keyspace:   "public",
+		Statements: []string{"ALTER TABLE public.posts ADD COLUMN title text", refusedDefault},
+		Refused:    map[string]bool{refusedDefault: true},
+	}}
+	refusedStatement := BlockedChangeData{Namespace: "public", Table: "accounts", Reason: "the default is volatile, so adding the column rewrites the table"}
+	refusedFile := BlockedChangeData{Namespace: "public", Table: "accounts", Reason: "public/accounts.sql: the engine could not plan this file", WithoutStatement: 1}
+	data := PlanCommentData{
+		Database: "orders", Environment: "staging", DatabaseType: "postgres",
+		Changes:        accounts,
+		BlockedChanges: []BlockedChangeData{refusedStatement},
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: []DeploymentDriftEntry{
+				{Deployment: "shop", Target: "orders_a", Primary: true, Class: "planned"},
+				{Deployment: "shop", Target: "orders_b", Class: "planned"},
+			},
+			Plans: []DeploymentPlanGroup{
+				{Members: []string{"shop/orders_a"}, Primary: true, Changes: accounts, BlockedChanges: []BlockedChangeData{refusedStatement}},
+				{Members: []string{"shop/orders_b"}, Changes: accounts, BlockedChanges: []BlockedChangeData{refusedFile}},
+			},
+		},
+	}
+
+	body := RenderPlanComment(data)
+
+	assert.Contains(t, body, "**2** changes refused", body)
+}

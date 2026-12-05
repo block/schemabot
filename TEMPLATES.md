@@ -1195,7 +1195,7 @@ ALTER TABLE `orders`
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **1** table to alter, **4** changes refused
+📋 **Plan**: **1** table to alter, **2** changes refused
 
 
 ---
@@ -1237,7 +1237,7 @@ ALTER TABLE orders
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-📋 **Plan**: **1** table to alter, **2** changes refused
+📋 **Plan**: **1** table to alter, **1** change refused
 
 
 ---
@@ -1756,7 +1756,7 @@ ALTER TABLE orders
     ADD COLUMN notes text;
 ```
 
-📋 **Plan**: **1** table to alter, **2** changes refused
+📋 **Plan**: **1** table to alter, **1** change refused
 
 ---
 
@@ -9503,7 +9503,7 @@ ALTER TABLE `users`
     ADD PRIMARY KEY(`id`, `tenant_id`);
 ```
 
-📋 **Plan**: **2** changes refused
+📋 **Plan**: **1** change refused
 
 ---
 
@@ -9534,7 +9534,7 @@ ALTER TABLE app.metrics
     ALTER COLUMN value TYPE int;
 ```
 
-📋 **Plan**: **1** table to drop, **2** changes refused
+📋 **Plan**: **1** table to drop, **1** change refused
 
 ---
 
