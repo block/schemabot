@@ -145,6 +145,10 @@ type BlockedChangeData struct {
 	// (apitypes.BlockedChange.Statements).
 	Statements []string
 	Unrefused  int
+	// WithoutStatement is how many of Steps carry no statement
+	// (apitypes.BlockedChange.WithoutStatement), which the plan summary counts
+	// as refused changes.
+	WithoutStatement int
 }
 
 // DirectChangeData is a planned change the database's direct execution policy
@@ -173,10 +177,12 @@ type DirectChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
-	// Statements and Unrefused mirror BlockedChangeData's, so the two
-	// disclosures keep one shape. A direct change leaves them empty.
-	Statements []string
-	Unrefused  int
+	// Statements, Unrefused, and WithoutStatement mirror BlockedChangeData's,
+	// so the two disclosures keep one shape. A direct change leaves them
+	// empty.
+	Statements       []string
+	Unrefused        int
+	WithoutStatement int
 }
 
 // AttributedChangeData is a table carrying a planned destructive change that
@@ -1646,7 +1652,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 		return
 	}
 
-	text := planSummaryText(data.Changes, data.DatabaseType, data.IsMySQL, totalStatements)
+	text := planSummaryText(data, totalStatements)
 	if data.summaryRollout != nil {
 		text += " · " + rolloutScope(data.summaryRollout)
 		changing := changingTargetCount(data.summaryRollout)
@@ -1793,10 +1799,10 @@ func shardTableCount(parser ddl.StatementParser, keyspace string, sh KeyspaceSha
 // planSummaryText renders what a plan would do as the plan summary counts it,
 // e.g. "**2** alters, **1** vschema update", from the plan's changes and its
 // counted statements.
-func planSummaryText(changes []KeyspaceChangeData, databaseType string, isMySQL bool, totalStatements int) string {
-	parts := ui.PlanSummaryParts(countStatementTypes(changes, databaseType), totalStatements, true)
-	vschemaUpdates, finalizes := countKeyspaceUpdates(changes)
-	if vschemaUpdates > 0 && !isMySQL {
+func planSummaryText(data PlanCommentData, totalStatements int) string {
+	parts := ui.PlanSummaryParts(planCounts(data), totalStatements, true)
+	vschemaUpdates, finalizes := countKeyspaceUpdates(data.Changes)
+	if vschemaUpdates > 0 && !data.IsMySQL {
 		parts = append(parts, fmt.Sprintf("**%d** vschema %s", vschemaUpdates, pluralize("update", vschemaUpdates)))
 	}
 	if finalizes > 0 {
@@ -2298,7 +2304,7 @@ func writeNoChangesDetected(sb *strings.Builder, data PlanCommentData) {
 // create/alter/drop and vschema counting is identical to the plan comment's
 // summary (countStatementTypes / countChanges) so the two always agree.
 func SummarizeChanges(data PlanCommentData) string {
-	counts := countStatementTypes(data.Changes, data.DatabaseType)
+	counts := planCounts(data)
 	totalStatements, keyspaceUpdates := countChanges(data.Changes)
 
 	parts := ui.AssemblePlanSummary(counts, totalStatements,
@@ -2349,6 +2355,18 @@ func createdTableWithRowSecurity(parser ddl.StatementParser, keyspace, stmt stri
 		return "", false
 	}
 	return table, ok
+}
+
+// planCounts is the plan summary's counts: the statements the comment
+// renders, as countStatementTypes counts them, and the refused changes that
+// carry no statement, such as a schema file the engine could not plan as
+// written, so the refused clause agrees with Cannot apply.
+func planCounts(data PlanCommentData) ui.PlanCounts {
+	counts := countStatementTypes(data.Changes, data.DatabaseType)
+	for _, c := range data.BlockedChanges {
+		counts.RefusedWithoutStatement += c.WithoutStatement
+	}
+	return counts
 }
 
 // countStatementTypes counts CREATE, ALTER, DROP, and other statements across all
@@ -3833,6 +3851,8 @@ func BlockedChangesData(plan *apitypes.PlanResponse) []BlockedChangeData {
 			TotalShards: bc.TotalShards,
 			Statements:  bc.Statements,
 			Unrefused:   bc.Unrefused,
+
+			WithoutStatement: bc.WithoutStatement,
 		})
 	}
 	return out

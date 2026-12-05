@@ -1690,6 +1690,12 @@ type BlockedChange struct {
 	// on the last of the table's changes when the table's statements are
 	// named.
 	Unrefused int
+	// WithoutStatement is how many of Steps carry no statement, such as a
+	// schema file the engine could not plan as written. Each still counts as
+	// one refused change, so a plan summary adds them to the refused
+	// statements it counts. A change with no statement is planned once for
+	// its namespace, so shard rows never carry one.
+	WithoutStatement int
 }
 
 // BlockedChanges returns the plan's changes that carry the blocked verdict, in
@@ -1739,6 +1745,9 @@ func (r *PlanResponse) BlockedChanges() []BlockedChange {
 			}
 			bc := grouped.add(namespace, t)
 			bc.Steps++
+			if !t.HasStatement() {
+				bc.WithoutStatement++
+			}
 			grouped.statements[bc] = appendStatement(grouped.statements[bc], t.DDL)
 		}
 	}
