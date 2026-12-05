@@ -240,7 +240,7 @@ func (m *initStartChoice) View() string {
 			choices = append(choices, struct{ label, hint string }{e.label, e.hint})
 		}
 	}
-	b.WriteString("\n  " + s.Brand("get started") + "\n\n  " + s.Bold.Render(title) + "\n\n")
+	b.WriteString("\n" + termui.Indent(s.Logo("get started"), "  ") + "\n\n  " + s.Bold.Render(title) + "\n\n")
 	for i, choice := range choices {
 		label := "  " + choice.label
 		if i == m.choice {

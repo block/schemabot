@@ -58,7 +58,7 @@ def record_apply(command, work, env):
                     spans = []
                     for col in range(screen.columns):
                         cell = screen.buffer[row][col]
-                        style = [cell.fg, cell.bold]
+                        style = [cell.fg, cell.bold] + ([cell.bg] if cell.bg != 'default' else [])
                         if spans and spans[-1]['style'] == style: spans[-1]['text'] += cell.data
                         else: spans.append({'style': style, 'text': cell.data})
                     while spans and not spans[-1]['text'].rstrip(): spans.pop()
@@ -159,7 +159,7 @@ try:
                 spans = []
                 for col in range(screen.columns):
                     cell = screen.buffer[row][col]
-                    style = [cell.fg, cell.bold]
+                    style = [cell.fg, cell.bold] + ([cell.bg] if cell.bg != 'default' else [])
                     if spans and spans[-1]['style'] == style:
                         spans[-1]['text'] += cell.data
                     else:

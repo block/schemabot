@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -147,15 +146,11 @@ func (m *initProgress) View() string {
 			continue
 		}
 		running := m.now().Sub(step.started)
-		marker := termui.GlyphRunning
-		if s.Color {
-			marker = termui.Spinner(m.frame)
-		}
-		b.WriteString(m.stepLine(s.Accent.Render(marker), step.title, running, true) + "\n")
+		b.WriteString(m.stepLine(s.Running(m.frame), step.title, running, true) + "\n")
 		if m.detail.text != "" {
 			line := "  " + s.Muted.Render("└ ")
 			if m.detail.fraction >= 0 {
-				line += m.bar(m.shown) + " "
+				line += s.Bar(m.shown, initBarWidth) + " "
 			}
 			b.WriteString(line + s.Muted.Render(m.detail.text) + "\n")
 		}
@@ -216,13 +211,6 @@ func (m *initProgress) stepLine(glyph, title string, elapsed time.Duration, runn
 // says it is under way goes, since the spinner says that.
 func initStepTitle(message string) string {
 	return strings.TrimRight(strings.TrimSuffix(message, "…"), ".")
-}
-
-// bar draws how much of a step is done as a run of filled cells over a muted
-// track. Without color it is the same cells, so the bar still reads.
-func (m *initProgress) bar(fraction float64) string {
-	filled := int(math.Round(max(0, min(1, fraction)) * initBarWidth))
-	return m.styles.Accent.Render(strings.Repeat("━", filled)) + m.styles.Muted.Render(strings.Repeat("─", initBarWidth-filled))
 }
 
 func (cmd *InitCmd) initializeWithUI(ctx context.Context, g *Globals) (*initResult, error) {
