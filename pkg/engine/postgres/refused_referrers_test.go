@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Blocking a refused new table blocks its referrers, and the new ones among
@@ -28,11 +29,9 @@ func TestRefusedReferrersBlockTransitivelyThroughNewTables(t *testing.T) {
 		"replies keeps its own refusal; accounts is not new, so sessions keeps its key to it; users is not new, so profiles keeps its key")
 	var refused []string
 	for _, err := range r.refusals {
-		refused = append(refused, func() *refusedReferenceError {
-			target := &refusedReferenceError{}
-			_ = errors.As(err, &target)
-			return target
-		}().table)
+		refusal, ok := errors.AsType[*refusedReferenceError](err)
+		require.True(t, ok, "each refusal is a refusedReferenceError: %v", err)
+		refused = append(refused, refusal.table)
 	}
 	assert.Equal(t, []string{"accounts", "comments"}, refused)
 	assert.Equal(t, "`comments` has a foreign key to `posts`, which can't apply in this change. Fix `posts` as its entry says, then plan again.", r.refusals[1].Error())
