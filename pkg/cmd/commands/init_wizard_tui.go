@@ -200,6 +200,12 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.step == 5 && !m.explicitNamespaces {
 			return m.namespacePaste(msg)
 		}
+		if m.connectionMenuShown() {
+			// The menu takes no text, as connectionKey does for typed keys:
+			// its hidden input still holds the saved connection, and a paste
+			// there would be saved with it on shift+tab.
+			return m, nil
+		}
 	case tea.KeyPressMsg:
 		if (m.step == 3 || m.step == 4 && !m.choosingStorage) && (!m.checkingConnection || msg.String() == "shift+tab" || msg.String() == "esc" || msg.String() == "ctrl+c") {
 			if handled, cmd := m.connectionKey(msg); handled {

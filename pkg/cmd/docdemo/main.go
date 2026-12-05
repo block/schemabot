@@ -12,13 +12,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
-
-	"os"
 	"time"
 
 	tea "charm.land/bubbletea/v2"

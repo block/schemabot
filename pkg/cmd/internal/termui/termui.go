@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"charm.land/lipgloss/v2"
@@ -109,6 +110,15 @@ func (s Styles) Writer(w io.Writer) io.Writer {
 	return &colorprofile.Writer{Forward: w, Profile: s.Profile}
 }
 
+// darkBackgrounds caches each stream's answer to the background query, so a
+// process asks a terminal once however many screens it styles. On a terminal
+// that never replies, the query waits before giving up, and that wait should
+// happen once rather than once per screen.
+var darkBackgrounds = struct {
+	sync.Mutex
+	byFd map[uintptr]bool
+}{byFd: map[uintptr]bool{}}
+
 // hasDarkBackground asks the terminal behind out for its background. A
 // stream that is not a file has no terminal to ask, and gets the dark half,
 // which is also what the query answers when the terminal does not reply.
@@ -117,7 +127,14 @@ func hasDarkBackground(out io.Writer) bool {
 	if !ok {
 		return true
 	}
-	return lipgloss.HasDarkBackground(os.Stdin, f)
+	darkBackgrounds.Lock()
+	defer darkBackgrounds.Unlock()
+	if dark, asked := darkBackgrounds.byFd[f.Fd()]; asked {
+		return dark
+	}
+	dark := lipgloss.HasDarkBackground(os.Stdin, f)
+	darkBackgrounds.byFd[f.Fd()] = dark
+	return dark
 }
 
 // Hints renders a screen's key hints from "key action" phrases such as
