@@ -908,6 +908,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			result.Changes = append(result.Changes, schemaChange)
 		}
 	}
+	unmanaged, err := unmanagedNamespaceExemptions(ctx, poolNamespaceCatalog{pool: pool}, req, ignored)
+	if err != nil {
+		return nil, err
+	}
+	result.ExemptTables = append(result.ExemptTables, unmanaged...)
 	sizeDroppedTables(ctx, pool, req.Database, result.Changes)
 	unlabelBlockedChanges(result.Changes)
 	result.NoChanges = len(result.Changes) == 0

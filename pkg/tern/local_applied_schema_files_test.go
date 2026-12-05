@@ -25,6 +25,9 @@ type appliedHistoryStorage struct {
 	applies []*storage.Apply
 	ops     map[int64][]*storage.ApplyOperation
 	plans   map[int64]*storage.Plan
+	// listed is what the plan listing returns, newest first; a listed plan's
+	// files are read by ID from plans.
+	listed []*storage.Plan
 	// planReads counts the plans read, which is what the walk pays for.
 	planReads int
 }
@@ -62,6 +65,13 @@ func (o appliedHistoryOps) ListByApply(_ context.Context, applyID int64) ([]*sto
 type appliedHistoryPlans struct {
 	storage.PlanStore
 	storage *appliedHistoryStorage
+}
+
+func (p appliedHistoryPlans) List(_ context.Context, opts storage.ListPlansOptions) ([]*storage.Plan, error) {
+	if opts.Limit <= 0 {
+		return nil, errors.New("listing without a limit")
+	}
+	return p.storage.listed, nil
 }
 
 func (p appliedHistoryPlans) GetByID(_ context.Context, id int64) (*storage.Plan, error) {
@@ -244,4 +254,63 @@ func TestPlanWithEngineReadsAppliedHistoryOnlyForPostgres(t *testing.T) {
 	require.NotNil(t, seen.AppliedSchemaFiles)
 	_, err = seen.AppliedSchemaFiles(t.Context(), "commerce")
 	require.ErrorContains(t, err, "apply history unavailable", "a lookup fails closed without its history")
+}
+
+func managed(t *testing.T, history *appliedHistory, namespace string, ignored, unselected []string) bool {
+	t.Helper()
+	got, err := history.Managed(t.Context(), namespace, ignored, unselected)
+	require.NoError(t, err, namespace)
+	return got
+}
+
+// A namespace was managed when a completed apply or a stored plan addressed
+// it. A plan that was never applied counts, a failed apply does not, and a
+// namespace the plan's configuration withholds is never reported, whatever the
+// history holds.
+func TestAppliedHistoryManagedCountsAppliedAndPlannedNamespaces(t *testing.T) {
+	completed := time.Now()
+	history := &appliedHistoryStorage{
+		applies: []*storage.Apply{
+			{ID: 1, ApplyIdentifier: "apply-applied", PlanID: 10, State: state.Apply.Completed, CompletedAt: &completed},
+			{ID: 2, ApplyIdentifier: "apply-failed", PlanID: 20, State: state.Apply.Failed},
+		},
+		plans: map[int64]*storage.Plan{
+			10: {SchemaFiles: schema.SchemaFiles{"applied": appliedNamespace("a.sql", "CREATE TABLE a (id bigint)")}},
+			20: {SchemaFiles: schema.SchemaFiles{"failed": appliedNamespace("f.sql", "CREATE TABLE f (id bigint)")}},
+			30: {SchemaFiles: schema.SchemaFiles{"planned": appliedNamespace("p.sql", "CREATE TABLE p (id bigint)"), "ignored": appliedNamespace("i.sql", "CREATE TABLE i (id bigint)")}},
+			31: {SchemaFiles: schema.SchemaFiles{"other_type": appliedNamespace("o.sql", "CREATE TABLE o (id bigint)")}},
+		},
+		listed: []*storage.Plan{
+			{ID: 30, PlanIdentifier: "plan-30", DatabaseType: storage.DatabaseTypePostgres},
+			{ID: 31, PlanIdentifier: "plan-31", DatabaseType: storage.DatabaseTypeMySQL},
+		},
+	}
+	applied := historyClient(history).newAppliedHistory("staging")
+	require.NotNil(t, applied)
+
+	assert.True(t, managed(t, applied, "applied", nil, nil), "a completed apply addressed it")
+	assert.True(t, managed(t, applied, "planned", nil, nil), "a stored plan addressed it")
+	assert.False(t, managed(t, applied, "failed", nil, nil), "a failed apply is not history, and its plan is not among the stored plans listed")
+	assert.False(t, managed(t, applied, "other_type", nil, nil), "a plan of another database type is not this target's")
+	assert.False(t, managed(t, applied, "never_seen", nil, nil), "no apply or plan addressed it")
+	assert.False(t, managed(t, applied, "planned", []string{"planned"}, nil), "an ignored namespace is left alone")
+	assert.False(t, managed(t, applied, "applied", nil, []string{"applied"}), "an unselected namespace is left alone")
+}
+
+// A namespace the engine names under its physical schema is looked up under the
+// canonical name the stored plans carry, and a schema no override maps is not
+// one SchemaBot managed.
+func TestAppliedHistoryManagedReadsARemappedNamespaceUnderItsCanonicalName(t *testing.T) {
+	history := &appliedHistoryStorage{
+		plans:  map[int64]*storage.Plan{30: {SchemaFiles: schema.SchemaFiles{"orders": appliedNamespace("o.sql", "CREATE TABLE o (id bigint)")}}},
+		listed: []*storage.Plan{{ID: 30, PlanIdentifier: "plan-30", DatabaseType: storage.DatabaseTypePostgres}},
+	}
+	client := historyClient(history)
+	client.config.SchemaOverrides = map[string]string{"orders": "orders_tenant_7"}
+	applied := client.newAppliedHistory("staging")
+	require.NotNil(t, applied)
+
+	assert.True(t, managed(t, applied, "orders_tenant_7", nil, nil))
+	assert.False(t, managed(t, applied, "orders", nil, nil), "the canonical name is not a physical schema of this target")
+	assert.False(t, managed(t, applied, "public", nil, nil))
 }

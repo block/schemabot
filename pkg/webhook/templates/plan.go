@@ -1956,6 +1956,9 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 		}
 		fmt.Fprintf(sb, glyph.Info+" %s%s in %s %s: %s\n\n",
 			prefix, noun, inlineCode(group.Namespace), exemptCauseMarkdown(cause), names)
+		if cause.UnmanagedNamespace {
+			fmt.Fprintf(sb, "%s\n\n", presentation.UnmanagedNamespaceAction(group.Namespace, inlineCode))
+		}
 		return
 	}
 
@@ -1965,9 +1968,13 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 	if env != "" {
 		prefix = fmt.Sprintf("<b>%s</b>: ", html.EscapeString(capitalizeFirst(env)))
 	}
+	body := names
+	if cause.UnmanagedNamespace {
+		body += "\n\n" + presentation.UnmanagedNamespaceAction(group.Namespace, inlineCode)
+	}
 	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in <code>%s</code> %s</summary>\n\n%s\n\n</details>\n\n",
 		prefix, len(group.Tables), html.EscapeString(flattenIdentifier(group.Namespace)),
-		exemptCauseHTML(cause), names)
+		exemptCauseHTML(cause), body)
 }
 
 // exemptCauseMarkdown renders why tables were exempted as markdown, with the

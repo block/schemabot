@@ -131,6 +131,23 @@ func PreviewCommentPlanExemptTables() string {
 	})
 }
 
+// PreviewCommentPlanUnmanagedNamespace renders a PostgreSQL plan with nothing to
+// run for a namespace whose schema directory was deleted after SchemaBot
+// managed it. The comment names the tables left unmanaged and the two ways
+// forward.
+func PreviewCommentPlanUnmanagedNamespace() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		ExemptTables: []ExemptTablesData{{
+			Namespace: "orders",
+			Tables:    []string{"line_items", "orders"},
+			Reason:    engine.ExemptReasonUnmanagedNamespace,
+		}},
+	})
+}
+
 // PreviewCommentPlanRollbackBlockers renders a PostgreSQL plan whose namespace
 // holds a table no schema file can describe, so the plan could not save the
 // namespace's current schema and an apply of it cannot be rolled back. The
