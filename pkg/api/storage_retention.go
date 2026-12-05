@@ -195,12 +195,40 @@ func (s *Service) purgeTables(ctx context.Context, settings storageRetentionSett
 			"table", "apply_logs")
 		return errors.Join(errs...)
 	}
-	logs := s.storage.ApplyLogs()
 	if err := s.purgeTable(ctx, settings, "apply_logs", settings.applyLogs,
-		logs.CountForSettledAppliesOlderThan, logs.DeleteForSettledAppliesOlderThan); err != nil {
+		s.storage.ApplyLogs().CountForSettledAppliesOlderThan, s.purgeApplyLogBatch); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// purgeApplyLogBatch deletes one batch of apply log entries, starting after the
+// settled apply the previous batch finished with. The cursor carries over from
+// batch to batch and from one pass to the next, so a backlog that takes many
+// batches, or several passes when one stops at its batch cap, is walked once
+// rather than from the oldest settled apply on every batch.
+//
+// The cursor goes back to the start whenever a batch comes back short, which is
+// the batch that ends the pass. Starting over is what keeps an apply from being
+// skipped for good. An apply that settles from now on has a later completed_at
+// than any apply the cursor has passed, so it lands after the cursor. An apply
+// can still become eligible behind it: one a driver leased when the walk went
+// past it, or one whose settled state changed, which moves it in the order the
+// walk takes. The next pass starts from the oldest settled apply and takes its
+// entries then. The cursor lives only in memory, so a restarted process starts
+// from the oldest settled apply, and an instance that wins the election again
+// resumes where its own last pass stopped; either way the walk reaches the end
+// and starts over. A failed batch keeps the cursor where it was.
+func (s *Service) purgeApplyLogBatch(ctx context.Context, age time.Duration, limit int) (int64, error) {
+	deleted, next, err := s.storage.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, age, limit, s.applyLogPurgeCursor)
+	if err != nil {
+		return deleted, err
+	}
+	if deleted < int64(limit) {
+		next = storage.ApplyLogPurgeCursor{}
+	}
+	s.applyLogPurgeCursor = next
+	return deleted, nil
 }
 
 // purgeTable counts or deletes the old finished rows of one table. A dry run

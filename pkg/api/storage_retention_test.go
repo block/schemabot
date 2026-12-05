@@ -103,18 +103,30 @@ type retentionApplyLogStore struct {
 
 	deleteCalls []deleteCall
 	countCalls  []time.Duration
+	// cursors is the cursor each successive delete call was given. A call that
+	// succeeds answers with a cursor naming apply 100 plus the call's
+	// zero-based index, so a test can tell which call's cursor came back.
+	cursors []storage.ApplyLogPurgeCursor
 }
 
-func (s *retentionApplyLogStore) DeleteForSettledAppliesOlderThan(_ context.Context, age time.Duration, limit int) (int64, error) {
+func (s *retentionApplyLogStore) DeleteForSettledAppliesOlderThan(_ context.Context, age time.Duration, limit int, after storage.ApplyLogPurgeCursor) (int64, storage.ApplyLogPurgeCursor, error) {
 	call := len(s.deleteCalls)
 	s.deleteCalls = append(s.deleteCalls, deleteCall{age: age, limit: limit})
+	s.cursors = append(s.cursors, after)
 	if s.deleteErr != nil && call == s.failAfter {
-		return 0, s.deleteErr
+		return 0, after, s.deleteErr
 	}
+	next := retentionCursorFromCall(call)
 	if call < len(s.batches) {
-		return s.batches[call], nil
+		return s.batches[call], next, nil
 	}
-	return 0, nil
+	return 0, next, nil
+}
+
+// retentionCursorFromCall is the cursor retentionApplyLogStore answers the
+// delete call with zero-based index call with.
+func retentionCursorFromCall(call int) storage.ApplyLogPurgeCursor {
+	return storage.ApplyLogPurgeCursor{ApplyID: int64(100 + call)}
 }
 
 func (s *retentionApplyLogStore) CountForSettledAppliesOlderThan(_ context.Context, age time.Duration) (int64, error) {
@@ -558,6 +570,48 @@ func TestStorageRetentionPassStopsApplyLogsAtTheBatchCap(t *testing.T) {
 	assert.Equal(t, "apply_logs", capped[0]["table"])
 	assert.InDelta(t, 12, capped[0]["rows_deleted"], 0)
 	assert.Equal(t, true, capped[0]["stopped_at_batch_cap"])
+}
+
+// The apply logs purge walks the settled applies once across batches and
+// passes: each batch starts after the apply the previous one finished with, a
+// pass stopped at its batch cap leaves the next pass to continue from there,
+// and the batch that comes back short sends the next pass back to the oldest
+// settled apply, so an apply that became eligible behind the cursor is still
+// found.
+func TestStorageRetentionPassCarriesTheApplyLogsCursorUntilAWalkEnds(t *testing.T) {
+	applyLogs := &retentionApplyLogStore{batches: []int64{3, 3, 3, 1, 0}}
+	svc, _ := newRetentionServiceWithApplyLogs(t, StorageRetentionConfig{}, &retentionApplyStore{}, &retentionWebhookStore{}, applyLogs)
+	settings := deletingSettingsWithApplyLogs()
+	settings.maxBatches = 2
+
+	svc.runStorageRetentionPass(t.Context(), settings)
+	svc.runStorageRetentionPass(t.Context(), settings)
+	svc.runStorageRetentionPass(t.Context(), settings)
+
+	assert.Equal(t, []storage.ApplyLogPurgeCursor{
+		{},                         // the first pass starts at the oldest settled apply
+		retentionCursorFromCall(0), // and its next batch continues after the first
+		retentionCursorFromCall(1), // the second pass continues where the capped first one stopped
+		retentionCursorFromCall(2), // until a short batch ends the walk
+		{},                         // so the third pass starts over
+	}, applyLogs.cursors)
+	assert.Equal(t, storage.ApplyLogPurgeCursor{}, svc.applyLogPurgeCursor, "an empty batch also ends the walk")
+}
+
+// A failed apply logs batch keeps the cursor where it was, so the next pass
+// retries from the same apply rather than skipping ahead or starting over.
+func TestStorageRetentionPassKeepsTheApplyLogsCursorOnAFailure(t *testing.T) {
+	applyLogs := &retentionApplyLogStore{batches: []int64{3, 3, 1}, deleteErr: errors.New("connection reset"), failAfter: 1}
+	svc, _ := newRetentionServiceWithApplyLogs(t, StorageRetentionConfig{}, &retentionApplyStore{}, &retentionWebhookStore{}, applyLogs)
+
+	svc.runStorageRetentionPass(t.Context(), deletingSettingsWithApplyLogs())
+	svc.runStorageRetentionPass(t.Context(), deletingSettingsWithApplyLogs())
+
+	assert.Equal(t, []storage.ApplyLogPurgeCursor{
+		{},
+		retentionCursorFromCall(0),
+		retentionCursorFromCall(0),
+	}, applyLogs.cursors)
 }
 
 // A failure purging the webhook inbox does not skip apply logs, and the pass

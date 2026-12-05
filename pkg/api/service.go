@@ -250,7 +250,12 @@ type Service struct {
 	// but claim nothing and drive nothing. They are waited on apart from the
 	// drivers so that a reaper which does not return cannot decide whether the
 	// stages that bring this process's own drives down get to run.
-	maintenanceWg        sync.WaitGroup
+	maintenanceWg sync.WaitGroup
+	// applyLogPurgeCursor is how far the storage retention pass has walked
+	// through the settled applies whose log entries it purges. Only that pass
+	// reads and writes it, and its loop runs one pass at a time; see
+	// purgeApplyLogBatch for when it moves and when it starts over.
+	applyLogPurgeCursor  storage.ApplyLogPurgeCursor
 	operatorPollInterval time.Duration
 	strandedReaperEvery  time.Duration
 	// operatorHeartbeatEvery overrides OperatorHeartbeatInterval in tests.
