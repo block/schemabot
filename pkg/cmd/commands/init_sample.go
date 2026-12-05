@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/localdemo"
 	"github.com/block/schemabot/pkg/ui"
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 // A sample is provisioned only after an explicit choice. The ordinary init
@@ -130,12 +130,15 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 		}
 	}
 	if !cmd.JSON {
-		heading := termui.ForOutput(os.Stdout).Success.Bold(true).Render("✓ Sample database connected")
+		styles := termui.ForOutput(os.Stdout)
+		heading := styles.Success.Bold(true).Render("✓ Sample database connected")
 		detail := "Docker container: " + sample.Name
 		if cmd.Type == "vitess" {
 			detail = fmt.Sprintf("Docker container: %s\n  Keyspace %s is split across %d shards", sample.Name, sample.Namespace, localdemo.SampleShards)
 		}
-		fmt.Printf("\n  %s\n  %s\n\n", heading, detail)
+		if _, err := fmt.Fprintf(styles.Writer(os.Stdout), "\n  %s\n  %s\n\n", heading, detail); err != nil {
+			return fmt.Errorf("print sample database summary: %w", err)
+		}
 	}
 	return nil
 }
@@ -146,7 +149,7 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 // has been acted on yet.
 func chooseInitStart(ctx context.Context, options ...tea.ProgramOption) (*initStartChoice, error) {
 	m := &initStartChoice{styles: termui.ForOutput(os.Stdout)}
-	_, err := tea.NewProgram(m, append(options, tea.WithContext(ctx))...).Run()
+	_, err := tea.NewProgram(m, append(options, tea.WithContext(ctx), tea.WithColorProfile(m.styles.Profile))...).Run()
 	// The program reports how it ended in its own terms, so the context's own
 	// error is the one that says whether the operator's signal ended it.
 	if endedByInterrupt(ctx, ctx.Err()) {
@@ -200,7 +203,7 @@ func (m *initStartChoice) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if size, ok := msg.(tea.WindowSizeMsg); ok {
 		m.width, m.height = size.Width, size.Height
 	}
-	if key, ok := msg.(tea.KeyMsg); ok {
+	if key, ok := msg.(tea.KeyPressMsg); ok {
 		switch key.String() {
 		case "up", "k":
 			m.choice = (m.choice + m.choices() - 1) % m.choices()
@@ -228,18 +231,20 @@ func (m *initStartChoice) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// View opens with the logo when the screen fits the terminal, and with the
+// View is the screen as Bubble Tea draws it.
+func (m *initStartChoice) View() tea.View {
+	return tea.NewView(m.render())
+}
+
+// render opens with the logo when the screen fits the terminal, and with the
 // one-line heading when the terminal is too short or too narrow for it.
 // Bubble Tea keeps the bottom rows of a screen taller than the terminal, so
 // an oversized logo would lose its own top rows rather than a choice.
-func (m *initStartChoice) View() string {
+func (m *initStartChoice) render() string {
 	if m.confirmed {
 		return ""
 	}
 	s := m.styles
-	if s.Renderer == nil {
-		s = termui.New(io.Discard, false)
-	}
 	// The screen indents the heading two cells, and the terminal wraps
 	// anything wider than itself.
 	heading := s.Logo
