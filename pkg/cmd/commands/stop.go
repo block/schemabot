@@ -34,6 +34,9 @@ func (cmd *StopCmd) Run(g *Globals) error {
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
 	})
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(cmd.ApplyID)
+	}
 	if err != nil {
 		return fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
 	}

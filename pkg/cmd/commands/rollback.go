@@ -42,6 +42,9 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		planResult, planErr = client.CallRollbackPlanAPI(ep, cmd.ApplyID, cmd.Environment)
 		return planErr
 	})
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(cmd.ApplyID)
+	}
 	if err != nil {
 		return err
 	}

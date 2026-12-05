@@ -32,6 +32,9 @@ func (cmd *RevertCmd) Run(g *Globals) error {
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
 	})
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(cmd.ApplyID)
+	}
 	if err == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if !state.IsState(result.State, state.Apply.RevertWindow) {

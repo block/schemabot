@@ -377,3 +377,35 @@ func TestProgressRetriesATransientFirstReadWhenWatching(t *testing.T) {
 		assert.Equal(t, int32(1), requests.Load())
 	})
 }
+
+// An operator runs each control command with -e for an apply ID the server has
+// no record of, with and without -o json. Every command answers as status
+// does, with the clean not-found line and the not_found code, instead of the
+// wrapped read failure that repeats the ID.
+func TestControlCommandsSayAnUnknownApplyIsNotFound(t *testing.T) {
+	server := unknownApplyServer(t)
+	flags := ControlFlags{ApplyID: controlTestApplyID, Environment: "staging"}
+	commands := map[string]func(*Globals) error{
+		"stop":        (&StopCmd{ControlFlags: flags}).Run,
+		"stop json":   (&StopCmd{ControlFlags: flags, JSON: true}).Run,
+		"cancel":      (&CancelCmd{ControlFlags: flags, AutoApprove: true}).Run,
+		"cancel json": (&CancelCmd{ControlFlags: flags, AutoApprove: true, JSON: true}).Run,
+		"start":       withCommandContext(t, (&StartCmd{ControlFlags: flags}).Run),
+		"release":     withCommandContext(t, (&ReleaseCmd{ControlFlags: flags}).Run),
+		"cutover":     withCommandContext(t, (&CutoverCmd{ControlFlags: flags}).Run),
+		"revert":      (&RevertCmd{ControlFlags: flags}).Run,
+		"skip-revert": (&SkipRevertCmd{ControlFlags: flags}).Run,
+		"rollback":    withCommandContext(t, (&RollbackCmd{ApplyID: controlTestApplyID, Environment: "staging"}).Run),
+	}
+	want := `no schema change found for apply "` + controlTestApplyID + `" on this server; check the ID against the applies schemabot status lists`
+	for name, run := range commands {
+		t.Run(name, func(t *testing.T) {
+			_, err := runControlCmd(server.URL, run)
+
+			var notFound *NotFoundError
+			require.ErrorAs(t, err, &notFound)
+			assert.Equal(t, want, err.Error())
+			assert.Equal(t, apitypes.ErrCodeNotFound, notFound.ErrorCode())
+		})
+	}
+}

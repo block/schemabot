@@ -49,6 +49,9 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
 		return loadErr
 	})
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(cmd.ApplyID)
+	}
 	if err != nil {
 		return fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
 	}
@@ -389,6 +392,9 @@ func (cmd *CancelCmd) awaitEnd(ep string, matcher cancelRequestMatcher) (cancelS
 		if err != nil {
 			if ctx.Err() != nil {
 				return last, nil
+			}
+			if serverHasNoSuchApply(err) {
+				return last, applyNotFound(cmd.ApplyID)
 			}
 			return last, fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
 		}
