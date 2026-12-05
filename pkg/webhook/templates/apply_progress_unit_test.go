@@ -166,3 +166,32 @@ func TestRenderApplyStatusComment_StepLockWaitRendersOnce(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(body, "Waiting for session 9433"), body)
 	assert.Contains(t, body, "**`order_kind`**: ⏳ Waiting for session 9433")
 }
+
+// A SET NOT NULL fails at its validation, and SchemaBot removes the helper
+// check the first step added. That step reads as added then removed rather
+// than completed, and the count of steps completed before the failure leaves
+// it out, since nothing it did is still on the table.
+func TestRenderApplySummaryComment_RemovedConstraintStepIsNotCompleted(t *testing.T) {
+	for _, tc := range []struct {
+		applyState string
+		count      string
+	}{
+		{state.Apply.Failed, "1 of 3 statements completed before failure."},
+		{state.Apply.Cancelled, "1 of 3 statements completed before cancellation."},
+	} {
+		t.Run(tc.applyState, func(t *testing.T) {
+			data := multiStatementApplyData(tc.applyState, []TableProgressData{
+				{Namespace: "public", TableName: "users", DDL: "ALTER TABLE users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+					Status: state.Task.Completed, ConstraintsRemoved: true},
+				{Namespace: "public", TableName: "users", DDL: "ALTER TABLE users VALIDATE CONSTRAINT users_name_not_null_check", Status: state.Task.Failed},
+				{Namespace: "public", TableName: "sessions", DDL: "ALTER TABLE sessions ADD COLUMN payload jsonb", Status: state.Task.Completed},
+			})
+			out := RenderApplySummaryComment(data)
+
+			assert.Contains(t, out, tc.count)
+			assert.Contains(t, out, "**`users`** — Constraint added, then removed\n")
+			assert.Contains(t, out, "**`sessions`** — Completed\n")
+			assert.Equal(t, 1, strings.Count(out, "— Completed"), "only the step still on the table reads as completed")
+		})
+	}
+}

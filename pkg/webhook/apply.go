@@ -422,6 +422,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Throttled:           t.Throttled,
 			ThrottleReason:      t.ThrottleReason,
 			IsInstant:           t.IsInstant,
+			ConstraintsRemoved:  t.ConstraintsRemoved,
 			ChangeType:          t.DDLAction,
 			Started:             t.StartedAt != nil,
 			ErrorMessage:        t.ErrorMessage,

@@ -4515,6 +4515,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		tp.ChecksumRowsTotal = t.ChecksumRowsTotal
 		tp.Throttled = t.Throttled
 		tp.ThrottleReason = t.ThrottleReason
+		tp.ConstraintsRemoved = t.ConstraintsRemoved
 		// For Spirit the stored figure is the runner-wide remaining-copy
 		// estimate stamped on every still-copying table (see
 		// buildSpiritTableProgress), so in a multi-table apply each table

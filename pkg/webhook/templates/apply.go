@@ -56,6 +56,9 @@ type TableProgressData struct {
 	Throttled      bool
 	ThrottleReason string
 	IsInstant      bool
+	// ConstraintsRemoved marks a completed step whose constraints SchemaBot
+	// removed after the apply failed or was cancelled.
+	ConstraintsRemoved bool
 	// ChangeType is the statement's operation: create, alter, or drop. A
 	// change that reports no progress reads by what it does.
 	ChangeType string
@@ -1644,7 +1647,9 @@ func countTableOutcomes(tables []TableProgressData) (completed, failed int) {
 	for _, t := range tables {
 		switch state.NormalizeTaskStatus(t.Status) {
 		case state.Task.Completed:
-			completed++
+			if !t.ConstraintsRemoved {
+				completed++
+			}
 		case state.Task.Failed:
 			failed++
 		}
@@ -2052,6 +2057,9 @@ func summaryTableHeading(t TableProgressData, labelCompleted, applyFailed bool) 
 
 	switch normalized {
 	case state.Task.Completed:
+		if t.ConstraintsRemoved {
+			return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), presentation.ConstraintsRemovedLabel)
+		}
 		if labelCompleted {
 			return fmt.Sprintf("**%s** — Completed\n", inlineCode(t.TableName))
 		}

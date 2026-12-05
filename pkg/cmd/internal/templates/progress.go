@@ -606,6 +606,17 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Apply.Completed:
 		bar := ui.ProgressBarComplete()
 		label := "✓ Complete"
+		if t.ConstraintsRemoved {
+			// The statement ran, but what it added is gone, so the row drops
+			// the full bar that would read as a change still on the table.
+			writeTableLine(&b, t, "↩ %s", presentation.ConstraintsRemovedLabel)
+			if t.DDL != "" {
+				b.WriteString(formatTableDDL(t))
+			}
+			b.WriteString("\n")
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
 		if isInstantAlter(t) {
 			label = "⚡ Applied instantly"
 		}

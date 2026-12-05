@@ -34,12 +34,19 @@ func TestLocalClientPostgresRetriesTheHelperDropALockHolderBlocked(t *testing.T)
 	}
 
 	rig := cancelSetNotNullBehindAReader(t, "release_retry")
+	tasks, err := rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "the helper is still on the table, so no step is marked")
 
 	require.NoError(t, rig.reader.Rollback())
 	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
 
 	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry drops the helper once the reader ends")
-	_, err := rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
+	tasks, err = rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, tasks)
+	assert.True(t, tasks[0].ConstraintsRemoved, "the step that added the helper is marked once the retry removes it")
+	_, err = rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
 	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
 
 	release := onlyRelease(t, rig.stor, rig.apply.ID)
