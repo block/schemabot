@@ -32,7 +32,7 @@ CREATE INDEX dup_idx ON tiered (tier);`,
 	blocked := blockedReasons(t, plan)
 	require.Len(t, blocked, 2, "both tables that create dup_idx are blocked: %v", blocked)
 	for _, table := range []string{"orders", "tiered"} {
-		assert.Equal(t, "public/"+table+".sql: `orders` and `tiered` each create the relation `dup_idx`, and a schema holds one relation of a name, so the second would fail after the first applied. Rename it in all but one of their files, then plan again.",
+		assert.Equal(t, "public/"+table+".sql: `orders` and `tiered` each give a relation the name `dup_idx`, and a schema holds one relation of a name, so the second would fail after the first applied. Rename it in all but one of their files, then plan again.",
 			blocked[table])
 	}
 	planned := plannedStatements(plan)
@@ -53,8 +53,8 @@ CREATE INDEX tiered_pkey ON orders (placed_at);`,
 	require.NoError(t, err)
 	blocked := blockedReasons(t, plan)
 	require.Len(t, blocked, 2, "%v", blocked)
-	assert.Contains(t, blocked["orders"], "`orders` and `tiered` each create the relation `tiered_pkey`")
-	assert.Contains(t, blocked["tiered"], "`orders` and `tiered` each create the relation `tiered_pkey`")
+	assert.Contains(t, blocked["orders"], "`orders` and `tiered` each give a relation the name `tiered_pkey`")
+	assert.Contains(t, blocked["tiered"], "`orders` and `tiered` each give a relation the name `tiered_pkey`")
 	assert.Empty(t, plannedStatements(plan))
 }
 
@@ -99,8 +99,8 @@ CREATE INDEX dup_idx ON ledgers (amount);`,
 	require.NoError(t, err)
 	blocked := blockedReasons(t, plan)
 	require.Len(t, blocked, 2, "%v", blocked)
-	assert.Contains(t, blocked["accounts"], "`accounts` and `ledgers` each create the relation `dup_idx`")
-	assert.Contains(t, blocked["ledgers"], "`accounts` and `ledgers` each create the relation `dup_idx`")
+	assert.Contains(t, blocked["accounts"], "`accounts` and `ledgers` each give a relation the name `dup_idx`")
+	assert.Contains(t, blocked["ledgers"], "`accounts` and `ledgers` each give a relation the name `dup_idx`")
 	assert.Empty(t, plannedStatements(plan))
 }
 
@@ -122,8 +122,8 @@ CREATE INDEX dup_idx ON tiered (tier);`,
 	require.NoError(t, err)
 	blocked := blockedReasons(t, plan)
 	require.Len(t, blocked, 2, "%v", blocked)
-	assert.Contains(t, blocked["accounts"], "`accounts` and `tiered` each create the relation `dup_idx`")
-	assert.Contains(t, blocked["tiered"], "`accounts` and `tiered` each create the relation `dup_idx`")
+	assert.Contains(t, blocked["accounts"], "`accounts` and `tiered` each give a relation the name `dup_idx`")
+	assert.Contains(t, blocked["tiered"], "`accounts` and `tiered` each give a relation the name `dup_idx`")
 	planned := plannedStatements(plan)
 	require.Len(t, planned, 1, "%v", planned)
 	assert.True(t, strings.HasPrefix(planned[0], "CREATE TABLE public.notes"), planned[0])
@@ -152,10 +152,10 @@ CREATE INDEX bridge_idx ON notes (body);`,
 	_, _, _, plan, err := planSetAgainst(t, "plan_relation_name_split_set_test", "", files)
 	require.NoError(t, err)
 	blocked := blockedReasons(t, plan)
-	assert.Contains(t, blocked["bridge"], "`bridge` and `notes` each create the relation `bridge_idx`")
-	assert.Contains(t, blocked["notes"], "`bridge` and `notes` each create the relation `bridge_idx`")
-	assert.Contains(t, blocked["a"], "`a` and `b` each create the relation `dup_idx`")
-	assert.Contains(t, blocked["b"], "`a` and `b` each create the relation `dup_idx`")
+	assert.Contains(t, blocked["bridge"], "`bridge` and `notes` each give a relation the name `bridge_idx`")
+	assert.Contains(t, blocked["notes"], "`bridge` and `notes` each give a relation the name `bridge_idx`")
+	assert.Contains(t, blocked["a"], "`a` and `b` each give a relation the name `dup_idx`")
+	assert.Contains(t, blocked["b"], "`a` and `b` each give a relation the name `dup_idx`")
 	for _, statement := range plannedStatements(plan) {
 		assert.NotContains(t, statement, "dup_idx", "no planned statement creates the name a and b both claim")
 		assert.NotContains(t, statement, "bridge_idx", "no planned statement creates the name bridge and notes both claim")
