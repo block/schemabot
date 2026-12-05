@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -2826,22 +2827,21 @@ func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *stora
 		return nil, "", fmt.Errorf("list apply_operations for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	neverStarted := neverStartedStoppedOperationIDs(ops)
-	var startedCount int64
-	var skippedCount int64
 	operationsWithTasks := make(map[int64]bool)
+	steps := make([]startStep, 0, len(tasks))
 	for _, task := range tasks {
 		if task.ApplyOperationID != nil {
 			operationsWithTasks[*task.ApplyOperationID] = true
 		}
-		switch {
-		case state.IsState(task.State, state.Task.Stopped):
-			startedCount++
-		case taskQueuedUnderNeverStartedStop(task, neverStarted):
-			startedCount++
-		case state.IsTerminalTaskState(task.State):
-			skippedCount++
-		}
+		steps = append(steps, startStep{
+			namespace: task.Namespace,
+			table:     task.TableName,
+			id:        strconv.FormatInt(task.ID, 10),
+			resumable: state.IsState(task.State, state.Task.Stopped) || taskQueuedUnderNeverStartedStop(task, neverStarted),
+			terminal:  state.IsTerminalTaskState(task.State),
+		})
 	}
+	startedCount, skippedCount := startTableCounts(steps)
 	// An operation with no tasks, such as a finalizer that publishes the
 	// change once its shards complete, is resumable work of its own when a
 	// stop caught it before it began.
@@ -2949,14 +2949,71 @@ func (s *Service) ensureStoredApplyStoppedForStartClaim(ctx context.Context, app
 }
 
 func remoteStoppedApplyStartCounts(tables []*ternv1.TableProgress) (int64, int64) {
-	var startedCount int64
-	var skippedCount int64
+	steps := make([]startStep, 0, len(tables))
 	for _, table := range tables {
 		taskState := state.NormalizeTaskStatus(table.Status)
-		switch {
-		case state.IsState(taskState, state.Task.Stopped):
+		steps = append(steps, startStep{
+			namespace: table.Namespace,
+			table:     table.TableName,
+			id:        table.TaskId,
+			resumable: state.IsState(taskState, state.Task.Stopped),
+			terminal:  state.IsTerminalTaskState(taskState),
+		})
+	}
+	return startTableCounts(steps)
+}
+
+// startStep is one task of a stopped apply, as a start counts it.
+type startStep struct {
+	namespace string
+	table     string
+	// id tells apart tasks that name no table, each of which covers several
+	// tables at once and counts as one.
+	id string
+	// resumable is set for stopped work the start runs again.
+	resumable bool
+	terminal  bool
+}
+
+// startTableCounts counts the tables a start resumes and the tables it leaves
+// alone because they already finished. It counts tables, not tasks, as
+// storage.ControlTableCounts does for a stop or cancel: one table can carry
+// several tasks, such as the steps of a staged change or one task per shard.
+// A table with any resumable task is resumed, even when some of its steps
+// already completed; a table whose every task finished is left alone.
+func startTableCounts(steps []startStep) (int64, int64) {
+	type tableKey struct {
+		namespace string
+		table     string
+		id        string
+	}
+	type tableSteps struct {
+		resumable   bool
+		allTerminal bool
+	}
+	tables := make(map[tableKey]*tableSteps)
+	var order []tableKey
+	for _, step := range steps {
+		key := tableKey{namespace: step.namespace, table: step.table}
+		if step.table == "" {
+			key.id = step.id
+		}
+		t, ok := tables[key]
+		if !ok {
+			t = &tableSteps{allTerminal: true}
+			tables[key] = t
+			order = append(order, key)
+		}
+		t.resumable = t.resumable || step.resumable
+		t.allTerminal = t.allTerminal && step.terminal
+	}
+	var startedCount int64
+	var skippedCount int64
+	for _, key := range order {
+		switch t := tables[key]; {
+		case t.resumable:
 			startedCount++
-		case state.IsTerminalTaskState(taskState):
+		case t.allTerminal:
 			skippedCount++
 		}
 	}

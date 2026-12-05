@@ -889,7 +889,7 @@ func (c *LocalClient) stopOwnedApply(ctx context.Context, req *ternv1.StopReques
 	// The log counts tables, as the PR comment and the CLI do, read before the
 	// tasks move: a table can carry several tasks, such as the steps of a
 	// staged change or one task per shard.
-	stoppedTables, skippedTables := storage.ControlTableCounts(tasks)
+	stoppedTables, skippedTables := storage.ControlTableCounts(tasksOfApply(tasks, targetApplyID))
 	stoppedCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, engineTableProgress, terminalState)
 	if err != nil {
 		// Fail the stop rather than settling the apply on top of task rows that
@@ -1060,7 +1060,7 @@ func (c *LocalClient) cancelOwnedApply(ctx context.Context, req *ternv1.CancelRe
 			"database", c.config.Database, "type", c.config.Type)
 	}
 
-	cancelledTables, skippedTables := storage.ControlTableCounts(tasks)
+	cancelledTables, skippedTables := storage.ControlTableCounts(tasksOfApply(tasks, targetApplyID))
 	cancelledCount, skippedCount, applyID, err := c.markTasksWithState(ctx, tasks, targetApplyID, StatementIndex[engine.TableProgress]{}, state.Task.Cancelled)
 	if err != nil {
 		// Same reasoning as the stop: an apply recorded as cancelled over task
@@ -2620,6 +2620,23 @@ func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Eng
 // apply settled on top of task rows that never moved detaches the apply from
 // its own tasks. Every task is still attempted, so an operator retrying the
 // command has only the refused ones left to write.
+// tasksOfApply returns the tasks markTasksWithState moves for targetApplyID:
+// only that apply's tasks when the control targets one apply, and every task
+// otherwise. The database's task history holds other applies' tables, which
+// the control neither moves nor counts.
+func tasksOfApply(tasks []*storage.Task, targetApplyID int64) []*storage.Task {
+	if targetApplyID <= 0 {
+		return tasks
+	}
+	var own []*storage.Task
+	for _, task := range tasks {
+		if task.ApplyID == targetApplyID {
+			own = append(own, task)
+		}
+	}
+	return own
+}
+
 func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.Task, targetApplyID int64, engineProgress StatementIndex[engine.TableProgress], newState string) (int64, int64, int64, error) {
 	var stoppedCount, skippedCount int64
 	var applyID int64
