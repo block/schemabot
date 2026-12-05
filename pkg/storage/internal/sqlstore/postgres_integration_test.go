@@ -44,6 +44,21 @@ func (h postgresHarness) NewUnreachableStorage(t *testing.T) storage.Storage {
 	return NewPostgres(db)
 }
 
+// startStoragePostgres starts a database on the shared PostgreSQL server and
+// opens it with the pool SchemaBot's storage runs on (postgresconn), so a store
+// built on it writes timestamp parameters as their UTC reading whatever zone
+// the test host is in, as it does in production. A store built on the pool
+// closes it, so the cleanup's close is redundant and discards its error.
+func startStoragePostgres(t *testing.T, database string) *sql.DB {
+	t.Helper()
+	dsn, _ := testutil.StartSharedPostgres(t, database)
+	db, err := postgresconn.Open(dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, db.PingContext(t.Context()))
+	return db
+}
+
 func TestPostgresStorageParity(t *testing.T) {
 	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_parity")
 	db, err := postgresconn.Open(dsn)

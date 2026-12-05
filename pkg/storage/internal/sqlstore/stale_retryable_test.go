@@ -12,7 +12,6 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 func TestMySQLMarkStaleApplyRetryableLeases(t *testing.T) {
@@ -23,7 +22,7 @@ func TestMySQLMarkStaleApplyRetryableLeases(t *testing.T) {
 }
 
 func TestPostgresMarkStaleApplyRetryableLeases(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "stale_retryable")
+	db := startStoragePostgres(t, "stale_retryable")
 	applyPostgresTestSchema(t, db)
 	testMarkStaleApplyRetryableLeases(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

@@ -11,7 +11,6 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 func TestMySQLDeferredCutoverQueue(t *testing.T) {
@@ -22,7 +21,7 @@ func TestMySQLDeferredCutoverQueue(t *testing.T) {
 }
 
 func TestPostgresDeferredCutoverQueue(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "deferred_cutover_queue")
+	db := startStoragePostgres(t, "deferred_cutover_queue")
 	applyPostgresTestSchema(t, db)
 	testDeferredCutoverQueue(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
