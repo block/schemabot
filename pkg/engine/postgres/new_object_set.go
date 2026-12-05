@@ -92,28 +92,17 @@ type newObjectSet struct {
 	first int
 }
 
-// newObjectSets folds each member, and the enum type creates it uses, into
-// one change per set of new objects. Tables that share a type, or that a
-// foreign key connects, are one set.
-// It returns the enum type changes no member uses, unchanged and in order,
-// and the sets in the order their first table was planned. A member whose
-// type does not plan as a create the engine runs, or an existing table whose
-// change pg-sprite would not run with the types' creates, is refused, naming
-// the type to apply first.
-func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []engine.TableChange, members []newObjectSetMember) ([]engine.TableChange, []engine.TableChange, []error, error) {
-	if len(members) == 0 {
-		return enumChanges, nil, nil, nil
-	}
-	creates := map[string]engine.TableChange{}
-	for _, change := range enumChanges {
-		if change.Operation == ddl.StatementCreateType {
-			creates[change.Table] = change
-		}
-	}
+// admitNewObjectSetMembers returns the members that can join a set of new
+// objects, and refuses the rest, naming the type to apply first: a member
+// whose type does not plan as a create the engine runs, and an existing
+// table whose change pg-sprite would not run with the types' creates. The
+// caller admits members before anything reads the sets they form, so every
+// check sees the sets newObjectSets builds.
+func admitNewObjectSetMembers(namespace string, enumChanges []engine.TableChange, members []newObjectSetMember) ([]newObjectSetMember, []error) {
+	creates := enumTypeCreates(enumChanges)
+	var admitted []newObjectSetMember
 	var refusals []error
-	var sets []*newObjectSet
-	for i, member := range members {
-		member.order = i
+	for _, member := range members {
 		if blocked := blockedTypeCreates(member.types, creates); len(blocked) > 0 {
 			slog.Info("PostgreSQL plan refuses a new table whose enum type does not plan as a create the engine runs",
 				"namespace", namespace, "table", member.table, "enum_types", blocked)
@@ -128,6 +117,37 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 				continue
 			}
 		}
+		admitted = append(admitted, member)
+	}
+	return admitted, refusals
+}
+
+// enumTypeCreates maps each enum type the plan creates to its change.
+func enumTypeCreates(enumChanges []engine.TableChange) map[string]engine.TableChange {
+	creates := map[string]engine.TableChange{}
+	for _, change := range enumChanges {
+		if change.Operation == ddl.StatementCreateType {
+			creates[change.Table] = change
+		}
+	}
+	return creates
+}
+
+// newObjectSets folds each member, and the enum type creates it uses, into
+// one change per set of new objects. Tables that share a type, or that a
+// foreign key connects, are one set. The members are the ones
+// admitNewObjectSetMembers admitted.
+// It returns the enum type changes no member uses, unchanged and in order,
+// and the sets in the order their first table was planned. A set pg-sprite
+// would not create is refused with every table it holds.
+func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []engine.TableChange, members []newObjectSetMember) ([]engine.TableChange, []engine.TableChange, []error, error) {
+	if len(members) == 0 {
+		return enumChanges, nil, nil, nil
+	}
+	var refusals []error
+	var sets []*newObjectSet
+	for i, member := range members {
+		member.order = i
 		sets = joinNewObjectSet(sets, member)
 	}
 	slices.SortStableFunc(sets, func(a, b *newObjectSet) int { return a.first - b.first })

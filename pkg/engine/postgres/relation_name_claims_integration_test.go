@@ -152,6 +152,7 @@ CREATE INDEX bridge_idx ON notes (body);`,
 	_, _, _, plan, err := planSetAgainst(t, "plan_relation_name_split_set_test", "", files)
 	require.NoError(t, err)
 	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 4, "bridge, notes, a and b are blocked, and nothing else: %v", blocked)
 	assert.Contains(t, blocked["bridge"], "`bridge` and `notes` each give a relation the name `bridge_idx`")
 	assert.Contains(t, blocked["notes"], "`bridge` and `notes` each give a relation the name `bridge_idx`")
 	assert.Contains(t, blocked["a"], "`a` and `b` each give a relation the name `dup_idx`")
@@ -160,4 +161,43 @@ CREATE INDEX bridge_idx ON notes (body);`,
 		assert.NotContains(t, statement, "dup_idx", "no planned statement creates the name a and b both claim")
 		assert.NotContains(t, statement, "bridge_idx", "no planned statement creates the name bridge and notes both claim")
 	}
+}
+
+// a uses the new type a_kind and b the new type b_kind, and the existing
+// accounts table adds a NOT NULL column of each with no default, which would
+// join all three in one set of new objects. pg-sprite would not run that
+// column with the types' creates, so accounts is refused before any set is
+// formed, and a and b then plan as two sets that run apart. Each creates
+// dup_idx, so both are blocked as well, and no planned statement creates
+// dup_idx twice.
+func TestEnginePlanBlocksTablesWhoseSetSplitsWhenAMemberIsRefusedForItsTypes(t *testing.T) {
+	files := map[string]string{
+		"a_kind.sql": `CREATE TYPE a_kind AS ENUM ('x', 'y');`,
+		"b_kind.sql": `CREATE TYPE b_kind AS ENUM ('x', 'y');`,
+		"a.sql": `CREATE TABLE a (id bigint PRIMARY KEY, kind a_kind NOT NULL);
+CREATE INDEX dup_idx ON a (kind);`,
+		"b.sql": `CREATE TABLE b (id bigint PRIMARY KEY, kind b_kind NOT NULL);
+CREATE INDEX dup_idx ON b (kind);`,
+		"accounts.sql": `CREATE TABLE accounts (
+    id bigint PRIMARY KEY,
+    a_state a_kind NOT NULL,
+    b_state b_kind NOT NULL
+);`,
+	}
+	_, _, _, plan, err := planSetAgainst(t, "plan_relation_name_admission_split_test",
+		`CREATE TABLE public.accounts (id bigint PRIMARY KEY)`, files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 3, "accounts, a and b are blocked, and nothing else: %v", blocked)
+	assert.Contains(t, blocked["accounts"], "`accounts` uses the enums")
+	assert.Contains(t, blocked["a"], "`a` and `b` each give a relation the name `dup_idx`")
+	assert.Contains(t, blocked["b"], "`a` and `b` each give a relation the name `dup_idx`")
+	planned := plannedStatements(plan)
+	for _, statement := range planned {
+		assert.NotContains(t, statement, "dup_idx", "no planned statement creates the name a and b both claim")
+	}
+	assert.Equal(t, []string{
+		"CREATE TYPE public.a_kind AS ENUM ('x', 'y')",
+		"CREATE TYPE public.b_kind AS ENUM ('x', 'y')",
+	}, planned, "the types still plan, so the plan shows the step that unblocks accounts")
 }
