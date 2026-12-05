@@ -171,7 +171,7 @@ func TestWatchFooter_ControlHintsCarryRouting(t *testing.T) {
 		return updated.(WatchModel).View().Content
 	}
 
-	assert.Contains(t, render(state.Apply.Stopped, state.Task.Stopped), "To resume from where it stopped:\n  "+templates.ANSICyan+"schemabot start apply-7c2e -e production --profile prod"+templates.ANSIReset+"\n")
+	assert.Contains(t, render(state.Apply.Stopped, state.Task.Stopped), "To resume from where it stopped:\n  "+templates.ANSICyan()+"schemabot start apply-7c2e -e production --profile prod"+templates.ANSIReset()+"\n")
 	assert.Contains(t, render(state.Apply.WaitingForCutover, state.Task.WaitingForCutover), "To proceed: schemabot cutover apply-7c2e -e production --profile prod\n")
 
 	m := NewWatchModel("http://schemabot.test", "orders", "production", false)

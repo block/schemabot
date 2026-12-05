@@ -8,30 +8,68 @@ import (
 	"github.com/block/schemabot/pkg/ui"
 )
 
-// ANSI styling codes
+// SGR codes, the raw escape sequences. Output to stdout takes them through the
+// ANSI functions below, which emit nothing when stdout does not take color.
+// Output to another stream, such as an error line on stderr, applies them
+// itself under that stream's own decision (see ui.SupportsColors).
 const (
-	ANSIBold    = "\033[1m"
-	ANSICyan    = "\033[36m"
-	ANSIGreen   = "\033[32m"
-	ANSIBlue    = "\033[34m"
-	ANSIMagenta = "\033[35m"
-	ANSIRed     = "\033[31m"
-	ANSIOrange  = "\033[38;5;208m"
-	ANSIReset   = "\033[0m"
-	ANSIDim     = "\033[2m"
-	ANSIYellow  = "\033[33m"
+	SGRBold    = "\033[1m"
+	SGRCyan    = "\033[36m"
+	SGRGreen   = "\033[32m"
+	SGRBlue    = "\033[34m"
+	SGRMagenta = "\033[35m"
+	SGRRed     = "\033[31m"
+	SGROrange  = "\033[38;5;208m"
+	SGRReset   = "\033[0m"
+	SGRDim     = "\033[2m"
+	SGRYellow  = "\033[33m"
 )
+
+// sgr returns code when stdout takes color and the empty string otherwise, so
+// a template that wraps text in the ANSI functions renders it byte-for-byte
+// plain in a pipe, in a redirect, and under NO_COLOR.
+func sgr(code string) string {
+	if !ui.Colors {
+		return ""
+	}
+	return code
+}
+
+// ANSI styling codes for stdout. Each is empty unless ui.Colors is set.
+func ANSIBold() string    { return sgr(SGRBold) }
+func ANSICyan() string    { return sgr(SGRCyan) }
+func ANSIGreen() string   { return sgr(SGRGreen) }
+func ANSIBlue() string    { return sgr(SGRBlue) }
+func ANSIMagenta() string { return sgr(SGRMagenta) }
+func ANSIRed() string     { return sgr(SGRRed) }
+func ANSIOrange() string  { return sgr(SGROrange) }
+func ANSIReset() string   { return sgr(SGRReset) }
+func ANSIDim() string     { return sgr(SGRDim) }
+func ANSIYellow() string  { return sgr(SGRYellow) }
 
 // StopKeyHint is the label shown to users for the stop keybinding.
 const StopKeyHint = "s stop"
 
-// SQL keywords to highlight
+// sqlKeywords are the DDL keywords to highlight. The list covers MySQL and
+// PostgreSQL alike, so a statement reads the same on a terminal whichever
+// dialect it is in.
 var sqlKeywords = []string{
+	// Shared
 	"CREATE", "TABLE", "ALTER", "DROP", "INDEX", "ADD", "KEY",
 	"PRIMARY", "UNIQUE", "FOREIGN", "REFERENCES", "NOT", "NULL",
-	"DEFAULT", "AUTO_INCREMENT", "ENGINE", "CHARSET", "COLLATE",
+	"DEFAULT", "COLLATE",
 	"VARCHAR", "BIGINT", "INT", "TEXT", "TIMESTAMP", "BOOLEAN",
 	"ON", "UPDATE", "CURRENT_TIMESTAMP", "IF", "EXISTS",
+	// MySQL
+	"AUTO_INCREMENT", "ENGINE", "CHARSET",
+	// PostgreSQL
+	"COLUMN", "CONSTRAINT", "CHECK", "VALIDATE", "VALID", "SET", "TYPE",
+	"ENUM", "SCHEMA", "SEQUENCE", "VIEW", "FUNCTION", "TRIGGER", "EXTENSION",
+	"RENAME", "TO", "USING", "WITH", "WITHOUT", "ONLY", "TIME", "ZONE",
+	"TIMESTAMPTZ", "SERIAL", "BIGSERIAL", "UUID", "JSON", "JSONB", "NUMERIC",
+	"INTEGER", "SMALLINT", "CASCADE", "RESTRICT", "CONCURRENTLY", "INCLUDE",
+	"WHERE", "GENERATED", "ALWAYS", "AS", "IDENTITY", "STORED",
+	"DEFERRABLE", "INITIALLY", "DEFERRED", "IMMEDIATE",
 }
 
 // FormatSQL applies syntax highlighting to a SQL statement.
@@ -53,6 +91,9 @@ func IndentSQL(sql, indent string) string {
 }
 
 func FormatSQL(sql string) string {
+	if !ui.Colors {
+		return sql
+	}
 	result := sql
 
 	// First, highlight the table name (comes after "TABLE ") in cyan
@@ -97,9 +138,9 @@ func highlightTableName(s string) string {
 		tableEnd = tableStart + 1 + closeBacktick + 1
 		tableName = s[tableStart:tableEnd] // Include backticks
 	} else {
-		// Unquoted: find end (space or paren)
+		// Unquoted: find end (whitespace or paren)
 		tableEnd = tableStart
-		for tableEnd < len(s) && s[tableEnd] != ' ' && s[tableEnd] != '(' {
+		for tableEnd < len(s) && s[tableEnd] != ' ' && s[tableEnd] != '\n' && s[tableEnd] != '\t' && s[tableEnd] != '\r' && s[tableEnd] != '(' {
 			tableEnd++
 		}
 		tableName = s[tableStart:tableEnd]
@@ -108,9 +149,9 @@ func highlightTableName(s string) string {
 	// Build result with highlighted table name
 	var result strings.Builder
 	result.WriteString(s[:tableStart])
-	result.WriteString(ANSIMagenta)
+	result.WriteString(ANSIMagenta())
 	result.WriteString(tableName)
-	result.WriteString(ANSIReset)
+	result.WriteString(ANSIReset())
 	result.WriteString(s[tableEnd:])
 
 	return result.String()
@@ -137,9 +178,9 @@ func highlightKeyword(s, keyword string) string {
 
 		if isWordStart && isWordEnd {
 			result.WriteString(s[i : i+idx])
-			result.WriteString(ANSIBlue)
+			result.WriteString(ANSIBlue())
 			result.WriteString(s[absIdx : absIdx+len(keyword)])
-			result.WriteString(ANSIReset)
+			result.WriteString(ANSIReset())
 			i = absIdx + len(keyword)
 		} else {
 			result.WriteString(s[i : i+idx+1])
@@ -156,16 +197,16 @@ func isAlphaNum(b byte) bool {
 // FormatStatusLine returns a styled status line with optional ETA.
 // Example output: "🔄 Copying rows... ETA 5m 30s"
 func FormatStatusLine(status, eta string) string {
-	styled := fmt.Sprintf("%s🔄 %s%s", ANSIBold, status, ANSIReset)
+	styled := fmt.Sprintf("%s🔄 %s%s", ANSIBold(), status, ANSIReset())
 	if eta != "" && eta != "TBD" {
-		styled += fmt.Sprintf(" %sETA %s%s", ANSIDim, strings.TrimSpace(eta), ANSIReset)
+		styled += fmt.Sprintf(" %sETA %s%s", ANSIDim(), strings.TrimSpace(eta), ANSIReset())
 	}
 	return styled
 }
 
 // FormatApplyComplete returns the styled "Apply complete" message.
 func FormatApplyComplete() string {
-	return fmt.Sprintf("%s%s✓ Apply complete!%s", ANSIBold, ANSIGreen, ANSIReset)
+	return fmt.Sprintf("%s%s✓ Apply complete!%s", ANSIBold(), ANSIGreen(), ANSIReset())
 }
 
 // FormatApplyCompleteWithSummary returns the "Apply complete" message with the
@@ -187,7 +228,7 @@ func FormatApplyCompleteWithSummary(summary, applyID string) string {
 // undo rather than offering a new apply, which would plan the change again.
 func FormatApplyFailed(rollback bool) string {
 	if rollback {
-		return fmt.Sprintf("%s%s✗ Rollback failed%s", ANSIBold, ANSIRed, ANSIReset) + "\n\n" + presentation.RollbackFailedRecovery
+		return fmt.Sprintf("%s%s✗ Rollback failed%s", ANSIBold(), ANSIRed(), ANSIReset()) + "\n\n" + presentation.RollbackFailedRecovery
 	}
 	return FormatApplyFailedHeadline() + "\n\nFix the issue above, then run a new apply.\nThe new apply " + presentation.NewApplyRunsWhatRemains + "."
 }
@@ -195,21 +236,21 @@ func FormatApplyFailed(rollback bool) string {
 // FormatApplyFailedHeadline returns the styled "Apply failed" line alone, for
 // a view whose own footer names the command that recovers it.
 func FormatApplyFailedHeadline() string {
-	return fmt.Sprintf("%s%s✗ Apply failed%s", ANSIBold, ANSIRed, ANSIReset)
+	return fmt.Sprintf("%s%s✗ Apply failed%s", ANSIBold(), ANSIRed(), ANSIReset())
 }
 
 // FormatApplyStopped returns the styled "Apply stopped" message.
 func FormatApplyStopped() string {
-	return fmt.Sprintf("%s%s⏹️ Apply stopped%s", ANSIBold, ANSIYellow, ANSIReset)
+	return fmt.Sprintf("%s%s⏹️ Apply stopped%s", ANSIBold(), ANSIYellow(), ANSIReset())
 }
 
 // FormatWatchFooter returns the footer shown during apply watch mode.
 func FormatWatchFooter() string {
-	return fmt.Sprintf("%sESC detach • %s%s", ANSIDim, StopKeyHint, ANSIReset)
+	return fmt.Sprintf("%sESC detach • %s%s", ANSIDim(), StopKeyHint, ANSIReset())
 }
 
 func colorWrap(code string) func(string) string {
 	return func(s string) string {
-		return code + s + ANSIReset
+		return code + s + ANSIReset()
 	}
 }

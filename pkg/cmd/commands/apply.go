@@ -948,9 +948,7 @@ func (e *logEmitter) emitAt(at time.Time, kvs ...string) {
 		}
 		kept = append(kept, key, val)
 	}
-	// Unconditionally colored, which is this surface's long-standing
-	// behaviour and what its callers already expect from a --output log run.
-	fmt.Println(logfmtLine(now, true, kept...))
+	fmt.Println(logfmtLine(now, ui.Colors, kept...))
 }
 
 // logfmtLine renders a timestamp and key/value pairs as one logfmt line. Every

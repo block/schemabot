@@ -325,7 +325,7 @@ func writeTableEstimates(table string, catalog *apitypes.TableCatalog) {
 // annotation renders a "--" comment line dimmed on interactive terminals, so
 // the schema content stands out from its scaffolding. Plain everywhere else.
 func annotation(s string) string {
-	return styled(ANSIDim, s)
+	return styled(ANSIDim(), s)
 }
 
 // styled wraps s in an ANSI code when stdout is an interactive terminal, and
@@ -345,7 +345,7 @@ func emphasis(s string) string {
 	if !ui.Colors {
 		return s
 	}
-	return ANSIReset + ANSIBold + s + ANSIReset + ANSIDim
+	return ANSIReset() + ANSIBold() + s + ANSIReset() + ANSIDim()
 }
 
 // writePulledLint renders a namespace's lint audit as SQL comments. A nil
@@ -398,7 +398,7 @@ func writePulledSkippedTables(skipped []apitypes.SkippedTable) {
 	if len(skipped) == 0 {
 		return
 	}
-	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Skipped %d %s, not in the output:", glyph.Attention, len(skipped), ui.Pluralize("table", len(skipped)))))
+	fmt.Println(styled(ANSIYellow(), fmt.Sprintf("-- %s Skipped %d %s, not in the output:", glyph.Attention, len(skipped), ui.Pluralize("table", len(skipped)))))
 	for _, table := range skipped {
 		writeCommented(table.Table + ": " + table.Reason)
 	}
@@ -411,7 +411,7 @@ func writePulledLeftOutIndexes(leftOut []apitypes.LeftOutIndex) {
 	if len(leftOut) == 0 {
 		return
 	}
-	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Left out %d invalid %s, not in the output:", glyph.Attention, len(leftOut), ui.PluralizeLabel("index", "indexes", len(leftOut)))))
+	fmt.Println(styled(ANSIYellow(), fmt.Sprintf("-- %s Left out %d invalid %s, not in the output:", glyph.Attention, len(leftOut), ui.PluralizeLabel("index", "indexes", len(leftOut)))))
 	for _, ix := range leftOut {
 		writeCommented(ix.Table + "." + ix.Index + ": " + ix.Reason)
 	}
@@ -438,9 +438,9 @@ func severityTag(severity string) string {
 	tag := "[" + severity + "]"
 	switch strings.ToLower(severity) {
 	case "warning":
-		return styled(ANSIYellow, tag)
+		return styled(ANSIYellow(), tag)
 	case "error":
-		return styled(ANSIRed, tag)
+		return styled(ANSIRed(), tag)
 	default:
 		return tag
 	}
@@ -473,18 +473,18 @@ func colorizeJSON(doc string) string {
 		switch {
 		case c == '"':
 			end := jsonStringEnd(doc, i)
-			color := ANSIGreen
+			color := ANSIGreen()
 			if jsonKeyFollows(doc, end) {
-				color = ANSICyan
+				color = ANSICyan()
 			}
 			b.WriteString(color)
 			b.WriteString(doc[i:end])
-			b.WriteString(ANSIReset)
+			b.WriteString(ANSIReset())
 			i = end
 		case strings.ContainsRune("{}[],:", rune(c)):
-			b.WriteString(ANSIDim)
+			b.WriteString(ANSIDim())
 			b.WriteByte(c)
-			b.WriteString(ANSIReset)
+			b.WriteString(ANSIReset())
 			i++
 		default:
 			b.WriteByte(c)

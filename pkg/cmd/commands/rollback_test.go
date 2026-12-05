@@ -76,7 +76,7 @@ func TestRollbackPreviewUsesTargetDialect(t *testing.T) {
 			assert.Contains(t, plain, "│  Environment:   staging")
 			assert.Contains(t, plain, "│  Source apply:  apply-example-85")
 			assert.Contains(t, plain, "    "+strings.ReplaceAll(tt.expected, "\n", "\n    "))
-			assert.Contains(t, output, templates.ANSIBlue+"ALTER"+templates.ANSIReset)
+			assert.Contains(t, output, templates.ANSIBlue()+"ALTER"+templates.ANSIReset())
 			assert.Contains(t, plain, "Rollback cancelled.")
 			require.Len(t, requests, 2)
 			assert.Equal(t, "POST /api/rollback/plan", <-requests)

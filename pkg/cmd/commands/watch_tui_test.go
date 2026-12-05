@@ -386,7 +386,7 @@ func TestWatchModel_MultiDeploymentView(t *testing.T) {
 	assert.Contains(t, view, "1 completed · 1 halted · 1 failed")
 	assert.Contains(t, view, "❌ First failure: eu-west — duplicate key name 'idx_orders_source'")
 	assert.NotContains(t, view, "Apply ID:", "the rollout names its apply where the command that needs it does")
-	assert.Contains(t, view, "✗ Apply failed"+templates.ANSIReset+": 1 completed · 1 halted · 1 failed (3 deployments)")
+	assert.Contains(t, view, "✗ Apply failed"+templates.ANSIReset()+": 1 completed · 1 halted · 1 failed (3 deployments)")
 	assertContainsInOrder(t, view,
 		"✅ us-east — completed (orders-us-east)",
 		"External operation ID: remote-op-us-east-test",
@@ -474,15 +474,15 @@ func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 	}
 
 	failed := render(state.Apply.Failed, state.ApplyOperation.Failed)
-	assert.True(t, strings.HasSuffix(failed, "schemabot apply -s <schema_dir> -e production"+templates.ANSIReset+"\n\n"),
+	assert.True(t, strings.HasSuffix(failed, "schemabot apply -s <schema_dir> -e production"+templates.ANSIReset()+"\n\n"),
 		"the retry command closes the view:\n%s", failed)
 	assert.Contains(t, failed, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n")
 	assert.Equal(t, 1, strings.Count(failed, "plans again from the live schema and runs only what is not applied yet"), "the retry guidance is said once:\n%s", failed)
 
 	stopped := render(state.Apply.Stopped, state.ApplyOperation.Stopped)
-	assert.True(t, strings.HasSuffix(stopped, "schemabot start apply-rollout-end -e production"+templates.ANSIReset+"\n\n"),
+	assert.True(t, strings.HasSuffix(stopped, "schemabot start apply-rollout-end -e production"+templates.ANSIReset()+"\n\n"),
 		"the resume command closes the view:\n%s", stopped)
-	assert.Contains(t, stopped, "⏹️ Apply stopped"+templates.ANSIReset+": 1 completed · 1 stopped (2 targets)\nTo resume from where it stopped:\n",
+	assert.Contains(t, stopped, "⏹️ Apply stopped"+templates.ANSIReset()+": 1 completed · 1 stopped (2 targets)\nTo resume from where it stopped:\n",
 		"the outcome states how the targets ended above the command:\n%s", stopped)
 	assert.Equal(t, 1, strings.Count(stopped, "Apply stopped"), "the outcome is said once:\n%s", stopped)
 }
@@ -508,7 +508,7 @@ func TestWatchModel_MultiTargetRolloutResumingAwaitsItsTargets(t *testing.T) {
 
 	view := m.View().Content
 	assert.True(t, strings.HasPrefix(view, m.spinner.View()+"Resuming on all 2 targets...\n"), "the state line spins while the start lands:\n%s", view)
-	assert.Contains(t, view, "~ orders: "+templates.ANSICyan+"🔄 Resuming..."+templates.ANSIReset+"\n")
+	assert.Contains(t, view, "~ orders: "+templates.ANSICyan()+"🔄 Resuming..."+templates.ANSIReset()+"\n")
 	assert.Contains(t, view, "ESC to detach")
 	assert.NotContains(t, view, "Apply stopped")
 	assert.NotContains(t, view, "schemabot start")

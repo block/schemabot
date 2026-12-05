@@ -258,13 +258,13 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 		}
 	}
 	if converged > 0 {
-		fmt.Fprintf(b, "  %s%d of %d targets already had this schema; nothing ran there.%s\n", ANSIDim, converged, len(g.Members), ANSIReset)
+		fmt.Fprintf(b, "  %s%d of %d targets already had this schema; nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
 	}
 	// A target no block lists is counted here instead: one that has not
 	// reported when the reporting targets run different changes, or when no
 	// target has reported and there is no block to list it under.
 	if silent > 0 && (len(signatures) > 1 || len(rolled) == 0) {
-		fmt.Fprintf(b, "  %s%d of %d targets have not reported progress yet.%s\n", ANSIDim, silent, len(g.Members), ANSIReset)
+		fmt.Fprintf(b, "  %s%d of %d targets have not reported progress yet.%s\n", ANSIDim(), silent, len(g.Members), ANSIReset())
 	}
 }
 
@@ -856,23 +856,23 @@ func writeTargetAttention(b *strings.Builder, v RolloutView, g presentation.Grou
 	if !strings.HasSuffix(b.String(), "\n\n") {
 		b.WriteString("\n")
 	}
-	fmt.Fprintf(b, "  %sTargets needing attention:%s\n", ANSIBold, ANSIReset)
+	fmt.Fprintf(b, "  %sTargets needing attention:%s\n", ANSIBold(), ANSIReset())
 	for _, i := range attention[:min(len(attention), rolloutAttentionLimit)] {
 		d := v.Model.Deployments[i]
 		line := fmt.Sprintf("    %s %s — %s", d.Emoji, memberTargetName(d), d.Label)
 		if d.Error != "" {
 			line += ": " + d.Error
 		}
-		fmt.Fprintf(b, "%s%s%s\n", ANSIRed, line, ANSIReset)
+		fmt.Fprintf(b, "%s%s%s\n", ANSIRed(), line, ANSIReset())
 		if externalOperationID := d.ExternalOperationID; externalOperationID != "" {
-			fmt.Fprintf(b, "      %sExternal operation ID: %s%s\n", ANSIDim, externalOperationID, ANSIReset)
+			fmt.Fprintf(b, "      %sExternal operation ID: %s%s\n", ANSIDim(), externalOperationID, ANSIReset())
 		}
 		if externalID := d.ExternalID; externalID != "" {
-			fmt.Fprintf(b, "      %sExternal apply ID: %s%s\n", ANSIDim, externalID, ANSIReset)
+			fmt.Fprintf(b, "      %sExternal apply ID: %s%s\n", ANSIDim(), externalID, ANSIReset())
 		}
 	}
 	if more := len(attention) - rolloutAttentionLimit; more > 0 {
-		fmt.Fprintf(b, "    %s…and %d more%s\n", ANSIDim, more, ANSIReset)
+		fmt.Fprintf(b, "    %s…and %d more%s\n", ANSIDim(), more, ANSIReset())
 	}
 }
 
@@ -965,5 +965,5 @@ func ControlCommand(verb, applyID, environment string) string {
 // FormatNextCommand renders a labelled command on a line of its own, so it
 // can be copied whole.
 func FormatNextCommand(label, command string) string {
-	return fmt.Sprintf("%s:\n  %s%s%s\n", label, ANSICyan, command, ANSIReset)
+	return fmt.Sprintf("%s:\n  %s%s%s\n", label, ANSICyan(), command, ANSIReset())
 }

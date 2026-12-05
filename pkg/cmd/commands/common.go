@@ -474,12 +474,16 @@ func withLoading(message string, show bool, fn func() error) error {
 			return
 		}
 
+		dim, reset := "", ""
+		if ui.WriterSupportsColors(loadingSpinnerWriter) {
+			dim, reset = templates.SGRDim, templates.SGRReset
+		}
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
 
 		for {
-			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, templates.ANSIReset); err != nil {
+			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, reset); err != nil {
 				return
 			}
 			frame++
@@ -538,6 +542,10 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		dim, reset := "", ""
+		if ui.WriterSupportsColors(loadingSpinnerWriter) {
+			dim, reset = templates.SGRDim, templates.SGRReset
+		}
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
@@ -546,7 +554,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 			current := message
 			mu.Unlock()
 			if current != "" {
-				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, templates.ANSIReset); err != nil {
+				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, reset); err != nil {
 					return
 				}
 			}
