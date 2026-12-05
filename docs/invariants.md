@@ -351,8 +351,9 @@ delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exe
 its rendering surfaces by `pkg/webhook/templates/hostile_identifier_test.go`), and the prose
 escaper that writes a mention as code and a character reference as text (`escapeProse` in
 `pkg/webhook/templates/fence.go`), applied to a lint or unsafe change reason that quotes such
-names outside any code span (`markdownReason`, also there) and to engine reasons, exempt-table
-reasons, per-deployment apply refusals, and throttle reasons
+names outside any code span (`markdownReason`, also there), to engine reasons outside the code
+spans the engine wrote (`engineReasonMarkdown`), and to exempt-table reasons, per-deployment apply
+refusals, and throttle reasons
 (`pkg/webhook/templates/plan.go`, `pkg/webhook/templates/apply.go`); the command error line
 (`userFacingError` in `pkg/webhook/error_comment.go`); the Check Run
 summary sanitizer and its markup escaper (`pkg/webhook/check_publisher.go`); the drift summary
