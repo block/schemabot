@@ -242,36 +242,76 @@ func TestApplyCommandCorePRChangesCheckFailureHidesTheCause(t *testing.T) {
 	assert.NotContains(t, body, "/repos/octocat/hello-world/pulls/1/files")
 }
 
-// An apply on a pull request past GitHub's changed-file cap fails the same way
-// on every attempt, so the comment says to split the pull request instead of
-// advising another run.
-func TestApplyCommandCorePRPastFileCapNamesTheCap(t *testing.T) {
-	h, mux, comments := newFanOutSkipHandler(t, nonAggregateConfig())
-	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
-		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-			"head": map[string]any{"sha": "abc123", "ref": "feature-branch"},
-			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
-			"user": map[string]any{"login": "testuser"},
-		}))
-	})
-	var pages atomic.Int64
-	servePRFileListPastCap(t, mux, 1, &pages, "")
+// prFileCapApplyLine is the comment line an apply or apply-confirm on a pull
+// request past GitHub's changed-file cap gets.
+const prFileCapApplyLine = "SchemaBot cannot apply this pull request. " +
+	"This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. " +
+	"Running the command again returns the same list. " +
+	"Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
 
-	_, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply})
-
-	require.ErrorIs(t, err, ghclient.ErrPRFilesIncomplete)
-	body := requireComment(t, comments, "file cap apply comment")
-	assert.Contains(t, body, "SchemaBot cannot apply this pull request. "+
-		"This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. "+
-		"Running the command again returns the same list. "+
-		"Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request.")
-	assert.NotContains(t, body, planControlRetryLine)
+// applyCommandCores runs each apply command's core with the same arguments.
+var applyCommandCores = []struct {
+	action string
+	run    func(*Handler, *testing.T, string) (bool, error)
+}{
+	{action.Apply, func(h *Handler, t *testing.T, repo string) (bool, error) {
+		return h.applyCommandCore(t.Context(), repo, 1, "staging", "", 12345, "hubot", CommandResult{Action: action.Apply})
+	}},
+	{action.ApplyConfirm, func(h *Handler, t *testing.T, repo string) (bool, error) {
+		return h.applyConfirmCommandCore(t.Context(), repo, 1, "staging", "", 12345, "hubot", CommandResult{Action: action.ApplyConfirm})
+	}},
 }
 
-// An apply whose read of the pull request's changed files is
-// refused by the quota reserve says when the reserve lifts instead of advising
-// another run, which the same reserve would refuse again. The refusal's own
-// text, which names the refused read and the quota figures, stays in the log.
+// An apply or apply-confirm on a pull request past GitHub's changed-file cap
+// fails the same way on every attempt, so the comment says to split the pull
+// request instead of advising another run.
+func TestApplyCommandCorePRPastFileCapNamesTheCap(t *testing.T) {
+	for _, core := range applyCommandCores {
+		t.Run(core.action, func(t *testing.T) {
+			h, mux, comments := newFanOutSkipHandler(t, nonAggregateConfig())
+			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+					"head": map[string]any{"sha": "abc123", "ref": "feature-branch"},
+					"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+					"user": map[string]any{"login": "testuser"},
+				}))
+			})
+			var pages atomic.Int64
+			servePRFileListPastCap(t, mux, 1, &pages, "")
+
+			_, err := core.run(h, t, "octocat/hello-world")
+
+			require.ErrorIs(t, err, ghclient.ErrPRFilesIncomplete)
+			body := requireComment(t, comments, "file cap apply comment")
+			assert.Contains(t, body, prFileCapApplyLine)
+			assert.NotContains(t, body, planControlRetryLine)
+		})
+	}
+}
+
+// With the PR database limit on, the limit's own read of the changed files is
+// the first to hit GitHub's cap, so that check's comment says to split the
+// pull request too rather than to retry.
+func TestApplyCommandCoreAdmissionPastFileCapNamesTheCap(t *testing.T) {
+	for _, core := range applyCommandCores {
+		t.Run(core.action, func(t *testing.T) {
+			f := newSchemaCapTestFixture(t, 0, 0, api.PRSchemaCapConfig{Label: schemaCapTestLabel}, nil)
+			f.truncated.Store(true)
+
+			_, err := core.run(f.Handler, t, schemaCapTestRepo)
+
+			require.ErrorIs(t, err, ghclient.ErrPRFilesIncomplete)
+			body := requireComment(t, f.comments, "admission file cap comment")
+			assert.Contains(t, body, prFileCapApplyLine)
+			assert.NotContains(t, body, "Retry the command")
+		})
+	}
+}
+
+// An apply whose read of the pull request's changed files is refused by the
+// quota reserve says when the reserve lifts instead of advising another run,
+// which the same reserve would refuse again. The refusal's own text, which
+// names the refused read and the quota figures, stays in the log.
 func TestApplyCommandCoreRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 	plain, mux := setupGitHubServer(t)
 	reserve := &refuseSchemaReadsOutsidePublication{}
@@ -318,8 +358,8 @@ func TestApplyCommandCoreRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 	_, refused := errors.AsType[*ghclient.QuotaReservedError](err)
 	require.True(t, refused, "the apply's read of the changed files is refused by the reserve: %v", err)
 	body := requireComment(t, comments, "quota reserve apply comment")
-	assert.Contains(t, body, "SchemaBot is holding back its remaining GitHub API quota for check runs, so the apply did not start. "+
-		"Comment the command again after the quota resets at ")
+	assert.Regexp(t, `SchemaBot is holding back its remaining GitHub API quota for check runs, so the apply did not start\. `+
+		`Comment the command again after the quota resets at \d{2}:\d{2} UTC\.`, body)
 	assert.NotContains(t, body, planControlRetryLine)
 	assert.NotContains(t, body, "/git/trees/")
 }

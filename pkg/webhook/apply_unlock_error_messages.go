@@ -22,6 +22,17 @@ func applyPRChangesCheckFailedMessage(err error, environment string) string {
 	return "SchemaBot could not check the schema changes in this PR" + forEnvironment(environment) + ", so the apply did not start. " + rerunAdvice
 }
 
+// applyAdmissionFailedMessage is the PR comment line for an apply or
+// apply-confirm whose PR database limit check failed without a refusal. The
+// check reads the PR's changed files, so a failure running the command again
+// cannot clear gets the line from prFilesRetryCannotClearMessage.
+func applyAdmissionFailedMessage(err error) string {
+	if message, ok := prFilesRetryCannotClearMessage(err, "apply"); ok {
+		return message
+	}
+	return "Could not verify the PR database limit. Retry the command."
+}
+
 // applyLockCheckFailedMessage is the PR comment line for an apply or
 // apply-confirm that could not read the database's lock.
 func applyLockCheckFailedMessage(database string) string {

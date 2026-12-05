@@ -96,7 +96,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			return false, nil
 		}
 		if !result.SuppressRetryComments {
-			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, "Could not verify the PR database limit. Retry the command.")
+			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyAdmissionFailedMessage(err))
 		}
 		return true, fmt.Errorf("verify PR database limit for %s#%d: %w", repo, pr, err)
 	}
@@ -974,7 +974,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 			return false, nil
 		}
 		if !result.SuppressRetryComments {
-			h.postCommandError(repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, "Could not verify the PR database limit. Retry the command.")
+			h.postCommandError(repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, applyAdmissionFailedMessage(err))
 		}
 		return true, fmt.Errorf("verify PR database limit for %s#%d: %w", repo, pr, err)
 	}
