@@ -1887,9 +1887,11 @@ Every plan summary derives its create, alter, drop, and other DDL totals through
 counter, fed from the statements that surface renders — for a sharded namespace, the distinct
 per-shard statements rather than the namespace-level collapse. The CLI and PR comment may style
 those totals differently, but they report the same table-level operations and unclassified
-statement count. *Enforced:* the shared plan counter and summary renderer
+statement count. When a summary counts a statement, its refused count is the number of changes
+its Cannot apply section counts, including a refusal that carries no statement. *Enforced:* the shared plan counter and summary renderer
 (`pkg/ui/plan_summary.go`); each surface's statement selection (`RenderedTables` in
-`pkg/apitypes/apitypes.go`, `keyspaceStatements` in `pkg/webhook/templates/plan.go`), and the
+`pkg/apitypes/apitypes.go`, `keyspaceStatements` in `pkg/webhook/templates/plan.go`), the count
+of refusals without a statement (`BlockedChange.WithoutStatement` in `pkg/apitypes/apitypes.go`), and the
 multi-environment CLI deduplication fingerprint (`planFingerprint` in `pkg/cmd/commands/plan.go`).
 
 ### UX-7: A table's copy progress across targets reads the same on every surface
