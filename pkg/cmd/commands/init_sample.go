@@ -170,6 +170,9 @@ type initStartChoice struct {
 	sample         bool
 	choosingEngine bool
 	confirmed      bool
+	// width and height are the terminal's, once Bubble Tea has reported
+	// them. Zero means not yet known.
+	width, height int
 }
 
 // sampleEngines are the engines the second screen offers, in the order it
@@ -197,6 +200,9 @@ func (m *initStartChoice) choices() int {
 	return 2
 }
 func (m *initStartChoice) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if size, ok := msg.(tea.WindowSizeMsg); ok {
+		m.width, m.height = size.Width, size.Height
+	}
 	if key, ok := msg.(tea.KeyPressMsg); ok {
 		switch key.String() {
 		case "up", "k":
@@ -230,11 +236,29 @@ func (m *initStartChoice) View() tea.View {
 	return tea.NewView(m.render())
 }
 
+// render opens with the logo when the screen fits the terminal, and with the
+// one-line heading when the terminal is too short or too narrow for it.
+// Bubble Tea keeps the bottom rows of a screen taller than the terminal, so
+// an oversized logo would lose its own top rows rather than a choice.
 func (m *initStartChoice) render() string {
 	if m.confirmed {
 		return ""
 	}
 	s := m.styles
+	// The screen indents the heading two cells, and the terminal wraps
+	// anything wider than itself.
+	heading := s.Logo
+	if m.width > 0 {
+		heading = logoHeading(s, m.width-2)
+	}
+	view := m.view(s, heading)
+	if m.height > 0 && len(strings.Split(view, "\n")) > m.height {
+		return m.view(s, s.Brand)
+	}
+	return view
+}
+
+func (m *initStartChoice) view(s termui.Styles, heading func(task string) string) string {
 	blue, muted := s.Accent.Bold(true), s.Muted
 	var b strings.Builder
 	title := "What would you like to try?"
@@ -246,7 +270,7 @@ func (m *initStartChoice) render() string {
 			choices = append(choices, struct{ label, hint string }{e.label, e.hint})
 		}
 	}
-	b.WriteString("\n  " + s.Brand("get started") + "\n\n  " + s.Bold.Render(title) + "\n\n")
+	b.WriteString("\n" + termui.Indent(heading("get started"), "  ") + "\n\n  " + s.Bold.Render(title) + "\n\n")
 	for i, choice := range choices {
 		label := "  " + choice.label
 		if i == m.choice {

@@ -902,3 +902,23 @@ func TestInitSummariesStripControlText(t *testing.T) {
 	assert.NotContains(t, skipped, "\x1b")
 	assert.NotContains(t, skipped, "\u202e")
 }
+
+// The wizard opens with the logo when the screen fits under it. On a short
+// terminal it uses the one-line heading instead, so both engines stay in view
+// and the operator never picks one they cannot see.
+func TestInitWizardDropsTheLogoOnAShortTerminal(t *testing.T) {
+	m := newInitWizard(&InitCmd{}, "default", io.Discard)
+	m.styles = termui.New(io.Discard, true)
+
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+	tall := stripANSI(m.View().Content)
+	assert.Contains(t, tall, "╭─", "a tall terminal shows the logo")
+	assert.Contains(t, tall, "PostgreSQL")
+
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	short := stripANSI(m.View().Content)
+	assert.NotContains(t, short, "╭─")
+	assert.Contains(t, short, "SchemaBot  /  connect")
+	assert.Contains(t, short, "MySQL")
+	assert.Contains(t, short, "PostgreSQL", "both engines stay in view")
+}
