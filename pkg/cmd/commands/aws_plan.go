@@ -28,6 +28,9 @@ type awsStyles struct {
 	amber    lipgloss.Style
 	red      lipgloss.Style
 	border   lipgloss.Style
+	sky      lipgloss.Style
+	violet   lipgloss.Style
+	pink     lipgloss.Style
 }
 
 func newAWSStyles(out io.Writer) awsStyles {
@@ -38,10 +41,6 @@ func newAWSStyles(out io.Writer) awsStyles {
 // like the rest of the CLI. Without color every style is plain, and none of
 // them asks the terminal for its background.
 func awsStylesFrom(t termui.Styles) awsStyles {
-	border := t.Renderer.NewStyle()
-	if t.Color {
-		border = border.Foreground(lipgloss.AdaptiveColor{Light: "#D1D9E0", Dark: "#3D444D"})
-	}
 	return awsStyles{
 		renderer: t.Renderer,
 		colors:   t.Color,
@@ -51,7 +50,10 @@ func awsStylesFrom(t termui.Styles) awsStyles {
 		green:    t.Success,
 		amber:    t.Warning,
 		red:      t.Danger,
-		border:   border,
+		border:   t.Slate,
+		sky:      t.Sky,
+		violet:   t.Violet,
+		pink:     t.Pink,
 	}
 }
 
@@ -123,17 +125,17 @@ func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
 	var body []string
 	body = append(body, "")
 	for _, r := range rows {
-		left := fmt.Sprintf("%s %s %s", r.sign, s.bold.Render(padRight(r.name, 20)), s.faint.Render(r.detail))
-		body = append(body, joinEnds(left, r.cost, awsPlanWidth-4))
+		left := fmt.Sprintf("%s %s %s", r.sign, s.sky.Bold(true).Render(padRight(r.name, 20)), s.faint.Render(r.detail))
+		body = append(body, joinEnds(left, s.amber.Render(r.cost), awsPlanWidth-4))
 	}
 	body = append(body, "")
 	total := awsdeploy.TotalHourly(costs)
 	body = append(body, fmt.Sprintf("%s %s %s %s", s.faint.Render(padRight("Cost", 7)),
-		s.bold.Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
-		s.bold.Render(fmt.Sprintf("≈ $%.0f a month", total*awsdeploy.HoursPerMonth))))
+		s.amber.Bold(true).Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
+		s.amber.Bold(true).Render(fmt.Sprintf("≈ $%.0f a month", total*awsdeploy.HoursPerMonth))))
 	body = append(body, s.faint.Render(padRight("", 7)+" on-demand prices, billed to this account"))
 	body = append(body, s.faint.Render(padRight("Image", 7))+" "+p.Image)
-	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.blue.Render(p.Undo))
+	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.pink.Render(p.Undo))
 	body = append(body, "")
 	return drawBox(s, verb, body, awsPlanWidth)
 }
@@ -151,7 +153,7 @@ func monthly(dollars float64) string {
 func drawBox(s awsStyles, title string, lines []string, width int) string {
 	var b strings.Builder
 	top := "╭─ " + title + " " + strings.Repeat("─", max(0, width-lipgloss.Width(title)-3)) + "╮"
-	b.WriteString("  " + s.border.Render("╭─ ") + s.bold.Render(title) + s.border.Render(strings.TrimPrefix(top, "╭─ "+title)) + "\n")
+	b.WriteString("  " + s.border.Render("╭─ ") + s.blue.Bold(true).Render(title) + s.border.Render(strings.TrimPrefix(top, "╭─ "+title)) + "\n")
 	for _, line := range lines {
 		pad := max(0, width-2-lipgloss.Width(line))
 		b.WriteString("  " + s.border.Render("│") + "  " + line + strings.Repeat(" ", pad) + s.border.Render("│") + "\n")

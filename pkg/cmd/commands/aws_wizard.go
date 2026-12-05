@@ -206,7 +206,7 @@ func (m *awsCreateWizard) end(outcome awsWizardOutcome, err error) tea.Cmd {
 func (m *awsCreateWizard) View() string {
 	s := m.styles
 	var b strings.Builder
-	b.WriteString("\n  " + s.Brand("create on AWS") + "\n\n")
+	b.WriteString("\n" + termui.Indent(s.Logo("create on AWS"), "  ") + "\n\n")
 	if m.identity.Account == "" {
 		b.WriteString(m.signInView())
 		return b.String()
@@ -217,7 +217,7 @@ func (m *awsCreateWizard) View() string {
 		if m.engineSource != "" {
 			source = "  " + s.Muted.Render(m.engineSource)
 		}
-		b.WriteString(m.row(s.Success.Render(termui.GlyphDone), "Database", s.Bold.Render(engineTitle(m.engine))+source))
+		b.WriteString(m.row(s.Success.Render(termui.GlyphDone), "Database", s.Violet.Bold(true).Render(engineTitle(m.engine))+source))
 	}
 	switch m.stage {
 	case awsWizardChoosingDatabase:
@@ -257,20 +257,20 @@ func (m *awsCreateWizard) signInView() string {
 func (m *awsCreateWizard) identityView() string {
 	s := m.styles
 	done := s.Success.Render(termui.GlyphDone)
-	account := s.Bold.Render(formatAWSAccount(m.identity.Account))
+	account := s.Accent.Bold(true).Render(formatAWSAccount(m.identity.Account))
 	if m.identity.Alias != "" {
-		account += "  " + m.identity.Alias
+		account += "  " + s.Violet.Render(m.identity.Alias)
 	}
 	var b strings.Builder
 	b.WriteString(m.row(done, "Account", account))
-	b.WriteString(m.row(" ", "", s.Muted.Render(shortARN(m.identity.ARN)+" · AWS profile "+m.profile)))
-	region := s.Bold.Render(m.identity.Config.Region)
+	b.WriteString(m.row(" ", "", s.Muted.Render(shortARN(m.identity.ARN)+" · AWS profile ")+s.Pink.Render(m.profile)))
+	region := s.Sky.Bold(true).Render(m.identity.Config.Region)
 	b.WriteString(m.row(done, "Region", region+"  "+s.Muted.Render(m.identity.RegionSource+" · --region changes it")))
 	return b.String()
 }
 
 func (m *awsCreateWizard) row(glyph, label, value string) string {
-	return fmt.Sprintf("  %s %s %s\n", glyph, padRight(label, 9), value)
+	return fmt.Sprintf("  %s %s %s\n", glyph, m.styles.Muted.Render(padRight(label, 9)), value)
 }
 
 func (m *awsCreateWizard) databaseView() string {
@@ -323,11 +323,7 @@ func (m *awsCreateWizard) endedView() string {
 // shimmer passing over it. Without color the marker stands still.
 func (m *awsCreateWizard) running(label string) string {
 	s := m.styles
-	marker := termui.GlyphRunning
-	if s.Color {
-		marker = termui.Spinner(m.frame)
-	}
-	return "  " + s.Accent.Render(marker) + " " + s.Shimmer(label, m.frame) + "\n"
+	return "  " + s.Running(m.frame) + " " + s.Shimmer(label, m.frame) + "\n"
 }
 
 // awsWizardInput is what the wizard needs from create.

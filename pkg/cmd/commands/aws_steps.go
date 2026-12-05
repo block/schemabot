@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"sort"
 	"strings"
@@ -184,11 +183,7 @@ func (m *awsStepList) View() string {
 		case awsStepPending:
 			marker, title = s.Muted.Render(termui.GlyphPending), s.Muted.Render(step.Title)
 		case awsStepRunning:
-			marker = termui.GlyphRunning
-			if s.Color {
-				marker = termui.Spinner(m.frame)
-			}
-			marker, title = s.Accent.Render(marker), s.Shimmer(step.Title, m.frame)
+			marker, title = s.Running(m.frame), s.Shimmer(step.Title, m.frame)
 			if elapsed := m.now().Sub(state.started); elapsed >= time.Second {
 				right = s.Muted.Render(termui.Elapsed(elapsed))
 			}
@@ -229,7 +224,7 @@ func (m *awsStepList) runningDetail(step awsStep) string {
 	var lines []string
 	if m.total > 0 {
 		fraction := float64(m.done) / float64(m.total)
-		lines = append(lines, m.bar(fraction)+" "+s.Muted.Render(fmt.Sprintf("%d of %d resources", m.done, m.total)))
+		lines = append(lines, s.Bar(fraction, awsStepBarWidth)+" "+s.Muted.Render(fmt.Sprintf("%d of %d resources", m.done, m.total)))
 	}
 	if len(m.working) > 0 {
 		longest := m.working[0]
@@ -255,11 +250,6 @@ func (m *awsStepList) runningDetail(step awsStep) string {
 
 // awsStepBarWidth is how many columns the bar under the apply takes.
 const awsStepBarWidth = 24
-
-func (m *awsStepList) bar(fraction float64) string {
-	filled := int(math.Round(max(0, min(1, fraction)) * awsStepBarWidth))
-	return m.styles.Accent.Render(strings.Repeat("━", filled)) + m.styles.Muted.Render(strings.Repeat("─", awsStepBarWidth-filled))
-}
 
 func actionVerb(action string) string {
 	switch action {

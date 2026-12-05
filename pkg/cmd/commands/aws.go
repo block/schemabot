@@ -324,7 +324,7 @@ func printAWSRunning(out io.Writer, style awsStyles, url, profile string, madeDe
 	if madeDefault {
 		profileNote += ", and is your default profile"
 	}
-	_, _ = fmt.Fprintf(out, "    %s\n\n  Try it\n    %s\n", style.faint.Render(profileNote+"."), style.blue.Render(cliname.Name()+" databases"+profileFlag))
+	_, _ = fmt.Fprintf(out, "    %s\n\n  Try it\n    %s\n", style.faint.Render(profileNote+"."), style.pink.Render(cliname.Name()+" databases"+profileFlag))
 }
 
 // sources picks the module and image the setup runs. A release uses its own
