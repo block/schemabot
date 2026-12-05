@@ -595,25 +595,33 @@ func requireControlScope(applyID, environment string) error {
 	return nil
 }
 
+// environmentRequiredError is a control command's refusal to act without -e,
+// written as plain sentences so the CLI's "Error:" is the only prefix.
+type environmentRequiredError struct {
+	message string
+}
+
+func (e *environmentRequiredError) Error() string { return e.message }
+
 // controlEnvironmentRequired is the refusal of a control operation that named
 // an apply but no environment. A control operation changes the apply, so the
 // environment stays explicit, but the operator should not have to look it up:
 // one read of the apply, which the server answers by its ID alone, says which
-// environment it ran in. When that read fails, the refusal says where to look.
+// environment it ran in. When that read fails, the refusal says how to find it.
 func controlEnvironmentRequired(endpoint, applyID string) error {
 	safeID := ui.TerminalSafeLine(applyID)
 	progress, err := client.GetProgress(endpoint, applyID)
 	switch {
 	case err == nil && ui.TerminalSafeLine(progress.Environment) != "":
 		environment := ui.TerminalSafeLine(progress.Environment)
-		return fmt.Errorf("--environment is required: apply %s ran in %s. Rerun with -e %s", safeID, environment, environment)
+		return &environmentRequiredError{message: fmt.Sprintf("apply %s ran in %s. Rerun with -e %s.", safeID, environment, environment)}
 	case serverHasNoSuchApply(err):
 		return applyNotFound(applyID)
 	case err != nil:
 		slog.Debug("could not read the apply to name its environment", "apply_id", applyID, "error", err)
 	}
-	return fmt.Errorf("--environment is required. Rerun with -e set to the environment apply %s ran in; %s shows it",
-		safeID, cliname.Command("status", safeID))
+	return &environmentRequiredError{message: fmt.Sprintf("pass -e <environment>. Run %s to see which environment apply %s ran in.",
+		cliname.Command("status", safeID), safeID)}
 }
 
 // noteApplyEnvironmentMismatch writes one line to stderr when an operator named

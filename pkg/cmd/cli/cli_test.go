@@ -38,8 +38,7 @@ func TestRollbackRequiresEnvironmentFlag(t *testing.T) {
 	err = ctx.Run(&cli.Globals)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "--environment is required")
-	assert.Contains(t, err.Error(), "-e")
+	assert.Contains(t, err.Error(), "pass -e <environment>")
 }
 
 func TestStorageResyncIdentitySequencesIsInvocable(t *testing.T) {

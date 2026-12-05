@@ -149,7 +149,7 @@ func TestControlCommandsWithoutAnEnvironmentNameTheEnvironmentTheApplyRanIn(t *t
 			_, err := runControlCmd(server.URL, tc.run)
 
 			require.Error(t, err)
-			assert.Equal(t, "--environment is required: apply "+controlTestApplyID+" ran in development. Rerun with -e development", err.Error())
+			assert.Equal(t, "apply "+controlTestApplyID+" ran in development. Rerun with -e development.", err.Error())
 			assert.Empty(t, *requests)
 		})
 	}
@@ -165,7 +165,7 @@ func TestControlEnvironmentRequiredWhenTheApplyCannotBeRead(t *testing.T) {
 		_, err := resolveControlFlags(server.URL, "", controlTestApplyID, "")
 
 		require.Error(t, err)
-		assert.Equal(t, "--environment is required. Rerun with -e set to the environment apply "+controlTestApplyID+" ran in; schemabot status "+controlTestApplyID+" shows it", err.Error())
+		assert.Equal(t, "pass -e <environment>. Run schemabot status "+controlTestApplyID+" to see which environment apply "+controlTestApplyID+" ran in.", err.Error())
 	})
 
 	t.Run("no such apply", func(t *testing.T) {
@@ -183,7 +183,7 @@ func TestControlEnvironmentRequiredWhenTheApplyCannotBeRead(t *testing.T) {
 		_, err := resolveControlFlags(server.URL, "", controlTestApplyID, "")
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "--environment is required. Rerun with -e set to the environment")
+		assert.Contains(t, err.Error(), "pass -e <environment>. Run schemabot status")
 	})
 }
 

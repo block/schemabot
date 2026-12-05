@@ -1690,7 +1690,7 @@ environment. Without it they refuse and name the environment the apply ran in:
 
 ```console
 $ schemabot cancel apply-0000000000000001 -y
-Error: --environment is required: apply apply-0000000000000001 ran in development. Rerun with -e development
+Error: apply apply-0000000000000001 ran in development. Rerun with -e development.
 ```
 
 Prefer structured output when another program consumes the result:
