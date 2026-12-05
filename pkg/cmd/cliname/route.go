@@ -44,26 +44,6 @@ func Route() []Flag {
 	return nil
 }
 
-var environments atomic.Pointer[[]string]
-
-// SetEnvironments records the environments the CLI is configured for, so a hint
-// that suggests -e can give a real one as its example. A wrapper that routes on
-// -e records the environments it can reach, next to the route. An empty call
-// clears them.
-func SetEnvironments(names ...string) {
-	recorded := append([]string(nil), names...)
-	environments.Store(&recorded)
-}
-
-// Environments returns the recorded environments in the order they were
-// recorded, or nil when none were.
-func Environments() []string {
-	if p := environments.Load(); p != nil {
-		return append([]string(nil), (*p)...)
-	}
-	return nil
-}
-
 // RouteValue returns the value of the recorded routing flag name, under any
 // spelling the CLI accepts for it, and whether one was recorded. A wrapper
 // that routes on -e records the environment this way, so a message can name

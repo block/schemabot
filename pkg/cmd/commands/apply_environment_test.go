@@ -74,39 +74,17 @@ func TestApplyReadsNameTheEnvironmentTheyCheckedWhenTheApplyIsNotThere(t *testin
 	}
 }
 
-// The example in the rerun hint is an environment the CLI is configured for
-// other than the one already checked, since repeating the checked one would
-// repeat the lookup that just failed. With no other to offer, the hint gives
-// the flag alone.
-func TestApplyNotFoundExampleDiffersFromTheCheckedEnvironment(t *testing.T) {
-	checkedPrefix := "apply " + controlTestApplyID + " isn't in development; it may have run in another environment. "
-	for name, tc := range map[string]struct {
-		configured []string
-		want       string
-	}{
-		"skips the checked environment": {
-			configured: []string{"development", "staging"},
-			want:       "Rerun with -e <environment>, for example schemabot status " + controlTestApplyID + " -e staging",
-		},
-		"skips it in any case": {
-			configured: []string{"Development", "production"},
-			want:       "Rerun with -e <environment>, for example schemabot status " + controlTestApplyID + " -e production",
-		},
-		"only the checked environment is known": {configured: []string{"development"}, want: "Rerun with -e <environment>."},
-		"no environments are known":             {want: "Rerun with -e <environment>."},
-	} {
-		t.Run(name, func(t *testing.T) {
-			routeEnvironment(t, "-e", "development")
-			cliname.SetEnvironments(tc.configured...)
-			t.Cleanup(func() { cliname.SetEnvironments() })
+// The rerun hint never suggests the environment already checked, since that
+// would repeat the lookup that just failed.
+func TestApplyNotFoundHintDoesNotRepeatTheCheckedEnvironment(t *testing.T) {
+	routeEnvironment(t, "-e", "development")
 
-			err := applyNotFound(controlTestApplyID)
+	err := applyNotFound(controlTestApplyID)
 
-			var notFound *NotFoundError
-			require.ErrorAs(t, err, &notFound)
-			assert.Equal(t, checkedPrefix+tc.want, err.Error())
-		})
-	}
+	var notFound *NotFoundError
+	require.ErrorAs(t, err, &notFound)
+	assert.Equal(t, "apply "+controlTestApplyID+" isn't in development; it may have run in another environment. Rerun with -e <environment>.", err.Error())
+	assert.NotContains(t, err.Error(), "-e development")
 }
 
 // A CLI with no environment routing has one server per run, so -e would not

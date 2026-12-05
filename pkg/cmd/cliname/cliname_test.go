@@ -159,17 +159,3 @@ func TestRouteValue(t *testing.T) {
 	assert.True(t, ok, "a recorded long spelling answers the short one")
 	assert.Equal(t, "staging", value)
 }
-
-// A wrapper records the environments it can reach, and a hint reads them back
-// in the order recorded. Clearing them leaves none.
-func TestEnvironments(t *testing.T) {
-	t.Cleanup(func() { SetEnvironments() })
-
-	assert.Empty(t, Environments())
-
-	SetEnvironments("staging", "production")
-	assert.Equal(t, []string{"staging", "production"}, Environments())
-
-	SetEnvironments()
-	assert.Empty(t, Environments())
-}

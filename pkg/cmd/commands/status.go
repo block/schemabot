@@ -11,7 +11,6 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
-	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -300,26 +299,11 @@ func showApplyByID(endpoint, applyID, environment string, outputJSON, showLoader
 // answer sends the operator to the applies the server does list.
 func applyNotFound(applyID string) error {
 	if environment, ok := cliname.RouteValue("-e"); ok && environment != "" {
-		return &NotFoundError{Message: fmt.Sprintf("apply %s isn't in %s; it may have run in another environment. %s",
-			ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment), rerunInAnotherEnvironment(applyID, environment))}
+		return &NotFoundError{Message: fmt.Sprintf("apply %s isn't in %s; it may have run in another environment. Rerun with -e <environment>.",
+			ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment))}
 	}
 	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies %s lists",
 		applyID, cliname.Command("status"))}
-}
-
-// rerunInAnotherEnvironment tells the operator to rerun the lookup with -e. The
-// example uses an environment the CLI is configured for other than the one
-// already checked, since repeating that one would repeat the lookup that just
-// failed. When the CLI knows no other, it gives the flag alone.
-func rerunInAnotherEnvironment(applyID, checked string) string {
-	for _, candidate := range cliname.Environments() {
-		if candidate == "" || storage.CanonicalKey(candidate) == storage.CanonicalKey(checked) {
-			continue
-		}
-		return fmt.Sprintf("Rerun with -e <environment>, for example %s",
-			cliname.Command("status", ui.TerminalSafeLine(applyID), "-e", ui.TerminalSafeLine(candidate)))
-	}
-	return "Rerun with -e <environment>."
 }
 
 // serverHasNoSuchApply reports whether the server answered that it has no
