@@ -436,6 +436,9 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 				PlannedRows:         plannedRows,
 			})
 			allInstant = allInstant && t.IsInstant
+			if t.ConstraintsRemoved {
+				rolled.ConstraintsRemovedTargets++
+			}
 			if t.EstimatedBytes == nil {
 				allSized = false
 			} else {
@@ -480,6 +483,7 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 		}
 	}
 	rolled.Status = presentation.RollupTaskStatus(statuses)
+	rolled.ConstraintsRemoved = rolled.ConstraintsRemovedTargets > 0 && rolled.ConstraintsRemovedTargets == len(members)
 	rolled.IsInstant = reported > 0 && allInstant
 	if allPlanned && reported > 0 {
 		rolled.EstimatedRows = &plannedAll

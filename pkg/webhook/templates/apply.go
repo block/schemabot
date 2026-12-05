@@ -785,7 +785,7 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		return
 	}
 
-	var completed, running, catchingUp, checksumming, queued, waiting, failed, retrying, stopped, recovering, cutting, cancelled, other int
+	var completed, removed, running, catchingUp, checksumming, queued, waiting, failed, retrying, stopped, recovering, cutting, cancelled, other int
 	var runningTables []TableProgressData
 	var runningEstimateExceeded bool
 
@@ -799,6 +799,10 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		}
 		switch state.NormalizeTaskStatus(t.Status) {
 		case state.Task.Completed:
+			if t.ConstraintsRemoved {
+				removed++
+				continue
+			}
 			completed++
 		case state.Task.Running:
 			running++
@@ -842,6 +846,9 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 	// For single-table: "running (45%)" or "waiting for cutover" (no fractions)
 	if completed > 0 && multi {
 		parts = append(parts, fmt.Sprintf("%d/%d complete", completed, total))
+	}
+	if removed > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", removed, strings.ToLower(presentation.ConstraintsRemovedLabel)))
 	}
 	if running > 0 {
 		label := "running"
@@ -1178,6 +1185,13 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		writePlannedRows(sb, table.EstimatedRows, table.EstimatedBytes, "")
 
 	case state.Task.Completed:
+		if table.ConstraintsRemoved {
+			// The statement ran, but what it added is gone, so the row drops
+			// the full bar that would read as a change still on the table.
+			fmt.Fprintf(sb, "**%s**: ↩ %s\n", inlineCode(table.TableName), presentation.ConstraintsRemovedLabel)
+			writeDDLLine(sb, dialect, table.DDL, budget)
+			break
+		}
 		bar := ui.ProgressBarComplete()
 		fmt.Fprintf(sb, "**%s**: %s \u2705 Complete\n", inlineCode(table.TableName), bar)
 		writeDDLLine(sb, dialect, table.DDL, budget)

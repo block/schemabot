@@ -342,12 +342,19 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	// started.
 	var cancelled, neverStarted int
 	var running int
+	// removed counts the completed targets where SchemaBot removed the
+	// constraints the step added.
+	var removed int
 	statuses := make([]string, len(cells))
 	for i, c := range cells {
 		statuses[i] = c.Status
 		switch state.NormalizeTaskStatus(c.Status) {
 		case state.Task.Completed, state.Task.RevertWindow:
 			// A target in its revert window has completed the change.
+			if c.ConstraintsRemoved {
+				removed++
+				continue
+			}
 			done++
 		case state.Task.Pending:
 			queued++
@@ -402,6 +409,11 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 		// Complete on some targets and queued on the rest: the change is live
 		// where it completed, so the line leads with that, not with Queued.
 		fmt.Fprintf(sb, "**%s**: %s on %d of %d targets%s\n", name, shardedTableStatusPhrase(state.Task.Completed), done, len(cells), presentation.TargetCoverage(0, 0, pending, 0, 0, presentation.RunningCopying, pendingWord))
+		writeDDL()
+		return
+	}
+	if removed > 0 && status == state.Task.Completed {
+		writeRemovedConstraintTargets(sb, name, removed, done, len(cells))
 		writeDDL()
 		return
 	}
@@ -630,4 +642,15 @@ func memberTarget(d presentation.Deployment) string {
 		return d.Name
 	}
 	return d.Target
+}
+
+// writeRemovedConstraintTargets writes the line for a step that completed on
+// every target where SchemaBot then removed the constraints it added on some
+// or all of them, so no target reads as keeping a change it no longer has.
+func writeRemovedConstraintTargets(sb *strings.Builder, name string, removed, kept, targets int) {
+	if kept == 0 {
+		fmt.Fprintf(sb, "**%s**: ↩ %s (%s)\n", name, presentation.ConstraintsRemovedLabel, targetNoun.Count(targets))
+		return
+	}
+	fmt.Fprintf(sb, "**%s**: %s on %d of %d targets · ↩ %s on %d\n", name, shardedTableStatusPhrase(state.Task.Completed), kept, targets, presentation.ConstraintsRemovedLabel, removed)
 }

@@ -382,7 +382,14 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 	// that fails part-way has still moved the copy, and the entry naming where
 	// it went is what an operator follows to recover it.
 	reclaimed := c.recordReleaseResult(ctx, apply, namespace, kind.outcome, withoutReported(result, kind.reported), heldByQualifiedTable(physical, artifacts.heldConstraints))
-	c.markRemovedConstraintTasks(ctx, physical, artifacts.adders, result)
+	// Only the first release, which runs before the apply's outcome is
+	// recorded, marks the steps it undid: the summary posted with the outcome
+	// and the control plane's last read of the apply both carry the mark. A
+	// retry runs after both, so a mark it set would reach neither, and the
+	// apply would read differently on each surface.
+	if kind.left == nil {
+		c.markRemovedConstraintTasks(ctx, physical, artifacts.adders, result)
+	}
 	if err != nil {
 		return reclaimed, remaining, err
 	}

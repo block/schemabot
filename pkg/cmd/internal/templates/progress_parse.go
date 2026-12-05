@@ -142,6 +142,10 @@ type TableProgress struct {
 	// ConstraintsRemoved marks a completed table whose constraints SchemaBot
 	// removed after the apply failed or was cancelled.
 	ConstraintsRemoved bool
+	// ConstraintsRemovedTargets counts, for a table rolled up across
+	// targets, the targets where SchemaBot removed the constraints the step
+	// added. ConstraintsRemoved is set only when that is every target.
+	ConstraintsRemovedTargets int
 	// Shards is the table's per-part progress: one entry per shard, or one per
 	// target when AcrossTargets is set.
 	Shards []ShardProgress

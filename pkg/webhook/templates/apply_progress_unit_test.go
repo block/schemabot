@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/stretchr/testify/assert"
 )
@@ -192,6 +193,48 @@ func TestRenderApplySummaryComment_RemovedConstraintStepIsNotCompleted(t *testin
 			assert.Contains(t, out, "**`users`** — Constraint added, then removed\n")
 			assert.Contains(t, out, "**`sessions`** — Completed\n")
 			assert.Equal(t, 1, strings.Count(out, "— Completed"), "only the step still on the table reads as completed")
+		})
+	}
+}
+
+// A progress comment rendered before the outcome lands shows a step whose
+// constraint SchemaBot removed as removed, both on its row and in the summary
+// line, never as complete.
+func TestRenderTableProgress_RemovedConstraintStep(t *testing.T) {
+	var sb strings.Builder
+	renderTableProgress(&sb, schema.DialectPostgres, TableProgressData{
+		Namespace: "public", TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true,
+		DDL: "ALTER TABLE users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+	}, state.Apply.Running, 1, "", apitypes.BuildWork{}, newDDLBlockBudget(1, commentBodyLimit))
+	assert.Contains(t, sb.String(), "**`users`**: ↩ Constraint added, then removed\n")
+	assert.NotContains(t, sb.String(), "Complete")
+
+	var summary strings.Builder
+	writeProgressSummary(&summary, []TableProgressData{
+		{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true},
+		{TableName: "sessions", Status: state.Task.Completed},
+	})
+	assert.Contains(t, summary.String(), "1/2 complete")
+	assert.Contains(t, summary.String(), "1 constraint added, then removed")
+}
+
+// A step rolled up across targets never reads as complete on a target where
+// SchemaBot removed the constraint it added.
+func TestWriteTargetTableLine_RemovedConstraint(t *testing.T) {
+	cell := func(removed bool) TableProgressData {
+		return TableProgressData{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: removed}
+	}
+	for name, tc := range map[string]struct {
+		cells []TableProgressData
+		want  string
+	}{
+		"every target": {[]TableProgressData{cell(true), cell(true)}, "**`users`**: ↩ Constraint added, then removed (2 targets)\n"},
+		"some targets": {[]TableProgressData{cell(true), cell(false), cell(false)}, "**`users`**: ✅ Complete on 2 of 3 targets · ↩ Constraint added, then removed on 1\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sb strings.Builder
+			writeTargetTableLine(&sb, "users", tc.cells, nil, true, false, nil, func() {})
+			assert.Equal(t, tc.want, sb.String())
 		})
 	}
 }

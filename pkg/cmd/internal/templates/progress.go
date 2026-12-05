@@ -617,6 +617,11 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 			b.WriteString(formatTableParts(t))
 			return b.String()
 		}
+		if t.ConstraintsRemovedTargets > 0 {
+			// Some targets kept what the step added and others had it
+			// removed, so the line says on how many it was removed.
+			label += fmt.Sprintf(" · ↩ %s on %d of %d targets", presentation.ConstraintsRemovedLabel, t.ConstraintsRemovedTargets, len(t.Shards))
+		}
 		if isInstantAlter(t) {
 			label = "⚡ Applied instantly"
 		}
