@@ -34,7 +34,27 @@ func TestRefusedReferrersBlockTransitivelyThroughNewTables(t *testing.T) {
 		refused = append(refused, refusal.table)
 	}
 	assert.Equal(t, []string{"accounts", "comments"}, refused)
-	assert.Equal(t, "`comments` has a foreign key to `posts`, which can't apply in this change. Fix `posts` as its entry says, then plan again.", r.refusals[1].Error())
-	assert.Equal(t, "`orders` has foreign keys to `customers` and `posts`, which can't apply in this change. Fix them as their entries say, then plan again.",
+	assert.Equal(t, "`comments` has a foreign key to `posts`, which can't apply in this change, so it waits. Do what the entry for `posts` says, then plan again.", r.refusals[1].Error())
+	assert.Equal(t, "`orders` has foreign keys to `customers` and `posts`, which can't apply in this change, so it waits. Do what the entries for `customers` and `posts` say, then plan again.",
 		(&refusedReferenceError{table: "orders", referenced: []string{"customers", "posts"}}).Error())
+}
+
+// A table further along a chain of keys names the table whose own refusal
+// holds the chain back, whichever order the planner found the chain's
+// tables in, so its entry sends the operator straight to the fix.
+func TestRefusedReferrersNameTheRootOfAChain(t *testing.T) {
+	referrers := map[string][]string{"documents": {"comments"}, "comments": {"replies"}, "replies": {"threads"}}
+	created := map[string]bool{"documents": true, "comments": true, "replies": true, "threads": true}
+	r := newRefusedReferrers(referrers, created)
+	replies := &refusedReferenceError{table: "replies", referenced: []string{"comments"}}
+	comments := &refusedReferenceError{table: "comments", referenced: []string{"documents"}}
+
+	blocked, err := r.blockRefused("public", []error{replies, &newEnumTypeUseError{table: "documents", types: []string{"doc_state"}}, comments})
+
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"threads": true}, blocked)
+	assert.Equal(t, "`comments` has a foreign key to `documents`, which can't apply in this change, so it waits. Do what the entry for `documents` says, then plan again.", comments.Error())
+	assert.Equal(t, "`replies` has a foreign key to `comments`, which waits on `documents`, so it waits too. Do what the entry for `documents` says, then plan again.", replies.Error())
+	require.Len(t, r.refusals, 1)
+	assert.Equal(t, "`threads` has a foreign key to `replies`, which waits on `documents`, so it waits too. Do what the entry for `documents` says, then plan again.", r.refusals[0].Error())
 }

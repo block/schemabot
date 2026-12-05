@@ -1266,9 +1266,10 @@ the new table is created first. Two exceptions:
   apply first.
 
 A table with a key to a new table the plan lists under Cannot apply, for any
-reason, is listed there too, naming that table: the change does not create
-it, so the key would have nothing to reference. Fix the named table as its
-entry says, then plan again.
+reason, is listed there too: the change does not create that table, so the
+key would have nothing to reference. Its entry names the table whose own
+refusal holds it back, even along a chain of keys. Do what that table's entry
+says, then plan again.
 
 **How an added key runs.** Each step commits on its own:
 
