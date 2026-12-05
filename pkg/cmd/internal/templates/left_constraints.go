@@ -10,7 +10,7 @@ import (
 	"github.com/block/schemabot/pkg/ui"
 )
 
-// LeftConstraintsText is each constraint a cancelled schema change added and
+// LeftConstraintsText is each constraint a cancelled or failed schema change added and
 // could not remove, one notice per constraint: what it does to writes,
 // whether SchemaBot still retries the drop, and the statement that drops it.
 // nameDeployment names each constraint's deployment, for an apply that ran on
@@ -28,7 +28,7 @@ func LeftConstraintsText(left []apitypes.LeftConstraint, nameDeployment bool) []
 	return text
 }
 
-// writeLeftConstraints prints each constraint a cancelled schema change
+// writeLeftConstraints prints each constraint a cancelled or failed schema change
 // added and could not remove, below the progress output.
 func writeLeftConstraints(data ProgressData, nameDeployment bool) {
 	for _, notice := range LeftConstraintsText(data.LeftConstraints, nameDeployment) {
