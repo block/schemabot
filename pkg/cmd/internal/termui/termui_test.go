@@ -87,18 +87,17 @@ func TestWriterWithoutColorStripsEveryEscape(t *testing.T) {
 
 // The logo is five lines of drawing with the name and the task beside it.
 // Without color the drawing cannot be seen, so it is the one-line heading.
-func TestLogo(t *testing.T) {
+// The animated heading reads the same as Brand, and its colors move with
+// the frame and come round again after a full cycle. Without color it is
+// the plain heading.
+func TestAnimatedBrand(t *testing.T) {
 	plain := New(io.Discard, false)
-	assert.Equal(t, plain.Brand("create on AWS"), plain.Logo("create on AWS"))
+	assert.Equal(t, plain.Brand("connect"), plain.AnimatedBrand("connect", 7))
 
-	logo := ansi.ReplaceAllString(New(io.Discard, true).Logo("create on AWS"), "")
-	lines := strings.Split(logo, "\n")
-	assert.Len(t, lines, 5)
-	assert.Contains(t, lines[0], "╭─")
-	assert.Contains(t, lines[0], "✓")
-	assert.True(t, strings.HasSuffix(lines[1], "SchemaBot"), lines[1])
-	assert.True(t, strings.HasSuffix(lines[2], "create on AWS"), lines[2])
-	assert.Contains(t, lines[4], "╰─")
+	s := New(io.Discard, true)
+	assert.Equal(t, "SchemaBot  /  connect", ansi.ReplaceAllString(s.AnimatedBrand("connect", 0), ""))
+	assert.NotEqual(t, s.AnimatedBrand("connect", 0), s.AnimatedBrand("connect", brandCycleTicks/4), "the colors move")
+	assert.Equal(t, s.AnimatedBrand("connect", 3), s.AnimatedBrand("connect", 3+brandCycleTicks), "the cycle comes round")
 }
 
 // The running marker turns its color through the palette and keeps its

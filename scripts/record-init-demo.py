@@ -18,12 +18,22 @@ import termios
 import pyte
 import json
 import os
+import re
 from pathlib import Path
 import pty
 import select
 import subprocess
 import tempfile
 import time
+
+# The renderer draws the Electron Highlighter terminal, so the recorder
+# answers the CLI's background color query with that terminal's background.
+BACKGROUND_REPLY = b'\x1b]11;rgb:2323/2828/3d3d\x1b\\'
+
+# pyte does not know the kitty keyboard protocol that Bubble Tea turns on and
+# off, and would print what follows the escape as text, so the recorder drops
+# those sequences before the screen sees them.
+KITTY_KEYBOARD = re.compile(r'\x1b\[[<>=?][0-9;]*u')
 
 def record_apply(command, work, env):
     master, slave = pty.openpty()
@@ -51,8 +61,8 @@ def record_apply(command, work, env):
                 if not data: break
                 chunk = decoder.decode(data)
                 if '\x1b]11;' in chunk:
-                    os.write(master, b'\x1b]11;rgb:ffff/ffff/ffff\x1b\\')
-                stream.feed(chunk)
+                    os.write(master, BACKGROUND_REPLY)
+                stream.feed(KITTY_KEYBOARD.sub('', chunk))
                 rows = []
                 for row in range(screen.lines):
                     spans = []
@@ -92,7 +102,7 @@ binary = str(Path(args.binary).resolve())
 work = Path(tempfile.mkdtemp(prefix='shop-demo-', dir='/tmp'))
 (work / 'home').mkdir()
 (work / 'schemabot').symlink_to(binary)
-env = dict(os.environ, HOME=str(work / 'home'), SCHEMABOT_PROFILE='', SCHEMABOT_ENDPOINT='', SCHEMABOT_TOKEN='', TERM='xterm-256color', COLORTERM='truecolor', CLICOLOR_FORCE='1', NO_COLOR='', COLORFGBG='0;15')
+env = dict(os.environ, HOME=str(work / 'home'), SCHEMABOT_PROFILE='', SCHEMABOT_ENDPOINT='', SCHEMABOT_TOKEN='', TERM='xterm-256color', COLORTERM='truecolor', CLICOLOR_FORCE='1', NO_COLOR='', COLORFGBG='15;0')
 pasted_connection = env.get('DATABASE_URL', '')
 if args.paste_connection:
     env.pop('DATABASE_URL', None)
@@ -151,8 +161,8 @@ try:
             chunk = decoder.decode(data)
             text += chunk
             if '\x1b]11;' in chunk:
-                os.write(master, b'\x1b]11;rgb:ffff/ffff/ffff\x1b\\')
-            stream.feed(chunk)
+                os.write(master, BACKGROUND_REPLY)
+            stream.feed(KITTY_KEYBOARD.sub('', chunk))
             visible = '\n'.join(screen.display)
             rows = []
             for row in range(screen.lines):
