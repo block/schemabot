@@ -1728,7 +1728,8 @@ $ echo $?
 
 `apply -o json` and `rollback -o json` control their progress stream; it is not
 a single JSON response for the entire command, which also prints the plan and
-other messages. A refusal ends the stream with the JSON error above. An unsafe
+other messages. A refusal or failure ends the stream with the JSON error above,
+written on one line like the stream's other objects. An unsafe
 change without `--allow-unsafe` is refused with the code
 `unsafe_opt_in_required`, the same code the API gives it.
 `progress --json` prints one snapshot of the change and never opens the

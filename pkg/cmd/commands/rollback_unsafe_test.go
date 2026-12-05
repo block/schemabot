@@ -299,6 +299,28 @@ func TestRollbackJSONOutput(t *testing.T) {
 		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
 		assert.Empty(t, applyOptions())
 	})
+
+	t.Run("a blocked rollback is refused in the error", func(t *testing.T) {
+		t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
+		blockedPlan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
+			Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` DROP INDEX `idx_status`;",
+				ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "direct execution is enabled but the table's size is unavailable",
+			}}}}}
+		endpoint, requests, applyOptions := rollbackAPIServer(t, blockedPlan)
+		var runErr error
+		output := stripAnsi(captureStdout(func() {
+			cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, AllowUnsafe: true, Output: OutputFormatJSON}
+			runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+		}))
+		require.Error(t, runErr)
+		assert.NotErrorIs(t, runErr, ErrSilent)
+		assert.Equal(t, "rollback refused: 1 change the engine refuses to execute:\n- orders: direct execution is enabled but the table's size is unavailable", runErr.Error(),
+			"the error lists each refused table itself, since no plan is printed above it")
+		assert.Empty(t, strings.TrimSpace(output), "a refused rollback prints no plan before its JSON error")
+		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
+		assert.Empty(t, applyOptions())
+	})
 }
 
 // A watched rollback with -o log or -o json follows the apply in that format,

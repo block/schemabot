@@ -229,30 +229,32 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
-			writeJSONError(&out, tc.err)
+			writeJSONError(&out, jsonErrorDocument, tc.err)
 			assert.JSONEq(t, tc.want, out.String())
 		})
 	}
 }
 
-// Only a command run with --json or -o json reports its failure as JSON.
-func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
+// Only a command run with --json or -o json reports its failure as JSON: as a
+// document with --json, and as one line with -o json, whose output is one
+// JSON object per line.
+func TestJSONErrorFormatReadsTheCommandsJSONFlag(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args []string
-		want bool
+		want jsonErrorFormat
 	}{
-		"status with --json":    {args: []string{"status", "apply-1", "--json"}, want: true},
-		"status without --json": {args: []string{"status", "apply-1"}, want: false},
-		"logs with --json":      {args: []string{"logs", "apply-1", "--json"}, want: true},
-		"cutover with --json":   {args: []string{"cutover", "apply-1", "-e", "staging", "--json"}, want: true},
-		"stop with --json":      {args: []string{"stop", "apply-1", "-e", "staging", "--json"}, want: true},
-		"cancel with --json":    {args: []string{"cancel", "apply-1", "-e", "staging", "--json"}, want: true},
-		"apply with -o json":    {args: []string{"apply", "-s", ".", "-e", "staging", "-o", "json"}, want: true},
-		"apply with -o log":     {args: []string{"apply", "-s", ".", "-e", "staging", "-o", "log"}, want: false},
-		"rollback with -o json": {args: []string{"rollback", "apply-1", "-e", "staging", "-o", "json"}, want: true},
-		"pull with -o json":     {args: []string{"pull", "-d", "shop", "-e", "staging", "-o", "json"}, want: true},
-		"pull with --json":      {args: []string{"pull", "-d", "shop", "-e", "staging", "--json"}, want: true},
-		"pull pretty":           {args: []string{"pull", "-d", "shop", "-e", "staging"}, want: false},
+		"status with --json":    {args: []string{"status", "apply-1", "--json"}, want: jsonErrorDocument},
+		"status without --json": {args: []string{"status", "apply-1"}, want: jsonErrorNone},
+		"logs with --json":      {args: []string{"logs", "apply-1", "--json"}, want: jsonErrorDocument},
+		"cutover with --json":   {args: []string{"cutover", "apply-1", "-e", "staging", "--json"}, want: jsonErrorDocument},
+		"stop with --json":      {args: []string{"stop", "apply-1", "-e", "staging", "--json"}, want: jsonErrorDocument},
+		"cancel with --json":    {args: []string{"cancel", "apply-1", "-e", "staging", "--json"}, want: jsonErrorDocument},
+		"apply with -o json":    {args: []string{"apply", "-s", ".", "-e", "staging", "-o", "json"}, want: jsonErrorLine},
+		"apply with -o log":     {args: []string{"apply", "-s", ".", "-e", "staging", "-o", "log"}, want: jsonErrorNone},
+		"rollback with -o json": {args: []string{"rollback", "apply-1", "-e", "staging", "-o", "json"}, want: jsonErrorLine},
+		"pull with -o json":     {args: []string{"pull", "-d", "shop", "-e", "staging", "-o", "json"}, want: jsonErrorLine},
+		"pull with --json":      {args: []string{"pull", "-d", "shop", "-e", "staging", "--json"}, want: jsonErrorDocument},
+		"pull pretty":           {args: []string{"pull", "-d", "shop", "-e", "staging"}, want: jsonErrorNone},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var cli CLI
@@ -260,7 +262,7 @@ func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
 			require.NoError(t, err)
 			ctx, err := parser.Parse(tc.args)
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, jsonOutputRequested(ctx))
+			assert.Equal(t, tc.want, jsonErrorFormatFor(ctx))
 		})
 	}
 }
@@ -274,13 +276,13 @@ func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
 func TestReportFailureWritesOneJSONDocumentForAJSONCommand(t *testing.T) {
 	t.Run("startup failure", func(t *testing.T) {
 		var out bytes.Buffer
-		reportFailure(&out, true, templates.ANSIRed, errors.New("no token configured for profile \"missing\"; run schemabot login"))
+		reportFailure(&out, jsonErrorDocument, templates.ANSIRed, errors.New("no token configured for profile \"missing\"; run schemabot login"))
 		assert.JSONEq(t, `{"error":{"message":"no token configured for profile \"missing\"; run schemabot login"}}`, out.String())
 	})
 	t.Run("already reported", func(t *testing.T) {
 		var out bytes.Buffer
 		stderr := captureMainStderr(t, func() {
-			reportFailure(&out, true, "", fmt.Errorf("%w: %w", commands.ErrSilent, errors.New("refusing to converge storage schema")))
+			reportFailure(&out, jsonErrorDocument, "", fmt.Errorf("%w: %w", commands.ErrSilent, errors.New("refusing to converge storage schema")))
 		})
 		assert.Empty(t, out.String(), "the command's own response is the whole of stdout")
 		assert.Empty(t, stderr, "a silent error was already shown in full")
@@ -288,11 +290,21 @@ func TestReportFailureWritesOneJSONDocumentForAJSONCommand(t *testing.T) {
 	t.Run("carried in the response", func(t *testing.T) {
 		var out bytes.Buffer
 		stderr := captureMainStderr(t, func() {
-			reportFailure(&out, true, "", inJSONResponseError{errors.New("refusing to converge storage schema")})
+			reportFailure(&out, jsonErrorDocument, "", inJSONResponseError{errors.New("refusing to converge storage schema")})
 		})
 		assert.Empty(t, out.String(), "the command's own response is the whole of stdout")
 		assert.Equal(t, "Error: refusing to converge storage schema\n", stderr, "the person at the terminal still reads why")
 	})
+}
+
+// A watched apply or rollback run with -o json writes one JSON object per
+// line, so when it fails, such as on an operator's stop, its error ends the
+// stream as one more line, not as an indented document a line reader cannot
+// parse.
+func TestReportFailureEndsAJSONLinesStreamWithOneLine(t *testing.T) {
+	var out bytes.Buffer
+	reportFailure(&out, jsonErrorLine, templates.ANSIRed, errors.New("the apply was stopped; run 'schemabot start apply-1' to resume"))
+	assert.Equal(t, `{"error":{"message":"the apply was stopped; run 'schemabot start apply-1' to resume"}}`+"\n", out.String())
 }
 
 // inJSONResponseError stands in for an error a command returns after writing
