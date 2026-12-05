@@ -7478,6 +7478,30 @@ func TestApplyHandler_RefusesNonPositiveLockID(t *testing.T) {
 	}
 }
 
+// A rollback plan for an apply ID the server has no record of is answered 404
+// with the not_found code, so a client can tell a missing apply from the other
+// refusals, which keep their own codes.
+func TestRollbackPlanAnswersAnUnknownApplyAsNotFound(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
+	svc := newRollbackGuardrailService(apply, rollbackGuardrailPlan(10, true), []*storage.Task{
+		rollbackGuardrailTask(1, 10, now),
+	})
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/rollback/plan",
+		strings.NewReader(`{"apply_id":"apply_missing","environment":"staging"}`))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Contains(t, resp.Error, "apply not found: apply_missing")
+}
+
 func TestRollbackPlanCanonicalizesEnvironment(t *testing.T) {
 	now := time.Now().UTC()
 	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)

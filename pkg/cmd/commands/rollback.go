@@ -43,11 +43,8 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		planResult, planErr = client.CallRollbackPlanAPI(ep, cmd.ApplyID, cmd.Environment)
 		return planErr
 	})
-	if serverHasNoSuchApply(err) {
-		return rollbackPlanNotFound(ep, cmd.ApplyID, err)
-	}
 	if err != nil {
-		return err
+		return rollbackPlanFailure(ep, cmd.ApplyID, err)
 	}
 
 	database := planResult.Database
@@ -205,18 +202,20 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	return err
 }
 
-// rollbackPlanNotFound explains a not_found from the rollback plan call. The
-// code can name the apply or something else, such as its database, so one read
-// of the apply, which the server answers by its ID alone, tells which. Only an
-// apply the server has no record of is reported as unknown; any other answer
-// is the plan call's own error, returned as the server sent it.
-func rollbackPlanNotFound(endpoint, applyID string, planErr error) error {
+// rollbackPlanFailure explains a failed rollback plan call. A server that
+// predates the not_found answer rejects an unknown apply with another code, and
+// not_found can name something other than the apply, such as its database, so
+// the answer alone does not say whether the apply is missing. One read of the
+// apply, which the server answers by its ID alone, does. Only an apply the
+// server has no record of is reported as unknown; any other failure is the plan
+// call's own error, returned as it came.
+func rollbackPlanFailure(endpoint, applyID string, planErr error) error {
 	_, err := client.GetProgress(endpoint, applyID)
 	if serverHasNoSuchApply(err) {
 		return applyNotFound(applyID)
 	}
 	if err != nil {
-		slog.Debug("could not read the apply to tell what the rollback plan did not find", "apply_id", applyID, "error", err)
+		slog.Debug("could not read the apply to tell why the rollback plan failed", "apply_id", applyID, "plan_error", planErr, "error", err)
 	}
 	return planErr
 }

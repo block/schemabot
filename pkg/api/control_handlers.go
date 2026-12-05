@@ -321,7 +321,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return nil, nil, fmt.Errorf("load apply %s for rollback: %w", req.ApplyIdentifier, err)
 	}
 	if apply == nil {
-		return nil, nil, controlHTTPErrorf(http.StatusNotFound, "apply not found: %s. Check the apply ID.", req.ApplyIdentifier)
+		return nil, nil, controlHTTPCodeErrorf(http.StatusNotFound, apitypes.ErrCodeNotFound, "apply not found: %s. Check the apply ID.", req.ApplyIdentifier)
 	}
 
 	if err := validateRollbackSourceScope(req, apply); err != nil {
