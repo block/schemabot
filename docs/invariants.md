@@ -1902,7 +1902,9 @@ one rollout has got. The table's state across its targets is likewise derived on
 least finished state any target is in (`RollupTaskStatus`), so a table that failed on one target
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
-`AcrossTargetsPercent`, `TargetsTableSizeClause`, and `RollupTaskStatus` in `pkg/presentation`), and
+`AcrossTargetsPercent`, `TargetsTableSizeClause`, and `RollupTaskStatus` in `pkg/presentation`, and
+whether the table keeps its bar or reads as its halt, and the halt's label, in
+`pkg/presentation/halted_across_targets.go`), and
 tests that render the same rollouts through both surfaces and fail when they read differently
 (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment` and
 `TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment` in `pkg/cmd/internal/templates`).

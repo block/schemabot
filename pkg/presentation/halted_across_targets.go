@@ -1,0 +1,88 @@
+package presentation
+
+import (
+	"slices"
+
+	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/state"
+)
+
+// A table rolled up across a rollout's targets leads its line with one of
+// three readings: its progress bar across every target, the targets where it
+// is complete beside the ones still queued, or the halt it reads as. The
+// helpers here decide which, and name the halt, once for the CLI and the PR
+// comment, so the two never disagree about whether a table is still moving or
+// has stopped (UX-7).
+
+// KeepsBarAcrossTargets reports whether a table rolled up across targets,
+// given its status on each target, leads with its progress bar rather than a
+// phase: while targets are working on the table in different phases, and
+// while a rollout that has not settled, so can still run its queued targets,
+// has completed the table on others. One target's phase never speaks for
+// siblings in another, so the bar holds until every target completes and the
+// list under it says where each one stands. When every target is in the same
+// phase past the copy, that phase speaks for the table
+// (OnePhaseSpeaksForParts), and so does a revert on any target
+// (RevertSpeaksForParts).
+func KeepsBarAcrossTargets(statuses []string, settled bool) bool {
+	if RevertSpeaksForParts(statuses) {
+		return false
+	}
+	if slices.ContainsFunc(statuses, state.IsInFlightTaskState) && !OnePhaseSpeaksForParts(statuses) {
+		return true
+	}
+	_, _, partly := PartlyCompletedAcrossTargets(statuses)
+	return !settled && partly
+}
+
+// PartlyCompletedAcrossTargets reports whether a table rolled up across
+// targets, given its status on each target, has completed on some of them and
+// is queued on the rest, with nothing in between, and counts each. A target in
+// its revert window has completed the change, and a target that has reported
+// no progress has not started it. The change is live only where it completed,
+// so the table's line leads with that rather than with its rolled-up status.
+func PartlyCompletedAcrossTargets(statuses []string) (completed, queued int, ok bool) {
+	for _, status := range statuses {
+		switch state.NormalizeTaskStatus(status) {
+		case state.Task.Completed, state.Task.RevertWindow:
+			completed++
+		case state.Task.Pending:
+			queued++
+		}
+	}
+	return completed, queued, completed > 0 && queued > 0 && completed+queued == len(statuses)
+}
+
+// HaltedAcrossTargets reports whether a table whose status rolled up across
+// targets is status reads as its halt: a target failed, is retrying, was
+// stopped or was cancelled, even while another target is still working on the
+// change. The table's rolled-up rows cover only the targets that reported
+// them, so no one bar or percentage speaks for it.
+func HaltedAcrossTargets(status string) bool {
+	return state.IsState(status, state.HaltedTaskStates()...)
+}
+
+// HaltedAcrossTargetsLabel names the halt a table rolled up across targets
+// reads as (HaltedAcrossTargets), in the words and glyphs a table of one
+// target reads with. began reports whether any target got as far as
+// completing the change or copying a row of it: a stop or cancel reads "not
+// started" only when none did, since once one has, the change is partly or
+// wholly live and "not started" would be false.
+func HaltedAcrossTargetsLabel(status string, began bool) string {
+	notStarted := ""
+	if !began {
+		notStarted = " (not started)"
+	}
+	switch state.NormalizeTaskStatus(status) {
+	case state.Task.Failed:
+		return glyph.Failed + " Failed"
+	case state.Task.FailedRetryable:
+		return "🔄 Interrupted — retrying automatically"
+	case state.Task.Stopped:
+		return "⏹️ Stopped" + notStarted
+	case state.Task.Cancelled:
+		return "🚫 Cancelled" + notStarted
+	default:
+		return status
+	}
+}
