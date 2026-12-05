@@ -153,8 +153,10 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 		name       string
 		status     string
 		pct        int32
+		reason     string
 		wantMsg    string
 		wantFields []string
+		skipFields []string
 	}{
 		{
 			name:       "completed",
@@ -194,6 +196,20 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 			wantFields: []string{"table=users"},
 		},
 		{
+			name:       "retrying",
+			status:     state.Apply.FailedRetryable,
+			reason:     "lock wait timeout exceeded on users",
+			wantMsg:    "Table retrying",
+			wantFields: []string{"table=users", "reason=\"lock wait timeout exceeded on users\""},
+		},
+		{
+			name:       "retrying before the reason is known",
+			status:     state.Apply.FailedRetryable,
+			wantMsg:    "Table retrying",
+			wantFields: []string{"table=users"},
+			skipFields: []string{"reason=", "status="},
+		},
+		{
 			name:       "stopped with progress",
 			status:     state.Apply.Stopped,
 			pct:        45,
@@ -211,7 +227,7 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			e := &logEmitter{applyID: "apply-test"}
+			e := &logEmitter{applyID: "apply-test", retryReason: tt.reason}
 			ts := &tableLogState{startedAt: time.Now().Add(-10 * time.Second), taskID: "task-abc"}
 			tbl := &apitypes.TableProgressResponse{
 				TableName:       "users",
@@ -231,6 +247,9 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 			assert.Contains(t, plain, tt.wantMsg)
 			for _, field := range tt.wantFields {
 				assert.Contains(t, plain, field)
+			}
+			for _, field := range tt.skipFields {
+				assert.NotContains(t, plain, field)
 			}
 			// task_id is filtered from output
 			assert.NotContains(t, plain, "task_id=")

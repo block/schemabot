@@ -884,6 +884,9 @@ type logEmitter struct {
 	// replay is set when the apply had already finished at the first poll,
 	// so the log is rebuilt from recorded times rather than watched live.
 	replay bool
+	// retryReason is the apply's error from the latest poll, which says why
+	// a retrying table failed its last attempt.
+	retryReason string
 }
 
 // msgColor returns the ANSI color for a log message based on its content.
@@ -1138,6 +1141,8 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		if state.IsState(curState, state.NoActiveChange) {
 			return noActiveChangeError(poller.applyID, poller.environment)
 		}
+
+		log.retryReason = ui.TerminalSafeLine(result.ErrorMessage)
 
 		// A set of new objects reads as one row per statement, as it does in
 		// the terminal view and the PR comment.
@@ -1412,6 +1417,13 @@ func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, t
 		e.emitAt(at, kvs...)
 	case state.Apply.CuttingOver:
 		kvs := tableKVs("Cutting over", tbl, ts)
+		kvs = appendShardSummary(kvs, tbl.Shards)
+		e.emitAt(at, kvs...)
+	case state.Apply.FailedRetryable:
+		kvs := tableKVs("Table retrying", tbl, ts)
+		if e.retryReason != "" {
+			kvs = append(kvs, "reason", e.retryReason)
+		}
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
 	case state.Apply.Stopped:

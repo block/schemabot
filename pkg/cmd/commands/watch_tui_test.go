@@ -1293,3 +1293,32 @@ func TestWatchModel_ShardedApplyRetryingShardOffersNoRetry(t *testing.T) {
 	view := watchView(t, shardedFailureProgress(state.Apply.Running, retrying))
 	assert.NotContains(t, view, presentation.RetryOnceSettledNote)
 }
+
+// A PostgreSQL step waited out its lock budget and SchemaBot will retry it.
+// Between attempts the watch shows why the last attempt failed under the
+// tables, as `progress --no-watch` does, and offers only detach, since no stop
+// or cancel acts until the retry starts.
+func TestWatchModel_RetryingApplyShowsTheReason(t *testing.T) {
+	const reason = "another session held a conflicting lock on public.orders for the whole wait; the step ran no DDL and runs again once that session finishes"
+	view := watchView(t, &apitypes.ProgressResponse{
+		State: state.Apply.FailedRetryable, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
+		ErrorMessage: reason,
+		Tables: []*apitypes.TableProgressResponse{{
+			Deployment: "data-plane", Keyspace: "public", TableName: "orders", ChangeType: "alter",
+			DDL: "ALTER TABLE public.orders ADD COLUMN note text", Status: state.Task.FailedRetryable,
+		}},
+	})
+	assert.Contains(t, view, "Retrying: another session held a conflicting lock on public.orders", view)
+	assert.Contains(t, view, "ESC to detach", view)
+	assert.NotContains(t, view, "c cancel", "no cancel acts while the apply waits to retry")
+
+	running := watchView(t, &apitypes.ProgressResponse{
+		State: state.Apply.Running, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
+		ErrorMessage: reason,
+		Tables: []*apitypes.TableProgressResponse{{
+			Deployment: "data-plane", Keyspace: "public", TableName: "orders", ChangeType: "alter",
+			DDL: "ALTER TABLE public.orders ADD COLUMN note text", Status: state.Task.FailedRetryable,
+		}},
+	})
+	assert.Contains(t, running, "Retrying: another session held a conflicting lock on public.orders", "a table waiting to retry names why while the apply runs:\n%s", running)
+}
