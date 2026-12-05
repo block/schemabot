@@ -18,6 +18,7 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/e2eutil"
 	"github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 func TestLoadCLIConfig_RejectsEnvironments(t *testing.T) {
@@ -133,6 +134,40 @@ func TestApplyChangeCountsSummaryNamesEveryDDLKind(t *testing.T) {
 			assert.NotEmpty(t, countTableProgressChanges(tables).summary(), "a %q task is missing from the completion summary", op)
 		})
 	}
+}
+
+// Every DDL kind the plan summary counts in a named bucket has a named bucket
+// in the completion summary too, so a change the plan announced as, say, "1
+// type to alter" is never reported back as other DDL once it has run.
+func TestApplyChangeCountsSummaryNamesWhatThePlanSummaryNames(t *testing.T) {
+	for st := range ddl.StatementType(64) {
+		if !st.IsDDL() {
+			continue
+		}
+		op := ddl.StatementTypeToOp(st)
+		var planned ui.PlanCounts
+		planned.AddTable("app", op, "orders")
+		if planned.Other > 0 {
+			continue
+		}
+		t.Run(fmt.Sprintf("%d_%s", int(st), op), func(t *testing.T) {
+			counts := countTableProgressChanges([]templates.TableProgress{{TableName: "orders", ChangeType: op}})
+			assert.Zero(t, counts.other, "the plan summary names a %q change, but the completion summary calls it other DDL: %s", op, counts.summary())
+		})
+	}
+}
+
+// An enum type's label addition and a type create read as types, alongside
+// the tables, as the plan announced them.
+func TestApplyChangeCountsSummaryNamesTypes(t *testing.T) {
+	tables := []templates.TableProgress{
+		{TableName: "bb_tier", ChangeType: "alter_type"},
+		{TableName: "bb_ord", ChangeType: "alter"},
+		{TableName: "bb_ord10", ChangeType: "create"},
+		{TableName: "bb_state", ChangeType: "CHANGE_TYPE_CREATE_TYPE"},
+	}
+
+	assert.Equal(t, "Changes: 1 created, 1 altered, 1 type created, 1 type altered.", countTableProgressChanges(tables).summary())
 }
 
 func TestApplyChangeCountsSummaryVSchemaOnly(t *testing.T) {

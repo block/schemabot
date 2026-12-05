@@ -986,8 +986,8 @@ func printWatchInstructions(applyID, database, environment string) {
 }
 
 // applyChangeCounts tallies the apply's tasks by change type for the
-// completion summary. Index builds and drops are counted in their own buckets,
-// matching the plan summary, so an apply made only of index tasks does not
+// completion summary. Index builds and drops, and type creates and alters, are
+// counted in their own buckets, matching the plan summary, so an apply made only of index tasks does not
 // complete with an empty summary and an index task is never reported as a
 // table alteration. Every task lands in some bucket: a change type outside the
 // named ones — including an empty one — counts as other DDL, so the summary
@@ -998,6 +998,8 @@ type applyChangeCounts struct {
 	dropped        int
 	indexesCreated int
 	indexesDropped int
+	typesCreated   int
+	typesAltered   int
 	other          int
 	vschemaUpdates int
 }
@@ -1047,6 +1049,10 @@ func (c *applyChangeCounts) add(changeType string) {
 		c.indexesCreated++
 	case "DROP_INDEX", "CHANGE_TYPE_DROP_INDEX":
 		c.indexesDropped++
+	case "CREATE_TYPE", "CHANGE_TYPE_CREATE_TYPE":
+		c.typesCreated++
+	case "ALTER_TYPE", "CHANGE_TYPE_ALTER_TYPE":
+		c.typesAltered++
 	case "VSCHEMA", "VSCHEMA_UPDATE", "CHANGE_TYPE_VSCHEMA":
 		c.vschemaUpdates++
 	default:
@@ -1070,6 +1076,12 @@ func (c applyChangeCounts) summary() string {
 	}
 	if c.indexesDropped > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s dropped", c.indexesDropped, ui.PluralizeNoun("index", c.indexesDropped)))
+	}
+	if c.typesCreated > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s created", c.typesCreated, ui.PluralizeNoun("type", c.typesCreated)))
+	}
+	if c.typesAltered > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s altered", c.typesAltered, ui.PluralizeNoun("type", c.typesAltered)))
 	}
 	if c.other > 0 {
 		parts = append(parts, fmt.Sprintf("%d other DDL %s", c.other, ui.PluralizeNoun("statement", c.other)))
