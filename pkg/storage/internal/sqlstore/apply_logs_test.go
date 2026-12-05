@@ -42,6 +42,19 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 	}
 
 	planID := int64(9500)
+	// appendLogs adds logCount log entries to apply.
+	appendLogs := func(apply *storage.Apply, logCount int) {
+		t.Helper()
+		for i := 1; i <= logCount; i++ {
+			require.NoError(t, store.ApplyLogs().Append(ctx, &storage.ApplyLog{
+				ApplyID:   apply.ID,
+				Level:     storage.LogLevelInfo,
+				EventType: storage.LogEventInfo,
+				Source:    storage.LogSourceSchemaBot,
+				Message:   fmt.Sprintf("%s entry %d", apply.ApplyIdentifier, i),
+			}), apply.ApplyIdentifier)
+		}
+	}
 	// seed stores an apply in applyState with logCount log entries, and stamps
 	// its completed_at completedAgo before the database's current time. A nil
 	// completedAgo leaves completed_at NULL.
@@ -50,15 +63,7 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 		planID++
 		lock := storagetest.CreateLock(t, store, name+"_db", storage.DatabaseTypeMySQL)
 		apply := storagetest.CreateApplyWithStateAndEnv(t, store, lock, name, planID, applyState, "staging")
-		for i := 1; i <= logCount; i++ {
-			require.NoError(t, store.ApplyLogs().Append(ctx, &storage.ApplyLog{
-				ApplyID:   apply.ID,
-				Level:     storage.LogLevelInfo,
-				EventType: storage.LogEventInfo,
-				Source:    storage.LogSourceSchemaBot,
-				Message:   fmt.Sprintf("%s entry %d", name, i),
-			}), name)
-		}
+		appendLogs(apply, logCount)
 		completedAt := "NULL"
 		if completedAgo != nil {
 			completedAt = ago(*completedAgo)
@@ -103,13 +108,13 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 		{"negative limit", retention, -1},
 		{"limit above the largest batch", retention, storage.MaxApplyLogPurgeBatch + 1},
 	} {
-		deleted, err := store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, tc.age, tc.limit)
+		deleted, _, err := store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, tc.age, tc.limit, storage.ApplyLogPurgeCursor{})
 		require.Error(t, err, tc.name)
 		assert.Equal(t, int64(0), deleted, tc.name)
 	}
 	require.Equal(t, 2, logCountOf(invalid), "an invalid call must delete nothing")
 	assertCount(2, "an invalid delete leaves the count unchanged")
-	deleted, err := store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100)
+	deleted, _, err := store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, storage.ApplyLogPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), deleted)
 	assert.Equal(t, 0, logCountOf(invalid))
@@ -136,7 +141,7 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 	noCompletedAt := seed("logs_completed_without_completed_at", state.Apply.Completed, nil, logsPerApply)
 
 	assertCount(int64(len(oldSettled)*logsPerApply), "only the old settled applies count")
-	deleted, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100)
+	deleted, _, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, storage.ApplyLogPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(oldSettled)*logsPerApply), deleted, "every log of one old apply per settled state")
 	for _, applyState := range oldSettled {
@@ -147,7 +152,7 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 		assert.Equal(t, logsPerApply, logCountOf(oldKeptApplies[applyState]), "logs of an old %s apply must be kept", applyState)
 	}
 	assert.Equal(t, logsPerApply, logCountOf(noCompletedAt), "logs of a settled apply with no completed_at must be kept")
-	deleted, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100)
+	deleted, _, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, storage.ApplyLogPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), deleted, "a second purge finds nothing left")
 	assertCount(0, "stopped, in-flight, recent, and no completed_at applies are not counted")
@@ -158,19 +163,81 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 	olderBatch := seed("logs_batch_older", state.Apply.Completed, &older, 3)
 	newerBatch := seed("logs_batch_newer", state.Apply.Completed, &old, 3)
 	assertCount(6, "the count covers every eligible entry, not one batch")
-	deleted, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 4)
+	deleted, _, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 4, storage.ApplyLogPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(4), deleted)
 	assert.Equal(t, 0, logCountOf(olderBatch), "the apply that settled longest ago is taken first")
 	assert.Equal(t, 2, logCountOf(newerBatch), "the limit leaves the rest of the next apply for the next call")
 	assertCount(2, "the count shrinks by what the batch deleted")
-	deleted, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 4)
+	deleted, _, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 4, storage.ApplyLogPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), deleted, "the next call takes the rest")
 	assert.Equal(t, 0, logCountOf(newerBatch))
 	assertCount(0, "nothing is left to count after the last batch")
 	for _, applyState := range oldKept {
 		assert.Equal(t, logsPerApply, logCountOf(oldKeptApplies[applyState]), "batching leaves the logs of an old %s apply alone", applyState)
+	}
+
+	// A run of calls walks the settled applies once: each call starts after the
+	// last apply the previous call finished with, so it does not read an apply an
+	// earlier call already emptied. Entries that turn up behind the cursor wait
+	// for the next walk that starts from the oldest settled apply.
+	walkedFirst := seed("logs_cursor_first", state.Apply.Completed, &older, logsPerApply)
+	walkedLast := seed("logs_cursor_last", state.Apply.Failed, &old, logsPerApply)
+	deleted, cursor, err := store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, storage.ApplyLogPurgeCursor{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2*logsPerApply), deleted, "the first walk empties both applies")
+	assert.Equal(t, walkedLast.ID, cursor.ApplyID, "a short page finishes with its last apply")
+	assert.Equal(t, state.Apply.Failed, cursor.State)
+	appendLogs(walkedFirst, logsPerApply)
+	deleted, next, err := store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, cursor)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), deleted, "a call after the cursor does not read the applies the walk already emptied")
+	assert.Equal(t, cursor.ApplyID, next.ApplyID, "a call that finds nothing keeps the cursor")
+	assert.Equal(t, logsPerApply, logCountOf(walkedFirst))
+	deleted, _, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, storage.ApplyLogPurgeCursor{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(logsPerApply), deleted, "a walk from the oldest settled apply finds the entries behind the old cursor")
+	assert.Equal(t, 0, logCountOf(walkedFirst))
+
+	// Applies that settled in the same second come in one fixed order, so a walk
+	// in pages smaller than one apply's entries takes every entry once and skips
+	// no apply. The states are mixed so that order is not the order the applies
+	// were created in, and two share a state so the apply id breaks that tie.
+	sameSecondStates := []string{state.Apply.Reverted, state.Apply.Completed, state.Apply.Failed, state.Apply.Completed, state.Apply.Cancelled}
+	const sameSecondLogs = 3
+	sameSecond := make([]*storage.Apply, 0, len(sameSecondStates))
+	sameSecondIDs := make([]any, 0, len(sameSecondStates))
+	for i, applyState := range sameSecondStates {
+		apply := seed(fmt.Sprintf("logs_same_second_%d", i), applyState, nil, sameSecondLogs)
+		sameSecond = append(sameSecond, apply)
+		sameSecondIDs = append(sameSecondIDs, apply.ID)
+	}
+	// One statement stamps them all, so they share completed_at to the
+	// column's full precision on both databases.
+	_, err = db.ExecContext(ctx, rebind(`UPDATE applies SET completed_at = `+ago(old)+
+		` WHERE id IN (`+placeholders(len(sameSecondIDs))+`)`), sameSecondIDs...)
+	require.NoError(t, err)
+	const pageSize = 2
+	total := len(sameSecondStates) * sameSecondLogs
+	wantPerCall := make([]int64, 0, total/pageSize+1)
+	for left := total; left > 0; left -= pageSize {
+		wantPerCall = append(wantPerCall, int64(min(left, pageSize)))
+	}
+	require.Less(t, wantPerCall[len(wantPerCall)-1], int64(pageSize), "the walk must end on a short page")
+	var gotPerCall []int64
+	cursor = storage.ApplyLogPurgeCursor{}
+	for range total {
+		deleted, cursor, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, pageSize, cursor)
+		require.NoError(t, err)
+		gotPerCall = append(gotPerCall, deleted)
+		if deleted < pageSize {
+			break
+		}
+	}
+	assert.Equal(t, wantPerCall, gotPerCall, "every call but the last takes a full page, so no entry is read twice")
+	for _, apply := range sameSecond {
+		assert.Equal(t, 0, logCountOf(apply), "the walk must not skip %s", apply.ApplyIdentifier)
 	}
 
 	// An apply settled long ago keeps its logs while a driver still holds a
@@ -186,7 +253,7 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 		dialect.CurrentTimestamp(TimestampPrecisionDefault)+` WHERE id = ?`), liveParent.ID)
 	require.NoError(t, err)
 	assertCount(0, "an apply a driver still leases is not counted")
-	deleted, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100)
+	deleted, _, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, storage.ApplyLogPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), deleted, "an apply a driver still leases keeps its logs")
 	assert.Equal(t, logsPerApply, logCountOf(liveSibling), "a live sibling operation's logs must survive")
@@ -205,7 +272,7 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 			dialect.CurrentTimestamp(TimestampPrecisionDefault)+` WHERE id = ?`), claimedMidPurge.ID)
 		require.NoError(t, err)
 	}
-	deleted, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100)
+	deleted, _, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, storage.ApplyLogPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(logsPerApply), deleted, "only the apply nobody claimed loses its logs")
 	assert.Equal(t, 0, logCountOf(purgedMidPurge))
