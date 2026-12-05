@@ -168,7 +168,10 @@ var (
 // application's writes. Only the failed task's table is in scope, since a
 // sequential drive starts a table's statements only after the ones before
 // them finished. A release that does not complete is logged to the server log
-// and the apply log and does not change the apply's outcome.
+// and the apply log and does not change the apply's outcome. A constraint it
+// added and could not drop, such as one a reader of the table kept it from
+// dropping, is recorded as the operation's pending release, which the
+// operator retries until the constraint is gone, as it does after a cancel.
 func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, failedTask *storage.Task) {
 	if failedTask == nil || !state.IsState(failedTask.State, state.Task.Failed) {
 		return
@@ -196,7 +199,11 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 			sameTable = append(sameTable, task)
 		}
 	}
-	if _, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease); err != nil {
+	remaining, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease)
+	if len(remaining) > 0 {
+		c.recordPendingRelease(ctx, apply, taskOperationID(failedTask), failedRelease, remaining, err)
+	}
+	if err != nil {
 		c.logSkippedArtifactRelease(ctx, apply, failedRelease, err)
 	}
 }
