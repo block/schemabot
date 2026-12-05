@@ -287,7 +287,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 	case len(envOrder) == 1:
 		// Single environment
 		templates.WriteEnvironmentHeader(envOrder[0])
-		writeEnvPlan(results[envOrder[0]])
+		writeEnvPlan(envOrder[0], results[envOrder[0]])
 		writePlanFreezes(envOrder[0], results[envOrder[0]])
 	case plansIdentical:
 		// Same plan across all environments. The freezes differ by
@@ -297,7 +297,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 			titled = append(titled, cases.Title(language.English).String(env))
 		}
 		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold, strings.Join(titled, " & "), templates.ANSIReset)
-		writeEnvPlan(stagingResult)
+		writeEnvPlan("staging", stagingResult)
 		for _, env := range envOrder {
 			writePlanFreezes(env, results[env])
 		}
@@ -305,7 +305,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		// Different plans — per-env sections
 		for _, env := range envOrder {
 			templates.WriteEnvironmentHeader(env)
-			writeEnvPlan(results[env])
+			writeEnvPlan(env, results[env])
 			writePlanFreezes(env, results[env])
 		}
 	}
@@ -357,13 +357,16 @@ func withUnmatchedDropTablesInEveryPlan(results map[string]*apitypes.PlanRespons
 	return narrowed
 }
 
-// writeEnvPlan writes the plan for a single environment result.
-func writeEnvPlan(result *apitypes.PlanResponse) {
+// writeEnvPlan writes the plan for a single environment result, under a notice
+// naming the apply that holds the database when one does, so the reader knows
+// before reading the plan that it is in flight and an apply of it is refused.
+func writeEnvPlan(environment string, result *apitypes.PlanResponse) {
 	if result == nil {
 		fmt.Println("(not configured)")
 		fmt.Println()
 		return
 	}
+	templates.WriteRunningApplyNotice(result.RunningApply, environment)
 	writePlanBody(result, false)
 }
 
@@ -614,6 +617,8 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 			CatalogOnly: tbl.LabeledCatalogOnly(),
 			Notes:       tbl.Notes,
 			Refused:     refused[[2]string{ns, tbl.DDL}],
+
+			BeingAppliedBy: tbl.BeingAppliedBy,
 		})
 	}
 	for _, c := range w.namespaceMap {
@@ -955,6 +960,18 @@ func sortEnvironments(envs []string) {
 // staging's clean section would hide it. Whatever writePlanBody renders has to
 // be in here, or an environment that differs only in that detail folds away.
 func planFingerprint(result *apitypes.PlanResponse) string {
+	// The notice naming the running apply renders above the plan, so two
+	// environments with the same changes but different running applies render
+	// apart.
+	running := ""
+	if result.RunningApply != nil {
+		running = fmt.Sprintf(" running_apply=%q:%q", result.RunningApply.ApplyID, result.RunningApply.State)
+	}
+	return planBodyFingerprint(result) + running
+}
+
+// planBodyFingerprint is planFingerprint without the running apply.
+func planBodyFingerprint(result *apitypes.PlanResponse) string {
 	// Check for errors first
 	if len(result.Errors) > 0 {
 		return fmt.Sprintf("errors:%q", result.Errors)
@@ -965,7 +982,9 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 		// The catalog-only label and the notes render above the DDL, so two
 		// environments that run the same DDL with different proofs or notes
 		// render apart.
-		ddls = append(ddls, fmt.Sprintf("%s:%s:%s:%t:%q:%s", renderedNamespace(tbl.Namespace, result.Database), tbl.ChangeType, tbl.TableName, tbl.LabeledCatalogOnly(), tbl.Notes, tbl.DDL))
+		// The mark naming the apply already making the change renders beneath
+		// its statement, so it is part of what the statement renders as.
+		ddls = append(ddls, fmt.Sprintf("%s:%s:%s:%t:%q:%q:%s", renderedNamespace(tbl.Namespace, result.Database), tbl.ChangeType, tbl.TableName, tbl.LabeledCatalogOnly(), tbl.Notes, tbl.BeingAppliedBy, tbl.DDL))
 	}
 	namespacesWithDDL := map[string]bool{}
 	for _, tbl := range result.RenderedTables() {

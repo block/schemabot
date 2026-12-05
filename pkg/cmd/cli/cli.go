@@ -331,6 +331,12 @@ type jsonError struct {
 type jsonErrorBody struct {
 	Code    string `json:"code,omitempty"`
 	Message string `json:"message"`
+	// ApplyID, ApplyState, Database and Environment name the apply that holds
+	// the database, when the failure is a command refused for that reason.
+	ApplyID     string `json:"apply_id,omitempty"`
+	ApplyState  string `json:"apply_state,omitempty"`
+	Database    string `json:"database,omitempty"`
+	Environment string `json:"environment,omitempty"`
 }
 
 // writeJSONError writes err to w as a jsonError in the given format. Like
@@ -340,6 +346,14 @@ func writeJSONError(w io.Writer, format jsonErrorFormat, err error) {
 	body := jsonErrorBody{Message: ui.TerminalSafe(err.Error())}
 	var coded interface{ ErrorCode() string }
 	var apiErr *client.APIError
+	var holding interface {
+		ActiveApply() (applyID, state, database, environment string)
+	}
+	if errors.As(err, &holding) {
+		body.ApplyID, body.ApplyState, body.Database, body.Environment = holding.ActiveApply()
+		body.ApplyID = ui.TerminalSafeLine(body.ApplyID)
+		body.ApplyState = ui.TerminalSafeLine(body.ApplyState)
+	}
 	switch {
 	case errors.As(err, &coded):
 		body.Code = coded.ErrorCode()

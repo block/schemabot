@@ -93,6 +93,10 @@ type noUnsettledApplyStore struct {
 
 func (noUnsettledApplyStore) GetUnsettled(context.Context) ([]*storage.Apply, error) { return nil, nil }
 
+func (noUnsettledApplyStore) GetRecent(context.Context, storage.RecentAppliesFilter) ([]*storage.Apply, error) {
+	return nil, nil
+}
+
 // A repository lists two leftovers under drop_tables, one spelled right and
 // one with a typo. `schemabot plan` shows the drop of the first and says the
 // second names no table and drops nothing, the same sentence the PR plan

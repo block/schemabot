@@ -1149,6 +1149,14 @@ type PlanResponse struct {
 	// request only. Empty when no freeze covers the change, or when SchemaBot
 	// could not read the freezes.
 	Freezes []Freeze `json:"freezes,omitempty"`
+	// RunningApply names the apply that already holds the database this plan
+	// was made for, so a reader knows an apply of the plan is refused until
+	// that apply finishes. Each statement of this plan that the running apply
+	// is already making carries its identifier in BeingAppliedBy. Like
+	// Freezes it describes the target at planning time and is carried on the
+	// response to the plan request only. Nil when no apply holds the
+	// database, or when SchemaBot could not read the applies.
+	RunningApply *RunningApplyResponse `json:"running_apply,omitempty"`
 	// RollbackKeeps lists, on a rollback plan only, the changes the apply
 	// being rolled back made that the rollback leaves in place, in the order
 	// the apply ran them. A rollback restores the namespace's tables, so a
@@ -2201,14 +2209,30 @@ type SchemaChangeResponse struct {
 	RollbackBlockers []SkippedTable `json:"rollback_blockers,omitempty"`
 }
 
+// RunningApplyResponse is the apply that holds a database while a plan is made
+// for it: the one an apply of the plan is refused for.
+type RunningApplyResponse struct {
+	// ApplyID is the running apply's identifier, the one `status` takes.
+	ApplyID string `json:"apply_id"`
+	// State is the running apply's state, such as "running" or
+	// "waiting_for_cutover".
+	State string `json:"state"`
+}
+
 // TableChangeResponse represents a DDL change in the HTTP response.
 type TableChangeResponse struct {
-	TableName    string `json:"table_name"`
-	Namespace    string `json:"namespace,omitempty"`
-	DDL          string `json:"ddl"`
-	ChangeType   string `json:"change_type"`
-	IsUnsafe     bool   `json:"is_unsafe,omitempty"`
-	UnsafeReason string `json:"unsafe_reason,omitempty"`
+	TableName  string `json:"table_name"`
+	Namespace  string `json:"namespace,omitempty"`
+	DDL        string `json:"ddl"`
+	ChangeType string `json:"change_type"`
+	// BeingAppliedBy is the identifier of the running apply (the plan's
+	// RunningApply) that is already making this exact change: the same
+	// namespace, table and statement. Empty when no running apply is, which
+	// is the ordinary case, and for any change that differs from the running
+	// apply's in any way.
+	BeingAppliedBy string `json:"being_applied_by,omitempty"`
+	IsUnsafe       bool   `json:"is_unsafe,omitempty"`
+	UnsafeReason   string `json:"unsafe_reason,omitempty"`
 	// ExecutionMode is the planner's execution-mode verdict. Empty means the
 	// engine's default path; "blocked" means the engine deterministically
 	// refuses the statement and the apply will fail; "direct" means the

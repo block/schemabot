@@ -307,6 +307,29 @@ func TestReportFailureEndsAJSONLinesStreamWithOneLine(t *testing.T) {
 	assert.Equal(t, `{"error":{"message":"the apply was stopped; run 'schemabot start apply-1' to resume"}}`+"\n", out.String())
 }
 
+// An apply or rollback run with -o json that is refused because a schema change
+// already holds its database fails as one JSON line naming the API's code for
+// that refusal and the apply that holds the database, so a script reads the
+// holder's identifier and state without parsing the sentence.
+func TestReportFailureNamesTheApplyHoldingTheDatabase(t *testing.T) {
+	var out bytes.Buffer
+	reportFailure(&out, jsonErrorLine, "", &commands.ActiveSchemaChangeError{
+		Summary:     "schema change already in progress: apply-1 (running) holds shop in production; apply is refused until it finishes. Watch it: schemabot status apply-1 -e production",
+		ApplyID:     "apply-1",
+		State:       "running",
+		Database:    "shop",
+		Environment: "production",
+	})
+
+	assert.JSONEq(t, `{"error":{
+		"code":"active_apply_exists",
+		"message":"schema change already in progress: apply-1 (running) holds shop in production; apply is refused until it finishes. Watch it: schemabot status apply-1 -e production",
+		"apply_id":"apply-1",
+		"apply_state":"running",
+		"database":"shop",
+		"environment":"production"}}`, out.String())
+}
+
 // inJSONResponseError stands in for an error a command returns after writing
 // it inside its --json response.
 type inJSONResponseError struct{ err error }

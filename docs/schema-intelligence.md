@@ -2036,6 +2036,82 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 </details>
 
+### Plan while a change is running
+
+A plan made while an apply holds the database says so, so nobody applies a change that is already in flight. The plan names the running apply, and marks each statement that apply is already making.
+
+```sh
+schemabot plan -e staging
+```
+
+Output excerpt:
+
+```text
+⏳ apply-example-73 is running on this database; apply is refused until it finishes. Watch it: schemabot status apply-example-73 -e staging
+
+     ~ orders
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
+       ⏳ being applied by apply-example-73
+
+     ~ invoices
+       ALTER TABLE `invoices`
+           ADD COLUMN `note` varchar(255);
+
+📋 Plan: 2 tables to alter (1 of 2 changes being applied by apply-example-73)
+```
+
+The counts are the plan's own, as the PR comment reports them. The last clause says how many of them the running apply is already making. A statement is marked only when the running apply makes that exact change: the same namespace, table and statement, compared after the dialect's parser normalizes layout. A different statement on the same table, or the same statement on another table, is not marked. The apply is still refused, whatever the plan marks, until the running apply ends.
+
+<details>
+<summary>API equivalent</summary>
+
+`POST /api/plan` carries the holder in `running_apply` and the marks in `being_applied_by` on each table change. Both are omitted when no apply holds the database. A plan for the whole database asks about every deployment of the environment; a plan narrowed to one rollout member asks about that member's deployment. An apply that has ended no longer holds the database, so it is never named. `state` is the running apply's own state, such as `running` or `waiting_for_cutover`, and `being_applied_by` is the `apply_id` of `running_apply`.
+
+```json
+{
+  "plan_id": "plan-example-80",
+  "database": "shop",
+  "environment": "staging",
+  "running_apply": {
+    "apply_id": "apply-example-73",
+    "state": "running"
+  },
+  "changes": [
+    {
+      "namespace": "shop",
+      "table_changes": [
+        {
+          "table_name": "orders",
+          "namespace": "shop",
+          "ddl": "ALTER TABLE `orders` ADD INDEX `idx_status`(`status`)",
+          "change_type": "ALTER",
+          "being_applied_by": "apply-example-73"
+        },
+        {
+          "table_name": "invoices",
+          "namespace": "shop",
+          "ddl": "ALTER TABLE `invoices` ADD COLUMN `note` varchar(255)",
+          "change_type": "ALTER"
+        }
+      ]
+    }
+  ]
+}
+```
+
+`apply` run while a change is running is refused before it plans. With `-o json` the refusal is one JSON error on stdout, with the running apply's identifier and state, and the command exits non-zero:
+
+```sh
+schemabot apply -e staging -o json
+```
+
+```json
+{"error":{"code":"active_apply_exists","message":"schema change already in progress: apply-example-73 (running) holds shop in staging; apply is refused until it finishes. Watch it: schemabot status apply-example-73 -e staging","apply_id":"apply-example-73","apply_state":"running","database":"shop","environment":"staging"}}
+```
+
+</details>
+
 ## Inspect a stored plan
 
 The CLI uses the plan’s `database_type` when it displays SQL. PostgreSQL plans

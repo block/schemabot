@@ -87,7 +87,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// deployment alone: members of a targets list share one deployment, and one
 	// running on another deployment does not conflict with it.
 	if cmd.Target == "" {
-		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
+		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output, func() (*client.ActiveSchemaChange, error) {
 			return client.CheckActiveSchemaChange(ep, cfg.Database, cmd.Environment)
 		}); err != nil {
 			return err
@@ -179,7 +179,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// A targeted apply's preflight: the plan has resolved its member, and has
 	// work that would conflict with a schema change on that deployment.
 	if cmd.Target != "" {
-		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
+		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output, func() (*client.ActiveSchemaChange, error) {
 			return client.CheckActiveSchemaChangeOnDeployment(ep, cfg.Database, cmd.Environment, planResult.Deployment)
 		}); err != nil {
 			return err
