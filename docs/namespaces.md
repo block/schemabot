@@ -181,6 +181,10 @@ that was retired. It lists the namespace's tables as no longer managed:
 Restore `orders/` to keep managing them, or keep it with only a `schema.sql` holding `-- This namespace is empty. Add CREATE TABLE declarations here.` to plan their drop.
 ```
 
+When the namespace's name contains the environment name, as a templated
+directory's does, the notice says "Restore the schema directory that declared
+`orders_staging`" in place of the directory name.
+
 The notice does not fail the plan or block an apply. A namespace listed in
 `ignore_namespaces`, or left out by a targets entry's `namespaces` list, is never
 listed, and neither is a schema SchemaBot never managed.

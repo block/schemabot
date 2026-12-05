@@ -58,6 +58,51 @@ func TestPlans(t *testing.T, h Harness) {
 		assert.Nil(t, deleted)
 	})
 
+	t.Run("ListAddressedNamespaces_ReadsOneRouteWithoutTheFiles", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		create := func(identifier, environment, deployment, target string, files schema.SchemaFiles) {
+			t.Helper()
+			_, err := store.Plans().Create(ctx, &storage.Plan{
+				PlanIdentifier: identifier,
+				Database:       "orders",
+				DatabaseType:   storage.DatabaseTypePostgres,
+				Deployment:     deployment,
+				Target:         target,
+				Repository:     "acme/orders",
+				PullRequest:    1,
+				Environment:    environment,
+				SchemaFiles:    files,
+				CreatedAt:      time.Now().UTC().Truncate(time.Second),
+			})
+			require.NoError(t, err)
+		}
+		files := func(namespaces ...string) schema.SchemaFiles {
+			out := schema.SchemaFiles{}
+			for _, namespace := range namespaces {
+				out[namespace] = &schema.Namespace{Files: map[string]string{"t.sql": "CREATE TABLE t (id bigint)"}}
+			}
+			return out
+		}
+		create("plan_a", "staging", "primary", "target-a", files("ns85", `quoted"ns`, "keep"))
+		create("plan_b", "staging", "primary", "target-a", files("keep", "ns86"))
+		create("plan_other_target", "staging", "primary", "target-b", files("only_on_b"))
+		create("plan_other_environment", "production", "primary", "target-a", files("only_in_production"))
+		create("plan_no_files", "staging", "primary", "target-a", schema.SchemaFiles{})
+
+		got, err := store.Plans().ListAddressedNamespaces(ctx, storage.PlanRoute{
+			Database: "ORDERS", DatabaseType: "Postgres", Environment: "Staging", Deployment: "primary", Target: "target-a",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"keep", "ns85", "ns86", `quoted"ns`}, got, "each namespace once, from this route's plans alone")
+
+		none, err := store.Plans().ListAddressedNamespaces(ctx, storage.PlanRoute{
+			Database: "orders", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", Deployment: "primary", Target: "target-c",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, none)
+	})
+
 	t.Run("Create_And_Get", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

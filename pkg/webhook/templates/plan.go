@@ -945,7 +945,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		if len(data.IgnoredNamespaces) > 0 || hasExemptTables(data.ExemptTables) || len(data.shownUnmatchedDropTables()) > 0 {
 			sb.WriteString("\n")
 			writeIgnoredNamespaces(&sb, data.IgnoredNamespaces)
-			writeExemptTables(&sb, data.ExemptTables)
+			writeExemptTables(&sb, data.ExemptTables, data.Environment)
 			writeUnmatchedDropTables(&sb, data.shownUnmatchedDropTables())
 		}
 		return appendAgentHint(sb.String(), data.AgentHint)
@@ -1648,7 +1648,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 			sb.WriteString("\n")
 		}
 		writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
-		writeExemptTables(sb, data.ExemptTables)
+		writeExemptTables(sb, data.ExemptTables, data.Environment)
 		writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
 		return
 	}
@@ -1672,7 +1672,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 	// part of the plan result: what was counted, then what was withheld,
 	// then which drop_tables entries planned nothing.
 	writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
-	writeExemptTables(sb, data.ExemptTables)
+	writeExemptTables(sb, data.ExemptTables, data.Environment)
 	writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
 	writeRollbackBlockers(sb, data.shownRollbackBlockers(), len(data.BlockedChanges) == 0)
 }
@@ -1927,18 +1927,19 @@ const exemptTablesInlineLimit = 5
 // tables no schema file declares that the plan leaves in place rather than
 // dropping, so a reviewer can tell an exempted table from a declared one.
 // No-op when nothing was exempted, which is the ordinary case.
-func writeExemptTables(sb *strings.Builder, groups []ExemptTablesData) {
+func writeExemptTables(sb *strings.Builder, groups []ExemptTablesData, environment string) {
 	for _, group := range groups {
-		writeExemptTablesGroup(sb, group, "")
+		writeExemptTablesGroup(sb, group, "", environment)
 	}
 }
 
 // writeExemptTablesGroup renders one namespace's exempt-table disclosure,
 // naming the environment when the caller breaks the disclosure down per
-// environment. The namespace and table names come from the target's catalog
+// environment (heading), and passing the plan's environment to the wording
+// that depends on it. The namespace and table names come from the target's catalog
 // and the reason is engine prose, so each is escaped for the surface it lands
 // on: markdown inline, HTML inside the <summary> of the collapsed form.
-func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env string) {
+func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env, environment string) {
 	if len(group.Tables) == 0 {
 		return
 	}
@@ -1957,7 +1958,7 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 		fmt.Fprintf(sb, glyph.Info+" %s%s in %s %s: %s\n\n",
 			prefix, noun, inlineCode(group.Namespace), exemptCauseMarkdown(cause), names)
 		if cause.UnmanagedNamespace {
-			fmt.Fprintf(sb, "%s\n\n", presentation.UnmanagedNamespaceAction(group.Namespace, inlineCode))
+			fmt.Fprintf(sb, "%s\n\n", presentation.UnmanagedNamespaceAction(group.Namespace, environment, inlineCode))
 		}
 		return
 	}
@@ -1970,7 +1971,7 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 	}
 	body := names
 	if cause.UnmanagedNamespace {
-		body += "\n\n" + presentation.UnmanagedNamespaceAction(group.Namespace, inlineCode)
+		body += "\n\n" + presentation.UnmanagedNamespaceAction(group.Namespace, environment, inlineCode)
 	}
 	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in <code>%s</code> %s</summary>\n\n%s\n\n</details>\n\n",
 		prefix, len(group.Tables), html.EscapeString(flattenIdentifier(group.Namespace)),
@@ -2038,12 +2039,12 @@ func writeMultiEnvExemptTables(sb *strings.Builder, data MultiEnvPlanCommentData
 		}
 	}
 	if identical {
-		writeExemptTables(sb, first)
+		writeExemptTables(sb, first, "")
 		return
 	}
 	for _, env := range data.Environments {
 		for _, group := range planExemptTables(data, env) {
-			writeExemptTablesGroup(sb, group, env)
+			writeExemptTablesGroup(sb, group, env, env)
 		}
 	}
 }
@@ -5391,7 +5392,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 		// enum label the file dropped that stays on the type.
 		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
-		writeExemptTables(sb, plan.ExemptTables)
+		writeExemptTables(sb, plan.ExemptTables, plan.Environment)
 		writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
 		return
 	}

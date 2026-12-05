@@ -1116,6 +1116,16 @@ type ListPlansOptions struct {
 	Limit int
 }
 
+// PlanRoute names one route a plan was made for: a database in an environment,
+// reached through one deployment and target.
+type PlanRoute struct {
+	Database     string
+	DatabaseType string
+	Environment  string
+	Deployment   string
+	Target       string
+}
+
 // PlanStore manages schema change plans.
 // Plans are created by Plan() and stored for Apply() and staleness detection.
 // Both GRPCClient and LocalClient are stateless - SchemaBot owns plan storage.
@@ -1178,6 +1188,12 @@ type PlanStore interface {
 	// is not positive and opts.PrimaryPlanIdentifier is unset, or when
 	// opts.PullRequest is set without opts.Repository.
 	List(ctx context.Context, opts ListPlansOptions) ([]*Plan, error)
+
+	// ListAddressedNamespaces returns, sorted, every namespace that some stored
+	// plan of the route was built from schema files for, whether or not the plan
+	// was ever applied. It is one query whatever the number of plans, and reads
+	// only the namespace names, never the files.
+	ListAddressedNamespaces(ctx context.Context, route PlanRoute) ([]string, error)
 
 	// Delete removes a plan by ID.
 	Delete(ctx context.Context, id int64) error

@@ -42,14 +42,20 @@ func TestUnmanagedNamespaceExemptionsListTablesOnlyOfManagedNamespaces(t *testin
 			"legacy":        {"old_orders"},
 		},
 	}
-	var asked []string
+	var asked [][]string
 	managedNamespaces := map[string]bool{"ns85": true, "archived_only": true}
 	req := &engine.PlanRequest{
 		Database:    "app",
 		SchemaFiles: schema.SchemaFiles{"declared": {Files: map[string]string{}}},
-		NamespaceManaged: func(_ context.Context, namespace string) (bool, error) {
-			asked = append(asked, namespace)
-			return managedNamespaces[namespace], nil
+		NamespacesManaged: func(_ context.Context, namespaces []string) ([]string, error) {
+			asked = append(asked, namespaces)
+			var managed []string
+			for _, namespace := range namespaces {
+				if managedNamespaces[namespace] {
+					managed = append(managed, namespace)
+				}
+			}
+			return managed, nil
 		},
 	}
 
@@ -60,8 +66,8 @@ func TestUnmanagedNamespaceExemptionsListTablesOnlyOfManagedNamespaces(t *testin
 	assert.Equal(t, "ns85", exemptions[0].Namespace)
 	assert.Equal(t, []string{"t85", "t86"}, exemptions[0].Tables)
 	assert.Equal(t, engine.ExemptReasonUnmanagedNamespace, exemptions[0].Reason)
-	assert.Equal(t, []string{"legacy", "ns85", "tenant_1", "tenant_2", "archived_only"}, asked,
-		"the history is asked about each undeclared, non-reserved, populated schema")
+	assert.Equal(t, [][]string{{"legacy", "ns85", "tenant_1", "tenant_2", "archived_only"}}, asked,
+		"the history is asked once, about every undeclared, non-reserved, populated schema")
 	assert.Equal(t, []string{"ns85", "archived_only"}, catalog.listed,
 		"a schema SchemaBot never managed never reaches the table listing")
 }

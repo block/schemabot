@@ -137,7 +137,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 	disclosed := make(map[string]bool)
 	for _, env := range environments {
 		ignored := ignoredByEnv[env]
-		unmatched := schema.UnmatchedIgnoreEntries(cfg.IgnoreNamespaces, env, ignored)
+		unmatched := unmatchedIgnoreEntries(cfg.IgnoreNamespaces, env, ignored, allResults[env])
 		key := strings.Join(ignored, ",") + "|" + strings.Join(unmatched, ",")
 		if disclosed[key] {
 			continue
@@ -152,6 +152,22 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		writeNarrowedTo(allResults[cmd.Environment])
 	}
 	return planRefusalExit(allResults)
+}
+
+// unmatchedIgnoreEntries returns the resolved ignore_namespaces entries that
+// matched neither a schema directory nor a populated namespace SchemaBot
+// managed. An entry the plan reports as keeping such a namespace out of its
+// disclosure excluded something, so it is not a useless entry to warn about. A
+// data plane that does not report them leaves every entry without a directory
+// in the warning.
+func unmatchedIgnoreEntries(configured []string, environment string, removed []string, result *apitypes.PlanResponse) []string {
+	unmatched := schema.UnmatchedIgnoreEntries(configured, environment, removed)
+	if result == nil {
+		return unmatched
+	}
+	return slices.DeleteFunc(unmatched, func(entry string) bool {
+		return slices.Contains(result.IgnoredManagedNamespaces, entry)
+	})
 }
 
 // planRefusalExit returns the error that fails the command when any
@@ -460,7 +476,7 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 	case settled:
 		templates.WriteNoChanges()
 	}
-	templates.WriteExemptTables(result.ExemptTables)
+	templates.WriteExemptTables(result.ExemptTables, result.Environment)
 	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
 	// A rollout reports no rollback blockers: rollback is refused for an
 	// environment with more than one target whatever each member saved, so
@@ -761,7 +777,7 @@ func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
 		if lint := result.LintNonErrors(); len(lint) > 0 {
 			templates.WriteLintViolations(lint)
 		}
-		templates.WriteExemptTables(result.ExemptTables)
+		templates.WriteExemptTables(result.ExemptTables, result.Environment)
 		templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
 		return
 	}
@@ -782,7 +798,7 @@ func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
 	default:
 		templates.WritePlanSummaryRefusing(w.allChanges, w.refusedWithoutStatement())
 	}
-	templates.WriteExemptTables(result.ExemptTables)
+	templates.WriteExemptTables(result.ExemptTables, result.Environment)
 	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
 	blocked := templates.BlockedChangeNotices(result)
 	templates.WriteRollbackBlockers(result.Changes, len(blocked) == 0)

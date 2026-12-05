@@ -86,24 +86,24 @@ func (c poolNamespaceCatalog) DeclarableTables(ctx context.Context, namespace st
 // renamed or moved as retired, so dropping its tables is a decision the
 // schema files have to state.
 //
-// The common case costs one catalog read. Only a populated schema that no
-// schema file declares is looked up in the history, and only one the history
-// says SchemaBot managed has its tables listed, so a target with a schema per
-// tenant reads nothing more per plan.
+// The common case costs one catalog read. The populated schemas no schema
+// file declares are looked up in the history together, in one call, and only
+// those the history says SchemaBot managed have their tables listed, so a
+// target with a schema per tenant reads nothing more per plan.
 //
 // A schema the history never addressed is the target's own, not SchemaBot's,
 // and is not disclosed. So is a schema with no table a plan could have dropped:
 // tables the ignore_tables config withholds and archive tables are left alone
 // whichever way a namespace is declared.
 func unmanagedNamespaceExemptions(ctx context.Context, catalog namespaceCatalog, req *engine.PlanRequest, ignored engine.IgnoredTables) ([]*engine.ExemptTables, error) {
-	if req.NamespaceManaged == nil {
+	if req.NamespacesManaged == nil {
 		return nil, nil
 	}
 	populated, err := catalog.PopulatedNamespaces(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list the schemas of PostgreSQL database %q that hold tables: %w", req.Database, err)
 	}
-	var exemptions []*engine.ExemptTables
+	var undeclared []string
 	for _, namespace := range populated {
 		if _, declared := req.SchemaFiles[namespace]; declared {
 			continue
@@ -111,11 +111,18 @@ func unmanagedNamespaceExemptions(ctx context.Context, catalog namespaceCatalog,
 		if schema.IsReservedPullNamespaceForDialect(schema.DialectPostgres, namespace) {
 			continue
 		}
-		managed, err := req.NamespaceManaged(ctx, namespace)
-		if err != nil {
-			return nil, fmt.Errorf("check whether SchemaBot managed namespace %q: %w", namespace, err)
-		}
-		if !managed {
+		undeclared = append(undeclared, namespace)
+	}
+	if len(undeclared) == 0 {
+		return nil, nil
+	}
+	managed, err := req.NamespacesManaged(ctx, undeclared)
+	if err != nil {
+		return nil, fmt.Errorf("check which of %d undeclared schemas SchemaBot managed: %w", len(undeclared), err)
+	}
+	var exemptions []*engine.ExemptTables
+	for _, namespace := range undeclared {
+		if !slices.Contains(managed, namespace) {
 			continue
 		}
 		live, err := catalog.DeclarableTables(ctx, namespace)

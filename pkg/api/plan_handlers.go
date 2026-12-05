@@ -1016,6 +1016,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		// engine that diffs the whole target as one unit refuses rather than
 		// planning their live tables as drops.
 		UnselectedNamespaces: unselected,
+		SelectedNamespaces:   resolvedTarget.Namespaces,
 		IgnoreTables:         req.IgnoreTables,
 		DropTables:           req.DropTables,
 		// Always stated, never left absent: absence tells the data plane the

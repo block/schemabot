@@ -44,3 +44,28 @@ func TestRenderPlanComment_UnmanagedNamespaceNoticeFoldsManyTables(t *testing.T)
 	assert.Contains(t, body, unmanagedNamespaceAction)
 	assert.Contains(t, body, "</details>")
 }
+
+// A namespace whose name carries the plan's environment came from a templated
+// directory, so the comment names the namespace, not a directory of that name,
+// in both the inline and the folded form.
+func TestRenderPlanComment_UnmanagedNamespaceNoticeNamesTheTemplatedDirectory(t *testing.T) {
+	const action = "Restore the schema directory that declared `nsx_development` to keep managing them, or keep it with only a `schema.sql` holding `-- This namespace is empty. Add CREATE TABLE declarations here.` to plan their drop."
+	plan := func(tables ...string) PlanCommentData {
+		return PlanCommentData{
+			Database: "testapp", Environment: "development",
+			ExemptTables: []ExemptTablesData{{Namespace: "nsx_development", Tables: tables, Reason: "unmanaged namespace"}},
+		}
+	}
+
+	inline := RenderPlanComment(plan("t85"))
+	assert.Contains(t, inline, "Tables in `nsx_development` are no longer managed by SchemaBot (no schema directory): `t85`\n\n"+action+"\n\n")
+	assert.NotContains(t, inline, "nsx_development/")
+
+	many := make([]string, 8)
+	for i := range many {
+		many[i] = fmt.Sprintf("t%d", i)
+	}
+	_, body, found := strings.Cut(RenderPlanComment(plan(many...)), "</summary>")
+	require.True(t, found)
+	assert.Contains(t, body, action)
+}

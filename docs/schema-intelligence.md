@@ -2458,6 +2458,16 @@ the PR comment and CLI say how to keep managing the tables or plan their drop
 (see [Removing a namespace](namespaces.md#removing-a-namespace)). The PR comment and CLI name the
 first 50 tables of a group and count the rest; the response lists them all.
 
+When an `ignore_namespaces` entry kept such a namespace out of that disclosure,
+the plan lists the entry in `ignored_managed_namespaces`, so a surface that warns
+about an entry matching no namespace leaves it out: the entry excluded
+something. The field describes the primary target only, is omitted when empty,
+and is absent from a data plane that predates it, whose entries are all warned
+about. When the namespace name contains the plan's environment name, the way
+forward names the namespace's own directory ("Restore the schema directory that
+declared `nsx_development`") because a templated directory is not named after
+the namespace.
+
 A table the repository lists under `drop_tables` (see
 [Dropping Tables](namespaces.md#dropping-tables)) is not in those groups when
 the plan drops it: its `DROP TABLE` is in `changes` instead. A deployment whose

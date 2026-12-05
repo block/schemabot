@@ -67,8 +67,17 @@ func ExemptTablesCause(reason string) ExemptCause {
 // managing them, or keep it holding only the empty-namespace marker to plan
 // their drop. code formats each file name and the marker line for the surface,
 // so the PR comment sets them as code and the CLI leaves them plain.
-func UnmanagedNamespaceAction(namespace string, code func(string) string) string {
+//
+// A namespace whose name carries the plan's environment is declared by a
+// templated directory, not one named after it, so the sentence names the
+// namespace rather than a directory that does not exist. environment is empty
+// when the surface does not know it.
+func UnmanagedNamespaceAction(namespace, environment string, code func(string) string) string {
 	marker := strings.TrimSpace(schema.EmptyNamespaceDeclaration)
+	directory := code(namespace + "/")
+	if environment != "" && strings.Contains(namespace, environment) {
+		directory = "the schema directory that declared " + code(namespace)
+	}
 	return fmt.Sprintf("Restore %s to keep managing them, or keep it with only a %s holding %s to plan their drop.",
-		code(namespace+"/"), code("schema.sql"), code(marker))
+		directory, code("schema.sql"), code(marker))
 }

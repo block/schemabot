@@ -215,6 +215,34 @@ func (s *planStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storag
 	return plans, nil
 }
 
+// ListAddressedNamespaces returns the namespaces named in the schema_files of
+// the route's stored plans, as one query that expands the JSON object keys in
+// the database.
+func (s *planStore) ListAddressedNamespaces(ctx context.Context, route storage.PlanRoute) ([]string, error) {
+	query := s.dialect.JSONObjectKeys("plans", "schema_files",
+		"database_name = ? AND database_type = ? AND environment = ? AND deployment = ? AND target = ?") + " ORDER BY k"
+	rows, err := s.db.QueryContext(ctx, query,
+		storage.CanonicalKey(route.Database), storage.CanonicalKey(route.DatabaseType), storage.CanonicalKey(route.Environment),
+		route.Deployment, route.Target)
+	if err != nil {
+		return nil, fmt.Errorf("list namespaces addressed by the plans of database %q in %s: %w", route.Database, route.Environment, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var namespaces []string
+	for rows.Next() {
+		var namespace string
+		if err := rows.Scan(&namespace); err != nil {
+			return nil, fmt.Errorf("scan a namespace addressed by the plans of database %q in %s: %w", route.Database, route.Environment, err)
+		}
+		namespaces = append(namespaces, namespace)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read namespaces addressed by the plans of database %q in %s: %w", route.Database, route.Environment, err)
+	}
+	return namespaces, nil
+}
+
 // List returns plans matching opts, newest first, with SchemaFiles left
 // unhydrated (see planListColumns).
 //

@@ -68,7 +68,7 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 	// IgnoredNamespaces only when it removed one, so a namespace whose directory
 	// is already gone reaches the plan through IgnoreNamespaces alone, as the CLI
 	// and the pull request path send it.
-	plan := func(files map[string]*ternv1.SchemaFiles, ignored, unselected []string) *ternv1.PlanResponse {
+	planSelecting := func(files map[string]*ternv1.SchemaFiles, ignored, unselected, selected []string) *ternv1.PlanResponse {
 		t.Helper()
 		resp, err := client.Plan(t.Context(), &ternv1.PlanRequest{
 			Database:             database,
@@ -77,9 +77,14 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 			SchemaFiles:          files,
 			IgnoreNamespaces:     ignored,
 			UnselectedNamespaces: unselected,
+			SelectedNamespaces:   selected,
 		})
 		require.NoError(t, err)
 		return resp
+	}
+	plan := func(files map[string]*ternv1.SchemaFiles, ignored, unselected []string) *ternv1.PlanResponse {
+		t.Helper()
+		return planSelecting(files, ignored, unselected, nil)
 	}
 	unmanaged := func(resp *ternv1.PlanResponse) map[string][]string {
 		groups := map[string][]string{}
@@ -131,6 +136,21 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 	silent := plan(map[string]*ternv1.SchemaFiles{"keep": keep}, []string{"ns85"}, []string{"ns86"})
 	assert.Empty(t, silent.Changes)
 	assert.Empty(t, unmanaged(silent), "a namespace the config ignores, or a targets entry leaves unselected, draws no notice whether or not its directory exists")
+	assert.Equal(t, []string{"ns85"}, silent.GetIgnoredManagedNamespaces(),
+		"the plan reports the entry that kept a managed namespace out, and not the unselected one")
+
+	// An entry that names nothing SchemaBot managed excluded nothing, so the
+	// plan does not report it and a caller still warns about it.
+	typo := plan(map[string]*ternv1.SchemaFiles{"keep": keep}, []string{"ns85", "typo"}, nil)
+	assert.Equal(t, []string{"ns85"}, typo.GetIgnoredManagedNamespaces())
+	assert.Equal(t, map[string][]string{"ns86": {"t86"}}, unmanaged(typo))
+
+	// A targets entry that selects namespaces leaves the others to another
+	// target, whether or not their directories exist: only a selected namespace
+	// whose directory is gone is disclosed.
+	selected := planSelecting(map[string]*ternv1.SchemaFiles{"keep": keep}, nil, nil, []string{"keep", "ns86"})
+	assert.Empty(t, selected.Changes)
+	assert.Equal(t, map[string][]string{"ns86": {"t86"}}, unmanaged(selected))
 
 	// ns85 keeps its directory, holding only the empty-namespace marker.
 	grouped, _, err := schema.GroupFilesByNamespace(map[string]string{

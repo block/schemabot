@@ -1769,8 +1769,14 @@ type PlanRequest struct {
 	// gone appears here alone. A plan reads this list to stay silent about a
 	// namespace the config says to leave alone.
 	IgnoreNamespaces []string `protobuf:"bytes,17,rep,name=ignore_namespaces,json=ignoreNamespaces,proto3" json:"ignore_namespaces,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The namespaces the target's entry in its database's targets list selects,
+	// or empty when it selects none and so holds every declared namespace.
+	// unselected_namespaces lists only the left-out namespaces whose directory
+	// still exists, so a namespace whose directory is gone is left out of this
+	// target only by being absent from this list.
+	SelectedNamespaces []string `protobuf:"bytes,18,rep,name=selected_namespaces,json=selectedNamespaces,proto3" json:"selected_namespaces,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *PlanRequest) Reset() {
@@ -1911,6 +1917,13 @@ func (x *PlanRequest) GetDropTables() []string {
 func (x *PlanRequest) GetIgnoreNamespaces() []string {
 	if x != nil {
 		return x.IgnoreNamespaces
+	}
+	return nil
+}
+
+func (x *PlanRequest) GetSelectedNamespaces() []string {
+	if x != nil {
+		return x.SelectedNamespaces
 	}
 	return nil
 }
@@ -2790,8 +2803,14 @@ type PlanResponse struct {
 	// order the config lists them. Such an entry plans no drop, so the plan
 	// names it rather than reading as if the table were seen and kept.
 	UnmatchedDropTables []string `protobuf:"bytes,9,rep,name=unmatched_drop_tables,json=unmatchedDropTables,proto3" json:"unmatched_drop_tables,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The config's ignore_namespaces entries that kept a populated namespace
+	// SchemaBot managed out of the plan's disclosure of namespaces whose schema
+	// directory is gone. Such an entry did exclude something, so a caller that
+	// warns about an entry matching no namespace leaves it out. A data plane that
+	// predates the field leaves it empty, and the caller warns as it always did.
+	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *PlanResponse) Reset() {
@@ -2883,6 +2902,13 @@ func (x *PlanResponse) GetExemptTables() []*ExemptTables {
 func (x *PlanResponse) GetUnmatchedDropTables() []string {
 	if x != nil {
 		return x.UnmatchedDropTables
+	}
+	return nil
+}
+
+func (x *PlanResponse) GetIgnoredManagedNamespaces() []string {
+	if x != nil {
+		return x.IgnoredManagedNamespaces
 	}
 	return nil
 }
@@ -6369,7 +6395,7 @@ const file_tern_proto_rawDesc = "" +
 	"tableCount\x1aW\n" +
 	"\x0fNamespacesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\x86\x06\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xb7\x06\n" +
 	"\vPlanRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12H\n" +
@@ -6391,7 +6417,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x15unselected_namespaces\x18\x0f \x03(\tR\x14unselectedNamespaces\x12\x1f\n" +
 	"\vdrop_tables\x18\x10 \x03(\tR\n" +
 	"dropTables\x12+\n" +
-	"\x11ignore_namespaces\x18\x11 \x03(\tR\x10ignoreNamespaces\x1aT\n" +
+	"\x11ignore_namespaces\x18\x11 \x03(\tR\x10ignoreNamespaces\x12/\n" +
+	"\x13selected_namespaces\x18\x12 \x03(\tR\x12selectedNamespaces\x1aT\n" +
 	"\x10SchemaFilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.tern.v1.SchemaFilesR\x05value:\x028\x01B\x14\n" +
@@ -6481,7 +6508,7 @@ const file_tern_proto_rawDesc = "" +
 	"\tShardPlan\x12\x14\n" +
 	"\x05shard\x18\x01 \x01(\tR\x05shard\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12.\n" +
-	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xb6\x03\n" +
+	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xf4\x03\n" +
 	"\fPlanResponse\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12'\n" +
 	"\x06engine\x18\x02 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
@@ -6491,7 +6518,9 @@ const file_tern_proto_rawDesc = "" +
 	"\x06shards\x18\x06 \x03(\v2\x12.tern.v1.ShardPlanR\x06shards\x12>\n" +
 	"\x0fexisting_copies\x18\a \x03(\v2\x15.tern.v1.ExistingCopyR\x0eexistingCopies\x12:\n" +
 	"\rexempt_tables\x18\b \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x122\n" +
-	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\"\xdb\x03\n" +
+	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\x12<\n" +
+	"\x1aignored_managed_namespaces\x18\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\"\xdb\x03\n" +
 	"\x10PlanDiffResponse\x12'\n" +
 	"\x06engine\x18\x01 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
 	"\achanges\x18\x02 \x03(\v2\x15.tern.v1.SchemaChangeR\achanges\x12?\n" +
