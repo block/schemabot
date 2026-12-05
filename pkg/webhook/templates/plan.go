@@ -1712,12 +1712,47 @@ func writeRollbackBlockers(sb *strings.Builder, groups []RollbackBlockersData, a
 }
 
 // summarizeRollout makes s the summary of data's rollout: the union of every
-// target's changes, the rollout it covers, and how many operations its apply
-// would run (plannedRolloutOperations).
+// target's changes and refusals, the rollout it covers, and how many
+// operations its apply would run (plannedRolloutOperations).
 func (s *PlanCommentData) summarizeRollout(data PlanCommentData) {
 	s.Changes = combinedTargetPlanChanges(data)
+	s.BlockedChanges = rolloutBlockedChanges(data)
 	s.summaryRollout = data.DeploymentDrift
 	s.summaryRolloutOperations = plannedRolloutOperations(data)
+}
+
+// rolloutBlockedChanges is the primary plan's refusals plus each refusal
+// another target's group carries with no statement, such as a schema file
+// that target could not plan, each table once. A refused statement is
+// already counted from the combined changes, so only the refusals with no
+// statement are added, which keeps the summary's refused count over every
+// target, as the CLI's is.
+func rolloutBlockedChanges(data PlanCommentData) []BlockedChangeData {
+	out := slices.Clone(data.BlockedChanges)
+	seen := make(map[[2]string]bool, len(out))
+	for _, bc := range out {
+		seen[blockedTableKey(bc)] = true
+	}
+	for _, g := range data.DeploymentDrift.Plans {
+		for _, bc := range g.BlockedChanges {
+			if bc.WithoutStatement == 0 || seen[blockedTableKey(bc)] {
+				continue
+			}
+			seen[blockedTableKey(bc)] = true
+			out = append(out, bc)
+		}
+	}
+	return out
+}
+
+// blockedTableKey keys a refusal by its namespace and its table's own name,
+// without the namespace qualifier its target's list may have added, so one
+// table reads as one whichever target's list names it.
+func blockedTableKey(bc BlockedChangeData) [2]string {
+	if bc.Namespace == "" {
+		return [2]string{"", bc.Table}
+	}
+	return [2]string{bc.Namespace, strings.TrimPrefix(bc.Table, bc.Namespace+".")}
 }
 
 // plannedRolloutOperations counts the operations an apply of data's rollout

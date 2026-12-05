@@ -600,7 +600,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 			if w.withoutStatement == nil {
 				w.withoutStatement = make(map[[2]string]int)
 			}
-			w.withoutStatement[[2]string{bc.Namespace, bc.Table}] += bc.WithoutStatement
+			w.withoutStatement[[2]string{bc.Namespace, bc.TableName}] += bc.WithoutStatement
 		}
 	}
 	// Collect DDL changes, grouped by namespace

@@ -197,3 +197,25 @@ func TestRolloutSummaryCountsAStatementOneGroupRefusesAsRefused(t *testing.T) {
 		assert.Equal(t, "📋 Plan: 1 change refused\n\n", out)
 	}
 }
+
+// Two rollout groups both refuse the schema file public/accounts.sql, and
+// the second also refuses archive/ledgers.sql, so its Cannot apply names the
+// first table public.accounts. The rollout summary still counts the file
+// once, two refused files in all, since a table is keyed by its own name.
+func TestRolloutSummaryCountsARefusedFileOnceAcrossGroups(t *testing.T) {
+	refusedFile := func(name string) *apitypes.TableChangeResponse {
+		return &apitypes.TableChangeResponse{TableName: name, ExecutionMode: engine.ExecutionModeBlocked, ModeReason: refusedFileReason}
+	}
+	onlyAccounts := &apitypes.PlanResponse{Engine: "postgres", Changes: []*apitypes.SchemaChangeResponse{
+		{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{refusedFile("accounts")}},
+	}}
+	accountsAndLedgers := &apitypes.PlanResponse{Engine: "postgres", Changes: []*apitypes.SchemaChangeResponse{
+		{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{refusedFile("accounts")}},
+		{Namespace: "archive", TableChanges: []*apitypes.TableChangeResponse{refusedFile("ledgers")}},
+	}}
+	require.Equal(t, "public.accounts", accountsAndLedgers.BlockedChanges()[0].Table, "the second group qualifies the table it shows")
+
+	combined := combinePlanWork([]planWork{collectPlanWork(onlyAccounts), collectPlanWork(accountsAndLedgers)})
+
+	assert.Equal(t, 2, combined.withoutStatement)
+}

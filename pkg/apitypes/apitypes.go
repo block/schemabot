@@ -1670,8 +1670,12 @@ type BlockedChange struct {
 	// Table is the table's name, qualified with its namespace when the plan's
 	// blocked changes span more than one namespace, so two tables that share a
 	// name read apart.
-	Table  string
-	Reason string
+	Table string
+	// TableName is the table's own name, never qualified, so a caller that
+	// combines several plans keys a table the same way whichever form Table
+	// takes in each.
+	TableName string
+	Reason    string
 	// Steps is how many of the table's planned statements the reason refuses,
 	// counted once per shard.
 	Steps int
@@ -1878,6 +1882,7 @@ func (g *blockedChangeGroups) list() []BlockedChange {
 				change.Unrefused = unrefused
 			}
 		}
+		change.TableName = change.Table
 		if len(namespaces) > 1 && change.Namespace != "" {
 			change.Table = change.Namespace + "." + change.Table
 		}
