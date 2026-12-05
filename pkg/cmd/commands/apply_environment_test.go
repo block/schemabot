@@ -1,12 +1,15 @@
 package commands
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,8 +67,43 @@ func TestApplyReadsNameTheEnvironmentTheyCheckedWhenTheApplyIsNotThere(t *testin
 			var notFound *NotFoundError
 			require.ErrorAs(t, err, &notFound)
 			assert.Equal(t, "apply "+controlTestApplyID+" isn't in staging; it may have run in another environment. "+
-				"Rerun with -e <environment>, for example schemabot status "+controlTestApplyID+" -e development", err.Error())
+				"Rerun with -e <environment>.", err.Error())
 			assert.Equal(t, 1, ExitCodeFor(err))
+		})
+	}
+}
+
+// The example in the rerun hint is an environment the CLI is configured for
+// other than the one already checked, since repeating the checked one would
+// repeat the lookup that just failed. With no other to offer, the hint gives
+// the flag alone.
+func TestApplyNotFoundExampleDiffersFromTheCheckedEnvironment(t *testing.T) {
+	checkedPrefix := "apply " + controlTestApplyID + " isn't in development; it may have run in another environment. "
+	for name, tc := range map[string]struct {
+		configured []string
+		want       string
+	}{
+		"skips the checked environment": {
+			configured: []string{"development", "staging"},
+			want:       "Rerun with -e <environment>, for example schemabot status " + controlTestApplyID + " -e staging",
+		},
+		"skips it in any case": {
+			configured: []string{"Development", "production"},
+			want:       "Rerun with -e <environment>, for example schemabot status " + controlTestApplyID + " -e production",
+		},
+		"only the checked environment is known": {configured: []string{"development"}, want: "Rerun with -e <environment>."},
+		"no environments are known":             {want: "Rerun with -e <environment>."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			routeEnvironment(t, "-e", "development")
+			cliname.SetEnvironments(tc.configured...)
+			t.Cleanup(func() { cliname.SetEnvironments() })
+
+			err := applyNotFound(controlTestApplyID)
+
+			var notFound *NotFoundError
+			require.ErrorAs(t, err, &notFound)
+			assert.Equal(t, checkedPrefix+tc.want, err.Error())
 		})
 	}
 }
@@ -286,5 +324,56 @@ func TestApplyReadsSayWhenTheNamedEnvironmentIsNotTheOneTheApplyRanIn(t *testing
 			})
 			assert.Empty(t, noted, name)
 		}
+	})
+}
+
+// An operator watches an apply and the first progress read fails transiently.
+// The read goes through the progress poller, so it is retried instead of
+// ending the command, and the watcher opens on the environment the retried
+// read reports. A snapshot, which does not watch, makes one request and
+// reports the failure.
+func TestProgressRetriesATransientFirstReadWhenWatching(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
+			State: state.Apply.Running, Database: "orders", ApplyID: controlTestApplyID, Environment: "development",
+		}))
+	}))
+	t.Cleanup(server.Close)
+	previous := newWatchPoller
+	newWatchPoller = func(ctx context.Context, endpoint, applyID, environment string) *progressPoller {
+		poller := previous(ctx, endpoint, applyID, environment)
+		poller.sleep = func(time.Duration) {}
+		return poller
+	}
+	t.Cleanup(func() { newWatchPoller = previous })
+	watches := stubControlWatch(t)
+
+	t.Run("watch", func(t *testing.T) {
+		cmd := ProgressCmd{ControlFlags: ControlFlags{ApplyID: controlTestApplyID}, Watch: true}
+		var err error
+		retried := captureStderr(t, func() {
+			captureStdout(func() { err = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) })
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), requests.Load())
+		assert.Contains(t, retried, "Progress unavailable (attempt 1/")
+		assert.Equal(t, []controlWatch{{server.URL, controlTestApplyID, "development", true}}, *watches)
+	})
+
+	t.Run("snapshot", func(t *testing.T) {
+		requests.Store(0)
+		cmd := ProgressCmd{ControlFlags: ControlFlags{ApplyID: controlTestApplyID}, Watch: false}
+		var err error
+		captureStdout(func() { err = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) })
+
+		require.Error(t, err)
+		assert.Equal(t, int32(1), requests.Load())
 	})
 }
