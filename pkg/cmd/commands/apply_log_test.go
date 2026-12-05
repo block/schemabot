@@ -799,8 +799,9 @@ func TestMsgColor(t *testing.T) {
 // An apply that created an enum type, a table that uses it and an index in
 // one transaction finished two seconds after it started. Replaying its log
 // prints one row per statement, as the terminal view and the PR comment do,
-// stamps each line with the time the apply recorded, and reports the two
-// seconds it ran rather than the time since it started.
+// stamps each line with the time the apply recorded, counts the set as the
+// one table it is stored under, and reports the two seconds it ran rather than
+// the time since it started.
 func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes(t *testing.T) {
 	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
 	output := runLogProgress(t, &apitypes.ProgressResponse{
@@ -817,10 +818,35 @@ func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes
 		assert.Equal(t, 1, strings.Count(output, "Table started table="+object+" "), "one started line per statement: %s", output)
 		assert.Equal(t, 1, strings.Count(output, "Table complete table="+object+" "), "one complete line per statement: %s", output)
 	}
-	assert.Contains(t, output, `tables="3/3 succeeded"`)
+	assert.Contains(t, output, `tables="1/1 succeeded"`, "the type, table and index are one step on orders")
 	assert.Contains(t, output, "10:00:00 Table started table=order_kind")
 	assert.Contains(t, output, "10:00:02 Table complete table=orders_kind_idx duration=2s")
 	assert.Regexp(t, `10:00:02 Apply completed duration=2s`, output, "the summary reports how long the apply ran")
+}
+
+// An apply created an enum type, a table that uses it and an index as one
+// set, and made a column NOT NULL on another table in two steps. The plan
+// called that one table to create and one to alter, and the apply summary
+// counts the same two tables, not one per statement or per step.
+func TestWatchApplyProgressLog_CountsASetAndAMultiStepTableAsTheirTables(t *testing.T) {
+	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
+	done := func(task, table, change, ddl string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{
+			TaskID: task, TableName: table, Status: state.Apply.Completed, ChangeType: change,
+			StartedAt: started, CompletedAt: finished, DDL: ddl,
+		}
+	}
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-mixed", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		StartedAt: started, CompletedAt: finished,
+		Tables: []*apitypes.TableProgressResponse{
+			done("task-001", "orders", "create", "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);"),
+			done("task-002", "users", "alter", "ALTER TABLE app.users ADD CONSTRAINT users_email_not_null CHECK (email IS NOT NULL) NOT VALID"),
+			done("task-003", "users", "alter", "ALTER TABLE app.users VALIDATE CONSTRAINT users_email_not_null"),
+		},
+	})
+
+	assert.Contains(t, output, `tables="2/2 succeeded"`, output)
 }
 
 // Replaying a finished PlanetScale apply keeps its deploy request URL, stamped

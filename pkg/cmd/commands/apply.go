@@ -1147,6 +1147,16 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		// the terminal view and the PR comment.
 		tables := presentation.ProgressRowsPerStatement(result.DatabaseType, result.ApplyID, result.Tables)
 
+		// The rows a set of new objects reads as name the type, table or
+		// index each statement creates, but the set is one step on one table,
+		// so the apply summary counts them under that table.
+		stepTables := make(map[string]string, len(result.Tables))
+		for _, step := range result.Tables {
+			if step != nil && step.TaskID != "" {
+				stepTables[step.TaskID] = step.TableName
+			}
+		}
+
 		// Emit per-table events. The rows a set of new objects reads as share
 		// the step's task, so each row after the first is told apart by its
 		// place in the step, which the statement order keeps stable.
@@ -1161,7 +1171,11 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			}
 			ts, ok := tableStates[key]
 			if !ok {
-				ts = &tableLogState{startedAt: time.Now(), table: fmt.Sprintf("%q/%q/%q/%q", tbl.Keyspace, tbl.Deployment, tbl.Target, tbl.TableName)}
+				table := tbl.TableName
+				if stepTable, ok := stepTables[tbl.TaskID]; ok && tbl.TaskID != "" {
+					table = stepTable
+				}
+				ts = &tableLogState{startedAt: time.Now(), table: fmt.Sprintf("%q/%q/%q/%q", tbl.Keyspace, tbl.Deployment, tbl.Target, table)}
 				if started := parseRecordedTime(tbl.StartedAt); !started.IsZero() {
 					ts.startedAt = started
 				}
