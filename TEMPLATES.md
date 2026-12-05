@@ -8457,7 +8457,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 Start request accepted. SchemaBot will resume this schema change; status remains available from the PR progress comment or CLI.
 
-**Tasks selected for start**: 1 started, 0 skipped.
+**Tables selected for start**: 1 started, 0 skipped.
 
 </details>
 
@@ -8473,7 +8473,7 @@ Start request accepted. SchemaBot will resume this schema change; status remains
 
 Start was already requested. SchemaBot will keep the existing start request pending until the operator owner finishes it.
 
-**Tasks selected for start**: 1 started, 0 skipped.
+**Tables selected for start**: 1 started, 0 skipped.
 
 </details>
 
@@ -11302,8 +11302,8 @@ Stop command: User runs 'schemabot stop <apply_id> -e staging'
 
 Database:    myapp
 Environment: staging
-Stopped:     2 table(s)
-Skipped:     1 table(s) (already complete)
+Stopped:     2 tables
+Skipped:     1 table (already complete)
 
 Checkpoint saved.
 To resume from where it stopped:
@@ -11355,8 +11355,8 @@ Start command: User runs 'schemabot start <apply_id> -e staging'
 
 Database:    myapp
 Environment: staging
-Resumed:     2 table(s)
-Skipped:     1 table(s) (already complete)
+Resumed:     2 tables
+Skipped:     1 table (already complete)
 
 Resuming from checkpoint...
 

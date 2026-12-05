@@ -659,7 +659,13 @@ func TestWatchApplyProgressLog_SeparateTasks(t *testing.T) {
 
 			assert.Equal(t, 2, strings.Count(output, "Table started table=orders"), output)
 			assert.Equal(t, 2, strings.Count(output, "Table complete table=orders"), output)
-			assert.Contains(t, output, `tables="2/2 succeeded"`)
+			// Two steps on the same member's table are one table to the
+			// summary; the same table on two members or namespaces is two.
+			wantSummary := `tables="2/2 succeeded"`
+			if tt.first.Keyspace == tt.second.Keyspace && tt.first.Deployment == tt.second.Deployment && tt.first.Target == tt.second.Target {
+				wantSummary = `tables="1/1 succeeded"`
+			}
+			assert.Contains(t, output, wantSummary)
 			assert.NotContains(t, output, "Table status changed")
 			for _, tbl := range []*apitypes.TableProgressResponse{&tt.first, &tt.second} {
 				if tbl.Deployment != "" {
@@ -793,8 +799,9 @@ func TestMsgColor(t *testing.T) {
 // An apply that created an enum type, a table that uses it and an index in
 // one transaction finished two seconds after it started. Replaying its log
 // prints one row per statement, as the terminal view and the PR comment do,
-// stamps each line with the time the apply recorded, and reports the two
-// seconds it ran rather than the time since it started.
+// stamps each line with the time the apply recorded, counts the set as the
+// one table it is stored under, and reports the two seconds it ran rather than
+// the time since it started.
 func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes(t *testing.T) {
 	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
 	output := runLogProgress(t, &apitypes.ProgressResponse{
@@ -811,10 +818,35 @@ func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes
 		assert.Equal(t, 1, strings.Count(output, "Table started table="+object+" "), "one started line per statement: %s", output)
 		assert.Equal(t, 1, strings.Count(output, "Table complete table="+object+" "), "one complete line per statement: %s", output)
 	}
-	assert.Contains(t, output, `tables="3/3 succeeded"`)
+	assert.Contains(t, output, `tables="1/1 succeeded"`, "the type, table and index are one step on orders")
 	assert.Contains(t, output, "10:00:00 Table started table=order_kind")
 	assert.Contains(t, output, "10:00:02 Table complete table=orders_kind_idx duration=2s")
 	assert.Regexp(t, `10:00:02 Apply completed duration=2s`, output, "the summary reports how long the apply ran")
+}
+
+// An apply created an enum type, a table that uses it and an index as one
+// set, and made a column NOT NULL on another table in two steps. The plan
+// called that one table to create and one to alter, and the apply summary
+// counts the same two tables, not one per statement or per step.
+func TestWatchApplyProgressLog_CountsASetAndAMultiStepTableAsTheirTables(t *testing.T) {
+	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
+	done := func(task, table, change, ddl string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{
+			TaskID: task, TableName: table, Status: state.Apply.Completed, ChangeType: change,
+			StartedAt: started, CompletedAt: finished, DDL: ddl,
+		}
+	}
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-mixed", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		StartedAt: started, CompletedAt: finished,
+		Tables: []*apitypes.TableProgressResponse{
+			done("task-001", "orders", "create", "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);"),
+			done("task-002", "users", "alter", "ALTER TABLE app.users ADD CONSTRAINT users_email_not_null CHECK (email IS NOT NULL) NOT VALID"),
+			done("task-003", "users", "alter", "ALTER TABLE app.users VALIDATE CONSTRAINT users_email_not_null"),
+		},
+	})
+
+	assert.Contains(t, output, `tables="2/2 succeeded"`, output)
 }
 
 // Replaying a finished PlanetScale apply keeps its deploy request URL, stamped
@@ -870,4 +902,48 @@ func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *
 
 	assert.Contains(t, output, "Apply completed", output)
 	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded a start")
+}
+
+// A staged table shows a row per step, and the summary counts it once: t1's
+// two steps both completed, t2's one step and t3's two steps were cancelled,
+// and a table whose first step completed before a later one was cancelled
+// counts as cancelled, not as a success.
+func TestLogEmitter_EmitApplySummaryCountsTablesNotSteps(t *testing.T) {
+	t1, t2, t3 := `"public"/""/""/"t1"`, `"public"/""/""/"t2"`, `"public"/""/""/"t3"`
+	cases := map[string]struct {
+		states map[string]*tableLogState
+		want   []string
+	}{
+		"cancelled while t1 validates": {
+			states: map[string]*tableLogState{
+				"task:1": {table: t1, status: state.Apply.Completed},
+				"task:2": {table: t1, status: state.Apply.Completed},
+				"task:3": {table: t2, status: state.Apply.Cancelled},
+				"task:4": {table: t3, status: state.Apply.Cancelled},
+				"task:5": {table: t3, status: state.Apply.Cancelled},
+			},
+			want: []string{`tables="1/3 succeeded"`, "cancelled=2"},
+		},
+		"cancelled after t1's first step": {
+			states: map[string]*tableLogState{
+				"task:1": {table: t1, status: state.Apply.Completed},
+				"task:2": {table: t1, status: state.Apply.Cancelled},
+				"task:3": {table: t2, status: state.Apply.Cancelled},
+				"task:4": {table: t3, status: state.Apply.Cancelled},
+				"task:5": {table: t3, status: state.Apply.Cancelled},
+			},
+			want: []string{`tables="0/3 succeeded"`, "cancelled=3"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := &logEmitter{applyID: "apply-test"}
+			plain := stripANSI(captureOutput(t, func() {
+				e.emitApplySummary("cancelled", tc.states, time.Now().Add(-time.Minute), time.Time{}, time.Time{}, "")
+			}))
+			for _, want := range tc.want {
+				assert.Contains(t, plain, want)
+			}
+		})
+	}
 }

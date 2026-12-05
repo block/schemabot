@@ -562,8 +562,8 @@ func TestWriteStartSuccess(t *testing.T) {
 			WriteStartSuccess(StartData{Database: "orders", Environment: "staging", ApplyID: "apply-example", StartedCount: 2, SkippedCount: 1})
 		})
 		assert.Equal(t, header+
-			"Resumed:     2 table(s)\n"+
-			"Skipped:     1 table(s) (already complete)\n"+
+			"Resumed:     2 tables\n"+
+			"Skipped:     1 table (already complete)\n"+
 			footer, output)
 	})
 
@@ -571,7 +571,7 @@ func TestWriteStartSuccess(t *testing.T) {
 		output := captureStdout(t, func() {
 			WriteStartSuccess(StartData{Database: "orders", Environment: "staging", ApplyID: "apply-example", StartedCount: 3})
 		})
-		assert.Equal(t, header+"Resumed:     3 table(s)\n"+footer, output)
+		assert.Equal(t, header+"Resumed:     3 tables\n"+footer, output)
 	})
 }
 
