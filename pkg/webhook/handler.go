@@ -1636,9 +1636,9 @@ func (h *Handler) isRepoListenOnly(repo string) bool {
 }
 
 // shouldRunPassingAggregateChecks reports whether a push or merge_group
-// delivery runs its passing aggregate path. A listen-only repository runs it,
+// delivery runs its aggregate check path. A listen-only repository runs it,
 // so its coverage and Check Run lookups are measured like any other
-// repository's, and postPassingAggregateChecks skips the writes. Every other
+// repository's, and postAggregateChecks skips the writes. Every other
 // repository runs it only when it publishes checks.
 func (h *Handler) shouldRunPassingAggregateChecks(ctx context.Context, repo, operation string) bool {
 	if h.isRepoListenOnly(repo) {

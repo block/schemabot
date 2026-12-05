@@ -243,17 +243,21 @@ func TestAggregateFoldPublishesAtTheQuotaReserve(t *testing.T) {
 	assert.Equal(t, checkConclusionSuccess, store.upserted[0].Conclusion)
 }
 
-// A merge-queue head gets its passing aggregate while the installation's quota
+// A merge-queue head gets its aggregate while the installation's quota
 // is down to its reserve, whether the merge_group webhook posts it or an
 // operator backfills it: the config reads that decide which environments it
 // covers go out, so the queue entry is not left waiting on a required check.
 func TestMergeGroupPublishesAtTheQuotaReserve(t *testing.T) {
 	for name, post := range map[string]func(h *Handler, ctx context.Context, client *ghclient.InstallationClient) error{
 		"merge_group webhook": func(h *Handler, ctx context.Context, client *ghclient.InstallationClient) error {
-			return h.postPassingAggregateChecks(ctx, client, "octocat/hello-world", "abc123", mergeGroupCheckContent())
+			return h.postMergeGroupChecks(ctx, client, "octocat/hello-world", "abc123", "refs/heads/gh-readonly-queue/main/pr-1-abc123", "refs/heads/main")
 		},
 		"checks backfill": func(h *Handler, ctx context.Context, client *ghclient.InstallationClient) error {
-			_, err := h.postMissingMergeQueueChecks(ctx, client, "octocat/hello-world", "abc123", api.MergeQueueCheckScope{})
+			admission, err := h.loadMergeGroupAdmission(ctx, "octocat/hello-world", "abc123", "", 1)
+			if err != nil {
+				return err
+			}
+			_, _, err = h.postMissingMergeQueueChecks(ctx, client, admission, api.MergeQueueCheckScope{PR: 1})
 			return err
 		},
 	} {
