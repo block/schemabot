@@ -813,11 +813,32 @@ func TestAggregateSummaryNamesAReplanForAChangedSchema(t *testing.T) {
 	pendingApply := &storage.Check{DatabaseName: "users", DatabaseType: "postgres", Environment: "staging",
 		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true, ChangeSummary: "1 alter"}
 
-	for _, block := range []checkBlockReason{schemaChangedReplanDeferredBlock, schemaChangedReplanFailedBlock} {
-		title, _ := aggregateSummary([]*storage.Check{replan(block)}, checkConclusionActionRequired, nil, nil, "")
-		assert.Equal(t, "Re-plan needed: the live schema changed", title, block.blockingReason)
+	stoppedApply := &storage.Check{DatabaseName: "ledger", DatabaseType: "postgres", Environment: "staging",
+		ApplyID: 7, Status: checkStatusInProgress, HasChanges: true}
+	stopped := stoppedApplyIDs{7: true}
+	fold := func(checks ...*storage.Check) (conclusion, status, title string) {
+		conclusion, status = computeAggregate(checks, stopped)
+		title, _ = aggregateSummary(checks, conclusion, stopped, nil, "")
+		return conclusion, status, title
+	}
 
-		title, _ = aggregateSummary([]*storage.Check{replan(block), pendingApply}, checkConclusionActionRequired, nil, nil, "")
-		assert.Equal(t, "1 apply pending, re-plan needed", title, block.blockingReason)
+	for _, block := range []checkBlockReason{schemaChangedReplanDeferredBlock, schemaChangedReplanFailedBlock} {
+		for _, tc := range []struct {
+			name   string
+			checks []*storage.Check
+			want   string
+		}{
+			{name: "alone", checks: []*storage.Check{replan(block)}, want: "Re-plan needed: the live schema changed"},
+			{name: "beside a pending apply", checks: []*storage.Check{replan(block), pendingApply}, want: "1 apply pending, re-plan needed"},
+			{name: "beside a stopped apply", checks: []*storage.Check{replan(block), stoppedApply}, want: "1 apply stopped, re-plan needed"},
+			{name: "beside a pending and a stopped apply", checks: []*storage.Check{replan(block), pendingApply, stoppedApply}, want: "1 apply pending (1 stopped), re-plan needed"},
+		} {
+			t.Run(block.blockingReason+" "+tc.name, func(t *testing.T) {
+				conclusion, status, title := fold(tc.checks...)
+				assert.Equal(t, checkStatusCompleted, status, "the check stays completed")
+				assert.Equal(t, checkConclusionActionRequired, conclusion, "the check keeps blocking merge")
+				assert.Equal(t, tc.want, title)
+			})
+		}
 	}
 }
