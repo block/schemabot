@@ -303,6 +303,23 @@ func (e *NotFoundError) Error() string { return e.Message }
 // not-found the same whether the server or the CLI decided it.
 func (e *NotFoundError) ErrorCode() string { return apitypes.ErrCodeNotFound }
 
+// UnsafeChangesBlockedError is the refusal of an apply or rollback that
+// carries an unsafe change and was not run with --allow-unsafe, for output
+// with nowhere to print the list of changes. ErrorCode names it for JSON
+// output with the API's code for the same refusal, so a script branches on
+// one code whether the server or the CLI refused.
+type UnsafeChangesBlockedError struct {
+	Summary string
+}
+
+func (e *UnsafeChangesBlockedError) Error() string { return e.Summary }
+
+// ErrorCode is the API's code for a plan that needs consent to its unsafe
+// changes.
+func (e *UnsafeChangesBlockedError) ErrorCode() string {
+	return apitypes.ErrCodeUnsafeOptInRequired
+}
+
 // applyNotFound is the answer for an apply ID this server has no record of.
 func applyNotFound(applyID string) error {
 	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies %s lists",

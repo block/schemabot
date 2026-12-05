@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -287,7 +288,9 @@ func TestRollbackJSONOutput(t *testing.T) {
 			cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, Output: OutputFormatJSON}
 			runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
 		}))
-		require.Error(t, runErr)
+		blocked, ok := errors.AsType[*UnsafeChangesBlockedError](runErr)
+		require.True(t, ok, "the refusal carries the API's code for JSON output: %v", runErr)
+		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, blocked.ErrorCode())
 		assert.NotErrorIs(t, runErr, ErrSilent)
 		assert.Contains(t, runErr.Error(), "1 unsafe change(s) detected")
 		assert.Contains(t, runErr.Error(), "refunds: DROP TABLE removes all data")

@@ -202,8 +202,8 @@ func TestUsesLocalRuntime_FreezeCommands(t *testing.T) {
 
 // A command asked for JSON output that fails writes its error to stdout as a
 // JSON object, so a script parses the failure instead of meeting text where it
-// expects JSON. The code is the API's when the server gave one, the command's
-// own for an absence it decided, and absent otherwise; the message is cleaned
+// expects JSON. The code is the API's when the server gave one, the API's
+// code for the same refusal when the command decided it, and absent otherwise; the message is cleaned
 // of terminal escapes as errorLine cleans it.
 func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -213,6 +213,10 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 		"absence the command decided": {
 			err:  &commands.NotFoundError{Message: `no schema change found for apply "apply-1" on this server`},
 			want: `{"error":{"code":"not_found","message":"no schema change found for apply \"apply-1\" on this server"}}`,
+		},
+		"unsafe change the command refused": {
+			err:  &commands.UnsafeChangesBlockedError{Summary: "apply blocked: 1 unsafe change(s) detected (legacy: drops a table)"},
+			want: `{"error":{"code":"unsafe_opt_in_required","message":"apply blocked: 1 unsafe change(s) detected (legacy: drops a table)"}}`,
 		},
 		"server error code": {
 			err:  fmt.Errorf("get logs: %w", &client.APIError{Status: 404, ErrorCode: "not_found", Message: "apply not found"}),

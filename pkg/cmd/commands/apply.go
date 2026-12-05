@@ -750,7 +750,7 @@ func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, 
 		if override == "" && anyFreezeInEffect(planResult.Freezes) {
 			summary += "; " + templates.FrozenRetrySummary(environment, planResult.Freezes)
 		}
-		return errors.New(summary)
+		return &UnsafeChangesBlockedError{Summary: summary}
 	}
 
 	// First show the plan so user can see what changes are proposed, and

@@ -104,7 +104,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		if cmd.Output == OutputFormatJSON {
 			// JSON output prints no warning block, so the error itself names
 			// each unsafe change and the command that allows it.
-			return errors.New(templates.UnsafeChangesBlockedSummary(unsafeChanges, retry))
+			return &UnsafeChangesBlockedError{Summary: templates.UnsafeChangesBlockedSummary(unsafeChanges, retry)}
 		}
 		templates.WriteUnsafeChangesBlocked(unsafeChanges, retry)
 		return ErrSilent
