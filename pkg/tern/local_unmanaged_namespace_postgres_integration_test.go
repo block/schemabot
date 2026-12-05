@@ -63,6 +63,11 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 
 	const keepFile = `CREATE TABLE k (id bigint PRIMARY KEY);`
 	keep := &ternv1.SchemaFiles{Files: map[string]string{"k.sql": keepFile}}
+	// ignored is the config's ignore_namespaces. A caller removes an ignored
+	// namespace's directory before it plans and names the namespace in
+	// IgnoredNamespaces only when it removed one, so a namespace whose directory
+	// is already gone reaches the plan through IgnoreNamespaces alone, as the CLI
+	// and the pull request path send it.
 	plan := func(files map[string]*ternv1.SchemaFiles, ignored, unselected []string) *ternv1.PlanResponse {
 		t.Helper()
 		resp, err := client.Plan(t.Context(), &ternv1.PlanRequest{
@@ -70,7 +75,7 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 			Type:                 storage.DatabaseTypePostgres,
 			Environment:          localClientTestEnvironment,
 			SchemaFiles:          files,
-			IgnoredNamespaces:    ignored,
+			IgnoreNamespaces:     ignored,
 			UnselectedNamespaces: unselected,
 		})
 		require.NoError(t, err)
@@ -125,7 +130,7 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 	// The configuration says to leave a namespace alone, so there is nothing to disclose.
 	silent := plan(map[string]*ternv1.SchemaFiles{"keep": keep}, []string{"ns85"}, []string{"ns86"})
 	assert.Empty(t, silent.Changes)
-	assert.Empty(t, unmanaged(silent), "an ignored or unselected namespace draws no notice")
+	assert.Empty(t, unmanaged(silent), "a namespace the config ignores, or a targets entry leaves unselected, draws no notice whether or not its directory exists")
 
 	// ns85 keeps its directory, holding only the empty-namespace marker.
 	grouped, _, err := schema.GroupFilesByNamespace(map[string]string{

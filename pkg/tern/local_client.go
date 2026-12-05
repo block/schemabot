@@ -2198,7 +2198,7 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		if c.config.Type == storage.DatabaseTypePostgres {
 			if history := c.newAppliedHistory(req.Environment); history != nil {
 				planReq.AppliedSchemaFiles = history.LastApplied
-				planReq.NamespaceManaged = history.managedNamespaceFunc(req.GetIgnoredNamespaces(), req.GetUnselectedNamespaces())
+				planReq.NamespaceManaged = history.managedNamespaceFunc(slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces())
 			}
 		}
 		result, err := eng.Plan(ctx, planReq)

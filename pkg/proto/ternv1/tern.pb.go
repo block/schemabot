@@ -1762,9 +1762,15 @@ type PlanRequest struct {
 	// nothing. An engine that does not support the list refuses a plan that
 	// carries it, and the engine refuses an entry that ignore_tables also
 	// withholds or that a schema file declares.
-	DropTables    []string `protobuf:"bytes,16,rep,name=drop_tables,json=dropTables,proto3" json:"drop_tables,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	DropTables []string `protobuf:"bytes,16,rep,name=drop_tables,json=dropTables,proto3" json:"drop_tables,omitempty"`
+	// The config's ignore_namespaces entries, resolved for the environment,
+	// whether or not a schema directory matched one. ignored_namespaces lists
+	// only the entries that removed a directory, so an entry whose directory is
+	// gone appears here alone. A plan reads this list to stay silent about a
+	// namespace the config says to leave alone.
+	IgnoreNamespaces []string `protobuf:"bytes,17,rep,name=ignore_namespaces,json=ignoreNamespaces,proto3" json:"ignore_namespaces,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *PlanRequest) Reset() {
@@ -1898,6 +1904,13 @@ func (x *PlanRequest) GetUnselectedNamespaces() []string {
 func (x *PlanRequest) GetDropTables() []string {
 	if x != nil {
 		return x.DropTables
+	}
+	return nil
+}
+
+func (x *PlanRequest) GetIgnoreNamespaces() []string {
+	if x != nil {
+		return x.IgnoreNamespaces
 	}
 	return nil
 }
@@ -6356,7 +6369,7 @@ const file_tern_proto_rawDesc = "" +
 	"tableCount\x1aW\n" +
 	"\x0fNamespacesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xd9\x05\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\x86\x06\n" +
 	"\vPlanRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12H\n" +
@@ -6377,7 +6390,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x10direct_execution\x18\x0e \x01(\v2\x1e.tern.v1.DirectExecutionPolicyR\x0fdirectExecution\x123\n" +
 	"\x15unselected_namespaces\x18\x0f \x03(\tR\x14unselectedNamespaces\x12\x1f\n" +
 	"\vdrop_tables\x18\x10 \x03(\tR\n" +
-	"dropTables\x1aT\n" +
+	"dropTables\x12+\n" +
+	"\x11ignore_namespaces\x18\x11 \x03(\tR\x10ignoreNamespaces\x1aT\n" +
 	"\x10SchemaFilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.tern.v1.SchemaFilesR\x05value:\x028\x01B\x14\n" +

@@ -313,4 +313,5 @@ func TestAppliedHistoryManagedReadsARemappedNamespaceUnderItsCanonicalName(t *te
 	assert.True(t, managed(t, applied, "orders_tenant_7", nil, nil))
 	assert.False(t, managed(t, applied, "orders", nil, nil), "the canonical name is not a physical schema of this target")
 	assert.False(t, managed(t, applied, "public", nil, nil))
+	assert.False(t, managed(t, applied, "orders_tenant_7", []string{"orders"}, nil), "the config names the canonical namespace, not the physical schema")
 }

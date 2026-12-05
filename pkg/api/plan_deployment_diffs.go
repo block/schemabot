@@ -294,6 +294,7 @@ func (s *Service) planDeploymentDiff(ctx context.Context, req PlanRequest, targe
 		// the data plane reads the omission as intent to remove and plans DROPs
 		// for namespaces the configuration excluded on purpose.
 		IgnoredNamespaces: req.IgnoredNamespaces,
+		IgnoreNamespaces:  req.IgnoreNamespaces,
 		// A namespace the member's entry does not select is withheld the same
 		// way: it is on another target, not removed from this one.
 		UnselectedNamespaces: unselectedNamespaces(req.SchemaFiles, target),

@@ -38,6 +38,11 @@ type SchemaRequestResult struct {
 	// and travels with the plan request so the data plane can refuse engine
 	// shapes that cannot honor it.
 	IgnoredNamespaces []string
+	// IgnoreNamespaces is the config's ignore_namespaces resolved for the
+	// environment, whether or not a directory matched an entry. It travels
+	// with the plan request so a plan stays silent about an ignored namespace
+	// whose directory is gone, which IgnoredNamespaces cannot name.
+	IgnoreNamespaces []string
 	// IgnoreTables is the config's ignore_tables as written. Unlike ignored
 	// namespaces it cannot be resolved here: the exclusion names live tables on
 	// the target, which only the data plane can see, so the entries travel with
@@ -168,6 +173,7 @@ func (ic *InstallationClient) CreateSchemaRequestForConfig(ctx context.Context, 
 		ConfigPath:        path.Join(configDir, ConfigFileName),
 		HeadSHA:           prInfo.HeadSHA,
 		IgnoredNamespaces: ignoredNamespaces,
+		IgnoreNamespaces:  schema.ResolveIgnoreNamespaces(config.IgnoreNamespaces, environment),
 		IgnoreTables:      config.IgnoreTables,
 		DropTables:        config.DropTables,
 	}, nil
