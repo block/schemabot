@@ -743,6 +743,28 @@ func (s *memoryControlRequestStore) FailPending(_ context.Context, applyID int64
 	return nil
 }
 
+// UpdateMetadata rewrites the metadata of the apply's latest request for
+// operation, leaving its status and revision as they are, as the real store
+// does under the row lock.
+func (s *memoryControlRequestStore) UpdateMetadata(_ context.Context, applyID int64, operation storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, req := range slices.Backward(s.requests) {
+		if req.ApplyID != applyID || req.Operation != operation {
+			continue
+		}
+		metadata, err := update(cloneControlRequest(req))
+		if err != nil {
+			return true, err
+		}
+		if metadata != nil {
+			req.Metadata = append([]byte(nil), metadata...)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (s *memoryControlRequestStore) SettlePendingRevision(_ context.Context, target *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

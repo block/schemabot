@@ -482,13 +482,25 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
+	// A command that already ran is answered with how that run ended, which
+	// may be a start that failed. Its own reply says so; the refusal comment
+	// would quote the failure, whose text is internal.
 	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Start,
 		h.service.ExecuteStart,
-		func(r *apitypes.StartResponse) bool { return r.Accepted },
+		func(r *apitypes.StartResponse) bool {
+			return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
+		},
 		func(r *apitypes.StartResponse) string { return r.ErrorMessage })
 	resp := outcome.resp
 	if resp == nil {
 		return outcome.retry, outcome.err
+	}
+	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		// No acknowledgement is recorded: it belongs to the command's first
+		// run, and this reply promises no resume a withdrawal notice would
+		// need to follow.
+		h.postStartCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, outcome.apply, resp)
+		return false, nil
 	}
 
 	h.logger.Info("start PR command accepted",
@@ -510,6 +522,48 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 	}))
 	h.recordStartAcknowledged(ctx, repo, pr, installationID, result.ApplyID, result.Environment, formatGitHubCaller(requestedBy, repo, pr))
 	return false, nil
+}
+
+// postStartCommandAlreadyHandled answers a start command that already ran with
+// how that run ended. The apply as loaded for this command says whether a new
+// start would be admitted, so the reply offers one only then.
+func (h *Handler) postStartCommandAlreadyHandled(repo string, pr int, installationID int64, requestedBy string, result CommandResult, apply *storage.Apply, resp *apitypes.StartResponse) {
+	h.logger.Info("start PR command already ran; answering with its outcome instead of starting again",
+		"repo", repo,
+		"pr", pr,
+		"apply_id", result.ApplyID,
+		"environment", result.Environment,
+		"requested_by", requestedBy,
+		"comment_id", result.CommentID,
+		"failed", !resp.Accepted,
+		"apply_state", apply.State,
+		"error_message", resp.ErrorMessage)
+	applyState := state.NormalizeState(apply.State)
+	h.postComment(repo, pr, installationID, templates.RenderStartCommandAlreadyHandled(templates.StartCommandAlreadyHandledData{
+		ApplyID:     result.ApplyID,
+		Environment: result.Environment,
+		RequestedBy: requestedBy,
+		Tenant:      h.deploymentTenant(),
+		Failed:      !resp.Accepted,
+		ApplyState:  applyState,
+		Startable:   startWouldBeAdmitted(apply, applyState),
+		Settled:     state.IsState(applyState, state.SettledApplyStates...),
+	}))
+}
+
+// startWouldBeAdmitted reports whether a new start of the apply would be
+// admitted as it stands, by the rules the start intake applies: no other apply
+// superseded it, and it waits for its deploy, or is stopped and does not defer
+// its deploy. A running apply is left out, since only its task rows can say
+// whether anything is left to start.
+func startWouldBeAdmitted(apply *storage.Apply, applyState string) bool {
+	if apply.SupersededBy != "" {
+		return false
+	}
+	if state.IsState(applyState, state.Apply.WaitingForDeploy) {
+		return true
+	}
+	return state.IsState(applyState, state.Apply.Stopped) && !apply.GetOptions().DeferDeploy
 }
 
 // recordStartAcknowledged records on the start request that its

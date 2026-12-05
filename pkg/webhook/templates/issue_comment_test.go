@@ -172,6 +172,78 @@ func TestRenderStartCommandAcceptedAlreadyRequested(t *testing.T) {
 	assert.Contains(t, rendered, "Start was already requested")
 }
 
+// The answer to a start command SchemaBot already handled says where the
+// schema change is now and renders only the case that applies. It never
+// claims the schema change resumed, since a stop may have withdrawn the start,
+// and it offers the start command, carrying the tenant, only when a new start
+// would be admitted.
+func TestRenderStartCommandAlreadyHandled(t *testing.T) {
+	base := StartCommandAlreadyHandledData{
+		ApplyID:     "apply_abc123",
+		Environment: "staging",
+		RequestedBy: "alice",
+	}
+	tests := []struct {
+		name   string
+		modify func(*StartCommandAlreadyHandledData)
+		want   string
+	}{
+		{
+			name: "handled, schema change running",
+			modify: func(d *StartCommandAlreadyHandledData) {
+				d.ApplyState = "running"
+			},
+			want: "SchemaBot already handled this start command. The schema change is now `running`; the PR progress comment shows where it is.\n",
+		},
+		{
+			name: "handled, schema change settled",
+			modify: func(d *StartCommandAlreadyHandledData) {
+				d.ApplyState = "completed"
+				d.Settled = true
+			},
+			want: "SchemaBot already handled this start command. The schema change is now `completed`; the PR progress comment shows how it ended.\n",
+		},
+		{
+			name: "handled, schema change stopped again on a tenanted deployment",
+			modify: func(d *StartCommandAlreadyHandledData) {
+				d.ApplyState = "stopped"
+				d.Startable = true
+				d.Tenant = "alpha"
+			},
+			want: "SchemaBot already handled this start command. The schema change is `stopped`. To start it, comment `schemabot start apply_abc123 -e staging --tenant alpha`.\n",
+		},
+		{
+			name: "failed, schema change still stopped",
+			modify: func(d *StartCommandAlreadyHandledData) {
+				d.ApplyState = "stopped"
+				d.Startable = true
+				d.Failed = true
+			},
+			want: "SchemaBot already handled this start command, and it did not take effect. The schema change is `stopped`. To start it, comment `schemabot start apply_abc123 -e staging`.\n",
+		},
+		{
+			name: "failed, schema change settled",
+			modify: func(d *StartCommandAlreadyHandledData) {
+				d.ApplyState = "failed"
+				d.Settled = true
+				d.Failed = true
+			},
+			want: "SchemaBot already handled this start command, and it did not take effect. The schema change is now `failed`; the PR progress comment shows how it ended.\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := base
+			tt.modify(&data)
+			rendered := RenderStartCommandAlreadyHandled(data)
+			assert.Equal(t, "## Start Already Handled\n\n"+
+				"**Apply**: `apply_abc123`\n"+
+				"**Environment**: `staging`\n"+
+				"**Requested by**: @alice\n\n"+tt.want, rendered)
+		})
+	}
+}
+
 func TestRenderReleaseCommandAccepted(t *testing.T) {
 	rendered := RenderReleaseCommandAccepted(ReleaseCommandAcceptedData{
 		ApplyID:     "apply_abc123",
