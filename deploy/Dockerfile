@@ -52,7 +52,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -ldflags="-s -w" \
     -o /schemabot-e2e ./cmd/schemabot-e2e
 
-# Runtime stage
+# Runtime stage. The tag is left unpinned by digest on purpose: each release
+# build picks up the latest 3.25.x security patches without waiting on a commit.
 FROM alpine:3.25
 
 # Retried for the reason given on the builder stage's apk add above.

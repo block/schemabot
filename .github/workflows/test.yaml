@@ -11,8 +11,9 @@ on:
   # planned PR-smoke / queue-full e2e split. Inert until a repo admin enables
   # the merge queue in branch protection.
   merge_group:
-# The tests only read the repository. Without this block every job would get
-# the repository's default token, which can write.
+# The tests only read the repository. Without this block every job without its
+# own permissions block would get the repository's default token, which can
+# write.
 permissions:
   contents: read
 concurrency:
