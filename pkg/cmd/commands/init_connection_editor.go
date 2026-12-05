@@ -8,9 +8,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/mysql"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 type initConnectionEditor struct {
@@ -63,7 +63,7 @@ func (m *initWizard) loadConnectionDetail() {
 
 // Returns handled=false for the existing connection check/continue and global
 // cancellation paths. Draft credentials never enter field labels or review text.
-func (m *initWizard) connectionKey(msg tea.KeyMsg) (bool, tea.Cmd) {
+func (m *initWizard) connectionKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	e := &m.connectionEditor
 	key := msg.String()
 	if key == "esc" || key == "ctrl+c" {

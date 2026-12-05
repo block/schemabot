@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/localsetup"
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 type initNamespacesMsg struct {
@@ -81,7 +81,7 @@ func (m *initWizard) filteredNamespaces() []string {
 	}
 	return names
 }
-func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *initWizard) namespaceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.discovering {
 		return m, nil
 	}
@@ -105,7 +105,7 @@ func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cursor = max(0, m.cursor-1)
 	case "down":
 		m.cursor = min(max(0, len(names)-1), m.cursor+1)
-	case " ":
+	case "space":
 		if m.cursor < len(names) {
 			name := names[m.cursor]
 			m.selected[name] = !m.selected[name]

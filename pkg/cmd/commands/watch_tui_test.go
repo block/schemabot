@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -80,7 +80,7 @@ func TestWatchModel_FirstPollRetryableError_ShowsLoadingWithError(t *testing.T) 
 		"should not be initialized — we haven't gotten a real response yet")
 	assert.Contains(t, model.errorMsg, "rpc timeout")
 
-	view := model.View()
+	view := model.View().Content
 	assert.NotContains(t, view, "No active schema change")
 	assert.Contains(t, view, "Loading",
 		"should still show loading spinner")
@@ -168,7 +168,7 @@ func TestWatchModel_CompletedViewShowsCompactSummary(t *testing.T) {
 		{TableName: "VSchema: commerce", ChangeType: "vschema_update"},
 	}
 
-	view := m.View()
+	view := m.View().Content
 	assert.Contains(t, view, "✓ Apply complete!")
 	assert.Contains(t, view, "Changes: 4 created, 1 dropped, 1 VSchema update. Apply ID: apply-abc123")
 	assert.NotContains(t, view, "Resume:")
@@ -243,7 +243,7 @@ func TestWatchModel_NoActiveChange_WithoutError(t *testing.T) {
 	updated, _ := m.Update(msg)
 	model := updated.(WatchModel)
 
-	view := model.View()
+	view := model.View().Content
 	assert.Contains(t, view, "No active schema change")
 }
 
@@ -262,7 +262,7 @@ func TestWatchModel_StoppedWithErrorShowsReason(t *testing.T) {
 	})
 	model := updated.(WatchModel)
 
-	view := model.View()
+	view := model.View().Content
 	assert.Contains(t, view, "remote apply remote-123 remained stopped after start grace period 30s")
 	assert.Contains(t, view, "Apply stopped")
 	assert.Contains(t, view, "schemabot start")
@@ -282,7 +282,7 @@ func TestWatchModel_RecoveringShowsBlockedCutoverMessage(t *testing.T) {
 	})
 	model := updated.(WatchModel)
 
-	view := model.View()
+	view := model.View().Content
 	assert.Contains(t, view, "Recovering state")
 	assert.Contains(t, view, "Cutover will be available once recovery completes")
 	assert.NotContains(t, view, "Press Enter to proceed with cutover")
@@ -314,7 +314,7 @@ func TestWatchModel_ChecksummingShowsVerifyProgress(t *testing.T) {
 	}))
 	model := updated.(WatchModel)
 
-	view := model.View()
+	view := model.View().Content
 	assert.Contains(t, view, "Checksumming to verify data (8.78%)")
 	assert.Contains(t, view, "Rows verified: 73,075,845 / 832,771,089")
 	assert.Contains(t, view, "(throttled)")
@@ -336,7 +336,7 @@ func TestWatchModel_RecoveringShowsCopyingRows(t *testing.T) {
 	})
 	model := updated.(WatchModel)
 
-	view := model.View()
+	view := model.View().Content
 	assert.Contains(t, view, "Row copy in progress (42.00%)")
 	assert.Contains(t, view, "Rows: 420 / 1,000")
 	assert.Contains(t, view, "Row copy is in progress (42.00%)")
@@ -359,7 +359,7 @@ func TestWatchModel_EstimateExceededUsesActivityLabel(t *testing.T) {
 		PercentComplete: 145,
 	}}
 
-	view := m.View()
+	view := stripAnsi(m.View().Content)
 
 	assert.Contains(t, view, ui.ProgressBarActivity()+" Finalizing copy ⠹")
 	assert.Contains(t, view, "Rows copied: 145,000 so far")
@@ -380,7 +380,7 @@ func TestWatchModel_MultiDeploymentView(t *testing.T) {
 	m.initialized = true
 	m.activityLabelFrame = 2
 
-	view := m.View()
+	view := m.View().Content
 
 	assert.Contains(t, view, "1 completed · 1 halted · 1 failed")
 	assert.Contains(t, view, "❌ First failure: eu-west — duplicate key name 'idx_orders_source'")
@@ -413,7 +413,7 @@ func TestWatchModel_MultiDeploymentViewRunningDegraded(t *testing.T) {
 		{Deployment: "us", Target: "orders-us", State: state.ApplyOperation.Running, OnFailure: storage.OnFailureContinue},
 	}
 
-	view := m.View()
+	view := m.View().Content
 
 	assert.Contains(t, view, "Running (degraded)... 1 running · 1 failed (2 deployments)")
 	assert.Contains(t, view, "1 running · 1 failed")
@@ -438,7 +438,7 @@ func TestWatchModel_MultiDeploymentCutoverFollowsDeferCutover(t *testing.T) {
 			},
 		}
 		updated, _ := NewWatchModel("http://localhost:8080", "", "", false).Update(parseProgressResult(&progress))
-		return updated.(WatchModel).View()
+		return updated.(WatchModel).View().Content
 	}
 
 	automatic := render(nil)
@@ -469,7 +469,7 @@ func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 			{Deployment: "prod", Target: "payments-001", TableName: "orders", ChangeType: "alter", Status: state.Task.Completed},
 			{Deployment: "prod", Target: "payments-002", TableName: "orders", ChangeType: "alter", Status: state.Task.Stopped},
 		}
-		return m.View()
+		return m.View().Content
 	}
 
 	failed := render(state.Apply.Failed, state.ApplyOperation.Failed)
@@ -505,7 +505,7 @@ func TestWatchModel_MultiTargetRolloutResumingAwaitsItsTargets(t *testing.T) {
 		{Deployment: "staging", Target: "payments-002", TableName: "orders", ChangeType: "alter", Status: state.Task.Stopped, PercentComplete: 40, RowsCopied: 40, RowsTotal: 100},
 	}
 
-	view := m.View()
+	view := m.View().Content
 	assert.True(t, strings.HasPrefix(view, m.spinner.View()+"Resuming on all 2 targets...\n"), "the state line spins while the start lands:\n%s", view)
 	assert.Contains(t, view, "~ orders: "+templates.ANSICyan+"🔄 Resuming..."+templates.ANSIReset+"\n")
 	assert.Contains(t, view, "ESC to detach")
@@ -528,9 +528,9 @@ func TestWatchModel_SingleDeploymentOutputDoesNotUseMultiView(t *testing.T) {
 		PercentComplete: 42,
 	}}
 
-	withoutOperations := m.View()
+	withoutOperations := m.View().Content
 	m.operations = []templates.ProgressOperation{{Deployment: "us-east", Target: "orders-us-east", State: state.ApplyOperation.Running}}
-	withSingleOperation := m.View()
+	withSingleOperation := m.View().Content
 
 	assert.Equal(t, withoutOperations, withSingleOperation)
 	assert.NotContains(t, withSingleOperation, "1 running")
@@ -565,7 +565,7 @@ func TestWatchModel_ShardedApplyDoesNotUseMultiView(t *testing.T) {
 	m.initialized = true
 	updated, _ := m.Update(parseProgressResult(&progress))
 
-	view := updated.(WatchModel).View()
+	view := updated.(WatchModel).View().Content
 
 	assert.Equal(t, 1, strings.Count(view, "orders:"), "the table renders once:\n%s", view)
 	assert.Contains(t, view, "Shards:  2 running table copy")
@@ -623,7 +623,7 @@ func TestWatchModel_ConnectionError_CanEscape(t *testing.T) {
 	assert.False(t, m.initialized)
 
 	// ESC should quit.
-	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	updated, cmd := m.Update(keyEsc)
 	m = updated.(WatchModel)
 	assert.True(t, m.detached)
 	assert.NotNil(t, cmd, "ESC should return tea.Quit")
@@ -745,7 +745,7 @@ func TestWatchModel_PermanentError_QuitsImmediately(t *testing.T) {
 	assert.Contains(t, model.errorMsg, "apply not found")
 	assert.NotNil(t, cmd, "permanent error should return tea.Quit")
 
-	view := model.View()
+	view := model.View().Content
 	assert.Contains(t, view, "apply not found")
 	assert.NotContains(t, view, "Loading")
 }
@@ -775,10 +775,10 @@ func TestWatchModel_ConsecutiveErrors_IncrementCounter(t *testing.T) {
 func TestWatchModel_EnterTriggersDeferredDeploy(t *testing.T) {
 	tests := []struct {
 		name string
-		key  tea.KeyMsg
+		key  tea.KeyPressMsg
 	}{
-		{name: "carriage return", key: tea.KeyMsg{Type: tea.KeyEnter}},
-		{name: "line feed", key: tea.KeyMsg{Type: tea.KeyCtrlJ}},
+		{name: "carriage return", key: keyEnter},
+		{name: "line feed", key: keyCtrlJ},
 	}
 
 	for _, tt := range tests {
@@ -822,10 +822,10 @@ func TestWatchModel_EnterTriggersDeferredDeploy(t *testing.T) {
 func TestWatchModel_EnterTriggersCutover(t *testing.T) {
 	tests := []struct {
 		name string
-		key  tea.KeyMsg
+		key  tea.KeyPressMsg
 	}{
-		{name: "carriage return", key: tea.KeyMsg{Type: tea.KeyEnter}},
-		{name: "line feed", key: tea.KeyMsg{Type: tea.KeyCtrlJ}},
+		{name: "carriage return", key: keyEnter},
+		{name: "line feed", key: keyCtrlJ},
 	}
 
 	for _, tt := range tests {
@@ -846,10 +846,10 @@ func TestWatchModel_EnterTriggersCutover(t *testing.T) {
 func TestWatchModel_EnterTriggersSkipRevert(t *testing.T) {
 	tests := []struct {
 		name string
-		key  tea.KeyMsg
+		key  tea.KeyPressMsg
 	}{
-		{name: "carriage return", key: tea.KeyMsg{Type: tea.KeyEnter}},
-		{name: "line feed", key: tea.KeyMsg{Type: tea.KeyCtrlJ}},
+		{name: "carriage return", key: keyEnter},
+		{name: "line feed", key: keyCtrlJ},
 	}
 
 	for _, tt := range tests {
@@ -908,14 +908,14 @@ func TestWatchModel_RefusedControlShowsServerMessageAsPlainLine(t *testing.T) {
 			m.initialized = true
 
 			updated, _ := m.Update(tt.trigger(m)())
-			view := updated.(WatchModel).View()
+			view := updated.(WatchModel).View().Content
 
 			// The view colors its own lines, so ESC is checked only where it
 			// would start the server's hyperlink or clear.
 			for _, r := range []string{"\x1b]", "\x1b[2J", "\x07", "\r", "\u009b", "\u202e"} {
 				assert.NotContains(t, view, r)
 			}
-			assert.Contains(t, view, "\nError: refused]8;;evil by the server today[2J\n")
+			assert.Contains(t, stripAnsi(view), "\nError: refused]8;;evil by the server today[2J\n")
 		})
 	}
 }
@@ -928,19 +928,19 @@ func TestWatchModel_TimersReadAsHumanDurations(t *testing.T) {
 		m := waitingWatchModel(state.Apply.PreparingBranch)
 		m.startedAt = time.Now().Add(-2*time.Minute - 200*time.Millisecond)
 
-		assert.Contains(t, m.View(), "Preparing branch... (2m)\n")
+		assert.Contains(t, m.View().Content, "Preparing branch... (2m)\n")
 	})
 	t.Run("status line hides the first seconds", func(t *testing.T) {
 		m := waitingWatchModel(state.Apply.PreparingBranch)
 		m.startedAt = time.Now().Add(-time.Second)
 
-		assert.Contains(t, m.View(), "Preparing branch...\n")
+		assert.Contains(t, m.View().Content, "Preparing branch...\n")
 	})
 	t.Run("finalizing line", func(t *testing.T) {
 		m := waitingWatchModel(state.Apply.SkippingRevert)
 		m.skipRevertAt = time.Now().Add(-2 * time.Minute)
 
-		assert.Contains(t, m.View(), "Finalizing — closing revert window... (2m)\n")
+		assert.Contains(t, m.View().Content, "Finalizing — closing revert window... (2m)\n")
 	})
 }
 
@@ -1017,7 +1017,7 @@ func TestWatchModel_MultiTargetRollupScopesTablesToTheirMember(t *testing.T) {
 		{Deployment: "primary", Target: "testapp-002", TableName: "users_002", ChangeType: "alter", DDL: "ALTER TABLE `users_002` ADD COLUMN `region` varchar(20)", Status: state.Task.Running},
 	}
 
-	view := m.View()
+	view := m.View().Content
 
 	assertContainsInOrder(t, view,
 		"Running... 1 completed · 1 running (2 targets)",
@@ -1063,7 +1063,7 @@ func TestWatchModel_MultiTargetFooterOffersTheStopKey(t *testing.T) {
 	assert.NotContains(t, running, "schemabot stop", "the key replaces the typed command")
 
 	stopping := rollout(state.Apply.Running)
-	updated, cmd := stopping.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	updated, cmd := stopping.Update(typed("s"))
 	require.NotNil(t, cmd, "s requests a stop of the rollout")
 	assert.Contains(t, footer(updated.(WatchModel)), "ESC detach • s stop", "the key stays offered while the stop lands")
 
@@ -1090,7 +1090,7 @@ func TestWatchModel_PendingApplyReadsAsQueued(t *testing.T) {
 	m.initialized = true
 	m.state = state.Apply.Pending
 
-	view := m.View()
+	view := m.View().Content
 
 	assert.Contains(t, view, "Queued, starts automatically")
 	assert.NotContains(t, view, "Starting")
@@ -1111,7 +1111,7 @@ func TestWatchModel_MultiTargetStateLineMatchesTheSingleTarget(t *testing.T) {
 			m.operations = append(m.operations, templates.ProgressOperation{Deployment: "prod", Target: target, State: opState, CutoverPolicy: storage.CutoverPolicyParallel, OnFailure: storage.OnFailureHalt})
 			m.tables = append(m.tables, templates.TableProgress{Deployment: "prod", Target: target, TableName: "orders", ChangeType: "alter", Status: taskStatus, RowsCopied: 500, RowsTotal: 1000, PercentComplete: 50})
 		}
-		return stripANSI(m.View())
+		return stripANSI(m.View().Content)
 	}
 
 	running := render([]string{state.ApplyOperation.Running, state.ApplyOperation.Running, state.ApplyOperation.Running}, state.Task.Running, state.Apply.Running)
@@ -1148,7 +1148,7 @@ func TestWatchModel_MultiTargetOutcomeReportsWhatRan(t *testing.T) {
 				m.tables = append(m.tables, table)
 			}
 		}
-		return stripANSI(m.View())
+		return stripANSI(m.View().Content)
 	}
 	table := func(name, ddl, status string) templates.TableProgress {
 		return templates.TableProgress{Namespace: "shop", TableName: name, ChangeType: "alter", DDL: ddl, Status: status, RowsCopied: 1000, RowsTotal: 1000, PercentComplete: 100}
@@ -1223,7 +1223,7 @@ func TestWatchModel_EndsOnEveryTerminalState(t *testing.T) {
 			tables: []templates.TableProgress{{TableName: "users", Status: state.Task.Reverted}},
 		})
 		model := updated.(WatchModel)
-		view := model.View()
+		view := model.View().Content
 		assert.Contains(t, view, "Schema change reverted.")
 		assert.Contains(t, view, "Start a new apply to make it again.")
 		assert.NotContains(t, view, "Apply complete")
@@ -1263,7 +1263,7 @@ func watchView(t *testing.T, progress *apitypes.ProgressResponse) string {
 	m := NewWatchModel("http://localhost:8080", "shop", "staging", false)
 	m.initialized = true
 	updated, _ := m.Update(parseProgressResult(progress))
-	return updated.(WatchModel).View()
+	return updated.(WatchModel).View().Content
 }
 
 // Watching a sharded apply groups its failed shards by reason under the shard

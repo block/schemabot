@@ -3,13 +3,16 @@ package commands
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"charm.land/lipgloss/v2"
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -141,7 +144,9 @@ func previewTUIStatic(scenario tuiPreviewScenario) {
 	model.errorMsg = msg.errorMsg
 	model.initialized = true
 
-	fmt.Print(model.View())
+	if _, err := lipgloss.Fprint(os.Stdout, model.render()); err != nil {
+		slog.Warn("print TUI preview", "error", err)
+	}
 }
 
 func tuiPreviewNames() []string {

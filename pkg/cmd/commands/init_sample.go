@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/localdemo"
 	"github.com/block/schemabot/pkg/ui"
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 // A sample is provisioned only after an explicit choice. The ordinary init
@@ -130,12 +130,15 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 		}
 	}
 	if !cmd.JSON {
-		heading := termui.ForOutput(os.Stdout).Success.Bold(true).Render("✓ Sample database connected")
+		styles := termui.ForOutput(os.Stdout)
+		heading := styles.Success.Bold(true).Render("✓ Sample database connected")
 		detail := "Docker container: " + sample.Name
 		if cmd.Type == "vitess" {
 			detail = fmt.Sprintf("Docker container: %s\n  Keyspace %s is split across %d shards", sample.Name, sample.Namespace, localdemo.SampleShards)
 		}
-		fmt.Printf("\n  %s\n  %s\n\n", heading, detail)
+		if _, err := fmt.Fprintf(styles.Writer(os.Stdout), "\n  %s\n  %s\n\n", heading, detail); err != nil {
+			return fmt.Errorf("print sample database summary: %w", err)
+		}
 	}
 	return nil
 }
@@ -194,7 +197,7 @@ func (m *initStartChoice) choices() int {
 	return 2
 }
 func (m *initStartChoice) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if key, ok := msg.(tea.KeyMsg); ok {
+	if key, ok := msg.(tea.KeyPressMsg); ok {
 		switch key.String() {
 		case "up", "k":
 			m.choice = (m.choice + m.choices() - 1) % m.choices()
@@ -221,14 +224,17 @@ func (m *initStartChoice) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
-func (m *initStartChoice) View() string {
+
+// View is the screen as Bubble Tea draws it.
+func (m *initStartChoice) View() tea.View {
+	return tea.NewView(m.render())
+}
+
+func (m *initStartChoice) render() string {
 	if m.confirmed {
 		return ""
 	}
 	s := m.styles
-	if s.Renderer == nil {
-		s = termui.New(io.Discard, false)
-	}
 	blue, muted := s.Accent.Bold(true), s.Muted
 	var b strings.Builder
 	title := "What would you like to try?"
