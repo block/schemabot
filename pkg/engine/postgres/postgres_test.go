@@ -2378,7 +2378,7 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"eu_only" ON "public"."accounts"`, `"tenant_only" ON "public"."orders"`}},
 			want: []string{
-				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."accounts", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column; its table's schema file also asks to drop the policy "eu_only" ON "public"."accounts" by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."accounts", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column; the schema file for "public"."accounts" also asks to drop the policy "eu_only" ON "public"."accounts" by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 			},
 		},
 		{
@@ -2899,7 +2899,7 @@ func TestExecutionVerdictSendsAPolicyOnADroppedTableToThatDrop(t *testing.T) {
 		{
 			name:      "beside a policy its table's row security file leaves out",
 			statement: dropColumn(`"tenant_only" ON "public"."accounts"`, `"eu_only" ON "public"."regions"`),
-			want:      `statement for table "orders" is refused: it drops a column that row security policies "tenant_only" ON "public"."accounts", "eu_only" ON "public"."regions" read; its table's schema file also asks to drop the policy "tenant_only" ON "public"."accounts" by leaving it out, and no schema file declares "public"."regions", which holds the policy "eu_only" ON "public"."regions", so this change drops it too; move both drops to a pull request of its own that keeps the column and apply it first, then plan again`,
+			want:      `statement for table "orders" is refused: it drops a column that row security policies "tenant_only" ON "public"."accounts", "eu_only" ON "public"."regions" read; the schema file for "public"."accounts" also asks to drop the policy "tenant_only" ON "public"."accounts" by leaving it out, and no schema file declares "public"."regions", which holds the policy "eu_only" ON "public"."regions", so this change drops it too; move both drops to a pull request of its own that keeps the column and apply it first, then plan again`,
 		},
 		{
 			name:      "a policy on an archive table no file declares",

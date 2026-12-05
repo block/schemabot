@@ -614,9 +614,15 @@ func plannedPolicyDropCause(d planner.Decision, policies *declaredPolicies, left
 		// The wording follows the file rather than the plan: when the
 		// policy's own file is refused, the plan does not carry the drop,
 		// but the file still asks for it.
+		// Beside other dependents, the file is named by its table, since
+		// "its table" could read as the table being changed.
+		files := plural(len(leftOut), "its table's schema file", "their tables' schema files")
+		if k > 0 || both {
+			tables := tablesOf(leftOut)
+			files = plural(len(tables), "the schema file for ", "the schema files for ") + listing(tables)
+		}
 		drops = append(drops, fmt.Sprintf("%s also %s %s by leaving %s out",
-			plural(len(leftOut), "its table's schema file", "their tables' schema files"),
-			plural(len(leftOut), "asks to drop", "ask to drop"), noun(leftOut), plural(len(leftOut), "it", "them")))
+			files, plural(len(tablesOf(leftOut)), "asks to drop", "ask to drop"), noun(leftOut), plural(len(leftOut), "it", "them")))
 	}
 	if len(dropped) > 0 {
 		tables := tablesOf(dropped)
