@@ -126,6 +126,7 @@ func (m *initWizard) loadField() {
 	}
 	m.input.CursorEnd()
 	m.input.Focus()
+	m.keepSelectionInView()
 }
 func (m *initWizard) validate() string {
 	v := strings.TrimSpace(m.input.Value())
@@ -197,6 +198,7 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = max(8, msg.Height)
 		m.width = max(20, min(72, msg.Width-4))
 		m.input.Width = max(10, m.width-4)
+		m.keepSelectionInView()
 	case tea.KeyMsg:
 		if (m.step == 3 || m.step == 4 && !m.choosingStorage) && (!m.checkingConnection || msg.String() == "shift+tab" || msg.String() == "esc" || msg.String() == "ctrl+c") {
 			if handled, cmd := m.connectionKey(msg); handled {
@@ -270,6 +272,7 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else {
 					m.fields[0].value = "mysql"
 				}
+				m.keepSelectionInView()
 				return m, nil
 			}
 		case "enter":
@@ -316,11 +319,60 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
+
+// contentView is the wizard's screen. It opens with the logo when the whole
+// screen fits under it, and with the one-line heading when the terminal is
+// too short or too narrow, so the logo never pushes a choice out of view.
 func (m *initWizard) contentView() string {
+	content, _ := m.screen()
+	return content
+}
+
+// screen renders the wizard's screen, and the rows of the choice the
+// operator has selected, so scrolling can keep that choice in view.
+func (m *initWizard) screen() (string, lineSpan) {
+	content, selected := m.contentViewWith(logoHeading(m.styles, m.width))
+	if m.height > 0 && len(strings.Split(content, "\n")) > m.height-2 {
+		return m.contentViewWith(m.styles.Brand)
+	}
+	return content, selected
+}
+
+// lineSpan is a run of rows on a screen, first to last. A span whose last
+// row is before its first holds no rows.
+type lineSpan struct{ first, last int }
+
+// keepSelectionInView scrolls a screen taller than the terminal just far
+// enough that the selected choice is in view, so an arrow key never moves
+// the selection onto a row the operator cannot see.
+func (m *initWizard) keepSelectionInView() {
+	content, selected := m.screen()
+	available := m.height - 4
+	if selected.last < selected.first || len(strings.Split(content, "\n")) <= m.height-2 || available < 1 {
+		return
+	}
+	m.scroll = min(m.scroll, selected.first)
+	m.scroll = max(m.scroll, selected.last-available+1)
+}
+
+// logoHeading draws the logo heading where it fits in width cells, and the
+// one-line heading where it does not, so the name beside the drawing never
+// wraps onto a line of its own between the drawing's rows.
+func logoHeading(s termui.Styles, width int) func(task string) string {
+	return func(task string) string {
+		if logo := s.Logo(task); lipgloss.Width(logo) <= width {
+			return logo
+		}
+		return s.Brand(task)
+	}
+}
+
+func (m *initWizard) contentViewWith(heading func(task string) string) (string, lineSpan) {
+	none := lineSpan{first: 0, last: -1}
 	// The command says what a cancelled setup left behind once the wizard has
 	// closed, so the wizard clears instead of saying it twice.
 	if m.cancelled {
-		return ""
+		return "", none
 	}
 	s := m.styles
 	blue, bold, muted := s.Accent.Bold(true), s.Bold, s.Muted
@@ -333,14 +385,15 @@ func (m *initWizard) contentView() string {
 	if m.step > 5 {
 		stage = "review setup"
 	}
-	b.WriteString(s.Brand(stage) + "\n\n")
+	b.WriteString(heading(stage) + "\n\n")
+	selected := none
 	if m.confirmed {
-		return ""
+		return "", none
 	}
 	if m.step < len(m.fields) {
 		f := m.fields[m.step]
 		if m.step == 4 && m.choosingStorage {
-			return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String() + m.storageChoiceView())
+			return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String() + m.storageChoiceView()), none
 		}
 		if m.step == 0 {
 			b.WriteString(bold.Render("Let’s connect your database.") + "\n\n")
@@ -353,7 +406,7 @@ func (m *initWizard) contentView() string {
 		}
 		if m.step == 3 || m.step == 4 {
 			b.WriteString(bold.Render(f.label) + "\n\n" + wrap.Render(m.connectionEditorView()))
-			return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String())
+			return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String()), none
 		}
 		b.WriteString(bold.Render(f.label) + "\n" + wrap.Render(muted.Render(f.hint)) + "\n\n")
 		switch {
@@ -362,6 +415,8 @@ func (m *initWizard) contentView() string {
 				line := "  " + engine.label
 				if f.value == engine.key {
 					line = blue.Render("› " + engine.label)
+					first := strings.Count(b.String(), "\n")
+					selected = lineSpan{first: first, last: first + 1}
 				}
 				b.WriteString(line + "\n  " + muted.Render(engine.detail) + "\n\n")
 			}
@@ -417,7 +472,7 @@ func (m *initWizard) contentView() string {
 		b.WriteString("\n" + wrap.Render("We’ll set up SchemaBot and verify your schema files.") + "\n\n")
 		b.WriteString(s.Keys("enter", "finish setup", "shift+tab", "back", "esc", "cancel"))
 	}
-	return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String())
+	return m.renderer.NewStyle().Width(m.width + 2).PaddingLeft(2).Render(b.String()), selected
 }
 
 // spin starts the spinner while the wizard waits on a check. Without color

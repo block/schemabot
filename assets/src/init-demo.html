@@ -48,7 +48,15 @@ window.renderFrame=(t,dt)=>{
   const content=document.getElementById('content');
   content.innerHTML=frame.rows.map(row=>'<div>'+row.map(span=>{
    const fg=span.style[0];const color=colors[fg]||(/^[0-9a-f]{6}$/i.test(fg)?'#'+fg:'#1f2328');
-   return '<span style="color:'+color+';font-weight:'+(span.style[1]?'600':'400')+'">'+escape(span.text)+'</span>';
+   const bg=span.style[2];const bgColor=bg&&/^[0-9a-f]{6}$/i.test(bg)?'#'+bg:'';
+   if(/[▀▄]/.test(span.text))return [...span.text].map(c=>{
+    // A half block fills exactly half of its cell, as a terminal draws it,
+    // rather than the glyph's own height, which leaves gaps between lines.
+    if(c!=='▀'&&c!=='▄')return '<span style="color:'+color+(bgColor?';background:'+bgColor:'')+'">'+escape(c)+'</span>';
+    const other=bgColor||'transparent';const [top,bottom]=c==='▀'?[color,other]:[other,color];
+    return '<span style="display:inline-block;width:1ch;height:21px;vertical-align:top;background:linear-gradient('+top+' 50%,'+bottom+' 50%)"></span>';
+   }).join('');
+   return '<span style="color:'+color+(bgColor?';background:'+bgColor:'')+';font-weight:'+(span.style[1]?'600':'400')+'">'+escape(span.text)+'</span>';
   }).join('')+'</div>').join('');
   content.style.transform='none';
   const screenText=frame.rows.map(r=>r.map(s=>s.text).join('')).join('\n');

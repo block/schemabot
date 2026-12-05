@@ -18,7 +18,7 @@ RUN for attempt in 1 2 3 4 5; do \
 RUN git clone --depth 1 --branch v0.15.0 https://github.com/square/etre.git .
 RUN go build -o etre ./bin/etre
 
-FROM alpine:3.19
+FROM alpine:3.25
 RUN for attempt in 1 2 3 4 5; do \
         apk add --no-cache ca-certificates && break; \
         echo "apk add ca-certificates failed (attempt ${attempt}/5)" >&2; \

@@ -19,16 +19,27 @@ import (
 	"github.com/block/schemabot/pkg/ui"
 )
 
-// The palette, as light and dark pairs. The dark values are the ones the
-// shimmer and the brand gradient blend between on a dark background.
+// The palette, as light and dark pairs, taken from the SchemaBot logo: teal
+// for the database, green for the check, slate for the braces, with violet,
+// pink, amber and sky beside them so a screen reads in more than one color.
+// The dark values are the ones the gradients blend between on a dark
+// background.
 var (
-	accent  = lipgloss.AdaptiveColor{Light: "#0969DA", Dark: "#79C0FF"}
-	success = lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#3FB950"}
-	warning = lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}
-	danger  = lipgloss.AdaptiveColor{Light: "#CF222E", Dark: "#F85149"}
+	accent  = lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#2DD4BF"}
+	success = lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
+	warning = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
+	danger  = lipgloss.AdaptiveColor{Light: "#B91C1C", Dark: "#F87171"}
 	muted   = lipgloss.AdaptiveColor{Light: "#59636E", Dark: "#9DA7B3"}
 	text    = lipgloss.AdaptiveColor{Light: "#1F2328", Dark: "#E6EDF3"}
+	violet  = lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#A78BFA"}
+	pink    = lipgloss.AdaptiveColor{Light: "#BE185D", Dark: "#F472B6"}
+	sky     = lipgloss.AdaptiveColor{Light: "#0369A1", Dark: "#7DD3FC"}
+	slate   = lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"}
 )
+
+// spinnerHues are the colors the spinner turns through, one full turn every
+// few seconds.
+var spinnerHues = []lipgloss.AdaptiveColor{accent, sky, violet, pink}
 
 // Styles is the palette bound to one output stream.
 type Styles struct {
@@ -46,6 +57,12 @@ type Styles struct {
 	Danger  lipgloss.Style
 	Muted   lipgloss.Style
 	Bold    lipgloss.Style
+	// Violet, Pink, Sky and Slate color values and labels, so a screen's
+	// facts do not all read as white.
+	Violet lipgloss.Style
+	Pink   lipgloss.Style
+	Sky    lipgloss.Style
+	Slate  lipgloss.Style
 }
 
 // New binds the palette to out. color says whether out takes color; pass
@@ -66,7 +83,10 @@ func New(out io.Writer, color bool) Styles {
 		// even as plain text, asks the terminal for its background first,
 		// and that query can wait seconds for an answer.
 		plain := r.NewStyle()
-		return Styles{Renderer: r, Accent: plain, Success: plain, Warning: plain, Danger: plain, Muted: plain, Bold: r.NewStyle().Bold(true)}
+		return Styles{
+			Renderer: r, Accent: plain, Success: plain, Warning: plain, Danger: plain, Muted: plain,
+			Bold: r.NewStyle().Bold(true), Violet: plain, Pink: plain, Sky: plain, Slate: plain,
+		}
 	}
 	return Styles{
 		Renderer: r,
@@ -78,6 +98,10 @@ func New(out io.Writer, color bool) Styles {
 		Danger:   r.NewStyle().Foreground(danger),
 		Muted:    r.NewStyle().Foreground(muted),
 		Bold:     r.NewStyle().Bold(true),
+		Violet:   r.NewStyle().Foreground(violet),
+		Pink:     r.NewStyle().Foreground(pink),
+		Sky:      r.NewStyle().Foreground(sky),
+		Slate:    r.NewStyle().Foreground(slate),
 	}
 }
 
@@ -91,7 +115,7 @@ func ForOutput(out io.Writer) Styles {
 
 // Hints renders a screen's key hints from "key action" phrases such as
 // "enter continue" and "shift+tab back": the key, the first word, in the
-// accent color and the action muted.
+// bold pink and the action muted.
 func (s Styles) Hints(phrases ...string) string {
 	var pairs []string
 	for _, phrase := range phrases {
@@ -101,28 +125,55 @@ func (s Styles) Hints(phrases ...string) string {
 	return s.Keys(pairs...)
 }
 
-// Brand is the heading of a screen: the product name in its gradient, then
-// the task the screen is for.
+// Brand is the one-line heading of a screen: the product name in the logo's
+// teal-to-green gradient, then the task the screen is for.
 func (s Styles) Brand(task string) string {
-	name := "SchemaBot"
-	if s.Color {
-		from, to := s.pick(accent), s.pick(success)
-		var b strings.Builder
-		for i, r := range name {
-			t := float64(i) / float64(len(name)-1)
-			b.WriteString(s.Renderer.NewStyle().Bold(true).Foreground(lipgloss.Color(blend(from, to, t).hex())).Render(string(r)))
-		}
-		name = b.String()
+	return s.Gradient("SchemaBot", accent, success, true) + s.Slate.Render("  /  ") + s.Violet.Render(task)
+}
+
+// Gradient renders text with its color moving from one palette color to
+// another across it. Without color it is the text unchanged.
+func (s Styles) Gradient(text string, from, to lipgloss.AdaptiveColor, bold bool) string {
+	if !s.Color {
+		return text
 	}
-	return name + s.Muted.Render("  /  "+task)
+	runes := []rune(text)
+	a, z := s.pick(from), s.pick(to)
+	var b strings.Builder
+	for i, r := range runes {
+		t := 0.0
+		if len(runes) > 1 {
+			t = float64(i) / float64(len(runes)-1)
+		}
+		b.WriteString(s.Renderer.NewStyle().Bold(bold).Foreground(lipgloss.Color(blend(a, z, t).hex())).Render(string(r)))
+	}
+	return b.String()
+}
+
+// Bar draws how much of something is done as a run of filled cells, teal to
+// violet, over a muted track. Without color it is the same cells, so the bar
+// still reads.
+func (s Styles) Bar(fraction float64, width int) string {
+	filled := int(math.Round(max(0, min(1, fraction)) * float64(width)))
+	track := s.Muted.Render(strings.Repeat("─", width-filled))
+	if !s.Color {
+		return strings.Repeat("━", filled) + track
+	}
+	a, z := s.pick(accent), s.pick(violet)
+	var b strings.Builder
+	for i := range filled {
+		t := float64(i) / float64(max(1, width-1))
+		b.WriteString(s.Renderer.NewStyle().Foreground(lipgloss.Color(blend(a, z, t).hex())).Render("━"))
+	}
+	return b.String() + track
 }
 
 // Keys renders key hints such as "enter", "continue", "esc", "cancel": each
-// key in the accent color and its action muted, joined by dots.
+// key in bold pink and its action muted, joined by dots.
 func (s Styles) Keys(pairs ...string) string {
 	var parts []string
 	for i := 0; i+1 < len(pairs); i += 2 {
-		parts = append(parts, s.Accent.Render(pairs[i])+" "+s.Muted.Render(pairs[i+1]))
+		parts = append(parts, s.Pink.Bold(true).Render(pairs[i])+" "+s.Muted.Render(pairs[i+1]))
 	}
 	return strings.Join(parts, s.Muted.Render(" · "))
 }
@@ -142,6 +193,25 @@ const (
 func Spinner(frame int) string {
 	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 	return frames[(frame/SpinnerSlowdown)%len(frames)]
+}
+
+// spinnerHueTicks is how many ticks the spinner takes to move from one hue
+// to the next.
+const spinnerHueTicks = 25
+
+// Running is the marker of the step that is running: the spinner, its color
+// turning slowly through the palette. Without color it is GlyphRunning,
+// which stands still.
+func (s Styles) Running(frame int) string {
+	if !s.Color {
+		return GlyphRunning
+	}
+	step := frame / spinnerHueTicks
+	from := spinnerHues[step%len(spinnerHues)]
+	to := spinnerHues[(step+1)%len(spinnerHues)]
+	t := float64(frame%spinnerHueTicks) / spinnerHueTicks
+	color := blend(s.pick(from), s.pick(to), t)
+	return s.Renderer.NewStyle().Bold(true).Foreground(lipgloss.Color(color.hex())).Render(Spinner(frame))
 }
 
 // TickInterval is how often a screen with a running step redraws. The
@@ -169,7 +239,9 @@ func (s Styles) Shimmer(line string, frame int) string {
 	runes := []rune(line)
 	cycle := len(runes) + 2*shimmerWidth + shimmerRest
 	center := frame%cycle - shimmerWidth
-	base, peak := s.pick(muted), s.pick(text)
+	// The band is the text color tinted with the accent, so it reads as
+	// light passing over the line.
+	base, peak := s.pick(muted), blend(s.pick(text), s.pick(accent), 0.45)
 	var b strings.Builder
 	for i, r := range runes {
 		distance := math.Abs(float64(i - center))
