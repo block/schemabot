@@ -333,7 +333,7 @@ func (m *initWizard) contentView() string {
 	if m.step > 5 {
 		stage = "review setup"
 	}
-	b.WriteString(s.Brand(stage) + "\n\n")
+	b.WriteString(s.Logo(stage) + "\n\n")
 	if m.confirmed {
 		return ""
 	}
