@@ -26,3 +26,16 @@ func TableTaskError(reason string, tableNames ...string) string {
 	}
 	return reason
 }
+
+// RetryReason is an apply's failure reason as a watcher shows it while its
+// tables wait to retry. With at most one table retrying, that table is named
+// on its own row, so the reason is the table's own error (TableTaskError).
+// With several retrying, the prefix is the only thing that says which of them
+// failed, so the reason is shown as recorded. tableNames are the apply's
+// tables and retrying counts those waiting to retry.
+func RetryReason(reason string, tableNames []string, retrying int) string {
+	if retrying > 1 {
+		return reason
+	}
+	return TableTaskError(reason, tableNames...)
+}

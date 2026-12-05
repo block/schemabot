@@ -1325,6 +1325,36 @@ func TestWatchModel_RetryingApplyShowsTheReason(t *testing.T) {
 	assert.NotContains(t, running, "table orders failed", "the reason reads the same whether or not the server put the table's name in front")
 }
 
+// The server records one attempt's error behind the failed table's name and
+// then bare. With two tables retrying, the watcher keeps the name, since only
+// it says which table failed, and holds that line while the error is the
+// same, rather than flipping between the two forms. A failed table with no
+// error of its own shows no Retrying line at all.
+func TestWatchModel_RetryReasonWithSeveralTablesRetrying(t *testing.T) {
+	const taskError = "lock timeout"
+	progress := func(errorMessage string) *apitypes.ProgressResponse {
+		table := func(name string) *apitypes.TableProgressResponse {
+			return &apitypes.TableProgressResponse{
+				Deployment: "data-plane", Keyspace: "public", TableName: name, ChangeType: "alter",
+				DDL: "ALTER TABLE public." + name + " ADD COLUMN note text", Status: state.Task.FailedRetryable,
+			}
+		}
+		return &apitypes.ProgressResponse{
+			State: state.Apply.FailedRetryable, ApplyID: "apply-retry", Database: "shop", Environment: "staging", Engine: "postgres",
+			ErrorMessage: errorMessage, Tables: []*apitypes.TableProgressResponse{table("orders"), table("users")},
+		}
+	}
+	m := NewWatchModel("http://localhost:8080", "shop", "staging", false)
+	m.initialized = true
+	updated, _ := m.Update(parseProgressResult(progress(presentation.TableFailedReason("orders", taskError))))
+	assert.Contains(t, updated.(WatchModel).View(), "Retrying: table orders failed: lock timeout")
+	updated, _ = updated.(WatchModel).Update(parseProgressResult(progress(taskError)))
+	assert.Contains(t, updated.(WatchModel).View(), "Retrying: table orders failed: lock timeout", "the same error keeps its line")
+
+	empty := watchView(t, progress(presentation.TableFailedReason("orders", "")))
+	assert.NotContains(t, empty, "Retrying:", "no reason, no line:\n%s", empty)
+}
+
 // The retry reason is the apply's own error. A refused stop, or a poll that
 // failed, while a table waits to retry is never shown as why the attempt
 // failed.

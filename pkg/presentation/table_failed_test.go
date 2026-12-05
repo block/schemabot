@@ -17,4 +17,20 @@ func TestTableTaskErrorDropsTheFailedTablePrefix(t *testing.T) {
 	assert.Equal(t, taskError, TableTaskError(taskError, "orders"))
 	assert.Equal(t, reason, TableTaskError(reason, "users"))
 	assert.Equal(t, reason, TableTaskError(reason))
+	assert.Equal(t, reason, TableTaskError(reason, "order"), "a table whose name is a prefix of the failed table's keeps the reason")
+	assert.Empty(t, TableTaskError(TableFailedReason("orders", ""), "orders"), "a failed table with no error leaves nothing to show")
+}
+
+// A watcher shows the table's own error while one table waits to retry, as
+// that table is named beside it, and the reason as recorded while several
+// do, since only its prefix says which of them failed.
+func TestRetryReasonKeepsTheTableOnlyWhenSeveralRetry(t *testing.T) {
+	const taskError = "lock timeout"
+	reason := TableFailedReason("orders", taskError)
+	names := []string{"orders", "users"}
+
+	assert.Equal(t, taskError, RetryReason(reason, names, 1))
+	assert.Equal(t, taskError, RetryReason(reason, names, 0), "an apply waiting to retry with no table marked still shows the error")
+	assert.Equal(t, reason, RetryReason(reason, names, 2))
+	assert.Equal(t, taskError, RetryReason(taskError, names, 2))
 }

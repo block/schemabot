@@ -267,7 +267,12 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.stoppedByFreeze = msg.stoppedBy
 		m.leftConstraints = msg.left
 		m.errorMsg = msg.errorMsg
-		m.applyError = msg.errorMsg
+		// The server records one attempt's error with and without the
+		// failed table's name in front, so the shown reason changes only
+		// when the error does, never between the two forms.
+		if presentation.TableTaskError(msg.errorMsg, tableNames(msg.tables)...) != presentation.TableTaskError(m.applyError, tableNames(msg.tables)...) {
+			m.applyError = msg.errorMsg
+		}
 		m.buildWork = msg.buildWork
 		m.stepsTotal = msg.stepsTotal
 		if m.cancelConfirming && (!m.stopKeyAvailable() || m.stopCommand() != presentation.StopCommandCancel) {

@@ -884,7 +884,7 @@ type logEmitter struct {
 	// replay is set when the apply had already finished at the first poll,
 	// so the log is rebuilt from recorded times rather than watched live.
 	replay bool
-	// retryReason is the retry reason the log last printed, so each reason
+	// retryReason is the key of the retry reason the log last printed, so each reason
 	// prints once while a table waits to retry.
 	retryReason string
 }
@@ -1225,8 +1225,8 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		// The apply's error names why its last attempt failed. It is the
 		// apply's, not any one table's, so it prints once per reason as an
 		// apply line while the apply or a table waits to retry.
-		if reason := retryReason(result, tables); reason != log.retryReason {
-			log.retryReason = reason
+		if reason, key := retryReason(result, tables); key != log.retryReason {
+			log.retryReason = key
 			if reason != "" {
 				log.emit("msg", "Retrying", "reason", reason)
 			}
@@ -1346,26 +1346,30 @@ func withDuration(kvs []string, d time.Duration, known bool) []string {
 	return append(kvs, "duration", ui.FormatHumanDuration(d))
 }
 
-// tableKVs returns the common identity and provenance fields for a table log line.
-// retryReason is why a retrying apply failed its last attempt, made safe for
-// a terminal and without the failed table's name in front, since the server
-// records the same attempt's error with and without it, or "" when neither the apply nor any of its tables waits to
-// retry, or the server gave no reason.
-func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProgressResponse) string {
-	retrying := state.IsState(result.State, state.Apply.FailedRetryable)
-	for _, tbl := range tables {
-		retrying = retrying || state.IsState(tbl.Status, state.Task.FailedRetryable)
-	}
-	if !retrying {
-		return ""
-	}
+// retryReason is why a retrying apply failed its last attempt, as text the
+// log prints (presentation.RetryReason, made safe for a terminal) and as the
+// key the log compares to print each reason once. The key is the failed
+// table's own error, since the server records the same attempt's error with
+// and without the table's name in front. Both are "" when neither the apply
+// nor any of its tables waits to retry, or the server gave no reason.
+func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProgressResponse) (text, key string) {
+	waiting := state.IsState(result.State, state.Apply.FailedRetryable)
+	retrying := 0
 	names := make([]string, len(tables))
 	for i, tbl := range tables {
 		names[i] = tbl.TableName
+		if state.IsState(tbl.Status, state.Task.FailedRetryable) {
+			retrying++
+		}
 	}
-	return ui.TerminalSafeLine(presentation.TableTaskError(result.ErrorMessage, names...))
+	if !waiting && retrying == 0 {
+		return "", ""
+	}
+	return ui.TerminalSafeLine(presentation.RetryReason(result.ErrorMessage, names, retrying)),
+		presentation.TableTaskError(result.ErrorMessage, names...)
 }
 
+// tableKVs returns the common identity and provenance fields for a table log line.
 func tableKVs(msg string, tbl *apitypes.TableProgressResponse, ts *tableLogState) []string {
 	kvs := []string{"msg", msg, "table", tbl.TableName}
 	taskID := ts.taskID

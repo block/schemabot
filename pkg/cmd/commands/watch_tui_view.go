@@ -331,18 +331,39 @@ func cancelledNextStep(engine string) string {
 // retryingLine is why the apply is retrying, from the attempt that failed,
 // as the progress command prints it, or "" when the server gave no reason or
 // the last poll failed, since the fetch error then explains the screen. It
-// reads the apply's own error, never a poll or control request error, and
-// drops the failed table's name in front of it, as the log-line watcher does.
+// reads the apply's own error, never a poll or control request error, as
+// presentation.RetryReason shows it, the way the log-line watcher and the
+// progress command do.
 func (m WatchModel) retryingLine() string {
-	if m.applyError == "" || m.consecutiveErrors > 0 || m.followFailed {
+	if m.consecutiveErrors > 0 || m.followFailed {
 		return ""
 	}
-	names := make([]string, len(m.tables))
-	for i, table := range m.tables {
-		names[i] = table.TableName
+	reason := presentation.RetryReason(m.applyError, tableNames(m.tables), retryingTables(m.tables))
+	if reason == "" {
+		return ""
 	}
 	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
-	return warn.Render(m.wrapToWindow("Retrying: " + presentation.TableTaskError(m.applyError, names...)))
+	return warn.Render(m.wrapToWindow("Retrying: " + reason))
+}
+
+// tableNames lists the tables' names.
+func tableNames(tables []templates.TableProgress) []string {
+	names := make([]string, len(tables))
+	for i, table := range tables {
+		names[i] = table.TableName
+	}
+	return names
+}
+
+// retryingTables counts the tables waiting for SchemaBot to retry them.
+func retryingTables(tables []templates.TableProgress) int {
+	retrying := 0
+	for _, table := range tables {
+		if state.IsState(table.Status, state.Task.FailedRetryable) {
+			retrying++
+		}
+	}
+	return retrying
 }
 
 // tableRetrying reports whether a table waits for SchemaBot to retry it.
