@@ -1681,7 +1681,9 @@ v0.1.91 (commit: 8b7a085f12fcf56cc7a288a316e95f29a916fa92)
 ```
 
 `status`, `logs` and `progress` find an apply by its ID alone and show the
-environment it ran in, so they need no `-e`. The commands that change an apply
+environment it ran in, so they need no `-e`. If you pass an `-e` that is not
+the environment the apply ran in, they still show it and print one line on stderr
+saying where it ran. The commands that change an apply
 (`stop`, `start`, `cutover`, `cancel`, `release`, `revert`, `skip-revert` and
 `rollback`) still need `-e`, so a stale ID cannot act on the wrong
 environment. Without it they refuse and name the environment the apply ran in:

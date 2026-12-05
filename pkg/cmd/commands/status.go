@@ -53,7 +53,7 @@ func (cmd *StatusCmd) Run(g *Globals) error {
 
 	// Mode 1: Show details for specific apply by ID
 	if cmd.ApplyIDArg != "" {
-		return showApplyByID(ep, cmd.ApplyIDArg, cmd.JSON, !cmd.JSON)
+		return showApplyByID(ep, cmd.ApplyIDArg, cmd.Environment, cmd.JSON, !cmd.JSON)
 	}
 
 	// Mode 2: Show history for a database
@@ -260,7 +260,7 @@ func activeApplyDataFromResponse(a *apitypes.ActiveApplyResponse) templates.Acti
 }
 
 // showApplyByID shows details for a specific apply by its ID.
-func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error {
+func showApplyByID(endpoint, applyID, environment string, outputJSON, showLoader bool) error {
 	var result *apitypes.ProgressResponse
 	err := withLoading("Loading schema change details...", showLoader, func() error {
 		var loadErr error
@@ -282,6 +282,7 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 	if result.State == "" || state.IsState(result.State, state.NoActiveChange) {
 		return applyNotFound(applyID)
 	}
+	noteApplyEnvironmentMismatch(applyID, environment, result.Environment)
 
 	// Display using the progress template
 	data := templates.ParseProgressResponse(result)

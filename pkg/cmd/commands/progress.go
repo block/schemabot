@@ -47,6 +47,11 @@ func (cmd *ProgressCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 
+	// The JSON snapshot carries the environment itself, so it adds no line.
+	if !cmd.JSON {
+		noteApplyEnvironmentMismatch(cmd.ApplyID, cmd.Environment, result.Environment)
+	}
+
 	// JSON is for a caller that reads the output, so it takes one snapshot.
 	// The watcher is interactive, and its keys can stop the apply or run its
 	// cutover. Without a terminal, as under an agent or in CI, the schema

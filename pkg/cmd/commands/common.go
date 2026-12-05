@@ -616,6 +616,20 @@ func controlEnvironmentRequired(endpoint, applyID string) error {
 		safeID, cliname.Command("status", safeID))
 }
 
+// noteApplyEnvironmentMismatch writes one line to stderr when an operator named
+// an environment and the apply they asked for, which the server finds by its ID
+// alone, ran in another one. The apply is still shown, so the line is what tells
+// the operator the environment they typed did not select it. Nothing is written
+// when no environment was named, when the server reports none, or when they
+// agree; environments are compared as the server stores them.
+func noteApplyEnvironmentMismatch(applyID, named, ranIn string) {
+	if named == "" || ranIn == "" || storage.CanonicalKey(named) == storage.CanonicalKey(ranIn) {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s ran in %s, not %s; showing it anyway.\n",
+		ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(ranIn), ui.TerminalSafeLine(named))
+}
+
 // acceptedResponse is an interface for API responses that have Accepted and ErrorMessage fields.
 type acceptedResponse interface {
 	IsAccepted() bool

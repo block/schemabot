@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -211,4 +212,79 @@ func TestHintsNameTheEnvironmentOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+// environmentServer serves one apply that ran in development: its progress,
+// and its logs, which name no environment.
+func environmentServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body any
+		switch r.URL.Path {
+		case "/api/progress/apply/" + controlTestApplyID:
+			body = apitypes.ProgressResponse{
+				State: state.Apply.Completed, Database: "orders", ApplyID: controlTestApplyID, Environment: "development",
+			}
+		case "/api/logs":
+			body = apitypes.LogsResponse{ApplyID: controlTestApplyID, Logs: []*apitypes.LogEntry{}}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			body = apitypes.ErrorResponse{Error: "unexpected request"}
+		}
+		assert.NoError(t, json.NewEncoder(w).Encode(body))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// An operator names -e staging for an apply that ran in development, on a
+// server that holds every environment. Status, logs, and progress still show
+// the apply, and one line on stderr says it ran elsewhere. A matching -e, in
+// any case, and no -e add nothing. The JSON that carries the environment adds
+// no line.
+func TestApplyReadsSayWhenTheNamedEnvironmentIsNotTheOneTheApplyRanIn(t *testing.T) {
+	server := environmentServer(t)
+	g := &Globals{Endpoint: server.URL}
+	mismatch := controlTestApplyID + " ran in development, not staging; showing it anyway.\n"
+
+	reads := map[string]func(environment string, json bool) error{
+		"status": func(environment string, json bool) error {
+			return (&StatusCmd{ApplyIDArg: controlTestApplyID, Environment: environment, JSON: json}).Run(g)
+		},
+		"logs": func(environment string, json bool) error {
+			return (&LogsCmd{ApplyIDArg: controlTestApplyID, Environment: environment, Limit: 10, JSON: json}).Run(t.Context(), g)
+		},
+		"progress": func(environment string, json bool) error {
+			stubNoTerminal(t)
+			stubControlWatch(t)
+			return (&ProgressCmd{ControlFlags: ControlFlags{ApplyID: controlTestApplyID, Environment: environment}, Watch: !json, JSON: json}).Run(t.Context(), g)
+		},
+	}
+	for name, read := range reads {
+		stderrOf := func(environment string, json bool) string {
+			var err error
+			noted := captureStderr(t, func() {
+				captureStdout(func() { err = read(environment, json) })
+			})
+			require.NoError(t, err)
+			return noted
+		}
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, mismatch, stderrOf("staging", false), "a different environment is named")
+			assert.Equal(t, strings.Replace(mismatch, "not staging", "not Staging", 1), stderrOf("Staging", false), "the line repeats the name as typed")
+			assert.Empty(t, stderrOf("development", false), "the environment matches")
+			assert.Empty(t, stderrOf("Development", false), "the environment matches in any case")
+			assert.Empty(t, stderrOf("", false), "no environment is named")
+		})
+	}
+
+	t.Run("json that names the environment adds no line", func(t *testing.T) {
+		for _, name := range []string{"status", "progress"} {
+			noted := captureStderr(t, func() {
+				captureStdout(func() { require.NoError(t, reads[name]("staging", true)) })
+			})
+			assert.Empty(t, noted, name)
+		}
+	})
 }
