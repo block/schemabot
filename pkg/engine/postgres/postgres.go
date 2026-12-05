@@ -437,9 +437,9 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		var newEnumTypes []pgstatement.DesiredEnumType
 		// alteredEnumTypes lists the types this plan adds labels to. Their
 		// label additions lead the namespace and each commits on its own
-		// before any table change runs, so every table plans against the
-		// type as those additions leave it, and a table can name a new
-		// label in the same plan.
+		// before any table change runs, so a table whose plan against the
+		// live types fails plans again against the types as those additions
+		// leave them, and can name a new label in the same plan.
 		var alteredEnumTypes []pgstatement.DesiredEnumType
 		// typeRefusals are the tables that use an enum type this plan
 		// creates and cannot be created with it in one transaction. Each is
@@ -643,7 +643,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
 				definition = desired
-				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil, alteredEnumTypes, newTables.tables)
+				report, table, err = planWithAddedLabels(ctx, pool, req.Database, namespace, filename, desired, reach, alteredEnumTypes, newTables.tables)
 				if cycle, ok := errors.AsType[*pgstatement.ForeignKeyCycleError](err); ok {
 					refusal := newTableCycle(cycle)
 					slog.Info("PostgreSQL plan refuses new tables whose foreign keys form a cycle; planning the other files to list every refusal",

@@ -388,6 +388,37 @@ CREATE INDEX orders_paid_idx ON orders (id) WHERE status = 'paid';`,
 	assert.True(t, replan.NoChanges, "the applied schema matches the files, got %+v", replan.Changes)
 }
 
+// A plan that adds a label leaves alone a table that does not use it, even
+// one whose foreign key references a live table's column of the enum type
+// and one whose CHECK calls a function that takes the type. Such a table
+// binds to the live type, so it plans against the live type, as it would in
+// a plan that adds no label.
+func TestEnginePlanLabelAdditionLeavesTablesBoundToTheLiveType(t *testing.T) {
+	plan, err := planEnumFilesAgainst(t, "plan_enum_label_live_bound_test", `
+		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE FUNCTION public.is_open(s public.order_status) RETURNS boolean
+			LANGUAGE sql IMMUTABLE AS $$ SELECT s = 'new' $$;
+		CREATE TABLE public.statuses (status public.order_status PRIMARY KEY);
+		CREATE TABLE public.orders (
+			id bigint PRIMARY KEY,
+			status public.order_status NOT NULL REFERENCES public.statuses (status),
+			CONSTRAINT orders_open_check CHECK (public.is_open(status) OR id > 0)
+		)`, map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
+		"statuses.sql": `CREATE TABLE statuses (
+    status order_status PRIMARY KEY
+);`,
+		"orders.sql": `CREATE TABLE orders (
+    id bigint PRIMARY KEY,
+    status order_status NOT NULL REFERENCES statuses (status),
+    CONSTRAINT orders_open_check CHECK (public.is_open(status) OR id > 0)
+);`,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, blockedReasons(t, plan))
+	assert.Equal(t, []string{"ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'"}, plannedStatements(plan))
+}
+
 // A table with row-level security is planned against the live type, so a
 // change to it that names a label the same plan adds is blocked, naming its
 // file, the enum, and the step that fixes it. That holds whether the live

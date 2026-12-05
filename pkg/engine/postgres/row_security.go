@@ -28,6 +28,8 @@ import (
 // default, index predicate, or CHECK that names a new label binds to it.
 // The plan's label additions lead the namespace and each commits before the
 // table changes run, as PostgreSQL requires before a new label can be used.
+// A caller passes them only after the plan against the live types failed
+// (see planWithAddedLabels).
 // INV: RV-4 — refuse unsupported changes before apply admission.
 func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes, alteredEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (plan.Report, string, error) {
 	reach, err := reachReader.read(ctx)
