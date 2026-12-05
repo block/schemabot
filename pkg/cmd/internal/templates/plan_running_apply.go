@@ -7,6 +7,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -54,10 +55,12 @@ func BeingAppliedByMark(applyID string) string {
 }
 
 // BeingAppliedSummary is the clause that ends the plan summary when running
-// applies are already making some of its changes, beginning with a space so
-// it follows the counts. The counts above it still include those changes, as
-// the PR comment's do (UX-6), and the clause says how many of them are in
-// flight. Empty when no change is.
+// applies are already making some of its table changes, beginning with a space
+// so it follows the counts (presentation.BeingAppliedClause). The counts above
+// it still include those changes, as the PR comment's do (UX-6), and the
+// clause says how many of the table changes are in flight; it never speaks for
+// the VSchema changes and finalizes the same summary may count. Empty when no
+// table change is.
 func BeingAppliedSummary(changes []DDLChange) string {
 	var ids []string
 	covered := 0
@@ -70,16 +73,9 @@ func BeingAppliedSummary(changes []DDLChange) string {
 			ids = append(ids, change.BeingAppliedBy)
 		}
 	}
-	if covered == 0 {
-		return ""
-	}
 	slices.Sort(ids)
 	for i, id := range ids {
 		ids[i] = ui.TerminalSafeLine(id)
 	}
-	by := strings.Join(ids, ", ")
-	if covered == len(changes) {
-		return " (all being applied by " + by + ")"
-	}
-	return fmt.Sprintf(" (%d of %d changes being applied by %s)", covered, len(changes), by)
+	return presentation.BeingAppliedClause(covered, len(changes), ids)
 }

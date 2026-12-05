@@ -52,10 +52,10 @@ func TestPlanSummaryNamesChangesBeingApplied(t *testing.T) {
 	uncovered := DDLChange{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `note` text"}
 
 	all := captureStdout(t, func() { WritePlanSummary([]DDLChange{covered}) })
-	assert.Equal(t, "📋 Plan: 1 table to alter (all being applied by apply-1f64c5fbf68b4792)\n\n", all)
+	assert.Equal(t, "📋 Plan: 1 table to alter (1 of 1 table change being applied by apply-1f64c5fbf68b4792)\n\n", all)
 
 	some := captureStdout(t, func() { WritePlanSummary([]DDLChange{covered, uncovered}) })
-	assert.Equal(t, "📋 Plan: 2 tables to alter (1 of 2 changes being applied by apply-1f64c5fbf68b4792)\n\n", some)
+	assert.Equal(t, "📋 Plan: 2 tables to alter (1 of 2 table changes being applied by apply-1f64c5fbf68b4792)\n\n", some)
 
 	none := captureStdout(t, func() { WritePlanSummary([]DDLChange{uncovered}) })
 	assert.Equal(t, "📋 Plan: 1 table to alter\n\n", none)
@@ -63,7 +63,13 @@ func TestPlanSummaryNamesChangesBeingApplied(t *testing.T) {
 	withKeyspaces := captureStdout(t, func() {
 		WritePlanSummaryWithKeyspaceUpdates([]DDLChange{covered}, []VSchemaChange{{Keyspace: "commerce"}}, 0, 0)
 	})
-	assert.Equal(t, "📋 Plan: 1 table to alter, 1 VSchema change (all being applied by apply-1f64c5fbf68b4792)\n\n", withKeyspaces)
+	assert.Equal(t, "📋 Plan: 1 table to alter, 1 VSchema change (1 of 1 table change being applied by apply-1f64c5fbf68b4792)\n\n", withKeyspaces,
+		"the clause speaks only about table changes, so it never claims the VSchema change is covered")
+
+	twoCovered := captureStdout(t, func() {
+		WritePlanSummaryWithKeyspaceUpdates([]DDLChange{covered, covered}, []VSchemaChange{{Keyspace: "commerce"}}, 1, 0)
+	})
+	assert.Equal(t, "📋 Plan: 1 table to alter, 1 VSchema change, 1 keyspace to finalize (2 of 2 table changes being applied by apply-1f64c5fbf68b4792)\n\n", twoCovered)
 }
 
 // Two namespaces with the same DDL collapse into one section only while their

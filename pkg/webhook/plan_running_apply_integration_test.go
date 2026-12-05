@@ -50,17 +50,21 @@ func newRunningApplyPlanFlow(t *testing.T, dbName, applyDDL string, wrapStorage 
 }
 
 // seedRunningApply stores a running apply of dbName in staging, created from a
-// plan whose one statement is applyDDL on users, started from the CLI so it
-// belongs to no PR. It is ended when the test ends, because the storage is
+// plan whose one statement is applyDDL on users, made for the environment's
+// one member and started from the CLI so it belongs to no PR. It is ended when the test ends, because the storage is
 // shared with other tests.
 func seedRunningApply(t *testing.T, svc *api.Service, dbName, applyDDL string) {
 	t.Helper()
 	ctx := t.Context()
 	st := svc.Storage()
+	member, err := svc.Config().ResolvePrimaryDatabaseTarget(dbName, "staging")
+	require.NoError(t, err)
 	planID, err := st.Plans().Create(ctx, &storage.Plan{
 		PlanIdentifier: "plan-" + dbName,
 		Database:       dbName,
 		DatabaseType:   storage.DatabaseTypeMySQL,
+		Deployment:     member.Deployment,
+		Target:         member.Target,
 		Environment:    "staging",
 		Namespaces: map[string]*storage.NamespacePlanData{dbName: {Tables: []storage.TableChange{
 			{Namespace: dbName, Table: "users", Operation: "create", DDL: applyDDL},
@@ -74,6 +78,7 @@ func seedRunningApply(t *testing.T, svc *api.Service, dbName, applyDDL string) {
 		Database:        dbName,
 		DatabaseType:    storage.DatabaseTypeMySQL,
 		Environment:     "staging",
+		Deployment:      member.Deployment,
 		Engine:          storage.EngineSpirit,
 		State:           state.Apply.Running,
 		Options:         storage.MarshalApplyOptions(storage.ApplyOptions{}),
@@ -100,6 +105,7 @@ func TestE2EPlanCommandNamesTheRunningApplyAndMarksWhatItCovers(t *testing.T) {
 	assert.Contains(t, body, "Applying this plan is refused until it finishes. Once it ends, run `schemabot plan -e staging` again.")
 	assert.Contains(t, body, "CREATE TABLE `users`", "the plan itself still posts")
 	assert.Contains(t, body, "⏳ Being applied by `"+runningApplyID+"-"+dbName+"`", "the statement the apply is making is marked")
+	assert.Contains(t, body, "(1 of 1 table change being applied by `"+runningApplyID+"-"+dbName+"`)", "the summary counts the table changes the apply is making")
 }
 
 // The plan for every environment, which a bare `schemabot plan` and a push
@@ -129,6 +135,7 @@ func TestE2EPlanCommandNamesTheRunningApplyWithoutMarkingAnotherChange(t *testin
 
 	assert.Contains(t, body, "is running on this database.**")
 	assert.NotContains(t, body, "Being applied by")
+	assert.NotContains(t, body, "table change being applied by", "the summary counts none")
 	assert.Contains(t, body, "CREATE TABLE `users`")
 }
 

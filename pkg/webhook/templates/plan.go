@@ -1678,6 +1678,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 			text += fmt.Sprintf(" · %d %s, %s", shards, pluralize("shard", shards), limit)
 		}
 	}
+	text += planBeingAppliedClause(data.Changes)
 	fmt.Fprintf(sb, "📋 **Plan**: %s\n\n", text)
 
 	// Disclosed directly under the plan summary so the exclusion reads as

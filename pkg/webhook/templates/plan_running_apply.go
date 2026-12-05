@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -66,4 +67,60 @@ func runningApplyMarks(statements []string, beingAppliedBy map[string]string) []
 		lines[i] = runningApplyMarkLabel(id)
 	}
 	return lines
+}
+
+// planBeingAppliedClause is the clause that ends the plan summary line when a
+// running apply is already making some of the plan's table changes, as the CLI
+// summary ends it (presentation.BeingAppliedClause). It counts the statements
+// the summary counts, each once: a statement of a sharded keyspace is covered
+// only when the apply makes it on every shard that runs it. The summary's own
+// counts stay unchanged (UX-6).
+func planBeingAppliedClause(changes []KeyspaceChangeData) string {
+	var ids []string
+	covered, total := 0, 0
+	note := func(id string) {
+		covered++
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	for _, ks := range changes {
+		if len(ks.Shards) == 0 {
+			for _, stmt := range ks.Statements {
+				total++
+				if id := ks.BeingAppliedBy[stmt]; id != "" {
+					note(id)
+				}
+			}
+			continue
+		}
+		for _, stmt := range keyspaceStatements(ks) {
+			total++
+			if id, ok := shardsMakeStatement(ks.Shards, stmt); ok {
+				note(id)
+			}
+		}
+	}
+	slices.Sort(ids)
+	for i, id := range ids {
+		ids[i] = inlineCode(id)
+	}
+	return presentation.BeingAppliedClause(covered, total, ids)
+}
+
+// shardsMakeStatement reports whether one running apply is making statement on
+// every shard that runs it, and which apply.
+func shardsMakeStatement(shards []KeyspaceShardChange, statement string) (string, bool) {
+	applyID := ""
+	for _, shard := range shards {
+		if !slices.Contains(shard.Statements, statement) {
+			continue
+		}
+		id := shard.BeingAppliedBy[statement]
+		if id == "" || (applyID != "" && id != applyID) {
+			return "", false
+		}
+		applyID = id
+	}
+	return applyID, applyID != ""
 }

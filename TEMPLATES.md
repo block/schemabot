@@ -2667,7 +2667,7 @@ ALTER TABLE `products`
 📊 **Table sizes**:
 - `products`: ~1.1 GB
 
-📋 **Plan**: **2** tables to create, **1** table to alter
+📋 **Plan**: **2** tables to create, **1** table to alter (1 of 3 table changes being applied by `apply-9f2c41d7a3b8e605`)
 
 ### Production
 
@@ -3361,7 +3361,7 @@ CREATE UNIQUE INDEX CONCURRENTLY events_name_key
 - Once no build is running on it, the apply drops the invalid copy and builds it again.
 - The build fails while rows repeat its key (`name`).
 
-📋 **Plan**: **2** indexes to create
+📋 **Plan**: **2** indexes to create (1 of 2 table changes being applied by `apply-9f2c41d7a3b8e605`)
 
 
 ---

@@ -136,3 +136,44 @@ func TestRenderPlanCommentMarksStatementsPerShardGroup(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(out, "Being applied by `apply-9f2c41d7a3b8e605`"), "the shard the apply is not making the statement on is not marked")
 	assert.Equal(t, 2, strings.Count(out, "ADD COLUMN"), "the two shards render as separate groups")
 }
+
+// The summary line ends in how many of the plan's table changes the running
+// apply is already making, as the CLI summary does, and keeps the counts before
+// it unchanged (UX-6). A plan with no change being applied has no clause. The
+// clause speaks only about table changes, so a VSchema change in the same plan
+// is never claimed.
+func TestRenderPlanCommentSummaryCountsTableChangesBeingApplied(t *testing.T) {
+	out := RenderPlanComment(runningApplyPlan("staging"))
+
+	assert.Contains(t, out, "📋 **Plan**: 2 DDL statements (1 of 2 table changes being applied by `apply-9f2c41d7a3b8e605`)\n")
+
+	plan := runningApplyPlan("staging")
+	plan.Changes[0].BeingAppliedBy = nil
+	assert.NotContains(t, RenderPlanComment(plan), "table changes being applied by")
+
+	all := runningApplyPlan("staging")
+	all.Changes[0].BeingAppliedBy[runningApplyAddIndex] = "apply-9f2c41d7a3b8e605"
+	assert.Contains(t, RenderPlanComment(all), "(2 of 2 table changes being applied by `apply-9f2c41d7a3b8e605`)")
+
+	withVSchema := runningApplyPlan("staging")
+	withVSchema.Changes[0].VSchemaChanged = true
+	assert.Contains(t, RenderPlanComment(withVSchema), "(1 of 2 table changes being applied by",
+		"the VSchema change the summary also counts is not claimed as covered")
+}
+
+// A statement of a sharded keyspace counts as being applied only when the apply
+// makes it on every shard that runs it.
+func TestPlanBeingAppliedClauseNeedsEveryShard(t *testing.T) {
+	const stmt = "ALTER TABLE `orders` ADD COLUMN `note` varchar(64)"
+	marked := map[string]string{stmt: "apply-1"}
+	changes := func(second map[string]string) []KeyspaceChangeData {
+		return []KeyspaceChangeData{{Keyspace: "commerce", Shards: []KeyspaceShardChange{
+			{Shard: "-80", Statements: []string{stmt}, BeingAppliedBy: marked},
+			{Shard: "80-", Statements: []string{stmt}, BeingAppliedBy: second},
+		}}}
+	}
+
+	assert.Empty(t, planBeingAppliedClause(changes(nil)))
+	assert.Equal(t, " (1 of 1 table change being applied by `apply-1`)", planBeingAppliedClause(changes(marked)))
+	assert.Empty(t, planBeingAppliedClause(changes(map[string]string{stmt: "apply-2"})), "two applies each on one shard cover no shard set")
+}

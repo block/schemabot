@@ -2058,10 +2058,10 @@ Output excerpt:
        ALTER TABLE `invoices`
            ADD COLUMN `note` varchar(255);
 
-📋 Plan: 2 tables to alter (1 of 2 changes being applied by apply-example-73)
+📋 Plan: 2 tables to alter (1 of 2 table changes being applied by apply-example-73)
 ```
 
-The counts are the plan's own, as the PR comment reports them. The last clause says how many of them the running apply is already making. A statement is marked only when the running apply makes that exact change: the same namespace, table and statement, compared after the dialect's parser normalizes layout. A different statement on the same table, or the same statement on another table, is not marked. The apply is still refused, whatever the plan marks, until the running apply ends.
+The counts are the plan's own, as the PR comment reports them. The last clause says how many of the plan's table changes the running apply is already making. It speaks only about table changes, never about the VSchema changes or finalizes the summary may also count. A statement is marked only when the running apply makes that exact change: the same namespace, table and statement, compared after the dialect's parser normalizes layout, on the same rollout member (deployment and target together) and, for a sharded plan, on the same shard. Each member's operation is matched against the plan that operation runs. A group of members that run one plan is marked only for a statement the apply makes on every member of the group. A different statement on the same table, or the same statement on another table, is not marked. The apply is still refused, whatever the plan marks, until the running apply ends.
 
 A marked statement carries no invalid-index rebuild note, since the running apply owns that rebuild. An invalid index the running apply does not make keeps its note. The PR plan comment shows the same notice above the changes, and the same mark beneath each statement, in the environment whose database the apply holds.
 

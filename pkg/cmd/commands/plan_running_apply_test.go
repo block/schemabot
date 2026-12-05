@@ -59,7 +59,7 @@ func TestPlanNamesTheApplyAlreadyMakingItsChange(t *testing.T) {
 	require.Contains(t, out, notice)
 	assert.Less(t, strings.Index(out, notice), strings.Index(out, "CREATE INDEX CONCURRENTLY"), "the notice is above the plan")
 	assert.Contains(t, out, "USING btree (id, note);\n       ⏳ being applied by "+runningApplyID+"\n")
-	assert.Contains(t, out, "📋 Plan: 1 table to alter (all being applied by "+runningApplyID+")\n")
+	assert.Contains(t, out, "📋 Plan: 1 table to alter (1 of 1 table change being applied by "+runningApplyID+")\n")
 }
 
 // A plan with no running apply renders as it always did.
@@ -163,6 +163,20 @@ type runningApplyStorage struct {
 func (s runningApplyStorage) Applies() storage.ApplyStore { return runningApplyStore{apply: s.apply} }
 func (s runningApplyStorage) Plans() storage.PlanStore    { return runningApplyPlanStore{plan: s.plan} }
 
+// ApplyOperations serves an apply that recorded no operations, so its plan runs
+// on the member the plan was made for.
+func (runningApplyStorage) ApplyOperations() storage.ApplyOperationStore {
+	return runningApplyOperationStore{}
+}
+
+type runningApplyOperationStore struct {
+	storage.ApplyOperationStore
+}
+
+func (runningApplyOperationStore) ListByApply(context.Context, int64) ([]*storage.ApplyOperation, error) {
+	return nil, nil
+}
+
 type runningApplyStore struct {
 	storage.ApplyStore
 	apply *storage.Apply
@@ -202,7 +216,7 @@ func TestPlanCmd_NamesTheApplyRunningOnTheDatabase(t *testing.T) {
 			Environment: "staging", Deployment: "remote", State: "running",
 		},
 		plan: &storage.Plan{
-			ID: 9, Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL,
+			ID: 9, Database: "testdb", DatabaseType: storage.DatabaseTypeMySQL, Deployment: "remote", Target: "testdb",
 			Namespaces: map[string]*storage.NamespacePlanData{"testdb": {Tables: []storage.TableChange{
 				{Namespace: "testdb", Table: "_jobs_old", Operation: "drop", DDL: "DROP TABLE `_jobs_old`"},
 			}}},
@@ -227,5 +241,5 @@ func TestPlanCmd_NamesTheApplyRunningOnTheDatabase(t *testing.T) {
 	require.Contains(t, out, notice, out)
 	assert.Less(t, strings.Index(out, notice), strings.Index(out, "DROP TABLE `_jobs_old`"), "the notice is above the plan")
 	assert.Contains(t, out, "DROP TABLE `_jobs_old`;\n       ⏳ being applied by "+runningApplyID+"\n", out)
-	assert.Contains(t, out, "(all being applied by "+runningApplyID+")", out)
+	assert.Contains(t, out, "being applied by "+runningApplyID+")", out)
 }

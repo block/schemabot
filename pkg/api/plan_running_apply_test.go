@@ -28,6 +28,20 @@ func runningApplyChanges() []storage.TableChange {
 	}
 }
 
+// runningApplyMember is the rollout member the running apply's operation runs
+// on: the one member of the test service's staging environment.
+const runningApplyMember = DefaultDeployment + "/payments-staging-target"
+
+// coveredOn lists statements as the running apply makes them on member, in the
+// namespace-level view.
+func coveredOn(member string, changes []storage.TableChange) []coveredChange {
+	covered := make([]coveredChange, len(changes))
+	for i, change := range changes {
+		covered[i] = coveredChange{member: member, namespace: change.Namespace, table: change.Table, ddl: change.DDL}
+	}
+	return covered
+}
+
 func plannedChange(namespace, table, ddl string) *apitypes.SchemaChangeResponse {
 	return &apitypes.SchemaChangeResponse{
 		Namespace:    namespace,
@@ -86,7 +100,7 @@ func TestMarkChangesBeingApplied(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			marked := markChangesBeingApplied(storage.DatabaseTypeMySQL, runningApplyChanges(), "apply-running", tc.changes, nil)
+			marked := markChangesBeingApplied(storage.DatabaseTypeMySQL, coveredOn(runningApplyMember, runningApplyChanges()), "apply-running", []string{runningApplyMember}, tc.changes, nil)
 
 			assert.Equal(t, tc.wantMarked, marked)
 			for _, sc := range tc.changes {
@@ -111,7 +125,12 @@ func TestMarkChangesBeingAppliedMarksNamespaceAndShardChanges(t *testing.T) {
 		{Namespace: "payments", Shard: "80-", Changes: []*apitypes.TableChangeResponse{{TableName: "invoices", DDL: invoicesIndexDDL}}},
 	}
 
-	marked := markChangesBeingApplied(storage.DatabaseTypeMySQL, runningApplyChanges(), "apply-running", changes, shards)
+	running := []coveredChange{
+		{member: runningApplyMember, namespace: "payments", shard: "-80", table: "orders", ddl: ordersIndexDDL},
+		{member: runningApplyMember, namespace: "payments", shard: "80-", table: "orders", ddl: ordersIndexDDL},
+	}
+
+	marked := markChangesBeingApplied(storage.DatabaseTypeMySQL, running, "apply-running", []string{runningApplyMember}, changes, shards)
 
 	assert.Equal(t, 2, marked)
 	assert.Equal(t, "apply-running", changes[0].TableChanges[0].BeingAppliedBy)
@@ -123,16 +142,16 @@ func TestMarkChangesBeingAppliedMarksNamespaceAndShardChanges(t *testing.T) {
 // PostgreSQL statements are compared with the PostgreSQL parser, so an index
 // build that differs only in layout is the same change.
 func TestMarkChangesBeingAppliedComparesPostgresStatements(t *testing.T) {
-	running := []storage.TableChange{{
+	running := coveredOn(runningApplyMember, []storage.TableChange{{
 		Namespace: "public", Table: "nn", Operation: "alter",
 		DDL: "CREATE INDEX CONCURRENTLY nn_conc2_idx ON public.nn USING btree (id, note);",
-	}}
+	}})
 	changes := []*apitypes.SchemaChangeResponse{
 		plannedChange("public", "nn", "CREATE INDEX CONCURRENTLY nn_conc2_idx ON public.nn USING btree (id, note)"),
 		plannedChange("public", "nn", "CREATE INDEX CONCURRENTLY nn_other_idx ON public.nn USING btree (note)"),
 	}
 
-	marked := markChangesBeingApplied(storage.DatabaseTypePostgres, running, "apply-running", changes, nil)
+	marked := markChangesBeingApplied(storage.DatabaseTypePostgres, running, "apply-running", []string{runningApplyMember}, changes, nil)
 
 	assert.Equal(t, 1, marked)
 	assert.Equal(t, "apply-running", changes[0].TableChanges[0].BeingAppliedBy)
@@ -157,6 +176,7 @@ func (s *planByIDStore) GetByID(_ context.Context, id int64) (*storage.Plan, err
 func runningApplyPlan() *storage.Plan {
 	return &storage.Plan{
 		ID: 7, PlanIdentifier: "plan-running", Database: "payments", DatabaseType: storage.DatabaseTypeMySQL,
+		Deployment: DefaultDeployment, Target: "payments-staging-target",
 		Namespaces: map[string]*storage.NamespacePlanData{"payments": {Tables: runningApplyChanges()}},
 	}
 }
@@ -174,6 +194,7 @@ func planRunningApplyFixture(plans *planByIDStore, applies *recentApplyStore) (*
 	resp := &apitypes.PlanResponse{
 		PlanID:     "plan-new",
 		Deployment: DefaultDeployment,
+		Target:     "payments-staging-target",
 		Changes: []*apitypes.SchemaChangeResponse{
 			plannedChange("payments", "orders", ordersIndexDDL),
 			plannedChange("payments", "invoices", invoicesIndexDDL),
@@ -281,12 +302,12 @@ func TestMarkChangesBeingAppliedWithholdsRebuildNoteFromCoveredStatements(t *tes
 		return engine.InvalidIndexRebuildNotePrefix + "`public." + index + "`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again."
 	}
 	const otherNote = "Builds the index without blocking writes."
-	running := []storage.TableChange{{Namespace: "public", Table: "dq", Operation: "alter", DDL: coveredDDL}}
+	running := coveredOn(runningApplyMember, []storage.TableChange{{Namespace: "public", Table: "dq", Operation: "alter", DDL: coveredDDL}})
 	covered := &apitypes.TableChangeResponse{TableName: "dq", DDL: coveredDDL, Notes: []string{rebuildNote("dq_w_idx"), otherNote}}
 	uncovered := &apitypes.TableChangeResponse{TableName: "dq", DDL: uncoveredDDL, Notes: []string{rebuildNote("dq_v_idx")}}
 	changes := []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{covered, uncovered}}}
 
-	marked := markChangesBeingApplied(storage.DatabaseTypePostgres, running, "apply-running", changes, nil)
+	marked := markChangesBeingApplied(storage.DatabaseTypePostgres, running, "apply-running", []string{runningApplyMember}, changes, nil)
 
 	assert.Equal(t, 1, marked)
 	assert.Equal(t, "apply-running", covered.BeingAppliedBy)
