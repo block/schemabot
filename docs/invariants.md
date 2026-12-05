@@ -2211,7 +2211,8 @@ plan blocked, the refusals of tables that cannot be created with a new enum type
 new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
 `pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
 `pkg/engine/postgres/new_table_references.go`, the refusal of tables keyed to a refused new table in
-`pkg/engine/postgres/refused_referrers.go`, and the
+`pkg/engine/postgres/refused_referrers.go`, the refusal of tables whose changes create the same
+relation name in `pkg/engine/postgres/relation_name_claims.go`, and the
 apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
 `pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission
