@@ -16,6 +16,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -887,6 +888,34 @@ type logEmitter struct {
 	// retryReason is the key of the retry reason the log last printed, so each reason
 	// prints once while a table waits to retry.
 	retryReason string
+	// batch, while non-nil, holds the lines of one poll's rows until
+	// flushBatch prints them in time order. The rows of one step share its
+	// recorded start and end, so printing each row's lines as it is read
+	// would step back in time from one row to the next.
+	batch []batchedLine
+}
+
+// batchedLine is a log line held for flushBatch, with the time it carries.
+type batchedLine struct {
+	at   time.Time
+	line string
+}
+
+// startBatch holds the lines emitted until flushBatch.
+func (e *logEmitter) startBatch() {
+	e.batch = []batchedLine{}
+}
+
+// flushBatch prints the held lines ordered by their times, keeping the order
+// they were emitted in among lines with the same time, so a row's start still
+// prints before its end.
+func (e *logEmitter) flushBatch() {
+	lines := e.batch
+	e.batch = nil
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].at.Before(lines[j].at) })
+	for _, l := range lines {
+		fmt.Println(l.line)
+	}
 }
 
 // msgColor returns the ANSI color for a log message based on its content.
@@ -950,7 +979,12 @@ func (e *logEmitter) emitAt(at time.Time, kvs ...string) {
 	}
 	// Unconditionally colored, which is this surface's long-standing
 	// behaviour and what its callers already expect from a --output log run.
-	fmt.Println(logfmtLine(now, true, kept...))
+	line := logfmtLine(now, true, kept...)
+	if e.batch != nil {
+		e.batch = append(e.batch, batchedLine{at: now, line: line})
+		return
+	}
+	fmt.Println(line)
 }
 
 // logfmtLine renders a timestamp and key/value pairs as one logfmt line. Every
@@ -1150,6 +1184,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		// the step's task, so each row after the first is told apart by its
 		// place in the step, which the statement order keeps stable.
 		rowsOfTask := make(map[string]int, len(tables))
+		log.startBatch()
 		for _, tbl := range tables {
 			key := tableLogKey(tbl)
 			if n := rowsOfTask[key]; n > 0 {
@@ -1178,7 +1213,13 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				if tbl.DDL != "" {
 					kvs = append(kvs, "ddl", collapseDDL(tbl.DDL))
 				}
-				log.emitAt(recorded(tbl.StartedAt), kvs...)
+				// A row that recorded an end but no start is stamped with its
+				// end, so its start never sorts after its completion.
+				startedAt := recorded(tbl.StartedAt)
+				if startedAt.IsZero() {
+					startedAt = recorded(tbl.CompletedAt)
+				}
+				log.emitAt(startedAt, kvs...)
 
 				// If already in a terminal state (instant DDL), emit completion
 				// immediately, and a table first seen waiting to retry says so,
@@ -1221,6 +1262,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				}
 			}
 		}
+		log.flushBatch()
 
 		// The apply's error names why its last attempt failed. It is the
 		// apply's, not any one table's, so it prints once per reason as an
@@ -1371,7 +1413,14 @@ func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProg
 
 // tableKVs returns the common identity and provenance fields for a table log line.
 func tableKVs(msg string, tbl *apitypes.TableProgressResponse, ts *tableLogState) []string {
-	kvs := []string{"msg", msg, "table", tbl.TableName}
+	key := "table"
+	if rowIsType(tbl) {
+		key = "type"
+		if rest, ok := strings.CutPrefix(msg, "Table "); ok {
+			msg = "Type " + rest
+		}
+	}
+	kvs := []string{"msg", msg, key, tbl.TableName}
 	taskID := ts.taskID
 	if taskID == "" {
 		taskID = tbl.TaskID
@@ -1389,6 +1438,17 @@ func tableKVs(msg string, tbl *apitypes.TableProgressResponse, ts *tableLogState
 		kvs = append(kvs, "target", tbl.Target)
 	}
 	return kvs
+}
+
+// rowIsType reports whether a progress row creates or alters a type rather
+// than a table, so its log lines name it as one.
+func rowIsType(tbl *apitypes.TableProgressResponse) bool {
+	switch ddl.OpToStatementType(tbl.ChangeType) {
+	case ddl.StatementCreateType, ddl.StatementAlterType:
+		return true
+	default:
+		return false
+	}
 }
 
 // appendShardSummary appends shard progress info to a log line's key-value pairs.
