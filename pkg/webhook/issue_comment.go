@@ -1162,6 +1162,15 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	// acknowledgment reaction. Warn plus a distinct completion status keeps the
 	// swallow operator-visible so the delivery can be found and redelivered.
 	if reason := h.issueCommentGateBlock(repo, result, parser, payload.Comment.Body); reason != issueCommentGatePass {
+		if gateBlocksAFlagThisReleaseDoesNotSupport(reason) {
+			// The request path refuses this flag with a usage reply and never
+			// queues it, so a queued row carrying it was most likely queued by
+			// a newer release that supports the flag for this command.
+			h.logger.Info("durable issue_comment delivery left for a newer release because this release does not support a flag on its command",
+				"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "command", result.Action, "reason", reason,
+				"attempts", event.Attempts, "received_at", event.ReceivedAt)
+			return true, fmt.Errorf("durable issue_comment delivery %s: %s: %w", event.DeliveryID, reason, errDurableCommandNotDriven)
+		}
 		if reason == issueCommentGateInvalidTenant ||
 			reason == issueCommentGateInvalidEnvironment || reason == issueCommentGateMissingEnvironment {
 			h.logger.Warn("durable issue_comment delivery completed without dispatch because its command is malformed",
@@ -1296,6 +1305,20 @@ var durableIssueCommentCores = map[string]func(ctx context.Context, h *Handler, 
 // spending an attempt while it is within unchargedRefusalWindow of receipt, so a
 // pod on a newer release can claim it (AV-6).
 var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command; leaving it for a release that does")
+
+// gateBlocksAFlagThisReleaseDoesNotSupport reports whether the gate refused a
+// flag that this release's parser reads but does not support on the command.
+// A later release can add that support, so a queued row refused this way is
+// treated like a command this release does not drive.
+func gateBlocksAFlagThisReleaseDoesNotSupport(reason issueCommentGateBlockReason) bool {
+	switch reason {
+	case issueCommentGateAutoConfirm, issueCommentGateDeferCutover, issueCommentGateDatabase,
+		issueCommentGateTarget, issueCommentGateOverride:
+		return true
+	default:
+		return false
+	}
+}
 
 // durableIssueCommentCommandReady reports whether the driver implements the
 // re-parsed command. Routing and usage validity are evaluated by the shared

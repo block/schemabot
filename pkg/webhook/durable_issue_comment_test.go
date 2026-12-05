@@ -373,10 +373,6 @@ func TestDurableIssueCommentDriverCompletesNonDispatchableRows(t *testing.T) {
 			name:    "apply missing environment flag",
 			payload: durableIssueCommentPayload("schemabot apply"),
 		},
-		{
-			name:    "apply-confirm with unsupported auto-confirm flag",
-			payload: durableIssueCommentPayload("schemabot apply-confirm -e production -y"),
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -405,7 +401,8 @@ func TestDurableIssueCommentDriverCompletesNonDispatchableRows(t *testing.T) {
 
 // During a rolling deploy a newer release can queue a PR comment command this
 // release does not drive: a command it has no core for, a verb it does not
-// know, or a flag it does not parse. This release leaves the row for a pod that
+// know, a flag it does not parse, or a flag it parses but does not support on
+// that command. This release leaves the row for a pod that
 // drives it instead of completing it unrun (AV-6). Within the uncharged window
 // of receipt it is put back about a minute later without spending an attempt.
 // Past that window, or with no receipt time, each claim spends an attempt, so a
@@ -420,6 +417,8 @@ func TestDurableIssueCommentDriverLeavesCommandsItDoesNotDriveForANewerRelease(t
 		{name: "known command without a durable core", comment: "schemabot stop -e production"},
 		{name: "unknown command", comment: "schemabot frobnicate -e staging"},
 		{name: "unknown flag", comment: "schemabot apply -e staging --new-flag"},
+		{name: "flag this release does not support on the command", comment: "schemabot apply-confirm -e staging --target payments-002"},
+		{name: "auto-confirm this release does not support on the command", comment: "schemabot apply-confirm -e staging -y"},
 	}
 	const terminalMessage = "durable issue_comment delivery ended because no running release drove its command before its attempts ran out; the PR got no answer, so redeliver it from GitHub once a release that drives the command is running"
 	claims := []struct {
@@ -484,6 +483,9 @@ func TestDurableIssueCommentDriverLeavesCommandsItDoesNotDriveForANewerRelease(t
 				for line := range strings.Lines(logs.String()) {
 					var entry map[string]any
 					require.NoError(t, json.Unmarshal([]byte(line), &entry))
+					if claim.wantOutcome == "command_not_driven_deferred" {
+						assert.Equal(t, "INFO", entry["level"], "a deferral is expected during a rolling deploy, so it logs no warning: %v", entry["msg"])
+					}
 					if entry["msg"] != terminalMessage {
 						continue
 					}

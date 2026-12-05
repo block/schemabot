@@ -618,6 +618,12 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		if !retryAt.IsZero() {
 			recordedAttrs = append(recordedAttrs, "retry_at", retryAt.UTC().Format(time.RFC3339))
 		}
+		if outcome == "command_not_driven_deferred" {
+			// Expected on every claim by an older pod during a rolling
+			// deploy, so it is not a warning.
+			h.logger.Info("durable webhook driver recorded delivery failure", recordedAttrs...)
+			return
+		}
 		h.logger.Warn("durable webhook driver recorded delivery failure", recordedAttrs...)
 		return
 	}
@@ -1239,7 +1245,9 @@ func refusalIsUncharged(event *storage.WebhookEvent, now time.Time) bool {
 // an attempt: it does while the delivery is within unchargedRefusalWindow of
 // being received, the same bound refusalIsUncharged applies to a refusal.
 // After the window the failure is charged like any other, so a command no
-// running release drives still exhausts its attempts and ends.
+// running release drives still exhausts its attempts and ends. The window runs
+// from receipt, not from the first claim, so a row that waited in the inbox
+// past it before an older pod first claims it ends within minutes.
 func commandNotDrivenIsDeferred(retry bool, processErr error, event *storage.WebhookEvent, now time.Time) bool {
 	return retry && errors.Is(processErr, errDurableCommandNotDriven) && refusalIsUncharged(event, now)
 }

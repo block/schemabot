@@ -308,13 +308,9 @@ release does not drive is put back for a release that does rather than completed
 `pkg/webhook/durable_dispatch.go`), which
 `TestDurableIssueCommentDriverLeavesCommandsItDoesNotDriveForANewerRelease` pins.
 
-That inbox path is the rule's one bounded exception. The command is put back without spending
-an attempt for three hours after receipt (`unchargedRefusalWindow`), which a rolling deploy
-finishes inside. If no running release drives it by then, the row spends its normal retries and
-ends `failed`, and an Error log names the delivery to redeliver from GitHub once a release that
-drives the command is running. Ending the row is the weaker promise. It is kept so that a
-command no release will ever drive, such as a replayed or hand-crafted delivery, does not stay
-in the inbox forever.
+That inbox path is a deliberate, bounded weakening of the rule: a queued command that no running
+release drives within a bounded time after receipt ends `failed` and is logged for redelivery,
+so that a command no release will ever drive does not stay in the inbox forever.
 
 ### AV-7: An acknowledged delivery is a promise
 
