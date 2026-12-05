@@ -238,9 +238,9 @@ func TestRollbackCmd_BlockedPlanRefusesBeforeLock(t *testing.T) {
 
 // A rollback with -o json and --no-watch ends its stdout with the submitted
 // apply as one JSON object, as apply does, so a script reads the new apply ID
-// without parsing text. An unsafe rollback under -o json is refused with an
-// error that names each unsafe change and the command that allows it, since
-// JSON output prints no warning block.
+// without parsing text. An unsafe rollback under -o json is refused before
+// it prints the plan, with an error that names each unsafe change and the
+// command that allows it, so its stdout holds only the JSON error.
 func TestRollbackJSONOutput(t *testing.T) {
 	indexPlan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
 		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`);"}}}}}
@@ -295,7 +295,7 @@ func TestRollbackJSONOutput(t *testing.T) {
 		assert.Contains(t, runErr.Error(), "1 unsafe change(s) detected")
 		assert.Contains(t, runErr.Error(), "refunds: DROP TABLE removes all data")
 		assert.Contains(t, runErr.Error(), "rollback apply-example-90 -e production --allow-unsafe")
-		assert.NotContains(t, output, "Apply blocked")
+		assert.Empty(t, strings.TrimSpace(output), "a refused rollback prints no plan before its JSON error")
 		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
 		assert.Empty(t, applyOptions())
 	})
