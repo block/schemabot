@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -76,6 +77,41 @@ func TestRunControlCommandNamesTheCommentsCommand(t *testing.T) {
 			require.NoError(t, outcome.err)
 			assert.Equal(t, tt.want, sent.CommandID)
 			assert.Equal(t, "apply-123", sent.ApplyID)
+		})
+	}
+}
+
+// A PR control command carries when its comment was posted, so a start that
+// waits to be delivered is ordered against a stop by when each was sent. A
+// command with no comment carries no time, which the server reads as now.
+func TestRunControlCommandCarriesWhenTheCommentWasPosted(t *testing.T) {
+	posted := time.Date(2026, 1, 15, 14, 30, 5, 0, time.UTC)
+	tests := []struct {
+		name        string
+		requestedAt time.Time
+	}{
+		{name: "a PR comment", requestedAt: posted},
+		{name: "no comment", requestedAt: time.Time{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := setupGitHubServer(t)
+			st := &planControlStorage{applies: &planControlApplyStore{apply: commandIDTestApply()}}
+			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+			result := planControlCommandResult()
+			result.RequestedAt = tt.requestedAt
+			var sent apitypes.ControlRequest
+
+			outcome := runControlCommand(h, t.Context(), "octocat/hello-world", 1, 12345, "testuser", result, action.Start,
+				func(_ context.Context, req apitypes.ControlRequest) (*apitypes.StartResponse, error) {
+					sent = req
+					return &apitypes.StartResponse{Accepted: true}, nil
+				},
+				func(r *apitypes.StartResponse) bool { return r.Accepted },
+				func(r *apitypes.StartResponse) string { return r.ErrorMessage })
+
+			require.NoError(t, outcome.err)
+			assert.True(t, tt.requestedAt.Equal(sent.SentAt), "sent %s, want %s", sent.SentAt, tt.requestedAt)
 		})
 	}
 }

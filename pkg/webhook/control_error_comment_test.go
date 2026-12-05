@@ -267,11 +267,16 @@ func TestStopCommandOnPostgresNamesTheRemedyInCommentTerms(t *testing.T) {
 }
 
 // A stop of a schema change that is already stopped names the start that
-// resumes it, and a refusal with no such code keeps the failure reply.
+// resumes it, as does a start that a later stop keeps from running, and a
+// refusal with no such code keeps the failure reply.
 func TestNothingToControlMessage(t *testing.T) {
 	got, ok := nothingToControlMessage(apitypes.ErrCodeAlreadyStopped, "schema change is already stopped", "apply-123", "staging")
 	assert.True(t, ok)
 	assert.Equal(t, "Apply `apply-123` is already stopped. To resume it, comment `schemabot start apply-123 -e staging`.", got)
+
+	got, ok = nothingToControlMessage(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped", "apply-123", "staging")
+	assert.True(t, ok)
+	assert.Equal(t, "A stop sent after this start keeps apply `apply-123` stopped. To resume it, comment `schemabot start apply-123 -e staging` again.", got)
 
 	got, ok = nothingToControlMessage(apitypes.ErrCodeAlreadyFinished, "schema change was already reverted, so there is nothing to stop", "apply-123", "staging")
 	assert.True(t, ok)
