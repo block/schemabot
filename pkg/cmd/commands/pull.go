@@ -53,7 +53,9 @@ func (cmd *PullCmd) Run(g *Globals) error {
 		return pullErr
 	})
 	if err != nil {
-		if outputSchemaPullRequestError("Pull", cmd.Database, cmd.Environment, err) {
+		// A JSON pull fails as the JSON error main writes, so a script
+		// reading stdout gets the server's code and message, not text.
+		if !cmd.outputJSON() && outputSchemaPullRequestError("Pull", cmd.Database, cmd.Environment, err) {
 			return ErrSilent
 		}
 		return fmt.Errorf("pull schema for database %s environment %s: %w", cmd.Database, cmd.Environment, err)

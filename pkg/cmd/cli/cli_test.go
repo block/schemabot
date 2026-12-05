@@ -231,7 +231,7 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 	}
 }
 
-// Only a command run with --json reports its failure as JSON.
+// Only a command run with --json or -o json reports its failure as JSON.
 func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args []string
@@ -243,6 +243,12 @@ func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
 		"cutover with --json":   {args: []string{"cutover", "apply-1", "-e", "staging", "--json"}, want: true},
 		"stop with --json":      {args: []string{"stop", "apply-1", "-e", "staging", "--json"}, want: true},
 		"cancel with --json":    {args: []string{"cancel", "apply-1", "-e", "staging", "--json"}, want: true},
+		"apply with -o json":    {args: []string{"apply", "-s", ".", "-e", "staging", "-o", "json"}, want: true},
+		"apply with -o log":     {args: []string{"apply", "-s", ".", "-e", "staging", "-o", "log"}, want: false},
+		"rollback with -o json": {args: []string{"rollback", "apply-1", "-e", "staging", "-o", "json"}, want: true},
+		"pull with -o json":     {args: []string{"pull", "-d", "shop", "-e", "staging", "-o", "json"}, want: true},
+		"pull with --json":      {args: []string{"pull", "-d", "shop", "-e", "staging", "--json"}, want: true},
+		"pull pretty":           {args: []string{"pull", "-d", "shop", "-e", "staging"}, want: false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var cli CLI

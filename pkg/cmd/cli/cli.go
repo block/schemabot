@@ -286,12 +286,19 @@ func errorLine(color, label string, err error) string {
 }
 
 // jsonOutputRequested reports whether the command that ran was asked for JSON
-// output with its --json flag.
+// output, with its --json flag or with -o json, so either spelling fails as
+// a JSON error.
 func jsonOutputRequested(ctx *kong.Context) bool {
 	for _, flag := range ctx.Flags() {
-		if flag.Name == "json" {
-			on, ok := ctx.FlagValue(flag).(bool)
-			return ok && on
+		switch flag.Name {
+		case "json":
+			if on, ok := ctx.FlagValue(flag).(bool); ok && on {
+				return true
+			}
+		case "output":
+			if fmt.Sprint(ctx.FlagValue(flag)) == "json" {
+				return true
+			}
 		}
 	}
 	return false
