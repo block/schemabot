@@ -297,3 +297,15 @@ func TestPlanRefusalLocatesAQualifiedName(t *testing.T) {
 		Statement: "CREATE TABLE public.a (id bigint PRIMARY KEY)",
 	}}, refusal.Problems)
 }
+
+// A schema dropped after the plan checked it is still a refusal of the file
+// that names the schema to create, never an error to retry.
+func TestPlannerRefusalNamesAMissingSchema(t *testing.T) {
+	cause := fmt.Errorf(`plan PostgreSQL table "ch1": plan desired schema: new table par that ch1 references cannot be created: %w: schema app does not exist`, preflight.ErrSchemaNotFound)
+	err := plannerRefusal("app", "ch1.sql", cause)
+	require.True(t, engine.IsPlanRefused(err))
+	refused := &engine.PlanRefusedError{}
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, []engine.PlanProblem{{File: "app/ch1.sql", Message: `the schema "app" that would hold this table does not exist on the target; create the schema first.`}}, refused.Problems)
+	assert.ErrorIs(t, err, preflight.ErrSchemaNotFound)
+}
