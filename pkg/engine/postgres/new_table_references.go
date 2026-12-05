@@ -146,6 +146,11 @@ type newTableCycleError struct {
 }
 
 func (e *newTableCycleError) Error() string {
+	return fmt.Sprintf("These new tables form a foreign key cycle: %s. SchemaBot creates each new table after the tables it references, so it can't create a cycle in one change. Leave one of the keys out, apply, then add that key in a later change.", e.steps())
+}
+
+// steps reads the cycle as each table referencing the next.
+func (e *newTableCycleError) steps() string {
 	steps := make([]string, len(e.tables))
 	for i, table := range e.tables {
 		steps[i] = "`" + table + "` references `" + e.tables[(i+1)%len(e.tables)] + "`"
@@ -157,10 +162,25 @@ func (e *newTableCycleError) Error() string {
 	if len(steps) == 2 {
 		sep = " "
 	}
-	return fmt.Sprintf("These new tables form a foreign key cycle: %s. SchemaBot creates each new table after the tables it references, so it can't create a cycle in one change. Leave one of the keys out, apply, then add that key in a later change.", strings.Join(steps, sep))
+	return strings.Join(steps, sep)
 }
 
 func (e *newTableCycleError) refusedTables() []string { return e.tables }
+
+// newTableCycleReferrerError refuses a table whose foreign key reaches a
+// cycle among the new tables without being part of it. Its change can't be
+// planned until the cycle is fixed, so it is blocked with the cycle rather
+// than left out of the plan, where it would read as a table to drop.
+type newTableCycleReferrerError struct {
+	table string
+	cycle *newTableCycleError
+}
+
+func (e *newTableCycleReferrerError) Error() string {
+	return fmt.Sprintf("`%s` references new tables that form a foreign key cycle: %s. SchemaBot can't plan `%s` until the cycle is gone. Leave one of the cycle's keys out, apply, then add that key in a later change.", e.table, e.cycle.steps(), e.table)
+}
+
+func (e *newTableCycleReferrerError) refusedTables() []string { return []string{e.table} }
 
 // newTableCycle refuses a cycle, read from its first table by name, so the
 // refusal reads the same whichever table's file found it.

@@ -630,6 +630,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						cyclesSeen[refusal.key()] = true
 						cycleRefusals = append(cycleRefusals, refusal)
 					}
+					if !slices.Contains(refusal.tables, desired.Table()) {
+						slog.Info("PostgreSQL plan blocks a table whose foreign key reaches a cycle among the new tables; planning the other files to list every refusal",
+							"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "cycle", cycle.Tables)
+						cycleRefusals = append(cycleRefusals, &newTableCycleReferrerError{table: desired.Table(), cycle: refusal})
+					}
 					continue
 				}
 				if refusal := newTables.rowSecurityReferenceRefusal(desired, err); refusal != nil {

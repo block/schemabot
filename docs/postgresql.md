@@ -1258,7 +1258,8 @@ the new table is created first. Two exceptions:
 
 - New tables whose keys form a cycle, such as `teams` and `users` that each
   reference the other, have no order to be created in. The plan lists each
-  table of the cycle under Cannot apply and names the whole cycle. Leave one of the keys out, apply, then
+  table of the cycle under Cannot apply and names the whole cycle, along with
+  any table whose key reaches the cycle. Leave one of the keys out, apply, then
   add that key in a later change.
 - A new table with row-level security is created in a change of its own, so a
   table with a key to it is listed under Cannot apply, naming the table to

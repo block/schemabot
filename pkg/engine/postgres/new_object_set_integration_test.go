@@ -236,6 +236,38 @@ CREATE INDEX shared_idx ON refunds (order_status);`,
 		"the type's create stays in the plan, apart from the refused set")
 }
 
+// The existing customers table adds a column of the new order_status type,
+// which joins it to the orders and refunds set that pg-sprite refuses for its
+// duplicate index name. customers' change runs only inside that set, so it is
+// blocked with it, saying why, rather than left out of the plan.
+func TestEnginePlanBlocksAnExistingTableWithItsRefusedSet(t *testing.T) {
+	files := map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_order_status order_status
+);`,
+		"orders.sql": ordersTableFile + `
+CREATE INDEX shared_idx ON orders (status);`,
+		"refunds.sql": `CREATE TABLE refunds (
+    id bigint PRIMARY KEY,
+    order_status order_status NOT NULL
+);
+CREATE INDEX shared_idx ON refunds (order_status);`,
+	}
+	_, _, _, plan, err := planSetAgainst(t, "plan_new_object_set_dup_alter_test",
+		`CREATE TABLE public.customers (id bigint PRIMARY KEY)`, files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 3, "the existing table is blocked with the set: %v", blocked)
+	for _, table := range []string{"customers", "orders", "refunds"} {
+		assert.True(t, strings.HasPrefix(blocked[table], "public/"+table+".sql: `orders` and `refunds` can't be created in one change"), blocked[table])
+		assert.True(t, strings.HasSuffix(blocked[table], "`customers` adds columns only that change can create, so it waits too."), blocked[table])
+	}
+	assert.Equal(t, []string{"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')"}, plannedStatements(plan),
+		"only the type's create stays in the plan")
+}
+
 // order_status appears on the target after a set named after orders was
 // planned. The apply refuses before running anything and names the type that
 // was taken, not the table the set is stored under.

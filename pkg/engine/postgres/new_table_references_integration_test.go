@@ -102,6 +102,38 @@ func TestEnginePlanBlocksNewTablesInAForeignKeyCycle(t *testing.T) {
 	assert.Equal(t, []string{"CREATE TABLE public.tags (id bigint PRIMARY KEY)"}, plannedStatements(plan))
 }
 
+// An existing accounts table gains a foreign key to new teams, and teams and
+// users reference each other. accounts is not part of the cycle, but its
+// change can't plan until the cycle is gone, so it is blocked under Cannot
+// apply beside the cycle's tables and is never proposed for a drop.
+func TestEnginePlanBlocksAnExistingTableThatReferencesANewCycle(t *testing.T) {
+	files := map[string]string{
+		"accounts.sql": `CREATE TABLE accounts (
+    id bigint PRIMARY KEY,
+    team_id bigint REFERENCES teams (id)
+);`,
+		"teams.sql": `CREATE TABLE teams (
+    id bigint PRIMARY KEY,
+    owner_id bigint REFERENCES users (id)
+);`,
+		"users.sql": `CREATE TABLE users (
+    id bigint PRIMARY KEY,
+    team_id bigint REFERENCES teams (id)
+);`,
+	}
+	_, _, _, plan, err := planSetAgainst(t, "existing_table_refs_fk_cycle_test",
+		`CREATE TABLE public.accounts (id bigint PRIMARY KEY)`, files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 3, "accounts is blocked with the cycle's tables: %v", blocked)
+	assert.Equal(t, "public/accounts.sql: `accounts` references new tables that form a foreign key cycle: `teams` references `users` and `users` references `teams`. "+
+		"SchemaBot can't plan `accounts` until the cycle is gone. Leave one of the cycle's keys out, apply, then add that key in a later change.", blocked["accounts"])
+	assert.True(t, strings.HasPrefix(blocked["teams"], "public/teams.sql: These new tables form a foreign key cycle"), blocked["teams"])
+	for _, statement := range plannedStatements(plan) {
+		assert.NotContains(t, statement, "DROP TABLE", "a blocked table is never dropped")
+	}
+}
+
 // An existing table gains a foreign key to a table the same change creates,
 // as a Rails add_reference does. The new table is created first, so the
 // change that adds the key finds it, and both apply in one plan.

@@ -219,8 +219,16 @@ func newObjectSetChange(namespace string, parser ddl.StatementParser, enumChange
 		}
 	}
 	order, refusal, err := newObjectSetRunOrder(namespace, parser, typeStatements, creates, alterStatements)
-	if err != nil || refusal != nil {
-		return engine.TableChange{}, refusal, err
+	if err != nil {
+		return engine.TableChange{}, nil, err
+	}
+	if refusal != nil {
+		// An existing table's change runs only inside the set, so it is
+		// held back with the set and blocked beside the new tables.
+		for _, member := range alters {
+			refusal.alters = append(refusal.alters, member.table)
+		}
+		return engine.TableChange{}, refusal, nil
 	}
 	slices.SortStableFunc(creates, func(a, b newObjectSetMember) int {
 		return slices.Index(order, a.table) - slices.Index(order, b.table)
@@ -352,27 +360,37 @@ func newObjectSetRunOrder(namespace string, parser ddl.StatementParser, typeStat
 // together.
 type newObjectSetRefusal struct {
 	tables []string
+	// alters are the existing tables whose changes run only in the set,
+	// so they are blocked with it.
+	alters []string
 	// withTypes is true when the set creates enum types with its tables.
 	withTypes bool
 	err       error
 }
 
 func (e *newObjectSetRefusal) Error() string {
-	names := make([]string, len(e.tables))
-	for i, name := range e.tables {
-		names[i] = "`" + name + "`"
+	message := e.createMessage()
+	switch len(e.alters) {
+	case 0:
+		return message
+	case 1:
+		return fmt.Sprintf("%s %s adds columns only that change can create, so it waits too.", message, backtickList(e.alters))
+	default:
+		return fmt.Sprintf("%s %s add columns only that change can create, so they wait too.", message, backtickList(e.alters))
 	}
-	list := strings.Join(names, ", ")
-	if len(names) > 1 {
-		list = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
-	}
+}
+
+// createMessage names the new tables pg-sprite would not create together,
+// and the step that fixes them.
+func (e *newObjectSetRefusal) createMessage() string {
+	list := backtickList(e.tables)
 	if errors.Is(e.err, executor.ErrDuplicateCreateName) {
 		return fmt.Sprintf("%s can't be created in one change: %v. Rename the object in one of the files.", list, e.err)
 	}
 	if e.withTypes {
 		return fmt.Sprintf("%s can't be created in one change with the enum types they use: %v. Apply the types first, then these tables.", list, e.err)
 	}
-	if len(names) == 1 {
+	if len(e.tables) == 1 {
 		return fmt.Sprintf("%s can't be created in one change with the new tables it shares foreign keys with: %v. Apply the tables it references first, then this table.", list, e.err)
 	}
 	return fmt.Sprintf("%s can't be created in one change with the new tables they share foreign keys with: %v. Apply the tables they reference first, then these tables.", list, e.err)
@@ -380,7 +398,7 @@ func (e *newObjectSetRefusal) Error() string {
 
 func (e *newObjectSetRefusal) Unwrap() error { return e.err }
 
-func (e *newObjectSetRefusal) refusedTables() []string { return e.tables }
+func (e *newObjectSetRefusal) refusedTables() []string { return slices.Concat(e.tables, e.alters) }
 
 // blockedTypeCreates returns the types a member uses whose create the plan
 // does not run as is: blocked, or not planned as a create at all.
