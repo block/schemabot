@@ -1,6 +1,8 @@
 package commands
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -91,4 +93,82 @@ func TestAWSSetupRoundTrips(t *testing.T) {
 	read, err := readAWSSetup(dir)
 	require.NoError(t, err)
 	assert.Equal(t, setup, *read)
+}
+
+// Once exported, a setup is run from the user's folder, and the commands that
+// would change it refuse rather than undo the user's changes.
+func TestAWSExportedSetupRefusesChanges(t *testing.T) {
+	setup := awsSetup{Settings: awsdeploy.Settings{Name: "schemabot"}, ExportedTo: "/home/alex/schemabot-terraform"}
+	for _, command := range []string{"create", "destroy", "export"} {
+		err := setup.refuseExported(command)
+		require.ErrorContains(t, err, "schemabot was exported to /home/alex/schemabot-terraform and is managed there now")
+		assert.ErrorContains(t, err, "aws "+command)
+	}
+	require.NoError(t, awsSetup{Settings: awsdeploy.Settings{Name: "schemabot"}}.refuseExported("create"))
+}
+
+// export reads the setup create recorded, copies it, and records where it
+// went, so later commands know the setup is the user's now.
+func TestAWSExportRecordsTheFolder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir, err := awsSetupDir("schemabot")
+	require.NoError(t, err)
+	setup := awsSetup{Settings: awsdeploy.Settings{
+		Name: "schemabot", Region: "us-west-2", Engine: "postgres", Bucket: "schemabot-tfstate-123456789012-us-west-2",
+		ModuleSource: "github.com/block/schemabot//terraform/aws?ref=v1.2.3", Image: "ghcr.io/block/schemabot:v1.2.3",
+		DeletionProtection: true,
+	}, Profile: "aws"}
+	require.NoError(t, awsdeploy.WriteRoot(dir, setup.Settings))
+	require.NoError(t, writeAWSSetup(dir, setup))
+	target := filepath.Join(t.TempDir(), "mine")
+
+	require.NoError(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "schemabot"}, Dir: target}).Run())
+
+	assert.FileExists(t, filepath.Join(target, "main.tf"))
+	read, err := readAWSSetup(dir)
+	require.NoError(t, err)
+	assert.Equal(t, target, read.ExportedTo)
+	assert.ErrorContains(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "schemabot"}, Dir: filepath.Join(t.TempDir(), "again")}).Run(), "managed there now")
+}
+
+// While one command works on a setup, create, destroy and export refuse to
+// start on it, so none can undo what another is doing: a destroy waiting at
+// its prompt cannot delete a setup export has just handed over.
+func TestAWSSetupCommandsWaitForEachOther(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir, err := awsSetupDir("trial")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, writeAWSSetup(dir, awsSetup{Settings: awsdeploy.Settings{Name: "trial", Region: "us-west-2", Engine: "postgres"}}))
+
+	unlock, err := lockAWSSetup(dir, "trial")
+	require.NoError(t, err)
+
+	_, _, _, err = loadLockedAWSSetup("trial")
+	require.ErrorContains(t, err, "another `schemabot aws` command is working on trial; wait for it to finish")
+	require.ErrorContains(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "trial"}}).Run(), "wait for it to finish")
+	require.ErrorContains(t, (&AWSDestroyCmd{awsSetupFlags: awsSetupFlags{Name: "trial"}}).Run(t.Context()), "wait for it to finish")
+
+	unlock()
+	_, setup, release, err := loadLockedAWSSetup("trial")
+	require.NoError(t, err)
+	defer release()
+	assert.Equal(t, "trial", setup.Name)
+}
+
+// Locking a setup that does not exist says so, and leaves no folder behind.
+func TestAWSSetupLockOfAMissingSetup(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	_, _, _, err := loadLockedAWSSetup("nope")
+	require.ErrorContains(t, err, "no setup named nope on this machine")
+	dir, err := awsSetupDir("nope")
+	require.NoError(t, err)
+	assert.NoDirExists(t, dir)
+}
+
+// A suggested command names the setup when it is not the default one, so
+// following it acts on the same setup.
+func TestAWSSetupNameFlag(t *testing.T) {
+	assert.Empty(t, awsSetupFlags{Name: defaultAWSSetupName}.nameFlag())
+	assert.Equal(t, " --name team", awsSetupFlags{Name: "team"}.nameFlag())
 }
