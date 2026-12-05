@@ -12,7 +12,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sqs v1.52.0
 	github.com/aws/aws-sdk-go-v2/service/sts v1.53.2
 	github.com/block/mysql v0.0.0-20261122231317-2d9dfd496f60
-	github.com/block/pg-sprite v0.5.10-0.20261205062238-410cf43ba651
+	github.com/block/pg-sprite v0.5.10-0.20261205100818-5181a1b5fc17
 	github.com/block/spirit v0.20.1-0.20261204153222-1fbcdeb00b3d
 	github.com/bradleyfalzon/ghinstallation/v2 v2.18.0
 	github.com/charmbracelet/bubbles v1.0.0
