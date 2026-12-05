@@ -402,6 +402,22 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		schemaChange := engine.SchemaChange{Namespace: namespace}
 		invalidIndexes := &namespaceInvalidIndexes{pool: pool, namespace: namespace}
 		files := sortedKeys(ns.Files)
+		// A schema the target does not have yet is supplied before anything
+		// can be planned in it, and every file in it is blocked for that one
+		// reason, whatever else the file declares: a foreign key to another
+		// new table, or an enum type the same plan creates, would otherwise
+		// fail on the schema in its own words.
+		plannable := files
+		absent, err := schemaAbsent(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: %w", namespace, err)
+		}
+		if absent {
+			slog.Info("PostgreSQL plan blocks every schema file of a namespace whose schema does not exist on the target",
+				"database", req.Database, "namespace", namespace, "files", len(files))
+			schemaChange.TableChanges = absentSchemaChanges(parsed, ns.Files, files)
+			plannable = nil
+		}
 		desiredTables := make(map[string]bool, len(files))
 		// declaredReferrers names, per table, the declared tables whose
 		// schema file has a foreign key referencing it. Such a table stays
@@ -477,7 +493,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				declaredTableFiles[parsed[filename].Table()] = filename
 			}
 		}
-		for _, filename := range files {
+		for _, filename := range plannable {
 			enumType, ok := parsed[filename].EnumType()
 			if !ok {
 				continue
@@ -504,7 +520,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			enumChanges = append(enumChanges, changes...)
 		}
-		for _, filename := range files {
+		for _, filename := range plannable {
 			file := parsed[filename]
 			// An enum type is not a table, and the pass above planned it: it
 			// stays out of desiredTables, so it never counts against the

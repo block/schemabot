@@ -131,6 +131,17 @@ func plannerRefusal(namespace, filename string, err error) error {
 		problems := []engine.PlanProblem{unsupportedChangeProblem(namespace+"/"+filename, unsupported)}
 		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
 	}
+	if errors.Is(err, preflight.ErrSchemaNotFound) {
+		// The planner checks the schema before it plans a new table, and
+		// before it orders the new tables a file's foreign keys reach. A
+		// schema the target lacks is supplied before anything is planned in
+		// it, and it does not change how a file in another schema plans, so
+		// it is listed as a problem of the file and the other files plan.
+		slog.Info("PostgreSQL plan refused: the schema a schema file's table would go in does not exist on the target",
+			"namespace", namespace, "file", filename, "error", wrapped)
+		problems := []engine.PlanProblem{{File: namespace + "/" + filename, Message: missingSchemaMessage(namespace)}}
+		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
+	}
 	if message, ok := rowSecurityFileMessage(err); ok {
 		// A file's row security that cannot be planned as written is fixed
 		// in that file, and it does not change how another file plans, so it
@@ -166,6 +177,12 @@ func plannerRefusal(namespace, filename string, err error) error {
 		return &engine.PlanRefusedError{Err: refusal}
 	}
 	return wrapped
+}
+
+// missingSchemaMessage is the text of a refusal of a file whose table would
+// go in a schema the target does not have.
+func missingSchemaMessage(namespace string) string {
+	return fmt.Sprintf("the schema %s that would hold this table does not exist on the target; create the schema first.", quoteName(namespace))
 }
 
 // rowSecurityFileMessage is the text of a refusal of a file's row security
