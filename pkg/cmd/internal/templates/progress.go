@@ -1808,10 +1808,10 @@ func progressRetryReason(data ProgressData) string {
 	if !state.IsState(data.State, state.Apply.FailedRetryable) {
 		return ""
 	}
-	names := make([]string, len(data.Tables))
+	var names []string
 	retrying := 0
-	for i, table := range data.Tables {
-		names[i] = table.TableName
+	for _, table := range data.Tables {
+		names = append(names, presentation.TableReasonNames(table.Namespace, table.TableName)...)
 		if state.IsState(table.Status, state.Task.FailedRetryable) {
 			retrying++
 		}

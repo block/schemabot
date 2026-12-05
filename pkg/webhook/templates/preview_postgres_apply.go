@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -74,6 +75,8 @@ func PreviewCommentSummaryPostgresMultiStatementFailed() string {
 	data := samplePostgresApplyData(state.Apply.Failed, tables)
 	data.StartedAt = sampleTime().Add(-3 * time.Minute).UTC().Format(time.RFC3339)
 	data.CompletedAt = sampleTime().UTC().Format(time.RFC3339)
-	data.ErrorMessage = "table users failed: schema change failed: canceling statement due to lock timeout"
+	data.ErrorMessage = presentation.TableFailedReason(
+		presentation.QualifiedTableName(tables[1].Namespace, tables[1].TableName),
+		"schema change failed: canceling statement due to lock timeout")
 	return RenderApplySummaryComment(data)
 }

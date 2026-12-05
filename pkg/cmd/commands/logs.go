@@ -31,7 +31,7 @@ type LogsCmd struct {
 	ApplyIDArg  string `arg:"" optional:"" help:"Apply ID (positional)" name:"apply_id"`
 	Database    string `short:"d" help:"Database name (required unless apply_id provided)"`
 	Environment string `short:"e" help:"Target environment (required unless apply_id provided)"`
-	ApplyID     string `short:"a" help:"Apply ID (e.g., apply_abc123)" name:"apply-id"`
+	ApplyID     string `short:"a" help:"Apply ID (e.g., apply-a1b2c3d4e5f6)" name:"apply-id"`
 	Limit       int    `short:"n" help:"Show the newest N log entries" default:"50"`
 	Follow      bool   `short:"f" help:"Print the newest N entries, then poll for new ones until interrupted"`
 	Deployment  string `help:"Read logs from the selected data-plane deployment"`
@@ -69,16 +69,43 @@ func (cmd *LogsCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	scope := client.LogScope{Target: cmd.Target, Shard: cmd.Shard}
+	var runErr error
 	switch {
 	case cmd.Follow && cmd.Deployment != "":
-		return followDeploymentLogs(ctx, ep, cmd.ApplyID, cmd.Deployment, scope, cmd.Limit)
+		runErr = followDeploymentLogs(ctx, ep, cmd.ApplyID, cmd.Deployment, scope, cmd.Limit)
 	case cmd.Follow:
-		return followLogs(ctx, ep, cmd.Database, cmd.Environment, cmd.ApplyID, scope, cmd.Limit)
+		runErr = followLogs(ctx, ep, cmd.Database, cmd.Environment, cmd.ApplyID, scope, cmd.Limit)
 	case cmd.Deployment != "":
-		return showDeploymentLogs(ctx, ep, cmd.ApplyID, cmd.Deployment, scope, cmd.Limit, cmd.JSON)
+		runErr = showDeploymentLogs(ctx, ep, cmd.ApplyID, cmd.Deployment, scope, cmd.Limit, cmd.JSON)
 	default:
-		return showLogs(ctx, ep, cmd.Database, cmd.Environment, cmd.ApplyID, scope, cmd.Limit, cmd.JSON)
+		runErr = showLogs(ctx, ep, cmd.Database, cmd.Environment, cmd.ApplyID, scope, cmd.Limit, cmd.JSON)
 	}
+	if cmd.ApplyIDArg != "" && cmd.ApplyIDArg == cmd.ApplyID && serverHasNoSuchApply(runErr) && !looksLikeApplyID(cmd.ApplyIDArg) {
+		return databaseNameForApplyID(cmd.ApplyIDArg, cmd.Environment)
+	}
+	return runErr
+}
+
+// looksLikeApplyID reports whether arg is shaped like an apply ID: the
+// "apply-" prefix new applies are minted with, or the "apply_" prefix of
+// earlier ones. It is a guess about the operator's intent used only to word an
+// answer; the server alone decides whether an apply exists.
+func looksLikeApplyID(arg string) bool {
+	lower := strings.ToLower(arg)
+	return strings.HasPrefix(lower, "apply-") || strings.HasPrefix(lower, "apply_")
+}
+
+// databaseNameForApplyID is the answer for a positional argument that is not
+// shaped like an apply ID and matched no apply: it was most likely a database
+// name, so the answer names the flags that read that database's logs. The
+// environment the operator passed is carried over, and left out when none was.
+func databaseNameForApplyID(arg, environment string) error {
+	name := ui.TerminalSafeInline(arg)
+	hint := "-d " + name
+	if environment != "" {
+		hint += " -e " + ui.TerminalSafeInline(environment)
+	}
+	return &NotFoundError{Message: fmt.Sprintf("%s isn't an apply id; for a database's logs, use %s", name, hint)}
 }
 
 func showDeploymentLogs(ctx context.Context, endpoint, applyID, deployment string, scope client.LogScope, limit int, outputJSON bool) error {

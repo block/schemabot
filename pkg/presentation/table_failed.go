@@ -3,7 +3,47 @@ package presentation
 import (
 	"fmt"
 	"strings"
+
+	"github.com/block/schemabot/pkg/storage"
 )
+
+// QualifiedTableName is a table's name prefixed with its namespace, the form
+// an operator reads to tell apart same-named tables in different PostgreSQL
+// schemas. A table with no namespace is named by itself.
+func QualifiedTableName(namespace, table string) string {
+	if namespace == "" || table == "" {
+		return table
+	}
+	return namespace + "." + table
+}
+
+// TableReasonNames lists the names a failure reason can call a table: its bare
+// name and, when it has a namespace, its qualified name. TableTaskError and
+// RetryReason match a reason's prefix against these.
+func TableReasonNames(namespace, table string) []string {
+	if namespace == "" {
+		return []string{table}
+	}
+	return []string{table, QualifiedTableName(namespace, table)}
+}
+
+// TaskReasonName is the name a failure reason uses for a task's table. A
+// PostgreSQL table is named with its schema, because one apply can change
+// same-named tables in several schemas and the bare name would not say which
+// one failed. A MySQL or Vitess table keeps its bare name: its namespace is
+// the target's own database or keyspace, which the operator already knows.
+func TaskReasonName(task *storage.Task) string {
+	if task.DatabaseType == storage.DatabaseTypePostgres {
+		return QualifiedTableName(task.Namespace, task.TableName)
+	}
+	return task.TableName
+}
+
+// TaskFailedReason is TableFailedReason for a failed task, naming its table by
+// TaskReasonName.
+func TaskFailedReason(task *storage.Task) string {
+	return TableFailedReason(TaskReasonName(task), task.ErrorMessage)
+}
 
 // TableFailedReason is an apply's failure reason when one of its tables
 // failed: the table's own error prefixed with the table's name. The data

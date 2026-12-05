@@ -1355,9 +1355,9 @@ func withDuration(kvs []string, d time.Duration, known bool) []string {
 func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProgressResponse) (text, key string) {
 	waiting := state.IsState(result.State, state.Apply.FailedRetryable)
 	retrying := 0
-	names := make([]string, len(tables))
-	for i, tbl := range tables {
-		names[i] = tbl.TableName
+	var names []string
+	for _, tbl := range tables {
+		names = append(names, presentation.TableReasonNames(tbl.Keyspace, tbl.TableName)...)
 		if state.IsState(tbl.Status, state.Task.FailedRetryable) {
 			retrying++
 		}

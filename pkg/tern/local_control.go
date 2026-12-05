@@ -2674,7 +2674,7 @@ func firstFailedTaskError(tasks []*storage.Task) string {
 	for _, failedState := range []string{state.Task.Failed, state.Task.FailedRetryable} {
 		for _, task := range tasks {
 			if state.IsState(task.State, failedState) && task.ErrorMessage != "" {
-				return presentation.TableFailedReason(task.TableName, task.ErrorMessage)
+				return presentation.TaskFailedReason(task)
 			}
 		}
 	}

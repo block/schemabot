@@ -522,6 +522,19 @@ func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
 		assert.NotRegexp(t, `Table retrying[^\n]*reason=`, output, "no table is given the apply's reason")
 	})
 
+	t.Run("a reason naming the table by its schema", func(t *testing.T) {
+		inSchema := func(schema string, status string) *apitypes.TableProgressResponse {
+			return &apitypes.TableProgressResponse{TableName: "dup", Keyspace: schema, TaskID: "task-" + schema, Status: status}
+		}
+		output := runLogProgress(t,
+			waiting(presentation.TableFailedReason("bulk.dup", reason), inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.FailedRetryable)),
+			waiting(reason, inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.FailedRetryable)),
+			done(inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.Completed)))
+		assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
+		assert.Contains(t, output, `Retrying reason="`+reason+`"`)
+		assert.NotContains(t, output, "bulk.dup failed", "the qualified form reads the same as the bare error")
+	})
+
 	t.Run("several tables retrying", func(t *testing.T) {
 		output := runLogProgress(t,
 			waiting(presentation.TableFailedReason("orders", reason), retrying("orders"), retrying("users")),

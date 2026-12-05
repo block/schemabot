@@ -352,11 +352,11 @@ func (m WatchModel) retryingLine() string {
 	return warn.Render(m.wrapToWindow("Retrying: " + reason))
 }
 
-// tableNames lists the tables' names.
+// tableNames lists the names a failure reason can call the tables.
 func tableNames(tables []templates.TableProgress) []string {
-	names := make([]string, len(tables))
-	for i, table := range tables {
-		names[i] = table.TableName
+	var names []string
+	for _, table := range tables {
+		names = append(names, presentation.TableReasonNames(table.Namespace, table.TableName)...)
 	}
 	return names
 }
