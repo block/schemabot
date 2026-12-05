@@ -8,9 +8,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
 	"path/filepath"
 	"time"
+
+	"github.com/google/go-github/v86/github"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/githubmanifest"
@@ -272,6 +275,42 @@ func planConclusion(ctx context.Context, gh ghCLI, fullName string, number int, 
 		}
 	}
 	return worst, found, nil
+}
+
+// githubAPIURL is GitHub's API, through which the App's webhook is set.
+var githubAPIURL = github.NewClient(nil).BaseURL
+
+// githubWebURL is GitHub's web origin, where an App's settings page lives.
+const githubWebURL = "https://github.com"
+
+// pointGitHubApp makes the setup's App send its webhooks to webhookURL.
+func pointGitHubApp(ctx context.Context, out io.Writer, apiURL *url.URL, app *awsdeploy.GitHubApp, webhookURL string) error {
+	saved, err := githubmanifest.ReadSaved(filepath.Dir(app.PrivateKeyFile))
+	if err != nil {
+		return fmt.Errorf("read GitHub App %d, which the setup connected: %w", app.AppID, err)
+	}
+	changed, err := githubmanifest.PointWebhook(ctx, apiURL, saved, webhookURL)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		slog.Debug("GitHub App already sends its webhooks to the server", "app", saved.App.Slug, "webhook_url", webhookURL)
+		return nil
+	}
+	_, _ = fmt.Fprintf(out, "\nGitHub App %s now sends its webhooks to %s\n", saved.App.Slug, webhookURL)
+	return nil
+}
+
+// gitHubAppLabel names the setup's App and its settings page, or says why
+// its saved credentials cannot be read.
+func gitHubAppLabel(app *awsdeploy.GitHubApp) string {
+	dir := filepath.Dir(app.PrivateKeyFile)
+	saved, err := githubmanifest.ReadSaved(dir)
+	if err != nil {
+		slog.Warn("could not read the setup's GitHub App", "app_id", app.AppID, "dir", dir, "error", err)
+		return fmt.Sprintf("ID %d, whose credentials in %s cannot be read", app.AppID, dir)
+	}
+	return fmt.Sprintf("%s (%s)", saved.App.Slug, saved.App.SettingsURL(githubWebURL))
 }
 
 // githubReady reports whether create can connect GitHub from here: someone
