@@ -2,7 +2,7 @@
 # Render assets/aws-create-demo.gif, the aws create animation in docs/aws.md.
 #
 # It builds TestAWSCreateDemo (pkg/cmd/commands/aws_demo_test.go) into a
-# binary that draws the production plan, prompt and step list from
+# binary that draws the production wizard, plan and step list from
 # fictional data, then records it with vhs (https://github.com/charmbracelet/vhs).
 # Nothing reaches AWS.
 set -euo pipefail

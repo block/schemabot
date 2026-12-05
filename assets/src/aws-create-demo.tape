@@ -23,10 +23,15 @@ Sleep 600ms
 Type "schemabot aws create"
 Sleep 500ms
 Enter
-Wait+Screen /\[y\/N\]/
-Sleep 3s
-Type "y"
-Sleep 400ms
+Wait+Screen /enter continue/
+Sleep 1500ms
+Down
+Sleep 700ms
+Up
+Sleep 700ms
+Enter
+Wait+Screen /enter create/
+Sleep 3500ms
 Enter
 Wait+Screen@60s /SchemaBot is running/
 Sleep 4s

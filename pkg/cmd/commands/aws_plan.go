@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/muesli/termenv"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -31,25 +31,27 @@ type awsStyles struct {
 }
 
 func newAWSStyles(out io.Writer) awsStyles {
-	renderer := lipgloss.NewRenderer(out)
-	f, ok := out.(*os.File)
-	colors := ok && ui.SupportsColors(f)
-	if !colors {
-		renderer.SetColorProfile(termenv.Ascii)
-	}
-	fg := func(light, dark string) lipgloss.Style {
-		return renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: light, Dark: dark})
+	return awsStylesFrom(termui.ForOutput(out))
+}
+
+// awsStylesFrom draws with the CLI's shared palette, so the aws screens look
+// like the rest of the CLI. Without color every style is plain, and none of
+// them asks the terminal for its background.
+func awsStylesFrom(t termui.Styles) awsStyles {
+	border := t.Renderer.NewStyle()
+	if t.Color {
+		border = border.Foreground(lipgloss.AdaptiveColor{Light: "#D1D9E0", Dark: "#3D444D"})
 	}
 	return awsStyles{
-		renderer: renderer,
-		colors:   colors,
-		bold:     renderer.NewStyle().Bold(true),
-		faint:    fg("#59636E", "#9DA7B3"),
-		blue:     fg("#0969DA", "#79C0FF"),
-		green:    fg("#1A7F37", "#3FB950"),
-		amber:    fg("#9A6700", "#D29922"),
-		red:      fg("#CF222E", "#FF7B72"),
-		border:   fg("#D1D9E0", "#3D444D"),
+		renderer: t.Renderer,
+		colors:   t.Color,
+		bold:     t.Bold,
+		faint:    t.Muted,
+		blue:     t.Accent,
+		green:    t.Success,
+		amber:    t.Warning,
+		red:      t.Danger,
+		border:   border,
 	}
 }
 
@@ -88,7 +90,12 @@ func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 	_, _ = fmt.Fprintf(&b, "  %s %-9s %s  %s\n", check, "Region", s.bold.Render(p.Setup.Region),
 		s.faint.Render(p.Identity.RegionSource+" · --region changes it"))
 	b.WriteString("\n")
+	b.WriteString(renderAWSPlanBox(s, p))
+	return b.String()
+}
 
+// renderAWSPlanBox draws the box of what create makes and what it costs.
+func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
 	sign, verb := s.green.Render("+"), "Creates"
 	if p.Updating {
 		sign, verb = s.amber.Render("~"), "Updates "+p.Setup.Name
@@ -128,8 +135,7 @@ func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 	body = append(body, s.faint.Render(padRight("Image", 7))+" "+p.Image)
 	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.blue.Render(p.Undo))
 	body = append(body, "")
-	b.WriteString(drawBox(s, verb, body, awsPlanWidth))
-	return b.String()
+	return drawBox(s, verb, body, awsPlanWidth)
 }
 
 // monthly writes a monthly cost the way the plan shows it.

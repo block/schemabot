@@ -89,11 +89,6 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	if err != nil {
 		return err
 	}
-	identity, err := signInAWS(ctx, cmd.Region, os.Stdin, out)
-	if err != nil {
-		return err
-	}
-	cfg := identity.Config
 	dir, err := awsSetupDir(cmd.Name)
 	if err != nil {
 		return err
@@ -115,51 +110,52 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			return err
 		}
 	}
-	engine, err := cmd.engine(previous)
-	if err != nil {
-		return err
-	}
-	setup := awsSetup{Settings: awsdeploy.Settings{
-		Name: cmd.Name, Region: cfg.Region, Engine: engine,
-		Bucket: awsdeploy.StateBucketName(identity.Account, cfg.Region), DeletionProtection: true,
-	}, Profile: g.Profile}
-	if previous != nil {
-		// A connected App stays connected when create runs again.
-		setup.GitHub = previous.GitHub
-		setup.Demo = previous.Demo
-	}
-	if setup.Profile == "" {
-		setup.Profile = awsProfileName
-	}
-	checkout, imageNote, err := cmd.sources(ctx, g.Version, dir, &setup)
-	if err != nil {
-		return err
-	}
-	if err := setup.Validate(); err != nil {
-		return err
+	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+		return cmd.plan(ctx, g, dir, previous, identity, engine)
 	}
 
-	plan := awsCreatePlan{
-		Identity:       identity,
-		Setup:          setup,
-		Updating:       previous != nil,
-		Image:          imageNote,
-		ConnectsGitHub: cmd.connectsGitHub(setup),
-		Undo:           awsUndoCommand(cmd.awsSetupFlags),
-	}
-	if checkout != nil {
-		plan.BuildRepository = awsDevRepository()
-	}
-	_, _ = fmt.Fprint(out, renderAWSPlan(style, plan))
-	if !cmd.Yes {
-		ok, err := confirm(os.Stdin, out, awsConsentQuestion(style, plan))
+	var plan awsCreatePlan
+	var checkout *awsCheckout
+	if awsCanAsk(os.Stdin, out) && !cmd.Yes {
+		engine, engineSource, err := cmd.fixedEngine(previous)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			return fmt.Errorf("nothing was created")
+		plan, checkout, err = runAWSCreateWizard(ctx, awsWizardInput{
+			whoAmI:       func() (awsIdentity, error) { return awsWhoAmI(ctx, cmd.Region) },
+			prepare:      prepare,
+			engine:       engine,
+			engineSource: engineSource,
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		identity, err := signInAWS(ctx, cmd.Region, os.Stdin, out)
+		if err != nil {
+			return err
+		}
+		engine, err := cmd.engine(previous)
+		if err != nil {
+			return err
+		}
+		plan, checkout, err = prepare(identity, engine)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprint(out, renderAWSPlan(style, plan))
+		if !cmd.Yes {
+			ok, err := confirm(os.Stdin, out, awsConsentQuestion(style, plan))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("nothing was created")
+			}
 		}
 	}
+	setup := plan.Setup
+	cfg := plan.Identity.Config
 
 	logPath := filepath.Join(dir, "create.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -379,6 +375,58 @@ func imageTag(image string) string {
 		return image[i+1:]
 	}
 	return image
+}
+
+// plan works out what create will do in the account it signed in to, with
+// the database chosen: the setup's settings, where the server's image comes
+// from, and what the plan box shows.
+func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+	cfg := identity.Config
+	setup := awsSetup{Settings: awsdeploy.Settings{
+		Name: cmd.Name, Region: cfg.Region, Engine: engine,
+		Bucket: awsdeploy.StateBucketName(identity.Account, cfg.Region), DeletionProtection: true,
+	}, Profile: g.Profile}
+	if previous != nil {
+		// A connected App stays connected when create runs again.
+		setup.GitHub = previous.GitHub
+		setup.Demo = previous.Demo
+	}
+	if setup.Profile == "" {
+		setup.Profile = awsProfileName
+	}
+	checkout, imageNote, err := cmd.sources(ctx, g.Version, dir, &setup)
+	if err != nil {
+		return awsCreatePlan{}, nil, err
+	}
+	if err := setup.Validate(); err != nil {
+		return awsCreatePlan{}, nil, err
+	}
+	plan := awsCreatePlan{
+		Identity:       identity,
+		Setup:          setup,
+		Updating:       previous != nil,
+		Image:          imageNote,
+		ConnectsGitHub: cmd.connectsGitHub(setup),
+		Undo:           awsUndoCommand(cmd.awsSetupFlags),
+	}
+	if checkout != nil {
+		plan.BuildRepository = awsDevRepository()
+	}
+	return plan, checkout, nil
+}
+
+// fixedEngine is the database when nobody needs to be asked: the one the
+// setup already has, or --type, with where it came from for the wizard to
+// say. Both are empty when the operator picks.
+func (cmd *AWSCreateCmd) fixedEngine(previous *awsSetup) (engine, source string, err error) {
+	if previous != nil {
+		engine, err := cmd.engine(previous)
+		return engine, "this setup's database", err
+	}
+	if cmd.Type != "" {
+		return cmd.Type, "from --type", nil
+	}
+	return "", "", nil
 }
 
 // rerunCommand is the create command that picks this setup up again, with
