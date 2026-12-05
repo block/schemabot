@@ -44,12 +44,32 @@ BACKGROUND_REPLY = background_reply()
 # those sequences before the screen sees them.
 KITTY_KEYBOARD = re.compile(r'\x1b\[[<>=?][0-9;]*u')
 
+# The tail of a read that could be the start of one of those sequences.
+KITTY_KEYBOARD_START = re.compile(r'\x1b(\[([<>=?][0-9;]*)?)?$')
+
+class KeyboardEscapeFilter:
+    """Drops kitty keyboard escapes from the CLI's output. A read can end
+    part-way through an escape, so the filter holds back a tail that could
+    be one until the next read completes it."""
+
+    def __init__(self):
+        self.pending = ''
+
+    def feed(self, chunk):
+        text = self.pending + chunk
+        start = KITTY_KEYBOARD_START.search(text)
+        self.pending = text[start.start():] if start else ''
+        if start:
+            text = text[:start.start()]
+        return KITTY_KEYBOARD.sub('', text)
+
 def record_apply(command, work, env):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 88, 0, 0))
     screen = pyte.Screen(88, 24)
     stream = pyte.Stream(screen)
     decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    keyboard_escapes = KeyboardEscapeFilter()
     process = subprocess.Popen(command, cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     frames, pending = [], []
@@ -71,7 +91,7 @@ def record_apply(command, work, env):
                 chunk = decoder.decode(data)
                 if '\x1b]11;' in chunk:
                     os.write(master, BACKGROUND_REPLY)
-                stream.feed(KITTY_KEYBOARD.sub('', chunk))
+                stream.feed(keyboard_escapes.feed(chunk))
                 rows = []
                 for row in range(screen.lines):
                     spans = []
@@ -150,6 +170,7 @@ pending = []
 frames = []
 text = ''
 decoder = codecs.getincrementaldecoder('utf-8')('replace')
+keyboard_escapes = KeyboardEscapeFilter()
 seen = 0
 start = time.monotonic()
 try:
@@ -171,7 +192,7 @@ try:
             text += chunk
             if '\x1b]11;' in chunk:
                 os.write(master, BACKGROUND_REPLY)
-            stream.feed(KITTY_KEYBOARD.sub('', chunk))
+            stream.feed(keyboard_escapes.feed(chunk))
             visible = '\n'.join(screen.display)
             rows = []
             for row in range(screen.lines):
