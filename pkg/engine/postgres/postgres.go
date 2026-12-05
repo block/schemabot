@@ -435,6 +435,12 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// types this plan creates, so a table whose plan fails because it
 		// uses one is refused with the step that fixes it.
 		var newEnumTypes []pgstatement.DesiredEnumType
+		// alteredEnumTypes lists the types this plan adds labels to. Their
+		// label additions lead the namespace and each commits on its own
+		// before any table change runs, so a table whose plan against the
+		// live types fails plans again against the types as those additions
+		// leave them, and can name a new label in the same plan.
+		var alteredEnumTypes []pgstatement.DesiredEnumType
 		// typeRefusals are the tables that use an enum type this plan
 		// creates and cannot be created with it in one transaction. Each is
 		// fixed by applying the type first, so the plan lists them all.
@@ -493,6 +499,8 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					return nil, err
 				}
 				newEnumTypes = append(newEnumTypes, enumType)
+			} else if len(changes) > 0 {
+				alteredEnumTypes = append(alteredEnumTypes, enumType)
 			}
 			enumChanges = append(enumChanges, changes...)
 		}
@@ -548,8 +556,15 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				// operation of its own.
 				tableReport, matched, err := planRowSecurityTableDefinition(ctx, pool, namespace, rowSecurity)
 				if err != nil {
-					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes); refusal != nil {
+					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
 						typeRefusals = append(typeRefusals, refusal)
+						continue
+					}
+					if refusal := refuseRowSecurityLabelUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
+						if !problems.add(file.Table(), refusal) {
+							return nil, refusal
+						}
+						desiredTables[file.Table()] = true
 						continue
 					}
 					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
@@ -570,8 +585,15 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						continue
 					}
 					if err != nil {
-						if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes); refusal != nil {
+						if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
 							typeRefusals = append(typeRefusals, refusal)
+							continue
+						}
+						if refusal := refuseRowSecurityLabelUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
+							if !problems.add(file.Table(), refusal) {
+								return nil, refusal
+							}
+							desiredTables[file.Table()] = true
 							continue
 						}
 						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
@@ -621,7 +643,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
 				definition = desired
-				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil, newTables.tables)
+				report, table, err = planWithAddedLabels(ctx, pool, req.Database, namespace, filename, desired, reach, alteredEnumTypes, newTables.tables)
+				if refusal, ok := errors.AsType[*addedLabelUseError](err); ok {
+					if !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
+				}
 				if cycle, ok := errors.AsType[*pgstatement.ForeignKeyCycleError](err); ok {
 					refusal := newTableCycle(cycle)
 					slog.Info("PostgreSQL plan refuses new tables whose foreign keys form a cycle; planning the other files to list every refusal",
@@ -650,7 +679,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					continue
 				}
 				if err != nil {
-					planned, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, newTables.tables)
+					planned, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, alteredEnumTypes, newTables.tables)
 					if usedErr != nil {
 						return nil, usedErr
 					}

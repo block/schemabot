@@ -15,7 +15,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sqs v1.53.3
 	github.com/aws/aws-sdk-go-v2/service/sts v1.54.0
 	github.com/block/mysql v0.0.0-20261122231317-2d9dfd496f60
-	github.com/block/pg-sprite v0.5.10-0.20261204183202-612f1f19c89a
+	github.com/block/pg-sprite v0.5.10-0.20261205100818-5181a1b5fc17
 	github.com/block/spirit v0.20.1-0.20261204153222-1fbcdeb00b3d
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0
 	github.com/charmbracelet/colorprofile v0.4.3
@@ -72,6 +72,8 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 	vitess.io/vitess v0.24.1
 )
+
+require github.com/muesli/termenv v0.16.0
 
 require (
 	dario.cat/mergo v1.0.2 // indirect
