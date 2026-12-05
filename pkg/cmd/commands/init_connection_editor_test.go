@@ -231,8 +231,6 @@ func TestInitConnectionFailureKeepsAQuotedName(t *testing.T) {
 	}
 }
 
-// A connection string pasted into the terminal arrives as one paste rather
-// than as key presses, and lands in the connection field whole.
 // A paste on the connection source menu is dropped, as a typed key is: the
 // menu's hidden input still holds the saved connection, so the pasted text
 // must not reach it, be saved with it on shift+tab, or show up on screen.
@@ -251,6 +249,8 @@ func TestInitConnectionMenuDropsAPaste(t *testing.T) {
 	assert.NotContains(t, m.fields[3].value, "menu-secret")
 }
 
+// A connection string pasted into the terminal arrives as one paste rather
+// than as key presses, and lands in the connection field whole.
 func TestInitConnectionAcceptsAPastedConnectionString(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
 	m := newInitWizard(&InitCmd{Type: "mysql", Database: "shop"}, "default", io.Discard)
