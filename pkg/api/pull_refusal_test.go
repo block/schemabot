@@ -254,6 +254,16 @@ func TestPullSchemaHandlerAnswersAMissingNamespaceAsNotFound(t *testing.T) {
 			missing:   &engine.MissingNamespaceError{Namespace: "nope"},
 			wantError: "Namespace `nope` doesn't exist in `orders`.",
 		},
+		{
+			name:      "control characters in the requested namespace never reach the message",
+			missing:   &engine.MissingNamespaceError{Namespace: "no\npe\x1b[2J"},
+			wantError: "Namespace `nope[2J` doesn't exist in `orders`.",
+		},
+		{
+			name:      "control characters in a listed namespace never reach the message",
+			missing:   &engine.MissingNamespaceError{Namespace: "nope", Available: []string{"pub\nlic", "app\x1b[2J"}},
+			wantError: "Namespace `nope` doesn't exist in `orders`. Namespaces: `app[2J`, `public`.",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

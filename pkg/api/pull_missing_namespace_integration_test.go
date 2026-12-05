@@ -3,11 +3,14 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	mysqldriver "github.com/block/mysql"
@@ -16,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/testutil"
@@ -70,12 +74,17 @@ func TestPullSchemaAnswersAMissingPostgresNamespaceAsNotFound(t *testing.T) {
 }
 
 // A MySQL target that holds several databases answers a pull of a database it
-// does not have the same way: 404 not_found naming the databases it does have.
+// does not have the same way: 404 not_found naming the databases it does have,
+// in name order and capped. The shared server keeps every earlier test's
+// database, so the expected answer is computed from the server's own inventory
+// rather than assuming this test's database is among the first ones named.
 func TestPullSchemaAnswersAMissingMySQLNamespaceAsNotFound(t *testing.T) {
-	existing := newStorageDatabase(t)
+	newStorageDatabase(t)
 	rootCfg, err := mysqldriver.ParseDSN(sharedMySQLDSN(t))
 	require.NoError(t, err)
 	rootCfg.DBName = ""
+	inventory := sharedMySQLPullNamespaces(t, rootCfg.FormatDSN())
+	require.NotEmpty(t, inventory)
 	svc := newLivePullService(t, "orders", storage.DatabaseTypeMySQL, rootCfg.FormatDSN())
 
 	rec := postJSON(t, svc.handlePullSchema, "/api/pull",
@@ -84,9 +93,50 @@ func TestPullSchemaAnswersAMissingMySQLNamespaceAsNotFound(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 	resp := decodeErrorResponse(t, rec)
 	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-	assert.Contains(t, resp.Error, "Namespace `nope` doesn't exist in `orders`. Namespaces: ")
-	assert.Contains(t, resp.Error, "`"+existing.Name+"`", "the databases the target has are named")
+	assert.Equal(t, expectedMissingNamespaceMessage("orders", inventory), resp.Error)
 	assert.NotContains(t, resp.Error, "information_schema", "reserved databases are not offered")
+}
+
+// sharedMySQLPullNamespaces lists the databases on the server at dsn that a
+// pull offers as namespaces: every one except the reserved system databases.
+func sharedMySQLPullNamespaces(t *testing.T, dsn string) []string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), storageSetupTimeout)
+	defer cancel()
+	db, err := sql.Open("block-mysql", dsn)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	rows, err := db.QueryContext(ctx, "SELECT schema_name FROM information_schema.schemata")
+	require.NoError(t, err)
+	defer utils.CloseAndLog(rows)
+	dialect := schema.DialectForDatabaseType(storage.DatabaseTypeMySQL)
+	var names []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		if !schema.IsReservedPullNamespaceForDialect(dialect, name) {
+			names = append(names, name)
+		}
+	}
+	require.NoError(t, rows.Err())
+	return names
+}
+
+// expectedMissingNamespaceMessage is the 404 message for a pull of a missing
+// namespace on a target whose namespaces are names: the first
+// pullMissingNamespaceListed in name order, then a count of the rest.
+func expectedMissingNamespaceMessage(database string, names []string) string {
+	sorted := slices.Sorted(slices.Values(names))
+	more := ""
+	if len(sorted) > pullMissingNamespaceListed {
+		more = fmt.Sprintf(", and %d more", len(sorted)-pullMissingNamespaceListed)
+		sorted = sorted[:pullMissingNamespaceListed]
+	}
+	quoted := make([]string, len(sorted))
+	for i, name := range sorted {
+		quoted[i] = "`" + name + "`"
+	}
+	return fmt.Sprintf("Namespace `nope` doesn't exist in `%s`. Namespaces: %s%s.", database, strings.Join(quoted, ", "), more)
 }
 
 // A MySQL target whose connection is bound to one database serves only that

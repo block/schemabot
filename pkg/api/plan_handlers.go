@@ -32,6 +32,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 const applyOperationKeyMaxLen = 255
@@ -2067,11 +2068,16 @@ const pullMissingNamespaceListed = 10
 // missingPullNamespaceMessage is the 404 body of a pull of a namespace the
 // target does not have. It names the namespaces the target does have, in name
 // order and bounded, so the caller picks one instead of guessing again. A target
-// that could not list its namespaces gets the refusal without the list.
+// that could not list its namespaces gets the refusal without the list. The
+// requested namespace is caller input and the available ones come from the
+// target, so each is stripped of control characters before it joins a message
+// the CLI prints to a terminal (AV-8).
 func missingPullNamespaceMessage(database string, missing *engine.MissingNamespaceError) string {
+	requested := ui.TerminalSafeLine(missing.Namespace)
+	safeDatabase := ui.TerminalSafeLine(database)
 	available := slices.Sorted(slices.Values(missing.Available))
 	if len(available) == 0 {
-		return fmt.Sprintf("Namespace `%s` doesn't exist in `%s`.", missing.Namespace, database)
+		return fmt.Sprintf("Namespace `%s` doesn't exist in `%s`.", requested, safeDatabase)
 	}
 	listed := available
 	more := ""
@@ -2081,9 +2087,9 @@ func missingPullNamespaceMessage(database string, missing *engine.MissingNamespa
 	}
 	names := make([]string, len(listed))
 	for i, name := range listed {
-		names[i] = "`" + name + "`"
+		names[i] = "`" + ui.TerminalSafeLine(name) + "`"
 	}
-	return fmt.Sprintf("Namespace `%s` doesn't exist in `%s`. Namespaces: %s%s.", missing.Namespace, database, strings.Join(names, ", "), more)
+	return fmt.Sprintf("Namespace `%s` doesn't exist in `%s`. Namespaces: %s%s.", requested, safeDatabase, strings.Join(names, ", "), more)
 }
 
 // callerAbandonedPull reports whether a failed pull ended because the caller
