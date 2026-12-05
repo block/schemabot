@@ -128,23 +128,7 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 				continue
 			}
 		}
-		joined := &newObjectSet{types: map[string]bool{}, first: i}
-		kept := sets[:0]
-		for _, set := range sets {
-			if connected(set, member) {
-				joined.first = min(joined.first, set.first)
-				maps.Copy(joined.types, set.types)
-				joined.members = append(joined.members, set.members...)
-				continue
-			}
-			kept = append(kept, set)
-		}
-		for _, name := range member.types {
-			joined.types[name] = true
-		}
-		joined.members = append(joined.members, member)
-		sets = kept
-		sets = append(sets, joined)
+		sets = joinNewObjectSet(sets, member)
 	}
 	slices.SortStableFunc(sets, func(a, b *newObjectSet) int { return a.first - b.first })
 	for _, set := range sets {
@@ -428,6 +412,29 @@ func connected(set *newObjectSet, member newObjectSetMember) bool {
 		}
 	}
 	return false
+}
+
+// joinNewObjectSet adds member to the sets: every set it shares a type or a
+// foreign key with merges into one set with it, and a member connected to
+// none starts a set of its own. member.order is the member's position among
+// the planned tables.
+func joinNewObjectSet(sets []*newObjectSet, member newObjectSetMember) []*newObjectSet {
+	joined := &newObjectSet{types: map[string]bool{}, first: member.order}
+	kept := sets[:0]
+	for _, set := range sets {
+		if connected(set, member) {
+			joined.first = min(joined.first, set.first)
+			maps.Copy(joined.types, set.types)
+			joined.members = append(joined.members, set.members...)
+			continue
+		}
+		kept = append(kept, set)
+	}
+	for _, name := range member.types {
+		joined.types[name] = true
+	}
+	joined.members = append(joined.members, member)
+	return append(kept, joined)
 }
 
 // sharesType reports whether a set already holds one of the types.

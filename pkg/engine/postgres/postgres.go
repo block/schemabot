@@ -795,6 +795,22 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		setMembers = withoutMembers(setMembers, blocked)
 		referencedCreates = withoutTables(referencedCreates, blocked)
 		schemaChange.TableChanges = withoutTables(schemaChange.TableChanges, blocked)
+		// Each table's plan proves its own names free, but the tables'
+		// changes run one after another in one schema, so a relation name
+		// two of them create is refused here, before any of them runs, and
+		// so is every table keyed to a new table it refuses.
+		claimRefusals, claimed, err := refuseRelationNamesClaimedTwice(namespace, parser, plannedTables(schemaChange.TableChanges, referencedCreates, setMembers))
+		if err != nil {
+			return nil, err
+		}
+		blocked, err = referrers.blockRefused(namespace, claimRefusals)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(blocked, claimed)
+		setMembers = withoutMembers(setMembers, blocked)
+		referencedCreates = withoutTables(referencedCreates, blocked)
+		schemaChange.TableChanges = withoutTables(schemaChange.TableChanges, blocked)
 		enumChanges, sets, setRefusals, err := newObjectSets(namespace, parser, enumChanges, setMembers)
 		if err != nil {
 			return nil, err
@@ -811,7 +827,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// A table refused for how it joins the rest of the change is
 		// blocked under Cannot apply with its file, like a file refused as
 		// written.
-		for _, err := range slices.Concat(cycleRefusals, typeRefusals, setRefusals, referrers.refusals) {
+		for _, err := range slices.Concat(cycleRefusals, typeRefusals, setRefusals, claimRefusals, referrers.refusals) {
 			refusal, ok := errors.AsType[splitRefusal](err)
 			if !ok {
 				return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: a refusal names no table: %w", namespace, err)

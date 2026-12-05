@@ -527,6 +527,12 @@ all.
 | `CREATE SCHEMA` | Create the schema on the database outside SchemaBot, and remove the statement |
 | A function, trigger, view, materialized view, domain, sequence, statistics object, rule, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
 
+A schema holds one table, index or sequence of a name, so each name a plan
+creates in it belongs to one file. That covers the names PostgreSQL gives a
+key's index or a serial column's sequence. When two files would create the same
+name, the plan lists both tables under Cannot apply, along with any table whose
+key references one of them that is new. Rename it in all but one of the files.
+
 To drop a table, delete its file. See
 [Tables with no schema file](#tables-with-no-schema-file).
 
