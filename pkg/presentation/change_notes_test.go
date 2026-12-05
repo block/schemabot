@@ -73,3 +73,22 @@ func TestChangeCalloutsLabelAndNoteAChangeOnce(t *testing.T) {
 
 	assert.Empty(t, ChangeCallouts(nil))
 }
+
+// A note several changes of a section carry shows once, beneath the first of
+// them, while each change keeps its own catalog-only label and its other
+// notes.
+func TestSectionCalloutsShowASharedNoteOnce(t *testing.T) {
+	kept := RollbackKeepsTypeNote
+	scan := "Scans the table to check its existing rows."
+	assert.Equal(t, [][]string{
+		{glyph.Info + " " + kept},
+		nil,
+		{glyph.Info + " Changes the catalog only; no table rewrite."},
+		{glyph.Info + " " + scan},
+	}, SectionCallouts([][]ChangeStep{
+		{{Notes: []string{kept}}},
+		{{Notes: []string{kept}}},
+		{{CatalogOnly: true, Notes: []string{kept}}},
+		{{Notes: []string{kept, scan}}},
+	}))
+}

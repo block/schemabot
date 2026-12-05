@@ -93,3 +93,31 @@ func TestWriteSQLChangesPrintsAChangeOnceWithItsSteps(t *testing.T) {
 	assert.Less(t, strings.Index(plain, "SET NOT NULL"), strings.Index(plain, "DROP CONSTRAINT"))
 	assert.Greater(t, strings.Index(plain, scan), strings.Index(plain, "DROP CONSTRAINT"), "the note follows every step")
 }
+
+// A plan that creates several enum types says once, on both the PR comment
+// and the CLI, that a rollback keeps them, rather than once per type.
+func TestPlanSaysOnceThatARollbackKeepsTheTypesItCreates(t *testing.T) {
+	statements := []string{
+		"CREATE TYPE public.order_status AS ENUM ('placed', 'shipped')",
+		"CREATE TYPE public.refund_reason AS ENUM ('damaged', 'late')",
+		"CREATE TYPE public.carrier AS ENUM ('ups', 'usps')",
+	}
+	notes := make(map[string][]string, len(statements))
+	changes := make([]DDLChange, len(statements))
+	for i, stmt := range statements {
+		notes[stmt] = []string{presentation.RollbackKeepsTypeNote}
+		changes[i] = DDLChange{ChangeType: "CREATE", TableName: strings.Fields(stmt)[2], DDL: stmt, Notes: []string{presentation.RollbackKeepsTypeNote}}
+	}
+
+	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Database: "shop", Environment: "staging", DatabaseType: "postgres",
+		Changes: []webhooktemplates.KeyspaceChangeData{{Keyspace: "public", Statements: statements, Notes: notes}},
+	})
+	assert.Equal(t, 1, strings.Count(comment, presentation.RollbackKeepsTypeNote), comment)
+	for _, stmt := range statements {
+		assert.Contains(t, comment, strings.Fields(stmt)[2], "each type's statement still shows")
+	}
+
+	cli := ansiEscape.ReplaceAllString(captureStdout(t, func() { WriteSQLChanges(changes, schema.DialectPostgres) }), "")
+	assert.Equal(t, 1, strings.Count(cli, presentation.RollbackKeepsTypeNote), cli)
+}

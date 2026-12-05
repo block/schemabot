@@ -96,3 +96,33 @@ func ChangeCallouts(steps []ChangeStep) []string {
 	}
 	return StatementCallouts(catalogOnly, notes)
 }
+
+// SectionCallouts returns the lines shown beneath each change of one section
+// of a plan, as ChangeCallouts words them, except that a note shows only
+// beneath the first change that carries it. A note states a rule that holds
+// for every change it is attached to, such as what a rollback keeps, so a
+// section of many such changes reads it once rather than once per change. The
+// first change keeps it, so a section cut short for length still shows it.
+func SectionCallouts(changes [][]ChangeStep) [][]string {
+	callouts := make([][]string, len(changes))
+	shown := make(map[string]bool)
+	for i, steps := range changes {
+		unshown := make([]ChangeStep, len(steps))
+		for j, step := range steps {
+			unshown[j] = ChangeStep{CatalogOnly: step.CatalogOnly}
+			for _, note := range step.Notes {
+				if shown[note] {
+					continue
+				}
+				unshown[j].Notes = append(unshown[j].Notes, note)
+			}
+		}
+		for _, step := range unshown {
+			for _, note := range step.Notes {
+				shown[note] = true
+			}
+		}
+		callouts[i] = ChangeCallouts(unshown)
+	}
+	return callouts
+}
