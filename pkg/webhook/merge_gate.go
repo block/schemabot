@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -1557,23 +1558,35 @@ func isOriginatingChange(check *storage.Check, req *storage.MergeGateRequest) bo
 // check's stored change summary, so the aggregate's Change column says why an
 // unchanged PR was re-planned. RequestedBy is rendered as the person who
 // drove the apply, never the machine, and is caller-influenced text, so the
-// note is sanitized for markdown-table rendering and clamped to the column
-// width.
+// note is sanitized for markdown-table rendering. The requester is added only
+// whole: when "by <requester>" would not fit the column, the note says
+// nothing about who drove the apply, so the requester's code span is never cut.
 func mergeGateNote(req *storage.MergeGateRequest) string {
 	note := fmt.Sprintf("re-planned: schema for %s in %s changed (apply %s", req.DatabaseName, req.Environment, req.ApplyIdentifier)
 	if requester := templates.CallerMarkdown(req.RequestedBy); requester != "" {
-		note += " by " + requester
+		if withRequester := note + " by " + requester + ")"; utf8.RuneCountInString(withRequester) <= maxDriftSummaryLen {
+			return sanitizeSummaryCell(withRequester)
+		}
 	}
 	return sanitizeSummaryCell(note + ")")
 }
 
+// refreshNoteSeparator joins a plan's change summary to the refresh note.
+const refreshNoteSeparator = " · "
+
 // appendRefreshNote joins a plan's own change summary with the refresh
 // attribution note, keeping the combined value within the stored column width.
+// The note says why the check was re-planned and carries the requester's code
+// span, so it is kept whole and the plan's summary is shortened to make room.
 func appendRefreshNote(changeSummary, note string) string {
 	if changeSummary == "" {
 		return note
 	}
-	return sanitizeSummaryCell(changeSummary + " · " + note)
+	room := maxDriftSummaryLen - utf8.RuneCountInString(note) - utf8.RuneCountInString(refreshNoteSeparator)
+	if room < 2 {
+		return note
+	}
+	return sanitizeSummaryCell(clampSummaryCell(changeSummary, room) + refreshNoteSeparator + note)
 }
 
 func (h *Handler) mergeGateStore() storage.MergeGateRequestStore {

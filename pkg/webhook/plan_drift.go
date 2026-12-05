@@ -848,9 +848,57 @@ func sanitizeSummaryCell(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "|", "/")
+	return clampSummaryCell(s, maxDriftSummaryLen)
+}
+
+// clampSummaryCell cuts s to limit runes, marking a cut with an ellipsis, and
+// never leaves a code span open: a cut inside a span drops the whole span, so
+// the rest of the cell cannot be read as markup the span was meant to hold
+// inert. A cut that lands inside a run of backticks drops that run as well,
+// since a shortened delimiter would pair with a different one.
+func clampSummaryCell(s string, limit int) string {
 	runes := []rune(s)
-	if len(runes) > maxDriftSummaryLen {
-		return string(runes[:maxDriftSummaryLen-1]) + "…"
+	if len(runes) <= limit {
+		return s
 	}
-	return s
+	kept := runes[:limit-1]
+	if runes[limit-1] == '`' {
+		for len(kept) > 0 && kept[len(kept)-1] == '`' {
+			kept = kept[:len(kept)-1]
+		}
+	}
+	if open := openCodeSpanStart(kept); open >= 0 {
+		kept = kept[:open]
+	}
+	return strings.TrimRight(string(kept), " ") + "…"
+}
+
+// openCodeSpanStart returns the index of the backtick run that opens a code
+// span still unclosed at the end of text, or -1 when every span is closed. A
+// span closes at the next run of the same length, and a backslash-escaped
+// backtick outside a span is literal.
+func openCodeSpanStart(text []rune) int {
+	open, openLen := -1, 0
+	for i := 0; i < len(text); {
+		if text[i] != '`' {
+			i++
+			continue
+		}
+		if open < 0 && i > 0 && text[i-1] == '\\' {
+			i++
+			continue
+		}
+		end := i
+		for end < len(text) && text[end] == '`' {
+			end++
+		}
+		switch {
+		case open < 0:
+			open, openLen = i, end-i
+		case end-i == openLen:
+			open = -1
+		}
+		i = end
+	}
+	return open
 }
