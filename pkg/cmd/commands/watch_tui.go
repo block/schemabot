@@ -3,15 +3,17 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
@@ -183,7 +185,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.windowWidth = msg.Width
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if m.cancelConfirming {
 			if model, cmd, handled := m.answerCancelConfirmation(msg); handled {
 				return model, cmd
@@ -392,9 +394,8 @@ func (m WatchModel) stopKeyAvailable() bool {
 	return state.IsRunningApplyState(m.state) || state.IsState(m.state, state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover)
 }
 
-func isEnterKey(msg tea.KeyMsg) bool {
-	return msg.Type == tea.KeyEnter || msg.Type == tea.KeyCtrlJ ||
-		msg.String() == "enter" || msg.String() == "ctrl+j"
+func isEnterKey(msg tea.KeyPressMsg) bool {
+	return msg.String() == "enter" || msg.String() == "ctrl+j"
 }
 
 func (m WatchModel) handleEnterKey() (tea.Model, tea.Cmd) {
@@ -453,7 +454,7 @@ func runWatchModel(model WatchModel) (err error) {
 	}()
 
 	// Don't use alt-screen - render inline for seamless experience
-	p := tea.NewProgram(model)
+	p := tea.NewProgram(model, tea.WithColorProfile(termui.Profile(os.Stdout, ui.Colors)))
 	finalModel, err := p.Run()
 	return watchExit(model, finalModel, err)
 }
@@ -556,7 +557,7 @@ func exitContext(applyID, deployRequestURL, environment, commandLabel string) st
 // withdraws the question and detaches as it always does. Any other key keeps
 // the apply running and does nothing else, so a stray Enter cannot start a
 // cutover the operator never asked for.
-func (m WatchModel) answerCancelConfirmation(msg tea.KeyMsg) (WatchModel, tea.Cmd, bool) {
+func (m WatchModel) answerCancelConfirmation(msg tea.KeyPressMsg) (WatchModel, tea.Cmd, bool) {
 	switch msg.String() {
 	case "y":
 		m.cancelConfirming = false

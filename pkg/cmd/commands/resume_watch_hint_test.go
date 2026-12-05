@@ -168,7 +168,7 @@ func TestWatchFooter_ControlHintsCarryRouting(t *testing.T) {
 			state:  applyState,
 			tables: []templates.TableProgress{{TableName: "users", Status: taskState, PercentComplete: 40}},
 		})
-		return updated.(WatchModel).View()
+		return updated.(WatchModel).View().Content
 	}
 
 	assert.Contains(t, render(state.Apply.Stopped, state.Task.Stopped), "To resume from where it stopped:\n  "+templates.ANSICyan+"schemabot start apply-7c2e -e production --profile prod"+templates.ANSIReset+"\n")

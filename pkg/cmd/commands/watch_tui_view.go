@@ -5,7 +5,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
@@ -17,7 +18,12 @@ import (
 )
 
 // View implements tea.Model.
-func (m WatchModel) View() string {
+// View is the screen as Bubble Tea draws it.
+func (m WatchModel) View() tea.View {
+	return tea.NewView(m.render())
+}
+
+func (m WatchModel) render() string {
 	if m.detached {
 		return m.detachedView()
 	}
