@@ -15,7 +15,7 @@ require (
 	github.com/block/pg-sprite v0.5.10-0.20261204183202-612f1f19c89a
 	github.com/block/spirit v0.20.1-0.20261204153222-1fbcdeb00b3d
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0
-	github.com/charmbracelet/bubbles v1.0.1
+	github.com/charmbracelet/bubbles/v2 v2.2.2
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/x/ansi v0.12.0
