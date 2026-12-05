@@ -316,7 +316,19 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
+
+// contentView is the wizard's screen. It opens with the logo when the whole
+// screen fits under it, and with the one-line heading when the terminal is
+// too short, so the logo never pushes a choice out of view.
 func (m *initWizard) contentView() string {
+	content := m.contentViewWith(m.styles.Logo)
+	if m.height > 0 && len(strings.Split(content, "\n")) > m.height-2 {
+		return m.contentViewWith(m.styles.Brand)
+	}
+	return content
+}
+
+func (m *initWizard) contentViewWith(heading func(task string) string) string {
 	// The command says what a cancelled setup left behind once the wizard has
 	// closed, so the wizard clears instead of saying it twice.
 	if m.cancelled {
@@ -333,7 +345,7 @@ func (m *initWizard) contentView() string {
 	if m.step > 5 {
 		stage = "review setup"
 	}
-	b.WriteString(s.Logo(stage) + "\n\n")
+	b.WriteString(heading(stage) + "\n\n")
 	if m.confirmed {
 		return ""
 	}
