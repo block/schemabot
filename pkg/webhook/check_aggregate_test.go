@@ -800,3 +800,24 @@ func TestFailedAggregateTitleNamesACancelAfterPartRan(t *testing.T) {
 	assert.Equal(t, "Cancelled after part ran", checkStatusLabel(partlyCancelled, stoppedApplyIDs{}, rolloutProgress{}),
 		"the database's row names the cancel too")
 }
+
+// A sibling PR whose plan the live schema outgrew is blocked by the merge gate
+// until it is re-planned. The aggregate names that re-plan rather than counting
+// the row as a pending apply, alone and beside a real pending apply.
+func TestAggregateSummaryNamesAReplanForAChangedSchema(t *testing.T) {
+	replan := func(block checkBlockReason) *storage.Check {
+		return &storage.Check{DatabaseName: "orders", DatabaseType: "postgres", Environment: "staging",
+			Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, BlockingReason: block.blockingReason,
+			ChangeSummary: "schema for orders in staging changed (apply apply-1); re-run this check to re-plan"}
+	}
+	pendingApply := &storage.Check{DatabaseName: "users", DatabaseType: "postgres", Environment: "staging",
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true, ChangeSummary: "1 alter"}
+
+	for _, block := range []checkBlockReason{schemaChangedReplanDeferredBlock, schemaChangedReplanFailedBlock} {
+		title, _ := aggregateSummary([]*storage.Check{replan(block)}, checkConclusionActionRequired, nil, nil, "")
+		assert.Equal(t, "Re-plan needed: the live schema changed", title, block.blockingReason)
+
+		title, _ = aggregateSummary([]*storage.Check{replan(block), pendingApply}, checkConclusionActionRequired, nil, nil, "")
+		assert.Equal(t, "1 apply pending, re-plan needed", title, block.blockingReason)
+	}
+}
