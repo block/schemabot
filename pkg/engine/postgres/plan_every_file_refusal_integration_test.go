@@ -56,7 +56,7 @@ func TestEnginePlanBlocksEveryTableWhoseFileItRefusesAsWritten(t *testing.T) {
 	}
 	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, planned, "the file the planner accepts still plans, and no refused table is dropped")
 	require.Len(t, blocked, 3, "every refused file blocks its own table")
-	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" is serial, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again.",
+	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again.",
 		blocked["accounts"])
 	assert.Contains(t, blocked["ledgers"], "change the column to bigint, and run ALTER SEQUENCE public.ledgers_id_seq AS bigint")
 	assert.True(t, strings.HasPrefix(blocked["notes"], "public/notes.sql, at CREATE TABLE notes"), "a problem located by its statement names it: %s", blocked["notes"])
@@ -127,7 +127,7 @@ func TestEnginePlanBlocksEveryEnumTypeWhoseFileItRefusesAsWritten(t *testing.T) 
 	require.Len(t, blocked, 3, "every refused file blocks its own type or table: %v", blocked)
 	assert.True(t, strings.HasPrefix(blocked["order_status"], "public/order_status.sql"), "the type's problem names its file: %s", blocked["order_status"])
 	assert.True(t, strings.HasPrefix(blocked["order_kind"], "public/order_kind.sql"), "the type's problem names its file: %s", blocked["order_kind"])
-	assert.Contains(t, blocked["accounts"], "run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first")
+	assert.Contains(t, blocked["accounts"], "change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint")
 	var planned []string
 	for _, change := range result.Changes[0].TableChanges {
 		if change.ExecutionMode != engine.ExecutionModeBlocked {

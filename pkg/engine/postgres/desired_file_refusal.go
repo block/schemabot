@@ -379,12 +379,14 @@ func serialWideningMessage(serial *schemadiff.SerialSequenceType) (string, bool)
 	if serial == nil || !serial.ColumnRetyped {
 		return "", false
 	}
-	live, desired := serialPseudoType(serial.Live), serialPseudoType(serial.Desired)
-	if live == "" || desired == "" || sequenceTypeWidth(serial.Desired) <= sequenceTypeWidth(serial.Live) {
+	desired := serialPseudoType(serial.Desired)
+	if desired == "" || sequenceTypeWidth(serial.Live) == 0 || sequenceTypeWidth(serial.Desired) <= sequenceTypeWidth(serial.Live) {
 		return "", false
 	}
-	return fmt.Sprintf("%s: column %s is %s, and the file declares it %s. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to %s, and run ALTER SEQUENCE %s AS %s. Then plan again",
-		schemadiff.ErrUnsupportedChange, quoteName(serial.Column), live, desired, serial.Desired, serial.Sequence, serial.Desired), true
+	// The detail names the live sequence's type, not the live column's, which
+	// can differ from it, so the wording states only the sequence's type.
+	return fmt.Sprintf("%s: column %s owns a sequence of type %s, and the file declares it %s. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to %s, and run ALTER SEQUENCE %s AS %s. Then plan again",
+		schemadiff.ErrUnsupportedChange, quoteName(serial.Column), serial.Live, desired, serial.Desired, serial.Sequence, serial.Desired), true
 }
 
 // serialPseudoType is the serial shorthand for a sequence of typ, or "" for a
