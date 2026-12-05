@@ -81,3 +81,34 @@ func TestTableTaskErrorDropsTheSchemaQualifiedPrefix(t *testing.T) {
 	assert.Equal(t, taskError, RetryReason(reason, append(public, bulk...), 1))
 	assert.Equal(t, reason, RetryReason(reason, append(public, bulk...), 2))
 }
+
+// A dot or a double quote inside a quoted PostgreSQL identifier must not make
+// two different schema and table pairs read the same.
+func TestQualifiedTableNameKeepsDistinctPairsDistinct(t *testing.T) {
+	assert.Equal(t, "bulk.dup", QualifiedTableName("bulk", "dup"), "ordinary names keep the plain dotted form")
+	assert.Equal(t, `a."b.t"`, QualifiedTableName("a", "b.t"))
+	assert.Equal(t, `"a.b".t`, QualifiedTableName("a.b", "t"))
+	assert.NotEqual(t, QualifiedTableName("a", "b.t"), QualifiedTableName("a.b", "t"))
+
+	assert.Equal(t, `a."say ""hi"""`, QualifiedTableName("a", `say "hi"`))
+	assert.Equal(t, `"a""".`+`"t"""`, QualifiedTableName(`a"`, `t"`), "a double quote is escaped by doubling it")
+	assert.NotEqual(t, QualifiedTableName(`a"`, "t"), QualifiedTableName("a", `"t`))
+	assert.Equal(t, `"my schema".t`, QualifiedTableName("my schema", "t"))
+}
+
+// The reason prefix strips for the table that failed and for no other, even
+// when two tables' names differ only in where the dot falls.
+func TestTableTaskErrorStripsOnlyTheFailedTablesQualifiedPrefix(t *testing.T) {
+	const taskError = "check constraint violated"
+	dotInTable := TableReasonNames("a", "b.t")
+	dotInSchema := TableReasonNames("a.b", "t")
+
+	reasonDotInTable := TableFailedReason(QualifiedTableName("a", "b.t"), taskError)
+	reasonDotInSchema := TableFailedReason(QualifiedTableName("a.b", "t"), taskError)
+
+	assert.Equal(t, taskError, TableTaskError(reasonDotInTable, dotInTable...))
+	assert.Equal(t, taskError, TableTaskError(reasonDotInSchema, dotInSchema...))
+	assert.Equal(t, reasonDotInTable, TableTaskError(reasonDotInTable, dotInSchema...))
+	assert.Equal(t, reasonDotInSchema, TableTaskError(reasonDotInSchema, dotInTable...))
+	assert.Contains(t, dotInTable, "b.t", "the legacy bare name still matches")
+}

@@ -1186,7 +1186,7 @@ func runLogsAgainstServerWithoutApply(t *testing.T, cmd *LogsCmd) error {
 
 // A database name given where an apply ID belongs finds no apply. The answer
 // names the flags that read that database's logs, carrying over the
-// environment the operator passed.
+// environment the operator passed, or a placeholder when none was.
 func TestLogsPositionalDatabaseNameIsRedirectedToTheDatabaseFlags(t *testing.T) {
 	err := runLogsAgainstServerWithoutApply(t, &LogsCmd{ApplyIDArg: "f63_app", Environment: "development"})
 	require.EqualError(t, err, "f63_app isn't an apply id; for a database's logs, use -d f63_app -e development")
@@ -1197,7 +1197,7 @@ func TestLogsPositionalDatabaseNameIsRedirectedToTheDatabaseFlags(t *testing.T) 
 	}().ErrorCode())
 
 	err = runLogsAgainstServerWithoutApply(t, &LogsCmd{ApplyIDArg: "f63_app"})
-	require.EqualError(t, err, "f63_app isn't an apply id; for a database's logs, use -d f63_app")
+	require.EqualError(t, err, "f63_app isn't an apply id; for a database's logs, use -d f63_app -e <environment>")
 }
 
 // An argument shaped like an apply ID, or one given with -a, is taken at its

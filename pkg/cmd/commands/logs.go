@@ -98,12 +98,13 @@ func looksLikeApplyID(arg string) bool {
 // databaseNameForApplyID is the answer for a positional argument that is not
 // shaped like an apply ID and matched no apply: it was most likely a database
 // name, so the answer names the flags that read that database's logs. The
-// environment the operator passed is carried over, and left out when none was.
+// environment the operator passed is carried over; without one, a placeholder
+// stands in, since a database's logs need an environment.
 func databaseNameForApplyID(arg, environment string) error {
 	name := ui.TerminalSafeInline(arg)
-	hint := "-d " + name
+	hint := "-d " + name + " -e <environment>"
 	if environment != "" {
-		hint += " -e " + ui.TerminalSafeInline(environment)
+		hint = "-d " + name + " -e " + ui.TerminalSafeInline(environment)
 	}
 	return &NotFoundError{Message: fmt.Sprintf("%s isn't an apply id; for a database's logs, use %s", name, hint)}
 }
