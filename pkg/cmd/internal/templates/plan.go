@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/text/cases"
@@ -702,8 +703,11 @@ func WriteExemptTables(groups []*apitypes.ExemptTablesResponse) {
 		if more > 0 {
 			names += fmt.Sprintf(", and %d more", more)
 		}
-		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n",
-			group.Namespace, exemptCauseText(presentation.ExemptTablesCause(group.Reason)), names)
+		cause := presentation.ExemptTablesCause(group.Reason)
+		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", group.Namespace, exemptCauseText(cause), names)
+		if cause.UnmanagedNamespace {
+			fmt.Println("   " + presentation.UnmanagedNamespaceAction(group.Namespace, strconv.Quote))
+		}
 		wrote = true
 	}
 	if wrote {

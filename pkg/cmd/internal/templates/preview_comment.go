@@ -236,6 +236,7 @@ func previewCommentPlanAllOutput() {
 		{"MYSQL PLAN (UNMANAGED SCHEMA ALONGSIDE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanUnmanagedSchema()) }},
 		{"MYSQL PLAN (WHO CAN APPLY)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanWhoCanApply()) }},
 		{"POSTGRES PLAN (EXEMPT TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables()) }},
+		{"POSTGRES PLAN (UNMANAGED NAMESPACE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanUnmanagedNamespace()) }},
 		{"POSTGRES PLAN (NO CHANGES, ENUM LABEL KEPT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesEnumLabelKept()) }},
 		{"POSTGRES PLAN (NO CHANGES, UNDECLARED INVALID INDEX)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesInvalidIndexUndeclared()) }},
 		{"POSTGRES PLAN (NO ROLLBACK)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers()) }},

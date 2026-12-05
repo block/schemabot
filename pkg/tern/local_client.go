@@ -682,6 +682,18 @@ func (c *LocalClient) canonicalizePlanResult(result *engine.PlanResult) error {
 	return nil
 }
 
+// canonicalNamespaceIfMapped is canonicalNamespace for a caller that treats a
+// physical namespace no override maps as not SchemaBot's, rather than as an
+// error.
+func (c *LocalClient) canonicalNamespaceIfMapped(namespace string) (string, bool) {
+	for canonical, physical := range c.config.SchemaOverrides {
+		if physical == namespace {
+			return canonical, true
+		}
+	}
+	return "", false
+}
+
 // remapsPostgresNamespaces reports whether this target translates canonical
 // namespaces to physical PostgreSQL schemas at the engine boundary. MySQL
 // resolves its overrides through per-namespace credentials instead.
@@ -2186,6 +2198,7 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		if c.config.Type == storage.DatabaseTypePostgres {
 			if history := c.newAppliedHistory(req.Environment); history != nil {
 				planReq.AppliedSchemaFiles = history.LastApplied
+				planReq.NamespaceManaged = history.managedNamespaceFunc(slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces())
 			}
 		}
 		result, err := eng.Plan(ctx, planReq)
@@ -2302,6 +2315,7 @@ type appliedHistory struct {
 	completed []*storage.Apply // nil until the applies are first read
 	next      int              // the next apply in completed to read
 	found     map[string]*schema.Namespace
+	planned   map[string]bool // nil until the stored plans are first read
 }
 
 // newAppliedHistory returns the history a PostgreSQL plan in environment
@@ -2336,30 +2350,118 @@ func (h *appliedHistory) LastApplied(ctx context.Context, namespace string) (*sc
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	files, _, err := h.lookup(ctx, stored)
+	return files, err
+}
+
+// lookup returns the files of the newest completed apply that addressed the
+// canonical namespace stored, and whether any did. The caller holds h.mu.
+func (h *appliedHistory) lookup(ctx context.Context, stored string) (*schema.Namespace, bool, error) {
+	c := h.client
 	if files, ok := h.found[stored]; ok {
-		return files, nil
+		return files, true, nil
 	}
 	if h.completed == nil {
 		applies, err := c.storage.Applies().GetByDatabase(ctx, c.config.Database, c.config.Type, h.environment)
 		if err != nil {
-			return nil, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
+			return nil, false, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
 		}
 		h.completed = completedNewestFirst(applies)
 	}
 	for h.next < len(h.completed) {
 		apply := h.completed[h.next]
 		if err := h.read(ctx, apply); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		h.next++
 		if files, ok := h.found[stored]; ok {
-			return files, nil
+			return files, true, nil
 		}
 	}
 	c.logger.Debug("no completed apply addressed the namespace; its files are read as written",
 		"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment,
 		"namespace", stored, "applies_read", len(h.completed))
-	return nil, nil
+	return nil, false, nil
+}
+
+// plannedHistoryLimit bounds how many of the newest stored plans of the
+// database and environment a plan reads to learn which namespaces SchemaBot
+// has planned.
+const plannedHistoryLimit = 50
+
+// managedNamespaceFunc is the plan's engine.NamespaceManaged. A namespace the
+// plan withholds through ignore_namespaces or a targets entry's selection is
+// never reported as managed: the config says to leave it alone, so there is
+// nothing to disclose. The names are canonical, as the config states them.
+func (h *appliedHistory) managedNamespaceFunc(ignored, unselected []string) engine.NamespaceManaged {
+	return func(ctx context.Context, namespace string) (bool, error) {
+		return h.Managed(ctx, namespace, ignored, unselected)
+	}
+}
+
+// Managed reports whether SchemaBot managed namespace, a name on the engine's
+// side: a completed apply addressed it, or one of the newest stored plans of
+// this database and environment was built from schema files that did. A plan
+// that was never applied counts, so a namespace that was onboarded and
+// planned but not yet applied is not forgotten when its directory goes.
+func (h *appliedHistory) Managed(ctx context.Context, namespace string, ignored, unselected []string) (bool, error) {
+	c := h.client
+	stored := namespace
+	if c.remapsPostgresNamespaces() {
+		var ok bool
+		if stored, ok = c.canonicalNamespaceIfMapped(namespace); !ok {
+			c.logger.Debug("namespace is not one this target maps; SchemaBot never managed it",
+				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", namespace)
+			return false, nil
+		}
+	}
+	if slices.Contains(ignored, stored) || slices.Contains(unselected, stored) {
+		c.logger.Debug("namespace is withheld from this plan by configuration; no notice for it",
+			"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", stored)
+		return false, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, applied, err := h.lookup(ctx, stored); err != nil || applied {
+		return applied, err
+	}
+	if h.planned == nil {
+		if err := h.readPlanned(ctx); err != nil {
+			return false, err
+		}
+	}
+	return h.planned[stored], nil
+}
+
+// readPlanned remembers every namespace the newest stored plans of this
+// database and environment addressed. The caller holds h.mu.
+func (h *appliedHistory) readPlanned(ctx context.Context) error {
+	c := h.client
+	listed, err := c.storage.Plans().List(ctx, storage.ListPlansOptions{
+		Database:    c.config.Database,
+		Environment: h.environment,
+		Limit:       plannedHistoryLimit,
+	})
+	if err != nil {
+		return fmt.Errorf("list the stored plans of database %q in %s: %w", c.config.Database, h.environment, err)
+	}
+	h.planned = make(map[string]bool)
+	for _, entry := range listed {
+		if entry.DatabaseType != c.config.Type {
+			continue
+		}
+		plan, err := c.storage.Plans().GetByID(ctx, entry.ID)
+		if err != nil {
+			return fmt.Errorf("load stored plan %s of database %q: %w", entry.PlanIdentifier, c.config.Database, err)
+		}
+		if plan == nil {
+			return fmt.Errorf("stored plan %s of database %q is not in storage", entry.PlanIdentifier, c.config.Database)
+		}
+		for namespace := range plan.SchemaFiles {
+			h.planned[namespace] = true
+		}
+	}
+	return nil
 }
 
 // read remembers each namespace apply's plans on this deployment addressed

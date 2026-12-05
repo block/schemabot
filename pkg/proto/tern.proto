@@ -713,6 +713,12 @@ message PlanRequest {
   // carries it, and the engine refuses an entry that ignore_tables also
   // withholds or that a schema file declares.
   repeated string drop_tables = 16;
+  // The config's ignore_namespaces entries, resolved for the environment,
+  // whether or not a schema directory matched one. ignored_namespaces lists
+  // only the entries that removed a directory, so an entry whose directory is
+  // gone appears here alone. A plan reads this list to stay silent about a
+  // namespace the config says to leave alone.
+  repeated string ignore_namespaces = 17;
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses
