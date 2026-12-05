@@ -3,7 +3,7 @@ package termui
 import (
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 )
 
 // The logo is the SchemaBot avatar drawn in the terminal: a teal database
@@ -26,14 +26,14 @@ var logoDatabase = []string{
 	".KKKKKKKKKK.",
 }
 
-var logoShades = map[byte]lipgloss.AdaptiveColor{
-	'L': {Light: "#5EEAD4", Dark: "#5EEAD4"},
-	'T': {Light: "#2DD4BF", Dark: "#2DD4BF"},
-	'B': {Light: "#99F6E4", Dark: "#99F6E4"},
-	'M': {Light: "#14B8A6", Dark: "#14B8A6"},
-	'b': {Light: "#5EEAD4", Dark: "#5EEAD4"},
-	'D': {Light: "#0D9488", Dark: "#0D9488"},
-	'K': {Light: "#0F766E", Dark: "#0F766E"},
+var logoShades = map[byte]pair{
+	'L': {light: "#5EEAD4", dark: "#5EEAD4"},
+	'T': {light: "#2DD4BF", dark: "#2DD4BF"},
+	'B': {light: "#99F6E4", dark: "#99F6E4"},
+	'M': {light: "#14B8A6", dark: "#14B8A6"},
+	'b': {light: "#5EEAD4", dark: "#5EEAD4"},
+	'D': {light: "#0D9488", dark: "#0D9488"},
+	'K': {light: "#0F766E", dark: "#0F766E"},
 }
 
 // logoBraces are the slate braces on each side of the database, one row a
@@ -82,7 +82,7 @@ func (s Styles) logoArt() []string {
 		b.WriteString(s.logoCells(logoDatabase[2*i], logoDatabase[2*i+1]))
 		b.WriteString(s.Slate.Bold(true).Render(logoBraces[i][1]))
 		if i == 0 {
-			b.WriteString(s.Renderer.NewStyle().Bold(true).
+			b.WriteString(lipgloss.NewStyle().Bold(true).
 				Foreground(lipgloss.Color("#FFFFFF")).Background(lipgloss.Color("#22C55E")).Render(" ✓ "))
 		} else {
 			b.WriteString("   ")
@@ -97,17 +97,17 @@ func (s Styles) logoCells(upper, lower string) string {
 	var b strings.Builder
 	for i := range len(upper) {
 		top, bottom := upper[i], lower[i]
-		style := s.Renderer.NewStyle()
+		style := lipgloss.NewStyle()
 		switch {
 		case top == '.' && bottom == '.':
 			b.WriteString(" ")
 			continue
 		case top == '.':
-			b.WriteString(style.Foreground(logoShades[bottom]).Render("▄"))
+			b.WriteString(style.Foreground(s.color(logoShades[bottom])).Render("▄"))
 		case bottom == '.':
-			b.WriteString(style.Foreground(logoShades[top]).Render("▀"))
+			b.WriteString(style.Foreground(s.color(logoShades[top])).Render("▀"))
 		default:
-			b.WriteString(style.Foreground(logoShades[top]).Background(logoShades[bottom]).Render("▀"))
+			b.WriteString(style.Foreground(s.color(logoShades[top])).Background(s.color(logoShades[bottom])).Render("▀"))
 		}
 	}
 	return b.String()

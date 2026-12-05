@@ -541,8 +541,8 @@ func PreviewCommentPlanBlocked() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
-			previewBlockedChange("users", "dropping primary key is not supported"),
-			previewBlockedChange("orders", "adding foreign key constraints is not supported"),
+			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported"),
+			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported"),
 		),
 	})
 }
@@ -596,7 +596,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 				Refused: map[string]bool{"ALTER TABLE users ALTER COLUMN email TYPE citext": true},
 			},
 		},
-		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ALTER COLUMN email TYPE citext", engine.JoinBlockedCauses([]string{
 			engine.BlockedCauseWithSteps(`statement for table "users" is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:`, []string{
 				"Drop the view.",
 				"Change the column.",
@@ -618,9 +618,8 @@ func PreviewCommentPlanBlockedOneOfSeveral() string {
 		"ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()",
 		"CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)",
 	}
-	refused := previewBlockedChange("posts", `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; `+
+	refused := previewRefusedStatement("posts", statements[1], `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; `+
 		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
-	refused.DDL = statements[1]
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
 		SchemaName:   "public",
@@ -1033,7 +1032,7 @@ func PreviewCommentApplyBlockedRejected() string {
 				Refused: map[string]bool{"ALTER TABLE users ADD COLUMN order_ref text UNIQUE": true},
 			},
 		},
-		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ADD COLUMN order_ref text UNIQUE", engine.JoinBlockedCauses([]string{
 			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
 			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
@@ -4469,7 +4468,7 @@ func PreviewCommentRollbackBlockedRejected() string {
 			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)"},
 			Refused:    map[string]bool{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)": true},
 		}},
-		BlockedChanges: previewBlockedChanges(previewBlockedChange("users",
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)",
 			"Spirit cannot change a primary key, and the table has ~48,200 rows, over the 10,000 row bound for direct execution")),
 	})
 }
@@ -4490,7 +4489,7 @@ func PreviewCommentRollbackBlockedRejectedKeptLabel() string {
 			Statements: []string{"DROP TABLE app.tickets", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer"},
 			Refused:    map[string]bool{"ALTER TABLE app.metrics ALTER COLUMN value TYPE integer": true},
 		}},
-		BlockedChanges: previewBlockedChanges(previewBlockedChange("metrics",
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("metrics", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer",
 			"retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online")),
 		RollbackKeeps: RollbackKeptData{
 			Changes: []*apitypes.RollbackKeptChange{
@@ -4776,8 +4775,17 @@ func previewBlockedChanges(changes ...*apitypes.TableChangeResponse) []BlockedCh
 	})
 }
 
-// previewBlockedChange is a sample planned statement its engine refuses for
-// the given reason.
+// previewRefusedStatement is a sample planned statement its engine refuses
+// for the given reason. A preview marks the same statement refused in its
+// keyspace's statements, so the summary counts it once.
+func previewRefusedStatement(table, ddl, reason string) *apitypes.TableChangeResponse {
+	change := previewBlockedChange(table, reason)
+	change.DDL = ddl
+	return change
+}
+
+// previewBlockedChange is a sample blocked change with no statement, such as
+// a schema file the planner refuses as written, for the given reason.
 func previewBlockedChange(table, reason string) *apitypes.TableChangeResponse {
 	return &apitypes.TableChangeResponse{TableName: table, ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason}
 }

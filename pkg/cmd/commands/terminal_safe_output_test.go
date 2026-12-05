@@ -191,14 +191,14 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 				t.Run("watch "+name, func(t *testing.T) {
 					result := hostileProgress(t, applyState, sharded, operations)
 					m, _ := NewWatchModel("http://localhost:8080", "", "", false).Update(parseProgressResult(result))
-					assertNoServerControlRunes(t, m.View())
+					assertNoServerControlRunes(t, m.View().Content)
 				})
 				t.Run("watch with its apply ID "+name, func(t *testing.T) {
 					result := hostileProgress(t, applyState, sharded, operations)
 					model := NewWatchModel("http://localhost:8080", "", hostileServerText, false)
 					model.applyID = hostileServerText
 					m, _ := model.Update(parseProgressResult(result))
-					assertNoServerControlRunes(t, m.View())
+					assertNoServerControlRunes(t, m.View().Content)
 				})
 			}
 		}

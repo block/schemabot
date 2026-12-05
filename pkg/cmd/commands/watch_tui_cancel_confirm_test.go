@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -35,13 +35,13 @@ func cancellableIndexBuild(t *testing.T) WatchModel {
 	return m
 }
 
-func pressKey(t *testing.T, m WatchModel, msg tea.KeyMsg) (WatchModel, tea.Cmd) {
+func pressKey(t *testing.T, m WatchModel, msg tea.KeyPressMsg) (WatchModel, tea.Cmd) {
 	t.Helper()
 	next, cmd := m.Update(msg)
 	return next.(WatchModel), cmd
 }
 
-func runeKey(r rune) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}} }
+func runeKey(r rune) tea.KeyPressMsg { return typed(string(r)) }
 
 // An operator watching a PostgreSQL index build presses c. A cancel cannot be
 // resumed and throws the build's work away, so c asks, and only y sends the
@@ -52,7 +52,7 @@ func TestWatcherAsksBeforeCancelling(t *testing.T) {
 	asked, cmd := pressKey(t, m, runeKey('c'))
 	assert.Nil(t, cmd, "c sends nothing")
 	assert.False(t, asked.stopTriggered)
-	assert.Contains(t, stripANSI(asked.View()), cancelConfirmationPrompt)
+	assert.Contains(t, stripANSI(asked.View().Content), cancelConfirmationPrompt)
 
 	cancelled, cmd := pressKey(t, asked, runeKey('y'))
 	assert.NotNil(t, cmd, "y sends the cancel")
@@ -86,7 +86,7 @@ func TestWatcherIgnoresYWithoutTheQuestion(t *testing.T) {
 // other time, and sends no cancel.
 func TestWatcherDetachesOnCtrlCWhileAsking(t *testing.T) {
 	asked, _ := pressKey(t, cancellableIndexBuild(t), runeKey('c'))
-	detached, cmd := pressKey(t, asked, tea.KeyMsg{Type: tea.KeyCtrlC})
+	detached, cmd := pressKey(t, asked, keyCtrlC)
 	assert.NotNil(t, cmd, "Ctrl+C quits the watch")
 	assert.True(t, detached.detached)
 	assert.False(t, detached.stopTriggered)
@@ -97,12 +97,12 @@ func TestWatcherDetachesOnCtrlCWhileAsking(t *testing.T) {
 // else, so a stray Enter cannot start a cutover and Esc does not leave the
 // watch the operator was answering.
 func TestWatcherKeepsTheApplyRunningOnAnyOtherKey(t *testing.T) {
-	for name, msg := range map[string]tea.KeyMsg{
+	for name, msg := range map[string]tea.KeyPressMsg{
 		"n":     runeKey('n'),
 		"x":     runeKey('x'),
 		"s":     runeKey('s'),
-		"Enter": {Type: tea.KeyEnter},
-		"Esc":   {Type: tea.KeyEsc},
+		"Enter": keyEnter,
+		"Esc":   keyEsc,
 	} {
 		t.Run(name, func(t *testing.T) {
 			asked, _ := pressKey(t, cancellableIndexBuild(t), runeKey('c'))
@@ -169,7 +169,7 @@ func TestWatcherShowsTheQuestionWhateverFooterTheStateDraws(t *testing.T) {
 	deploying.buildWork = apitypes.BuildWork{}
 	deploying.deployTriggered = true
 	deploying.cancelConfirming = true
-	assert.Contains(t, stripANSI(deploying.View()), cancelConfirmationPrompt)
+	assert.Contains(t, stripANSI(deploying.View().Content), cancelConfirmationPrompt)
 
 	var rollout strings.Builder
 	waiting := cancellableIndexBuild(t)

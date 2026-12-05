@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,18 +18,18 @@ import (
 // stays in view and no row of the logo is cut off at the top.
 func TestInitStartChoiceDropsTheLogoOnAShortTerminal(t *testing.T) {
 	m := &initStartChoice{styles: termui.New(io.Discard, true)}
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(keyDown)
+	m.Update(keyEnter)
 	require.True(t, m.choosingEngine)
 
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
-	tall := stripANSI(m.View())
+	tall := stripANSI(m.View().Content)
 	assert.Contains(t, tall, "▀", "a tall terminal shows the logo")
 
 	short := len(strings.Split(m.view(m.styles, m.styles.Brand), "\n"))
 	require.Less(t, short, len(strings.Split(tall, "\n")))
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: short})
-	view := stripANSI(m.View())
+	view := stripANSI(m.View().Content)
 	assert.NotContains(t, view, "▀")
 	assert.Contains(t, view, "SchemaBot  /  get started")
 	for _, engine := range sampleEngines {
@@ -48,21 +48,20 @@ func TestInitScreensDropTheLogoOnANarrowTerminal(t *testing.T) {
 	start := &initStartChoice{styles: styles}
 	fits := lipgloss.Width(styles.Logo("get started")) + 2
 	start.Update(tea.WindowSizeMsg{Width: fits, Height: 40})
-	assert.Contains(t, stripANSI(start.View()), "▀")
+	assert.Contains(t, stripANSI(start.View().Content), "▀")
 	start.Update(tea.WindowSizeMsg{Width: fits - 1, Height: 40})
-	view := stripANSI(start.View())
+	view := stripANSI(start.View().Content)
 	assert.NotContains(t, view, "▀")
 	assert.Contains(t, view, "SchemaBot  /  get started")
 
 	// The wizard keeps four cells of the terminal for its margins.
 	wizard := newInitWizard(&InitCmd{}, "default", io.Discard)
 	wizard.styles = styles
-	wizard.renderer = styles.Renderer
 	fits = lipgloss.Width(styles.Logo("connect")) + 4
 	wizard.Update(tea.WindowSizeMsg{Width: fits, Height: 40})
-	assert.Contains(t, stripANSI(wizard.View()), "▀")
+	assert.Contains(t, stripANSI(wizard.View().Content), "▀")
 	wizard.Update(tea.WindowSizeMsg{Width: fits - 1, Height: 40})
-	view = stripANSI(wizard.View())
+	view = stripANSI(wizard.View().Content)
 	assert.NotContains(t, view, "▀")
 	assert.Contains(t, view, "SchemaBot  /  connect")
 }
@@ -75,17 +74,16 @@ func TestInitWizardKeepsTheSelectedEngineInView(t *testing.T) {
 	for height := 8; height <= 40; height++ {
 		m := newInitWizard(&InitCmd{}, "default", io.Discard)
 		m.styles = termui.New(io.Discard, true)
-		m.renderer = m.styles.Renderer
 		m.Update(tea.WindowSizeMsg{Width: 80, Height: height})
 
 		for range 3 {
-			view := stripANSI(m.View())
+			view := stripANSI(m.View().Content)
 			assert.LessOrEqual(t, len(strings.Split(view, "\n")), height, "height %d: the screen fits the terminal", height)
 			if strings.Contains(view, "▀") {
 				assert.NotContains(t, view, "pgup/pgdown", "height %d: the logo never makes the screen scroll", height)
 			}
 			assert.Contains(t, view, selected[m.fields[0].value], "height %d: the selected engine is in view", height)
-			m.Update(tea.KeyMsg{Type: tea.KeyDown})
+			m.Update(keyDown)
 		}
 	}
 }

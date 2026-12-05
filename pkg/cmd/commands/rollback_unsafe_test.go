@@ -46,8 +46,11 @@ func rollbackAPIServerEnding(t *testing.T, plan apitypes.PlanResponse, endState 
 			assert.NoError(t, json.NewEncoder(w).Encode(plan))
 		case "GET /api/status":
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.StatusResponse{}))
-		case "GET /api/locks/shop/mysql", "POST /api/locks/acquire":
+		case "GET /api/locks/shop/mysql":
 			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"lock": nil}))
+		case "POST /api/locks/acquire":
+			_, err := w.Write([]byte(`{"lock":{"id":57,"database":"shop","database_type":"mysql"},"created":true}`))
+			assert.NoError(t, err)
 		case "POST /api/apply":
 			var request apitypes.ApplyRequest
 			assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
