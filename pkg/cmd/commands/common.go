@@ -381,13 +381,21 @@ func confirmAction(prompt, cancelMsg string) (bool, error) {
 // response to the other. The renderers print through fmt.Print, which resolves
 // os.Stdout per call, so pointing it at stderr for the duration is what moves
 // them; nothing writes the response until after it is restored.
+//
+// Whether the renderers color is a fact about the stream they write to, so
+// while stderr stands in for stdout the color decision is stderr's, and both
+// are restored together.
 func writeToTerminal(divert bool, fn func() error) error {
 	if !divert {
 		return fn()
 	}
-	restore := os.Stdout
+	restoreStdout, restoreColors := os.Stdout, ui.Colors
 	os.Stdout = os.Stderr
-	defer func() { os.Stdout = restore }()
+	ui.Colors = ui.SupportsColors(os.Stderr)
+	defer func() {
+		os.Stdout = restoreStdout
+		ui.Colors = restoreColors
+	}()
 	return fn()
 }
 
