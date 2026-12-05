@@ -262,7 +262,7 @@ CREATE INDEX shared_idx ON refunds (order_status);`,
 	require.Len(t, blocked, 3, "the existing table is blocked with the set: %v", blocked)
 	for _, table := range []string{"customers", "orders", "refunds"} {
 		assert.True(t, strings.HasPrefix(blocked[table], "public/"+table+".sql: `orders` and `refunds` can't be created in one change"), blocked[table])
-		assert.True(t, strings.HasSuffix(blocked[table], "`customers` adds columns only that change can create, so it waits too."), blocked[table])
+		assert.True(t, strings.HasSuffix(blocked[table], "`customers` adds columns of an enum type the same change creates, so it waits with those tables."), blocked[table])
 	}
 	assert.Equal(t, []string{"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')"}, plannedStatements(plan),
 		"only the type's create stays in the plan")

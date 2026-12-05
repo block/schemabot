@@ -160,9 +160,11 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 	used := map[string]bool{}
 	for _, set := range sets {
 		if len(set.types) == 0 && len(set.members) == 1 {
-			// The tables this one shares a foreign key with were refused,
-			// so it is a create of its own, and they are blocked.
-			slog.Debug("PostgreSQL plan keeps a new table as its own create: the new tables it shares a foreign key with were refused",
+			// The new tables whose foreign keys reference this one were
+			// refused, so it is a create of its own, and they are blocked.
+			// A table it references was never refused here: its referrers
+			// are blocked before the sets are joined.
+			slog.Debug("PostgreSQL plan keeps a new table as its own create: the new tables that reference it were refused",
 				"namespace", namespace, "table", set.members[0].table)
 			combined = append(combined, set.members[0].change)
 			continue
@@ -374,9 +376,9 @@ func (e *newObjectSetRefusal) Error() string {
 	case 0:
 		return message
 	case 1:
-		return fmt.Sprintf("%s %s adds columns only that change can create, so it waits too.", message, backtickList(e.alters))
+		return fmt.Sprintf("%s %s adds columns of an enum type the same change creates, so it waits with those tables.", message, backtickList(e.alters))
 	default:
-		return fmt.Sprintf("%s %s add columns only that change can create, so they wait too.", message, backtickList(e.alters))
+		return fmt.Sprintf("%s %s add columns of an enum type the same change creates, so they wait with those tables.", message, backtickList(e.alters))
 	}
 }
 

@@ -1265,6 +1265,11 @@ the new table is created first. Two exceptions:
   table with a key to it is listed under Cannot apply, naming the table to
   apply first.
 
+A table with a key to a new table the plan lists under Cannot apply, for any
+reason, is listed there too, naming that table: the change does not create
+it, so the key would have nothing to reference. Fix the named table as its
+entry says, then plan again.
+
 **How an added key runs.** Each step commits on its own:
 
 | Step | Locks | Takes |
@@ -1561,11 +1566,12 @@ carries no such reason.
 SchemaBot does not manage RLS yet on some tables: one that another table's
 foreign key references, one whose own foreign key references its columns
 through a standalone unique index, an unlogged table, and a few other
-shapes. A table with RLS can declare its own foreign keys to tables the
-target already has; a key to a table the same pull request creates is listed
-under Cannot apply, naming that table to apply first. The plan lists each such table under Cannot apply with its file
-and reason, every such table in the schema at once, and the keys when a
-foreign key on an existing table is the reason. The other files plan as
+shapes. The plan lists each of these tables under Cannot apply with its file
+and reason, every one in the schema at once, and the keys when a foreign key
+on an existing table is the reason. A table with RLS can declare its own
+foreign keys to tables the target already has; a key to a table the same pull
+request creates is listed under Cannot apply too, naming that table to apply
+first. The other files plan as
 usual, and the PR can't merge until the table is fixed. To plan the table's
 other changes, remove the RLS statements from its file. If the table already
 has RLS, make the file's RLS statements match its current settings and

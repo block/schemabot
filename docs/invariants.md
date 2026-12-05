@@ -2200,7 +2200,8 @@ blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan cr
 plan blocked, the refusals of tables that cannot be created with a new enum type they use or the
 new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
 `pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
-`pkg/engine/postgres/new_table_references.go`, and the
+`pkg/engine/postgres/new_table_references.go`, the refusal of tables keyed to a refused new table in
+`pkg/engine/postgres/refused_referrers.go`, and the
 apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
 `pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission
