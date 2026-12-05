@@ -26,9 +26,18 @@ import subprocess
 import tempfile
 import time
 
-# The renderer draws the Electron Highlighter terminal, so the recorder
-# answers the CLI's background color query with that terminal's background.
-BACKGROUND_REPLY = b'\x1b]11;rgb:2323/2828/3d3d\x1b\\'
+# The renderer draws the terminal in assets/src/terminal-theme.js, so the
+# recorder answers the CLI's background color query with that terminal's
+# background, and the CLI picks the palette it would pick there.
+def background_reply():
+    theme = (Path(__file__).resolve().parent.parent / 'assets/src/terminal-theme.js').read_text()
+    match = re.search(r"\n  background: '#([0-9a-fA-F]{6})'", theme)
+    if not match:
+        raise SystemExit('assets/src/terminal-theme.js has no background color')
+    r, g, b = (match.group(1)[i:i + 2] for i in (0, 2, 4))
+    return f'\x1b]11;rgb:{r}{r}/{g}{g}/{b}{b}\x1b\\'.encode()
+
+BACKGROUND_REPLY = background_reply()
 
 # pyte does not know the kitty keyboard protocol that Bubble Tea turns on and
 # off, and would print what follows the escape as text, so the recorder drops

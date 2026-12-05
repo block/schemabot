@@ -1,12 +1,10 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>SchemaBot CLI scenarios</title><style>
-*{box-sizing:border-box}body{margin:0;background:#15161f;color:#c3cee2;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;width:1100px;height:670px}header{height:100px;padding:24px 34px;background:#1a1d2b;border-bottom:1px solid #33395a}h1{font-size:25px;letter-spacing:-.5px;margin:0 0 9px;font-weight:600}header p{font-size:14px;margin:0;color:#778faf}.terminal{margin:24px 34px;border:1px solid #33395a;border-radius:8px;height:474px;overflow:hidden;background:#23283d;color:#a5b6d4}.bar{height:37px;background:#1a1d2b;border-bottom:1px solid #33395a;padding:10px 19px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:#778faf}.screen{padding:22px 20px;font:15px/23px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}.command{color:#77abff;font-weight:600;height:35px}#output{margin:0;font:inherit}footer{position:absolute;bottom:22px;left:34px;right:34px;display:flex;justify-content:space-between;font-size:12px;color:#778faf}#caption{color:#c3cee2;font-weight:500}.line{position:absolute;bottom:0;height:3px;background:#77abff;left:0}
+<html lang="en"><head><meta charset="utf-8"><title>SchemaBot CLI scenarios</title><script src="terminal-theme.js"></script><style>
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;width:1100px;height:670px}header{height:100px;padding:24px 34px;background:var(--panel);border-bottom:1px solid var(--border)}h1{font-size:25px;letter-spacing:-.5px;margin:0 0 9px;font-weight:600}header p{font-size:14px;margin:0;color:var(--muted)}.terminal{margin:24px 34px;border:1px solid var(--border);border-radius:8px;height:474px;overflow:hidden;background:var(--background);color:var(--foreground)}.bar{height:37px;background:var(--panel);border-bottom:1px solid var(--border);padding:10px 19px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted)}.screen{padding:22px 20px;font:15px/23px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}.command{color:var(--accent);font-weight:600;height:35px}#output{margin:0;font:inherit}footer{position:absolute;bottom:22px;left:34px;right:34px;display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}#caption{color:var(--text);font-weight:500}.line{position:absolute;bottom:0;height:3px;background:var(--accent);left:0}
 </style></head><body><header><h1 id="title"></h1><p>SchemaBot CLI</p></header><main class="terminal"><div class="bar">shop · staging</div><div class="screen"><div class="command" id="command"></div><pre id="output"></pre></div></main><footer><span id="caption"></span><span>Illustrative timing · selected moments</span></footer><div class="line" id="line"></div><script>
 let demo,timeline,total;
 const escape=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
-// The terminal's colors are the Electron Highlighter theme, so these scenes
-// match the init walkthroughs.
-const colors={30:'#15161f',31:'#ff6c8d',32:'#00ffc3',33:'#ffd7a9',34:'#77abff',35:'#daa4f4',36:'#00fdff',37:'#778faf',90:'#4a6789',91:'#ff6c8d',92:'#00ffc3',93:'#ffd7a9',94:'#77abff',95:'#daa4f4',96:'#00fdff',97:'#c3cee2'};
+const colors=terminalTheme.ansi;
 // xterm256 is a 256-color code as the terminal draws it: the theme's sixteen
 // colors, then the 6x6x6 color cube, then the gray ramp.
 const xterm256=n=>{
@@ -20,7 +18,7 @@ function ansi(raw) {
   const token = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)|\x1b\[([0-9;]*)m/g;
   const span = text => {
     const visibleStyle = hyperlink
-      ? {...style, color: '#77abff', 'text-decoration': 'underline', 'text-underline-offset': '3px'}
+      ? {...style, color: terminalTheme.accent, 'text-decoration': 'underline', 'text-underline-offset': '3px'}
       : style;
     return '<span style="' + Object.entries(visibleStyle).map(([k, v]) => k + ':' + v).join(';') + '">' + escape(text) + '</span>';
   };
@@ -34,7 +32,7 @@ function ansi(raw) {
         const c = codes[i];
         if (c === 0) style = {};
         else if (c === 1) style['font-weight'] = '600';
-        else if (c === 2) style.color = '#778faf';
+        else if (c === 2) style.color = terminalTheme.muted;
         else if (c === 22) delete style['font-weight'];
         else if (c === 39) delete style.color;
         else if (colors[c]) style.color = colors[c];
