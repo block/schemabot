@@ -136,6 +136,8 @@ func (e *rowSecurityReferenceError) Error() string {
 
 func (e *rowSecurityReferenceError) Unwrap() error { return schemadiff.ErrReferencedTableNotFound }
 
+func (e *rowSecurityReferenceError) refusedTables() []string { return []string{e.table} }
+
 // newTableCycleError refuses new tables whose foreign keys form a cycle.
 // pg-sprite creates each table after the tables it references, so a cycle
 // has no order to create its tables in.
@@ -157,6 +159,8 @@ func (e *newTableCycleError) Error() string {
 	}
 	return fmt.Sprintf("These new tables form a foreign key cycle: %s. SchemaBot creates each new table after the tables it references, so it can't create a cycle in one change. Leave one of the keys out, apply, then add that key in a later change.", strings.Join(steps, sep))
 }
+
+func (e *newTableCycleError) refusedTables() []string { return e.tables }
 
 // newTableCycle refuses a cycle, read from its first table by name, so the
 // refusal reads the same whichever table's file found it.
@@ -223,6 +227,8 @@ func (e *rowSecurityReferrerError) Error() string {
 }
 
 func (e *rowSecurityReferrerError) Unwrap() error { return schemadiff.ErrReferencedTableNotFound }
+
+func (e *rowSecurityReferrerError) refusedTables() []string { return []string{e.table} }
 
 // backtickList joins names as `a`, `b` and `c`.
 func backtickList(names []string) string {

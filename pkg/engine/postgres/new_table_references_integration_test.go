@@ -74,9 +74,10 @@ func TestEngineCreatesNewTablesThatReferenceEachOtherInOneChange(t *testing.T) {
 }
 
 // Two new tables whose foreign keys reference each other have no order to be
-// created in. The plan is refused once, naming both tables and the way out,
-// not as a key to a table the target lacks.
-func TestEnginePlanRefusesNewTablesInAForeignKeyCycle(t *testing.T) {
+// created in. Each is blocked under Cannot apply with its file, naming both
+// tables and the way out, not as a key to a table the target lacks, and a new
+// table outside the cycle still plans its create.
+func TestEnginePlanBlocksNewTablesInAForeignKeyCycle(t *testing.T) {
 	files := map[string]string{
 		"teams.sql": `CREATE TABLE teams (
     id bigint PRIMARY KEY,
@@ -86,14 +87,19 @@ func TestEnginePlanRefusesNewTablesInAForeignKeyCycle(t *testing.T) {
     id bigint PRIMARY KEY,
     team_id bigint REFERENCES teams (id)
 );`,
+		"tags.sql": `CREATE TABLE tags (id bigint PRIMARY KEY);`,
 	}
-	_, _, _, _, err := planSetAgainst(t, "new_tables_fk_cycle_test", "", files)
-	require.Error(t, err)
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Contains(t, err.Error(), "These new tables form a foreign key cycle: `teams` references `users` and `users` references `teams`.")
-	assert.NotContains(t, err.Error(), "does not exist")
-	assert.Equal(t, 1, strings.Count(err.Error(), "foreign key cycle:"), "the cycle is refused once")
+	_, _, _, plan, err := planSetAgainst(t, "new_tables_fk_cycle_test", "", files)
+	require.NoError(t, err)
+	cycle := "These new tables form a foreign key cycle: `teams` references `users` and `users` references `teams`."
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 2, "each table of the cycle is blocked: %v", blocked)
+	assert.True(t, strings.HasPrefix(blocked["teams"], "public/teams.sql: "+cycle), blocked["teams"])
+	assert.True(t, strings.HasPrefix(blocked["users"], "public/users.sql: "+cycle), blocked["users"])
+	for _, reason := range blocked {
+		assert.NotContains(t, reason, "does not exist")
+	}
+	assert.Equal(t, []string{"CREATE TABLE public.tags (id bigint PRIMARY KEY)"}, plannedStatements(plan))
 }
 
 // An existing table gains a foreign key to a table the same change creates,
@@ -129,12 +135,12 @@ func TestEngineAddsAKeyFromAnExistingTableToANewOne(t *testing.T) {
 
 // Row security keeps a foreign key and the new table it references out of one
 // change. A file that declares row security is planned against the tables the
-// target already holds, so a key from it to a new table is refused naming the
-// table to apply first, and every such file is listed in the one refusal. A
-// new table that references a new table with row security is refused naming
-// the table to apply first, since that table is created in a change of its
-// own.
-func TestEnginePlanRefusesAKeyRowSecurityKeepsFromItsNewTable(t *testing.T) {
+// target already holds, so a key from it to a new table blocks that file's
+// table under Cannot apply, naming the table to apply first, while the new
+// table plans its create. A new table that references a new table with row
+// security is blocked the same way, since that table is created in a change
+// of its own.
+func TestEnginePlanBlocksAKeyRowSecurityKeepsFromItsNewTable(t *testing.T) {
 	t.Run("referring file declares row security", func(t *testing.T) {
 		files := map[string]string{
 			"documents.sql": "CREATE TABLE documents (id bigint PRIMARY KEY, folder_id bigint REFERENCES folders (id));\n" +
@@ -145,18 +151,20 @@ func TestEnginePlanRefusesAKeyRowSecurityKeepsFromItsNewTable(t *testing.T) {
 				"CREATE POLICY readers ON notes FOR SELECT USING (id = 1);\n",
 			"folders.sql": "CREATE TABLE folders (id bigint PRIMARY KEY);",
 		}
-		_, _, _, _, err := planSetAgainst(t, "rls_referrer_new_table_test", `
+		_, _, _, plan, err := planSetAgainst(t, "rls_referrer_new_table_test", `
   CREATE TABLE public.documents (id bigint PRIMARY KEY);
   ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
   CREATE POLICY readers ON public.documents FOR SELECT USING (id = 1);
   CREATE TABLE public.notes (id bigint PRIMARY KEY);
   ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;
   CREATE POLICY readers ON public.notes FOR SELECT USING (id = 1);`, files)
-		require.Error(t, err)
-		assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed: %v", err)
-		assert.Contains(t, err.Error(), "`documents` declares row security and references `folders`, which this change creates. Apply `folders` first, then `documents`.")
-		assert.Contains(t, err.Error(), "`notes` declares row security and references `folders`, which this change creates. Apply `folders` first, then `notes`.")
-		assert.NotContains(t, err.Error(), "add a schema file")
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"documents": "public/documents.sql: `documents` declares row security and references `folders`, which this change creates. Apply `folders` first, then `documents`.",
+			"notes":     "public/notes.sql: `notes` declares row security and references `folders`, which this change creates. Apply `folders` first, then `notes`.",
+		}, blockedReasons(t, plan))
+		assert.Equal(t, []string{"CREATE TABLE public.folders (id bigint PRIMARY KEY)"}, plannedStatements(plan),
+			"the new table plans, and neither existing table is dropped")
 	})
 
 	t.Run("referenced table declares row security", func(t *testing.T) {
@@ -166,10 +174,13 @@ func TestEnginePlanRefusesAKeyRowSecurityKeepsFromItsNewTable(t *testing.T) {
 				"CREATE POLICY readers ON folders FOR SELECT USING (id = 1);\n",
 			"documents.sql": "CREATE TABLE documents (id bigint PRIMARY KEY, folder_id bigint REFERENCES folders (id));",
 		}
-		_, _, _, _, err := planSetAgainst(t, "new_table_refs_rls_table_test", "", files)
-		require.Error(t, err)
-		assert.True(t, engine.IsPlanRefused(err))
-		assert.Contains(t, err.Error(), "`documents` references `folders`, which this change creates with row security in a change of its own. Apply `folders` first, then `documents`.")
-		assert.NotContains(t, err.Error(), "add a schema file")
+		_, _, _, plan, err := planSetAgainst(t, "new_table_refs_rls_table_test", "", files)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			"documents": "public/documents.sql: `documents` references `folders`, which this change creates with row security in a change of its own. Apply `folders` first, then `documents`.",
+		}, blockedReasons(t, plan))
+		planned := plannedStatements(plan)
+		require.NotEmpty(t, planned)
+		assert.Contains(t, planned[0], "CREATE TABLE public.folders", "the table with row security plans its create")
 	})
 }

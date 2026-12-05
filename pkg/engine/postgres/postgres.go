@@ -740,14 +740,20 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err != nil {
 			return nil, err
 		}
-		refusals := slices.Concat(cycleRefusals, typeRefusals, setRefusals)
-		if refusal := problems.refusal(); refusal != nil && len(refusals) > 0 {
-			slog.Info("PostgreSQL plan lists the schema files to fix; the tables refused for another reason are listed by the plan after them",
-				"database", req.Database, "namespace", namespace, "files", len(problems.problems), "other_refusals", len(refusals))
-			return nil, refusal
-		}
-		if len(refusals) > 0 {
-			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
+		// A table refused for how it joins the rest of the change is
+		// blocked under Cannot apply with its file, like a file refused as
+		// written, and it counts as declared, so it is never dropped.
+		for _, err := range slices.Concat(cycleRefusals, typeRefusals, setRefusals) {
+			refusal, ok := errors.AsType[splitRefusal](err)
+			if !ok {
+				return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: a refusal names no table: %w", namespace, err)
+			}
+			if err := problems.addTableRefusal(namespace, declaredTableFiles, refusal); err != nil {
+				return nil, err
+			}
+			for _, table := range refusal.refusedTables() {
+				desiredTables[table] = true
+			}
 		}
 		if len(problems.problems) > 0 {
 			slog.Info("PostgreSQL plan blocks the tables whose schema files it cannot plan as written and plans the other files",

@@ -153,22 +153,15 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 		})
 	}
 
-	var remaining []engine.TableChange
-	used := map[string]bool{}
-	for _, set := range sets {
-		maps.Copy(used, set.types)
-	}
-	for _, change := range enumChanges {
-		if change.Operation == ddl.StatementCreateType && used[change.Table] {
-			continue
-		}
-		remaining = append(remaining, change)
-	}
 	combined := make([]engine.TableChange, 0, len(sets))
+	// used are the enum types a set's change creates, so each is created
+	// once. A refused set's types stay creates of their own: its tables are
+	// blocked, and the types are what the refusal says to apply first.
+	used := map[string]bool{}
 	for _, set := range sets {
 		if len(set.types) == 0 && len(set.members) == 1 {
 			// The tables this one shares a foreign key with were refused,
-			// so it is a create of its own; the plan is refused with them.
+			// so it is a create of its own, and they are blocked.
 			slog.Debug("PostgreSQL plan keeps a new table as its own create: the new tables it shares a foreign key with were refused",
 				"namespace", namespace, "table", set.members[0].table)
 			combined = append(combined, set.members[0].change)
@@ -184,7 +177,15 @@ func newObjectSets(namespace string, parser ddl.StatementParser, enumChanges []e
 			refusals = append(refusals, refusal)
 			continue
 		}
+		maps.Copy(used, set.types)
 		combined = append(combined, change)
+	}
+	var remaining []engine.TableChange
+	for _, change := range enumChanges {
+		if change.Operation == ddl.StatementCreateType && used[change.Table] {
+			continue
+		}
+		remaining = append(remaining, change)
 	}
 	return remaining, combined, refusals, nil
 }
@@ -378,6 +379,8 @@ func (e *newObjectSetRefusal) Error() string {
 }
 
 func (e *newObjectSetRefusal) Unwrap() error { return e.err }
+
+func (e *newObjectSetRefusal) refusedTables() []string { return e.tables }
 
 // blockedTypeCreates returns the types a member uses whose create the plan
 // does not run as is: blocked, or not planned as a create at all.

@@ -209,9 +209,10 @@ func TestEnginePlanListsASetInTheOrderTheApplyRunsIt(t *testing.T) {
 }
 
 // Two new tables that share a new type each declare an index named
-// shared_idx. pg-sprite would refuse the set at apply, so the plan refuses it
-// and names the rename that fixes it.
-func TestEnginePlanRefusesASetWhoseTablesClaimOneName(t *testing.T) {
+// shared_idx. pg-sprite would refuse the set at apply, so the plan lists both
+// tables under Cannot apply, each with its file, naming the rename that fixes
+// it, and still plans the type's create.
+func TestEnginePlanBlocksASetWhoseTablesClaimOneName(t *testing.T) {
 	files := map[string]string{
 		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
 		"orders.sql": ordersTableFile + `
@@ -222,10 +223,17 @@ CREATE INDEX shared_idx ON orders (status);`,
 );
 CREATE INDEX shared_idx ON refunds (order_status);`,
 	}
-	_, _, _, _, err := planSetAgainst(t, "plan_new_object_set_dup_test", "", files)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "shared_idx")
-	assert.Contains(t, err.Error(), "Rename the object in one of the files")
+	_, _, _, plan, err := planSetAgainst(t, "plan_new_object_set_dup_test", "", files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 2, "both tables of the set are blocked: %v", blocked)
+	for _, table := range []string{"orders", "refunds"} {
+		assert.True(t, strings.HasPrefix(blocked[table], "public/"+table+".sql: `orders` and `refunds` can't be created in one change"), blocked[table])
+		assert.Contains(t, blocked[table], "shared_idx")
+		assert.Contains(t, blocked[table], "Rename the object in one of the files.")
+	}
+	assert.Equal(t, []string{"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')"}, plannedStatements(plan),
+		"the type's create stays in the plan, apart from the refused set")
 }
 
 // order_status appears on the target after a set named after orders was

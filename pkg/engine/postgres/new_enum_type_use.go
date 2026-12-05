@@ -35,6 +35,8 @@ func (e *newEnumTypeUseError) Error() string {
 	return fmt.Sprintf("`%s` uses the enums %s, which this change also creates. Apply them first, then this table.", e.table, list)
 }
 
+func (e *newEnumTypeUseError) refusedTables() []string { return []string{e.table} }
+
 // newEnumTypesUsed returns the enum types this plan creates that a table's
 // definition needs, so a table file whose plan failed can be refused with the
 // step that fixes it. It runs only after the table's own plan failed: a type
