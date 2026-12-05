@@ -881,7 +881,9 @@ fails, the label stays on the type, and the file still lists it.
 
 Two kinds of table are still planned against the live type, and a change
 that names the new label is blocked, naming the file: a table with
-row-level security, and a table in another schema than the type. Apply the
+row-level security, and a table in another schema than the type. A table
+that names the new label and has a foreign key to a column of the type is
+blocked too, because SchemaBot can't plan both in one change. Apply the
 label first, then the table change.
 
 **If the type changed after the plan,** the step is refused, names the labels

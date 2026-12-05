@@ -644,6 +644,13 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 				definition = desired
 				report, table, err = planWithAddedLabels(ctx, pool, req.Database, namespace, filename, desired, reach, alteredEnumTypes, newTables.tables)
+				if refusal, ok := errors.AsType[*addedLabelUseError](err); ok {
+					if !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
+				}
 				if cycle, ok := errors.AsType[*pgstatement.ForeignKeyCycleError](err); ok {
 					refusal := newTableCycle(cycle)
 					slog.Info("PostgreSQL plan refuses new tables whose foreign keys form a cycle; planning the other files to list every refusal",

@@ -419,6 +419,44 @@ func TestEnginePlanLabelAdditionLeavesTablesBoundToTheLiveType(t *testing.T) {
 	assert.Equal(t, []string{"ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'"}, plannedStatements(plan))
 }
 
+// A new table defaults to a label the same plan adds, and its foreign key
+// references a live table's column of the type. The planner stands a
+// different type in for order_status while planning against the added
+// label, and the key cannot reference the live column from it, so the table
+// is blocked with its file, naming the enum and the step that fixes it,
+// rather than with the server's error and advice to correct the file. A
+// table that misspells a label the file does not list keeps the server's
+// error, and the label and the unrelated table still plan.
+func TestEnginePlanTableNamingANewLabelWithAKeyToTheTypeIsBlocked(t *testing.T) {
+	plan, err := planEnumFilesAgainst(t, "plan_enum_label_key_to_type_test", `
+		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
+		CREATE TABLE public.statuses (status public.order_status PRIMARY KEY)`, map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped');`,
+		"statuses.sql": `CREATE TABLE statuses (
+    status order_status PRIMARY KEY
+);`,
+		"refunds.sql": `CREATE TABLE refunds (
+    id bigint PRIMARY KEY,
+    status order_status NOT NULL DEFAULT 'paid' REFERENCES statuses (status)
+);`,
+		"returns.sql": `CREATE TABLE returns (
+    id bigint PRIMARY KEY,
+    status order_status NOT NULL DEFAULT 'payd'
+);`,
+		"notes.sql": `CREATE TABLE notes (id bigint PRIMARY KEY, body text);`,
+	})
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 2, "%v", blocked)
+	assert.Equal(t, "public/refunds.sql: `refunds` uses a label this change adds to the enum `order_status`, and its foreign key references a column of that type. SchemaBot can't plan both in one change. Apply `order_status` first, then this table.",
+		blocked["refunds"])
+	assert.Contains(t, blocked["returns"], "SQLSTATE 22P02", "a misspelled label keeps the server's error")
+	planned := plannedStatements(plan)
+	require.Len(t, planned, 2, "%v", planned)
+	assert.Equal(t, "ALTER TYPE public.order_status ADD VALUE 'paid' BEFORE 'shipped'", planned[0])
+	assert.Contains(t, planned[1], "CREATE TABLE public.notes")
+}
+
 // A table with row-level security is planned against the live type, so a
 // change to it that names a label the same plan adds is blocked, naming its
 // file, the enum, and the step that fixes it. That holds whether the live
