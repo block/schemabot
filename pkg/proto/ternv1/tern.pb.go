@@ -4122,8 +4122,12 @@ type TableProgress struct {
 	// started copying can show how much it will copy. rows_total replaces it
 	// once the engine reports. Unset under the same rules as estimated_bytes.
 	EstimatedRows *int64 `protobuf:"varint,20,opt,name=estimated_rows,json=estimatedRows,proto3,oneof" json:"estimated_rows,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Set on a completed task whose constraints a release removed after the
+	// apply failed or was cancelled: the statement ran, but what it added to the
+	// table is gone.
+	ConstraintsRemoved bool `protobuf:"varint,21,opt,name=constraints_removed,json=constraintsRemoved,proto3" json:"constraints_removed,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *TableProgress) Reset() {
@@ -4294,6 +4298,13 @@ func (x *TableProgress) GetEstimatedRows() int64 {
 		return *x.EstimatedRows
 	}
 	return 0
+}
+
+func (x *TableProgress) GetConstraintsRemoved() bool {
+	if x != nil {
+		return x.ConstraintsRemoved
+	}
+	return false
 }
 
 // SettledControlRequest reports the fate of a durable control request the
@@ -6590,7 +6601,7 @@ const file_tern_proto_rawDesc = "" +
 	"\veta_seconds\x18\x05 \x01(\x03R\n" +
 	"etaSeconds\x12)\n" +
 	"\x10cutover_attempts\x18\x06 \x01(\x05R\x0fcutoverAttempts\x120\n" +
-	"\x14last_cutover_attempt\x18\a \x01(\tR\x12lastCutoverAttemptJ\x04\b\b\x10\tR\x11ready_to_complete\"\x9a\x06\n" +
+	"\x14last_cutover_attempt\x18\a \x01(\tR\x12lastCutoverAttemptJ\x04\b\b\x10\tR\x11ready_to_complete\"\xcb\x06\n" +
 	"\rTableProgress\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1d\n" +
@@ -6618,7 +6629,8 @@ const file_tern_proto_rawDesc = "" +
 	"\tthrottled\x18\x11 \x01(\bR\tthrottled\x12'\n" +
 	"\x0fthrottle_reason\x18\x12 \x01(\tR\x0ethrottleReason\x12,\n" +
 	"\x0festimated_bytes\x18\x13 \x01(\x03H\x00R\x0eestimatedBytes\x88\x01\x01\x12*\n" +
-	"\x0eestimated_rows\x18\x14 \x01(\x03H\x01R\restimatedRows\x88\x01\x01B\x12\n" +
+	"\x0eestimated_rows\x18\x14 \x01(\x03H\x01R\restimatedRows\x88\x01\x01\x12/\n" +
+	"\x13constraints_removed\x18\x15 \x01(\bR\x12constraintsRemovedB\x12\n" +
 	"\x10_estimated_bytesB\x11\n" +
 	"\x0f_estimated_rows\"\xb4\x01\n" +
 	"\x15SettledControlRequest\x12\x1c\n" +

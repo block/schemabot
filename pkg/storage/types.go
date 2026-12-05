@@ -3323,6 +3323,11 @@ type Task struct {
 	// ModeReason is the admitting deployment's reason for ExecutionMode.
 	ModeReason      string
 	CutoverAttempts int // Number of cutover attempts for this shard
+	// ConstraintsRemoved marks a completed task whose constraints a release
+	// removed after the apply failed or was cancelled: the statement ran, but
+	// what it added to the table is gone. The task stays completed, since its
+	// state records what the statement did; this records what became of it.
+	ConstraintsRemoved bool
 
 	// Execution flags
 	IsInstant         bool   // True if INSTANT DDL (no copy needed)

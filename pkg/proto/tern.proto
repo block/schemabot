@@ -1242,6 +1242,10 @@ message TableProgress {
   // started copying can show how much it will copy. rows_total replaces it
   // once the engine reports. Unset under the same rules as estimated_bytes.
   optional int64 estimated_rows = 20;
+  // Set on a completed task whose constraints a release removed after the
+  // apply failed or was cancelled: the statement ran, but what it added to the
+  // table is gone.
+  bool constraints_removed = 21;
 }
 
 // SettledControlRequest reports the fate of a durable control request the

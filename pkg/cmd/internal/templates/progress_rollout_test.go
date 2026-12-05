@@ -1218,3 +1218,27 @@ func TestFormatTargetRollup_UnreportedTargetCountsAtItsOperationState(t *testing
 		assert.Contains(t, out, "• Rows: 500 / 1,000 across 1 of 2 targets")
 	})
 }
+
+// A step that completed on every target, where SchemaBot then removed the
+// constraint it added on some or all of them, never reads as complete on a
+// target that no longer has the constraint.
+func TestWriteProgress_TargetRollupRemovedConstraint(t *testing.T) {
+	for name, tc := range map[string]struct {
+		removed []bool
+		want    string
+	}{
+		"every target": {[]bool{true, true}, "orders: ↩ Constraint added, then removed\n"},
+		"some targets": {[]bool{true, false}, "✓ Complete · ↩ Constraint added, then removed on 1 of 2 targets"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := targetRolloutData([]rolloutTarget{completedTarget(), completedTarget()})
+			data.State = state.Apply.Failed
+			for i := range data.Tables {
+				data.Tables[i].ConstraintsRemoved = tc.removed[i]
+			}
+			out := renderRollout(t, data)
+
+			assert.Contains(t, out, tc.want, "%s", out)
+		})
+	}
+}
