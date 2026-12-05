@@ -172,15 +172,43 @@ func (s *Service) runStorageRetentionPass(ctx context.Context, settings storageR
 	}
 }
 
+// purgeWebhookEventBatch deletes one batch of webhook inbox rows, starting
+// after the row the previous batch finished with. The cursor carries over from
+// batch to batch and from one pass to the next, so a pass reads each row the
+// purge keeps, about one per pull request, once rather than on every batch,
+// and a pass stopped at its batch cap leaves the next pass to continue from
+// there.
+//
+// The cursor goes back to the start whenever a batch comes back short, which is
+// the batch that ends the pass. Starting over is what keeps a row from being
+// kept for good. A row received from now on lands after the cursor. A row the
+// walk has passed can still become deletable behind it: a kept row whose pull
+// request gets a newer covering row, or a failed row whose cool-off ends. The
+// next pass starts from the oldest row and deletes it then. The cursor lives
+// only in memory, so a restarted process starts from the oldest row, and an
+// instance that wins the election again resumes where its own last pass
+// stopped; either way the walk reaches the end and starts over. A failed batch
+// keeps the cursor where it was.
+func (s *Service) purgeWebhookEventBatch(ctx context.Context, age time.Duration, limit int) (int64, error) {
+	deleted, next, err := s.storage.WebhookEvents().DeleteTerminalOlderThan(ctx, age, limit, s.webhookEventPurgeCursor)
+	if err != nil {
+		return deleted, err
+	}
+	if deleted < int64(limit) {
+		next = storage.WebhookEventPurgeCursor{}
+	}
+	s.webhookEventPurgeCursor = next
+	return deleted, nil
+}
+
 // purgeTables purges the webhook inbox, then apply logs when a window is set.
 // The tables are independent, so a failure purging one is kept and the other is
 // still purged; each failure has already been logged by the purge that hit it.
 // Shutdown ends the pass without starting the next table.
 func (s *Service) purgeTables(ctx context.Context, settings storageRetentionSettings) error {
 	var errs []error
-	events := s.storage.WebhookEvents()
 	if err := s.purgeTable(ctx, settings, "webhook_events", settings.webhookEvents,
-		events.CountTerminalOlderThan, events.DeleteTerminalOlderThan); err != nil {
+		s.storage.WebhookEvents().CountTerminalOlderThan, s.purgeWebhookEventBatch); err != nil {
 		errs = append(errs, err)
 	}
 	if ctx.Err() != nil {

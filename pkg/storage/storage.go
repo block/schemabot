@@ -915,9 +915,10 @@ type WebhookEventStore interface {
 
 	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
 	// state (WebhookEventStatesTerminal) and were received more than age ago,
-	// oldest first, and returns how many it deleted. It never deletes a pending,
-	// processing, or retryable row, however old. The cutoff is measured on the
-	// database clock, so clock skew between server pods cannot move it. A caller
+	// oldest first after the cursor after, and returns how many it deleted. It
+	// never deletes a pending, processing, or retryable row, however old. The
+	// cutoff is measured on the database clock, so clock skew between server
+	// pods cannot move it. A caller
 	// that wants to drain a backlog calls it repeatedly until it returns fewer
 	// rows than limit. A short count can also mean another caller deleted part
 	// of the same page or a redelivery reopened a row in it, so a sweep runs
@@ -942,7 +943,16 @@ type WebhookEventStore interface {
 	// that cover nothing (failed outside its cool-off, failed synthesized,
 	// superseded, other event types or actions, rows with no pull request) are
 	// deleted on age alone.
-	DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error)
+	//
+	// The call reads only rows after the cursor after, and returns the cursor to
+	// pass to the next call: the last row it selected to delete, or after itself
+	// when it selected none. Rows received in the same instant are taken in id
+	// order, so a run of calls takes each of them once. A call that deletes
+	// fewer than limit rows either found nothing more to take after the cursor
+	// or lost some rows to a redelivery or a concurrent purge in the meantime.
+	// Either way a caller can start again from the zero value, and
+	// WebhookEventPurgeCursor says why it should.
+	DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int, after WebhookEventPurgeCursor) (int64, WebhookEventPurgeCursor, error)
 
 	// CountTerminalOlderThan returns how many rows DeleteTerminalOlderThan
 	// would be free to delete for the same age: terminal rows received more than

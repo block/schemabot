@@ -58,6 +58,30 @@ const MaxWebhookEventAttempts = 5
 // holds row locks on a table that stores whole payloads.
 const MaxWebhookEventPurgeBatch = 10000
 
+// WebhookEventPurgeCursor marks how far a run of
+// WebhookEventStore.DeleteTerminalOlderThan calls has walked through the
+// webhook inbox, in the order the purge takes rows: received_at, then id. It
+// names the last row the walk has finished with, so the next call starts after
+// it instead of reading again every row the purge keeps, such as the newest
+// covering row of each pull request, that an earlier call already passed.
+//
+// The zero value starts the walk at the row received longest ago. A caller
+// passes back the cursor the previous call returned and otherwise treats it as
+// opaque. A row can become deletable behind the cursor, such as a kept row
+// whose pull request gets a newer covering row, and only a walk that starts
+// from the zero value finds it, so a caller goes back to the zero value once a
+// walk reaches the end.
+type WebhookEventPurgeCursor struct {
+	ReceivedAt time.Time
+	ID         int64
+}
+
+// IsStart reports whether the cursor starts the walk at the row received
+// longest ago.
+func (c WebhookEventPurgeCursor) IsStart() bool {
+	return c.ID == 0
+}
+
 // Cutover policies control how a multi-member rollout sequences the copy and
 // cutover phases of its members: the deployments of a deployments map, or the
 // targets of a targets list, each ordered the same way. The value is resolved from the
