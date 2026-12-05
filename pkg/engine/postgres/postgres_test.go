@@ -471,30 +471,34 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 
 // A changed stored generated expression is refused with its own remedy:
 // declaring the live expression plans no change, and changing it is a
-// rewrite the operator runs outside SchemaBot. The way to run it depends on
-// the server: SET EXPRESSION exists from PostgreSQL 17, so an older server is
-// told to drop the column and add it back, and an unread version keeps the
-// wording true on both.
+// rewrite the operator runs outside SchemaBot. SET EXPRESSION exists from
+// PostgreSQL 17; on an older server the planner shows the drop and re-add
+// instead, and the remedy says what that statement drops and that the next
+// plan adds back what the file declares.
 func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 	const prefix = `statement for table "events" changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then `
-	const suffix = ` and put the new expression back in the file`
+	const setExpression = "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file"
+	const dropAndAdd = `ALTER TABLE public.events DROP COLUMN search, ADD COLUMN search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED`
 	for _, tt := range []struct {
+		name          string
 		serverVersion string
+		dropAndAdd    string
 		change        string
 	}{
-		{serverVersion: "", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", change: "drop the column and add it back with the new expression (PostgreSQL 16 has no SET EXPRESSION) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "not a version", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
+		{name: "unread version", serverVersion: "", change: setExpression},
+		{name: "PostgreSQL 17", serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: setExpression},
+		{name: "PostgreSQL 16", serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back, which drops the column's indexes and constraints too, and the next plan adds back the ones the file declares"},
+		{name: "drop and re-add on an unread version", serverVersion: "not a version", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; this server has no SET EXPRESSION, so the statement drops the column and adds it back, which drops the column's indexes and constraints too, and the next plan adds back the ones the file declares"},
 	} {
-		t.Run(tt.serverVersion, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, stepVerdict{
 				mode:   engine.ExecutionModeBlocked,
-				reason: prefix + tt.change + suffix,
+				reason: prefix + tt.change,
 			}, executionVerdict(pgplan.FormatVersion, tt.serverVersion, pgplan.Statement{
 				Kind:        schemadiff.ChangeSetGeneratedExpression,
 				Disposition: router.DispositionRefuse,
 				Reason:      verdict.ReasonUnsupportedStatement,
+				DropAndAdd:  tt.dropAndAdd,
 			}, "public", "events", nil))
 		})
 	}
