@@ -255,14 +255,19 @@ func TestPullSchemaHandlerAnswersAMissingNamespaceAsNotFound(t *testing.T) {
 			wantError: "Namespace `nope` doesn't exist in `orders`.",
 		},
 		{
-			name:      "control characters in the requested namespace never reach the message",
+			name:      "control characters in the requested namespace are escaped",
 			missing:   &engine.MissingNamespaceError{Namespace: "no\npe\x1b[2J"},
-			wantError: "Namespace `nope[2J` doesn't exist in `orders`.",
+			wantError: `Namespace "no\npe\x1b[2J" doesn't exist in ` + "`orders`.",
 		},
 		{
-			name:      "control characters in a listed namespace never reach the message",
-			missing:   &engine.MissingNamespaceError{Namespace: "nope", Available: []string{"pub\nlic", "app\x1b[2J"}},
-			wantError: "Namespace `nope` doesn't exist in `orders`. Namespaces: `app[2J`, `public`.",
+			name:      "control characters in a listed namespace are escaped and distinct from a plain name",
+			missing:   &engine.MissingNamespaceError{Namespace: "nope", Available: []string{"a\nb", "c\x1b[2Jd", "ab", "plain"}},
+			wantError: "Namespace `nope` doesn't exist in `orders`. Namespaces: " + `"a\nb"` + ", `ab`, " + `"c\x1b[2Jd"` + ", `plain`.",
+		},
+		{
+			name:      "a backtick in a namespace is escaped so it cannot end the code span",
+			missing:   &engine.MissingNamespaceError{Namespace: "x`y", Available: []string{"p`q"}},
+			wantError: `Namespace "x` + "`" + `y" doesn't exist in ` + "`orders`. Namespaces: " + `"p` + "`" + `q".`,
 		},
 	}
 	for _, tt := range tests {
@@ -278,6 +283,8 @@ func TestPullSchemaHandlerAnswersAMissingNamespaceAsNotFound(t *testing.T) {
 			assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
 			assert.Equal(t, tt.wantError, resp.Error)
 			assert.NotContains(t, resp.Error, "Retry", "a missing namespace is not a failure to retry")
+			assert.NotContains(t, resp.Error, "\x1b", "no raw escape byte reaches the message")
+			assert.NotContains(t, resp.Error, "\n", "no raw newline reaches the message")
 		})
 	}
 }

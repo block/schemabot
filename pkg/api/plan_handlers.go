@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -32,7 +34,6 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
-	"github.com/block/schemabot/pkg/ui"
 )
 
 const applyOperationKeyMaxLen = 255
@@ -2070,14 +2071,13 @@ const pullMissingNamespaceListed = 10
 // order and bounded, so the caller picks one instead of guessing again. A target
 // that could not list its namespaces gets the refusal without the list. The
 // requested namespace is caller input and the available ones come from the
-// target, so each is stripped of control characters before it joins a message
+// target, so each is rendered through pullIdentifier before it joins a message
 // the CLI prints to a terminal (AV-8).
 func missingPullNamespaceMessage(database string, missing *engine.MissingNamespaceError) string {
-	requested := ui.TerminalSafeLine(missing.Namespace)
-	safeDatabase := ui.TerminalSafeLine(database)
+	requested := pullIdentifier(missing.Namespace)
 	available := slices.Sorted(slices.Values(missing.Available))
 	if len(available) == 0 {
-		return fmt.Sprintf("Namespace `%s` doesn't exist in `%s`.", requested, safeDatabase)
+		return fmt.Sprintf("Namespace %s doesn't exist in %s.", requested, pullIdentifier(database))
 	}
 	listed := available
 	more := ""
@@ -2087,9 +2087,31 @@ func missingPullNamespaceMessage(database string, missing *engine.MissingNamespa
 	}
 	names := make([]string, len(listed))
 	for i, name := range listed {
-		names[i] = "`" + ui.TerminalSafeLine(name) + "`"
+		names[i] = pullIdentifier(name)
 	}
-	return fmt.Sprintf("Namespace `%s` doesn't exist in `%s`. Namespaces: %s%s.", requested, safeDatabase, strings.Join(names, ", "), more)
+	return fmt.Sprintf("Namespace %s doesn't exist in %s. Namespaces: %s%s.", requested, pullIdentifier(database), strings.Join(names, ", "), more)
+}
+
+// pullIdentifier renders a name in a pull message as a code span. A name that
+// is plain printable text keeps the backtick form. A name with a control or
+// other non-printable character, invalid UTF-8, or a backtick is rendered in Go
+// quoted form instead, such as "a\nb", so no raw control byte reaches the
+// terminal, the name cannot break out of the span, and it stays distinct from a
+// real name that merely lacks those characters.
+func pullIdentifier(name string) string {
+	if isPlainPullIdentifier(name) {
+		return "`" + name + "`"
+	}
+	return strconv.Quote(name)
+}
+
+// isPlainPullIdentifier reports whether name can sit in a backtick code span as
+// written.
+func isPlainPullIdentifier(name string) bool {
+	if !utf8.ValidString(name) {
+		return false
+	}
+	return !strings.ContainsFunc(name, func(r rune) bool { return r == '`' || !strconv.IsPrint(r) })
 }
 
 // callerAbandonedPull reports whether a failed pull ended because the caller
