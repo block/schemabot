@@ -2199,7 +2199,7 @@ func TestLocalClient_ProcessPendingStopControlRequest(t *testing.T) {
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Stop requested: 1 tasks stopped, 0 skipped (caller: cli:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Stop requested: 1 table stopped, 0 skipped (caller: cli:alice)"))
 }
 
 // TestLocalClient_StopSupersedesPendingCutover covers a deferred-cutover apply
@@ -2405,7 +2405,7 @@ func TestLocalClient_ProcessPendingCancelControlRequest(t *testing.T) {
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel requested: 1 tasks cancelled, 0 skipped (caller: cli:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel requested: 1 table cancelled, 0 skipped (caller: cli:alice)"))
 }
 
 // unsettledControlEngine reports a stop or cancel as not settled for its

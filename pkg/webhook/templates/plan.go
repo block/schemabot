@@ -1121,7 +1121,7 @@ func (d MultiEnvPlanCommentData) OffersApply() bool {
 // apply cannot run every target's plan the comment renders. Offering the
 // command there would coach an apply that is refused whatever its flags.
 func writeMemberApplyRefusal(sb *strings.Builder, target, reason string) {
-	reason = escapeProse(strings.Join(strings.Fields(reason), " "))
+	reason = engineReasonMarkdown(strings.Join(strings.Fields(reason), " "))
 	fmt.Fprintf(sb, glyph.Attention+" **This PR cannot apply every target's plan**: target %s: %s.\n\n", inlineCode(target), reason)
 	sb.WriteString("An apply runs every target or none, so nothing runs until that plan can. The schema check keeps blocking merge until every target has the change.\n")
 }
@@ -2883,18 +2883,22 @@ func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema
 }
 
 // writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
-// each change's callouts (presentation.ChangeCallouts) as text beneath its
+// each change's callouts (presentation.SectionCallouts) as text beneath its
 // block. They stay outside the SQL, so the block holds only what the apply
 // runs (UX-10).
 func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables map[string]string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
 	changes := planChangeStatements(statements, tables, dialect)
-	callouts := make([]string, len(changes))
+	sectionSteps := make([][]presentation.ChangeStep, len(changes))
 	for i, change := range changes {
 		steps := make([]presentation.ChangeStep, len(change))
 		for j, stmt := range change {
 			steps[j] = presentation.ChangeStep{CatalogOnly: catalogOnly[stmt], Notes: notes[stmt]}
 		}
-		if lines := presentation.ChangeCallouts(steps); len(lines) > 0 {
+		sectionSteps[i] = steps
+	}
+	callouts := make([]string, len(changes))
+	for i, lines := range presentation.SectionCallouts(sectionSteps) {
+		if len(lines) > 0 {
 			callouts[i] = "\n" + strings.Join(lines, "\n") + "\n"
 		}
 	}
@@ -4081,10 +4085,10 @@ func writeEngineReasonItem(sb *strings.Builder, table, reason string) {
 		fmt.Fprintf(sb, "- %s\n", table)
 		return
 	}
-	fmt.Fprintf(sb, "- %s: %s\n", table, escapeProse(causes[0].Headline))
+	fmt.Fprintf(sb, "- %s: %s\n", table, engineReasonMarkdown(causes[0].Headline))
 	writeEngineReasonSteps(sb, "  ", causes[0].Steps)
 	for _, cause := range causes[1:] {
-		fmt.Fprintf(sb, "  - %s\n", escapeProse(cause.Headline))
+		fmt.Fprintf(sb, "  - %s\n", engineReasonMarkdown(cause.Headline))
 		writeEngineReasonSteps(sb, "    ", cause.Steps)
 	}
 }
@@ -4093,8 +4097,19 @@ func writeEngineReasonItem(sb *strings.Builder, table, reason string) {
 // under the bullet that names the cause.
 func writeEngineReasonSteps(sb *strings.Builder, indent string, steps []string) {
 	for i, step := range steps {
-		fmt.Fprintf(sb, "%s%d. %s\n", indent, i+1, escapeProse(step))
+		fmt.Fprintf(sb, "%s%d. %s\n", indent, i+1, engineReasonMarkdown(step))
 	}
+}
+
+// engineReasonMarkdown renders an engine's reason for refusing a change on one
+// line of Markdown. The code spans the engine wrote around table, type, and
+// relation names, and around the SQL it tells the reader to run, stay code
+// spans; every character outside them is escaped as prose, since the reason
+// carries names from the PR author's schema. A code span renders its contents
+// literally, so a name inside one cannot start a link, an HTML tag, or a
+// mention.
+func engineReasonMarkdown(reason string) string {
+	return mapOutsideCodeSpans(reason, escapeProse)
 }
 
 // writeUnsafeWarning lists the unsafe findings. attributionNotes carries the

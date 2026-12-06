@@ -528,6 +528,13 @@ func isInstantAlter(t TableProgress) bool {
 func writeTableLine(b *strings.Builder, t TableProgress, format string, args ...any) {
 	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", ui.TerminalSafeLine(t.TableName))
 	fmt.Fprintf(b, format, args...)
+	if !t.ConstraintsRemoved {
+		// Whatever state the table is in, the targets that had its constraints
+		// removed are named, as on the PR comment.
+		if clause := presentation.ConstraintsRemovedClause(t.ConstraintsRemovedTargets, len(t.Shards)); clause != "" {
+			b.WriteString(" · " + clause)
+		}
+	}
 	b.WriteString("\n")
 }
 
@@ -571,15 +578,15 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	if t.AcrossTargets && t.BuildWork.IsConcurrentIndexBuild() {
 		return formatIndexBuildAcrossTargets(t)
 	}
-	if keepsAcrossTargetsBar(t) {
+	if t.AcrossTargets && presentation.KeepsBarAcrossTargets(shardTaskStatuses(t), t.RolloutSettled) {
 		if out, ok := formatAcrossTargetsProgress(t); ok {
 			return out
 		}
 	}
-	if isHaltedAcrossTargets(t) {
+	if t.AcrossTargets && presentation.HaltedAcrossTargets(t.Status) {
 		return formatHaltedAcrossTargets(t)
 	}
-	if isPartlyCompletedAcrossTargets(t) {
+	if _, _, partly := presentation.PartlyCompletedAcrossTargets(shardTaskStatuses(t)); t.AcrossTargets && partly {
 		return formatPartlyCompletedAcrossTargets(t)
 	}
 	if isNotStartedAcrossTargets(t) {
@@ -606,6 +613,22 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Apply.Completed:
 		bar := ui.ProgressBarComplete()
 		label := "✓ Complete"
+		if t.ConstraintsRemoved {
+			// The statement ran, but what it added is gone, so the row drops
+			// the full bar that would read as a change still on the table.
+			writeTableLine(&b, t, "↩ %s", presentation.ConstraintsRemovedLabel)
+			if t.DDL != "" {
+				b.WriteString(formatTableDDL(t))
+			}
+			b.WriteString("\n")
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
+		if t.ConstraintsRemovedTargets > 0 {
+			// Some targets kept what the step added and others had it
+			// removed, so the line is complete only on those that kept it.
+			label += " on " + presentation.CoveragePhrase(presentation.TargetNoun, len(t.Shards)-t.ConstraintsRemovedTargets, len(t.Shards))
+		}
 		if isInstantAlter(t) {
 			label = "⚡ Applied instantly"
 		}
@@ -965,10 +988,10 @@ func WriteStopSuccess(data StopData) {
 		fmt.Println("The start requested earlier had not taken effect yet, so this stop withdrew it.")
 	} else {
 		if data.StoppedCount > 0 {
-			fmt.Printf("Stopped:     %d table(s)\n", data.StoppedCount)
+			fmt.Printf("Stopped:     %d %s\n", data.StoppedCount, ui.Pluralize("table", data.StoppedCount))
 		}
 		if data.SkippedCount > 0 {
-			fmt.Printf("Skipped:     %d table(s) (already complete)\n", data.SkippedCount)
+			fmt.Printf("Skipped:     %d %s (already complete)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 		}
 	}
 	fmt.Println()
@@ -995,10 +1018,10 @@ func WriteCancelSuccess(data CancelData) {
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
-		fmt.Printf("Cancelled:   %d table(s)\n", data.CancelledCount)
+		fmt.Printf("Cancelled:   %d %s\n", data.CancelledCount, ui.Pluralize("table", data.CancelledCount))
 	}
 	if data.SkippedCount > 0 {
-		fmt.Printf("Skipped:     %d table(s) (already terminal)\n", data.SkippedCount)
+		fmt.Printf("Skipped:     %d %s (already terminal)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 	}
 	fmt.Println()
 	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
@@ -1033,7 +1056,7 @@ func WriteCancelPending(data CancelPendingData) {
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
-		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
+		fmt.Printf("Cancelling:  %d %s\n", data.CancelledCount, ui.Pluralize("table", data.CancelledCount))
 	}
 	fmt.Println()
 	switch {
@@ -1160,10 +1183,10 @@ func WriteStartSuccess(data StartData) {
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.StartedCount > 0 {
-		fmt.Printf("Resumed:     %d table(s)\n", data.StartedCount)
+		fmt.Printf("Resumed:     %d %s\n", data.StartedCount, ui.Pluralize("table", data.StartedCount))
 	}
 	if data.SkippedCount > 0 {
-		fmt.Printf("Skipped:     %d table(s) (already complete)\n", data.SkippedCount)
+		fmt.Printf("Skipped:     %d %s (already complete)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 	}
 	fmt.Println()
 	fmt.Printf("%sResuming from checkpoint...%s\n", ANSIDim, ANSIReset)

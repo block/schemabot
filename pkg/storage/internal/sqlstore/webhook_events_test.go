@@ -200,12 +200,12 @@ func assertDeleteTerminalOlderThan(t *testing.T, store storage.Storage, db *sql.
 		{"negative limit", retention, -1},
 		{"limit above the largest batch", retention, storage.MaxWebhookEventPurgeBatch + 1},
 	} {
-		deleted, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, tc.age, tc.limit)
+		deleted, _, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, tc.age, tc.limit, storage.WebhookEventPurgeCursor{})
 		require.Error(t, err, tc.name)
 		assert.Equal(t, int64(0), deleted, tc.name)
 	}
 	require.True(t, exists("invalid-args-row"), "an invalid call must delete nothing")
-	deleted, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100)
+	deleted, _, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), deleted)
 
@@ -237,7 +237,7 @@ func assertDeleteTerminalOlderThan(t *testing.T, store storage.Storage, db *sql.
 	}
 	require.True(t, exists("old-"+storage.WebhookEventCompleted), "counting must delete nothing")
 
-	deleted, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100)
+	deleted, _, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(oldTerminal)), deleted, "one old row per terminal state")
 	counted, err = store.WebhookEvents().CountTerminalOlderThan(ctx, retention)
@@ -250,7 +250,7 @@ func assertDeleteTerminalOlderThan(t *testing.T, store storage.Storage, db *sql.
 	for _, state := range oldInFlight {
 		assert.True(t, exists("old-"+state), "old %s row must be kept", state)
 	}
-	deleted, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100)
+	deleted, _, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), deleted, "a second purge finds nothing left")
 
@@ -258,13 +258,13 @@ func assertDeleteTerminalOlderThan(t *testing.T, store storage.Storage, db *sql.
 	seed("batch-oldest", storage.WebhookEventCompleted, old+2*time.Hour)
 	seed("batch-middle", storage.WebhookEventCompleted, old+time.Hour)
 	seed("batch-newest", storage.WebhookEventCompleted, old)
-	deleted, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 2)
+	deleted, _, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 2, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), deleted)
 	assert.False(t, exists("batch-oldest"))
 	assert.False(t, exists("batch-middle"))
 	assert.True(t, exists("batch-newest"), "the limit leaves the newest row for the next call")
-	deleted, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 2)
+	deleted, _, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 2, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), deleted, "the next call takes the rest")
 	assert.False(t, exists("batch-newest"))
@@ -284,7 +284,7 @@ func assertDeleteTerminalOlderThan(t *testing.T, store storage.Storage, db *sql.
 		require.NoError(t, err)
 		require.True(t, created, "the redelivery reopens the completed row")
 	}
-	deleted, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100)
+	deleted, _, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), deleted, "only the row nobody reopened is deleted")
 	assert.False(t, exists("race-purged"))
@@ -450,7 +450,7 @@ func assertPurgeKeepsNewestCoveringRow(t *testing.T, store storage.Storage, db *
 		require.True(t, exists(deliveryID), "counting must delete nothing: %s", deliveryID)
 	}
 
-	deleted, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100)
+	deleted, _, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(wantDeleted)), deleted, "the purge deletes exactly the rows the count reported")
 	for _, deliveryID := range wantDeleted {
@@ -480,7 +480,7 @@ func assertPurgeKeepsNewestCoveringRow(t *testing.T, store storage.Storage, db *
 	counted, err = store.WebhookEvents().CountTerminalOlderThan(ctx, retention)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), counted, "the older row is deletable once the newer row completes")
-	deleted, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100)
+	deleted, _, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), deleted)
 	assert.False(t, exists("older-than-pending"))
@@ -501,7 +501,7 @@ func assertPurgeKeepsNewestCoveringRow(t *testing.T, store storage.Storage, db *
 			storage.WebhookEventPending, "guard-newest")
 		require.NoError(t, hookErr)
 	}
-	deleted, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100)
+	deleted, _, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 100, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), deleted, "only the row still justified by a newer covering row is deleted")
 	assert.False(t, exists("guard-oldest"), "guard-older still covers beneath it")
@@ -513,12 +513,200 @@ func assertPurgeKeepsNewestCoveringRow(t *testing.T, store storage.Storage, db *
 	seed("crowd-protected-1", 13, "head-1", "synchronize", completed, old+3*time.Hour, old+3*time.Hour)
 	seed("crowd-protected-2", 14, "head-1", "synchronize", completed, old+3*time.Hour, old+3*time.Hour)
 	seed("crowd-deletable", 15, "head-1", "synchronize", storage.WebhookEventFailed, old+2*time.Hour, old+2*time.Hour)
-	deleted, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 1)
+	deleted, _, err = store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, 1, storage.WebhookEventPurgeCursor{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), deleted, "the page holds the deletable row, not the protected rows older than it")
 	assert.False(t, exists("crowd-deletable"))
 	assert.True(t, exists("crowd-protected-1"))
 	assert.True(t, exists("crowd-protected-2"))
+}
+
+// A run of purge calls walks the inbox once. Each call starts after the last
+// row the previous call selected, so the rows the purge keeps, here the only
+// covering row of each pull request, are read by the call that passes them
+// and by no later call of the run. A kept row that becomes deletable behind
+// the cursor, because its pull request gets a newer covering row, is left for
+// the next walk that starts from the oldest row, which deletes it.
+func TestWebhookEventStore_PurgeCursorWalksTheInboxOnce(t *testing.T) {
+	clearTables(t)
+	assertPurgeCursorWalksTheInboxOnce(t, NewMySQL(testDB), testDB, MySQLDialect{}, func(query string) string { return query })
+}
+
+// assertPurgeCursorWalksTheInboxOnce seeds kept and deletable rows interleaved
+// in received order, walks them in small pages with the cursor each call
+// returns, and checks where each call left the cursor and what it deleted.
+func assertPurgeCursorWalksTheInboxOnce(t *testing.T, store storage.Storage, db *sql.DB, dialect Dialect, rebind func(string) string) {
+	t.Helper()
+	ctx := t.Context()
+	const repo = "block/cursor"
+	retention := 30 * 24 * time.Hour
+	old := retention + time.Hour
+	ago := func(d time.Duration) string {
+		return dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime,
+			LiteralIntervalAmount(uint64(d.Microseconds())), IntervalMicrosecond)
+	}
+	// seed inserts a synchronize delivery for pr in state, received
+	// receivedAgo ago, and returns its row id. A completed row is the covering
+	// row of its pull request; a superseded row covers nothing.
+	seed := func(deliveryID string, pr int, state string, receivedAgo time.Duration) int64 {
+		t.Helper()
+		_, err := store.WebhookEvents().Create(ctx, &storage.WebhookEvent{
+			DeliveryID: deliveryID, Event: "pull_request", Action: "synchronize",
+			Repository: repo, PullRequest: pr, HeadSHA: deliveryID, Payload: []byte(`{}`),
+		})
+		require.NoError(t, err, deliveryID)
+		_, err = db.ExecContext(ctx, rebind(`UPDATE webhook_events SET state = ?, received_at = `+ago(receivedAgo)+
+			`, completed_at = `+ago(receivedAgo)+`, updated_at = `+ago(receivedAgo)+` WHERE delivery_id = ?`), state, deliveryID)
+		require.NoError(t, err, deliveryID)
+		event, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
+		require.NoError(t, err, deliveryID)
+		require.NotNil(t, event, deliveryID)
+		return event.ID
+	}
+	exists := func(deliveryID string) bool {
+		t.Helper()
+		event, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
+		require.NoError(t, err, deliveryID)
+		return event != nil
+	}
+	purge := func(limit int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor) {
+		t.Helper()
+		deleted, next, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, retention, limit, after)
+		require.NoError(t, err)
+		return deleted, next
+	}
+	completed, superseded := storage.WebhookEventCompleted, storage.WebhookEventSuperseded
+
+	// Oldest first: four kept rows interleaved with six deletable ones.
+	ids := map[string]int64{}
+	for i, row := range []struct {
+		deliveryID string
+		pr         int
+		state      string
+	}{
+		{"kept-1", 1, completed},
+		{"gone-1", 101, superseded},
+		{"gone-2", 102, superseded},
+		{"kept-2", 2, completed},
+		{"gone-3", 103, superseded},
+		{"kept-3", 3, completed},
+		{"gone-4", 104, superseded},
+		{"gone-5", 105, superseded},
+		{"kept-4", 4, completed},
+		{"gone-6", 106, superseded},
+	} {
+		ids[row.deliveryID] = seed(row.deliveryID, row.pr, row.state, old+time.Duration(10-i)*time.Hour)
+	}
+
+	var cursorIDs []int64
+	var deletedPerCall []int64
+	cursor := storage.WebhookEventPurgeCursor{}
+	var walked storage.WebhookEventPurgeCursor
+	for range 10 {
+		deleted, next := purge(2, cursor)
+		deletedPerCall = append(deletedPerCall, deleted)
+		cursorIDs = append(cursorIDs, next.ID)
+		if !next.IsStart() {
+			walked = next
+		}
+		cursor = next
+		if deleted < 2 {
+			break
+		}
+	}
+	assert.Equal(t, []int64{2, 2, 2, 0}, deletedPerCall, "the kept rows never fill a page")
+	assert.Equal(t, []int64{ids["gone-2"], ids["gone-4"], ids["gone-6"], 0}, cursorIDs,
+		"each full page moves the cursor to the last row it selected, and the page that comes back short ends the walk")
+	for _, deliveryID := range []string{"kept-1", "kept-2", "kept-3", "kept-4"} {
+		assert.True(t, exists(deliveryID), "%s is the only covering row of its pull request", deliveryID)
+	}
+
+	// A newer covering row for pull request 1 arrives, so kept-1, far behind the
+	// cursor, becomes deletable. A call after the cursor does not read it again;
+	// the next walk from the oldest row deletes it.
+	seed("kept-1-successor", 1, completed, time.Hour)
+	counted, err := store.WebhookEvents().CountTerminalOlderThan(ctx, retention)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), counted, "kept-1 is now deletable")
+	deleted, next := purge(2, walked)
+	assert.Equal(t, int64(0), deleted, "a call after the cursor does not read the rows behind it")
+	assert.True(t, next.IsStart(), "a call that selects nothing has reached the end of the walk")
+	assert.True(t, exists("kept-1"))
+	deleted, _ = purge(2, storage.WebhookEventPurgeCursor{})
+	assert.Equal(t, int64(1), deleted, "a walk from the oldest row finds the row that became deletable behind the old cursor")
+	assert.False(t, exists("kept-1"))
+	assert.True(t, exists("kept-1-successor"))
+
+	// Rows received in the same instant come in id order, so a walk in pages of
+	// one row takes every deletable row among them once and skips none.
+	sameInstant := []struct {
+		deliveryID string
+		pr         int
+		state      string
+	}{
+		{"same-gone-1", 201, superseded},
+		{"same-kept-1", 21, completed},
+		{"same-gone-2", 202, superseded},
+		{"same-kept-2", 22, completed},
+		{"same-gone-3", 203, superseded},
+	}
+	sameIDs := make([]int64, 0, len(sameInstant))
+	sameIDArgs := make([]any, 0, len(sameInstant))
+	for _, row := range sameInstant {
+		id := seed(row.deliveryID, row.pr, row.state, old)
+		sameIDs = append(sameIDs, id)
+		sameIDArgs = append(sameIDArgs, id)
+	}
+	// One statement stamps them all, so they share received_at to the column's
+	// full precision on both databases.
+	_, err = db.ExecContext(ctx, rebind(`UPDATE webhook_events SET received_at = `+ago(old)+
+		` WHERE id IN (`+placeholders(len(sameIDArgs))+`)`), sameIDArgs...)
+	require.NoError(t, err)
+	deletedPerCall = nil
+	var selected []int64
+	cursor = storage.WebhookEventPurgeCursor{}
+	for range 10 {
+		deleted, next := purge(1, cursor)
+		deletedPerCall = append(deletedPerCall, deleted)
+		if deleted == 1 {
+			selected = append(selected, next.ID)
+		}
+		cursor = next
+		if deleted < 1 {
+			break
+		}
+	}
+	assert.Equal(t, []int64{1, 1, 1, 0}, deletedPerCall, "every call but the last takes a full page")
+	assert.Equal(t, []int64{sameIDs[0], sameIDs[2], sameIDs[4]}, selected,
+		"rows received in the same instant are taken in id order")
+	for _, row := range sameInstant {
+		assert.Equal(t, row.state == completed, exists(row.deliveryID), "%s", row.deliveryID)
+	}
+
+	// A full page whose delete comes back short, because a redelivery reopened
+	// one of its rows between the select and the delete, has not reached the end
+	// of the walk: the cursor still moves to the page's last row, so the next
+	// call continues after it rather than from the oldest row.
+	seed("short-gone-1", 301, superseded, old+3*time.Hour)
+	reopenedID := seed("short-reopened", 302, superseded, old+2*time.Hour)
+	seed("short-gone-2", 303, superseded, old+time.Hour)
+	inbox := store.WebhookEvents().(*webhookEventStore)
+	t.Cleanup(func() { inbox.hooks = webhookEventHooks{} })
+	inbox.hooks.afterPurgeSelect = func() {
+		inbox.hooks.afterPurgeSelect = nil
+		_, hookErr := db.ExecContext(ctx, rebind(`UPDATE webhook_events SET state = ? WHERE delivery_id = ?`),
+			storage.WebhookEventPending, "short-reopened")
+		require.NoError(t, hookErr)
+	}
+	deleted, next = purge(2, storage.WebhookEventPurgeCursor{})
+	assert.Equal(t, int64(1), deleted, "the reopened row is not deleted")
+	assert.Equal(t, reopenedID, next.ID, "a full page keeps the cursor at its last row even when its delete came back short")
+	deleted, next = purge(2, next)
+	assert.Equal(t, int64(1), deleted, "the next call continues after the page")
+	assert.True(t, next.IsStart(), "its page came back short, so the walk has reached the end")
+	assert.False(t, exists("short-gone-1"))
+	assert.False(t, exists("short-gone-2"))
+	assert.True(t, exists("short-reopened"))
 }
 
 // createCoalescingEvent inserts a delivery for the SupersedeIfCovered tests
