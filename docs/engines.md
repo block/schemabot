@@ -113,7 +113,7 @@ pg-sprite migrate --desired schema/orders.sql
 ### When to use SchemaBot
 
 An engine is the lightest way to run a schema change: one binary and a connection string, with
-nothing to set up. Use SchemaBot when you want everything around the change:
+nothing to set up. Reach for SchemaBot when you want any of these around the change:
 
 - **GitOps:** your repository is the source of truth for every environment, and each change follows from a commit.
 - **Guardrails:** lint, review gates, and policies, enforced by the server.
