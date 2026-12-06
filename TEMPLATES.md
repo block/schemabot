@@ -2614,118 +2614,6 @@ schemabot apply -e production
 </details>
 
 <details>
-<summary><a name="multienv-plan-running-apply"></a><strong>Multi-env Plan (Running Apply)</strong></summary>
-
-
-## Schema Change Plan
-
-**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
-
-*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
-
-### Staging
-
-⏳ **`apply-9f2c41d7a3b8e605` is running on this database.** Applying this plan is refused until it finishes. Once it ends, run `schemabot plan -e staging` again.
-
-<details>
-<summary>Show SQL (3 statements)</summary>
-
-```sql
-CREATE TABLE `users` (
-    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
-    `email` varchar(255) NOT NULL,
-    `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
-```
-
-```sql
-CREATE TABLE `orders` (
-    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
-    `user_id` bigint NOT NULL,
-    `total_cents` bigint NOT NULL,
-    `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
-```
-
-```sql
-ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
-```
-
-⏳ Being applied by `apply-9f2c41d7a3b8e605`
-
-</details>
-
-📊 **Table sizes**:
-- `products`: ~1.1 GB
-
-📋 **Plan**: **2** tables to create, **1** table to alter (1 of 3 table changes being applied by `apply-9f2c41d7a3b8e605`)
-
-### Production
-
-<details>
-<summary>Show SQL (3 statements)</summary>
-
-```sql
-CREATE TABLE `users` (
-    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
-    `email` varchar(255) NOT NULL,
-    `created_at` timestamp DEFAULT current_timestamp(),
-    PRIMARY KEY(`id`),
-    INDEX `idx_email`(`email`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
-```
-
-```sql
-CREATE TABLE `orders` (
-    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
-    `user_id` bigint NOT NULL,
-    `total_cents` bigint NOT NULL,
-    `status` varchar(50) NOT NULL DEFAULT 'pending',
-    PRIMARY KEY(`id`),
-    INDEX `idx_user_id`(`user_id`)
-) ENGINE InnoDB,
-  CHARSET utf8mb4,
-  COLLATE utf8mb4_0900_ai_ci;
-```
-
-```sql
-ALTER TABLE `products`
-    ADD INDEX `idx_category_price`(`category`, `price`);
-```
-
-</details>
-
-📊 **Table sizes**:
-- `products`: ~1.1 GB
-
-📋 **Plan**: **2** tables to create, **1** table to alter
-
----
-
-▶️ **To apply** these changes, start with the first environment:
-```
-schemabot apply -e staging
-```
-
-After verifying staging, apply to production:
-```
-schemabot apply -e production
-```
-
-</details>
-
-<details>
 <summary><a name="deployment-drift-clean"></a><strong>Deployment Drift (Clean)</strong></summary>
 
 
@@ -3333,35 +3221,23 @@ ALTER TABLE `refunds`
 </details>
 
 <details>
-<summary><a name="plan-of-a-change-an-apply-is-already-making"></a><strong>Plan Of A Change An Apply Is Already Making</strong></summary>
+<summary><a name="plan-while-an-apply-is-running"></a><strong>Plan While An Apply Is Running</strong></summary>
 
 
 ## Schema Change Plan — Staging
 
-**Database**: `testapp` | **Type**: `PostgreSQL`
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-⏳ **`apply-9f2c41d7a3b8e605` is running on this database.** Applying this plan is refused until it finishes. Once it ends, run `schemabot plan -e staging` again.
-
-#### Schema Name: `app`
 ```sql
-CREATE INDEX CONCURRENTLY orders_status_idx
-    ON app.orders USING btree (status);
+ALTER TABLE `orders`
+    ADD INDEX `idx_status`(`status`);
 ```
 
-⏳ Being applied by `apply-9f2c41d7a3b8e605`
+📋 **Plan**: **1** table to alter
 
-```sql
-CREATE UNIQUE INDEX CONCURRENTLY events_name_key
-    ON app.events USING btree (name);
-```
-
-ℹ️ Rebuilds invalid index `app.events_name_key`:
-- Once no build is running on it, the apply drops the invalid copy and builds it again.
-- The build fails while rows repeat its key (`name`).
-
-📋 **Plan**: **2** indexes to create (1 of 2 table changes being applied by `apply-9f2c41d7a3b8e605`)
+⏳ `apply-9f2c41d7a3b8e605` from [#482](https://github.com/block/schemabot/pull/482) is still running on this database. Applying this plan is refused until it finishes. Once it ends, run `schemabot plan -e staging` again.
 
 
 ---

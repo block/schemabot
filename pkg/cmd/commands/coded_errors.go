@@ -39,16 +39,11 @@ func (e *UnsafeChangesBlockedError) ErrorCode() string {
 // ActiveSchemaChangeError is the refusal of an apply or rollback while a schema
 // change already holds its database, for output with nowhere to print the
 // guidance. ErrorCode names it for JSON output with the API's code for the
-// same refusal, and ActiveApply hands JSON output the apply that holds the
-// database, so a script reads its identifier without parsing the sentence.
+// same refusal.
 type ActiveSchemaChangeError struct {
 	// Summary is the sentence that names the holder and the command that
 	// watches it.
-	Summary     string
-	ApplyID     string
-	State       string
-	Database    string
-	Environment string
+	Summary string
 }
 
 func (e *ActiveSchemaChangeError) Error() string { return e.Summary }
@@ -56,9 +51,3 @@ func (e *ActiveSchemaChangeError) Error() string { return e.Summary }
 // ErrorCode is the API's code for a request refused because another apply
 // already holds the target.
 func (e *ActiveSchemaChangeError) ErrorCode() string { return apitypes.ErrCodeActiveApplyExists }
-
-// ActiveApply is the apply that holds the database, with its state and the
-// database and environment it holds.
-func (e *ActiveSchemaChangeError) ActiveApply() (applyID, state, database, environment string) {
-	return e.ApplyID, e.State, e.Database, e.Environment
-}

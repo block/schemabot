@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 
 	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
@@ -22,21 +21,16 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
-const (
-	runningApplyID = "apply-webhook-running"
-	// runningApplyOtherDDL is a statement the PR's plan does not contain.
-	runningApplyOtherDDL = "ALTER TABLE `users` ADD COLUMN `nickname` varchar(64)"
-)
+const runningApplyID = "apply-webhook-running"
 
 // newRunningApplyPlanFlow serves a PR proposing a users table, with an apply in
-// staging that holds dbName and was created from a stored plan making the one
-// statement applyDDL. The operator stays stopped so the seeded apply keeps the
-// state it is given.
-func newRunningApplyPlanFlow(t *testing.T, dbName, applyDDL string, wrapStorage func(storage.Storage) storage.Storage, environments ...string) (*Handler, *planFlowResult) {
+// staging that holds dbName. The operator stays stopped so the seeded apply
+// keeps the state it is given.
+func newRunningApplyPlanFlow(t *testing.T, dbName string, wrapStorage func(storage.Storage) storage.Storage, environments ...string) (*Handler, *planFlowResult) {
 	t.Helper()
 	svc := setupE2EServiceOpts(t, dbName, e2eServiceOpts{skipOperator: true, wrapStorage: wrapStorage})
 	configureE2EServiceEnvironments(t, svc, dbName, environments...)
-	seedRunningApply(t, svc, dbName, applyDDL)
+	seedRunningApply(t, svc, dbName)
 
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
@@ -49,37 +43,24 @@ func newRunningApplyPlanFlow(t *testing.T, dbName, applyDDL string, wrapStorage 
 	return newE2EHandler(t, svc, client), result
 }
 
-// seedRunningApply stores a running apply of dbName in staging, created from a
-// plan whose one statement is applyDDL on users, made for the environment's
-// one member and started from the CLI so it belongs to no PR. It is ended when the test ends, because the storage is
-// shared with other tests.
-func seedRunningApply(t *testing.T, svc *api.Service, dbName, applyDDL string) {
+// seedRunningApply stores a running apply of dbName in staging that came from
+// pull request 482 of the repository the plan is requested in. It is ended when
+// the test ends, because the storage is shared with other tests.
+func seedRunningApply(t *testing.T, svc *api.Service, dbName string) {
 	t.Helper()
 	ctx := t.Context()
 	st := svc.Storage()
 	member, err := svc.Config().ResolvePrimaryDatabaseTarget(dbName, "staging")
 	require.NoError(t, err)
-	planID, err := st.Plans().Create(ctx, &storage.Plan{
-		PlanIdentifier: "plan-" + dbName,
-		Database:       dbName,
-		DatabaseType:   storage.DatabaseTypeMySQL,
-		Deployment:     member.Deployment,
-		Target:         member.Target,
-		Environment:    "staging",
-		Namespaces: map[string]*storage.NamespacePlanData{dbName: {Tables: []storage.TableChange{
-			{Namespace: dbName, Table: "users", Operation: "create", DDL: applyDDL},
-		}}},
-		CreatedAt: time.Now(),
-	})
-	require.NoError(t, err)
 	apply := &storage.Apply{
 		ApplyIdentifier: runningApplyID + "-" + dbName,
-		PlanID:          planID,
 		Database:        dbName,
 		DatabaseType:    storage.DatabaseTypeMySQL,
 		Environment:     "staging",
 		Deployment:      member.Deployment,
 		Engine:          storage.EngineSpirit,
+		Repository:      "octocat/hello-world",
+		PullRequest:     482,
 		State:           state.Apply.Running,
 		Options:         storage.MarshalApplyOptions(storage.ApplyOptions{}),
 	}
@@ -91,21 +72,19 @@ func seedRunningApply(t *testing.T, svc *api.Service, dbName, applyDDL string) {
 	})
 }
 
-// A plan comment made while an apply holds the database says which apply it is
-// and that an apply of the plan is refused until it ends, and marks the
-// statement that apply is already making, so the author reading the plan knows
-// the change is in flight and does not apply it again.
-func TestE2EPlanCommandNamesTheRunningApplyAndMarksWhatItCovers(t *testing.T) {
+// A plan comment made while an apply from another PR holds the database says,
+// once and below the plan summary, which apply it is, the PR it came from, and
+// that an apply of the plan is refused until it ends.
+func TestE2EPlanCommandNamesTheRunningApplyBelowThePlan(t *testing.T) {
 	dbName := "webhook_plan_running_apply"
-	h, result := newRunningApplyPlanFlow(t, dbName, baseSchemaUsersTable, nil)
+	h, result := newRunningApplyPlanFlow(t, dbName, nil)
 
 	body := requestPlan(t, h, result, "schemabot plan -e staging")
 
-	assert.Contains(t, body, "⏳ **`"+runningApplyID+"-"+dbName+"` is running on this database.**")
-	assert.Contains(t, body, "Applying this plan is refused until it finishes. Once it ends, run `schemabot plan -e staging` again.")
+	notice := "⏳ `" + runningApplyID + "-" + dbName + "` from [#482](https://github.com/octocat/hello-world/pull/482) is still running on this database. Applying this plan is refused until it finishes. Once it ends, run `schemabot plan -e staging` again."
+	require.Equal(t, 1, strings.Count(body, notice))
 	assert.Contains(t, body, "CREATE TABLE `users`", "the plan itself still posts")
-	assert.Contains(t, body, "⏳ Being applied by `"+runningApplyID+"-"+dbName+"`", "the statement the apply is making is marked")
-	assert.Contains(t, body, "(1 of 1 table change being applied by `"+runningApplyID+"-"+dbName+"`)", "the summary counts the table changes the apply is making")
+	assert.Greater(t, strings.Index(body, notice), strings.Index(body, "📋 **Plan**"), "the notice follows the plan summary")
 }
 
 // The plan for every environment, which a bare `schemabot plan` and a push
@@ -113,60 +92,26 @@ func TestE2EPlanCommandNamesTheRunningApplyAndMarksWhatItCovers(t *testing.T) {
 // and only there.
 func TestE2EMultiEnvPlanNamesTheRunningApplyInItsEnvironment(t *testing.T) {
 	dbName := "webhook_multienv_plan_running_apply"
-	h, result := newRunningApplyPlanFlow(t, dbName, baseSchemaUsersTable, nil, "production")
+	h, result := newRunningApplyPlanFlow(t, dbName, nil, "production")
 
 	body := requestPlan(t, h, result, "schemabot plan")
 
-	apply := "`" + runningApplyID + "-" + dbName + "`"
-	assert.Equal(t, 1, strings.Count(body, "⏳ **"+apply+" is running on this database.**"), "only the staging section names the apply")
-	assert.Equal(t, 1, strings.Count(body, "⏳ Being applied by "+apply), "only staging's statement is marked")
+	assert.Equal(t, 1, strings.Count(body, "is still running on this database"), "only the staging section names the apply")
 	assert.Contains(t, body, "run `schemabot plan -e staging` again.")
 	assert.NotContains(t, body, "run `schemabot plan -e production` again.")
-}
-
-// A running apply that makes some other change is still named, since the plan's
-// apply is refused while it holds the database, but no statement of the plan is
-// marked as being applied by it.
-func TestE2EPlanCommandNamesTheRunningApplyWithoutMarkingAnotherChange(t *testing.T) {
-	dbName := "webhook_plan_running_apply_other"
-	h, result := newRunningApplyPlanFlow(t, dbName, runningApplyOtherDDL, nil)
-
-	body := requestPlan(t, h, result, "schemabot plan -e staging")
-
-	assert.Contains(t, body, "is running on this database.**")
-	assert.NotContains(t, body, "Being applied by")
-	assert.NotContains(t, body, "table change being applied by", "the summary counts none")
-	assert.Contains(t, body, "CREATE TABLE `users`")
-}
-
-// An apply that has ended no longer holds the database, so the plan names none.
-func TestE2EPlanCommandNamesNoApplyThatHasEnded(t *testing.T) {
-	dbName := "webhook_plan_running_apply_ended"
-	h, result := newRunningApplyPlanFlow(t, dbName, baseSchemaUsersTable, nil)
-	apply, err := h.service.Storage().Applies().GetByApplyIdentifier(t.Context(), runningApplyID+"-"+dbName)
-	require.NoError(t, err)
-	apply.State = state.Apply.Completed
-	require.NoError(t, h.service.Storage().Applies().Update(t.Context(), apply))
-
-	body := requestPlan(t, h, result, "schemabot plan -e staging")
-
-	assert.NotContains(t, body, "is running on this database")
-	assert.NotContains(t, body, "Being applied by")
-	assert.Contains(t, body, "CREATE TABLE `users`")
 }
 
 // When the applies on the database cannot be read, the plan still posts, with no
 // notice: the apply reads them again and is the one that refuses.
 func TestE2EPlanCommandPostsWithoutTheNoticeWhenTheRunningApplyReadFails(t *testing.T) {
 	dbName := "webhook_plan_running_apply_unreadable"
-	h, result := newRunningApplyPlanFlow(t, dbName, baseSchemaUsersTable, func(st storage.Storage) storage.Storage {
+	h, result := newRunningApplyPlanFlow(t, dbName, func(st storage.Storage) storage.Storage {
 		return &activeAppliesFailingStorage{Storage: st}
 	})
 
 	body := requestPlan(t, h, result, "schemabot plan -e staging")
 
-	assert.NotContains(t, body, "is running on this database")
-	assert.NotContains(t, body, "Being applied by")
+	assert.NotContains(t, body, "is still running on this database")
 	assert.Contains(t, body, "CREATE TABLE `users`", "the plan itself still posts")
 }
 

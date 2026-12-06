@@ -59,11 +59,7 @@ func refuseActiveSchemaChange(database, environment string, output OutputFormat,
 		return &ActiveSchemaChangeError{
 			Summary: fmt.Sprintf("schema change already in progress: %s (%s) holds %s in %s; apply is refused until it finishes. Watch it: %s",
 				applyID, strings.ToLower(state.Label(state.NormalizeState(ui.TerminalSafeLine(active.State)))), database, environment,
-				templates.ControlCommand("status", applyID, environment)),
-			ApplyID:     applyID,
-			State:       ui.TerminalSafeLine(active.State),
-			Database:    database,
-			Environment: environment,
+				templates.ControlCommand("progress", applyID, environment)),
 		}
 	}
 	fmt.Println()

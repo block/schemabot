@@ -2,7 +2,6 @@ package templates
 
 import (
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -1174,71 +1173,20 @@ func PreviewCommentPlanFrozenApproval() string {
 	return RenderPlanComment(data)
 }
 
-// PreviewCommentPlanRunningApply renders a PostgreSQL plan made while an apply
-// is already building one of its indexes. The notice says an apply of the plan
-// is refused until that apply ends, the covered index carries the apply that
-// is making it and no rebuild note, and the invalid index no running apply
-// covers keeps its note.
+// PreviewCommentPlanRunningApply renders a plan made while an apply from
+// another pull request is already running on the database: the notice below
+// the plan summary links that pull request and says an apply of the plan is
+// refused until it finishes.
 func PreviewCommentPlanRunningApply() string {
-	covered := "CREATE INDEX CONCURRENTLY orders_status_idx ON app.orders (status);"
-	rebuilt := "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON app.events (name);"
 	return RenderPlanComment(PlanCommentData{
-		Database: "testapp", SchemaName: "app", Environment: "staging",
+		Database: "testapp", SchemaName: "testapp", Environment: "staging",
 		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
-		DatabaseType: "postgres",
-		RunningApply: &RunningApplyNotice{ApplyID: "apply-9f2c41d7a3b8e605", State: "running"},
+		IsMySQL: true, DatabaseType: "mysql",
+		RunningApply: &RunningApplyNotice{ApplyID: "apply-9f2c41d7a3b8e605", State: "running", Repository: previewRepository, PullRequest: 482},
 		Changes: []KeyspaceChangeData{{
-			Keyspace:       "app",
-			Statements:     []string{covered, rebuilt},
-			BeingAppliedBy: map[string]string{covered: "apply-9f2c41d7a3b8e605"},
-			Notes: map[string][]string{rebuilt: {
-				"Rebuilds invalid index `app.events_name_key`:\n" +
-					"Once no build is running on it, the apply drops the invalid copy and builds it again.\n" +
-					"The build fails while rows repeat its key (`name`).",
-			}},
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"},
 		}},
-	})
-}
-
-// PreviewCommentMultiEnvPlanRunningApply renders a multi-environment plan
-// where an apply is already making staging's change: the staging section
-// carries the notice and the mark, and production, where nothing is running,
-// shows none.
-func PreviewCommentMultiEnvPlanRunningApply() string {
-	changes := samplePlanChanges()
-	marked := slices.Clone(changes)
-	marked[0].BeingAppliedBy = map[string]string{
-		changes[0].Statements[2]: "apply-9f2c41d7a3b8e605",
-	}
-	return RenderMultiEnvPlanComment(MultiEnvPlanCommentData{
-		Database:     "testapp",
-		SchemaName:   "testapp",
-		HeadSHA:      previewHeadSHA,
-		Repository:   previewRepository,
-		IsMySQL:      true,
-		DatabaseType: "mysql",
-		RequestedBy:  previewRequestedBy,
-		Environments: []string{"staging", "production"},
-		Plans: map[string]*PlanCommentData{
-			"staging": {
-				Database:     "testapp",
-				Environment:  "staging",
-				RequestedBy:  previewRequestedBy,
-				IsMySQL:      true,
-				DatabaseType: "mysql",
-				RunningApply: &RunningApplyNotice{ApplyID: "apply-9f2c41d7a3b8e605", State: "running"},
-				Changes:      marked,
-			},
-			"production": {
-				Database:     "testapp",
-				Environment:  "production",
-				RequestedBy:  previewRequestedBy,
-				IsMySQL:      true,
-				DatabaseType: "mysql",
-				Changes:      changes,
-			},
-		},
-		Errors: map[string]string{},
 	})
 }
 

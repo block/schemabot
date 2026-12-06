@@ -2038,7 +2038,7 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 ### Plan while a change is running
 
-A plan made while an apply holds the database says so, so nobody applies a change that is already in flight. The plan names the running apply, and marks each statement that apply is already making.
+A plan made while an apply holds the database says so, so nobody applies a change that is already in flight. The plan names the running apply and the pull request it came from, and says an apply of the plan is refused until it finishes.
 
 ```sh
 schemabot plan -e staging
@@ -2047,28 +2047,17 @@ schemabot plan -e staging
 Output excerpt:
 
 ```text
-⏳ apply-example-73 is running on this database; apply is refused until it finishes. Watch it: schemabot status apply-example-73 -e staging
+📋 Plan: 1 table to alter
 
-     ~ orders
-       ALTER TABLE `orders`
-           ADD INDEX `idx_status`(`status`);
-       ⏳ being applied by apply-example-73
-
-     ~ invoices
-       ALTER TABLE `invoices`
-           ADD COLUMN `note` varchar(255);
-
-📋 Plan: 2 tables to alter (1 of 2 table changes being applied by apply-example-73)
+⏳ apply-example-73 from block/example#482 is still running on this database. Applying this plan is refused until it finishes. Watch it: schemabot progress apply-example-73 -e staging
 ```
 
-The counts are the plan's own, as the PR comment reports them. The last clause says how many of the plan's table changes the running apply is already making. It speaks only about table changes, never about the VSchema changes or finalizes the summary may also count. A statement is marked only when the running apply makes that exact change: the same namespace, table and statement, compared after the dialect's parser normalizes layout, on the same rollout member (deployment and target together) and, for a sharded plan, on the same shard. Each member's operation is matched against the plan that operation runs. A group of members that run one plan is marked only for a statement the apply makes on every member of the group. A different statement on the same table, or the same statement on another table, is not marked. The apply is still refused, whatever the plan marks, until the running apply ends.
-
-A marked statement carries no invalid-index rebuild note, since the running apply owns that rebuild. An invalid index the running apply does not make keeps its note. The PR plan comment shows the same notice above the changes, and the same mark beneath each statement, in the environment whose database the apply holds.
+The PR plan comment shows the same notice below the plan summary, in the environment whose database the apply holds, with the pull request as a link, or "from this PR" when the apply came from the pull request the comment is on. It ends in the command to plan again once the apply ends. An apply started from the CLI has no pull request, so the notice leaves out the "from" part. While a running apply holds the database, the plan carries no invalid-index rebuild note, since the apply may be the one building the index; plan again once it ends to see the notes.
 
 <details>
 <summary>API equivalent</summary>
 
-`POST /api/plan` carries the holder in `running_apply` and the marks in `being_applied_by` on each table change. Both are omitted when no apply holds the database. A plan for the whole database asks about every deployment of the environment; a plan narrowed to one rollout member asks about that member's deployment. An apply that has ended no longer holds the database, so it is never named. `state` is the running apply's own state, such as `running` or `waiting_for_cutover`, and `being_applied_by` is the `apply_id` of `running_apply`.
+`POST /api/plan` carries the holder in `running_apply`, omitted when no apply holds the database. A plan for the whole database asks about every deployment of the environment; a plan narrowed to one rollout member asks about that member's deployment. An apply that has ended no longer holds the database, so it is never named. `state` is the running apply's own state, such as `running` or `waiting_for_cutover`. `repository` and `pull_request` are the pull request the apply came from, each omitted for an apply started from the CLI.
 
 ```json
 {
@@ -2077,39 +2066,21 @@ A marked statement carries no invalid-index rebuild note, since the running appl
   "environment": "staging",
   "running_apply": {
     "apply_id": "apply-example-73",
-    "state": "running"
-  },
-  "changes": [
-    {
-      "namespace": "shop",
-      "table_changes": [
-        {
-          "table_name": "orders",
-          "namespace": "shop",
-          "ddl": "ALTER TABLE `orders` ADD INDEX `idx_status`(`status`)",
-          "change_type": "ALTER",
-          "being_applied_by": "apply-example-73"
-        },
-        {
-          "table_name": "invoices",
-          "namespace": "shop",
-          "ddl": "ALTER TABLE `invoices` ADD COLUMN `note` varchar(255)",
-          "change_type": "ALTER"
-        }
-      ]
-    }
-  ]
+    "state": "running",
+    "repository": "block/example",
+    "pull_request": 482
+  }
 }
 ```
 
-`apply` run while a change is running is refused before it plans. With `-o json` the refusal is one JSON error on stdout, with the running apply's identifier and state, and the command exits non-zero:
+`apply` run while a change is running is refused before it plans. With `-o json` the refusal is one JSON error on stdout, and the command exits non-zero:
 
 ```sh
 schemabot apply -e staging -o json
 ```
 
 ```json
-{"error":{"code":"active_apply_exists","message":"schema change already in progress: apply-example-73 (running) holds shop in staging; apply is refused until it finishes. Watch it: schemabot status apply-example-73 -e staging","apply_id":"apply-example-73","apply_state":"running","database":"shop","environment":"staging"}}
+{"error":{"code":"active_apply_exists","message":"schema change already in progress: apply-example-73 (running) holds shop in staging; apply is refused until it finishes. Watch it: schemabot progress apply-example-73 -e staging"}}
 ```
 
 </details>

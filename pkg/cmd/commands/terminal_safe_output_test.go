@@ -281,15 +281,6 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 		assertNoServerControlRunes(t, output)
 	})
 
-	t.Run("statement being applied", func(t *testing.T) {
-		output := captureOutput(t, func() {
-			changes := []templates.DDLChange{{ChangeType: "alter", TableName: "orders", DDL: "ALTER TABLE orders ADD COLUMN a INT", BeingAppliedBy: hostileServerText}}
-			templates.WriteSQLChanges(changes, schema.DialectMySQL)
-			templates.WritePlanSummary(changes)
-		})
-		assertNoServerControlRunes(t, output)
-	})
-
 	t.Run("stored plan header", func(t *testing.T) {
 		result := hostile[apitypes.StoredPlanResponse]()
 		result.PullRequest = 0

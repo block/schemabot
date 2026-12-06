@@ -823,9 +823,8 @@ const MetadataVSchemaGeneratedOnly = "vschema_generated_only"
 // InvalidIndexRebuildNotePrefix starts the first line of the note an engine
 // attaches to a statement that rebuilds an invalid index, which tells the
 // reviewer the create replaces an index an unfinished build left behind. The
-// control plane withholds that note from a statement an apply already running
-// on the database is making, because the apply, not this plan, then owns the
-// rebuild.
+// control plane withholds it from a plan made while an apply runs on the
+// database, since that apply may be the one building the index.
 const InvalidIndexRebuildNotePrefix = "Rebuilds invalid index "
 
 // IsInvalidIndexRebuildNote reports whether note is the invalid-index rebuild

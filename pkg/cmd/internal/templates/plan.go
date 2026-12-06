@@ -119,10 +119,6 @@ type DDLChange struct {
 	// Refused marks a change an engine refuses. The summary counts it as
 	// refused rather than as work, so it never reads as a table to alter.
 	Refused bool
-	// BeingAppliedBy is the identifier of the running apply already making
-	// this change. It is shown beneath the statement, and the summary names
-	// how many changes it covers, so a reader does not apply them again.
-	BeingAppliedBy string
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -238,7 +234,7 @@ func ddlChangesEqual(a, b []DDLChange) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].ChangeType != b[i].ChangeType || a[i].DDL != b[i].DDL || a[i].TableName != b[i].TableName || a[i].BeingAppliedBy != b[i].BeingAppliedBy {
+		if a[i].ChangeType != b[i].ChangeType || a[i].DDL != b[i].DDL || a[i].TableName != b[i].TableName {
 			return false
 		}
 	}
@@ -285,9 +281,6 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 		for i, statement := range change {
 			// DDL uses the target dialect; only MySQL statements are combined.
 			fmt.Print(formatProgressDDLForDialect(dialect, statement.DDL))
-			if statement.BeingAppliedBy != "" {
-				fmt.Println(indentContent + BeingAppliedByMark(statement.BeingAppliedBy))
-			}
 			steps[i] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
 		}
 		// Callouts follow the statements as text, outside their SQL (UX-10).
@@ -331,10 +324,6 @@ func combineAlterStatements(changes []DDLChange) []DDLChange {
 	type tableAlters struct {
 		tableName string
 		clauses   []string // ALTER clauses without "ALTER TABLE `name`" prefix
-		// beingAppliedBy is the running apply every clause so far is being
-		// applied by. A combined statement is marked only when every clause
-		// it combines is, by the same apply.
-		beingAppliedBy string
 	}
 
 	var result []DDLChange
@@ -359,17 +348,12 @@ func combineAlterStatements(changes []DDLChange) []DDLChange {
 
 		if _, exists := altersByTable[change.TableName]; !exists {
 			altersByTable[change.TableName] = &tableAlters{
-				tableName:      change.TableName,
-				clauses:        []string{},
-				beingAppliedBy: change.BeingAppliedBy,
+				tableName: change.TableName,
+				clauses:   []string{},
 			}
 			tableOrder = append(tableOrder, change.TableName)
 		}
-		combining := altersByTable[change.TableName]
-		combining.clauses = append(combining.clauses, clause)
-		if combining.beingAppliedBy != change.BeingAppliedBy {
-			combining.beingAppliedBy = ""
-		}
+		altersByTable[change.TableName].clauses = append(altersByTable[change.TableName].clauses, clause)
 	}
 
 	// Build combined ALTER statements in order
@@ -378,19 +362,17 @@ func combineAlterStatements(changes []DDLChange) []DDLChange {
 		if len(alters.clauses) == 1 {
 			// Single ALTER, reconstruct
 			result = append(result, DDLChange{
-				ChangeType:     "ALTER",
-				TableName:      tableName,
-				DDL:            fmt.Sprintf("ALTER TABLE `%s` %s", tableName, alters.clauses[0]),
-				BeingAppliedBy: alters.beingAppliedBy,
+				ChangeType: "ALTER",
+				TableName:  tableName,
+				DDL:        fmt.Sprintf("ALTER TABLE `%s` %s", tableName, alters.clauses[0]),
 			})
 		} else {
 			// Multiple ALTERs, combine with commas
 			combined := fmt.Sprintf("ALTER TABLE `%s` %s", tableName, strings.Join(alters.clauses, ", "))
 			result = append(result, DDLChange{
-				ChangeType:     "ALTER",
-				TableName:      tableName,
-				DDL:            combined,
-				BeingAppliedBy: alters.beingAppliedBy,
+				ChangeType: "ALTER",
+				TableName:  tableName,
+				DDL:        combined,
 			})
 		}
 	}
@@ -445,7 +427,7 @@ func WritePlanSummary(changes []DDLChange) {
 func WritePlanSummaryRefusing(changes []DDLChange, withoutStatement int) {
 	parts := ddlSummaryParts(changes, withoutStatement)
 	if len(parts) > 0 {
-		fmt.Printf("📋 Plan: %s%s\n", strings.Join(parts, ", "), BeingAppliedSummary(changes))
+		fmt.Printf("📋 Plan: %s\n", strings.Join(parts, ", "))
 	}
 	fmt.Println() // Blank line after summary for separation
 }
@@ -467,7 +449,7 @@ func WritePlanSummaryWithVSchema(ddlChanges []DDLChange, vschemaChanges []VSchem
 // WritePlanSummaryRefusing does.
 func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes, withoutStatement int) {
 	if parts := planSummaryParts(ddlChanges, vschemaChanges, finalizes, withoutStatement); len(parts) > 0 {
-		fmt.Printf("📋 Plan: %s%s\n", strings.Join(parts, ", "), BeingAppliedSummary(ddlChanges))
+		fmt.Printf("📋 Plan: %s\n", strings.Join(parts, ", "))
 		fmt.Println()
 	}
 }
