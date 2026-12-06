@@ -1391,15 +1391,17 @@ func tableFacts(table TableProgressData, work apitypes.BuildWork) presentation.T
 
 // writeTableDetails writes a table's detail lines as list items. A note is
 // set apart in italics after the info glyph, with its docs link inside the
-// span. Engine prose in a note is escaped like any other, so a delimiter in it
-// cannot end the italic span and a mention in it notifies nobody.
+// span. A note renders like an engine reason: the engine's code spans stay
+// code, and the prose around them is escaped, so a delimiter in it cannot end
+// the italic span and a mention in it notifies nobody. The note is folded onto
+// one line first, so no span can reach a second line and open a block.
 func writeTableDetails(sb *strings.Builder, details []presentation.TableDetail) {
 	for _, d := range details {
 		if !d.Note {
 			fmt.Fprintf(sb, "- %s\n", d.Text)
 			continue
 		}
-		text := escapeProse(d.Text)
+		text := engineReasonMarkdown(strings.Join(strings.Fields(d.Text), " "))
 		if d.DocsURL != "" {
 			text += fmt.Sprintf(" ([docs](%s))", d.DocsURL)
 		}

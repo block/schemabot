@@ -453,8 +453,8 @@ func TestRenderApplyStatusComment_Throttled(t *testing.T) {
 
 	data.Tables[0].ThrottleReason = "commit-latency 112.4ms >= `100ms` [gradual]"
 	escapedWithTip := RenderApplyStatusComment(data)
-	assert.Contains(t, escapedWithTip, "- ℹ️ _Throttled: commit-latency 112.4ms >= \\`100ms\\` \\[gradual\\] · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_",
-		"a recognized reason is escaped before its tip is appended")
+	assert.Contains(t, escapedWithTip, "- ℹ️ _Throttled: commit-latency 112.4ms >= `100ms` \\[gradual\\] · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_",
+		"a recognized reason keeps its code span and escapes the prose around it before its tip is appended")
 
 	data.Tables[0].ThrottleReason = ""
 	noReason := RenderApplyStatusComment(data)
@@ -469,8 +469,13 @@ func TestRenderApplyStatusComment_Throttled(t *testing.T) {
 	data.Tables[0].Throttled = true
 	data.Tables[0].ThrottleReason = "signal_a 1_000ms >= `500ms` [gradual]"
 	escaped := RenderApplyStatusComment(data)
-	assert.Contains(t, escaped, "- ℹ️ _Throttled: signal_a 1_000ms >= \\`500ms\\` \\[gradual\\]_",
-		"markdown delimiters in an unrecognized reason are escaped and render with no tip; an underscore inside a word cannot end the italic span, so it is left as written")
+	assert.Contains(t, escaped, "- ℹ️ _Throttled: signal_a 1_000ms >= `500ms` \\[gradual\\]_",
+		"markdown delimiters outside the code span in an unrecognized reason are escaped and render with no tip; an underscore inside a word cannot end the italic span, so it is left as written")
+
+	data.Tables[0].ThrottleReason = "lag on `users`\n# heading `x"
+	folded := RenderApplyStatusComment(data)
+	assert.Contains(t, folded, "- ℹ️ _Throttled: lag on `users` # heading \\`x_",
+		"a reason is folded onto one line, so its # is mid-line text that opens no heading, and a backtick that closes no span is escaped as prose")
 
 	data.Tables[0].ThrottleReason = "lag_ held by @octocat and &#64;hubot"
 	mention := RenderApplyStatusComment(data)
