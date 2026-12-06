@@ -6798,6 +6798,58 @@ func TestGRPCClient_SyncStoredTasksFromRemoteTasksMirrorsPerTableError(t *testin
 	}
 }
 
+// A data plane whose release removed the constraints a completed step added
+// reports it on that step's row. The control plane mirrors the mark so the PR
+// comment and status read the step as undone, and a row that omits it, as an
+// older data plane's does, never clears a mark already mirrored.
+func TestGRPCClient_SyncStoredTasksFromRemoteTasksMirrorsRemovedConstraints(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	testCases := []struct {
+		name          string
+		remoteRemoved bool
+		storedRemoved bool
+		wantRemoved   bool
+	}{
+		{name: "a remote mark is mirrored onto the stored task", remoteRemoved: true, wantRemoved: true},
+		{name: "a row without the mark keeps the stored one", storedRemoved: true, wantRemoved: true},
+		{name: "neither side marked leaves the task unmarked"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			storedApply := &storage.Apply{
+				ID:              31,
+				ApplyIdentifier: "apply-removed-constraints-mirror",
+				State:           state.Apply.Running,
+			}
+			storedTask := &storage.Task{
+				ID:                 37,
+				TaskIdentifier:     "task-removed-constraints-mirror",
+				ApplyID:            storedApply.ID,
+				TableName:          "orders",
+				State:              state.Task.Completed,
+				ConstraintsRemoved: tc.storedRemoved,
+			}
+			client := &GRPCClient{
+				storage: &mockStorage{
+					tasks: &mockTaskStore{tasks: []*storage.Task{storedTask}},
+					logs:  &mockApplyLogStore{},
+				},
+			}
+
+			err := client.syncStoredTasksFromRemoteTasks(t.Context(), storedApply, []*storage.Task{storedTask}, []*ternv1.TableProgress{{
+				TableName:          "orders",
+				Status:             state.Task.Completed,
+				ConstraintsRemoved: tc.remoteRemoved,
+			}}, now)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.wantRemoved, storedTask.ConstraintsRemoved)
+			assert.Equal(t, state.Task.Completed, storedTask.State, "the mark leaves the task's state alone")
+		})
+	}
+}
+
 func TestGRPCClient_SyncStoredTasksFromRemoteTasksAttributesEachStatementToItsOwnTask(t *testing.T) {
 	// A remote apply that runs two statements against one table reports one
 	// TableProgress row per statement. Each stored task mirrors the row for
