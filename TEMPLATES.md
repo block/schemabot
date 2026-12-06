@@ -4990,13 +4990,13 @@ SchemaBot cannot determine whether this PR contains managed schema changes. This
 
 **When SchemaBot retries at the reset**
 
-Plan failed
+Waiting for the GitHub quota to reset
 
 SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 15:05 UTC.
 
 **When the check has to be re-run**
 
-Plan failed
+Waiting for the GitHub quota to reset
 
 SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. Re-run this check after the quota resets at 15:05 UTC.
 </details>

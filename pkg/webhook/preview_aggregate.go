@@ -149,7 +149,7 @@ func PreviewAggregateCheckRollout() string {
 // single pull request: the fixed failure title plus the cap message telling
 // the author to split the PR so SchemaBot can see the full changed-file list.
 func PreviewAggregateCheckFileCapBlocked() string {
-	return "Plan failed\n\n" + prFileCapExceededBlock.message
+	return prFileCapExceededBlock.checkTitle() + "\n\n" + prFileCapExceededBlock.message
 }
 
 // PreviewAggregateCheckQuotaReserved renders the failing aggregate-check
@@ -160,7 +160,8 @@ func PreviewAggregateCheckFileCapBlocked() string {
 func PreviewAggregateCheckQuotaReserved() string {
 	resetAt := time.Date(2026, 1, 15, 15, 4, 30, 0, time.UTC)
 	render := func(retriedAtReset bool) string {
-		return planFailedCheckText + "\n\n" + sanitizeCheckRunErrorSummary(githubQuotaReservedBlockFor(resetAt, retriedAtReset).message)
+		block := githubQuotaReservedBlockFor(resetAt, retriedAtReset)
+		return block.checkTitle() + "\n\n" + sanitizeCheckRunErrorSummary(block.message)
 	}
 	return "**When SchemaBot retries at the reset**\n\n" + render(true) +
 		"\n\n**When the check has to be re-run**\n\n" + render(false)
