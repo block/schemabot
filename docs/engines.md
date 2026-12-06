@@ -85,6 +85,11 @@ everything around the change:
 - **One workflow** for MySQL, Vitess, and PostgreSQL, from a terminal or a pull request.
 - **History:** a queryable record of every schema and change, for you, your team, or an agent.
 
+You do not need all of that on day one. The SchemaBot CLI is the on-ramp: [`schemabot init`](init.md)
+brings a database into schema files in any directory, and `schemabot plan` and `schemabot apply`
+run changes from your terminal, with no Git repository or pull request involved. Put the files
+under Git when you are ready, and the rest of the workflow follows.
+
 ## Capability matrix
 
 | | Spirit (MySQL) | PlanetScale (Vitess) | pg-sprite (PostgreSQL) |
