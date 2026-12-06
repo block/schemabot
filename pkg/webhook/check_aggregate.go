@@ -902,6 +902,9 @@ func checkStatusLabel(c *storage.Check, stopped stoppedApplyIDs, progress rollou
 	if blockedPlan(c) {
 		return "Blocked"
 	}
+	if needsReplanForChangedSchema(c) {
+		return "Re-plan needed"
+	}
 	if cancelledAfterPartRan(c) {
 		return "Cancelled after part ran"
 	}

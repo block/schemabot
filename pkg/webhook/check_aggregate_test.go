@@ -838,6 +838,8 @@ func TestAggregateSummaryNamesAReplanForAChangedSchema(t *testing.T) {
 				assert.Equal(t, checkStatusCompleted, status, "the check stays completed")
 				assert.Equal(t, checkConclusionActionRequired, conclusion, "the check keeps blocking merge")
 				assert.Equal(t, tc.want, title)
+				assert.Equal(t, "Re-plan needed", checkStatusLabel(tc.checks[0], stopped, rolloutProgress{}),
+					"the database's row names the re-plan too")
 			})
 		}
 	}
