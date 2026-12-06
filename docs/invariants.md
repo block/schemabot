@@ -805,13 +805,20 @@ exception. It converges by the PR's next plan: a re-run, a push, or a later appl
 left for it. SchemaBot does not retry it on its own, because that
 retry would spend the GitHub requests the bound exists to cap.
 
+A head whose plan keeps failing is the third exception. SchemaBot re-plans it on its own a bounded
+number of times, and stops only when a failing check on the head tells the author to re-run it or
+push. After that it converges by the PR's next plan, for the same reason.
+
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
 `pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
-GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), and the merge gate
+GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), the reconciler's
+recovery of a head whose plan delivery ran out of attempts (`pkg/webhook/durable_reconcile.go`),
+bounded by the recovery budget the driver spends only while the head shows a failing check
+(`recoveryBudgetSpent` and `headShowsFailingCheck` in `pkg/webhook/durable_dispatch.go`), and the merge gate
 request that publishes a completed apply's outcome on every environment's aggregate of the PR that
 ran it, retried under the request's attempt budget (`pkg/webhook/merge_gate_originating.go`).
 A concurrent stale publication can leave an obsolete blocker without arming these retries;

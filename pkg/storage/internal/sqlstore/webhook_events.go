@@ -17,7 +17,7 @@ import (
 
 const webhookEventColumns = `id, provider, delivery_id, event, action, repository, pull_request, head_sha, tenant_id,
 	payload, state, attempts, lease_owner, lease_token, lease_expires_at, retry_after, last_error,
-	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at`
+	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at, reopens`
 
 type webhookEventStore struct {
 	db         *rebindDB
@@ -167,11 +167,13 @@ func (s *webhookEventStore) Create(ctx context.Context, event *storage.WebhookEv
 // retry_after: Redeliver is an operator recovery lever, so the reopened row is
 // claimable immediately rather than re-deferred. It also clears
 // quota_wait_noted_at, so a reopened delivery that waits for the GitHub quota
-// tells the pull request again.
+// tells the pull request again. It counts the reopen in reopens, the one
+// record of how many attempt budgets the delivery has spent, which the driver
+// reads to bound the recoveries of a head whose plan keeps failing.
 func (s *webhookEventStore) reopenTerminalWebhookEvent(ctx context.Context, provider, deliveryID, payload string, receivedAt time.Time) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events
-		SET state = ?, attempts = 0, payload = ?, received_at = ?,
+		SET state = ?, attempts = 0, reopens = reopens + 1, payload = ?, received_at = ?,
 			lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
 			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL, updated_at = NOW()
 		WHERE provider = ? AND delivery_id = ?
@@ -1004,7 +1006,7 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 		&event.ID, &event.Provider, &event.DeliveryID, &event.Event, &event.Action, &event.Repository, &event.PullRequest,
 		&event.HeadSHA, &event.TenantID, &event.Payload, &event.State, &event.Attempts,
 		&leaseOwner, &leaseToken, &leaseExpiresAt, &retryAfter, &lastError,
-		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt,
+		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt, &event.Reopens,
 	)
 	if err != nil {
 		return nil, err

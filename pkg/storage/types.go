@@ -3862,7 +3862,9 @@ const (
 //     reconciler sweep terminalized a wedged row), but a later attempt could
 //     still succeed — the cause was transient or unproven. GitHub Redeliver
 //     reopens it. A synthesized row (SynthesizedWebhookDeliveryIDPrefix) has
-//     no Redeliver lever, so the reconciler re-synthesizes its head at once;
+//     no Redeliver lever, so the reconciler re-synthesizes its head at once,
+//     which reopens it and counts the reopen in Reopens, until the driver
+//     dead-letters a recovery that has been reopened too often;
 //     an organic row stops covering its head after
 //     WebhookEventFailedCoverageCoolOff, so the reconciler re-plans it even
 //     when nobody redelivers it.
@@ -4113,4 +4115,10 @@ type WebhookEvent struct {
 	// the PR: a crash, a listen-only repository, or a failed post leaves it set
 	// with no comment. Nil means no note was attempted.
 	QuotaWaitNotedAt *time.Time
+	// Reopens counts how many times a later Create of the same delivery GUID
+	// reopened this row after it had finished or been abandoned. Each reopen
+	// resets Attempts, so Reopens is the only count of how many attempt
+	// budgets the delivery has spent. For a synthesized recovery delivery it
+	// counts the recoveries of its head after the first.
+	Reopens int
 }
