@@ -35,8 +35,12 @@ const moduleRepository = "github.com/block/schemabot//terraform/aws"
 const imageRepository = "ghcr.io/block/schemabot"
 
 // releaseVersion matches a released CLI version, whose tag exists for both
-// the module and the image.
-var releaseVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
+// the module and the image: a version tag, with an alpha, beta or rc
+// suffix at most. A build from a checkout is not a release even when its
+// version starts with one: git describe adds the commits since the tag and
+// the commit itself (v0.1.92-3-gabcdef0), and -dirty for uncommitted
+// changes.
+var releaseVersion = regexp.MustCompile(`^v\d+\.\d+\.\d+(-(alpha|beta|rc)(\.\d+)?)?$`)
 
 // validName is a name every resource the module creates accepts. RDS
 // identifiers are the strictest: lower-case letters, digits and hyphens,

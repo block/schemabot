@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,4 +139,45 @@ func TestApplyJSON_NamesTheErrorsOfAFailedApply(t *testing.T) {
 	assert.Contains(t, err.Error(), "creating RDS DB Instance")
 	assert.NotContains(t, err.Error(), "deprecated")
 	assert.Contains(t, log.String(), "Error: creating RDS DB Instance\nquota exceeded\n", "the log says why, not only what")
+}
+
+// stateTerraform is a terraform that records each command it is given and
+// answers `state list` with state, one address to a line.
+func stateTerraform(t *testing.T, state string) (Terraform, func() []string) {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\necho \"$*\" >> " + log + "\nif [ \"$1 $2\" = \"state list\" ]; then printf '%s' \"" + state + "\"; fi\n"
+	binary := filepath.Join(dir, "terraform")
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+	calls := func() []string {
+		data, err := os.ReadFile(log)
+		require.NoError(t, err)
+		return strings.Split(strings.TrimSpace(string(data)), "\n")
+	}
+	return Terraform{Binary: binary, Dir: dir, Stdout: io.Discard, Stderr: io.Discard}, calls
+}
+
+// Before a destroy, deletion protection comes off the database with an
+// apply of the database alone, so nothing else in the setup is changed.
+func TestUnprotectDatabaseAppliesOnlyTheDatabase(t *testing.T) {
+	tf, calls := stateTerraform(t, databaseAddress+"\n")
+	applied, err := tf.UnprotectDatabase(t.Context())
+	require.NoError(t, err)
+	assert.True(t, applied)
+	assert.Equal(t, []string{
+		"state list " + databaseAddress,
+		"apply -input=false -auto-approve -target=" + databaseAddress,
+	}, calls())
+}
+
+// A setup whose create failed before the database existed, or whose
+// destroy already deleted it, gets no apply at all: a full apply would
+// build the missing parts back before the destroy could start.
+func TestUnprotectDatabaseSkipsAStateWithoutADatabase(t *testing.T) {
+	tf, calls := stateTerraform(t, "")
+	applied, err := tf.UnprotectDatabase(t.Context())
+	require.NoError(t, err)
+	assert.False(t, applied)
+	assert.Equal(t, []string{"state list " + databaseAddress}, calls())
 }

@@ -93,8 +93,9 @@ func TestSettingsValidate(t *testing.T) {
 	}
 }
 
-// A release pins the module and the image to its own tag; any other build
-// uses main and the newest image built from it.
+// A release pins the module and the image to its own tag; any other build,
+// including one `make build` stamps with git describe, uses main and the
+// newest image built from it.
 func TestReleaseSources(t *testing.T) {
 	module, image, release := ReleaseSources("v0.1.92")
 	assert.True(t, release)
@@ -106,7 +107,7 @@ func TestReleaseSources(t *testing.T) {
 	assert.Equal(t, "github.com/block/schemabot//terraform/aws?ref=v0.2.0-rc.1", module)
 	assert.Equal(t, "ghcr.io/block/schemabot:v0.2.0-rc.1", image)
 
-	for _, version := range []string{"dev", "", "v0.1", "84ae863"} {
+	for _, version := range []string{"dev", "", "v0.1", "84ae863", "v0.1.92-3-gabcdef0", "v0.1.92-dirty", "v0.1.92-3-gabcdef0-dirty"} {
 		module, image, release = ReleaseSources(version)
 		assert.False(t, release, version)
 		assert.Equal(t, "github.com/block/schemabot//terraform/aws?ref=main", module, version)
