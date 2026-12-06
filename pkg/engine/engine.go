@@ -713,6 +713,16 @@ type PlanResult struct {
 	// planned as a drop and a missing one appears nowhere in the plan. Empty
 	// when every entry matched or the request carried none.
 	UnmatchedDropTables []string
+
+	// IgnoredManagedNamespaces lists the namespaces SchemaBot managed on the
+	// target, which still hold tables no schema file declares, that the
+	// configuration's ignore_namespaces kept out of the plan, in name order.
+	// Each would otherwise be disclosed as a namespace SchemaBot no longer
+	// manages, so the ignore_namespaces entry naming it excludes something
+	// even when no schema directory matches it. The engine does not fill it:
+	// the caller that answers NamespacesManaged knows the configuration and
+	// records it. Empty when the plan asked nothing about namespaces.
+	IgnoredManagedNamespaces []string
 }
 
 // ExemptTables describes live tables exempt from a plan verdict in one namespace.

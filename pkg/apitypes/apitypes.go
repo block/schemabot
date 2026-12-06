@@ -1195,6 +1195,15 @@ type PlanResponse struct {
 	// time and a stored plan does not retain it. Empty when every entry
 	// matched or the config lists none.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
+	// IgnoredManagedNamespaces lists the namespaces SchemaBot managed on the
+	// target, still holding tables no schema file declares, that the
+	// request's ignore_namespaces kept out of the plan, in name order. Each
+	// would otherwise be disclosed as no longer managed, so the entry naming
+	// it excludes something even when no schema directory matches it. Like
+	// UnmatchedDropTables it describes the target at planning time and a
+	// stored plan does not retain it. A data plane that predates the field
+	// leaves it empty.
+	IgnoredManagedNamespaces []string `json:"ignored_managed_namespaces,omitempty"`
 	// Rollout describes the plan of every member of the rollout when the
 	// environment fans out to more than one: the members grouped by the plan
 	// each runs, and the members that need attention before an apply can run

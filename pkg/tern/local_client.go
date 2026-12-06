@@ -1841,6 +1841,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			// An entry that names no table drops nothing, so a clean plan
 			// is also where it has to be reported.
 			UnmatchedDropTables: result.UnmatchedDropTables,
+			// An ignore_namespaces entry that keeps a retired namespace out
+			// of the plan excludes something even when nothing else changes.
+			IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 			// A plan with nothing to run can still carry a finding, such as
 			// an enum label the file dropped that stays on the type.
 			LintViolations: protoLintViolations(result.LintViolations),
@@ -1886,14 +1889,15 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 
 	changes, violations, protoShards := c.planResultToProtoChanges(result)
 	return &ternv1.PlanResponse{
-		PlanId:              result.PlanID,
-		Engine:              c.protoEngine(),
-		Changes:             changes,
-		LintViolations:      violations,
-		Shards:              protoShards,
-		ExistingCopies:      c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
-		ExemptTables:        protoExemptTables(result.ExemptTables),
-		UnmatchedDropTables: result.UnmatchedDropTables,
+		PlanId:                   result.PlanID,
+		Engine:                   c.protoEngine(),
+		Changes:                  changes,
+		LintViolations:           violations,
+		Shards:                   protoShards,
+		ExistingCopies:           c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
+		ExemptTables:             protoExemptTables(result.ExemptTables),
+		UnmatchedDropTables:      result.UnmatchedDropTables,
+		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 	}, nil
 }
 
@@ -2249,6 +2253,10 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 			}
 		}
 		planReq := c.enginePlanRequest(req, database, engineSchemaFiles, c.credentials())
+		// The namespaces ignore_namespaces kept out of the unmanaged namespace
+		// disclosure, recorded when the engine asks which namespaces SchemaBot
+		// managed, so the plan can say which entries excluded something.
+		var ignoredManagedNamespaces []string
 		// A PostgreSQL file that leaves out structure the target has can mean
 		// "leave it alone" rather than "remove it", so the engine can look up
 		// what SchemaBot last applied to tell a removed declaration from one
@@ -2259,7 +2267,8 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 				planReq.AppliedSchemaFiles = history.LastApplied
 				if req.GetReportUnmanagedNamespaces() {
 					planReq.NamespacesManaged = history.managedNamespacesFunc(
-						slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces(), req.GetSelectedNamespaces())
+						slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces(), req.GetSelectedNamespaces(),
+						func(ignoredManaged []string) { ignoredManagedNamespaces = ignoredManaged })
 				}
 			}
 		}
@@ -2275,6 +2284,7 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 				return nil, err
 			}
 		}
+		result.IgnoredManagedNamespaces = ignoredManagedNamespaces
 		return result, nil
 	}
 	hasDatabase, err := mysqlDSNHasDatabase(c.config.TargetDSN)
@@ -2454,9 +2464,14 @@ func (h *appliedHistory) lookup(ctx context.Context, stored string) (*schema.Nam
 // states, not the namespaces the current files still hold, so a namespace
 // whose directory is gone is withheld the same way it was while the directory
 // existed.
-func (h *appliedHistory) managedNamespacesFunc(ignored, unselected, selected []string) engine.NamespacesManaged {
+func (h *appliedHistory) managedNamespacesFunc(ignored, unselected, selected []string, recordIgnored func([]string)) engine.NamespacesManaged {
 	return func(ctx context.Context, namespaces []string) ([]string, error) {
-		return h.Managed(ctx, namespaces, ignored, unselected, selected)
+		managed, ignoredManaged, err := h.Managed(ctx, namespaces, ignored, unselected, selected)
+		if err != nil {
+			return nil, err
+		}
+		recordIgnored(ignoredManaged)
+		return managed, nil
 	}
 }
 
@@ -2469,10 +2484,13 @@ func withheldFromTarget(namespace string, unselected, selected []string) bool {
 
 // Managed returns the namespaces, among those the engine names (physical names
 // on its side), that SchemaBot managed on this route: a completed apply
-// addressed one. A namespace the target does not select, or that
-// ignore_namespaces withholds, is never returned. The applies are read by one
-// walk that stops when every name is found.
-func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unselected, selected []string) ([]string, error) {
+// addressed one. A namespace the target does not select is never returned. A
+// namespace ignore_namespaces withholds is never among managed; when a
+// completed apply addressed it, it is returned in ignoredManaged instead, by
+// its canonical name, since the ignore_namespaces entry naming it is what
+// keeps it out of the notice. The applies are read by one walk that stops when
+// every name is found.
+func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unselected, selected []string) (managed, ignoredManaged []string, err error) {
 	c := h.client
 	stored := make(map[string]string, len(namespaces)) // canonical -> the engine's name
 	for _, namespace := range namespaces {
@@ -2493,16 +2511,15 @@ func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unsel
 		stored[canonical] = namespace
 	}
 	if len(stored) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	var result []string
 	for _, canonical := range slices.Sorted(maps.Keys(stored)) {
-		_, applied, err := h.lookup(ctx, canonical)
-		if err != nil {
-			return nil, err
+		_, applied, lookupErr := h.lookup(ctx, canonical)
+		if lookupErr != nil {
+			return nil, nil, lookupErr
 		}
 		if !applied {
 			continue
@@ -2510,11 +2527,12 @@ func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unsel
 		if slices.Contains(ignored, canonical) {
 			c.logger.Debug("namespace is ignored by ignore_namespaces; no notice for it",
 				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", canonical)
+			ignoredManaged = append(ignoredManaged, canonical)
 			continue
 		}
-		result = append(result, stored[canonical])
+		managed = append(managed, stored[canonical])
 	}
-	return result, nil
+	return managed, ignoredManaged, nil
 }
 
 // read remembers each namespace apply's plans on this deployment addressed

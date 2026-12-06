@@ -2623,6 +2623,24 @@ is not reported. It is empty when a target could not be planned. Like
 `exempt_tables`, the field is carried on the response to the plan request only
 and is omitted when every entry matched.
 
+`ignored_managed_namespaces` lists the namespaces that `ignore_namespaces` kept
+out of the plan, in name order. Each is a namespace SchemaBot managed on the
+target, still holding tables no schema file declares, so without the entry the
+plan would disclose it as no longer managed. The CLI does not report such an
+entry as matching nothing, even when no schema directory matches it. The field
+describes the primary target, is carried on the response to the plan request
+only, and is omitted when nothing was kept out. A deployment whose data plane
+predates the field leaves it out.
+
+```json
+{
+  "plan_id": "plan_01j9x4k8m3",
+  "engine": "postgres",
+  "changes": [],
+  "ignored_managed_namespaces": ["billing_legacy"]
+}
+```
+
 An apply can be rolled back only if the plan saved the namespace's current
 schema as schema files. When a live table carries something a schema file
 cannot declare, such as a PostgreSQL unlogged table, the plan still applies
