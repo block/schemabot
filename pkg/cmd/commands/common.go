@@ -986,12 +986,12 @@ func printWatchInstructions(applyID, database, environment string) {
 }
 
 // applyChangeCounts tallies the apply's tasks by change type for the
-// completion summary. Index builds and drops, and type creates and alters, are
-// counted in their own buckets, matching the plan summary, so an apply made only of index tasks does not
-// complete with an empty summary and an index task is never reported as a
-// table alteration. Every task lands in some bucket: a change type outside the
-// named ones — including an empty one — counts as other DDL, so the summary
-// never omits work the apply ran.
+// completion summary. Index builds and drops, and type creates and alters,
+// are counted in their own buckets, matching the plan summary, so an apply
+// made only of index tasks does not complete with an empty summary and an
+// index task is never reported as a table alteration. Every task lands in
+// some bucket: a change type outside the named ones — including an empty
+// one — counts as other DDL, so the summary never omits work the apply ran.
 type applyChangeCounts struct {
 	created        int
 	altered        int
