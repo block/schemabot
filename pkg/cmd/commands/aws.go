@@ -137,12 +137,12 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		}
 	}
 	previous := liveAWSSetup(recorded)
-	if previous != nil {
-		if err := previous.refuseMove(identity.Account, cfg.Region); err != nil {
-			return err
-		}
-	}
 	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+		if previous != nil {
+			if err := previous.refuseMove(identity.Account, identity.Config.Region); err != nil {
+				return awsCreatePlan{}, nil, err
+			}
+		}
 		return cmd.plan(ctx, g, dir, previous, identity, engine)
 	}
 
