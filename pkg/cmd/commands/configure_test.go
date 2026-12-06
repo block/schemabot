@@ -2,10 +2,12 @@ package commands
 
 import (
 	"io"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -119,6 +121,45 @@ func (r *configurePromptInput) Read(p []byte) (int, error) {
 		r.beforeRead = nil
 	}
 	return r.reader.Read(p)
+}
+
+// Run with input on the null device, as in a container started without a
+// terminal, configure has nobody to ask. It must refuse and save nothing
+// rather than save the default endpoint as if someone had chosen it.
+func TestConfigureFromNullDeviceRefusesAndSavesNothing(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	devNull, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(devNull) })
+
+	cmd := ConfigureSetupCmd{input: devNull}
+	err = cmd.Run(&Globals{Profile: "staging"})
+
+	require.ErrorContains(t, err, `profile "staging" was not saved: the input closed before an endpoint was given`)
+	assert.ErrorContains(t, err, "echo http://localhost:13370 | schemabot configure --profile staging")
+	saved, err := client.LoadConfig()
+	require.NoError(t, err)
+	assert.Empty(t, saved.Profiles)
+	assert.Empty(t, saved.DefaultProfile)
+}
+
+// Answers piped in are answers, including a last one with no trailing
+// newline, so a script can still configure a profile.
+func TestConfigureFromPipeSavesTheAnswer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(r) })
+	_, err = io.WriteString(w, "https://schemabot.example.com")
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	cmd := ConfigureSetupCmd{input: r}
+	require.NoError(t, cmd.Run(&Globals{Profile: "staging"}))
+
+	saved, err := client.LoadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, client.Profile{Endpoint: "https://schemabot.example.com"}, saved.Profiles["staging"])
 }
 
 func TestConfigurePreservesConcurrentChanges(t *testing.T) {
