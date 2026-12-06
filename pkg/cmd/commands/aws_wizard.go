@@ -647,7 +647,7 @@ func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePla
 			prepare:      input.prepare,
 			findSignIn:   func() ([]string, error) { return awsSignInCommand(ctx) },
 			profile:      awsProfile(),
-			listProfiles: func() ([]awsProfileChoice, error) { return listAWSProfiles(ctx) },
+			listProfiles: listAWSProfiles,
 			useProfile:   useAWSProfile,
 			engine:       input.engine,
 			engineSource: input.engineSource,
