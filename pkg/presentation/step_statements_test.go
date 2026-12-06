@@ -61,13 +61,12 @@ func TestStepStatementsReadsASetAsOneRowPerObject(t *testing.T) {
 
 // The progress rows that JSON and log output print read a set of new objects
 // as one row per statement. The row on the step's own table keeps the step's
-// progress detail; the other rows carry its identity, state, percent complete
-// and times, and a step
+// progress; the other rows carry its identity, state and times, and a step
 // that is not a set keeps its row as it came.
 func TestProgressRowsPerStatementSplitsASetIntoRows(t *testing.T) {
 	set := &apitypes.TableProgressResponse{
 		TaskID: "task-001", TableName: "orders", Keyspace: "app", Status: "completed", ChangeType: "create",
-		StartedAt: "2026-12-04T10:00:00Z", CompletedAt: "2026-12-04T10:00:02Z", ProgressDetail: "created", PercentComplete: 100,
+		StartedAt: "2026-12-04T10:00:00Z", CompletedAt: "2026-12-04T10:00:02Z", ProgressDetail: "created",
 		DDL: "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);",
 	}
 	plain := &apitypes.TableProgressResponse{TaskID: "task-002", TableName: "notes", Status: "completed", DDL: "ALTER TABLE app.notes ADD COLUMN body text"}
@@ -82,7 +81,6 @@ func TestProgressRowsPerStatementSplitsASetIntoRows(t *testing.T) {
 		assert.Equal(t, "completed", row.Status)
 		assert.Equal(t, "app", row.Keyspace)
 		assert.Equal(t, "2026-12-04T10:00:02Z", row.CompletedAt)
-		assert.Equal(t, int32(100), row.PercentComplete, "a statement of a completed set is complete")
 	}
 	assert.Empty(t, rows[0].ProgressDetail)
 	assert.Contains(t, rows[0].DDL, "CREATE TYPE app.order_kind")

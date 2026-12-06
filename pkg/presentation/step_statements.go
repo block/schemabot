@@ -106,9 +106,9 @@ func statementObjectName(parser ddl.StatementParser, stmt string, stmtType ddl.S
 // runs a set of new objects read as one row per statement (StepStatements),
 // the rows the terminal view and the PR comment show, for the surfaces that
 // print rows as data: JSON and log output. The row on the step's own table
-// keeps the step's progress detail, error and shards. Every other row carries
-// the step's identity, state, percent complete and times, since the statements
-// commit or roll back together. A step with shards keeps its row, and so does a step that cannot
+// keeps the step's progress, error and shards. Every other row carries the
+// step's identity, state and times, since the statements commit or roll back
+// together. A step with shards keeps its row, and so does a step that cannot
 // be read as a set, with the reason logged.
 func ProgressRowsPerStatement(databaseType, applyID string, tables []*apitypes.TableProgressResponse) []*apitypes.TableProgressResponse {
 	out := make([]*apitypes.TableProgressResponse, 0, len(tables))
@@ -130,16 +130,15 @@ func ProgressRowsPerStatement(databaseType, applyID string, tables []*apitypes.T
 		}
 		for _, stmt := range stmts {
 			row := &apitypes.TableProgressResponse{
-				Deployment:      t.Deployment,
-				Target:          t.Target,
-				OperationKey:    t.OperationKey,
-				Keyspace:        t.Keyspace,
-				Status:          t.Status,
-				IsInstant:       t.IsInstant,
-				TaskID:          t.TaskID,
-				StartedAt:       t.StartedAt,
-				CompletedAt:     t.CompletedAt,
-				PercentComplete: t.PercentComplete,
+				Deployment:   t.Deployment,
+				Target:       t.Target,
+				OperationKey: t.OperationKey,
+				Keyspace:     t.Keyspace,
+				Status:       t.Status,
+				IsInstant:    t.IsInstant,
+				TaskID:       t.TaskID,
+				StartedAt:    t.StartedAt,
+				CompletedAt:  t.CompletedAt,
 			}
 			if stmt.CarriesStep {
 				copied := *t
