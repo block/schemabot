@@ -137,7 +137,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 	disclosed := make(map[string]bool)
 	for _, env := range environments {
 		ignored := ignoredByEnv[env]
-		unmatched := schema.UnmatchedIgnoreEntries(cfg.IgnoreNamespaces, env, ignored)
+		unmatched := unmatchedIgnoreNamespaces(cfg.IgnoreNamespaces, env, ignored, allResults[env])
 		key := strings.Join(ignored, ",") + "|" + strings.Join(unmatched, ",")
 		if disclosed[key] {
 			continue
@@ -238,6 +238,20 @@ func outputPlanRequestError(database, environment string, err error) bool {
 	}
 	fmt.Printf("  Error: %s\n", err.Error())
 	return true
+}
+
+// unmatchedIgnoreNamespaces returns the ignore_namespaces entries that
+// excluded nothing from env's plan: no schema directory matched them, and the
+// plan names none of them as keeping a namespace SchemaBot managed out of it.
+// An entry for a retired namespace whose directory is gone matches no
+// directory, yet it is what keeps that namespace's live tables out of the
+// unmanaged namespace notice, so it is not reported as excluding nothing.
+func unmatchedIgnoreNamespaces(configured []string, env string, ignored []string, plan *apitypes.PlanResponse) []string {
+	excluded := ignored
+	if plan != nil {
+		excluded = slices.Concat(ignored, plan.IgnoredManagedNamespaces)
+	}
+	return schema.UnmatchedIgnoreEntries(configured, env, excluded)
 }
 
 // outputMultiEnvPlanResult prints plan results for multiple environments.

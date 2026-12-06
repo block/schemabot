@@ -957,6 +957,13 @@ message PlanResponse {
   // order the config lists them. Such an entry plans no drop, so the plan
   // names it rather than reading as if the table were seen and kept.
   repeated string unmatched_drop_tables = 9;
+  // The namespaces SchemaBot managed on the target, still holding a table the
+  // unmanaged namespace disclosure would name, that the request's
+  // ignore_namespaces kept out of the plan, in name order. Each would otherwise be disclosed as no longer
+  // managed, so the entry that names it excludes something even when no
+  // schema directory matches it. A data plane that predates the field leaves
+  // it empty.
+  repeated string ignored_managed_namespaces = 10;
 }
 
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
