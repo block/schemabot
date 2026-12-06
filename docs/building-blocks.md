@@ -70,8 +70,9 @@ pg-sprite migrate --desired schema/orders.sql
 ## PlanetScale for Vitess
 
 PlanetScale is a hosted platform rather than an open source engine, though it is built on
-[Vitess](https://vitess.io), which is. SchemaBot talks to it through PlanetScale's open source
-[Go client](https://github.com/planetscale/planetscale-go) and runs Vitess changes as
+[Vitess](https://vitess.io), which is. SchemaBot talks to it through
+[`planetscale-go`](https://github.com/planetscale/planetscale-go), PlanetScale's open source Go
+client, and runs Vitess changes as
 [deploy requests](https://planetscale.com/docs/vitess/schema-changes/deploy-requests).
 PlanetScale's own tooling is excellent, and SchemaBot is built to complement it, not replace it.
 
@@ -88,7 +89,9 @@ pscale deploy-request diff app 1
 pscale deploy-request deploy app 1
 ```
 
-The [`deploy-request` reference](https://planetscale.com/docs/cli/deploy-request) covers the rest.
+To drive the same deploy requests from your own Go code, use
+[`planetscale-go`](https://github.com/planetscale/planetscale-go), as SchemaBot does. The
+[`deploy-request` reference](https://planetscale.com/docs/cli/deploy-request) covers the rest.
 
 ## When to use SchemaBot
 
