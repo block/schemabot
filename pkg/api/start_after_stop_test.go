@@ -248,6 +248,16 @@ func TestStartIsOrderedOnlyAgainstAStopThatRecordsItsSentTime(t *testing.T) {
 	}
 	early := startAfterStopStopSentAt.Add(-time.Minute)
 
+	t.Run("no stop request at all", func(t *testing.T) {
+		f := newStartAfterStopFixture(t)
+		f.markStopped()
+
+		resp, err := f.start(t, early)
+		require.NoError(t, err)
+		assert.Equal(t, startResponseStatusQueued, resp.Status)
+		assert.True(t, f.startRecorded(t))
+	})
+
 	t.Run("a failed stop", func(t *testing.T) {
 		f := newStartAfterStopFixture(t)
 		metadata, _, err := storage.WithStopSentAt(nil, startAfterStopStopSentAt)

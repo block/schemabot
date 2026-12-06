@@ -320,7 +320,7 @@ func (h *Handler) answerControlExecuteError(repo string, pr int, installationID 
 		return true, wrapped
 	}
 	refusal, _ := api.AuthoredControlFailureMessage(err)
-	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment); ok {
+	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment, h.deploymentTenant()); ok {
 		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, message)
 		return false, nil
 	}

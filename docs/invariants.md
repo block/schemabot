@@ -1609,7 +1609,10 @@ before it hands a VSchema to the engine (`finalizerStandsDownForPendingControl`,
 `pkg/tern/grpc_client.go`); conflict rejection at request intake
 (`pkg/api/control_handlers.go`), including a start sent before the apply's latest stop, ordered by
 the sent time every stop records on its request (`rejectStartSentBeforeLatestStop`,
-`recordStopInEffectSentAt`); a stop on a stopped apply withdrawing the start queued behind it
+`recordStopInEffectSentAt`), checked again under the apply lock by the write that records the start
+and kept when a stop re-arms its request (`checkStartAfterLatestStop`, `keepLaterStopSentAt`,
+`recordStopInEffectTx`, `pkg/storage/internal/sqlstore/control_requests.go`); a stop on a stopped
+apply withdrawing the start queued behind it
 in the write that records the stop, under the locks the resuming claims take (`StopQueuedStart`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from `pkg/api/control_handlers.go`);
 and failing the cutover a stop superseded before the stop's

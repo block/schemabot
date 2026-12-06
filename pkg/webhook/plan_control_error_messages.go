@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // planControlRetryAdvice ends a failure line whose cause may clear on a later
@@ -116,9 +117,10 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 // code and text. A finished schema change needs nothing more, and the refusal
 // says how it finished; a stopped one names the start that resumes it. A start
 // sent before a later stop leaves the schema change stopped, and the line names
-// the new start that resumes it.
-func nothingToControlMessage(code, refusal, applyID, environment string) (string, bool) {
-	start := fmt.Sprintf("`schemabot start %s -e %s`", applyID, environment)
+// the new start that resumes it. The start carries the deployment's tenant, as
+// a command on a tenanted deployment must.
+func nothingToControlMessage(code, refusal, applyID, environment, tenant string) (string, bool) {
+	start := "`" + templates.TenantCommand("schemabot start "+applyID, environment, tenant) + "`"
 	switch code {
 	case apitypes.ErrCodeAlreadyFinished:
 		if refusal == "" {
