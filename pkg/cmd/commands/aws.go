@@ -276,42 +276,59 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 // tag for both. Any other build run inside a SchemaBot checkout builds the
 // server from that checkout and uses the module beside it, so trying a
 // change is one command; outside a checkout it uses the newest build of
-// main. --module-source and --image replace either. It returns the checkout
-// to build from, if any, and the image as the plan describes it.
+// main. --module-source and --image each replace their own default and
+// leave the other as it is. It returns the checkout to build the image
+// from, if any, and the image as the plan describes it.
 func (cmd *AWSCreateCmd) sources(ctx context.Context, version, dir string, setup *awsSetup) (*awsCheckout, string, error) {
 	var release bool
 	setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(version)
-	imageNote := setup.Image
 	var checkout *awsCheckout
-	if !release && cmd.Image == "" && cmd.ModuleSource == "" {
+	if !release && (cmd.Image == "" || cmd.ModuleSource == "") {
 		found, err := findSchemaBotCheckout(ctx)
 		if err != nil {
 			return nil, "", err
 		}
 		checkout = found
 	}
-	switch {
-	case checkout != nil:
+	build, imageNote, err := cmd.pickSources(setup, release, checkout, dir)
+	if err != nil {
+		return nil, "", err
+	}
+	if build != nil {
 		if err := checkBuildTools(exec.LookPath); err != nil {
 			return nil, "", err
 		}
+	}
+	return build, imageNote, nil
+}
+
+// pickSources settles the module and the image from the release defaults
+// already in setup, the checkout create runs in, if any, and the flags. The
+// checkout supplies whichever of the two no flag names. It returns the
+// checkout when the image is built from it.
+func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *awsCheckout, dir string) (*awsCheckout, string, error) {
+	imageNote := setup.Image
+	if !release {
+		imageNote = setup.Image + " (newest build of main)"
+	}
+	switch {
+	case cmd.ModuleSource != "":
+		setup.ModuleSource = cmd.ModuleSource
+	case checkout != nil:
 		moduleSource, err := checkout.moduleSource(dir)
 		if err != nil {
 			return nil, "", err
 		}
 		setup.ModuleSource = moduleSource
-		imageNote = "built from this checkout at " + checkout.Commit
-	case !release:
-		imageNote = setup.Image + " (newest build of main)"
 	}
-	if cmd.ModuleSource != "" {
-		setup.ModuleSource = cmd.ModuleSource
-	}
-	if cmd.Image != "" {
+	switch {
+	case cmd.Image != "":
 		setup.Image = cmd.Image
-		imageNote = cmd.Image
+		return nil, cmd.Image, nil
+	case checkout != nil:
+		return checkout, "built from this checkout at " + checkout.Commit, nil
 	}
-	return checkout, imageNote, nil
+	return nil, imageNote, nil
 }
 
 // imageTag is the tag of an image reference.

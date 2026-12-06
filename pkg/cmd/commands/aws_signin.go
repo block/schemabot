@@ -173,10 +173,13 @@ func awsRegionSource(flag string) string {
 	return "from AWS profile " + awsProfile()
 }
 
-// awsProfile is the AWS profile the SDK reads.
+// awsProfile is the AWS profile the SDK reads: AWS_PROFILE, then
+// AWS_DEFAULT_PROFILE, then the default profile.
 func awsProfile() string {
-	if profile := os.Getenv("AWS_PROFILE"); profile != "" {
-		return profile
+	for _, name := range []string{"AWS_PROFILE", "AWS_DEFAULT_PROFILE"} {
+		if profile := os.Getenv(name); profile != "" {
+			return profile
+		}
 	}
 	return "default"
 }
