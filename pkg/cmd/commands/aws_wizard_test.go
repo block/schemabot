@@ -165,6 +165,24 @@ func TestAWSWizardEnds(t *testing.T) {
 	assert.Equal(t, awsWizardEnded, cancelled.stage)
 }
 
+// The operator says yes to the plan. The wizard's last screen keeps the
+// plan's bottom border on its own row: the program erases the final row when
+// it quits, so that row is an empty one and the steps print below the
+// whole plan.
+func TestAWSWizardKeepsTheWholePlanWhenItQuits(t *testing.T) {
+	var prepared string
+	m := newTestAWSWizard(false, &prepared)
+	m.run(awsWizardSignedInMsg{identity: wizardIdentity})
+	m.run(awsKey("enter"))
+	m.run(awsKey("enter"))
+	require.Equal(t, awsWizardConfirmed, m.outcome)
+
+	view := stripANSI(m.render())
+	require.True(t, strings.HasSuffix(view, "\n"), "the final screen ends with an empty row")
+	rows := strings.Split(strings.TrimSuffix(view, "\n"), "\n")
+	assert.Contains(t, rows[len(rows)-1], "╰", "the plan's bottom border is above the erased row")
+}
+
 // Esc ends the wizard for good. A plan that finishes after it, and an
 // enter after that, arrive before the program has quit; neither reopens the
 // plan, so nothing is created.

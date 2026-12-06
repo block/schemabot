@@ -231,8 +231,15 @@ func (m *awsCreateWizard) View() tea.View { return tea.NewView(m.render()) }
 // render draws the screen, scrolled to fit the terminal when it is taller.
 func (m *awsCreateWizard) render() string {
 	lines := m.lines()
+	if m.stage == awsWizardEnded {
+		// The program erases the last row of its final screen when it
+		// quits, so the screen ends with an empty row and keeps every line
+		// it shows, such as the plan's bottom border, above what create
+		// prints next.
+		return strings.Join(lines, "\n") + "\n"
+	}
 	available := m.available()
-	if m.stage == awsWizardEnded || available <= 0 || len(lines) <= available+1 {
+	if available <= 0 || len(lines) <= available+1 {
 		return strings.Join(lines, "\n")
 	}
 	offset := min(m.scroll, len(lines)-available)

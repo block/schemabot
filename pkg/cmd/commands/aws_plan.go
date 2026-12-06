@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -19,6 +20,9 @@ import (
 // awsStyles are the colors the aws commands draw with. On a stream that is
 // not a color terminal every style renders plain text.
 type awsStyles struct {
+	// ui is the shared CLI palette the styles below come from, kept for the
+	// heading, which it draws whole.
+	ui     termui.Styles
 	bold   lipgloss.Style
 	faint  lipgloss.Style
 	blue   lipgloss.Style
@@ -50,6 +54,7 @@ func awsStylesFrom(t termui.Styles) awsStyles {
 		return st.Foreground(t.Profile.Convert(st.GetForeground()))
 	}
 	return awsStyles{
+		ui:     t,
 		bold:   fit(t.Bold),
 		faint:  fit(t.Muted),
 		blue:   fit(t.Accent),
@@ -89,10 +94,21 @@ type awsCreatePlan struct {
 // 80-column terminal.
 const awsPlanWidth = 70
 
+// heading is the one-line SchemaBot heading the create wizard opens with,
+// reduced to the colors the output can show, as every other style here is.
+func (s awsStyles) heading(task string) string {
+	var b strings.Builder
+	if _, err := fmt.Fprint(s.ui.Writer(&b), s.ui.Brand(task)); err != nil {
+		slog.Debug("drawing the plain heading", "error", err)
+		return "SchemaBot  /  " + task
+	}
+	return b.String()
+}
+
 // renderAWSPlan draws the account check and the plan box.
 func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 	var b strings.Builder
-	b.WriteString("\n  " + s.bold.Inherit(s.blue).Render("SchemaBot") + s.faint.Render("  ›  aws create") + "\n\n")
+	b.WriteString("\n  " + s.heading("create on AWS") + "\n\n")
 
 	account := s.bold.Render(formatAWSAccount(p.Identity.Account))
 	if p.Identity.Alias != "" {
