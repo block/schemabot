@@ -44,12 +44,25 @@ func (h postgresHarness) NewUnreachableStorage(t *testing.T) storage.Storage {
 	return NewPostgres(db)
 }
 
-func TestPostgresStorageParity(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_parity")
+// startStoragePostgres starts a database on the shared PostgreSQL server and
+// opens it with the pool SchemaBot's storage runs on (postgresconn), so a store
+// built on it writes timestamp parameters as their UTC reading whatever zone
+// the test host is in, as it does in production. A store built on the pool
+// closes it, so the cleanup's close is redundant and discards its error.
+// It also returns the fixture handle the schema is applied with, and the DSN a
+// test needs to open further connections to the same database.
+func startStoragePostgres(t *testing.T, database string) (db, fixtureDB *sql.DB, dsn string) {
+	t.Helper()
+	dsn, fixtureDB = testutil.StartSharedPostgres(t, database)
 	db, err := postgresconn.Open(dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	require.NoError(t, db.PingContext(t.Context()))
+	return db, fixtureDB, dsn
+}
+
+func TestPostgresStorageParity(t *testing.T) {
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_parity")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1002,11 +1015,7 @@ func TestPGXStdlibValueContracts(t *testing.T) {
 // write. The lease-token fence must lock the joined applies row, wait out the
 // steal, and re-check the token against the stolen value.
 func TestPostgresApplyOperationLeaseGuards(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_op_guards")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_op_guards")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1211,11 +1220,7 @@ func TestPostgresApplyOperationLeaseGuards(t *testing.T) {
 // inside the window stays, including one created before the window that
 // settled inside it.
 func TestPostgresListRecentTargetsWindow(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_recent_targets_window")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_recent_targets_window")
 	applyPostgresTestSchema(t, fixtureDB)
 	clearPostgresTables(t, db)
 
@@ -1255,11 +1260,7 @@ func TestPostgresListRecentTargetsWindow(t *testing.T) {
 // PostgreSQL too: the cutoff is rendered SQL, so it is exercised on each
 // dialect.
 func TestPostgresFailedOrganicRowCoversOnlyDuringCoolOff(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_webhook_cool_off")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_webhook_cool_off")
 	applyPostgresTestSchema(t, fixtureDB)
 	clearPostgresTables(t, db)
 
@@ -1269,11 +1270,7 @@ func TestPostgresFailedOrganicRowCoversOnlyDuringCoolOff(t *testing.T) {
 // Retention deletes only the logs of old settled applies on PostgreSQL too: the
 // cutoff, the page select, and the guarded delete are rendered per dialect.
 func TestPostgresDeleteApplyLogsForSettledAppliesOlderThan(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_apply_logs_purge")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_apply_logs_purge")
 	applyPostgresTestSchema(t, fixtureDB)
 	clearPostgresTables(t, db)
 
@@ -1283,11 +1280,7 @@ func TestPostgresDeleteApplyLogsForSettledAppliesOlderThan(t *testing.T) {
 // Retention deletes only old terminal webhook rows on PostgreSQL too: the
 // cutoff and the two-statement batch are rendered per dialect.
 func TestPostgresDeleteTerminalOlderThan(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_webhook_purge")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_webhook_purge")
 	applyPostgresTestSchema(t, fixtureDB)
 	clearPostgresTables(t, db)
 
@@ -1298,7 +1291,17 @@ func TestPostgresDeleteTerminalOlderThan(t *testing.T) {
 // too: the guard's correlated subquery and the delete's derived table are
 // rendered per dialect.
 func TestPostgresPurgeKeepsNewestCoveringRow(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_webhook_purge_coverage")
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_webhook_purge_coverage")
+	applyPostgresTestSchema(t, fixtureDB)
+	clearPostgresTables(t, db)
+
+	assertPurgeKeepsNewestCoveringRow(t, NewPostgres(db), db, PostgresDialect{}, PostgresDialect{}.Rebind)
+}
+
+// A run of purge calls walks the inbox once on PostgreSQL too: the cursor test
+// binds a received_at read back from a microsecond timestamp column.
+func TestPostgresPurgeCursorWalksTheInboxOnce(t *testing.T) {
+	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_webhook_purge_cursor")
 	db, err := postgresconn.Open(dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
@@ -1306,7 +1309,7 @@ func TestPostgresPurgeKeepsNewestCoveringRow(t *testing.T) {
 	applyPostgresTestSchema(t, fixtureDB)
 	clearPostgresTables(t, db)
 
-	assertPurgeKeepsNewestCoveringRow(t, NewPostgres(db), db, PostgresDialect{}, PostgresDialect{}.Rebind)
+	assertPurgeCursorWalksTheInboxOnce(t, NewPostgres(db), db, PostgresDialect{}, PostgresDialect{}.Rebind)
 }
 
 // A redelivery reopens an old finished row while a purge's DELETE is waiting
@@ -1315,18 +1318,14 @@ func TestPostgresPurgeKeepsNewestCoveringRow(t *testing.T) {
 // subquery chose them from, so the DELETE must test the row's own state and
 // age to keep an acknowledged delivery from being deleted (AV-7).
 func TestPostgresPurgeKeepsARowReopenedWhileTheDeleteWaits(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_webhook_purge_reopen")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_webhook_purge_reopen")
 	applyPostgresTestSchema(t, fixtureDB)
 	clearPostgresTables(t, db)
 	store := NewPostgres(db)
 	ctx := t.Context()
 
 	const deliveryID = "reopened-during-delete"
-	_, err = store.WebhookEvents().Create(ctx, &storage.WebhookEvent{
+	_, err := store.WebhookEvents().Create(ctx, &storage.WebhookEvent{
 		DeliveryID: deliveryID, Event: "push", Repository: "block/example", Payload: []byte(`{}`),
 	})
 	require.NoError(t, err)
@@ -1347,7 +1346,7 @@ func TestPostgresPurgeKeepsARowReopenedWhileTheDeleteWaits(t *testing.T) {
 	}
 	purged := make(chan purgeResult, 1)
 	go func() {
-		deleted, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, 30*24*time.Hour, 100)
+		deleted, _, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, 30*24*time.Hour, 100, storage.WebhookEventPurgeCursor{})
 		purged <- purgeResult{deleted, err}
 	}()
 	require.Eventually(t, func() bool {
@@ -1410,11 +1409,7 @@ func clearPostgresTables(t *testing.T, db *sql.DB) {
 // exercised on each dialect: the row here is stale by every window the sweep
 // applies, leaving the lease as the only thing that can keep it.
 func TestPostgresReapStrandedActiveDefersToTheOperationLease(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_reap_lease")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_reap_lease")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1437,7 +1432,7 @@ func TestPostgresReapStrandedActiveDefersToTheOperationLease(t *testing.T) {
 		VALUES ($1, 'region-a', 'op-1', $2, 'driver', 'op-token')
 		RETURNING id`, applyID, state.ApplyOperation.Running).Scan(&opID))
 
-	_, err = db.ExecContext(t.Context(), `
+	_, err := db.ExecContext(t.Context(), `
 		INSERT INTO tasks (task_identifier, apply_id, apply_operation_id, plan_id, database_name,
 			database_type, engine, repository, pull_request, environment, state, table_name, ddl,
 			ddl_action, options, updated_at)
@@ -1479,11 +1474,7 @@ func TestPostgresReapStrandedActiveDefersToTheOperationLease(t *testing.T) {
 // too. A failed_retryable row under a long-settled parent is the reaper's only
 // once no driver holds the operation the retry would run under.
 func TestPostgresReapStrandedRetryableDefersToTheOperationLease(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_reap_retry_lease")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_reap_retry_lease")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1505,7 +1496,7 @@ func TestPostgresReapStrandedRetryableDefersToTheOperationLease(t *testing.T) {
 		VALUES ($1, 'region-a', 'op-1', $2, 'driver', 'op-token')
 		RETURNING id`, applyID, state.ApplyOperation.Running).Scan(&opID))
 
-	_, err = db.ExecContext(t.Context(), `
+	_, err := db.ExecContext(t.Context(), `
 		INSERT INTO tasks (task_identifier, apply_id, apply_operation_id, plan_id, database_name,
 			database_type, engine, repository, pull_request, environment, state, table_name, ddl,
 			ddl_action, options, error_message)
@@ -1544,11 +1535,7 @@ func TestPostgresReapStrandedRetryableDefersToTheOperationLease(t *testing.T) {
 // long-settled apply is the reaper's only once no driver holds an operation of
 // that apply.
 func TestPostgresListStrandedPendingDefersToAFreshOperationLease(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_stranded_control")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_stranded_control")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1602,11 +1589,7 @@ func TestPostgresListStrandedPendingDefersToAFreshOperationLease(t *testing.T) {
 // driver that releases the claim leaves it takeable on the very next poll
 // rather than after another window.
 func TestPostgresFindNextApplyOperationCrashRecoveryAdmitsOneDriverPerWindow(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_crash_recovery_window")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_crash_recovery_window")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1631,7 +1614,7 @@ func TestPostgresFindNextApplyOperationCrashRecoveryAdmitsOneDriverPerWindow(t *
 		INSERT INTO apply_operations (apply_id, deployment, operation_key, state)
 		VALUES ($1, 'region-a', 'op-1', $2)
 		RETURNING id`, applyID, state.ApplyOperation.FailedRetryable).Scan(&opID))
-	_, err = db.ExecContext(t.Context(),
+	_, err := db.ExecContext(t.Context(),
 		`UPDATE apply_operations SET updated_at = NOW() - make_interval(secs => $1) WHERE id = $2`,
 		staleSeconds, opID)
 	require.NoError(t, err)
@@ -1675,11 +1658,7 @@ func TestPostgresFindNextApplyOperationCrashRecoveryAdmitsOneDriverPerWindow(t *
 // deployment from a live one. Expiry settles the apply and its rows together,
 // so one live sibling holds the whole apply until its lease ages out.
 func TestPostgresExpireRetryableDefersToTheOperationLease(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_expire_lease")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_expire_lease")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1706,7 +1685,7 @@ func TestPostgresExpireRetryableDefersToTheOperationLease(t *testing.T) {
 	}
 	abandonedOpID := insertOperation(t, "region-a", "op-1")
 	heldOpID := insertOperation(t, "region-b", "op-2")
-	_, err = db.ExecContext(t.Context(),
+	_, err := db.ExecContext(t.Context(),
 		`UPDATE apply_operations SET updated_at = NOW() - make_interval(secs => $1) WHERE id = $2`,
 		int64((storage.ApplyLeaseStaleAfter + time.Minute).Seconds()), abandonedOpID)
 	require.NoError(t, err)
@@ -1780,11 +1759,7 @@ func TestPostgresExpireRetryableDefersToTheOperationLease(t *testing.T) {
 // the paused deployment settles alone once that lease ages out, leaving the
 // rollout and its running sibling untouched.
 func TestPostgresExpireRetryableOperationsDefersToTheOperationLease(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_expire_op_lease")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_expire_op_lease")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1820,7 +1795,7 @@ func TestPostgresExpireRetryableOperationsDefersToTheOperationLease(t *testing.T
 	// The deployment whose redispatches spent its budget, its lease long stale,
 	// and the sibling a driver is copying under right now.
 	pausedOpID := insertOperation(t, "region-b", "op-1", state.ApplyOperation.FailedRetryable)
-	_, err = db.ExecContext(t.Context(), `UPDATE apply_operations SET attempt = $1 WHERE id = $2`, maxRecoveryAttempts, pausedOpID)
+	_, err := db.ExecContext(t.Context(), `UPDATE apply_operations SET attempt = $1 WHERE id = $2`, maxRecoveryAttempts, pausedOpID)
 	require.NoError(t, err)
 	ageLease(t, pausedOpID)
 	heldOpID := insertOperation(t, "region-c", "op-2", state.ApplyOperation.Running)
@@ -1892,11 +1867,7 @@ func TestPostgresExpireRetryableOperationsDefersToTheOperationLease(t *testing.T
 // while the work is still paused the finalizer holds the rollout back, and once
 // the work has failed the rollout is claimable over it.
 func TestPostgresOperationProjectionReadsAnOrphanedFinalizerAsSettled(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_projection_orphan")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_projection_orphan")
 	applyPostgresTestSchema(t, fixtureDB)
 
 	h := postgresHarness{db: db, dsn: dsn}
@@ -1960,11 +1931,7 @@ func TestPostgresOperationProjectionReadsAnOrphanedFinalizerAsSettled(t *testing
 // parent. The policy and the step order are read from the rows in rendered SQL
 // PostgreSQL has to execute.
 func TestPostgresOperationProjectionReadsAQueuedRowNoClaimWillStartAsSettled(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_projection_queued")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_projection_queued")
 	applyPostgresTestSchema(t, fixtureDB)
 	store := postgresHarness{db: db, dsn: dsn}.NewStorage(t)
 
@@ -2025,11 +1992,7 @@ func TestPostgresOperationProjectionReadsAQueuedRowNoClaimWillStartAsSettled(t *
 // has to execute: a live operation lease refuses the write, and a lease that
 // has aged past the reclaim window admits it.
 func TestPostgresTaskUpdateHonorsOperationLeaseAbsence(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_task_absence")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_task_absence")
 	applyPostgresTestSchema(t, fixtureDB)
 	store := postgresHarness{db: db, dsn: dsn}.NewStorage(t)
 
@@ -2044,7 +2007,7 @@ func TestPostgresTaskUpdateHonorsOperationLeaseAbsence(t *testing.T) {
 		INSERT INTO apply_operations (apply_id, deployment, operation_key, state, lease_owner, lease_token)
 		VALUES ($1, 'region-a', 'op-1', $2, 'driver', 'op-token')
 		RETURNING id`, applyID, state.ApplyOperation.Running).Scan(&opID))
-	_, err = db.ExecContext(t.Context(), `
+	_, err := db.ExecContext(t.Context(), `
 		INSERT INTO tasks (task_identifier, apply_id, apply_operation_id, plan_id, database_name,
 			database_type, engine, repository, pull_request, environment, state, table_name, ddl,
 			ddl_action, options)
@@ -2081,11 +2044,7 @@ func TestPostgresTaskUpdateHonorsOperationLeaseAbsence(t *testing.T) {
 // throttle reason past its column is cut to fit, and a value the column refuses
 // comes back as storage.ErrValueRejected.
 func TestPostgresTaskUpdateBoundsEngineReportedValuesAndReportsRejectedValues(t *testing.T) {
-	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_task_eta")
-	db, err := postgresconn.Open(dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	require.NoError(t, db.PingContext(t.Context()))
+	db, fixtureDB, dsn := startStoragePostgres(t, "sqlstore_task_eta")
 	applyPostgresTestSchema(t, fixtureDB)
 	store := postgresHarness{db: db, dsn: dsn}.NewStorage(t)
 
@@ -2095,7 +2054,7 @@ func TestPostgresTaskUpdateBoundsEngineReportedValuesAndReportsRejectedValues(t 
 			repository, pull_request, environment, engine, state, options)
 		VALUES ('apply-eta', 1, 1, 'testdb', 'mysql', 'org/repo', 7, 'staging', 'spirit', $1, '{}')
 		RETURNING id`, state.Apply.Running).Scan(&applyID))
-	_, err = db.ExecContext(t.Context(), `
+	_, err := db.ExecContext(t.Context(), `
 		INSERT INTO tasks (task_identifier, apply_id, plan_id, database_name, database_type, engine,
 			repository, pull_request, environment, state, table_name, ddl, ddl_action, options)
 		VALUES ('task-eta', $1, 1, 'testdb', 'mysql', 'spirit', 'org/repo', 7, 'staging', $2,

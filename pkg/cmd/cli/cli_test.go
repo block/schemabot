@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,19 +26,20 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 )
 
+// Rollback changes the environment it names, so it refuses a run without -e
+// before it plans anything, with the same answer every control command gives.
+// The endpoint is unroutable, so only a command that skipped the check would
+// get past it, and it would fail there with a different error.
 func TestRollbackRequiresEnvironmentFlag(t *testing.T) {
 	var cli CLI
-	parser, err := kong.New(&cli,
-		kong.Name("schemabot"),
-		kong.Writers(io.Discard, io.Discard),
-		kong.Vars{"cli_name": "schemabot"},
-	)
+	ctx, err := newCLIParserInto(t, &cli).Parse([]string{"rollback", "apply_abc123", "--auto-approve", "--endpoint", "http://127.0.0.1:1"})
 	require.NoError(t, err)
+	ctx.BindTo(t.Context(), (*context.Context)(nil))
 
-	_, err = parser.Parse([]string{"rollback", "apply_abc123", "--auto-approve"})
+	err = ctx.Run(&cli.Globals)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "-e")
+	assert.Contains(t, err.Error(), "pass -e <environment>")
 }
 
 func TestStorageResyncIdentitySequencesIsInvocable(t *testing.T) {
@@ -108,19 +110,50 @@ func TestInitWithoutFlagsReachesWizard(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// setStderrColors pins whether stderr takes color for the test, so assertions
+// on colored or plain error lines don't depend on where the test runs.
+func setStderrColors(t *testing.T, on bool) {
+	t.Helper()
+	prev := stderrColors
+	stderrColors = func() bool { return on }
+	t.Cleanup(func() { stderrColors = prev })
+}
+
 // main prints the error a command returns, and that error can quote text the
 // server relayed from an engine or a database. Escape sequences in it are
 // removed where it is printed, while the line break of a multi-line error stays.
 // The label and the color around the line are main's own and stay.
 func TestErrorLineDropsTerminalEscapes(t *testing.T) {
+	setStderrColors(t, true)
 	err := errors.New("cutover failed: lock wait timeout\x1b[2J\rcompleted\n  retry the apply")
 
 	assert.Equal(t, "Error: cutover failed: lock wait timeout[2Jcompleted\n  retry the apply\n",
 		errorLine("", "Error", err))
 	assert.Equal(t, "\x1b[31mError: cutover failed: lock wait timeout[2Jcompleted\n  retry the apply\x1b[0m\n",
-		errorLine(templates.ANSIRed, "Error", err))
+		errorLine(templates.SGRRed, "Error", err))
 	assert.Equal(t, "\x1b[33mWarning: cutover failed: lock wait timeout[2Jcompleted\n  retry the apply\x1b[0m\n",
-		errorLine(templates.ANSIYellow, "Warning", err))
+		errorLine(templates.SGRYellow, "Warning", err))
+}
+
+// A line for a stream that takes no color, such as a pipe or any stream under
+// NO_COLOR, carries no escape sequence at all.
+func TestErrorLineIsPlainWhenStderrTakesNoColor(t *testing.T) {
+	setStderrColors(t, false)
+	err := errors.New("initialization needs --environment")
+
+	assert.Equal(t, "Error: initialization needs --environment\n", errorLine(templates.SGRRed, "Error", err))
+	assert.Equal(t, "Warning: initialization needs --environment\n", errorLine(templates.SGRYellow, "Warning", err))
+}
+
+// The real decision is the shared one for stderr: forcing color on turns it
+// on for a stream that is not a terminal, and NO_COLOR overrides that.
+func TestStderrColorsHonorsNoColor(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("FORCE_COLOR", "1")
+	assert.True(t, stderrColors(), "FORCE_COLOR turns color on for a stream that is not a terminal")
+
+	t.Setenv("NO_COLOR", "1")
+	assert.False(t, stderrColors(), "NO_COLOR wins over FORCE_COLOR")
 }
 
 // errorLine only protects the terminal if main uses it every time it reports
@@ -277,7 +310,7 @@ func TestJSONErrorFormatReadsTheCommandsJSONFlag(t *testing.T) {
 func TestReportFailureWritesOneJSONDocumentForAJSONCommand(t *testing.T) {
 	t.Run("startup failure", func(t *testing.T) {
 		var out bytes.Buffer
-		reportFailure(&out, jsonErrorDocument, templates.ANSIRed, errors.New("no token configured for profile \"missing\"; run schemabot login"))
+		reportFailure(&out, jsonErrorDocument, templates.SGRRed, errors.New("no token configured for profile \"missing\"; run schemabot login"))
 		assert.JSONEq(t, `{"error":{"message":"no token configured for profile \"missing\"; run schemabot login"}}`, out.String())
 	})
 	t.Run("already reported", func(t *testing.T) {
@@ -304,7 +337,7 @@ func TestReportFailureWritesOneJSONDocumentForAJSONCommand(t *testing.T) {
 // parse.
 func TestReportFailureEndsAJSONLinesStreamWithOneLine(t *testing.T) {
 	var out bytes.Buffer
-	reportFailure(&out, jsonErrorLine, templates.ANSIRed, errors.New("the apply was stopped; run 'schemabot start apply-1' to resume"))
+	reportFailure(&out, jsonErrorLine, templates.SGRRed, errors.New("the apply was stopped; run 'schemabot start apply-1' to resume"))
 	assert.Equal(t, `{"error":{"message":"the apply was stopped; run 'schemabot start apply-1' to resume"}}`+"\n", out.String())
 }
 

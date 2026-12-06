@@ -98,7 +98,10 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 // pg-sprite keeps the closed set of these refusals in its migrate package,
 // which also carries its schema change runner, so the sentinels are named here
 // until a lighter pg-sprite package exports a predicate over that set.
-func plannerRefusal(namespace, filename string, err error) error {
+//
+// object names the refused file's object with its kind, such as `table "users"`
+// or `enum type "status"`, for a refusal that has to say which it is.
+func plannerRefusal(namespace, filename, object string, err error) error {
 	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		slog.Info("PostgreSQL plan refused: the connected role lacks a grant planning needs",
 			"namespace", namespace, "file", filename,
@@ -129,6 +132,17 @@ func plannerRefusal(namespace, filename string, err error) error {
 		slog.Info("PostgreSQL plan refused: the planner does not derive a change a schema file asks for",
 			"namespace", namespace, "file", filename, "cause", unsupported.Cause, "error", wrapped)
 		problems := []engine.PlanProblem{unsupportedChangeProblem(namespace+"/"+filename, unsupported)}
+		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
+	}
+	if errors.Is(err, preflight.ErrSchemaNotFound) {
+		// The planner checks the schema before it plans a new table, and
+		// before it orders the new tables a file's foreign keys reach. A
+		// schema the target lacks is supplied before anything is planned in
+		// it, and it does not change how a file in another schema plans, so
+		// it is listed as a problem of the file and the other files plan.
+		slog.Info("PostgreSQL plan refused: the schema a schema file's table would go in does not exist on the target",
+			"namespace", namespace, "file", filename, "error", wrapped)
+		problems := []engine.PlanProblem{{File: namespace + "/" + filename, Message: missingSchemaMessage(namespace, object)}}
 		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
 	}
 	if message, ok := rowSecurityFileMessage(err); ok {
@@ -166,6 +180,13 @@ func plannerRefusal(namespace, filename string, err error) error {
 		return &engine.PlanRefusedError{Err: refusal}
 	}
 	return wrapped
+}
+
+// missingSchemaMessage is the text of a refusal of a file whose object, named
+// with its kind as the blocked reasons name it, would go in a schema the target
+// does not have.
+func missingSchemaMessage(namespace, object string) string {
+	return fmt.Sprintf("the schema %s that would hold %s does not exist on the target; create the schema first.", quoteName(namespace), object)
 }
 
 // rowSecurityFileMessage is the text of a refusal of a file's row security

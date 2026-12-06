@@ -320,7 +320,7 @@
         "seconds": 2,
         "command": "schemabot start apply-example-73 -e staging",
         "caption": "Resume the stopped change",
-        "output": "\u001b[1m\u001b[32m▶️  Schema change resumed\u001b[0m\n\nDatabase:    shop\nEnvironment: staging\nResumed:     1 table(s)\n\n\u001b[2mResuming from checkpoint...\u001b[0m\n"
+        "output": "\u001b[1m\u001b[32m▶️  Schema change resumed\u001b[0m\n\nDatabase:    shop\nEnvironment: staging\nResumed:     1 table\n\n\u001b[2mResuming from checkpoint...\u001b[0m\n"
       },
       {
         "seconds": 1,
@@ -856,7 +856,7 @@
         "seconds": 2,
         "command": "schemabot start apply-example-91 -e production",
         "caption": "Start resumes every stopped target",
-        "output": "\u001b[1m\u001b[32m▶️  Schema change resumed\u001b[0m\n\nDatabase:    shop\nEnvironment: production\nResumed:     3 table(s)\nSkipped:     1 table(s) (already complete)\n\n\u001b[2mResuming from checkpoint...\u001b[0m\n"
+        "output": "\u001b[1m\u001b[32m▶️  Schema change resumed\u001b[0m\n\nDatabase:    shop\nEnvironment: production\nResumed:     3 tables\nSkipped:     1 table (already complete)\n\n\u001b[2mResuming from checkpoint...\u001b[0m\n"
       },
       {
         "seconds": 0.6,

@@ -34,6 +34,8 @@ func userMessageRegistry() []usermsg.Messager {
 		&authoredError{text: "stopped following logs after 10 consecutive failed polls; following logs does not affect the apply; run the same logs command again to keep following", cause: assert.AnError},
 		&usageError{message: "an apply ID is required. Find it with 'schemabot status -d <database>'."},
 		&usageError{message: "an environment is required. Rerun with -e <environment>."},
+		&environmentRequiredError{message: "apply apply-1 ran in staging. Rerun with -e staging."},
+		&environmentRequiredError{message: "pass -e <environment>. Run 'schemabot status apply-1' to see which environment apply apply-1 ran in."},
 	}
 }
 

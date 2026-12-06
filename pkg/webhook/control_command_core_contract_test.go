@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,10 +48,12 @@ func controlCommandCores() map[string]func(ctx context.Context, h *Handler, requ
 
 // durableControlCommandResult is planControlCommandResult as the durable
 // driver passes it: retryable failures post no comment, because the driver
-// posts one answer if every attempt fails.
+// posts one answer if every attempt fails, and the command carries the time
+// its comment was posted.
 func durableControlCommandResult() CommandResult {
 	result := planControlCommandResult()
 	result.SuppressRetryComments = true
+	result.RequestedAt = time.Now().Add(-time.Minute)
 	return result
 }
 

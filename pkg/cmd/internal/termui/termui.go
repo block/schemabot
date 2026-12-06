@@ -123,8 +123,7 @@ func Profile(out io.Writer, color bool) colorprofile.Profile {
 // takes it (see ui.SupportsColors). Anything that is not a file, such as a
 // test's buffer, gets plain text.
 func ForOutput(out io.Writer) Styles {
-	f, ok := out.(*os.File)
-	return New(out, ok && ui.SupportsColors(f))
+	return New(out, ui.WriterSupportsColors(out))
 }
 
 // Writer wraps w so that what is written through it is reduced to the
@@ -177,6 +176,32 @@ func (s Styles) Hints(phrases ...string) string {
 // teal-to-green gradient, then the task the screen is for.
 func (s Styles) Brand(task string) string {
 	return s.Gradient("SchemaBot", accent, success, true) + s.Slate.Render("  /  ") + s.Violet.Render(task)
+}
+
+// brandCycleTicks is how many ticks the name's gradient takes to flow once
+// along it.
+const brandCycleTicks = 100
+
+// AnimatedBrand is the Brand heading with its gradient flowing slowly along
+// the name, one step a tick, so the screen that opens a command feels alive.
+// Without color it is the plain heading, which stands still.
+func (s Styles) AnimatedBrand(task string, frame int) string {
+	if !s.Color {
+		return s.Brand(task)
+	}
+	runes := []rune("SchemaBot")
+	a, z := s.pick(accent), s.pick(success)
+	phase := float64(frame%brandCycleTicks) / brandCycleTicks
+	var b strings.Builder
+	for i, r := range runes {
+		position := float64(i) / float64(len(runes)-1)
+		// A wave of color along the name. At the first frame it runs from
+		// teal to green like Brand's gradient; as the phase moves, the
+		// colors flow along the name and come round again.
+		t := (1 - math.Cos(math.Pi*position+2*math.Pi*phase)) / 2
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(blend(a, z, t).hex())).Render(string(r)))
+	}
+	return b.String() + s.Slate.Render("  /  ") + s.Violet.Render(task)
 }
 
 // Gradient renders text with its color moving from one palette color to

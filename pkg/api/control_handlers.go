@@ -327,7 +327,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return nil, nil, fmt.Errorf("load apply %s for rollback: %w", req.ApplyIdentifier, err)
 	}
 	if apply == nil {
-		return nil, nil, controlHTTPErrorf(http.StatusNotFound, "%s", applyNotFoundMessage(req.ApplyIdentifier))
+		return nil, nil, controlHTTPCodeErrorf(http.StatusNotFound, apitypes.ErrCodeNotFound, "%s", applyNotFoundMessage(req.ApplyIdentifier))
 	}
 
 	if err := validateRollbackSourceScope(req, apply); err != nil {
@@ -683,7 +683,13 @@ func (s *Service) writeControlError(w http.ResponseWriter, opName string, apply 
 		s.writeErrorCode(w, status, code, controlInternalFailureMessage(opName, apply))
 	} else {
 		s.logger.Warn(opName+" rejected", attrs...)
-		s.writeErrorCode(w, status, ControlOperationErrorCode(err), opName+" rejected: "+err.Error())
+		code := ControlOperationErrorCode(err)
+		message := opName + " rejected: " + err.Error()
+		if code == apitypes.ErrCodeNotFound {
+			// An absence is a sentence of its own, as status words it.
+			message = err.Error()
+		}
+		s.writeErrorCode(w, status, code, message)
 	}
 }
 
@@ -709,6 +715,51 @@ func (s *Service) rejectControlIfStopPending(ctx context.Context, opName string,
 		return controlConflictf("schema change has a pending %s request; %s is blocked until %s is processed", controlOp, opName, controlOp)
 	}
 	return nil
+}
+
+// rejectStartSentBeforeLatestStop refuses a start sent before the apply's
+// latest stop, which the operator sent after it to keep the apply stopped
+// (CO-4). A start can reach the server after a stop sent later than it, such
+// as a PR comment delivered late, so the order they were sent in decides,
+// not the order they arrived in. A zero sentAt is a start sent now, and a
+// stop request that records no sent time, or that failed, refuses nothing.
+func (s *Service) rejectStartSentBeforeLatestStop(ctx context.Context, apply *storage.Apply, caller string, sentAt time.Time) error {
+	if sentAt.IsZero() {
+		return nil
+	}
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return fmt.Errorf("control request store is not available")
+	}
+	stop, err := controlStore.GetByOperation(ctx, apply.ID, storage.ControlOperationStop)
+	if err != nil {
+		return fmt.Errorf("load stop control request for apply %s before start: %w", apply.ApplyIdentifier, err)
+	}
+	if stop == nil {
+		s.logger.Debug("start has no stop to compare with: the apply was never stopped",
+			append(apply.LogAttrs(), "requested_by", caller)...)
+		return nil
+	}
+	if stop.Status == storage.ControlRequestFailed {
+		s.logger.Debug("start is not compared with the apply's stop: the stop failed, so it did not stop the apply",
+			append(apply.LogAttrs(), "requested_by", caller)...)
+		return nil
+	}
+	stopSentAt, found, err := stop.StopSentAt()
+	if err != nil {
+		return fmt.Errorf("read when the latest stop of apply %s was sent before start: %w", apply.ApplyIdentifier, err)
+	}
+	if !found {
+		s.logger.Debug("start is not compared with the apply's stop: the stop records no sent time",
+			append(apply.LogAttrs(), "requested_by", caller)...)
+		return nil
+	}
+	if !storage.StartSentNoLaterThanStop(sentAt, stopSentAt) {
+		return nil
+	}
+	s.logger.Info("start rejected: the apply's latest stop was sent after it",
+		append(apply.LogAttrs(), "requested_by", caller, "start_sent_at", sentAt, "stop_sent_at", stopSentAt, "stopped_by", stop.RequestedBy)...)
+	return controlConflictCodef(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped")
 }
 
 // decodeControlRequest decodes a control request (stop/start/cutover),
@@ -1627,7 +1678,7 @@ func (s *Service) handleStop(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	stopResp, httpStatus, err := s.executeStopForApply(r.Context(), client, apply, ternApplyID, req.Caller)
+	stopResp, httpStatus, err := s.executeStopForApply(r.Context(), client, apply, ternApplyID, req.Caller, time.Time{})
 	if err != nil {
 		s.writeControlError(w, "stop", apply, err)
 		return
@@ -1642,15 +1693,17 @@ func (s *Service) ExecuteStop(ctx context.Context, req apitypes.ControlRequest) 
 	if err != nil {
 		return nil, err
 	}
-	resp, _, err := s.executeStopForApply(ctx, client, apply, ternApplyID, req.Caller)
+	resp, _, err := s.executeStopForApply(ctx, client, apply, ternApplyID, req.Caller, req.SentAt)
 	return resp, err
 }
 
 // executeStopForApply records durable stop intent for an apply and attempts an
-// immediate local stop. The returned HTTP status is meaningful only when
-// err == nil; every error path returns a zero status, and callers must derive
-// the response status from the error (e.g. via writeControlError).
-func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
+// immediate local stop. sentAt is when the operator sent the stop, or zero
+// for now (apitypes.ControlRequest.SentAt). The returned HTTP status is
+// meaningful only when err == nil; every error path returns a zero status, and
+// callers must derive the response status from the error (e.g. via
+// writeControlError).
+func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string, sentAt time.Time) (*apitypes.StopResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
 	// SchemaBot's own stop of an apply whose deferred cutover can no longer
 	// run is told apart by its caller: the drive tail leaves it for the settle
@@ -1670,7 +1723,7 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
 		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for the stop a freeze issues; send the stop under your own name", caller)
 	}
-	return s.stopApply(ctx, client, apply, ternApplyID, caller)
+	return s.stopApply(ctx, client, apply, ternApplyID, caller, sentAt)
 }
 
 // stopRefusal returns the operator-facing reason a stop of apply is refused,
@@ -1763,9 +1816,9 @@ func (s *Service) storedStopCommand(ctx context.Context, apply *storage.Apply) (
 }
 
 // stopApply records durable stop intent for an apply under a caller already
-// resolved and checked, and attempts an immediate local stop. Its returns are
-// those of executeStopForApply.
-func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string) (*apitypes.StopResponse, int, error) {
+// resolved and checked, and attempts an immediate local stop. Its arguments
+// and returns are those of executeStopForApply.
+func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller string, sentAt time.Time) (*apitypes.StopResponse, int, error) {
 	// A finished schema change has nothing to stop on any engine, so that is
 	// the answer, rather than an engine's reason it could not pause one that
 	// is running. A stopped apply is not finished: a stop still withdraws a
@@ -1783,7 +1836,7 @@ func (s *Service) stopApply(ctx context.Context, client tern.Client, apply *stor
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
 		return nil, 0, controlHTTPCodeErrorf(http.StatusBadRequest, code, "%s", refusal)
 	}
-	resp, responseStatus, err := s.queueStopForApplyOwner(ctx, apply, caller)
+	resp, responseStatus, err := s.queueStopForApplyOwner(ctx, apply, caller, sentAt)
 	if err != nil {
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
@@ -2077,7 +2130,7 @@ func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.A
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	cancelledCount, skippedCount := stopRequestCounts(tasks)
+	cancelledCount, skippedCount := s.controlTableCounts(ctx, apply, tasks, "cancel")
 	if cancelledCount == 0 && skippedCount == 0 {
 		// The apply owns no task rows: it was queued before its first drive
 		// created them, or it is a VSchema-only apply that never has any. The
@@ -2216,17 +2269,30 @@ func (s *Service) completeImmediateCancelRequestIfCancelled(ctx context.Context,
 	return true, nil
 }
 
-func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.Apply, caller string) (*ternv1.StopResponse, string, error) {
-	if resp, responseStatus, found, err := s.pendingStopResponseIfPresent(ctx, apply); err != nil || found {
-		return resp, responseStatus, err
+// queueStopForApplyOwner records the stop for the apply's driver to deliver.
+// sentAt is when the stop was sent, or zero for now; the stop request records
+// it, so a start sent before it is refused (rejectStartSentBeforeLatestStop).
+func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.Apply, caller string, sentAt time.Time) (*ternv1.StopResponse, string, error) {
+	if sentAt.IsZero() {
+		sentAt = time.Now().UTC()
+	}
+	resp, responseStatus, found, err := s.pendingStopResponseIfPresent(ctx, apply)
+	if err != nil {
+		return nil, "", err
+	}
+	if found {
+		if err := s.recordStopInEffectSentAt(ctx, apply, caller, sentAt); err != nil {
+			return nil, "", err
+		}
+		return resp, responseStatus, nil
 	}
 	tasks, err := s.storage.Tasks().GetByApplyID(ctx, apply.ID)
 	if err != nil {
 		return nil, "", fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	stoppedCount, skippedCount := stopRequestCounts(tasks)
+	stoppedCount, skippedCount := s.controlTableCounts(ctx, apply, tasks, "stop")
 	if state.IsState(apply.State, state.Apply.Stopped) {
-		resp, responseStatus, resumed, err := s.stopQueuedStart(ctx, apply, caller, stoppedCount, skippedCount)
+		resp, responseStatus, resumed, err := s.stopQueuedStart(ctx, apply, caller, stoppedCount, skippedCount, sentAt)
 		if err != nil || resumed == nil {
 			return resp, responseStatus, err
 		}
@@ -2249,13 +2315,16 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 	if err != nil {
 		return nil, "", err
 	}
-	controlReq, outcome, err := s.createStopControlRequest(ctx, apply, caller, stoppedCount, skippedCount, supersedesStart)
+	controlReq, outcome, err := s.createStopControlRequest(ctx, apply, caller, stoppedCount, skippedCount, sentAt, supersedesStart)
 	if err != nil {
 		return nil, "", err
 	}
 	if outcome == controlRequestAlreadyPending {
 		resp, err := stopResponseFromControlRequest(controlReq)
 		if err != nil {
+			return nil, "", err
+		}
+		if err := s.recordStopInEffectSentAt(ctx, apply, caller, sentAt); err != nil {
 			return nil, "", err
 		}
 		return resp, stopResponseStatusAlreadyRequested, nil
@@ -2271,13 +2340,15 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 // an operator's start may be queued behind it that no driver has acted on yet,
 // and the stop must win over that start (CO-4): it withdraws the start in the
 // same write that records the stop, so no claim can resume the apply. With no
-// start queued there is nothing to stop and the stop is refused (CO-6).
+// start queued there is nothing to stop and the stop is refused (CO-6), but
+// the same write records when it was sent, so a start sent before it is still
+// refused.
 //
 // A claim may resume the apply between the caller's read and the write, which
 // leaves the start to the drive it resumed. resumed is then the reloaded apply,
 // for the caller to stop along the path for a running one; otherwise the stop
 // is answered here and resumed is nil.
-func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, caller string, stoppedCount, skippedCount int64) (*ternv1.StopResponse, string, *storage.Apply, error) {
+func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, caller string, stoppedCount, skippedCount int64, sentAt time.Time) (*ternv1.StopResponse, string, *storage.Apply, error) {
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
 		return nil, "", nil, fmt.Errorf("control request store is not available")
@@ -2290,9 +2361,9 @@ func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, cal
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("decide drive mode of stopped apply %s before stopping its queued start: %w", apply.ApplyIdentifier, err)
 	}
-	metadata, err := json.Marshal(stopControlRequestMetadata{StoppedCount: stoppedCount, SkippedCount: skippedCount})
+	metadata, err := stopRequestMetadata(apply, stoppedCount, skippedCount, sentAt)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("marshal stop control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
+		return nil, "", nil, err
 	}
 	_, outcome, err := controlStore.StopQueuedStart(ctx, &storage.ApplyControlRequest{
 		ApplyID:     apply.ID,
@@ -2318,7 +2389,10 @@ func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, cal
 		s.logger.Info("stop withdrew the queued start of a stopped apply and is pending for the drive that already claimed an operation", attrs...)
 		return &ternv1.StopResponse{Accepted: true, StoppedCount: stoppedCount, SkippedCount: skippedCount}, stopResponseStatusLeftToClaimedDrive, nil, nil
 	case storage.QueuedStartNone:
-		s.logger.Info("stop rejected: the apply is already stopped and no start is queued", attrs...)
+		// StopQueuedStart recorded this stop's sent time under the apply
+		// lock: it is still the latest stop sent, so a start sent before it
+		// that arrives later leaves the apply stopped.
+		s.logger.Info("stop rejected: the apply is already stopped and no start is queued; its sent time is recorded", attrs...)
 		return nil, "", nil, controlConflictCodef(apitypes.ErrCodeAlreadyStopped, "schema change is already stopped")
 	case storage.QueuedStartApplyNotStopped:
 		resumed, err := s.storage.Applies().Get(ctx, apply.ID)
@@ -2334,38 +2408,6 @@ func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, cal
 	default:
 		return nil, "", nil, fmt.Errorf("record stop against the queued start of stopped apply %s: unknown outcome %q", apply.ApplyIdentifier, outcome)
 	}
-}
-
-// stopRequestCounts counts the tables a stop or cancel acts on and the tables
-// it leaves alone because they already finished. It counts tables, not tasks:
-// one table can carry several tasks, such as the steps of a staged change or
-// one task per shard, and the operator reads the count as tables. A table is
-// acted on while any of its tasks is still active. A task that names no table
-// covers several tables at once and counts as one.
-func stopRequestCounts(tasks []*storage.Task) (int64, int64) {
-	type tableKey struct {
-		namespace string
-		table     string
-		taskID    int64
-	}
-	active := make(map[tableKey]bool)
-	for _, task := range tasks {
-		key := tableKey{namespace: task.Namespace, table: task.TableName}
-		if task.TableName == "" {
-			key.taskID = task.ID
-		}
-		active[key] = active[key] || !state.IsTerminalTaskState(task.State)
-	}
-	var stoppedCount int64
-	var skippedCount int64
-	for _, isActive := range active {
-		if isActive {
-			stoppedCount++
-			continue
-		}
-		skippedCount++
-	}
-	return stoppedCount, skippedCount
 }
 
 // controlRequestOutcome is what recording a control request did.
@@ -2468,21 +2510,17 @@ func (s *Service) settledControlRequestForCommand(ctx context.Context, apply *st
 // createStopControlRequest records the stop. When supersedesStart is set, the
 // apply's pending start is completed in the same transaction, so a failed stop
 // write leaves that start deliverable.
-func (s *Service) createStopControlRequest(ctx context.Context, apply *storage.Apply, caller string, stoppedCount, skippedCount int64, supersedesStart bool) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
-	metadata := stopControlRequestMetadata{
-		StoppedCount: stoppedCount,
-		SkippedCount: skippedCount,
+func (s *Service) createStopControlRequest(ctx context.Context, apply *storage.Apply, caller string, stoppedCount, skippedCount int64, sentAt time.Time, supersedesStart bool) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
+	metadataJSON, err := stopRequestMetadata(apply, stoppedCount, skippedCount, sentAt)
+	if err != nil {
+		return nil, controlRequestRecorded, err
 	}
 	if !supersedesStart {
-		return s.createControlRequest(ctx, apply, storage.ControlOperationStop, caller, "", metadata)
+		return s.createControlRequest(ctx, apply, storage.ControlOperationStop, caller, "", json.RawMessage(metadataJSON))
 	}
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
 		return nil, controlRequestRecorded, fmt.Errorf("control request store is not available")
-	}
-	metadataJSON, err := json.Marshal(metadata)
-	if err != nil {
-		return nil, controlRequestRecorded, fmt.Errorf("marshal stop control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	controlReq, alreadyPending, err := controlStore.RequestPendingSuperseding(ctx, &storage.ApplyControlRequest{
 		ApplyID:     apply.ID,
@@ -2495,6 +2533,58 @@ func (s *Service) createStopControlRequest(ctx context.Context, apply *storage.A
 		return nil, controlRequestRecorded, fmt.Errorf("record stop control request superseding the pending start for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	return controlReq, pendingControlRequestOutcome(alreadyPending), nil
+}
+
+// stopRequestMetadata encodes what a stop request records: the tables the
+// stop acts on and leaves alone, and when the stop was sent.
+func stopRequestMetadata(apply *storage.Apply, stoppedCount, skippedCount int64, sentAt time.Time) ([]byte, error) {
+	counts, err := json.Marshal(stopControlRequestMetadata{StoppedCount: stoppedCount, SkippedCount: skippedCount})
+	if err != nil {
+		return nil, fmt.Errorf("marshal stop control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	metadata, _, err := storage.WithStopSentAt(counts, sentAt)
+	if err != nil {
+		return nil, fmt.Errorf("record when the stop of apply %s was sent: %w", apply.ApplyIdentifier, err)
+	}
+	return metadata, nil
+}
+
+// recordStopInEffectSentAt records sentAt on the apply's stop request for a
+// stop that wrote no request of its own because a stop was already pending.
+// (A stop of an apply already stopped with no start queued is recorded by
+// StopQueuedStart, under the apply lock.) It is still the latest stop the operator sent, so a start sent before it
+// is refused (rejectStartSentBeforeLatestStop). A freeze's stop is not recorded:
+// its sweep stops nothing on such an apply, and the freeze itself holds a
+// start, except one an approved override admits, which a sweep time recorded
+// here would refuse.
+func (s *Service) recordStopInEffectSentAt(ctx context.Context, apply *storage.Apply, caller string, sentAt time.Time) error {
+	if storage.IsFreezeStopCaller(caller) {
+		s.logger.Debug("a freeze's stop found a stop already in effect; the sweep's time is not recorded as a stop sent",
+			append(apply.LogAttrs(), "requested_by", caller)...)
+		return nil
+	}
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return fmt.Errorf("control request store is not available")
+	}
+	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationStop, func(req *storage.ApplyControlRequest) ([]byte, error) {
+		updated, changed, err := storage.WithStopSentAt(req.Metadata, sentAt)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return nil, nil
+		}
+		return updated, nil
+	})
+	if err != nil {
+		return fmt.Errorf("record when the stop of apply %s was sent on the stop already in effect: %w", apply.ApplyIdentifier, err)
+	}
+	if !found {
+		s.logger.Warn("the apply has no stop request to record this stop on; a start sent before this stop is not refused",
+			append(apply.LogAttrs(), "requested_by", caller)...)
+	}
+	return nil
 }
 
 // pendingControlResponseIfPresent loads any pending control request for the
@@ -2580,7 +2670,7 @@ type StartRequest struct {
 
 type startControlRequestMetadata struct {
 	StartedCount int64 `json:"started_count,omitempty"`
-	// SkippedCount preserves how many task rows were already terminal when the
+	// SkippedCount preserves how many tables had already finished when the
 	// start was accepted. Duplicate start calls use this metadata so clients see
 	// the same "already complete" count as the original request.
 	SkippedCount int64 `json:"skipped_count,omitempty"`
@@ -2608,6 +2698,7 @@ func admittingFreezeOverride(ctx context.Context) string {
 const (
 	startResponseStatusQueued           = "queued"
 	startResponseStatusAlreadyRequested = apitypes.ControlStatusAlreadyRequested
+	startResponseStatusAlreadyHandled   = apitypes.ControlStatusAlreadyHandled
 )
 
 // handleStart handles POST /api/start requests.
@@ -2621,7 +2712,7 @@ func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	resp, httpStatus, err := s.executeStartForApply(r.Context(), client, apply, req.Caller, override)
+	resp, httpStatus, err := s.executeStartForApply(r.Context(), client, apply, req.Caller, "", override, time.Time{})
 	if err != nil {
 		s.writeControlError(w, "start", apply, err)
 		return
@@ -2631,22 +2722,41 @@ func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 
 // ExecuteStart records durable start intent for a stopped apply or deferred
 // deploy. The apply owner is responsible for consuming the request from the
-// per-apply processing loop.
+// per-apply processing loop. A request that names its command
+// (apitypes.ControlRequest.CommandID) records it once: a re-send of a command
+// whose start already settled is answered with that outcome
+// (apitypes.ControlStatusAlreadyHandled) instead of starting the schema change
+// again.
 func (s *Service) ExecuteStart(ctx context.Context, req apitypes.ControlRequest) (*apitypes.StartResponse, error) {
 	client, apply, _, err := s.controlTarget(ctx, "start", req.ApplyID, req.Environment)
 	if err != nil {
 		return nil, err
 	}
-	resp, _, err := s.executeStartForApply(ctx, client, apply, req.Caller, strings.TrimSpace(req.Override))
+	resp, _, err := s.executeStartForApply(ctx, client, apply, req.Caller, req.CommandID, strings.TrimSpace(req.Override), req.SentAt)
 	return resp, err
 }
 
 // executeStartForApply records durable start intent for an apply. The returned
 // HTTP status is meaningful only when err == nil; every error path returns a
 // zero status, and callers must derive the response status from the error (e.g.
-// via writeControlError).
-func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, apply *storage.Apply, caller, override string) (*apitypes.StartResponse, int, error) {
+// via writeControlError). A non-empty commandID names the operator command the
+// start carries, which is recorded once (see ExecuteStart). A non-zero sentAt
+// is when the operator sent the start, and a start sent before the apply's
+// latest stop is refused (rejectStartSentBeforeLatestStop).
+func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, apply *storage.Apply, caller, commandID, override string, sentAt time.Time) (*apitypes.StartResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
+	// A re-send is answered before the state checks: the apply's state may be
+	// the start's own effect, such as running again or finished.
+	if commandID != "" {
+		resp, httpStatus, err := s.repeatedStartCommandResponse(ctx, apply, caller, commandID)
+		if err != nil {
+			metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, "error")
+			return nil, 0, err
+		}
+		if resp != nil {
+			return resp, httpStatus, nil
+		}
+	}
 	if err := validateStartRequestState(apply); err != nil {
 		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, "rejected")
 		return nil, 0, err
@@ -2659,6 +2769,14 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
+	if err := s.rejectStartSentBeforeLatestStop(ctx, apply, caller, sentAt); err != nil {
+		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
+		return nil, 0, err
+	}
+	// The check above is repeated by the write that records the start, under
+	// the apply lock a stop of the stopped apply records its sent time under,
+	// so a stop that commits between the two still refuses this start.
+	ctx = storage.WithStartSentAt(ctx, sentAt)
 
 	var resp *ternv1.StartResponse
 	var err error
@@ -2680,15 +2798,15 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 	switch {
 	case state.IsState(apply.State, state.Apply.WaitingForDeploy):
 		var foundPendingStart bool
-		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply)
+		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply, commandID)
 		if err == nil && !foundPendingStart {
 			if err = resumeGate(); err == nil {
-				resp, responseStatus, err = s.persistStartRequestForOperator(admitCtx, apply, caller, 1, 0)
+				resp, responseStatus, err = s.persistStartRequestForOperator(admitCtx, apply, caller, commandID, 1, 0)
 			}
 		}
 		queuedForOperator = err == nil && resp.Accepted
 	case state.IsState(apply.State, state.Apply.Pending):
-		resp, responseStatus, err = s.startResponseForPendingStartRequest(ctx, apply)
+		resp, responseStatus, err = s.startResponseForPendingStartRequest(ctx, apply, commandID)
 		queuedForOperator = err == nil && resp.Accepted
 	case storedApplyMayHaveStoppedTasksForStart(apply.State):
 		// A queued or operator-claimed start can leave the durable request
@@ -2696,24 +2814,34 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		// either state as idempotent duplicates instead of revalidating remote
 		// state or recording another request.
 		var foundPendingStart bool
-		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply)
+		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply, commandID)
 		queuedForOperator = err == nil && foundPendingStart && resp.Accepted
 		if err == nil && !foundPendingStart {
 			err = resumeGate()
 		}
 		if err == nil && !foundPendingStart && client.IsRemote() && apply.ExternalID != "" {
-			resp, responseStatus, err = s.queueRemoteStoppedApplyForOperator(admitCtx, client, apply, caller)
+			resp, responseStatus, err = s.queueRemoteStoppedApplyForOperator(admitCtx, client, apply, caller, commandID)
 		} else if err == nil && !foundPendingStart {
-			resp, responseStatus, err = s.queueStoppedApplyForOperator(admitCtx, apply, caller)
+			resp, responseStatus, err = s.queueStoppedApplyForOperator(admitCtx, apply, caller, commandID)
 		}
 		queuedForOperator = queuedForOperator || (err == nil && resp.Accepted)
 	default:
 		err = startNotAllowedForState(apply)
 	}
 	err = s.changeGateAdmissionError(ctx, changeGateCheckpointResume, apply.Environment, err)
+	if errors.Is(err, storage.ErrStartSentBeforeLatestStop) {
+		s.logger.Info("start rejected: a stop sent after it was recorded while the start was being written",
+			append(apply.LogAttrs(), "requested_by", caller, "start_sent_at", sentAt)...)
+		err = controlConflictCodef(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped")
+	}
 	if err != nil {
 		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
+	}
+	// The command settled its start between the read at the top and the
+	// write: that start already ran, so nothing is logged or woken for it.
+	if responseStatus == startResponseStatusAlreadyHandled {
+		return s.settledStartResponse(apply, resp, commandID), http.StatusAccepted, nil
 	}
 
 	metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlStatus(resp.Accepted))
@@ -2851,7 +2979,7 @@ func (s *Service) reloadApplyAfterRefusedStopSync(ctx context.Context, apply *st
 // operator driver. Resuming stopped table work can outlive the HTTP request,
 // so the handler records intent, normalizes a lagging stored apply row to
 // stopped, and wakes the operator.
-func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *storage.Apply, caller string) (*ternv1.StartResponse, string, error) {
+func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *storage.Apply, caller, commandID string) (*ternv1.StartResponse, string, error) {
 	if !storedApplyMayHaveStoppedTasksForStart(apply.State) {
 		return nil, "", startNotAllowedForState(apply)
 	}
@@ -2864,31 +2992,15 @@ func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *stora
 		return nil, "", fmt.Errorf("list apply_operations for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	neverStarted := neverStartedStoppedOperationIDs(ops)
-	var startedCount int64
-	var skippedCount int64
-	operationsWithTasks := make(map[int64]bool)
+	members := storage.OperationMembers(ops)
+	steps := make([]storage.TableStep, 0, len(tasks))
 	for _, task := range tasks {
-		if task.ApplyOperationID != nil {
-			operationsWithTasks[*task.ApplyOperationID] = true
-		}
-		switch {
-		case state.IsState(task.State, state.Task.Stopped):
-			startedCount++
-		case taskQueuedUnderNeverStartedStop(task, neverStarted):
-			startedCount++
-		case state.IsTerminalTaskState(task.State):
-			skippedCount++
-		}
+		step := storage.NewTableStep(task, members)
+		step.Resumable = state.IsState(task.State, state.Task.Stopped) || taskQueuedUnderNeverStartedStop(task, neverStarted)
+		steps = append(steps, step)
 	}
-	// An operation with no tasks, such as a finalizer that publishes the
-	// change once its shards complete, is resumable work of its own when a
-	// stop caught it before it began.
-	for id := range neverStarted {
-		if !operationsWithTasks[id] {
-			startedCount++
-		}
-	}
-	if startedCount == 0 {
+	startedCount, skippedCount := startTableCounts(steps)
+	if startedCount == 0 && !stoppedTasklessOperation(neverStarted, tasks) {
 		if state.IsState(apply.State, state.Apply.Stopped) {
 			return nil, "", controlConflictf("no stopped tasks for apply %s", apply.ApplyIdentifier)
 		}
@@ -2897,12 +3009,46 @@ func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *stora
 	if state.IsRunningApplyState(apply.State) {
 		s.logger.Info("queueing start for stopped tasks while stored apply is still running",
 			append(apply.LogAttrs(),
-				"stopped_count", startedCount, "terminal_count", skippedCount)...)
+				"resumed_tables", startedCount, "finished_tables", skippedCount)...)
 		if err := s.ensureStoredApplyStoppedForStartClaim(ctx, apply); err != nil {
 			return nil, "", err
 		}
 	}
-	return s.persistStartRequestForOperator(ctx, apply, caller, startedCount, skippedCount)
+	return s.persistStartRequestForOperator(ctx, apply, caller, commandID, startedCount, skippedCount)
+}
+
+// controlTableCounts counts the tables a stop or cancel acts on and the tables
+// already finished (storage.ControlTableCounts). The counts only describe the
+// control, so apply operations that cannot be read never refuse it: the tasks
+// are counted without their rollout members, and the warning says the same
+// table on two members counted once.
+func (s *Service) controlTableCounts(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, operation string) (int64, int64) {
+	ops, err := s.storage.ApplyOperations().ListByApply(ctx, apply.ID)
+	if err != nil {
+		s.logger.Warn("apply operations could not be read for the control's table counts; the same table on two rollout members counts once",
+			append(apply.LogAttrs(), "operation", operation, "error", err)...)
+		ops = nil
+	}
+	return storage.ControlTableCounts(tasks, ops)
+}
+
+// stoppedTasklessOperation reports whether a stop caught an operation with no
+// tasks before it began, such as a finalizer that publishes the change once its
+// shards complete. It holds no table, so it adds nothing to the start's table
+// count, but it is still work the start resumes.
+func stoppedTasklessOperation(neverStarted map[int64]bool, tasks []*storage.Task) bool {
+	operationsWithTasks := make(map[int64]bool)
+	for _, task := range tasks {
+		if task.ApplyOperationID != nil {
+			operationsWithTasks[*task.ApplyOperationID] = true
+		}
+	}
+	for id := range neverStarted {
+		if !operationsWithTasks[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // neverStartedStoppedOperationIDs returns the operations a stop caught before
@@ -2932,7 +3078,7 @@ func taskQueuedUnderNeverStartedStop(task *storage.Task, neverStarted map[int64]
 // recording operator work. In gRPC mode, progress can show the data plane as
 // stopped before the control-plane task rows have synced to stopped, so the
 // remote apply state is the start gate.
-func (s *Service) queueRemoteStoppedApplyForOperator(ctx context.Context, client tern.Client, apply *storage.Apply, caller string) (*ternv1.StartResponse, string, error) {
+func (s *Service) queueRemoteStoppedApplyForOperator(ctx context.Context, client tern.Client, apply *storage.Apply, caller, commandID string) (*ternv1.StartResponse, string, error) {
 	if !storedApplyMayHaveStoppedTasksForStart(apply.State) {
 		return nil, "", startNotAllowedForState(apply)
 	}
@@ -2951,18 +3097,15 @@ func (s *Service) queueRemoteStoppedApplyForOperator(ctx context.Context, client
 		return nil, "", controlConflictf("schema change is not stopped (remote state: %s, current state: %s)", remoteState, apply.State)
 	}
 	startedCount, skippedCount := remoteStoppedApplyStartCounts(resp.Tables)
-	if startedCount == 0 {
-		startedCount = 1
-	}
 	if state.IsRunningApplyState(apply.State) {
 		s.logger.Info("queueing remote start while stored apply is still running",
 			append(apply.LogAttrs(),
-				"remote_state", remoteState, "stopped_count", startedCount, "terminal_count", skippedCount)...)
+				"remote_state", remoteState, "resumed_tables", startedCount, "finished_tables", skippedCount)...)
 		if err := s.ensureStoredApplyStoppedForStartClaim(ctx, apply); err != nil {
 			return nil, "", err
 		}
 	}
-	return s.persistStartRequestForOperator(ctx, apply, caller, startedCount, skippedCount)
+	return s.persistStartRequestForOperator(ctx, apply, caller, commandID, startedCount, skippedCount)
 }
 
 func (s *Service) ensureStoredApplyStoppedForStartClaim(ctx context.Context, apply *storage.Apply) error {
@@ -2986,32 +3129,60 @@ func (s *Service) ensureStoredApplyStoppedForStartClaim(ctx context.Context, app
 	return nil
 }
 
+// remoteStoppedApplyStartCounts counts a remote apply's tables for a start.
+// A remote apply runs on one member, so its tables carry no member.
 func remoteStoppedApplyStartCounts(tables []*ternv1.TableProgress) (int64, int64) {
-	var startedCount int64
-	var skippedCount int64
+	steps := make([]storage.TableStep, 0, len(tables))
 	for _, table := range tables {
 		taskState := state.NormalizeTaskStatus(table.Status)
+		steps = append(steps, storage.TableStep{
+			Namespace: table.Namespace,
+			Table:     table.TableName,
+			ID:        table.TaskId,
+			Resumable: state.IsState(taskState, state.Task.Stopped),
+			Terminal:  state.IsTerminalTaskState(taskState),
+		})
+	}
+	return startTableCounts(steps)
+}
+
+// startTableCounts counts the tables a start resumes and the tables it leaves
+// alone because they already finished. It counts tables, not tasks, as
+// storage.ControlTableCounts does for a stop or cancel: one table can carry
+// several tasks, such as the steps of a staged change or one task per shard.
+// A table with any resumable task is resumed, even when some of its steps
+// already completed; a table whose every task finished is left alone.
+func startTableCounts(steps []storage.TableStep) (int64, int64) {
+	var startedCount, skippedCount int64
+	for _, table := range storage.GroupTableSteps(steps) {
 		switch {
-		case state.IsState(taskState, state.Task.Stopped):
+		case table.Resumable:
 			startedCount++
-		case state.IsTerminalTaskState(taskState):
+		case table.AllTerminal:
 			skippedCount++
 		}
 	}
 	return startedCount, skippedCount
 }
 
-func (s *Service) persistStartRequestForOperator(ctx context.Context, apply *storage.Apply, caller string, startedCount, skippedCount int64) (*ternv1.StartResponse, string, error) {
-	controlReq, outcome, err := s.createStartControlRequest(ctx, apply, caller, startedCount, skippedCount)
+func (s *Service) persistStartRequestForOperator(ctx context.Context, apply *storage.Apply, caller, commandID string, startedCount, skippedCount int64) (*ternv1.StartResponse, string, error) {
+	controlReq, outcome, err := s.createStartControlRequest(ctx, apply, caller, commandID, startedCount, skippedCount)
 	if err != nil {
 		return nil, "", err
 	}
-	if outcome == controlRequestAlreadyPending {
+	switch outcome {
+	case controlRequestAlreadyPending:
 		resp, err := startResponseFromControlRequest(controlReq)
 		if err != nil {
 			return nil, "", err
 		}
 		return resp, startResponseStatusAlreadyRequested, nil
+	case controlRequestSettledByCommand:
+		resp, err := startResponseFromControlRequest(controlReq)
+		if err != nil {
+			return nil, "", err
+		}
+		return resp, startResponseStatusAlreadyHandled, nil
 	}
 
 	return &ternv1.StartResponse{
@@ -3021,16 +3192,16 @@ func (s *Service) persistStartRequestForOperator(ctx context.Context, apply *sto
 	}, startResponseStatusQueued, nil
 }
 
-func (s *Service) createStartControlRequest(ctx context.Context, apply *storage.Apply, caller string, startedCount, skippedCount int64) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
-	return s.createControlRequest(ctx, apply, storage.ControlOperationStart, caller, "", startControlRequestMetadata{
+func (s *Service) createStartControlRequest(ctx context.Context, apply *storage.Apply, caller, commandID string, startedCount, skippedCount int64) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
+	return s.createControlRequest(ctx, apply, storage.ControlOperationStart, caller, commandID, startControlRequestMetadata{
 		StartedCount:   startedCount,
 		SkippedCount:   skippedCount,
 		FreezeOverride: admittingFreezeOverride(ctx),
 	})
 }
 
-func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply *storage.Apply) (*ternv1.StartResponse, string, error) {
-	resp, responseStatus, found, err := s.pendingStartResponseIfPresent(ctx, apply)
+func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply *storage.Apply, commandID string) (*ternv1.StartResponse, string, error) {
+	resp, responseStatus, found, err := s.pendingStartResponseIfPresent(ctx, apply, commandID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -3040,8 +3211,173 @@ func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply
 	return resp, responseStatus, nil
 }
 
-func (s *Service) pendingStartResponseIfPresent(ctx context.Context, apply *storage.Apply) (*ternv1.StartResponse, string, bool, error) {
-	return pendingControlResponseIfPresent(ctx, s, apply, storage.ControlOperationStart, startResponseStatusAlreadyRequested, startResponseFromControlRequest)
+// pendingStartResponseIfPresent answers a start that finds an earlier start
+// still pending as already requested. A non-empty commandID joins that pending
+// start (joinPendingStartCommand), so a re-send of this command after the start
+// settles is answered as already handled rather than starting the schema
+// change again. When the start settled between the read and the join, the
+// command is answered with that outcome as already handled.
+func (s *Service) pendingStartResponseIfPresent(ctx context.Context, apply *storage.Apply, commandID string) (*ternv1.StartResponse, string, bool, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, "", false, fmt.Errorf("control request store is not available")
+	}
+	pending, err := controlStore.GetPending(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("load pending %s control request for apply %s: %w", storage.ControlOperationStart, apply.ApplyIdentifier, err)
+	}
+	if pending == nil {
+		return nil, "", false, nil
+	}
+	resp, err := startResponseFromControlRequest(pending)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if commandID == "" {
+		return resp, startResponseStatusAlreadyRequested, true, nil
+	}
+	settled, err := s.joinPendingStartCommand(ctx, apply, pending.Revision, commandID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if settled != nil {
+		resp, err := startResponseFromControlRequest(settled)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return resp, startResponseStatusAlreadyHandled, true, nil
+	}
+	return resp, startResponseStatusAlreadyRequested, true, nil
+}
+
+// joinPendingStartCommand records commandID on the start request it read as
+// pending at revision observed, when it is the latest command to reach it
+// (storage.ApplyControlRequest.TakesControlCommand). The write is made under
+// the request's row lock and changes only its metadata, so it never re-arms a
+// start: re-arming one would start the schema change again without running
+// the change gates or the state checks a new start gets.
+//
+// A start that settled after the read, such as one a stop withdrew, still
+// records the command and is returned, so the caller answers this command
+// with that outcome and a re-send of it finds the start settled
+// (SettledByControlCommand) instead of starting the schema change again. A
+// request re-armed since the read is a later start and is left alone.
+func (s *Service) joinPendingStartCommand(ctx context.Context, apply *storage.Apply, observed int64, commandID string) (*storage.ApplyControlRequest, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, fmt.Errorf("control request store is not available")
+	}
+	var current *storage.ApplyControlRequest
+	recorded := false
+	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationStart, func(req *storage.ApplyControlRequest) ([]byte, error) {
+		current, recorded = req, false
+		if req.Revision != observed {
+			return nil, nil
+		}
+		take, err := req.TakesControlCommand(commandID)
+		if err != nil {
+			return nil, err
+		}
+		if !take {
+			return nil, nil
+		}
+		metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
+		if err != nil {
+			return nil, err
+		}
+		recorded = true
+		return metadata, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("record command %s on the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	attrs := append(apply.LogAttrs(), "command_id", commandID, "observed_revision", observed)
+	switch {
+	case !found:
+		s.logger.Warn("start request disappeared before this command could join it; a re-send of the command is handled as a new start", attrs...)
+		return nil, nil
+	case current.Revision != observed:
+		s.logger.Info("start request was re-armed by a later start since this command read it; the command is not recorded on it",
+			append(attrs, "revision", current.Revision)...)
+		return nil, nil
+	case current.Status != storage.ControlRequestPending:
+		s.logger.Warn("start request settled between this command's read and its join; answering the command with that outcome as already handled",
+			append(attrs, "status", current.Status, "recorded", recorded)...)
+		return current, nil
+	case recorded:
+		s.logger.Info("start command joined the pending start request", attrs...)
+	default:
+		s.logger.Info("start command not recorded on the pending start request: it carries the same, an earlier, or an unordered command", attrs...)
+	}
+	return nil, nil
+}
+
+// repeatedStartCommandResponse answers a re-send of the start command
+// commandID, or returns a nil response when the command has not been recorded.
+// A command that settled its start is answered with that outcome, and one whose
+// start is still pending is answered as already requested.
+func (s *Service) repeatedStartCommandResponse(ctx context.Context, apply *storage.Apply, caller, commandID string) (*apitypes.StartResponse, int, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, 0, fmt.Errorf("control request store is not available")
+	}
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load start control request for apply %s to check command %s: %w", apply.ApplyIdentifier, commandID, err)
+	}
+	settled, err := existing.SettledByControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s settled the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if settled {
+		resp, err := startResponseFromControlRequest(existing)
+		if err != nil {
+			return nil, 0, err
+		}
+		return s.settledStartResponse(apply, resp, commandID), http.StatusAccepted, nil
+	}
+	pending, err := existing.PendingForControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s holds the pending start for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if !pending {
+		s.logger.Debug("start command has not been recorded; handling it as a new command",
+			append(apply.LogAttrs(), "command_id", commandID)...)
+		return nil, 0, nil
+	}
+	resp, err := startResponseFromControlRequest(existing)
+	if err != nil {
+		return nil, 0, err
+	}
+	metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, "success")
+	s.logger.Info("start command re-sent while its start request is pending; answering as already requested",
+		append(apply.LogAttrs(), "command_id", commandID, "requested_by", caller, "original_requested_by", existing.RequestedBy)...)
+	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
+	return &apitypes.StartResponse{
+		Accepted:     true,
+		StartedCount: resp.StartedCount,
+		SkippedCount: resp.SkippedCount,
+		Status:       startResponseStatusAlreadyRequested,
+	}, http.StatusAccepted, nil
+}
+
+// settledStartResponse answers a re-send of a start command that already
+// settled its request with that outcome. It records no control event and wakes
+// no driver, since the operator asked once and that start already ran. A start
+// that failed is answered as not accepted. A completed start may also be one a
+// stop withdrew before it took effect, which the request does not tell apart,
+// so the answer claims only that the command was handled, not that the schema
+// change resumed.
+func (s *Service) settledStartResponse(apply *storage.Apply, settled *ternv1.StartResponse, commandID string) *apitypes.StartResponse {
+	s.logger.Info("start command already settled; answering with its outcome instead of starting again",
+		append(apply.LogAttrs(), "command_id", commandID, "accepted", settled.Accepted)...)
+	return &apitypes.StartResponse{
+		Accepted:     settled.Accepted,
+		ErrorMessage: apply.OperatorFacingMessage(settled.ErrorMessage),
+		StartedCount: settled.StartedCount,
+		SkippedCount: settled.SkippedCount,
+		Status:       startResponseStatusAlreadyHandled,
+	}
 }
 
 func startResponseFromControlRequest(controlReq *storage.ApplyControlRequest) (*ternv1.StartResponse, error) {
