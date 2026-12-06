@@ -444,6 +444,22 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		schemaChange := engine.SchemaChange{Namespace: namespace}
 		invalidIndexes := &namespaceInvalidIndexes{pool: pool, namespace: namespace}
 		files := sortedKeys(ns.Files)
+		// A schema the target does not have yet is supplied before anything
+		// can be planned in it, and every file in it is blocked for that one
+		// reason, whatever else the file declares: a foreign key to another
+		// new table, or an enum type the same plan creates, would otherwise
+		// fail on the schema in its own words.
+		plannable := files
+		absent, err := schemaAbsent(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: %w", namespace, err)
+		}
+		if absent {
+			slog.Info("PostgreSQL plan blocks every schema file of a namespace whose schema does not exist on the target",
+				"database", req.Database, "namespace", namespace, "files", len(files))
+			schemaChange.TableChanges = absentSchemaChanges(parsed, ns.Files, files)
+			plannable = nil
+		}
 		desiredTables := make(map[string]bool, len(files))
 		// declaredReferrers is this namespace's entry of referrersByNamespace.
 		declaredReferrers := referrersByNamespace[namespace]
@@ -516,7 +532,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				declaredTableFiles[parsed[filename].Table()] = filename
 			}
 		}
-		for _, filename := range files {
+		for _, filename := range plannable {
 			enumType, ok := parsed[filename].EnumType()
 			if !ok {
 				continue
@@ -525,7 +541,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err != nil {
 				// A type file the planner refuses as written is listed with the
 				// table files it refuses, so one plan names every file to fix.
-				if refusal := plannerRefusal(namespace, filename, err); !problems.add(enumType.Name(), refusal) {
+				if refusal := plannerRefusal(namespace, filename, "enum type "+quotedTable(enumType.Name()), err); !problems.add(enumType.Name(), refusal) {
 					return nil, refusal
 				}
 				slog.Info("PostgreSQL plan lists an enum type file it cannot plan as written and plans the other files",
@@ -543,7 +559,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			enumChanges = append(enumChanges, changes...)
 		}
-		for _, filename := range files {
+		for _, filename := range plannable {
 			file := parsed[filename]
 			// An enum type is not a table, and the pass above planned it: it
 			// stays out of desiredTables, so it never counts against the
@@ -579,7 +595,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 				if err := fkReach.refuseUnreachable(namespace, rowSecurity.TableDefinition()); err != nil {
 					unreachable := fmt.Errorf("plan PostgreSQL table %q: %w%s", rowSecurity.Table(), err, referencedTableRemedy(err))
-					if refusal := plannerRefusal(namespace, filename, unreachable); !problems.add(file.Table(), refusal) {
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), unreachable); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -603,7 +619,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						desiredTables[file.Table()] = true
 						continue
 					}
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -614,7 +630,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					if errors.As(err, new(*rowSecurityShapeError)) {
 						slog.Info("PostgreSQL plan blocks a table whose row security shape the path cannot manage; planning the other files",
 							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
 						desiredTables[file.Table()] = true
@@ -632,7 +648,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 							desiredTables[file.Table()] = true
 							continue
 						}
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
 						desiredTables[file.Table()] = true
@@ -665,7 +681,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: the parse admitted no planner input", namespace, filename)
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -723,7 +739,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 							typeRefusals = append(typeRefusals, refusal)
 							continue
 						}
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
 						desiredTables[file.Table()] = true
@@ -848,8 +864,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// tables that shared one set run apart and a name both create
 		// collides. The check runs again on what is left until it refuses
 		// nothing new; each round blocks at least one table, so it ends.
+		// A namespace whose schema the target lacks plans nothing, and its
+		// files are already blocked for that one reason; a name two of them
+		// claim must not replace it.
 		var claimRefusals []error
-		for {
+		for !absent {
 			refusals, claimed, err := refuseRelationNamesClaimedTwice(namespace, parser, plannedTables(schemaChange.TableChanges, referencedCreates, setMembers))
 			if err != nil {
 				return nil, err
