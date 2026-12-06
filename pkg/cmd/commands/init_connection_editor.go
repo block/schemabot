@@ -8,9 +8,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/mysql"
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 type initConnectionEditor struct {
@@ -61,9 +61,16 @@ func (m *initWizard) loadConnectionDetail() {
 	m.input.CursorEnd()
 }
 
+// connectionMenuShown is whether the connection step is showing its source
+// menu, where keys choose an option and no text is entered.
+func (m *initWizard) connectionMenuShown() bool {
+	onConnectionStep := m.step == 3 || m.step == 4 && !m.choosingStorage
+	return onConnectionStep && m.connectionEditor.mode == "menu"
+}
+
 // Returns handled=false for the existing connection check/continue and global
 // cancellation paths. Draft credentials never enter field labels or review text.
-func (m *initWizard) connectionKey(msg tea.KeyMsg) (bool, tea.Cmd) {
+func (m *initWizard) connectionKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	e := &m.connectionEditor
 	key := msg.String()
 	if key == "esc" || key == "ctrl+c" {

@@ -89,8 +89,8 @@ func (f *fakeWebhookEventStore) TerminateStuckProcessing(context.Context, string
 	return 0, errors.New("unused")
 }
 
-func (f *fakeWebhookEventStore) DeleteTerminalOlderThan(context.Context, time.Duration, int) (int64, error) {
-	return 0, errors.New("unused")
+func (f *fakeWebhookEventStore) DeleteTerminalOlderThan(_ context.Context, _ time.Duration, _ int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {
+	return 0, after, errors.New("unused")
 }
 
 func (f *fakeWebhookEventStore) CountTerminalOlderThan(context.Context, time.Duration) (int64, error) {

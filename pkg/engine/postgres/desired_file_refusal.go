@@ -248,18 +248,17 @@ func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedCh
 // rather than stopping at the first. Each is fixed in its own file or on the
 // target, and none changes how another file plans.
 //
-// A namespace whose only refusals are file problems plans its other files as
-// usual, and each problem is a blocked change on the table or type its file
-// declares, so the plan shows the other tables' statements and lists the
-// problem under Cannot apply with the other refusals (RV-4). When the
-// namespace also has a refusal of another kind, the problems are the plan's
-// refusal instead, so the files are listed first. A failure that is not a
-// file problem, such as a lost connection, is returned at once in place of
-// what was collected.
+// The namespace plans its other files as usual, and each problem is a
+// blocked change on the table or type its file declares, so the plan shows
+// the other tables' statements and lists the problem under Cannot apply with
+// the other refusals (RV-4). A table SchemaBot refuses for how it joins the
+// rest of the change, such as one that uses an enum type the same plan
+// creates, is collected the same way (see splitRefusal). A failure that is
+// not a file problem, such as a lost connection, is returned at once in place
+// of what was collected.
 type fileProblems struct {
 	problems []engine.PlanProblem
 	tables   []string
-	causes   []error
 }
 
 // add reports whether refusal, from plannerRefusal, refuses the file that
@@ -281,17 +280,35 @@ func (f *fileProblems) add(object string, refusal error) bool {
 	for range refused.Problems {
 		f.tables = append(f.tables, object)
 	}
-	f.causes = append(f.causes, refused.Err)
 	return true
 }
 
-// refusal is the plan's refusal naming every collected file, or nil when no
-// file was refused.
-func (f *fileProblems) refusal() error {
-	if len(f.problems) == 0 {
-		return nil
+// splitRefusal is a refusal SchemaBot words itself for tables the
+// namespace's files declare, such as a table that uses an enum type the same
+// plan creates or new tables whose foreign keys form a cycle. Each is fixed by
+// splitting the change, as its text says, and none changes how another file
+// plans.
+type splitRefusal interface {
+	error
+	// refusedTables are the tables the refusal names, each declared by one
+	// of the namespace's files.
+	refusedTables() []string
+}
+
+// addTableRefusal collects refusal as a problem of the file that declares
+// each table it names, so each table is blocked under Cannot apply with its
+// file, and the other files plan (RV-4). files names the file that declares
+// each table.
+func (f *fileProblems) addTableRefusal(namespace string, files map[string]string, refusal splitRefusal) error {
+	for _, table := range refusal.refusedTables() {
+		filename, ok := files[table]
+		if !ok {
+			return fmt.Errorf("list refused table %q in namespace %q: no schema file declares it", table, namespace)
+		}
+		f.problems = append(f.problems, engine.PlanProblem{File: namespace + "/" + filename, Message: refusal.Error()})
+		f.tables = append(f.tables, table)
 	}
-	return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: f.problems, Causes: f.causes}, Problems: f.problems}
+	return nil
 }
 
 // blockedChanges is each collected problem as a blocked change on the table
