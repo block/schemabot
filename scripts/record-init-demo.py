@@ -18,6 +18,7 @@ import termios
 import pyte
 import json
 import os
+import re
 from pathlib import Path
 import pty
 import select
@@ -25,12 +26,50 @@ import subprocess
 import tempfile
 import time
 
+# The renderer draws the terminal in assets/src/terminal-theme.js, so the
+# recorder answers the CLI's background color query with that terminal's
+# background, and the CLI picks the palette it would pick there.
+def background_reply():
+    theme = (Path(__file__).resolve().parent.parent / 'assets/src/terminal-theme.js').read_text()
+    match = re.search(r"\n  background: '#([0-9a-fA-F]{6})'", theme)
+    if not match:
+        raise SystemExit('assets/src/terminal-theme.js has no background color')
+    r, g, b = (match.group(1)[i:i + 2] for i in (0, 2, 4))
+    return f'\x1b]11;rgb:{r}{r}/{g}{g}/{b}{b}\x1b\\'.encode()
+
+BACKGROUND_REPLY = background_reply()
+
+# pyte does not know the kitty keyboard protocol that Bubble Tea turns on and
+# off, and would print what follows the escape as text, so the recorder drops
+# those sequences before the screen sees them.
+KITTY_KEYBOARD = re.compile(r'\x1b\[[<>=?][0-9;]*u')
+
+# The tail of a read that could be the start of one of those sequences.
+KITTY_KEYBOARD_START = re.compile(r'\x1b(\[([<>=?][0-9;]*)?)?$')
+
+class KeyboardEscapeFilter:
+    """Drops kitty keyboard escapes from the CLI's output. A read can end
+    part-way through an escape, so the filter holds back a tail that could
+    be one until the next read completes it."""
+
+    def __init__(self):
+        self.pending = ''
+
+    def feed(self, chunk):
+        text = self.pending + chunk
+        start = KITTY_KEYBOARD_START.search(text)
+        self.pending = text[start.start():] if start else ''
+        if start:
+            text = text[:start.start()]
+        return KITTY_KEYBOARD.sub('', text)
+
 def record_apply(command, work, env):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 88, 0, 0))
     screen = pyte.Screen(88, 24)
     stream = pyte.Stream(screen)
     decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    keyboard_escapes = KeyboardEscapeFilter()
     process = subprocess.Popen(command, cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     frames, pending = [], []
@@ -51,8 +90,8 @@ def record_apply(command, work, env):
                 if not data: break
                 chunk = decoder.decode(data)
                 if '\x1b]11;' in chunk:
-                    os.write(master, b'\x1b]11;rgb:ffff/ffff/ffff\x1b\\')
-                stream.feed(chunk)
+                    os.write(master, BACKGROUND_REPLY)
+                stream.feed(keyboard_escapes.feed(chunk))
                 rows = []
                 for row in range(screen.lines):
                     spans = []
@@ -92,7 +131,7 @@ binary = str(Path(args.binary).resolve())
 work = Path(tempfile.mkdtemp(prefix='shop-demo-', dir='/tmp'))
 (work / 'home').mkdir()
 (work / 'schemabot').symlink_to(binary)
-env = dict(os.environ, HOME=str(work / 'home'), SCHEMABOT_PROFILE='', SCHEMABOT_ENDPOINT='', SCHEMABOT_TOKEN='', TERM='xterm-256color', COLORTERM='truecolor', CLICOLOR_FORCE='1', NO_COLOR='', COLORFGBG='0;15')
+env = dict(os.environ, HOME=str(work / 'home'), SCHEMABOT_PROFILE='', SCHEMABOT_ENDPOINT='', SCHEMABOT_TOKEN='', TERM='xterm-256color', COLORTERM='truecolor', CLICOLOR_FORCE='1', NO_COLOR='', COLORFGBG='15;0')
 pasted_connection = env.get('DATABASE_URL', '')
 if args.paste_connection:
     env.pop('DATABASE_URL', None)
@@ -131,6 +170,7 @@ pending = []
 frames = []
 text = ''
 decoder = codecs.getincrementaldecoder('utf-8')('replace')
+keyboard_escapes = KeyboardEscapeFilter()
 seen = 0
 start = time.monotonic()
 try:
@@ -151,8 +191,8 @@ try:
             chunk = decoder.decode(data)
             text += chunk
             if '\x1b]11;' in chunk:
-                os.write(master, b'\x1b]11;rgb:ffff/ffff/ffff\x1b\\')
-            stream.feed(chunk)
+                os.write(master, BACKGROUND_REPLY)
+            stream.feed(keyboard_escapes.feed(chunk))
             visible = '\n'.join(screen.display)
             rows = []
             for row in range(screen.lines):
