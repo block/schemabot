@@ -193,69 +193,119 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		}
 	}
 
-	if checkout != nil {
-		_, _ = fmt.Fprintln(out, "\nBuilding SchemaBot from this checkout. The first build takes a few minutes.")
-		image, err := checkout.buildImage(ctx, setup.Region, os.Stderr)
-		if err != nil {
-			return err
-		}
-		setup.Image = image
+	logPath := filepath.Join(dir, "create.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open the log %s: %w", logPath, err)
 	}
+	defer utils.CloseAndLog(logFile)
 	s3Client := s3.NewFromConfig(cfg)
-	created, err := awsdeploy.EnsureStateBucket(ctx, s3Client, setup.Bucket, setup.Region)
-	if err != nil {
+	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: logFile, Stderr: logFile}
+	var outputs awsdeploy.Outputs
+	var madeDefault bool
+	var steps []awsStep
+	if checkout != nil {
+		steps = append(steps, awsStep{
+			Title: "Build SchemaBot from this checkout",
+			Hint:  "the first build takes a few minutes",
+			Run: func(ctx context.Context, r awsStepReport) error {
+				image, err := checkout.buildImage(ctx, setup.Region, logFile)
+				if err != nil {
+					return err
+				}
+				setup.Image = image
+				r.Note(imageTag(image))
+				return nil
+			},
+		})
+	}
+	applyTitle := "Create SchemaBot and its database"
+	if previous != nil {
+		applyTitle = "Update SchemaBot and its database"
+	}
+	steps = append(steps,
+		awsStep{
+			Title: "Prepare Terraform",
+			Run: func(ctx context.Context, r awsStepReport) error {
+				created, err := awsdeploy.EnsureStateBucket(ctx, s3Client, setup.Bucket, setup.Region)
+				if err != nil {
+					return err
+				}
+				if created {
+					r.Note("created the state bucket")
+				}
+				if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
+					return err
+				}
+				if err := writeAWSSetup(dir, setup); err != nil {
+					return err
+				}
+				return tf.Init(ctx)
+			},
+		},
+		awsStep{
+			Title: applyTitle,
+			Hint:  "the database takes about ten minutes",
+			Run: func(ctx context.Context, r awsStepReport) error {
+				if err := tf.ApplyJSON(ctx, newAWSApplyTracker(setup.Engine, r).on); err != nil {
+					return err
+				}
+				created, err := tf.Outputs(ctx)
+				if err != nil {
+					return err
+				}
+				outputs = created
+				return nil
+			},
+		},
+		awsStep{
+			Title: "Load the shop sample",
+			Run: func(ctx context.Context, r awsStepReport) error {
+				seeded, err := awsdeploy.Seeded(ctx, s3Client, setup.Bucket, setup.Name)
+				if err != nil {
+					return err
+				}
+				if seeded {
+					r.Note("already there")
+					return nil
+				}
+				if err := awsdeploy.RunSeed(ctx, ecs.NewFromConfig(cfg), outputs); err != nil {
+					return err
+				}
+				return awsdeploy.MarkSeeded(ctx, s3Client, setup.Bucket, setup.Name)
+			},
+		},
+		awsStep{
+			Title: "Connect this CLI",
+			Run: func(ctx context.Context, r awsStepReport) error {
+				token, err := awsdeploy.APIToken(ctx, secretsmanager.NewFromConfig(cfg), outputs.APITokensSecretARN, "cli")
+				if err != nil {
+					return err
+				}
+				madeDefault, err = saveAWSProfile(ctx, setup.Profile, outputs.URL, token)
+				if err != nil {
+					return err
+				}
+				r.Note("profile " + setup.Profile)
+				return nil
+			},
+		},
+		awsStep{
+			Title: "Wait for SchemaBot to answer",
+			Run: func(ctx context.Context, _ awsStepReport) error {
+				healthCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				defer cancel()
+				if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
+					return fmt.Errorf("SchemaBot was created but does not answer yet; check its logs in %s: %w", outputs.LogGroup, err)
+				}
+				return nil
+			},
+		},
+	)
+	_, _ = fmt.Fprintln(out)
+	if err := runAWSSteps(ctx, out, logPath, steps); err != nil {
+		_, _ = fmt.Fprintf(out, "\n  %s %s\n", style.faint.Render("The full log is in"), logPath)
 		return err
-	}
-	if created {
-		_, _ = fmt.Fprintf(out, "Created the state bucket %s\n", setup.Bucket)
-	}
-	if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
-		return err
-	}
-	if err := writeAWSSetup(dir, setup); err != nil {
-		return err
-	}
-	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: out, Stderr: os.Stderr}
-	if err := tf.Init(ctx); err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintln(out, "\nCreating everything. The database takes about ten minutes.")
-	if err := tf.Apply(ctx); err != nil {
-		return err
-	}
-	outputs, err := tf.Outputs(ctx)
-	if err != nil {
-		return err
-	}
-
-	seeded, err := awsdeploy.Seeded(ctx, s3Client, setup.Bucket, setup.Name)
-	if err != nil {
-		return err
-	}
-	if seeded {
-		_, _ = fmt.Fprintln(out, "The shop sample already exists, so it is left as it is.")
-	} else {
-		_, _ = fmt.Fprintln(out, "Creating the shop sample database...")
-		if err := awsdeploy.RunSeed(ctx, ecs.NewFromConfig(cfg), outputs); err != nil {
-			return err
-		}
-		if err := awsdeploy.MarkSeeded(ctx, s3Client, setup.Bucket, setup.Name); err != nil {
-			return err
-		}
-	}
-
-	token, err := awsdeploy.APIToken(ctx, secretsmanager.NewFromConfig(cfg), outputs.APITokensSecretARN, "cli")
-	if err != nil {
-		return err
-	}
-	madeDefault, err := saveAWSProfile(ctx, setup.Profile, outputs.URL, token)
-	if err != nil {
-		return err
-	}
-	healthCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
-		return fmt.Errorf("SchemaBot was created but does not answer yet; check its logs in %s: %w", outputs.LogGroup, err)
 	}
 
 	profileFlag := " --profile " + setup.Profile
@@ -269,6 +319,9 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	_, _ = fmt.Fprintf(out, "    %s\n\n  Try it\n    %s\n", style.faint.Render(profileNote+"."), style.blue.Render(cliname.Name()+" databases"+profileFlag))
 
+	// Connecting GitHub prints as it goes, so Terraform's output goes to the
+	// terminal there.
+	tf.Stdout, tf.Stderr = out, os.Stderr
 	switch {
 	case cmd.connectsGitHub(setup):
 		if ready, missing := githubReady(ctx, exec.LookPath); ready {
