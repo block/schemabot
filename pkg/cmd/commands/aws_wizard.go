@@ -127,9 +127,28 @@ func (m *awsCreateWizard) Init() tea.Cmd {
 	return tea.Batch(m.tick(), m.checkSignIn())
 }
 
-// awsProfileRows is how many profiles the list shows at once; the rest
-// scroll into view, and typing narrows them.
+// awsProfileRows is how many profiles the list shows at once before the
+// terminal has said how tall it is; the rest scroll into view, and typing
+// narrows them.
 const awsProfileRows = 8
+
+// awsProfileScreenRows are the rows of the profile screen around the list:
+// the heading and the blank rows about it, the question and its note, the
+// filter line, the count of the rest, and the keys.
+const awsProfileScreenRows = 11
+
+// errAWSCreateCancelled is the operator saying no: create stops with nothing
+// created, which is not an error.
+var errAWSCreateCancelled = errors.New("create cancelled")
+
+// profileRows is how many profiles fit on the screen at once: the rows the
+// terminal has left around the list, or awsProfileRows before it has said.
+func (m *awsCreateWizard) profileRows() int {
+	if m.height == 0 {
+		return awsProfileRows
+	}
+	return max(3, m.height-awsProfileScreenRows)
+}
 
 // findProfiles reads the AWS profiles off the screen's loop, so the screen
 // is up before the files are read.
@@ -456,6 +475,8 @@ func (m *awsCreateWizard) signInView() string {
 		return b.String()
 	case m.stage == awsWizardEnded && m.outcome == awsWizardFailed:
 		return "  " + s.Danger.Render(termui.GlyphFailed) + " Checking your AWS sign-in\n"
+	case m.stage == awsWizardEnded && m.outcome == awsWizardCancelled:
+		return m.cancelledView()
 	case m.stage == awsWizardEnded:
 		return ""
 	}
@@ -493,17 +514,18 @@ func (m *awsCreateWizard) profileView() string {
 	b.WriteString("  " + s.Bold.Render("Which AWS profile should SchemaBot use?") + "\n")
 	b.WriteString("  " + s.Muted.Render("Everything it creates goes in that profile's account. --aws-profile or AWS_PROFILE skips this.") + "\n\n")
 	shown := m.shownProfiles()
+	rows := m.profileRows()
 	switch {
 	case m.filter != "":
 		b.WriteString("  " + s.Accent.Render("/ ") + m.filter + s.Muted.Render(fmt.Sprintf("  %s of %s", ui.FormatNumber(int64(len(shown))), ui.FormatNumber(int64(len(m.profiles))))) + "\n")
-	case len(m.profiles) > awsProfileRows:
+	case len(m.profiles) > rows:
 		b.WriteString("  " + s.Muted.Render("/ type to filter "+ui.FormatNumber(int64(len(m.profiles)))+" profiles") + "\n")
 	}
 	if len(shown) == 0 {
 		b.WriteString("    " + s.Muted.Render("No profile name contains "+m.filter+".") + "\n")
 	}
-	first := max(0, m.profileChoice-awsProfileRows+1)
-	last := min(len(shown), first+awsProfileRows)
+	first := max(0, m.profileChoice-rows+1)
+	last := min(len(shown), first+rows)
 	width := 0
 	for _, profile := range shown[first:last] {
 		width = max(width, len(profile.Name))
@@ -583,8 +605,15 @@ func (m *awsCreateWizard) endedView() string {
 		return "\n" + renderAWSPlanBox(awsStylesFrom(s), m.plan)
 	case awsWizardFailed:
 		return "  " + s.Danger.Render(termui.GlyphFailed) + " Working out the plan\n"
+	case awsWizardCancelled:
+		return "\n" + m.cancelledView()
 	}
 	return ""
+}
+
+// cancelledView is the wizard's last screen when the operator says no.
+func (m *awsCreateWizard) cancelledView() string {
+	return "  " + m.styles.Muted.Render("Cancelled. Nothing was created.") + "\n"
 }
 
 // running is a step in progress: the spinner, then the label with the
@@ -641,7 +670,7 @@ func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePla
 			// The profile chosen before the sign-in is in AWS_PROFILE now.
 			input.chooseProfile = false
 		default:
-			return awsCreatePlan{}, nil, errors.New("nothing was created")
+			return awsCreatePlan{}, nil, errAWSCreateCancelled
 		}
 	}
 }

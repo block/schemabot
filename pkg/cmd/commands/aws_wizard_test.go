@@ -351,6 +351,51 @@ func TestAWSWizardFiltersALongProfileList(t *testing.T) {
 	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
 }
 
+// A tall terminal shows as many profiles as fit, with the heading, the
+// question and the keys still on the screen, instead of a short list in a
+// window with room to spare.
+func TestAWSWizardFillsTheWindowWithProfiles(t *testing.T) {
+	var prepared string
+	m := newTestAWSWizard(false, &prepared)
+	m.stage = awsWizardFindingProfiles
+	profiles := []awsProfileChoice{{Name: "default"}}
+	for i := range 2001 {
+		profiles = append(profiles, awsProfileChoice{Name: fmt.Sprintf("team-%04d--admin", i)})
+	}
+	m.run(awsWizardProfilesMsg{profiles: profiles})
+	m.run(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	view := trimLineEnds(stripANSI(m.render()))
+	assert.Contains(t, view, "    team-0017--admin\n")
+	assert.NotContains(t, view, "team-0018--admin")
+	assert.Contains(t, view, "    1,983 more\n")
+	assert.Contains(t, view, "Which AWS profile should SchemaBot use?")
+	assert.Contains(t, view, "↑/↓ choose · type to filter · enter continue · esc cancel")
+	assert.NotContains(t, view, "pgup/pgdown", "the screen fits without scrolling")
+	assert.LessOrEqual(t, len(strings.Split(view, "\n")), 30)
+}
+
+// Cancelling is the operator saying no, not a failure: the wizard's last
+// screen says nothing was created, whether the account was known yet or not.
+func TestAWSWizardCancelSaysNothingWasCreated(t *testing.T) {
+	var prepared string
+	choosing := newTestAWSWizard(false, &prepared)
+	choosing.stage = awsWizardFindingProfiles
+	choosing.run(awsWizardProfilesMsg{profiles: []awsProfileChoice{{Name: "default"}, {Name: "sandbox"}}})
+	choosing.run(awsKey("esc"))
+	assert.Equal(t, awsWizardCancelled, choosing.outcome)
+	assert.Contains(t, trimLineEnds(stripANSI(choosing.render())), "create on AWS\n\n  Cancelled. Nothing was created.\n")
+
+	confirming := newTestAWSWizard(false, &prepared)
+	confirming.run(awsWizardSignedInMsg{identity: wizardIdentity})
+	confirming.run(awsKey("enter"))
+	confirming.run(awsKey("n"))
+	assert.Equal(t, awsWizardCancelled, confirming.outcome)
+	view := stripANSI(confirming.render())
+	assert.Contains(t, trimLineEnds(view), "Database  PostgreSQL\n\n  Cancelled. Nothing was created.\n")
+	assert.NotContains(t, view, "Error")
+}
+
 // Credentials that need a sign-in the AWS CLI cannot run end the wizard
 // with both problems and both ways out, instead of offering a command that
 // is not there.

@@ -197,6 +197,10 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			engineSource:  engineSource,
 			chooseProfile: choose,
 		})
+		if errors.Is(err, errAWSCreateCancelled) {
+			slog.Debug("create cancelled in the wizard; nothing was created")
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -220,7 +224,8 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 				return err
 			}
 			if !ok {
-				return fmt.Errorf("nothing was created")
+				_, _ = fmt.Fprintln(out, "\nCancelled. Nothing was created.")
+				return nil
 			}
 		}
 	}
