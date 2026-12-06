@@ -642,7 +642,9 @@ agreement.
 Config-discovery failure, stored-check-state read failure, head-SHA ambiguity, or an in-flight
 apply must surface as a blocking or absent check, never a passing one. *Breaks if violated:* a PR
 merges while its schema state is unknown. *Enforced:* every check-state write and aggregate
-publish path (`pkg/webhook/check_publisher.go`, `pkg/webhook/check_aggregate.go`), and the
+publish path (`pkg/webhook/check_publisher.go`, `pkg/webhook/check_aggregate.go`), the merge
+queue check, which is decided from the queued PR's stored check state
+(`pkg/webhook/merge_group_admission.go`), and the
 automatic apply, which dispatches only after its pending changes are stored
 (`applyCommandCore` in `pkg/webhook/apply_handlers.go`). These guards apply to the state a
 fold observes; concurrent publication can leave stale success over a later blocker
@@ -652,6 +654,9 @@ The one exception is a changed path whose file mode cannot be read within AV-15'
 It is treated as a regular file, so a PR whose only schema change is a symlink among such paths
 gets a passing "no schema files changed". The case is logged as a warning and counted
 (`symlinksAtRef` in `pkg/github/symlink_modes.go`); a request GitHub fails is still an error.
+
+MG-16 bounds this rule: a merge queue check for a pull request SchemaBot cannot identify passes,
+because SchemaBot has no claim on it. The case is logged as an error and counted.
 
 ### MG-2: Absence never passes
 
@@ -682,7 +687,9 @@ failing aggregate carrying a block no fold replaces (`storePlanFailedCheck` in
 `handlePlanCommand` and `handleMultiEnvPlan` in `pkg/webhook/plan.go`); a plan the database's
 source policy refused, which stores no row, posted as a failing aggregate carrying a block no
 fold replaces (`postSourcePolicyRefusal` in `pkg/webhook/plan.go`);
-retry preparation durably invalidating old successes before releasing aggregate blocks (`MarkPlanPending` in `pkg/storage/internal/sqlstore/checks.go`).
+retry preparation durably invalidating old successes before releasing aggregate blocks (`MarkPlanPending` in `pkg/storage/internal/sqlstore/checks.go`);
+the merge queue check, which blocks an environment with no stored aggregate when the queued PR has
+per-database stored state (`pkg/webhook/merge_group_admission.go`).
 
 ### MG-3: The rollup is conservative
 
@@ -693,7 +700,8 @@ conclusion SchemaBot does not recognize blocks. This rule applies to the contrib
 one fold; publication is not serialized, so concurrent folds can publish out of order and leave
 a stale passing or blocking result. See [publication concurrency](check-runs.md#publication-concurrency).
 *Enforced:* the aggregate rollup (`pkg/webhook/check_aggregate.go`,
-`pkg/webhook/check_prerequisites.go`).
+`pkg/webhook/check_prerequisites.go`), which the merge queue check reuses with each earlier
+environment's rows (`pkg/webhook/merge_group_admission.go`).
 
 ### MG-4: A check belongs to exactly one commit
 
@@ -916,6 +924,20 @@ when `carryPRSchemaReach` finds the move left every compared path and the PR's m
 were, checked by `triageMergeGateSiblings` before any re-plan slot
 is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
 sibling the triage did not read.
+
+### MG-16: A pull request with no schema change is never blocked
+
+A pull request SchemaBot has stored neither per-database check state nor a blocking aggregate
+for passes every SchemaBot check, on its head commit and in the merge queue, and no other pull
+request or apply changes that. When SchemaBot cannot tell which pull request a check is for, the check passes: SchemaBot
+has no claim on a pull request it cannot name, and that pull request's own check had to pass
+before it could merge. While SchemaBot cannot read the pull request or its own storage, the
+check stays missing or blocking until it can (MG-1). *Breaks if violated:* a pull request that
+changes no schema cannot merge because of SchemaBot. *Enforced:* the passing aggregate on head
+commits (`postPassingAggregates` in `pkg/webhook/check_publisher.go`), the merge gate's triage
+(MG-15), and the merge queue check, which passes a pull request with no per-database rows and
+no stored aggregate that blocks, and one that neither its branch nor its merge queue entry names (`decide` and
+`loadMergeGroupAdmission` in `pkg/webhook/merge_group_admission.go`).
 
 ## Apply state machine (ST)
 

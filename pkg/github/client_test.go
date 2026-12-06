@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -825,8 +826,10 @@ func writeGitHubSecondaryRateLimitError(t *testing.T, w http.ResponseWriter, sta
 
 // serveMergeQueueEntries serves GitHub's merge queue GraphQL query: the
 // entry head commits of each base branch's queue, one page per call, so a
-// test can check that every page is read. A branch absent from the map has no
-// merge queue. It returns the branches each request asked for, in order.
+// test can check that every page is read. An entry written "oid#n" is built
+// for pull request n; a bare oid names no pull request. A branch absent from
+// the map has no merge queue. It returns the branches each request asked for,
+// in order.
 func serveMergeQueueEntries(t *testing.T, mux *http.ServeMux, pagesByBranch map[string][][]string) *[]string {
 	t.Helper()
 	var asked []string
@@ -852,8 +855,15 @@ func serveMergeQueueEntries(t *testing.T, mux *http.ServeMux, pagesByBranch map[
 			page, _ = strconv.Atoi(after)
 		}
 		nodes := make([]map[string]any, 0, len(pages[page]))
-		for _, oid := range pages[page] {
-			nodes = append(nodes, map[string]any{"headCommit": map[string]string{"oid": oid}})
+		for _, entry := range pages[page] {
+			oid, number, built := strings.Cut(entry, "#")
+			node := map[string]any{"headCommit": map[string]string{"oid": oid}}
+			if built {
+				pr, err := strconv.Atoi(number)
+				require.NoError(t, err)
+				node["pullRequest"] = map[string]int{"number": pr}
+			}
+			nodes = append(nodes, node)
 		}
 		hasNext := page+1 < len(pages)
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"mergeQueue": map[string]any{
@@ -924,6 +934,52 @@ func TestListMergeQueueHeadsLeavesOutBranchesTheQueueDoesNotList(t *testing.T) {
 		{Ref: "gh-readonly-queue/main/pr-412-0a1b2c3d", BaseRef: "main", PR: 412, HeadSHA: "group-412"},
 	}, heads)
 	assert.Equal(t, []string{"main"}, *asked, "a branch with no base branch in its name asks no queue")
+}
+
+// A merge group whose branch name carries no PR number takes it from its
+// merge queue entry.
+func TestListMergeQueueHeadsTakesThePRFromTheQueueEntry(t *testing.T) {
+	t.Parallel()
+
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/matching-refs/heads/gh-readonly-queue/", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode([]*gh.Reference{
+			{Ref: new("refs/heads/gh-readonly-queue/main/pr-x-1a2b"), Object: &gh.GitObject{SHA: new("group-7")}},
+		}))
+	})
+	serveMergeQueueEntries(t, mux, map[string][][]string{"main": {{"group-7#7"}}})
+
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	heads, err := ic.ListMergeQueueHeads(t.Context(), "octocat/hello-world")
+
+	require.NoError(t, err)
+	assert.Equal(t, []MergeQueueHead{
+		{Ref: "gh-readonly-queue/main/pr-x-1a2b", BaseRef: "main", PR: 7, HeadSHA: "group-7"},
+	}, heads)
+}
+
+// The entry lookup reads every page of the base branch's queue, accepts the
+// refs/heads/ prefix a merge_group delivery carries, and returns 0 when no
+// entry has the commit.
+func TestMergeQueueEntryPRFindsTheEntryForAHead(t *testing.T) {
+	t.Parallel()
+
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	asked := serveMergeQueueEntries(t, mux, map[string][][]string{"main": {{"group-412#412"}, {"group-415#415", "group-9"}}})
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	pr, err := ic.MergeQueueEntryPR(t.Context(), "octocat/hello-world", "refs/heads/main", "group-415")
+	require.NoError(t, err)
+	assert.Equal(t, 415, pr)
+	assert.Equal(t, []string{"main", "main"}, *asked)
+
+	pr, err = ic.MergeQueueEntryPR(t.Context(), "octocat/hello-world", "main", "group-9")
+	require.NoError(t, err)
+	assert.Equal(t, 0, pr, "an entry GitHub names no pull request for")
+
+	pr, err = ic.MergeQueueEntryPR(t.Context(), "octocat/hello-world", "main", "not-queued")
+	require.NoError(t, err)
+	assert.Equal(t, 0, pr)
 }
 
 // A base branch with queue branches but no merge queue GitHub will return, as
@@ -1040,6 +1096,32 @@ func TestMergeQueueHeadFromUnexpectedBranchName(t *testing.T) {
 		mergeQueueHeadFrom("heads/gh-readonly-queue/main/group-7", "sha7"))
 	assert.Equal(t, MergeQueueHead{Ref: "gh-readonly-queue/main/pr-x-1a2b", BaseRef: "main", HeadSHA: "sha8"},
 		mergeQueueHeadFrom("heads/gh-readonly-queue/main/pr-x-1a2b", "sha8"))
+}
+
+// The merge_group webhook names its branch as a full ref. The pull request is
+// read from the branch's last segment, so a base branch with slashes in it
+// still yields the right number, and a ref outside the merge queue's namespace
+// or without a PR segment yields none.
+func TestMergeQueuePR(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		ref    string
+		pr     int
+		hasPR  bool
+		reason string
+	}{
+		{ref: "refs/heads/gh-readonly-queue/main/pr-42-0a1b2c3d", pr: 42, hasPR: true, reason: "webhook ref"},
+		{ref: "heads/gh-readonly-queue/release/2.0/pr-7-0a1b2c3d", pr: 7, hasPR: true, reason: "base branch with slashes"},
+		{ref: "refs/heads/gh-readonly-queue/main/group-7", reason: "no PR segment"},
+		{ref: "refs/heads/gh-readonly-queue/main/pr-x-0a1b", reason: "PR segment without a number"},
+		{ref: "refs/heads/feature/pr-42-0a1b2c3d", reason: "outside the merge queue namespace"},
+		{ref: "", reason: "empty ref"},
+	} {
+		pr, ok := MergeQueuePR(tc.ref)
+		assert.Equal(t, tc.hasPR, ok, tc.reason)
+		assert.Equal(t, tc.pr, pr, tc.reason)
+	}
 }
 
 // A failed listing is an error, never an empty queue, so a caller cannot

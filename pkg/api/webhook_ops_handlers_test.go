@@ -1589,8 +1589,10 @@ func TestBackfillMergeQueuePostsOnlyOnLiveHeads(t *testing.T) {
 		ChecksSynthesizeRequest{Repo: "octo/repo", MergeQueueHeads: []string{"group-412", "merged-group", "group-418"}, Environment: "production", CheckName: "SchemaBot (production)"}, 7, discardLogger())
 
 	assert.Equal(t, []string{"group-412", "group-418"}, backfiller.mergeQueueCalls)
-	scope := MergeQueueCheckScope{Environment: "production", CheckName: "SchemaBot (production)"}
-	assert.Equal(t, []MergeQueueCheckScope{scope, scope}, backfiller.mergeQueueScopes, "each post carries the run's scope, so it posts only the checks the scan looked for")
+	assert.Equal(t, []MergeQueueCheckScope{
+		{Environment: "production", CheckName: "SchemaBot (production)", PR: 412},
+		{Environment: "production", CheckName: "SchemaBot (production)", PR: 418},
+	}, backfiller.mergeQueueScopes, "each post carries the run's scope and the pull request the queue built that head for")
 	assert.Equal(t, []ChecksMergeQueueResult{
 		{HeadSHA: "group-412", Outcome: "posted passing merge queue check"},
 		{HeadSHA: "merged-group", Outcome: mergeQueueHeadGoneOutcome},
