@@ -58,6 +58,30 @@ const MaxWebhookEventAttempts = 5
 // holds row locks on a table that stores whole payloads.
 const MaxWebhookEventPurgeBatch = 10000
 
+// WebhookEventPurgeCursor marks how far a run of
+// WebhookEventStore.DeleteTerminalOlderThan calls has walked through the
+// webhook inbox, in the order the purge takes rows: received_at, then id. It
+// names the last row the walk has finished with, so the next call starts after
+// it instead of reading again every row the purge keeps, such as the newest
+// covering row of each pull request, that an earlier call already passed.
+//
+// The zero value starts the walk at the row received longest ago. A caller
+// passes back the cursor the previous call returned and otherwise treats it as
+// opaque. A row can become deletable behind the cursor, such as a kept row
+// whose pull request gets a newer covering row, and only a walk that starts
+// from the zero value finds it, so a call that reaches the end of the walk
+// returns the zero value.
+type WebhookEventPurgeCursor struct {
+	ReceivedAt time.Time
+	ID         int64
+}
+
+// IsStart reports whether the cursor starts the walk at the row received
+// longest ago.
+func (c WebhookEventPurgeCursor) IsStart() bool {
+	return c.ID == 0
+}
+
 // Cutover policies control how a multi-member rollout sequences the copy and
 // cutover phases of its members: the deployments of a deployments map, or the
 // targets of a targets list, each ordered the same way. The value is resolved from the
@@ -2762,7 +2786,19 @@ func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, 
 // command re-arms it. A request answers only one such command, so a producer
 // of unordered ids cannot rely on its joiners being recorded.
 func (r *ApplyControlRequest) JoinedByControlCommand(commandID string) (bool, error) {
-	if r == nil || commandID == "" || r.Status != ControlRequestPending {
+	if r == nil || r.Status != ControlRequestPending {
+		return false, nil
+	}
+	return r.TakesControlCommand(commandID)
+}
+
+// TakesControlCommand is the rule JoinedByControlCommand applies, whatever r's
+// status: r carries no command yet, or carries an earlier command from the
+// same origin. A command that found r pending and reaches it only after it
+// settled is recorded by this rule, so a re-send of that command finds r
+// settled (SettledByControlCommand) rather than starting r's operation again.
+func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" {
 		return false, nil
 	}
 	recorded, err := r.ControlCommandID()
@@ -3323,6 +3359,11 @@ type Task struct {
 	// ModeReason is the admitting deployment's reason for ExecutionMode.
 	ModeReason      string
 	CutoverAttempts int // Number of cutover attempts for this shard
+	// ConstraintsRemoved marks a completed task whose constraints a release
+	// removed after the apply failed or was cancelled: the statement ran, but
+	// what it added to the table is gone. The task stays completed, since its
+	// state records what the statement did; this records what became of it.
+	ConstraintsRemoved bool
 
 	// Execution flags
 	IsInstant         bool   // True if INSTANT DDL (no copy needed)

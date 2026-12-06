@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -94,6 +96,19 @@ func readNewTableReferences(ctx context.Context, pool *pgxpool.Pool, namespace s
 	return refs, nil
 }
 
+// createdTables are the tables the namespace's files create, those with row
+// security included.
+func (r newTableReferences) createdTables() map[string]bool {
+	created := map[string]bool{}
+	for _, table := range r.tables {
+		created[table.Table()] = true
+	}
+	for table := range r.rowSecurity {
+		created[table] = true
+	}
+	return created
+}
+
 // linked reports whether a new table shares a foreign key with another new
 // table, in either direction. Such tables are created in one transaction, so
 // a failure part-way leaves none of them behind.
@@ -122,6 +137,89 @@ func (r newTableReferences) rowSecurityReferenceRefusal(definition pgstatement.D
 	return &rowSecurityReferenceError{table: definition.Table(), referenced: referenced}
 }
 
+// rowSecurityReachRefusal returns the refusal for a table whose plan failed
+// on a foreign key to a table the target lacks, when its keys reach a new
+// table with row security only through other new tables. Those tables are
+// refused for the key that reaches it, so this one would have nothing to
+// reference either. It returns nil for any other failure, so the planner's
+// own error names it.
+func (r newTableReferences) rowSecurityReachRefusal(definition pgstatement.DesiredSchema, err error) error {
+	if !errors.Is(err, schemadiff.ErrReferencedTableNotFound) {
+		return nil
+	}
+	through := r.referencesReaching(definition, func(table string) bool { return r.rowSecurity[table] })
+	if len(through) == 0 {
+		return nil
+	}
+	return &refusedReferenceError{table: definition.Table(), referenced: through}
+}
+
+// referencedFileRefusal returns the refusal for a table whose plan failed on
+// a statement of another new table's file, which the planner builds on its
+// scratch schema before this table. That table's own file is refused for the
+// statement, so this one is blocked as its referrer rather than told to
+// correct a statement its file does not hold. It returns nil for any other
+// failure, so the planner's own error names it.
+func (r newTableReferences) referencedFileRefusal(namespace string, parser ddl.StatementParser, definition pgstatement.DesiredSchema, err error) error {
+	rejected, ok := errors.AsType[*schemadiff.DesiredStatementError](err)
+	if !ok {
+		return nil
+	}
+	_, owner, classifyErr := parser.Classify(rejected.Statement)
+	if classifyErr != nil {
+		slog.Warn("PostgreSQL plan could not read which table a rejected statement belongs to; the refusal names the file being planned",
+			"namespace", namespace, "table", definition.Table(), "statement", rejected.Statement, "error", classifyErr)
+		return nil
+	}
+	if owner == "" || owner == definition.Table() {
+		return nil
+	}
+	through := r.referencesReaching(definition, func(table string) bool { return table == owner })
+	if len(through) == 0 {
+		return nil
+	}
+	return &refusedReferenceError{table: definition.Table(), referenced: through}
+}
+
+// referencesReaching returns the new tables a table's foreign keys reference
+// that are reached, or that reach a reached table through other new tables'
+// keys, sorted by name.
+func (r newTableReferences) referencesReaching(definition pgstatement.DesiredSchema, reached func(string) bool) []string {
+	definitions := map[string]pgstatement.DesiredSchema{}
+	for _, table := range r.tables {
+		definitions[table.Table()] = table
+	}
+	var through []string
+	for _, name := range definition.ReferencedTables() {
+		if _, ok := definitions[name]; !ok || name == definition.Table() || slices.Contains(through, name) {
+			continue
+		}
+		if reached(name) || reaches(name, definitions, reached, map[string]bool{definition.Table(): true}) {
+			through = append(through, name)
+		}
+	}
+	slices.Sort(through)
+	return through
+}
+
+// reaches reports whether a new table's foreign keys reach a reached table,
+// directly or through other new tables.
+func reaches(table string, definitions map[string]pgstatement.DesiredSchema, reached func(string) bool, seen map[string]bool) bool {
+	if seen[table] {
+		return false
+	}
+	seen[table] = true
+	for _, referenced := range definitions[table].ReferencedTables() {
+		if reached(referenced) {
+			return true
+		}
+		if _, ok := definitions[referenced]; ok && reaches(referenced, definitions, reached, seen) {
+			return true
+		}
+	}
+	return false
+}
+
 // rowSecurityReferenceError refuses a foreign key to new tables with row
 // security, which are created in changes of their own.
 type rowSecurityReferenceError struct {
@@ -136,6 +234,8 @@ func (e *rowSecurityReferenceError) Error() string {
 
 func (e *rowSecurityReferenceError) Unwrap() error { return schemadiff.ErrReferencedTableNotFound }
 
+func (e *rowSecurityReferenceError) refusedTables() []string { return []string{e.table} }
+
 // newTableCycleError refuses new tables whose foreign keys form a cycle.
 // pg-sprite creates each table after the tables it references, so a cycle
 // has no order to create its tables in.
@@ -144,6 +244,11 @@ type newTableCycleError struct {
 }
 
 func (e *newTableCycleError) Error() string {
+	return fmt.Sprintf("These new tables form a foreign key cycle: %s. SchemaBot creates each new table after the tables it references, so it can't create a cycle in one change. Leave one of the keys out, apply, then add that key in a later change.", e.steps())
+}
+
+// steps reads the cycle as each table referencing the next.
+func (e *newTableCycleError) steps() string {
 	steps := make([]string, len(e.tables))
 	for i, table := range e.tables {
 		steps[i] = "`" + table + "` references `" + e.tables[(i+1)%len(e.tables)] + "`"
@@ -155,8 +260,25 @@ func (e *newTableCycleError) Error() string {
 	if len(steps) == 2 {
 		sep = " "
 	}
-	return fmt.Sprintf("These new tables form a foreign key cycle: %s. SchemaBot creates each new table after the tables it references, so it can't create a cycle in one change. Leave one of the keys out, apply, then add that key in a later change.", strings.Join(steps, sep))
+	return strings.Join(steps, sep)
 }
+
+func (e *newTableCycleError) refusedTables() []string { return e.tables }
+
+// newTableCycleReferrerError refuses a table whose foreign key reaches a
+// cycle among the new tables without being part of it. Its change can't be
+// planned until the cycle is fixed, so it is blocked with the cycle rather
+// than left out of the plan, where it would read as a table to drop.
+type newTableCycleReferrerError struct {
+	table string
+	cycle *newTableCycleError
+}
+
+func (e *newTableCycleReferrerError) Error() string {
+	return fmt.Sprintf("`%s` references new tables that form a foreign key cycle: %s. SchemaBot can't plan `%s` until the cycle is gone. Leave one of the cycle's keys out, apply, then add that key in a later change.", e.table, e.cycle.steps(), e.table)
+}
+
+func (e *newTableCycleReferrerError) refusedTables() []string { return []string{e.table} }
 
 // newTableCycle refuses a cycle, read from its first table by name, so the
 // refusal reads the same whichever table's file found it.
@@ -223,6 +345,8 @@ func (e *rowSecurityReferrerError) Error() string {
 }
 
 func (e *rowSecurityReferrerError) Unwrap() error { return schemadiff.ErrReferencedTableNotFound }
+
+func (e *rowSecurityReferrerError) refusedTables() []string { return []string{e.table} }
 
 // backtickList joins names as `a`, `b` and `c`.
 func backtickList(names []string) string {

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -32,11 +32,11 @@ func TestInitProgressShowsADetailUnderTheCurrentStepOnly(t *testing.T) {
 	m.Update(initStageMsg("Downloading ghcr.io/acme/app:1.0"))
 	m.Update(initDetailMsg{text: "1.1 GiB of 2.4 GiB · 45%", fraction: 0.45})
 	m.shown = 0.45
-	view := trimLineEnds(m.View())
+	view := trimLineEnds(m.View().Content)
 	assert.Contains(t, view, "Downloading ghcr.io/acme/app:1.0\n    └ ━━━━━━━━━─────────── 1.1 GiB of 2.4 GiB · 45%")
 
 	m.Update(initStageMsg("Starting your sample cluster"))
-	view = trimLineEnds(m.View())
+	view = trimLineEnds(m.View().Content)
 	assert.NotContains(t, view, "45%")
 	assert.Contains(t, view, "✓ Downloading ghcr.io/acme/app:1.0")
 }
@@ -46,7 +46,7 @@ func TestInitProgressDetailWithoutASizeHasNoBar(t *testing.T) {
 	m, _ := newTestInitProgress("sample database", false)
 	m.Update(initStageMsg("Downloading ghcr.io/acme/app:1.0"))
 	m.Update(initDetailMsg{text: "512 MiB downloaded · 2 of 5 layers", fraction: -1})
-	view := trimLineEnds(m.View())
+	view := trimLineEnds(m.View().Content)
 	assert.Contains(t, view, "    └ 512 MiB downloaded · 2 of 5 layers\n")
 	assert.NotContains(t, view, "─")
 }
@@ -75,7 +75,7 @@ func TestInitProgressShowsEachStepsTime(t *testing.T) {
 	m.Update(initStageMsg("Setting up your database connection..."))
 	*clock = clock.Add(300 * time.Millisecond)
 	m.Update(initStageMsg("Starting SchemaBot..."))
-	view := trimLineEnds(m.View())
+	view := trimLineEnds(m.View().Content)
 	assert.Regexp(t, `✓ Checking Docker\n`, view, "a step that took no measurable time shows no time")
 	assert.Contains(t, view, "✓ Setting up your database connection")
 	assert.NotContains(t, view, "connection...")
@@ -83,7 +83,7 @@ func TestInitProgressShowsEachStepsTime(t *testing.T) {
 	assert.Regexp(t, `› Starting SchemaBot\n`, view, "a step under a second shows no time yet")
 
 	*clock = clock.Add(12 * time.Second)
-	view = trimLineEnds(m.View())
+	view = trimLineEnds(m.View().Content)
 	assert.Regexp(t, `› Starting SchemaBot +12s\n`, view)
 
 	lines := strings.Split(view, "\n")
@@ -103,10 +103,10 @@ func TestInitProgressCutsALongStepTitle(t *testing.T) {
 	m, _ := newTestInitProgress("sample database", false)
 	m.Update(tea.WindowSizeMsg{Width: 40, Height: 24})
 	m.Update(initStageMsg("Downloading ghcr.io/acme/a-very-long-image-name-that-does-not-fit:1.0"))
-	for line := range strings.SplitSeq(trimLineEnds(m.View()), "\n") {
+	for line := range strings.SplitSeq(trimLineEnds(m.View().Content), "\n") {
 		assert.LessOrEqual(t, len([]rune(line)), 40, "line %q is wider than the screen", line)
 	}
-	assert.Contains(t, m.View(), "…")
+	assert.Contains(t, m.View().Content, "…")
 }
 
 // What stays on the screen when setup ends is every step with its time, the
@@ -133,7 +133,7 @@ func TestInitProgressSettlesOnHowSetupEnded(t *testing.T) {
 			*clock = clock.Add(1500 * time.Millisecond)
 			m.stopping = tc.stopping
 			m.Update(initFinishedMsg{err: tc.err, stopped: tc.signal})
-			view := trimLineEnds(m.View())
+			view := trimLineEnds(m.View().Content)
 			assert.Contains(t, view, "SchemaBot  /  connect and verify")
 			assert.Regexp(t, `✓ Starting SchemaBot +2\.0s\n`, view)
 			assert.Contains(t, view, tc.want)
@@ -147,7 +147,7 @@ func TestInitProgressSettlesOnHowSetupEnded(t *testing.T) {
 func TestInitProgressWithNoStepsSettlesOnNothing(t *testing.T) {
 	m, _ := newTestInitProgress("connect and verify", false)
 	m.Update(initFinishedMsg{err: errors.New("cancelled")})
-	assert.Empty(t, m.View())
+	assert.Empty(t, m.View().Content)
 }
 
 // Without color the display is plain text and nothing on it moves: no
@@ -158,11 +158,11 @@ func TestInitProgressWithoutColorIsPlainAndStill(t *testing.T) {
 	m.Update(initStageMsg("Reading your live schema..."))
 	m.Update(initDetailMsg{text: "half", fraction: 0.5})
 	assert.InDelta(t, 0.5, m.shown, 0.001)
-	first := m.View()
+	first := m.View().Content
 	for range 5 {
 		m.Update(initTickMsg{})
 	}
-	assert.Equal(t, first, m.View(), "ticks move nothing")
+	assert.Equal(t, first, m.View().Content, "ticks move nothing")
 	assert.NotContains(t, first, "\x1b[")
 	assert.Contains(t, first, "› Reading your live schema")
 }
@@ -172,12 +172,12 @@ func TestInitProgressWithoutColorIsPlainAndStill(t *testing.T) {
 func TestInitProgressShimmersTheRunningStep(t *testing.T) {
 	m, _ := newTestInitProgress("connect and verify", true)
 	m.Update(initStageMsg("Reading your live schema..."))
-	first := m.View()
+	first := m.View().Content
 	for range 8 {
 		m.Update(initTickMsg{})
 	}
-	assert.NotEqual(t, first, m.View(), "the running step moves between ticks")
-	assert.Contains(t, stripANSI(m.View()), "Reading your live schema")
+	assert.NotEqual(t, first, m.View().Content, "the running step moves between ticks")
+	assert.Contains(t, stripANSI(m.View().Content), "Reading your live schema")
 }
 
 // The cancel key stops the setup, and the display waits for setup to finish
@@ -187,10 +187,10 @@ func TestInitProgressCancelKeyShowsStopping(t *testing.T) {
 	m, _ := newTestInitProgress("connect and verify", false)
 	m.cancel = func() { cancelled = true }
 	m.Update(initStageMsg("Reading your live schema..."))
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	_, cmd := m.Update(keyEsc)
 	require.True(t, cancelled)
 	require.Nil(t, cmd)
-	assert.Contains(t, m.View(), "Stopping. Setup finishes cleaning up first.")
+	assert.Contains(t, m.View().Content, "Stopping. Setup finishes cleaning up first.")
 }
 
 // initSignalProgram is a setup display that shows a setup to its end while

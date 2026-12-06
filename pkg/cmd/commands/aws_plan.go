@@ -8,48 +8,52 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
-	"github.com/muesli/termenv"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/ui"
 )
 
 // awsStyles are the colors the aws commands draw with. On a stream that is
 // not a color terminal every style renders plain text.
 type awsStyles struct {
-	renderer *lipgloss.Renderer
-	colors   bool
-	bold     lipgloss.Style
-	faint    lipgloss.Style
-	blue     lipgloss.Style
-	green    lipgloss.Style
-	amber    lipgloss.Style
-	red      lipgloss.Style
-	border   lipgloss.Style
+	bold   lipgloss.Style
+	faint  lipgloss.Style
+	blue   lipgloss.Style
+	green  lipgloss.Style
+	amber  lipgloss.Style
+	red    lipgloss.Style
+	border lipgloss.Style
 }
 
 func newAWSStyles(out io.Writer) awsStyles {
-	renderer := lipgloss.NewRenderer(out)
-	f, ok := out.(*os.File)
-	colors := ok && ui.SupportsColors(f)
-	if !colors {
-		renderer.SetColorProfile(termenv.Ascii)
-	}
-	fg := func(light, dark string) lipgloss.Style {
-		return renderer.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: light, Dark: dark})
+	return awsStylesFrom(termui.ForOutput(out))
+}
+
+// awsStylesFrom draws with the CLI's shared palette, so the aws screens look
+// like the rest of the CLI. The aws commands print straight to the terminal
+// rather than through a screen's program, so each color is reduced to the
+// terminal's profile here. Without color every style is plain.
+func awsStylesFrom(t termui.Styles) awsStyles {
+	fit := func(st lipgloss.Style) lipgloss.Style {
+		if !t.Color {
+			return lipgloss.NewStyle()
+		}
+		if _, unset := st.GetForeground().(lipgloss.NoColor); unset {
+			return st
+		}
+		return st.Foreground(t.Profile.Convert(st.GetForeground()))
 	}
 	return awsStyles{
-		renderer: renderer,
-		colors:   colors,
-		bold:     renderer.NewStyle().Bold(true),
-		faint:    fg("#59636E", "#9DA7B3"),
-		blue:     fg("#0969DA", "#79C0FF"),
-		green:    fg("#1A7F37", "#3FB950"),
-		amber:    fg("#9A6700", "#D29922"),
-		red:      fg("#CF222E", "#FF7B72"),
-		border:   fg("#D1D9E0", "#3D444D"),
+		bold:   fit(t.Bold),
+		faint:  fit(t.Muted),
+		blue:   fit(t.Accent),
+		green:  fit(t.Success),
+		amber:  fit(t.Warning),
+		red:    fit(t.Danger),
+		border: fit(t.Slate),
 	}
 }
 

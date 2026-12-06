@@ -264,6 +264,8 @@ type webhookPayloadOpts struct {
 	// createdAt is when the comment was posted. Zero leaves the field out of
 	// the payload.
 	createdAt time.Time
+	// commentID is the comment's GitHub ID. Zero uses 42.
+	commentID int64
 }
 
 // buildWebhookRequest constructs a valid issue_comment webhook POST request with HMAC signature.
@@ -279,9 +281,12 @@ func buildWebhookRequest(t *testing.T, opts webhookPayloadOpts, secret []byte) *
 	if opts.repo == "" {
 		opts.repo = "octocat/hello-world"
 	}
+	if opts.commentID == 0 {
+		opts.commentID = 42
+	}
 
 	comment := map[string]any{
-		"id":   42,
+		"id":   opts.commentID,
 		"body": opts.comment,
 		"user": map[string]any{
 			"login": opts.userLogin,

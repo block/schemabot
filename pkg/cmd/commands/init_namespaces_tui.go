@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/localsetup"
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 type initNamespacesMsg struct {
@@ -81,7 +81,7 @@ func (m *initWizard) filteredNamespaces() []string {
 	}
 	return names
 }
-func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *initWizard) namespaceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.discovering {
 		return m, nil
 	}
@@ -105,7 +105,7 @@ func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cursor = max(0, m.cursor-1)
 	case "down":
 		m.cursor = min(max(0, len(names)-1), m.cursor+1)
-	case " ":
+	case "space":
 		if m.cursor < len(names) {
 			name := names[m.cursor]
 			m.selected[name] = !m.selected[name]
@@ -129,12 +129,27 @@ func (m *initWizard) namespaceKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.fields[5].value = strings.Join(chosen, ", ")
 		return m, m.advance()
 	default:
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(msg)
-		m.cursor = 0
-		return m, cmd
+		return m.filterNamespaces(msg)
 	}
 	return m, nil
+}
+
+// namespacePaste filters the discovered namespaces by pasted text, as typing
+// it would.
+func (m *initWizard) namespacePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+	if m.discovering || len(m.names) == 0 {
+		return m, nil
+	}
+	return m.filterNamespaces(msg)
+}
+
+// filterNamespaces hands msg to the search field and moves the cursor to the
+// first match, since the list it pointed into has changed.
+func (m *initWizard) filterNamespaces(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	m.cursor = 0
+	return m, cmd
 }
 func (m *initWizard) namespaceView() string {
 	if m.discovering {
