@@ -27,19 +27,28 @@ const releaseRetryHelper = "users_name_not_null_check"
 // stays and goes on rejecting NULL writes. The release records what it left,
 // and the apply log says SchemaBot retries the drop. Once the transaction
 // ends, the operator's retry drops the helper, NULL writes land again, and
-// the record completes.
+// the record completes. The step stays unmarked: only the release that runs
+// before the outcome is recorded marks a step, so every surface that already
+// rendered the outcome keeps agreeing with the stored tasks.
 func TestLocalClientPostgresRetriesTheHelperDropALockHolderBlocked(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
 
 	rig := cancelSetNotNullBehindAReader(t, "release_retry")
+	tasks, err := rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "the helper is still on the table, so no step is marked")
 
 	require.NoError(t, rig.reader.Rollback())
 	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
 
 	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry drops the helper once the reader ends")
-	_, err := rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
+	tasks, err = rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, tasks)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "a retry after the outcome is recorded marks no step")
+	_, err = rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
 	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
 
 	release := onlyRelease(t, rig.stor, rig.apply.ID)

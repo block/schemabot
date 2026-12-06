@@ -110,6 +110,8 @@ type indexBuildTarget struct {
 	// throttled marks a target whose engine's throttler is holding the
 	// build back.
 	throttled bool
+	// throttleReason names the signal of a throttled target.
+	throttleReason string
 }
 
 // An operator following a concurrent index build rolled out across targets
@@ -130,12 +132,17 @@ func TestRolledUpIndexBuildReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 		targets []indexBuildTarget
 		percent int
 		suffix  string
+		// reason is the throttle reason both surfaces explain in one note,
+		// or empty when neither shows a note.
+		reason string
 	}{
 		{name: "two targets building", targets: []indexBuildTarget{running(20), running(30)}, percent: 25},
 		{name: "one target done beside one building", targets: []indexBuildTarget{completed, running(50)}, percent: 75},
 		{name: "one target queued", targets: []indexBuildTarget{running(60), queued, completed}, percent: 53},
-		{name: "one target throttled", targets: []indexBuildTarget{running(20), {opState: state.ApplyOperation.Running, status: state.Task.Running, percent: 30, building: true, throttled: true}},
-			percent: 25, suffix: ui.ThrottledSuffix(true)},
+		{name: "one target throttled", targets: []indexBuildTarget{running(20), {opState: state.ApplyOperation.Running, status: state.Task.Running, percent: 30, building: true, throttled: true, throttleReason: indexBuildThrottleReason}},
+			percent: 25, suffix: ui.ThrottledSuffix(true), reason: indexBuildThrottleReason},
+		{name: "a finished target's stale throttle", targets: []indexBuildTarget{{opState: state.ApplyOperation.Completed, status: state.Task.Completed, percent: 100, building: true, throttled: true, throttleReason: indexBuildThrottleReason}, running(50)},
+			percent: 75},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,9 +151,19 @@ func TestRolledUpIndexBuildReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 			pr := indexBuildRolloutComment(tc.targets)
 			assert.Contains(t, cli, "orders: "+want+"\n", "CLI")
 			assert.Contains(t, pr, "**`orders`**: "+want+"\n", "PR comment")
+			if tc.reason == "" {
+				assert.NotContains(t, cli, "Throttled:", "CLI")
+				assert.NotContains(t, pr, "Throttled:", "PR comment")
+				return
+			}
+			wantReason := tc.reason + " · " + ui.ThrottleTip(tc.reason)
+			assert.Equal(t, wantReason, throttleReasonShown(t, cli), "CLI")
+			assert.Equal(t, wantReason, throttleReasonShown(t, pr), "PR comment")
 		})
 	}
 }
+
+const indexBuildThrottleReason = "threads-running 41 >= 32"
 
 const createOrdersIndex = "CREATE INDEX CONCURRENTLY idx_orders_created ON orders (created_at)"
 
@@ -168,7 +185,7 @@ func indexBuildRolloutResponse(targets []indexBuildTarget) *apitypes.ProgressRes
 		resp.Tables = append(resp.Tables, &apitypes.TableProgressResponse{
 			Deployment: "prod", Target: name, OperationKey: name, Keyspace: "orders",
 			TableName: "orders", DDL: createOrdersIndex, ChangeType: "create", Status: target.status,
-			PercentComplete: int32(target.percent), Throttled: target.throttled,
+			PercentComplete: int32(target.percent), Throttled: target.throttled, ThrottleReason: target.throttleReason,
 		})
 	}
 	return resp
@@ -185,7 +202,7 @@ func indexBuildRolloutComment(targets []indexBuildTarget) string {
 			Engine: storage.EnginePostgres,
 			Tables: []webhooktemplates.TableProgressData{{
 				TableName: "orders", DDL: createOrdersIndex, Status: target.status, PercentComplete: target.percent,
-				Throttled: target.throttled,
+				Throttled: target.throttled, ThrottleReason: target.throttleReason,
 			}},
 		}
 		if target.building {
