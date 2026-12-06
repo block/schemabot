@@ -5206,9 +5206,10 @@ type StopResponse struct {
 	ErrorMessage string                 `protobuf:"bytes,2,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
 	// For MySQL: time remaining before binlog expires and resume becomes impossible.
 	ResumeDeadline string `protobuf:"bytes,3,opt,name=resume_deadline,json=resumeDeadline,proto3" json:"resume_deadline,omitempty"`
-	// Number of tasks that were stopped.
+	// Number of tables that were stopped. A table is one table on one rollout
+	// member, however many tasks it carries.
 	StoppedCount int64 `protobuf:"varint,4,opt,name=stopped_count,json=stoppedCount,proto3" json:"stopped_count,omitempty"`
-	// Number of tasks skipped (already in terminal state).
+	// Number of tables skipped because every task of the table had finished.
 	SkippedCount  int64 `protobuf:"varint,5,opt,name=skipped_count,json=skippedCount,proto3" json:"skipped_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5356,9 +5357,10 @@ type CancelResponse struct {
 	// "Schema change already <state>". Branch on accepted, not on whether
 	// error_message is empty.
 	ErrorMessage string `protobuf:"bytes,2,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	// Number of tasks that were cancelled.
+	// Number of tables that were cancelled. A table is one table on one rollout
+	// member, however many tasks it carries.
 	CancelledCount int64 `protobuf:"varint,3,opt,name=cancelled_count,json=cancelledCount,proto3" json:"cancelled_count,omitempty"`
-	// Number of tasks skipped (already in terminal state).
+	// Number of tables skipped because every task of the table had finished.
 	SkippedCount  int64 `protobuf:"varint,4,opt,name=skipped_count,json=skippedCount,proto3" json:"skipped_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5494,9 +5496,10 @@ type StartResponse struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	Accepted     bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
 	ErrorMessage string                 `protobuf:"bytes,2,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	// Number of tasks that were started.
+	// Number of tables that were started. A table is one table on one rollout
+	// member, however many tasks it carries.
 	StartedCount int64 `protobuf:"varint,3,opt,name=started_count,json=startedCount,proto3" json:"started_count,omitempty"`
-	// Number of tasks skipped (not in stopped state).
+	// Number of tables skipped because every task of the table had finished.
 	SkippedCount  int64 `protobuf:"varint,4,opt,name=skipped_count,json=skippedCount,proto3" json:"skipped_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

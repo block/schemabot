@@ -220,7 +220,7 @@ func outputPlanRequestError(database, environment string, err error) bool {
 		return false
 	}
 
-	fmt.Printf("%sPlan failed%s\n", templates.ANSIRed, templates.ANSIReset)
+	fmt.Printf("%sPlan failed%s\n", templates.ANSIRed(), templates.ANSIReset())
 	fmt.Printf("  Database: %s\n", database)
 	if environment != "" {
 		fmt.Printf("  Environment: %s\n", environment)
@@ -296,7 +296,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		for _, env := range envOrder {
 			titled = append(titled, cases.Title(language.English).String(env))
 		}
-		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold, strings.Join(titled, " & "), templates.ANSIReset)
+		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold(), strings.Join(titled, " & "), templates.ANSIReset())
 		writeEnvPlan(stagingResult)
 		for _, env := range envOrder {
 			writePlanFreezes(env, results[env])

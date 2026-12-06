@@ -266,9 +266,9 @@ func RenderRollbackBlockedByLock(database, environment, lockOwner, lockRepo stri
 	}
 	return offerSupportChannel(fmt.Sprintf("## Rollback Blocked\n\n"+
 		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"A lock is currently held by `%s`.\n\n"+
+		"A lock is currently held by %s.\n\n"+
 		"Wait for that operation to complete, or ask the lock owner to release it.",
-		database, environment, caller.Short(lockOwner)))
+		database, environment, CallerMarkdown(lockOwner)))
 }
 
 // PRState is what a lookup found about the pull request a command came from.
@@ -527,8 +527,8 @@ func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackK
 func RenderRollbackLockNotOwned(database, environment, lockOwner string) string {
 	return fmt.Sprintf("## Lock Not Owned\n\n"+
 		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"The lock is held by `%s`, not this PR. Cannot confirm rollback.",
-		database, environment, caller.Short(lockOwner))
+		"The lock is held by %s, not this PR. Cannot confirm rollback.",
+		database, environment, CallerMarkdown(lockOwner))
 }
 
 // RenderRollbackAlreadyRolledBack renders the message posted when rollback-confirm
@@ -615,13 +615,13 @@ func RenderRollbackAlreadyConfirmed(d RollbackAlreadyConfirmedData) string {
 func RenderRollbackAlreadyRolledBackLockHeld(database, environment, lockOwner, tenant string) string {
 	return fmt.Sprintf("## Already Rolled Back\n\n"+
 		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"The database schema already matches the original state, but SchemaBot failed to release the lock held by `%s`. "+
+		"The database schema already matches the original state, but SchemaBot failed to release the lock held by %s. "+
 		"Applies on this database will be blocked until the lock is released.\n\n"+
 		"Release it by commenting:\n"+
 		"```\n%s\n```\n"+
 		"If the lock persists, force-release it:\n"+
 		"```\n%s\n```",
-		database, environment, caller.Short(lockOwner),
+		database, environment, CallerMarkdown(lockOwner),
 		AppendTenantFlag("schemabot unlock", tenant),
 		AppendTenantFlag(fmt.Sprintf("schemabot unlock -d %s --force", database), tenant))
 }
