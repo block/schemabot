@@ -2269,10 +2269,14 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 		return nil, "", err
 	}
 	if found {
-		if err := s.recordStopInEffectSentAt(ctx, apply, caller, sentAt); err != nil {
+		current, err := s.joinPendingStop(ctx, apply, caller, sentAt)
+		if err != nil {
 			return nil, "", err
 		}
-		return resp, responseStatus, nil
+		if current == nil {
+			return resp, responseStatus, nil
+		}
+		apply = current
 	}
 	tasks, err := s.storage.Tasks().GetByApplyID(ctx, apply.ID)
 	if err != nil {
@@ -2312,10 +2316,14 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 		if err != nil {
 			return nil, "", err
 		}
-		if err := s.recordStopInEffectSentAt(ctx, apply, caller, sentAt); err != nil {
+		current, err := s.joinPendingStop(ctx, apply, caller, sentAt)
+		if err != nil {
 			return nil, "", err
 		}
-		return resp, stopResponseStatusAlreadyRequested, nil
+		if current == nil {
+			return resp, stopResponseStatusAlreadyRequested, nil
+		}
+		return s.queueStopForApplyOwner(ctx, current, caller, sentAt)
 	}
 	return &ternv1.StopResponse{
 		Accepted:     true,
@@ -2537,6 +2545,34 @@ func stopRequestMetadata(apply *storage.Apply, stoppedCount, skippedCount int64,
 	return metadata, nil
 }
 
+// joinPendingStop records a stop that found the apply's stop already pending on
+// that request (recordStopInEffectSentAt) and returns nil when the request was
+// still pending, so the stop is answered as already requested. The request
+// may have settled after it was read and before this stop's sent time reached
+// it, and a start ordered against its earlier time may have been queued, or
+// even claimed, in between. Then it returns the apply as it stands now, which
+// the caller stops as it would any stop, so the start does not outlive a stop
+// sent after it (CO-4).
+func (s *Service) joinPendingStop(ctx context.Context, apply *storage.Apply, caller string, sentAt time.Time) (*storage.Apply, error) {
+	joined, err := s.recordStopInEffectSentAt(ctx, apply, caller, sentAt)
+	if err != nil {
+		return nil, err
+	}
+	if joined {
+		return nil, nil
+	}
+	current, err := s.storage.Applies().Get(ctx, apply.ID)
+	if err != nil {
+		return nil, fmt.Errorf("reload apply %s after the stop it joined settled: %w", apply.ApplyIdentifier, err)
+	}
+	if current == nil {
+		return nil, fmt.Errorf("reload apply %s after the stop it joined settled: apply not found", apply.ApplyIdentifier)
+	}
+	s.logger.Info("the pending stop this stop joined settled before its sent time was recorded; stopping the apply as it stands now",
+		append(current.LogAttrs(), "requested_by", caller)...)
+	return current, nil
+}
+
 // recordStopInEffectSentAt records sentAt on the apply's stop request for a
 // stop that wrote no request of its own because a stop was already pending.
 // (A stop of an apply already stopped with no start queued is recorded by
@@ -2545,17 +2581,25 @@ func stopRequestMetadata(apply *storage.Apply, stoppedCount, skippedCount int64,
 // its sweep stops nothing on such an apply, and the freeze itself holds a
 // start, except one an approved override admits, which a sweep time recorded
 // here would refuse.
-func (s *Service) recordStopInEffectSentAt(ctx context.Context, apply *storage.Apply, caller string, sentAt time.Time) error {
+//
+// joined reports whether the stop request was still pending when sentAt was
+// recorded on it, read under the row lock the write holds. While it is
+// pending no start is admitted, and once sentAt is on it, a start sent before
+// this stop is refused. A request that settled first may have let such a
+// start through in between, so the caller answers this stop against the apply
+// as it stands now.
+func (s *Service) recordStopInEffectSentAt(ctx context.Context, apply *storage.Apply, caller string, sentAt time.Time) (joined bool, err error) {
 	if storage.IsFreezeStopCaller(caller) {
 		s.logger.Debug("a freeze's stop found a stop already in effect; the sweep's time is not recorded as a stop sent",
 			append(apply.LogAttrs(), "requested_by", caller)...)
-		return nil
+		return true, nil
 	}
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
-		return fmt.Errorf("control request store is not available")
+		return false, fmt.Errorf("control request store is not available")
 	}
 	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationStop, func(req *storage.ApplyControlRequest) ([]byte, error) {
+		joined = req.Status == storage.ControlRequestPending
 		updated, changed, err := storage.WithStopSentAt(req.Metadata, sentAt)
 		if err != nil {
 			return nil, err
@@ -2566,13 +2610,13 @@ func (s *Service) recordStopInEffectSentAt(ctx context.Context, apply *storage.A
 		return updated, nil
 	})
 	if err != nil {
-		return fmt.Errorf("record when the stop of apply %s was sent on the stop already in effect: %w", apply.ApplyIdentifier, err)
+		return false, fmt.Errorf("record when the stop of apply %s was sent on the stop already in effect: %w", apply.ApplyIdentifier, err)
 	}
 	if !found {
-		s.logger.Warn("the apply has no stop request to record this stop on; a start sent before this stop is not refused",
+		s.logger.Warn("the apply has no stop request to record this stop on; stopping the apply as it stands now",
 			append(apply.LogAttrs(), "requested_by", caller)...)
 	}
-	return nil
+	return joined, nil
 }
 
 // pendingControlResponseIfPresent loads any pending control request for the

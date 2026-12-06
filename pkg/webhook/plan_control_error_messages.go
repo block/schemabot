@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -115,10 +116,10 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 // nothingToControlMessage is the PR comment line for a control command refused
 // because there is nothing left for it to act on, from the refusal's error
 // code and text. A finished schema change needs nothing more, and the refusal
-// says how it finished; a stopped one names the start that resumes it. A start
-// sent before a later stop leaves the schema change stopped, and the line names
-// the new start that resumes it. The start carries the deployment's tenant, as
-// a command on a tenanted deployment must.
+// says how it finished; a stopped one names the start that resumes it. The
+// start carries the deployment's tenant, as a command on a tenanted deployment
+// must. A start refused because a stop was sent after it is answered from the
+// apply's current state instead (stoppedAfterStartMessage).
 func nothingToControlMessage(code, refusal, applyID, environment, tenant string) (string, bool) {
 	start := "`" + templates.TenantCommand("schemabot start "+applyID, environment, tenant) + "`"
 	switch code {
@@ -129,10 +130,29 @@ func nothingToControlMessage(code, refusal, applyID, environment, tenant string)
 		return capitalizeSentence(refusal), true
 	case apitypes.ErrCodeAlreadyStopped:
 		return fmt.Sprintf("Apply `%s` is already stopped. To resume it, comment %s.", applyID, start), true
-	case apitypes.ErrCodeStoppedAfterStart:
-		return fmt.Sprintf("A stop sent after this start keeps apply `%s` stopped. To resume it, comment %s again.", applyID, start), true
 	default:
 		return "", false
+	}
+}
+
+// stoppedAfterStartMessage is the PR comment line for a start refused because
+// the operator sent a stop after it (CO-4). The refused start changed nothing,
+// but the apply may have moved on since that stop, such as when a later start
+// resumed it, so the line names the start that resumes the apply only when its
+// state as read now admits one. applyState is empty when the apply could not
+// be read, and the line then names no state and offers no start.
+func stoppedAfterStartMessage(applyID, environment, tenant, applyState string, startable bool) string {
+	const refused = "A stop was sent after this start, so SchemaBot did not run it."
+	switch {
+	case startable:
+		start := "`" + templates.TenantCommand("schemabot start "+applyID, environment, tenant) + "`"
+		return fmt.Sprintf("A stop sent after this start keeps apply `%s` stopped. To resume it, comment %s again.", applyID, start)
+	case applyState == "":
+		return fmt.Sprintf("%s The PR progress comment shows where apply `%s` is.", refused, applyID)
+	case state.IsState(applyState, state.SettledApplyStates...):
+		return fmt.Sprintf("%s Apply `%s` is now `%s`; the PR progress comment shows how it ended.", refused, applyID, applyState)
+	default:
+		return fmt.Sprintf("%s Apply `%s` is now `%s`; the PR progress comment shows where it is.", refused, applyID, applyState)
 	}
 }
 

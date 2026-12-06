@@ -4376,6 +4376,19 @@ A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume
 </details>
 
 <details>
+<summary><a name="start-sent-before-a-later-stop-already-resumed"></a><strong>Start Sent Before A Later Stop, Already Resumed</strong></summary>
+
+
+## ℹ️ Nothing to Start
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 
