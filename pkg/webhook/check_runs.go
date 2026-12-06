@@ -48,6 +48,11 @@ const aggregateSentinel = checkstate.AggregateSentinel
 type checkBlockReason struct {
 	blockingReason string
 	message        string
+	// title is the failing aggregate Check Run's title when this block is
+	// posted, for a block whose message would contradict the default "Plan
+	// failed". Empty keeps the default. It changes only the words: the Check
+	// Run still fails.
+	title string
 }
 
 // schemaRemovedAfterApplyBlock is used when the latest PR commit removes a
@@ -131,9 +136,10 @@ var invalidConfigBlock = checkBlockReason{
 // discover the PR's schema changes were not sent. Nothing is wrong with the
 // PR or its configuration, and the reads go out again once the quota resets,
 // so its message is built per refusal by githubQuotaReservedBlockFor to name
-// the reset time.
+// the reset time. Nothing failed, so its title says what the check waits for.
 var githubQuotaReservedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockGitHubQuotaReserved,
+	title:          "Waiting for the GitHub quota to reset",
 }
 
 // githubQuotaReservedBlockFor returns githubQuotaReservedBlock with a message
