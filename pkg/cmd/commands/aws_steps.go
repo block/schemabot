@@ -285,6 +285,11 @@ func (r awsStepSender) Resources(done, total int, working []awsResourceWork) {
 	r.send(awsStepResourcesMsg{done: done, total: total, working: working})
 }
 
+// errAWSStepsStopped is the operator stopping the steps with ctrl+c. It is
+// not a failure: what the steps made so far stays, and running them again
+// picks up from there.
+var errAWSStepsStopped = errors.New("stopped with ctrl+c")
+
 // runAWSSteps runs the steps in order and stops at the first that fails.
 // On a terminal it draws them as an animated list; anywhere else it prints a
 // line as each starts and finishes.
@@ -297,7 +302,16 @@ func runAWSSteps(ctx context.Context, out *os.File, logPath string, steps []awsS
 	model := newAWSStepList(termui.ForOutput(out), steps, logPath, cancel)
 	model.started = make(chan struct{})
 	program := tea.NewProgram(model, tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithoutSignalHandler(), tea.WithColorProfile(model.styles.Profile))
-	return runAWSStepProgram(runCtx, cancel, steps, model.started, program)
+	return model.result(runAWSStepProgram(runCtx, cancel, steps, model.started, program))
+}
+
+// result is how the steps ended: err as it is, or, when the operator
+// pressed ctrl+c, err marked as errAWSStepsStopped.
+func (m *awsStepList) result(err error) error {
+	if err != nil && m.stopping {
+		return fmt.Errorf("%w: %w", errAWSStepsStopped, err)
+	}
+	return err
 }
 
 // awsStepProgram is the part of a Bubble Tea program the step runner uses,

@@ -32,14 +32,14 @@ func newTestAWSWizard(color bool, prepared *string) *awsCreateWizard {
 		styles:        termui.New(io.Discard, color),
 		signInCommand: []string{"aws", "sso", "login"},
 		profile:       "default",
-		prepare: func(identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+		prepare: func(identity awsIdentity, engine string) (awsCreatePlan, error) {
 			*prepared = engine
 			return awsCreatePlan{
 				Identity: identity,
 				Setup:    awsSetup{Settings: awsdeploy.Settings{Name: "schemabot", Region: identity.Config.Region, Engine: engine}},
 				Image:    "ghcr.io/block/schemabot:v0.1.92",
 				Undo:     "schemabot aws destroy",
-			}, nil, nil
+			}, nil
 		},
 	}
 }

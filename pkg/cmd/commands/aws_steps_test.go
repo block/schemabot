@@ -171,3 +171,23 @@ func TestAWSStepsWaitForTheScreen(t *testing.T) {
 	require.NoError(t, runAWSStepProgram(ctx, cancel, steps, opened.started, opened))
 	assert.True(t, ran, "the steps run once the screen is up")
 }
+
+// ctrl+c is the operator stopping create, not a failure: the steps' error
+// is marked as stopped, and create says what stays and the two ways on
+// instead of printing an error. A step that fails on its own stays an error.
+func TestAWSStepsStoppedWithCtrlCIsNotAnError(t *testing.T) {
+	failed := newAWSStepList(termui.New(io.Discard, false), []awsStep{{Title: "Create SchemaBot and its database"}}, "/tmp/create.log", func() {})
+	assert.NotErrorIs(t, failed.result(errors.New("apply failed")), errAWSStepsStopped)
+
+	stopped := newAWSStepList(termui.New(io.Discard, false), []awsStep{{Title: "Create SchemaBot and its database"}}, "/tmp/create.log", func() {})
+	stopped.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	require.ErrorIs(t, stopped.result(context.Canceled), errAWSStepsStopped)
+	assert.NoError(t, stopped.result(nil), "steps that finished before the stop took effect succeeded")
+
+	var out bytes.Buffer
+	printAWSStopped(&out, newAWSStyles(&bytes.Buffer{}), "schemabot aws create", "schemabot aws destroy", "/Users/alex/.schemabot/aws/schemabot/create.log")
+	assert.Equal(t, "\n  Stopped. Anything create made so far stays in your AWS account.\n"+
+		"  Run schemabot aws create again to finish, or schemabot aws destroy to remove it.\n"+
+		"  The full log is in /Users/alex/.schemabot/aws/schemabot/create.log\n", out.String())
+	assert.NotContains(t, out.String(), "Error")
+}
