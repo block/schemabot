@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>schemabot aws create</title><script src="terminal-theme.js"></script><style>
+*{box-sizing:border-box}
+body{margin:0;width:1100px;position:relative;background:var(--page);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{height:100px;padding:24px 34px;background:var(--panel);border-bottom:1px solid var(--border)}
+h1{font-size:25px;letter-spacing:-.5px;margin:0 0 9px;font-weight:600}
+header p{font-size:14px;margin:0;color:var(--muted)}
+.terminal{margin:24px 34px 12px;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--background)}
+.bar{height:37px;background:var(--panel);border-bottom:1px solid var(--border);padding:10px 19px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted)}
+.screen{position:relative;padding:22px 20px}
+.screen img{display:block}
+#cursor{position:absolute;left:20px;top:22px}
+footer{display:flex;justify-content:space-between;padding:0 34px 22px;font-size:12px;line-height:14px;color:var(--muted)}
+#caption{color:var(--text);font-weight:500}
+.line{position:absolute;bottom:0;left:0;height:3px;background:var(--accent)}
+</style></head><body>
+<header><h1>From AWS credentials to a running SchemaBot.</h1><p>SchemaBot CLI</p></header>
+<main class="terminal"><div class="bar">acme-dev · us-west-2</div><div class="screen"><img id="text" alt=""><img id="cursor" alt=""></div></main>
+<footer><span id="caption">Review what it creates and its cost, say yes, then follow each step</span><span>Fictional account · steps shortened from minutes to seconds</span></footer>
+<div class="line" id="line"></div>
+<script>
+// sample shrinks an image onto a small canvas and returns its pixels, which
+// is enough to tell one screen of the recording from another.
+const sample = img => {
+  const canvas = document.createElement('canvas');
+  canvas.width = 200;
+  canvas.height = 160;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return context.getImageData(0, 0, canvas.width, canvas.height).data;
+};
+
+// setReference takes the screenshot each frame is compared with.
+let reference = null;
+window.setReference = async src => {
+  const img = new Image();
+  img.src = src;
+  await img.decode();
+  reference = sample(img);
+};
+
+// showFrame draws one frame vhs recorded, its text layer under its cursor
+// layer, and moves the progress line to fraction of the way through. It
+// returns the page's height, which follows the size of the recording, and
+// how far the frame is from the reference screenshot, or null without one.
+window.showFrame = async (text, cursor, fraction) => {
+  const layers = [[document.querySelector('#text'), text], [document.querySelector('#cursor'), cursor]];
+  await Promise.all(layers.map(([img, src]) => { img.src = src; return img.decode(); }));
+  document.querySelector('#line').style.width = (fraction * 1100) + 'px';
+  let distance = null;
+  if (reference) {
+    const pixels = sample(document.querySelector('#text'));
+    distance = 0;
+    for (let i = 0; i < pixels.length; i++) distance += Math.abs(pixels[i] - reference[i]);
+  }
+  return { height: document.documentElement.scrollHeight, distance };
+};
+</script></body></html>
