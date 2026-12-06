@@ -998,13 +998,11 @@ type applyChangeCounts struct {
 	dropped        int
 	indexesCreated int
 	indexesDropped int
-	typesCreated   int
-	typesAltered   int
 	other          int
 	vschemaUpdates int
-	// countedTypes keys each type change counted, so a type that gains two
-	// labels, one task each, counts once, as the plan summary counts it.
-	countedTypes map[[3]string]bool
+	// types counts type creates and alters through the plan summary's own
+	// counter, so a type that gains two labels, one task each, counts once.
+	types ui.PlanCounts
 }
 
 func countTableProgressChanges(tables []templates.TableProgress) applyChangeCounts {
@@ -1046,19 +1044,6 @@ func countProgressResponseChanges(tables []*apitypes.TableProgressResponse) appl
 func (c *applyChangeCounts) add(namespace, name, changeType string) {
 	op := strings.ToUpper(changeType)
 	switch op {
-	case "CREATE_TYPE", "CHANGE_TYPE_CREATE_TYPE", "ALTER_TYPE", "CHANGE_TYPE_ALTER_TYPE":
-		if name != "" {
-			key := [3]string{namespace, strings.TrimPrefix(op, "CHANGE_TYPE_"), name}
-			if c.countedTypes[key] {
-				return
-			}
-			if c.countedTypes == nil {
-				c.countedTypes = make(map[[3]string]bool)
-			}
-			c.countedTypes[key] = true
-		}
-	}
-	switch op {
 	case "CREATE", "CHANGE_TYPE_CREATE":
 		c.created++
 	case "ALTER", "CHANGE_TYPE_ALTER":
@@ -1070,9 +1055,9 @@ func (c *applyChangeCounts) add(namespace, name, changeType string) {
 	case "DROP_INDEX", "CHANGE_TYPE_DROP_INDEX":
 		c.indexesDropped++
 	case "CREATE_TYPE", "CHANGE_TYPE_CREATE_TYPE":
-		c.typesCreated++
+		c.types.AddTable(namespace, "create_type", name)
 	case "ALTER_TYPE", "CHANGE_TYPE_ALTER_TYPE":
-		c.typesAltered++
+		c.types.AddTable(namespace, "alter_type", name)
 	case "VSCHEMA", "VSCHEMA_UPDATE", "CHANGE_TYPE_VSCHEMA":
 		c.vschemaUpdates++
 	default:
@@ -1097,11 +1082,11 @@ func (c applyChangeCounts) summary() string {
 	if c.indexesDropped > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s dropped", c.indexesDropped, ui.PluralizeNoun("index", c.indexesDropped)))
 	}
-	if c.typesCreated > 0 {
-		parts = append(parts, fmt.Sprintf("%d %s created", c.typesCreated, ui.PluralizeNoun("type", c.typesCreated)))
+	if c.types.TypesCreated > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s created", c.types.TypesCreated, ui.PluralizeNoun("type", c.types.TypesCreated)))
 	}
-	if c.typesAltered > 0 {
-		parts = append(parts, fmt.Sprintf("%d %s altered", c.typesAltered, ui.PluralizeNoun("type", c.typesAltered)))
+	if c.types.TypesAltered > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s altered", c.types.TypesAltered, ui.PluralizeNoun("type", c.types.TypesAltered)))
 	}
 	if c.other > 0 {
 		parts = append(parts, fmt.Sprintf("%d other DDL %s", c.other, ui.PluralizeNoun("statement", c.other)))
