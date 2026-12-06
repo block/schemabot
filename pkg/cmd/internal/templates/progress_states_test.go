@@ -1372,3 +1372,19 @@ func TestFormatTableProgressFailedBarOnlyAfterRowCopy(t *testing.T) {
 	during := FormatTableProgress(TableProgress{TableName: "orders", Status: state.Apply.Failed, PercentComplete: 40, RowsCopied: 4000})
 	assert.Contains(t, during, ui.ProgressBarFailed(40)+" "+glyph.Failed+" Failed")
 }
+
+// A completed step whose constraint SchemaBot removed after the apply failed
+// reads as added then removed, without the full bar that would read as a
+// change still on the table.
+func TestFormatTableProgress_RemovedConstraintStep(t *testing.T) {
+	output := FormatTableProgress(TableProgress{
+		TableName:          "users",
+		ChangeType:         "alter",
+		DDL:                "ALTER TABLE users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+		Status:             state.Apply.Completed,
+		ConstraintsRemoved: true,
+	})
+	assert.Contains(t, output, "↩ Constraint added, then removed")
+	assert.NotContains(t, output, "✓ Complete")
+	assert.NotContains(t, output, ui.ProgressBarComplete())
+}

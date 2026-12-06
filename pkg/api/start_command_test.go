@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,7 +53,7 @@ func (f *startCommandFixture) send(t *testing.T, commandID string) (*apitypes.St
 // and returns the status it answered with.
 func (f *startCommandFixture) sendOverHTTP(t *testing.T) (*apitypes.StartResponse, int) {
 	t.Helper()
-	resp, httpStatus, err := f.svc.executeStartForApply(t.Context(), &mockTernClient{}, f.apply, "cli:bob", "", "")
+	resp, httpStatus, err := f.svc.executeStartForApply(t.Context(), &mockTernClient{}, f.apply, "cli:bob", "", "", time.Time{})
 	require.NoError(t, err)
 	return resp, httpStatus
 }
@@ -127,7 +128,7 @@ func TestExecuteStart_RecordsEachCommandOnce(t *testing.T) {
 		completed := f.stored(t)
 		f.apply.State = state.Apply.Completed
 
-		resp, httpStatus, err := f.svc.executeStartForApply(t.Context(), &mockTernClient{}, f.apply, "github:alice@octocat/hello-world#7", command, "")
+		resp, httpStatus, err := f.svc.executeStartForApply(t.Context(), &mockTernClient{}, f.apply, "github:alice@octocat/hello-world#7", command, "", time.Time{})
 		require.NoError(t, err, "a re-send of a settled command is answered, not rejected for the schema change's current state")
 		assert.Equal(t, http.StatusAccepted, httpStatus)
 		assert.True(t, resp.Accepted)

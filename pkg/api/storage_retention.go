@@ -226,12 +226,57 @@ func (s *Service) purgeTables(ctx context.Context, settings storageRetentionSett
 			"table", "apply_logs")
 		return errors.Join(errs...)
 	}
-	logs := s.storage.ApplyLogs()
 	if err := s.purgeTable(ctx, settings, "apply_logs", settings.applyLogs,
-		logs.CountForSettledAppliesOlderThan, logs.DeleteForSettledAppliesOlderThan); err != nil {
+		s.storage.ApplyLogs().CountForSettledAppliesOlderThan, s.purgeApplyLogBatch); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// purgeApplyLogBatch deletes one batch of apply log entries, starting after the
+// settled apply the previous batch finished with. The cursor carries over from
+// batch to batch and from one pass to the next, so a backlog that takes many
+// batches, or several passes when one stops at its batch cap, is walked once
+// rather than from the oldest settled apply on every batch.
+//
+// The cursor goes back to the start whenever a batch comes back short, which is
+// the batch that ends the pass. Starting over is what keeps an apply from being
+// skipped for good. An apply that settles from now on has a later completed_at
+// than any apply the cursor has passed, so it lands after the cursor. An apply
+// can still become eligible behind it: one a driver leased when the walk went
+// past it, or one whose settled state changed, which moves it in the order the
+// walk takes. The next pass starts from the oldest settled apply and takes its
+// entries then. The cursor lives only in memory, so a restarted process starts
+// from the oldest settled apply, and an instance that wins the election again
+// resumes where its own last pass stopped; either way the walk reaches the end
+// and starts over. A failed batch keeps the cursor where it was.
+//
+// An apply that became eligible behind the cursor therefore waits until the
+// walk reaches the end. While the backlog is larger than one pass drains, that
+// takes about as many passes as the backlog is multiples of one pass's batch
+// cap times the batch size. The apply is purged then, and nothing is deleted
+// early in the meantime.
+//
+// The lock holds the cursor across the call, so two batches can never start
+// from the same apply.
+func (s *Service) purgeApplyLogBatch(ctx context.Context, age time.Duration, limit int) (int64, error) {
+	s.applyLogPurgeMu.Lock()
+	defer s.applyLogPurgeMu.Unlock()
+	if !s.applyLogPurgeCursor.IsStart() {
+		s.logger.Debug("storage retention: apply log batch resumes after the last settled apply the walk finished with",
+			"table", "apply_logs", "cursor_completed_at", s.applyLogPurgeCursor.CompletedAt, "cursor_state", s.applyLogPurgeCursor.State)
+	}
+	deleted, next, err := s.storage.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, age, limit, s.applyLogPurgeCursor)
+	if err != nil {
+		return deleted, err
+	}
+	if deleted < int64(limit) {
+		s.logger.Debug("storage retention: apply log walk ends on a short batch; the next pass starts from the oldest settled apply",
+			"table", "apply_logs", "rows_deleted", deleted, "batch_size", limit)
+		next = storage.ApplyLogPurgeCursor{}
+	}
+	s.applyLogPurgeCursor = next
+	return deleted, nil
 }
 
 // purgeTable counts or deletes the old finished rows of one table. A dry run

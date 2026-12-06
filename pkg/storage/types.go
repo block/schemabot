@@ -2710,6 +2710,73 @@ func WithControlCommandID(metadata []byte, commandID string) ([]byte, error) {
 	return encoded, nil
 }
 
+// stopSentAtMetadataKey records on an apply's stop request when the latest
+// stop to reach it was sent. A start sent before then is refused, so a start
+// that is delivered late never undoes a stop sent after it (CO-4).
+const stopSentAtMetadataKey = "sent_at"
+
+// WithStopSentAt returns stop request metadata with sentAt recorded as when
+// its stop was sent, keeping a later time already recorded there, so the
+// record only moves forward. changed is false when metadata already records
+// sentAt or a later time, and metadata is then returned as it is.
+func WithStopSentAt(metadata []byte, sentAt time.Time) (updated []byte, changed bool, err error) {
+	payload := map[string]any{}
+	if len(metadata) > 0 {
+		if err := json.Unmarshal(metadata, &payload); err != nil {
+			return nil, false, fmt.Errorf("parse stop request metadata to record when the stop was sent: %w", err)
+		}
+	}
+	recorded, found, err := stopSentAtFromPayload(payload)
+	if err != nil {
+		return nil, false, err
+	}
+	if found && !sentAt.After(recorded) {
+		return metadata, false, nil
+	}
+	payload[stopSentAtMetadataKey] = sentAt.UTC().Format(time.RFC3339Nano)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode stop request metadata with when the stop was sent: %w", err)
+	}
+	return encoded, true, nil
+}
+
+// StopSentAt returns when the latest stop to reach this stop request was sent
+// (WithStopSentAt). found is false when the request records no time, as a
+// stop recorded by an older server does. Metadata that does not parse is an
+// error, so a start is never let through on a record that could not be read.
+func (r *ApplyControlRequest) StopSentAt() (sentAt time.Time, found bool, err error) {
+	if r == nil || len(r.Metadata) == 0 {
+		return time.Time{}, false, nil
+	}
+	payload := map[string]any{}
+	if err := json.Unmarshal(r.Metadata, &payload); err != nil {
+		return time.Time{}, false, fmt.Errorf("parse metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	sentAt, found, err = stopSentAtFromPayload(payload)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("read metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return sentAt, found, nil
+}
+
+// stopSentAtFromPayload reads the stop's sent time from decoded metadata.
+func stopSentAtFromPayload(payload map[string]any) (time.Time, bool, error) {
+	raw, found := payload[stopSentAtMetadataKey]
+	if !found {
+		return time.Time{}, false, nil
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return time.Time{}, false, fmt.Errorf("stop request %s is %T, not a timestamp", stopSentAtMetadataKey, raw)
+	}
+	sentAt, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("parse stop request %s %q: %w", stopSentAtMetadataKey, text, err)
+	}
+	return sentAt, true, nil
+}
+
 // NewControlCommandID names an operator command sent from another plane by
 // where it was issued (origin) and its place in the commands issued there
 // (sequence). Commands from one origin are ordered by sequence, so a data plane
@@ -3359,6 +3426,11 @@ type Task struct {
 	// ModeReason is the admitting deployment's reason for ExecutionMode.
 	ModeReason      string
 	CutoverAttempts int // Number of cutover attempts for this shard
+	// ConstraintsRemoved marks a completed task whose constraints a release
+	// removed after the apply failed or was cancelled: the statement ran, but
+	// what it added to the table is gone. The task stays completed, since its
+	// state records what the statement did; this records what became of it.
+	ConstraintsRemoved bool
 
 	// Execution flags
 	IsInstant         bool   // True if INSTANT DDL (no copy needed)

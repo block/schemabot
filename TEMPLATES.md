@@ -4363,6 +4363,19 @@ Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot 
 </details>
 
 <details>
+<summary><a name="start-sent-before-a-later-stop"></a><strong>Start Sent Before A Later Stop</strong></summary>
+
+
+## ℹ️ Nothing to Start
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging` again.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 
@@ -9002,6 +9015,62 @@ CREATE INDEX CONCURRENTLY idx_users_last_seen_at
 ```
 
 **`sessions`** — Not run
+```sql
+ALTER TABLE sessions
+    ADD COLUMN payload jsonb;
+```
+
+
+---
+
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="summary-postgresql-set-not-null-failed-helper-removed"></a><strong>Summary: PostgreSQL Set Not Null Failed, Helper Removed</strong></summary>
+
+
+## ❌ Schema Change Failed — Staging
+
+<!-- schemabot:offer-support-channel -->
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6` | **Duration**: 1m
+
+*Applied by @jackjackbits at 2026-03-15 14:29:00 UTC*
+
+> ❌ **Error:** existing rows in &#34;orders&#34; hold NULL in column &#34;coupon_code&#34;, which NOT NULL does not allow; list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again
+
+1 of 5 statements completed before failure.
+
+### ❌ public
+
+**`orders`** — Constraint added, then removed
+```sql
+ALTER TABLE orders
+    ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;
+```
+
+**`orders`** — Failed
+```sql
+ALTER TABLE orders
+    VALIDATE CONSTRAINT orders_coupon_code_not_null_check;
+```
+
+**`orders`** — Not run
+```sql
+ALTER TABLE orders
+    ALTER COLUMN coupon_code SET NOT NULL;
+```
+
+```sql
+ALTER TABLE orders
+    DROP CONSTRAINT orders_coupon_code_not_null_check;
+```
+
+**`sessions`** — Completed
 ```sql
 ALTER TABLE sessions
     ADD COLUMN payload jsonb;

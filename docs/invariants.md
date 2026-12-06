@@ -1609,7 +1609,12 @@ before it hands a VSchema to the engine (`finalizerStandsDownForPendingControl`,
 `pkg/tern/local_control_resume.go`); cancel-before-stop consumption on both clients
 (`processPendingCancelOrStopControlRequest`, `pkg/tern/local_control.go`,
 `pkg/tern/grpc_client.go`); conflict rejection at request intake
-(`pkg/api/control_handlers.go`); a stop on a stopped apply withdrawing the start queued behind it
+(`pkg/api/control_handlers.go`), including a start sent before the apply's latest stop, ordered by
+the sent time every stop records on its request (`rejectStartSentBeforeLatestStop`,
+`recordStopInEffectSentAt`), checked again under the apply lock by the write that records the start
+and kept when a stop re-arms its request (`checkStartAfterLatestStop`, `keepLaterStopSentAt`,
+`recordStopInEffectTx`, `pkg/storage/internal/sqlstore/control_requests.go`); a stop on a stopped
+apply withdrawing the start queued behind it
 in the write that records the stop, under the locks the resuming claims take (`StopQueuedStart`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from `pkg/api/control_handlers.go`);
 and failing the cutover a stop superseded before the stop's
@@ -1908,9 +1913,9 @@ one rollout has got. The table's state across its targets is likewise derived on
 least finished state any target is in (`RollupTaskStatus`), so a table that failed on one target
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
-`AcrossTargetsPercent`, `TargetsTableSizeClause`, `RollupTaskStatus`, and `ThrottleAcrossTargets` in
-`pkg/presentation`), and tests that render the same rollouts through both surfaces and fail when they
-read differently (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
+`AcrossTargetsPercent`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
+`ThrottleAcrossTargets` in `pkg/presentation`), and tests that render the same rollouts through both
+surfaces and fail when they read differently (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
 `TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
 `TestThrottledTableReadsTheSameRolledUpAsOnOneTarget` in `pkg/cmd/internal/templates`).
 

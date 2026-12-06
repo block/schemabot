@@ -352,12 +352,19 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	// started.
 	var cancelled, neverStarted int
 	var running int
+	// removed counts the completed targets where SchemaBot removed the
+	// constraints the step added.
+	var removed int
 	statuses := make([]string, len(cells))
 	for i, c := range cells {
 		statuses[i] = c.Status
 		switch state.NormalizeTaskStatus(c.Status) {
 		case state.Task.Completed, state.Task.RevertWindow:
 			// A target in its revert window has completed the change.
+			if c.ConstraintsRemoved {
+				removed++
+				continue
+			}
 			done++
 		case state.Task.Pending:
 			queued++
@@ -411,10 +418,22 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 			return
 		}
 	}
-	if partlyCompleted(status, done, pending) {
-		// Complete on some targets and queued on the rest: the change is live
-		// where it completed, so the line leads with that, not with Queued.
-		fmt.Fprintf(sb, "**%s**: %s on %d of %d targets%s\n", name, shardedTableStatusPhrase(state.Task.Completed), done, len(cells), presentation.TargetCoverage(0, 0, pending, 0, 0, presentation.RunningCopying, pendingWord))
+	// A step that completed on the targets that kept it reads as complete on
+	// those, and the targets where SchemaBot removed what it added follow it.
+	var removedTail string
+	if clause := presentation.ConstraintsRemovedClause(removed, len(cells)); clause != "" {
+		removedTail = " · " + clause
+	}
+	if partlyCompleted(status, done, pending) || (status == state.Task.Completed && done > 0 && removed > 0) {
+		// Complete on some targets and queued or removed on the rest: the
+		// change is live where it completed, so the line leads with that, not
+		// with Queued.
+		fmt.Fprintf(sb, "**%s**: %s on %d of %d targets%s%s\n", name, shardedTableStatusPhrase(state.Task.Completed), done, len(cells), presentation.TargetCoverage(0, 0, pending, 0, 0, presentation.RunningCopying, pendingWord), removedTail)
+		writeDDL()
+		return
+	}
+	if removed > 0 && status == state.Task.Completed {
+		fmt.Fprintf(sb, "**%s**: ↩ %s (%s)\n", name, presentation.ConstraintsRemovedLabel, targetNoun.Count(len(cells)))
 		writeDDL()
 		return
 	}
@@ -436,14 +455,14 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	}
 	if status == state.Task.Cancelled {
 		phrase, coverage = cancelledTargetsLine(cancelledTargets{
-			done: done, cancelled: cancelled, neverStarted: neverStarted, pending: pending, targets: len(cells),
+			done: done, removed: removed, cancelled: cancelled, neverStarted: neverStarted, pending: pending, targets: len(cells),
 		}, settled, lists)
 	}
 	if lists {
 		// The list counts the targets, so the headline does not repeat them.
 		coverage = ""
 	}
-	fmt.Fprintf(sb, "**%s**: %s%s\n", name, phrase, coverage)
+	fmt.Fprintf(sb, "**%s**: %s%s%s\n", name, phrase, coverage, removedTail)
 	writeDDL()
 	if status == state.Task.Pending && !settled {
 		writePlannedRows(sb, targetsPlannedRows(cells), targetsTableBytes(cells), presentation.PlannedRowsSpan(len(cells)))
@@ -474,15 +493,17 @@ func anyTargetBegan(cells []TableProgressData) bool {
 // cancelledTargets counts where a table stands on each of its targets when
 // the cancel reached it: done completed it first, cancelled were stopped
 // part-way through it, neverStarted were cancelled before they started it,
-// and pending have not started it and were not cancelled.
+// and pending have not started it and were not cancelled. removed completed
+// it and had SchemaBot remove what it added, which the line names itself.
 type cancelledTargets struct {
-	done, cancelled, neverStarted, pending, targets int
+	done, removed, cancelled, neverStarted, pending, targets int
 }
 
 // cancelledTargetsLine is the phrase and coverage of a table line whose
 // rolled-up status is cancelled. The line says the table was not started only
-// when no target began it and none is still to run it; otherwise it counts the
-// targets the cancel stopped, unless the list under the line names them.
+// when no target began or completed it and none is still to run it; otherwise
+// it counts the targets the cancel stopped, unless the list under the line
+// names them.
 //
 // A target that was not cancelled can still be queued to run the table: a
 // failure cancels only the tasks queued behind it on its own target, and the
@@ -495,7 +516,7 @@ func cancelledTargetsLine(t cancelledTargets, settled, lists bool) (string, stri
 	} else {
 		queued = t.pending
 	}
-	if t.done == 0 && t.cancelled == 0 && queued == 0 {
+	if t.done == 0 && t.removed == 0 && t.cancelled == 0 && queued == 0 {
 		return shardedTableStatusPhrase(state.Task.Cancelled), ""
 	}
 	phrase := "⊘ Cancelled"
