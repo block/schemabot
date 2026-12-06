@@ -14,10 +14,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/e2eutil"
 	"github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 func TestLoadCLIConfig_RejectsEnvironments(t *testing.T) {
@@ -133,6 +135,59 @@ func TestApplyChangeCountsSummaryNamesEveryDDLKind(t *testing.T) {
 			assert.NotEmpty(t, countTableProgressChanges(tables).summary(), "a %q task is missing from the completion summary", op)
 		})
 	}
+}
+
+// Every DDL kind the plan summary counts in a named bucket has a named bucket
+// in the completion summary too, so a change the plan announced as, say, "1
+// type to alter" is never reported back as other DDL once it has run.
+func TestApplyChangeCountsSummaryNamesWhatThePlanSummaryNames(t *testing.T) {
+	for st := range ddl.StatementType(64) {
+		if !st.IsDDL() {
+			continue
+		}
+		op := ddl.StatementTypeToOp(st)
+		var planned ui.PlanCounts
+		planned.AddTable("app", op, "orders")
+		if planned.Other > 0 {
+			continue
+		}
+		t.Run(fmt.Sprintf("%d_%s", int(st), op), func(t *testing.T) {
+			counts := countTableProgressChanges([]templates.TableProgress{{TableName: "orders", ChangeType: op}})
+			assert.Zero(t, counts.other, "the plan summary names a %q change, but the completion summary calls it other DDL: %s", op, counts.summary())
+		})
+	}
+}
+
+// An enum type's label addition and a type create read as types, alongside
+// the tables, as the plan announced them.
+func TestApplyChangeCountsSummaryNamesTypes(t *testing.T) {
+	tables := []templates.TableProgress{
+		{TableName: "bb_tier", ChangeType: "alter_type"},
+		{TableName: "bb_ord", ChangeType: "alter"},
+		{TableName: "bb_ord10", ChangeType: "create"},
+		{TableName: "bb_state", ChangeType: "CHANGE_TYPE_CREATE_TYPE"},
+	}
+
+	assert.Equal(t, "Changes: 1 created, 1 altered, 1 type created, 1 type altered.", countTableProgressChanges(tables).summary())
+}
+
+// A type that gains two labels runs one task per label, and counts as one
+// type altered on every completion path, as the plan counts it. The same
+// type name in another namespace is another type.
+func TestApplyChangeCountsSummaryCountsATypeOnce(t *testing.T) {
+	tables := []templates.TableProgress{
+		{Namespace: "app", TableName: "bb_tier", ChangeType: "alter_type", DDL: "ALTER TYPE app.bb_tier ADD VALUE 'team'"},
+		{Namespace: "app", TableName: "bb_tier", ChangeType: "alter_type", DDL: "ALTER TYPE app.bb_tier ADD VALUE 'org'"},
+		{Namespace: "billing", TableName: "bb_tier", ChangeType: "CHANGE_TYPE_ALTER_TYPE", DDL: "ALTER TYPE billing.bb_tier ADD VALUE 'team'"},
+	}
+	responses := []*apitypes.TableProgressResponse{
+		{Keyspace: "app", TableName: "bb_tier", ChangeType: "alter_type"},
+		{Keyspace: "app", TableName: "bb_tier", ChangeType: "alter_type"},
+	}
+
+	assert.Equal(t, "Changes: 2 types altered.", countTableProgressChanges(tables).summary())
+	assert.Equal(t, "Changes: 2 types altered.", countRolloutTableChanges(tables).summary())
+	assert.Equal(t, "Changes: 1 type altered.", countProgressResponseChanges(responses).summary())
 }
 
 func TestApplyChangeCountsSummaryVSchemaOnly(t *testing.T) {

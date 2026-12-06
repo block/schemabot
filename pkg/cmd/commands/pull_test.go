@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/alecthomas/kong"
@@ -350,4 +351,25 @@ func TestPullCmdAskedForJSONLeavesItsFailureToTheJSONError(t *testing.T) {
 		require.True(t, ok, "the server's error reaches main: %v", err)
 		assert.Equal(t, "invalid_request", apiErr.ErrorCode)
 	}
+}
+
+// A pull of a namespace the database lacks prints the server's own answer
+// under the status and code, and nothing that tells the operator to retry: the
+// message already names the namespaces to ask for.
+func TestPullCmdPrintsAMissingNamespaceAnswerPlainly(t *testing.T) {
+	const message = "Namespace `nosuch` doesn't exist in `shop`. Namespaces: `billing`, `public`."
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		require.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: message, ErrorCode: apitypes.ErrCodeNotFound}))
+	}))
+	t.Cleanup(server.Close)
+
+	cmd := PullCmd{Database: "shop", Environment: "staging", Namespaces: []string{"nosuch"}, Output: "pretty"}
+	var err error
+	out := captureStdout(func() { err = cmd.Run(&Globals{Endpoint: server.URL}) })
+
+	require.ErrorIs(t, err, ErrSilent)
+	assert.Contains(t, out, "  API status: HTTP 404\n  Error code: not_found\n  Error: "+message+"\n")
+	assert.NotContains(t, strings.ToLower(out), "retry")
 }

@@ -150,8 +150,6 @@ target with the same text, answered as `422` with `error_code`
 A PostgreSQL pull that every retry would meet the same way answers `400` with
 `invalid_request` too, and the message says what to change:
 
-- A namespace that does not exist. The message names the schemas the pull can
-  read.
 - `catalog_detail: detailed`. PostgreSQL pulls support only `basic`, the
   default.
 - A namespace holding a table schema files cannot describe, without
@@ -170,15 +168,50 @@ A PostgreSQL pull that every retry would meet the same way answers `400` with
 one JSON error carrying the code, and exits non-zero:
 
 ```console
-$ schemabot pull -d shop -e staging --namespace nosuch --json
+$ schemabot pull -d shop -e staging --catalog-detail detailed --json
 {
   "error": {
     "code": "invalid_request",
-    "message": "pull schema for database shop environment staging: pull schema failed: schema \"nosuch\" does not exist. Pull one of billing, public, or pull without a namespace to get every schema"
+    "message": "pull schema for database shop environment staging: pull schema failed: PostgreSQL pulls support only basic catalog detail. Pull again with basic catalog detail, which is the default"
   }
 }
 $ echo $?
 1
+```
+
+A MySQL or PostgreSQL namespace the target does not have answers `404` with
+`error_code` `not_found`. Retrying cannot change the answer, so the message names
+the namespaces the target does have, in name order, and counts the rest after
+ten:
+
+```json
+{
+  "error": "Namespace `nosuch` doesn't exist in `shop`. Namespaces: `billing`, `public`.",
+  "error_code": "not_found"
+}
+```
+
+```console
+$ schemabot pull -d shop -e staging --namespace nosuch
+Pull failed
+  Database: shop
+  Environment: staging
+  API status: HTTP 404
+  Error code: not_found
+  Error: Namespace `nosuch` doesn't exist in `shop`. Namespaces: `billing`, `public`.
+```
+
+The `404` is only for a namespace the caller named. A pull without a namespace
+reads the namespaces the server config selects for each target, and when one of
+those is missing, asking for another namespace changes nothing. That answer is
+`400` with `error_code` `invalid_request`, and it sends the operator to the
+server config:
+
+```json
+{
+  "error": "pull schema failed: namespace `billing` is selected for `shop` in the server config but doesn't exist on the target. Create it on the target, or remove it from the target's namespaces in the server config. The server log names the target",
+  "error_code": "invalid_request"
+}
 ```
 
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
@@ -203,7 +236,8 @@ CREATE TABLE `orders` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
-To focus on a table, add `--table orders`; it filters names by substring.
+To focus on a table, add `--table orders`; it filters names by substring, so it
+matches `orders` and `orders_archive`, but not `order_items`.
 
 <details>
 <summary>API equivalent</summary>
@@ -365,6 +399,10 @@ Lint output excerpt:
 --   [warning] order_events: No primary key defined
 --     Every table should have an explicit primary key
 ```
+
+A lint pull leaves out a namespace that holds no tables, since there is nothing
+to audit in it. In the API response, such a namespace still carries an empty
+`lint` list.
 
 <details>
 <summary>API equivalent</summary>
@@ -988,6 +1026,55 @@ GET /api/progress/apply/apply-example-42
 The completed task supplies the DDL evidence; the PR URL supplies the review
 context.
 
+A completed step is not always still on the table. When an apply fails or is
+cancelled, SchemaBot removes the constraints its completed steps added that
+would otherwise go on checking the application's writes. Such a step keeps
+`"status": "completed"`, since its statement ran, and adds
+`"constraints_removed": true`; read it as undone, not as part of the schema:
+
+```sh
+schemabot status apply-example-57
+```
+
+Output excerpt:
+
+```text
+~ users: ❌ Failed
+  ALTER TABLE public.users
+      VALIDATE CONSTRAINT users_name_not_null_check;
+
+~ users: ↩ Constraint added, then removed
+  ALTER TABLE public.users
+      ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID;
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+GET /api/progress/apply/apply-example-57
+```
+
+```json
+{
+  "apply_id": "apply-example-57",
+  "state": "failed",
+  "database": "accounts",
+  "tables": [{
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+    "status": "completed",
+    "constraints_removed": true
+  }, {
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users VALIDATE CONSTRAINT users_name_not_null_check",
+    "status": "failed"
+  }]
+}
+```
+
+</details>
+
 `options` lists the options the apply was submitted with, each set to
 `"true"`: `defer_cutover`, `defer_deploy`, `skip_revert`, `allow_unsafe`, and
 `rollback`, which marks an apply that rolls back an earlier one. It is
@@ -1205,7 +1292,7 @@ confirmation only when the key is set and no table is pending:
 
 ```json
 "metadata": {
-  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
+  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"
 }
 ```
 
@@ -1245,19 +1332,21 @@ ever sent, and when the requests cannot be read.
     "operation": "cancel",
     "status": "failed",
     "revision": 0,
-    "error_message": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
+    "error_message": "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own",
     "requested_by": "cli:alice",
     "settled_at": "2026-03-04T17:22:41Z"
   }
 ]
 ```
 
-`left_constraints` names the constraints a cancelled schema change added and
-could not remove, which still check writes on the target. On PostgreSQL that is
-the helper `CHECK` a cancelled `SET NOT NULL` adds, when a transaction holding
-the table kept the cancel from dropping it. Each entry carries the `deployment`
-whose target holds it, the `table`, the constraint's `name`, its `effect` on
-writes, and the `removal` statement that drops it. `retrying` is `true` while
+`left_constraints` names the constraints a cancelled or failed schema change
+added and could not remove, which still check writes on the target. On
+PostgreSQL that is the helper `CHECK` a `SET NOT NULL` adds, or a constraint
+added `NOT VALID` whose validation failed, when a transaction holding the table
+kept SchemaBot from dropping it. Each entry carries the `deployment` whose
+target holds it, the `table`, the constraint's `name`, its `effect` on writes,
+the `removal` statement that drops it, and the `outcome` of the schema change
+that added it: `cancelled` or `failed`. `retrying` is `true` while
 SchemaBot retries the drop on that deployment, and `next_attempt_at` says when
 the next retry runs. It is `false` once SchemaBot stopped retrying, and
 `stopped_because` says why, such as another apply created on the same
@@ -1279,6 +1368,7 @@ cannot be read; the apply log names the same constraints either way.
     "name": "users_name_not_null_check",
     "effect": "rejects writes that break CHECK (name IS NOT NULL)",
     "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "outcome": "cancelled",
     "retrying": true,
     "next_attempt_at": "2026-03-04T17:31:00Z"
   }
@@ -1303,6 +1393,7 @@ Once a later apply on the deployment stops the retries, the entry names it:
     "name": "users_name_not_null_check",
     "effect": "rejects writes that break CHECK (name IS NOT NULL)",
     "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "outcome": "cancelled",
     "retrying": false,
     "stopped_because": "apply-7f3c9e2a was created on the same target, and it was planned against the table with the constraint on it",
     "later_apply": "apply-7f3c9e2a"
@@ -1617,7 +1708,8 @@ started shard's own figure.
 GET /api/progress/apply/apply-example-74
 ```
 
-Response excerpt (illustrative values):
+Response excerpt while the apply runs (illustrative values); once it settles,
+`engine` reads `postgres`, as described under `engine` above:
 
 ```json
 {
@@ -2500,8 +2592,17 @@ resume re-plan withholds by the same rules the reviewed plan did. Tables a
 planner skips by their names are reported with the naming convention as the
 `reason`: `archive naming` on MySQL and PostgreSQL targets, and
 `leading underscore` on MySQL targets. PlanetScale targets skip tables whose
-names start with `_` without reporting them. The PR comment and CLI name the
+names start with `_` without reporting them. A PostgreSQL plan also reports the
+tables of a namespace SchemaBot managed before and the schema files no longer
+include, with `reason` `unmanaged namespace`: the plan drops nothing for it, and
+the PR comment and CLI say how to keep managing the tables or plan their drop
+(see [Removing a namespace](namespaces.md#removing-a-namespace)). The PR comment and CLI name the
 first 50 tables of a group and count the rest; the response lists them all.
+
+When the namespace name contains the plan's environment name, the way
+forward names the namespace's own directory ("Restore the schema directory that
+declared `nsx_development`") because a templated directory is not named after
+the namespace.
 
 A table the repository lists under `drop_tables` (see
 [Dropping Tables](namespaces.md#dropping-tables)) is not in those groups when

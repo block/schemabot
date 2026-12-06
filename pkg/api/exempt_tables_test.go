@@ -621,18 +621,19 @@ func TestSplitEntriesSkippedByNaming(t *testing.T) {
 	groups := []*ternv1.ExemptTables{
 		{Namespace: "app", Tables: []string{"flyway_schema_history"}, Reason: engine.ExemptReasonIgnoreTables},
 		{Namespace: "app", Tables: []string{"_orders_old"}, Reason: engine.ExemptReasonLeadingUnderscore},
+		{Namespace: "ns85", Tables: []string{"t85"}, Reason: engine.ExemptReasonUnmanagedNamespace},
 	}
-	unmatched, redundant := splitEntriesSkippedByNaming([]string{"_orders_old", "flyway_schema_histroy"}, groups)
-	assert.Equal(t, []string{"flyway_schema_histroy"}, unmatched)
+	unmatched, redundant := splitEntriesSkippedByNaming([]string{"_orders_old", "flyway_schema_histroy", "t85"}, groups)
+	assert.Equal(t, []string{"flyway_schema_histroy", "t85"}, unmatched, "a table in an unmanaged namespace is not skipped by its name")
 	assert.Equal(t, []string{"_orders_old"}, redundant)
 }
 
 // A data plane that read drop_tables drops a "_" table the list names instead
 // of skipping it by its name. One that still discloses such an entry as skipped,
 // and plans no drop of it, did not apply the list, and only those entries are
-// reported: an entry the plan drops, or one the plan neither drops nor skips
-// because the table is not there, is what a data plane that read the list
-// answers.
+// reported: an entry the plan drops, one the plan neither drops nor skips
+// because the table is not there, or one in a namespace SchemaBot never
+// managed, is what a data plane that read the list answers.
 func TestDropTablesEntriesStillSkipped(t *testing.T) {
 	changes := []*ternv1.SchemaChange{{
 		Namespace: "app",
@@ -644,13 +645,14 @@ func TestDropTablesEntriesStillSkipped(t *testing.T) {
 	groups := []*ternv1.ExemptTables{
 		{Namespace: "app", Tables: []string{"_orders_old", "_invoices_old"}, Reason: engine.ExemptReasonLeadingUnderscore},
 		{Namespace: "app", Tables: []string{"_refunds_old"}, Reason: engine.ExemptReasonIgnoreTables},
+		{Namespace: "ns85", Tables: []string{"t85"}, Reason: engine.ExemptReasonUnmanagedNamespace},
 	}
 
 	got := dropTablesEntriesStillSkipped(
-		[]string{"_orders_old", "_users_old", "_refunds_old", "never_existed", "_orders_old"},
+		[]string{"_orders_old", "_users_old", "_refunds_old", "never_existed", "_orders_old", "t85"},
 		changes, nil, groups)
 
-	assert.Equal(t, []string{"_orders_old"}, got)
+	assert.Equal(t, []string{"_orders_old"}, got, "a table in an unmanaged namespace is not one the data plane skipped by its name")
 	assert.Nil(t, dropTablesEntriesStillSkipped(nil, changes, nil, groups), "a plan with no drop_tables has nothing to report")
 }
 

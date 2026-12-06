@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -60,6 +62,11 @@ type PlanRequest struct {
 	// environment. Forwarded to the data plane so it can refuse engine shapes
 	// that cannot honor the exclusion.
 	IgnoredNamespaces []string `json:"ignored_namespaces,omitempty"`
+	// IgnoreNamespaces is the config's ignore_namespaces resolved for the
+	// environment, whether or not a schema directory matched an entry.
+	// IgnoredNamespaces names only the entries that removed a directory, so
+	// an entry whose directory is gone appears here alone.
+	IgnoreNamespaces []string `json:"ignore_namespaces,omitempty"`
 	// IgnoreTables lists the live tables the config's ignore_tables withholds
 	// from the planner, so a table no schema file declares is not proposed for
 	// DROP TABLE. Unlike ignored namespaces the exclusion cannot be expressed
@@ -313,6 +320,16 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 				"target", unavailableErr.Target,
 				"error", err)
 			s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, pullUnavailableMessage(req.Database, req.Environment))
+			return
+		}
+		// A namespace the target does not have is the caller's to correct, and
+		// no retry changes the answer, so it is a 404 that names the namespaces
+		// to ask for rather than a failure the caller is told to retry.
+		if missing, ok := engine.CallerMissingNamespace(err); ok {
+			s.logger.Warn("pull schema rejected for a namespace the target does not have",
+				"database", req.Database, "environment", req.Environment, "namespace", missing.Namespace,
+				"available_count", len(missing.Available), "error", err)
+			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, missingPullNamespaceMessage(req.Database, missing))
 			return
 		}
 		// A refusal, such as a target reached through a transaction-mode
@@ -1008,13 +1025,16 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		Target:            resolvedTarget.Target,
 		SchemaPath:        trustedSchemaPath,
 		IgnoredNamespaces: req.IgnoredNamespaces,
+		IgnoreNamespaces:  req.IgnoreNamespaces,
 		// The namespaces the planned member's entry (the primary's, or for a
 		// narrowed plan the named member's) leaves to other targets, so an
 		// engine that diffs the whole target as one unit refuses rather than
 		// planning their live tables as drops.
-		UnselectedNamespaces: unselected,
-		IgnoreTables:         req.IgnoreTables,
-		DropTables:           req.DropTables,
+		UnselectedNamespaces:      unselected,
+		SelectedNamespaces:        resolvedTarget.Namespaces,
+		ReportUnmanagedNamespaces: true,
+		IgnoreTables:              req.IgnoreTables,
+		DropTables:                req.DropTables,
 		// Always stated, never left absent: absence tells the data plane the
 		// caller predates the grouping choice, and this caller has made one.
 		GroupedExecution: new(req.GroupedExecution),
@@ -2051,6 +2071,54 @@ const (
 func pullFailureMessage(database, environment string) string {
 	return fmt.Sprintf("pull schema failed for database %q in environment %q: SchemaBot hit an internal error while reading the live schema. "+
 		"Retry in a moment. %s", database, environment, retryFailureTail)
+}
+
+// missingPullNamespaceMessage is the 404 body of a pull of a namespace the
+// target does not have. It names the namespaces the target does have, in name
+// order and bounded, so the caller picks one instead of guessing again. A target
+// that could not list its namespaces gets the refusal without the list. The
+// requested namespace is caller input and the available ones come from the
+// target, so each is rendered through pullIdentifier before it joins a message
+// the CLI prints to a terminal (AV-8).
+func missingPullNamespaceMessage(database string, missing *engine.MissingNamespaceError) string {
+	requested := pullIdentifier(missing.Namespace)
+	available := slices.Sorted(slices.Values(missing.Available))
+	if len(available) == 0 {
+		return fmt.Sprintf("Namespace %s doesn't exist in %s.", requested, pullIdentifier(database))
+	}
+	listed := available
+	more := ""
+	if len(available) > engine.MissingNamespaceListed {
+		listed = available[:engine.MissingNamespaceListed]
+		more = fmt.Sprintf(", and %d more", len(available)-engine.MissingNamespaceListed)
+	}
+	names := make([]string, len(listed))
+	for i, name := range listed {
+		names[i] = pullIdentifier(name)
+	}
+	return fmt.Sprintf("Namespace %s doesn't exist in %s. Namespaces: %s%s.", requested, pullIdentifier(database), strings.Join(names, ", "), more)
+}
+
+// pullIdentifier renders a name in a pull message as a code span. A name that
+// is plain printable text keeps the backtick form. A name with a control or
+// other non-printable character, invalid UTF-8, or a backtick is rendered in Go
+// quoted form instead, such as "a\nb", so no raw control byte reaches the
+// terminal, the name cannot break out of the span, and it stays distinct from a
+// real name that merely lacks those characters.
+func pullIdentifier(name string) string {
+	if isPlainPullIdentifier(name) {
+		return "`" + name + "`"
+	}
+	return strconv.Quote(name)
+}
+
+// isPlainPullIdentifier reports whether name can sit in a backtick code span as
+// written.
+func isPlainPullIdentifier(name string) bool {
+	if !utf8.ValidString(name) {
+		return false
+	}
+	return !strings.ContainsFunc(name, func(r rune) bool { return r == '`' || !strconv.IsPrint(r) })
 }
 
 // callerAbandonedPull reports whether a failed pull ended because the caller

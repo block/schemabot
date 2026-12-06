@@ -44,7 +44,7 @@ func TestApplyRefusesATableAnotherApplyHolds(t *testing.T) {
 	r := classifyRefusal(err, "widgets")
 	require.NotNil(t, r)
 	assert.Equal(t, "table-locked-by-another-apply", r.reason)
-	assert.Contains(t, r.detail, "another SchemaBot apply (apply-other-instance) holds the lock on table public.widgets")
+	assert.Contains(t, r.detail, "another SchemaBot apply (apply-other-instance) is changing table public.widgets")
 	assert.Contains(t, r.detail, "wait for that apply to finish, or stop it where it runs, then apply again")
 	var created bool
 	require.NoError(t, admin.QueryRow(t.Context(), `SELECT to_regclass('public.widgets') IS NOT NULL`).Scan(&created))
@@ -82,7 +82,7 @@ func TestPartitionedIndexBuildRefusesATableAnotherApplyHolds(t *testing.T) {
 	r := classifyRefusal(err, "events")
 	require.NotNil(t, r)
 	assert.Equal(t, "table-locked-by-another-apply", r.reason)
-	assert.Contains(t, r.detail, "another SchemaBot apply (apply-other-instance) holds the lock on table public.events")
+	assert.Contains(t, r.detail, "another SchemaBot apply (apply-other-instance) is changing table public.events")
 	var built bool
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT to_regclass('public.events_kind_idx') IS NOT NULL`).Scan(&built))
 	assert.False(t, built, "a refused build creates no index")

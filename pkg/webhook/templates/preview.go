@@ -131,6 +131,23 @@ func PreviewCommentPlanExemptTables() string {
 	})
 }
 
+// PreviewCommentPlanUnmanagedNamespace renders a PostgreSQL plan with nothing to
+// run for a namespace whose schema directory was deleted after SchemaBot
+// managed it. The comment names the tables left unmanaged and the two ways
+// forward.
+func PreviewCommentPlanUnmanagedNamespace() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		ExemptTables: []ExemptTablesData{{
+			Namespace: "orders",
+			Tables:    []string{"line_items", "orders"},
+			Reason:    engine.ExemptReasonUnmanagedNamespace,
+		}},
+	})
+}
+
 // PreviewCommentPlanRollbackBlockers renders a PostgreSQL plan whose namespace
 // holds a table no schema file can describe, so the plan could not save the
 // namespace's current schema and an apply of it cannot be rolled back. The
@@ -220,9 +237,9 @@ func PreviewCommentPlanInvalidIndexRebuild() string {
 }
 
 // PreviewCommentPlanEnumLabels renders a PostgreSQL plan that adds two labels
-// to an enum type. The note beneath each step says a rollback keeps the label,
-// since PostgreSQL cannot remove one, so nobody applies it expecting a
-// rollback to undo it.
+// to an enum type. The note beneath the steps says, once, that a rollback
+// keeps the labels, since PostgreSQL cannot remove one, so nobody applies it
+// expecting a rollback to undo it.
 func PreviewCommentPlanEnumLabels() string {
 	meh := "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';"
 	happy := "ALTER TYPE app.mood ADD VALUE 'happy';"
@@ -234,8 +251,8 @@ func PreviewCommentPlanEnumLabels() string {
 			Keyspace:   "app",
 			Statements: []string{meh, happy},
 			Notes: map[string][]string{
-				meh:   {presentation.RollbackKeepsLabelNote("`'meh'`", "`mood`")},
-				happy: {presentation.RollbackKeepsLabelNote("`'happy'`", "`mood`")},
+				meh:   {presentation.RollbackKeepsLabelNote},
+				happy: {presentation.RollbackKeepsLabelNote},
 			},
 		}},
 	})
@@ -1885,6 +1902,19 @@ func PreviewCommentNothingToStop() string {
 		Environment: "staging",
 		CommandName: action.Stop,
 		ErrorDetail: "Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging`.",
+	})
+}
+
+// PreviewCommentStoppedAfterStart renders the reply to a start that reached
+// SchemaBot after a stop sent later than it: the stop wins, and the reply
+// names the new start that resumes the schema change.
+func PreviewCommentStoppedAfterStart() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Start,
+		ErrorDetail: "A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging` again.",
 	})
 }
 

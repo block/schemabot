@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
@@ -367,11 +368,20 @@ func (s *controlRequestStore) requestPending(ctx context.Context, req *storage.A
 			return nil, false, fmt.Errorf("record %s control request for apply %d: %w", req.Operation, req.ApplyID, err)
 		}
 	}
+	if req.Operation == storage.ControlOperationStart {
+		if err := s.checkStartAfterLatestStop(ctx, tx, req.ApplyID); err != nil {
+			return nil, false, err
+		}
+	}
 	if err := markResumed(ctx, tx, req); err != nil {
 		return nil, false, err
 	}
 	if existing != nil {
 		rearmed, err := rearmMetadata(existing, req.Metadata, commandID)
+		if err != nil {
+			return nil, false, err
+		}
+		rearmed, err = keepLaterStopSentAt(existing, rearmed)
 		if err != nil {
 			return nil, false, err
 		}
@@ -463,7 +473,14 @@ func (s *controlRequestStore) stopQueuedStart(ctx context.Context, stop *storage
 		return nil, "", err
 	}
 	if start == nil || start.Status != storage.ControlRequestPending {
-		return nil, storage.QueuedStartNone, nil
+		recorded, err := s.recordStopInEffectTx(ctx, tx, stop)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, "", fmt.Errorf("commit stop of already stopped apply %d: %w", stop.ApplyID, err)
+		}
+		return recorded, storage.QueuedStartNone, nil
 	}
 
 	claimed, err := lockOperationsAndFindClaimed(ctx, tx, stop.ApplyID)
@@ -526,11 +543,15 @@ func (s *controlRequestStore) recordStopTx(ctx context.Context, tx *rebindTx, st
 		status = storage.ControlRequestPending
 		completedAt = "NULL"
 	}
-	metadata := nullJSON(stop.Metadata)
 	existing, err := s.getByApplyOperationForUpdate(ctx, tx, stop.ApplyID, storage.ControlOperationStop)
 	if err != nil {
 		return nil, err
 	}
+	kept, err := keepLaterStopSentAt(existing, stop.Metadata)
+	if err != nil {
+		return nil, err
+	}
+	metadata := nullJSON(kept)
 	id := int64(0)
 	if existing != nil {
 		id = existing.ID
@@ -553,6 +574,100 @@ func (s *controlRequestStore) recordStopTx(ctx context.Context, tx *rebindTx, st
 		}
 	}
 	return s.getByIDForUpdate(ctx, tx, id)
+}
+
+// recordStopInEffectTx records a stop that found the apply already stopped
+// with no start queued. The stop changes nothing, but it is the latest stop
+// the operator sent, so its sent time goes on the apply's stop request, under
+// the apply row lock that a start's write also takes (checkStartAfterLatestStop):
+// a start sent before this stop is then refused however the two race. A stop
+// that carries no sent time refuses nothing and records nothing. With no stop
+// request, or only one that failed, the stop is recorded completed. A
+// stop request already in effect keeps its status and who sent it and takes
+// only the later sent time. A freeze's stop records nothing: its sweep stops
+// nothing here, and the freeze itself holds a start, except one an approved
+// override admits, which a sweep time recorded here would refuse.
+func (s *controlRequestStore) recordStopInEffectTx(ctx context.Context, tx *rebindTx, stop *storage.ApplyControlRequest) (*storage.ApplyControlRequest, error) {
+	if storage.IsFreezeStopCaller(stop.RequestedBy) {
+		slog.DebugContext(ctx, "a freeze's stop found the apply already stopped; the sweep's time is not recorded as a stop sent",
+			"apply_id", stop.ApplyID, "requested_by", stop.RequestedBy)
+		return nil, nil
+	}
+	sentAt, found, err := stop.StopSentAt()
+	if err != nil {
+		return nil, fmt.Errorf("read when the stop of apply %d was sent: %w", stop.ApplyID, err)
+	}
+	if !found {
+		slog.DebugContext(ctx, "a stop found the apply already stopped and carries no sent time; it refuses no start, so nothing is recorded",
+			"apply_id", stop.ApplyID, "requested_by", stop.RequestedBy)
+		return nil, nil
+	}
+	existing, err := s.getByApplyOperationForUpdate(ctx, tx, stop.ApplyID, storage.ControlOperationStop)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil || existing.Status == storage.ControlRequestFailed {
+		return s.recordStopTx(ctx, tx, stop, false)
+	}
+	updated, changed, err := storage.WithStopSentAt(existing.Metadata, sentAt)
+	if err != nil {
+		return nil, fmt.Errorf("record when the stop of apply %d was sent on the stop already in effect: %w", stop.ApplyID, err)
+	}
+	if !changed {
+		return existing, nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE apply_control_requests SET metadata = ?, updated_at = NOW() WHERE id = ?
+	`, nullJSON(updated), existing.ID); err != nil {
+		return nil, fmt.Errorf("record when the stop of apply %d was sent on the stop already in effect: %w", stop.ApplyID, err)
+	}
+	return s.getByIDForUpdate(ctx, tx, existing.ID)
+}
+
+// keepLaterStopSentAt returns the metadata a stop request is re-armed with,
+// carrying over the sent time the existing request records when it is later
+// than the arriving stop's, so a stop delivered late never moves the record
+// back and lets through a start sent between the two stops (CO-4).
+func keepLaterStopSentAt(existing *storage.ApplyControlRequest, metadata []byte) ([]byte, error) {
+	if existing == nil || existing.Operation != storage.ControlOperationStop {
+		return metadata, nil
+	}
+	recorded, found, err := existing.StopSentAt()
+	if err != nil {
+		return nil, fmt.Errorf("read when the stop of apply %d was sent before re-arming it: %w", existing.ApplyID, err)
+	}
+	if !found {
+		return metadata, nil
+	}
+	kept, _, err := storage.WithStopSentAt(metadata, recorded)
+	if err != nil {
+		return nil, fmt.Errorf("keep when the stop of apply %d was sent while re-arming it: %w", existing.ApplyID, err)
+	}
+	return kept, nil
+}
+
+// checkStartAfterLatestStop refuses with storage.ErrStartSentBeforeLatestStop
+// a start that the apply's latest stop was sent after, when ctx carries the
+// start's sent time (storage.WithStartSentAt). It runs under the apply row
+// lock the start's write holds, so a stop that recorded its sent time just
+// before is seen here.
+func (s *controlRequestStore) checkStartAfterLatestStop(ctx context.Context, tx *rebindTx, applyID int64) error {
+	sentAt, ok := storage.StartSentAtFrom(ctx)
+	if !ok {
+		return nil
+	}
+	stop, err := s.getByApplyOperationForUpdate(ctx, tx, applyID, storage.ControlOperationStop)
+	if err != nil {
+		return err
+	}
+	refused, err := stop.RefusesStartSentAt(sentAt)
+	if err != nil {
+		return fmt.Errorf("read when the latest stop of apply %d was sent before recording a start: %w", applyID, err)
+	}
+	if refused {
+		return fmt.Errorf("record start control request for apply %d sent at %s: %w", applyID, sentAt.UTC().Format(time.RFC3339Nano), storage.ErrStartSentBeforeLatestStop)
+	}
+	return nil
 }
 
 // UpdateMetadata rewrites a request's metadata under a row lock. See

@@ -551,10 +551,9 @@ func (m WatchModel) detachedView() string {
 	return b.String()
 }
 
-// writeLeftConstraints writes each constraint a cancelled schema change
-// added and could not remove, wrapped to the window. A failed apply can leave
-// one too, when a halt cancels a sibling's schema change on the same target. nameDeployment names
-// each constraint's deployment, for an apply that ran on more than one.
+// writeLeftConstraints writes each constraint a cancelled or failed schema
+// change added and could not remove, wrapped to the window. nameDeployment
+// names each constraint's deployment, for an apply that ran on more than one.
 func (m WatchModel) writeLeftConstraints(b *strings.Builder, nameDeployment bool) {
 	for _, notice := range templates.LeftConstraintsText(m.leftConstraints, nameDeployment) {
 		b.WriteString("\n")

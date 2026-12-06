@@ -743,6 +743,28 @@ func (s *memoryControlRequestStore) FailPending(_ context.Context, applyID int64
 	return nil
 }
 
+// UpdateMetadata rewrites the metadata of the apply's latest request for
+// operation, leaving its status and revision as they are, as the real store
+// does under the row lock.
+func (s *memoryControlRequestStore) UpdateMetadata(_ context.Context, applyID int64, operation storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, req := range slices.Backward(s.requests) {
+		if req.ApplyID != applyID || req.Operation != operation {
+			continue
+		}
+		metadata, err := update(cloneControlRequest(req))
+		if err != nil {
+			return true, err
+		}
+		if metadata != nil {
+			req.Metadata = append([]byte(nil), metadata...)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (s *memoryControlRequestStore) SettlePendingRevision(_ context.Context, target *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -7476,6 +7498,30 @@ func TestApplyHandler_RefusesNonPositiveLockID(t *testing.T) {
 			assert.Contains(t, w.Body.String(), "lock_id must be the positive lock ID a lock acquire reported")
 		})
 	}
+}
+
+// A rollback plan for an apply ID the server has no record of is answered 404
+// with the not_found code, so a client can tell a missing apply from the other
+// refusals, which keep their own codes.
+func TestRollbackPlanAnswersAnUnknownApplyAsNotFound(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
+	svc := newRollbackGuardrailService(apply, rollbackGuardrailPlan(10, true), []*storage.Task{
+		rollbackGuardrailTask(1, 10, now),
+	})
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/rollback/plan",
+		strings.NewReader(`{"apply_id":"apply_missing","environment":"staging"}`))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Equal(t, `no schema change found for apply "apply_missing" on this server; check the ID against the applies schemabot status lists`, resp.Error)
 }
 
 func TestRollbackPlanCanonicalizesEnvironment(t *testing.T) {

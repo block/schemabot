@@ -166,7 +166,28 @@ To retire a namespace, drop its tables first, through a reviewed schema change
 that keeps the files in place, and delete the directory once they are gone.
 The divergence is visible exactly once — in the pull request whose diff
 contains the deletion. After it merges, the default branch carries no record
-that the namespace existed, so no later plan surfaces those tables.
+that the namespace existed.
+
+On PostgreSQL, a plan that finds a namespace with no directory still says so,
+when SchemaBot managed the namespace before (an apply of this
+database and environment addressed it) and the namespace still holds tables. The
+plan stays a plan of the files it was given: it drops nothing for the missing
+namespace, because a directory that was renamed or moved looks the same as one
+that was retired. It lists the namespace's tables as no longer managed:
+
+```
+ℹ️ Tables in `orders` are no longer managed by SchemaBot (no schema directory): `line_items`, `orders`
+
+Restore `orders/` to keep managing them, or keep it with only a `schema.sql` holding `-- This namespace is empty. Add CREATE TABLE declarations here.` to plan their drop.
+```
+
+When the namespace's name contains the environment name, as a templated
+directory's does, the notice says "Restore the schema directory that declared
+`orders_staging`" in place of the directory name.
+
+The notice does not fail the plan or block an apply. A namespace listed in
+`ignore_namespaces`, or left out by a targets entry's `namespaces` list, is never
+listed, and neither is a schema no apply addressed.
 
 To keep a namespace declared while it holds no tables, leave one `.sql` file in
 its directory whose whole content is the empty-namespace declaration:
