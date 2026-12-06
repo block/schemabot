@@ -319,19 +319,33 @@ func TestExecuteStart_CommandSettlingDuringAReSendIsAnswered(t *testing.T) {
 	assert.Equal(t, failed.Revision, stored.Revision)
 }
 
-// A start that settles after a second command read it as pending is not
-// re-armed by that command's join: the join writes only to a pending start.
+// A start can settle, for example when a stop withdraws it, after a second
+// command read it as pending. That command's join never re-arms it: the
+// command is recorded on the settled start and answered as already handled,
+// and a redelivery of it finds the start settled instead of starting the
+// schema change the stop was meant to keep stopped.
 func TestExecuteStart_JoinNeverReArmsAStartThatSettled(t *testing.T) {
 	first := storage.NewControlCommandID(1, 1001)
 	second := storage.NewControlCommandID(1, 1002)
 	f := newStartCommandFixture(t)
 	_, err := f.send(t, first)
 	require.NoError(t, err)
+	settledRevision := f.stored(t).Revision
 	f.svc.storage.(*mockStorageWithApplyStores).controls = &settlingStartControlStore{memoryControlRequestStore: f.control}
 
-	_, err = f.send(t, second)
+	resp, err := f.send(t, second)
 	require.NoError(t, err)
+	assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status, "the join answers the start's outcome once it finds it settled")
 	stored := f.stored(t)
 	assert.Equal(t, storage.ControlRequestCompleted, stored.Status, "the settled start is not re-armed")
-	assert.Equal(t, first, f.storedCommand(t), "a settled start keeps the command that settled it")
+	assert.Equal(t, settledRevision, stored.Revision)
+	assert.Equal(t, second, f.storedCommand(t), "the joining command is recorded on the settled start")
+
+	f.svc.storage.(*mockStorageWithApplyStores).controls = f.control
+	resp, err = f.send(t, second)
+	require.NoError(t, err)
+	assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status, "a redelivery of the joining command is answered as handled")
+	stored = f.stored(t)
+	assert.Equal(t, storage.ControlRequestCompleted, stored.Status, "the redelivery queues nothing")
+	assert.Equal(t, settledRevision, stored.Revision)
 }
