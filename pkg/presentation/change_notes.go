@@ -99,7 +99,7 @@ func ChangeCallouts(steps []ChangeStep) []string {
 
 // SectionCallouts returns the lines shown beneath each change of one section
 // of a plan, as ChangeCallouts words them, except that a rule a note states for
-// the whole plan (sectionWideNote) shows only beneath the first change that
+// the whole section (sectionWideNote) shows only beneath the first change that
 // carries it, so a section of many such changes reads it once rather than once
 // per change. The first change keeps it, so a section cut short for length
 // still shows it. Every other note describes its own change, such as the scan
@@ -131,8 +131,9 @@ func SectionCallouts(changes [][]ChangeStep) [][]string {
 }
 
 // sectionWideNote reports whether note states a rule that holds for the whole
-// plan rather than a fact about the change it is on: what a rollback of the
-// apply keeps.
+// section rather than a fact about the change it is on: what a rollback of the
+// apply keeps. Each surface calls SectionCallouts once per namespace section,
+// so a plan with changes in two schemas states the rule once in each.
 func sectionWideNote(note string) bool {
 	return note == RollbackKeepsTypeNote || note == RollbackKeepsLabelNote
 }
