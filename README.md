@@ -92,7 +92,7 @@ To run the PR workflow for your team, deploy the server from [Releases](#release
 
 Each sample is a disposable local database that needs nothing but Docker. The Vitess one brings up a sharded cluster, so you can watch a change land shard by shard without a PlanetScale account.
 
-Follow progress, choose cutover timing, and pause, resume, cancel, or roll back where the engine supports it. Execution methods, throttling, and recovery differ by engine; the [capability matrix](./docs/engines.md) explains the choices.
+Follow progress, choose cutover timing, and pause, resume, cancel, or roll back where the engine supports it. Execution methods, throttling, and recovery differ by engine; the [capability matrix](./docs/engines.md) explains the choices. Spirit and pg-sprite also work on their own: you can [preview a PostgreSQL change with nothing but pg-sprite](./docs/engines.md#use-an-engine-on-its-own).
 
 ## Docs
 
