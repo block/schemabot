@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
 )
@@ -146,7 +146,7 @@ func (m *awsCreateWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.plan, m.checkout = msg.plan, msg.checkout
 		m.stage = awsWizardConfirming
 		return m, nil
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m, m.key(msg.String())
 	}
 	return m, nil
@@ -226,7 +226,10 @@ func (m *awsCreateWizard) end(outcome awsWizardOutcome, err error) tea.Cmd {
 // does not fit shows a window onto it that pgup and pgdown move, with the
 // keys kept in view below it, so every row of the plan can be read before
 // saying yes. Once the wizard ends, the whole screen stays behind.
-func (m *awsCreateWizard) View() string {
+func (m *awsCreateWizard) View() tea.View { return tea.NewView(m.render()) }
+
+// render draws the screen, scrolled to fit the terminal when it is taller.
+func (m *awsCreateWizard) render() string {
 	lines := m.lines()
 	available := m.available()
 	if m.stage == awsWizardEnded || available <= 0 || len(lines) <= available+1 {
@@ -252,20 +255,15 @@ func (m *awsCreateWizard) maxScroll() int {
 	return max(0, len(m.lines())-m.available())
 }
 
-// lines is the screen with the logo when it fits the terminal, and with the
-// one-line heading when it does not.
+// lines is the screen, one string to each row of the terminal.
 func (m *awsCreateWizard) lines() []string {
-	lines := strings.Split(strings.TrimSuffix(m.content(m.styles.Logo), "\n"), "\n")
-	if m.height > 0 && len(lines) > m.height-1 {
-		lines = strings.Split(strings.TrimSuffix(m.content(m.styles.Brand), "\n"), "\n")
-	}
-	return lines
+	return strings.Split(strings.TrimSuffix(m.content(), "\n"), "\n")
 }
 
-func (m *awsCreateWizard) content(heading func(task string) string) string {
+func (m *awsCreateWizard) content() string {
 	s := m.styles
 	var b strings.Builder
-	b.WriteString("\n" + termui.Indent(heading("create on AWS"), "  ") + "\n\n")
+	b.WriteString("\n  " + s.AnimatedBrand("create on AWS", m.frame) + "\n\n")
 	if m.identity.Account == "" {
 		b.WriteString(m.signInView())
 		return b.String()
@@ -419,7 +417,7 @@ func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePla
 			engine:        input.engine,
 			engineSource:  input.engineSource,
 		}
-		program := tea.NewProgram(model, tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout))
+		program := tea.NewProgram(model, tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout), tea.WithColorProfile(model.styles.Profile))
 		if _, err := program.Run(); err != nil {
 			return awsCreatePlan{}, nil, fmt.Errorf("draw the create wizard: %w", err)
 		}

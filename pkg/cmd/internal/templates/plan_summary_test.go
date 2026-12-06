@@ -22,7 +22,7 @@ func TestDDLSummaryParts_DeduplicatesTableChanges(t *testing.T) {
 		{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`)"},
 		{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `notes` text"},
 	}
-	require.Equal(t, []string{"2 tables to alter"}, ddlSummaryParts(changes))
+	require.Equal(t, []string{"2 tables to alter"}, ddlSummaryParts(changes, 0))
 }
 
 // A change without a table name cannot be judged a duplicate of anything, so
@@ -35,7 +35,7 @@ func TestDDLSummaryParts_CountsNamelessChangesWithoutMerging(t *testing.T) {
 		{ChangeType: "ALTER", TableName: "orders"},
 		{ChangeType: "ALTER", TableName: "orders"},
 	}
-	require.Equal(t, []string{"3 tables to alter"}, ddlSummaryParts(changes))
+	require.Equal(t, []string{"3 tables to alter"}, ddlSummaryParts(changes, 0))
 }
 
 func TestPlanSummarySurfacesShareCounts(t *testing.T) {
@@ -58,7 +58,7 @@ func TestPlanSummarySurfacesShareCounts(t *testing.T) {
 		}}},
 	}
 
-	assert.Equal(t, []string{"1 table to create", "2 tables to alter", "1 index to create"}, ddlSummaryParts(cliChanges))
+	assert.Equal(t, []string{"1 table to create", "2 tables to alter", "1 index to create"}, ddlSummaryParts(cliChanges, 0))
 	assert.Equal(t, "1 create, 2 alters, 1 index create", webhooktemplates.SummarizeChanges(commentData))
 }
 
@@ -81,7 +81,7 @@ func TestPlanSummarySurfacesShareIndexCounts(t *testing.T) {
 		}}},
 	}
 
-	assert.Equal(t, []string{"1 table to alter", "1 index to create", "1 index to drop"}, ddlSummaryParts(cliChanges))
+	assert.Equal(t, []string{"1 table to alter", "1 index to create", "1 index to drop"}, ddlSummaryParts(cliChanges, 0))
 	assert.Equal(t, "1 alter, 1 index create, 1 index drop", webhooktemplates.SummarizeChanges(commentData))
 }
 
@@ -101,7 +101,7 @@ func TestPlanSummarySurfacesCountIndexOnNewTableAsIndexWork(t *testing.T) {
 		}}},
 	}
 
-	assert.Equal(t, []string{"1 table to create", "1 index to create"}, ddlSummaryParts(cliChanges))
+	assert.Equal(t, []string{"1 table to create", "1 index to create"}, ddlSummaryParts(cliChanges, 0))
 	assert.Equal(t, "1 create, 1 index create", webhooktemplates.SummarizeChanges(commentData))
 }
 
@@ -213,7 +213,7 @@ func TestDDLSummaryParts_CountsEachObjectOfANewObjectSet(t *testing.T) {
 			"CREATE TABLE refunds (id bigint, status order_status)"},
 		{ChangeType: "CREATE", Namespace: "public", TableName: "notes", DDL: "CREATE TABLE notes (id bigint)"},
 	}
-	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes))
+	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes, 0))
 }
 
 // A PostgreSQL set of new objects, stored as one create under its first
@@ -231,7 +231,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NUL
 		Changes:      []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{set}}},
 	}
 
-	assert.Equal(t, []string{"2 tables to create", "1 type to create"}, ddlSummaryParts(cliChanges))
+	assert.Equal(t, []string{"2 tables to create", "1 type to create"}, ddlSummaryParts(cliChanges, 0))
 	assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), "**2** tables to create, **1** type to create")
 }
 
@@ -272,7 +272,7 @@ ALTER TABLE app.orders ADD COLUMN status app.order_status;`,
 				Changes:      []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{tc.set}}},
 			}
 
-			assert.Equal(t, tc.want, ddlSummaryParts(cliChanges))
+			assert.Equal(t, tc.want, ddlSummaryParts(cliChanges, 0))
 			assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), tc.wantPR)
 		})
 	}

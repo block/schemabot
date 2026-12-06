@@ -3,6 +3,9 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/alecthomas/kong"
@@ -10,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/client"
 )
 
 func TestWritePullSchemaResponseReturnsSchemaAsJSON(t *testing.T) {
@@ -318,4 +322,32 @@ func TestFilterPullSchemaTablesDropsEnumTypeDivergence(t *testing.T) {
 		{Namespace: "app", Table: "users", Difference: apitypes.DivergenceDiffers},
 	}, diverged.DivergedTables)
 	assert.Equal(t, int32(1), diverged.TableCount)
+}
+
+// A pull asked for JSON that the server refuses, such as one naming a
+// namespace the database lacks, prints nothing of its own. It returns the
+// server's error, which main writes to stdout as one JSON error with the
+// server's code, so a script reading stdout never meets the text failure.
+func TestPullCmdAskedForJSONLeavesItsFailureToTheJSONError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		require.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "database shop has no namespace nosuch", ErrorCode: "invalid_request"}))
+	}))
+	t.Cleanup(server.Close)
+
+	for _, cmd := range []PullCmd{
+		{Database: "shop", Environment: "staging", Namespaces: []string{"nosuch"}, Output: "pretty", JSON: true},
+		{Database: "shop", Environment: "staging", Namespaces: []string{"nosuch"}, Output: "json"},
+	} {
+		var err error
+		out := captureStdout(func() { err = cmd.Run(&Globals{Endpoint: server.URL}) })
+
+		assert.Empty(t, out, "the command prints nothing; main writes the JSON error")
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrSilent)
+		apiErr, ok := errors.AsType[*client.APIError](err)
+		require.True(t, ok, "the server's error reaches main: %v", err)
+		assert.Equal(t, "invalid_request", apiErr.ErrorCode)
+	}
 }

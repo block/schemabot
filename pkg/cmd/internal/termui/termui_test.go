@@ -7,8 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var ansi = regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -69,25 +70,32 @@ func TestSpinnerCycles(t *testing.T) {
 // asks the terminal for its background even when the output is plain.
 func TestPlainStylesHaveNoColor(t *testing.T) {
 	s := New(io.Discard, false)
-	for _, style := range []lipgloss.Style{s.Accent, s.Success, s.Warning, s.Danger, s.Muted} {
+	for _, style := range []lipgloss.Style{s.Accent, s.Success, s.Warning, s.Danger, s.Muted, s.Violet, s.Pink, s.Sky, s.Slate} {
 		assert.Equal(t, lipgloss.NoColor{}, style.GetForeground())
 	}
 }
 
-// The logo is five lines of drawing with the name and the task beside it.
-// Without color the drawing cannot be seen, so it is the one-line heading.
-func TestLogo(t *testing.T) {
-	plain := New(io.Discard, false)
-	assert.Equal(t, plain.Brand("create on AWS"), plain.Logo("create on AWS"))
+// Text written through a colorless stream's writer is plain byte for byte:
+// bold and resets are stripped along with color.
+func TestWriterWithoutColorStripsEveryEscape(t *testing.T) {
+	s := New(io.Discard, false)
+	var b strings.Builder
+	_, err := io.WriteString(s.Writer(&b), s.Success.Bold(true).Render("✓ connected")+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("#FF0000")).Render("red"))
+	require.NoError(t, err)
+	assert.Equal(t, "✓ connected red", b.String())
+}
 
-	logo := ansi.ReplaceAllString(New(io.Discard, true).Logo("create on AWS"), "")
-	lines := strings.Split(logo, "\n")
-	assert.Len(t, lines, 5)
-	assert.Contains(t, lines[0], "╭─")
-	assert.Contains(t, lines[0], "✓")
-	assert.True(t, strings.HasSuffix(lines[1], "SchemaBot"), lines[1])
-	assert.True(t, strings.HasSuffix(lines[2], "create on AWS"), lines[2])
-	assert.Contains(t, lines[4], "╰─")
+// The animated heading reads the same as Brand, and its colors move with
+// the frame and come round again after a full cycle. Without color it is
+// the plain heading.
+func TestAnimatedBrand(t *testing.T) {
+	plain := New(io.Discard, false)
+	assert.Equal(t, plain.Brand("connect"), plain.AnimatedBrand("connect", 7))
+
+	s := New(io.Discard, true)
+	assert.Equal(t, "SchemaBot  /  connect", ansi.ReplaceAllString(s.AnimatedBrand("connect", 0), ""))
+	assert.NotEqual(t, s.AnimatedBrand("connect", 0), s.AnimatedBrand("connect", brandCycleTicks/4), "the colors move")
+	assert.Equal(t, s.AnimatedBrand("connect", 3), s.AnimatedBrand("connect", 3+brandCycleTicks), "the cycle comes round")
 }
 
 // The running marker turns its color through the palette and keeps its

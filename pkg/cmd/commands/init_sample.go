@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/localdemo"
 	"github.com/block/schemabot/pkg/ui"
-	tea "github.com/charmbracelet/bubbletea"
 )
 
 // A sample is provisioned only after an explicit choice. The ordinary init
@@ -130,12 +130,15 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 		}
 	}
 	if !cmd.JSON {
-		heading := termui.ForOutput(os.Stdout).Success.Bold(true).Render("✓ Sample database connected")
+		styles := termui.ForOutput(os.Stdout)
+		heading := styles.Success.Bold(true).Render("✓ Sample database connected")
 		detail := "Docker container: " + sample.Name
 		if cmd.Type == "vitess" {
 			detail = fmt.Sprintf("Docker container: %s\n  Keyspace %s is split across %d shards", sample.Name, sample.Namespace, localdemo.SampleShards)
 		}
-		fmt.Printf("\n  %s\n  %s\n\n", heading, detail)
+		if _, err := fmt.Fprintf(styles.Writer(os.Stdout), "\n  %s\n  %s\n\n", heading, detail); err != nil {
+			return fmt.Errorf("print sample database summary: %w", err)
+		}
 	}
 	return nil
 }
@@ -146,7 +149,7 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 // has been acted on yet.
 func chooseInitStart(ctx context.Context, options ...tea.ProgramOption) (*initStartChoice, error) {
 	m := &initStartChoice{styles: termui.ForOutput(os.Stdout)}
-	_, err := tea.NewProgram(m, append(options, tea.WithContext(ctx))...).Run()
+	_, err := tea.NewProgram(m, append(options, tea.WithContext(ctx), tea.WithColorProfile(m.styles.Profile))...).Run()
 	// The program reports how it ended in its own terms, so the context's own
 	// error is the one that says whether the operator's signal ended it.
 	if endedByInterrupt(ctx, ctx.Err()) {
@@ -167,6 +170,8 @@ type initStartChoice struct {
 	sample         bool
 	choosingEngine bool
 	confirmed      bool
+	// frame moves the heading's gradient.
+	frame int
 }
 
 // sampleEngines are the engines the second screen offers, in the order it
@@ -183,7 +188,7 @@ func (m *initStartChoice) engine() string {
 	}
 	return sampleEngines[m.choice].name
 }
-func (m *initStartChoice) Init() tea.Cmd { return nil }
+func (m *initStartChoice) Init() tea.Cmd { return brandTick(m.styles) }
 
 // choices is how many options the current screen offers, so the keys wrap
 // around the list in front of the operator rather than a fixed count.
@@ -194,7 +199,14 @@ func (m *initStartChoice) choices() int {
 	return 2
 }
 func (m *initStartChoice) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if key, ok := msg.(tea.KeyMsg); ok {
+	if _, ok := msg.(initBrandTickMsg); ok {
+		if m.confirmed {
+			return m, nil
+		}
+		m.frame++
+		return m, brandTick(m.styles)
+	}
+	if key, ok := msg.(tea.KeyPressMsg); ok {
 		switch key.String() {
 		case "up", "k":
 			m.choice = (m.choice + m.choices() - 1) % m.choices()
@@ -221,14 +233,17 @@ func (m *initStartChoice) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
-func (m *initStartChoice) View() string {
+
+// View is the screen as Bubble Tea draws it.
+func (m *initStartChoice) View() tea.View {
+	return tea.NewView(m.render())
+}
+
+func (m *initStartChoice) render() string {
 	if m.confirmed {
 		return ""
 	}
 	s := m.styles
-	if s.Renderer == nil {
-		s = termui.New(io.Discard, false)
-	}
 	blue, muted := s.Accent.Bold(true), s.Muted
 	var b strings.Builder
 	title := "What would you like to try?"
@@ -240,7 +255,7 @@ func (m *initStartChoice) View() string {
 			choices = append(choices, struct{ label, hint string }{e.label, e.hint})
 		}
 	}
-	b.WriteString("\n" + termui.Indent(s.Logo("get started"), "  ") + "\n\n  " + s.Bold.Render(title) + "\n\n")
+	b.WriteString("\n  " + s.AnimatedBrand("get started", m.frame) + "\n\n  " + s.Bold.Render(title) + "\n\n")
 	for i, choice := range choices {
 		label := "  " + choice.label
 		if i == m.choice {

@@ -175,10 +175,10 @@ func WriteProgress(data ProgressData) {
 		fmt.Printf("\n%s", callout)
 	} else if (data.State == state.Apply.Failed || data.Sharded) && data.ErrorMessage != "" {
 		fmt.Printf("\n  %s%s%s\n", ANSIRed, data.ErrorMessage, ANSIReset)
-	} else if state.IsState(data.State, state.Apply.FailedRetryable) && data.ErrorMessage != "" {
+	} else if reason := progressRetryReason(data); reason != "" {
 		// The attempt that just failed says why, and SchemaBot retries it on
 		// its own, so the reason reads as a warning rather than a failure.
-		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow, data.ErrorMessage, ANSIReset)
+		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow, reason, ANSIReset)
 	}
 	writeStoppedByFreeze(data)
 	writeLeftConstraints(data, false)
@@ -528,6 +528,13 @@ func isInstantAlter(t TableProgress) bool {
 func writeTableLine(b *strings.Builder, t TableProgress, format string, args ...any) {
 	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", ui.TerminalSafeLine(t.TableName))
 	fmt.Fprintf(b, format, args...)
+	if !t.ConstraintsRemoved {
+		// Whatever state the table is in, the targets that had its constraints
+		// removed are named, as on the PR comment.
+		if clause := presentation.ConstraintsRemovedClause(t.ConstraintsRemovedTargets, len(t.Shards)); clause != "" {
+			b.WriteString(" · " + clause)
+		}
+	}
 	b.WriteString("\n")
 }
 
@@ -606,6 +613,22 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Apply.Completed:
 		bar := ui.ProgressBarComplete()
 		label := "✓ Complete"
+		if t.ConstraintsRemoved {
+			// The statement ran, but what it added is gone, so the row drops
+			// the full bar that would read as a change still on the table.
+			writeTableLine(&b, t, "↩ %s", presentation.ConstraintsRemovedLabel)
+			if t.DDL != "" {
+				b.WriteString(formatTableDDL(t))
+			}
+			b.WriteString("\n")
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
+		if t.ConstraintsRemovedTargets > 0 {
+			// Some targets kept what the step added and others had it
+			// removed, so the line is complete only on those that kept it.
+			label += " on " + presentation.CoveragePhrase(presentation.TargetNoun, len(t.Shards)-t.ConstraintsRemovedTargets, len(t.Shards))
+		}
 		if isInstantAlter(t) {
 			label = "⚡ Applied instantly"
 		}
@@ -1799,4 +1822,22 @@ func maxLen(a, b int) int {
 		return b
 	}
 	return a
+}
+
+// progressRetryReason is why a retrying apply failed its last attempt, as
+// presentation.RetryReason shows it so every watcher reads the same, or ""
+// when the apply is not waiting to retry or the server gave no reason.
+func progressRetryReason(data ProgressData) string {
+	if !state.IsState(data.State, state.Apply.FailedRetryable) {
+		return ""
+	}
+	names := make([]string, len(data.Tables))
+	retrying := 0
+	for i, table := range data.Tables {
+		names[i] = table.TableName
+		if state.IsState(table.Status, state.Task.FailedRetryable) {
+			retrying++
+		}
+	}
+	return presentation.RetryReason(data.ErrorMessage, names, retrying)
 }

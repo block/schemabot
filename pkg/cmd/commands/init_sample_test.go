@@ -4,35 +4,35 @@ import (
 	"io"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/localsetup"
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/require"
 )
 
 func TestSampleChoiceAndCancellation(t *testing.T) {
 	m := &initStartChoice{}
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(keyDown)
+	m.Update(keyEnter)
 	require.False(t, m.confirmed)
 	require.True(t, m.choosingEngine)
 	require.Equal(t, "mysql", m.engine())
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(keyDown)
 	require.Equal(t, "postgres", m.engine())
-	m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	m.Update(keyShiftTab)
 	require.False(t, m.choosingEngine)
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(keyEnter)
+	m.Update(keyDown)
+	m.Update(keyEnter)
 	require.True(t, m.confirmed)
 	require.True(t, m.sample)
 	require.Equal(t, "postgres", m.engine())
 
 	cancelled := &initStartChoice{}
-	cancelled.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	cancelled.Update(keyEsc)
 	require.False(t, cancelled.confirmed)
 	connect := &initStartChoice{}
-	connect.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	connect.Update(keyEnter)
 	require.True(t, connect.confirmed)
 	require.False(t, connect.sample)
 }
@@ -84,24 +84,24 @@ func TestSampleRejectsExistingConnections(t *testing.T) {
 // engine is reachable from the first with one press in either direction.
 func TestSampleEngineChoiceWrapsAroundEveryEngine(t *testing.T) {
 	m := &initStartChoice{}
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(keyDown)
+	m.Update(keyEnter)
 	require.True(t, m.choosingEngine)
 	require.Len(t, sampleEngines, m.choices())
 
 	seen := []string{m.engine()}
 	for range sampleEngines[1:] {
-		m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m.Update(keyDown)
 		seen = append(seen, m.engine())
 	}
 	require.Equal(t, []string{"mysql", "postgres", "vitess"}, seen)
 
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(keyDown)
 	require.Equal(t, "mysql", m.engine(), "down from the last engine returns to the first")
-	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(keyUp)
 	require.Equal(t, "vitess", m.engine(), "up from the first engine reaches the last")
 
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(keyEnter)
 	require.True(t, m.confirmed)
 	require.True(t, m.sample)
 	require.Equal(t, "vitess", m.engine())

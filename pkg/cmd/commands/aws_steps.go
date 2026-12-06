@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
@@ -159,7 +159,7 @@ func (m *awsStepList) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case awsStepsFinishedMsg:
 		m.finished = true
 		return m, tea.Quit
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" && !m.stopping {
 			m.stopping = true
 			m.cancel()
@@ -172,7 +172,10 @@ func (m *awsStepList) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // longest title.
 const awsStepTitleWidth = 34
 
-func (m *awsStepList) View() string {
+func (m *awsStepList) View() tea.View { return tea.NewView(m.render()) }
+
+// render draws the steps, with the resource bar under the running one.
+func (m *awsStepList) render() string {
 	s := m.styles
 	var b strings.Builder
 	b.WriteString("\n")
@@ -293,7 +296,7 @@ func runAWSSteps(ctx context.Context, out *os.File, logPath string, steps []awsS
 	defer cancel()
 	model := newAWSStepList(termui.ForOutput(out), steps, logPath, cancel)
 	model.started = make(chan struct{})
-	program := tea.NewProgram(model, tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithoutSignalHandler())
+	program := tea.NewProgram(model, tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithoutSignalHandler(), tea.WithColorProfile(model.styles.Profile))
 	return runAWSStepProgram(runCtx, cancel, steps, model.started, program)
 }
 

@@ -2030,6 +2030,22 @@ func TestApplyStatusFromProgress(t *testing.T) {
 	assert.Equal(t, state.Task.WaitingForCutover, data.Tables[1].Status)
 }
 
+// A table whose constraints SchemaBot removed keeps that mark when the
+// progress response becomes the PR comment's data.
+func TestApplyStatusFromProgress_CarriesConstraintsRemoved(t *testing.T) {
+	data := ApplyStatusFromProgress(&apitypes.ProgressResponse{
+		State: state.Apply.Failed,
+		Tables: []*apitypes.TableProgressResponse{
+			{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true},
+			{TableName: "sessions", Status: state.Task.Completed},
+		},
+	}, "")
+
+	require.Len(t, data.Tables, 2)
+	assert.True(t, data.Tables[0].ConstraintsRemoved)
+	assert.False(t, data.Tables[1].ConstraintsRemoved)
+}
+
 func TestPreviewCommentApplyProgress(t *testing.T) {
 	result := PreviewCommentApplyProgress()
 

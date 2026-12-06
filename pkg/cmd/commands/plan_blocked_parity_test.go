@@ -138,13 +138,14 @@ func refusedFilePlan(withOther bool) *apitypes.PlanResponse {
 
 // A schema file the engine could not plan as written is listed under Cannot
 // apply with the other refusals, and the rest of the plan still shows. It runs
-// no statement, so the plan shows none for it and counts none, and a plan made
-// only of such files is not "no changes".
+// no statement, so the plan shows none for it, but its summary counts it as a
+// refused change, as Cannot apply does. A plan made only of such files is not
+// "no changes", and it has no summary.
 func TestCLIPlanListsARefusedSchemaFileUnderCannotApply(t *testing.T) {
 	mixed := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(true), false) }))
 	assert.Contains(t, mixed, "ALTER TABLE public.posts\n           ADD COLUMN title text", mixed)
 	assert.Contains(t, mixed, "⛔ Cannot apply: 1 change the engine refuses to execute\n  - accounts: "+refusedFileReason+"\n", mixed)
-	assert.Contains(t, mixed, "📋 Plan: 1 table to alter\n", mixed)
+	assert.Contains(t, mixed, "📋 Plan: 1 table to alter, 1 change refused\n", mixed)
 	assert.NotContains(t, mixed, "DDL statement", "the refused file is not counted as a statement")
 
 	only := stripAnsi(captureStdout(func() { writePlanBody(refusedFilePlan(false), false) }))
@@ -152,6 +153,32 @@ func TestCLIPlanListsARefusedSchemaFileUnderCannotApply(t *testing.T) {
 	assert.NotContains(t, only, "No schema changes detected", "a refused file is not a plan with nothing to do")
 	assert.NotContains(t, only, "📋 Plan:", "there is no statement to count")
 	require.Error(t, planRefusalExit(map[string]*apitypes.PlanResponse{"staging": refusedFilePlan(false)}), "the plan exits as refused")
+}
+
+// A plan alters posts, refuses a statement on orders, and refuses
+// accounts.sql as written, which carries no statement. Cannot apply counts
+// both refusals, and the summary on each surface counts the same two, so the
+// summary never reads as if the refused file were not there.
+func TestPlanSummaryCountsARefusedFileAsCannotApplyDoes(t *testing.T) {
+	tables := []*apitypes.TableChangeResponse{
+		{TableName: "posts", DDL: "ALTER TABLE public.posts ADD COLUMN title text", ChangeType: "alter"},
+		{TableName: "orders", DDL: "ALTER TABLE public.orders ADD COLUMN ext_id uuid DEFAULT gen_random_uuid()", ChangeType: "alter", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "the default is volatile"},
+		{TableName: "accounts", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: refusedFileReason},
+	}
+	plan := planWithTablesAndEngine("postgres", tables...)
+	plan.DatabaseType = "postgres"
+
+	cli := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Database: "testapp", Environment: "staging", DatabaseType: "postgres",
+		Changes:        []webhooktemplates.KeyspaceChangeData{refusedKeyspace("public", tables[0], tables[1])},
+		BlockedChanges: webhooktemplates.BlockedChangesData(plan),
+	})
+
+	assert.Contains(t, cli, "📋 Plan: 1 table to alter, 2 changes refused\n", cli)
+	assert.Contains(t, cli, "⛔ Cannot apply: 2 changes the engine refuses to execute\n", cli)
+	assert.Contains(t, comment, "📋 **Plan**: **1** table to alter, **2** changes refused\n", comment)
+	assert.Contains(t, comment, "⛔ **Cannot apply**: 2 changes the engine refuses to execute\n", comment)
 }
 
 // Two rollout groups run the same ALTER on `orders`, and only the second
@@ -169,4 +196,26 @@ func TestRolloutSummaryCountsAStatementOneGroupRefusesAsRefused(t *testing.T) {
 		out := stripAnsi(captureStdout(func() { templates.WritePlanSummary(combined.changes) }))
 		assert.Equal(t, "📋 Plan: 1 change refused\n\n", out)
 	}
+}
+
+// Two rollout groups both refuse the schema file public/accounts.sql, and
+// the second also refuses archive/ledgers.sql, so its Cannot apply names the
+// first table public.accounts. The rollout summary still counts the file
+// once, two refused files in all, since a table is keyed by its own name.
+func TestRolloutSummaryCountsARefusedFileOnceAcrossGroups(t *testing.T) {
+	refusedFile := func(name string) *apitypes.TableChangeResponse {
+		return &apitypes.TableChangeResponse{TableName: name, ExecutionMode: engine.ExecutionModeBlocked, ModeReason: refusedFileReason}
+	}
+	onlyAccounts := &apitypes.PlanResponse{Engine: "postgres", Changes: []*apitypes.SchemaChangeResponse{
+		{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{refusedFile("accounts")}},
+	}}
+	accountsAndLedgers := &apitypes.PlanResponse{Engine: "postgres", Changes: []*apitypes.SchemaChangeResponse{
+		{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{refusedFile("accounts")}},
+		{Namespace: "archive", TableChanges: []*apitypes.TableChangeResponse{refusedFile("ledgers")}},
+	}}
+	require.Equal(t, "public.accounts", accountsAndLedgers.BlockedChanges()[0].Table, "the second group qualifies the table it shows")
+
+	combined := combinePlanWork([]planWork{collectPlanWork(onlyAccounts), collectPlanWork(accountsAndLedgers)})
+
+	assert.Equal(t, 2, combined.withoutStatement)
 }

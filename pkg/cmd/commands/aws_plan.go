@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
 	"github.com/block/schemabot/pkg/cmd/cliname"
@@ -19,18 +19,16 @@ import (
 // awsStyles are the colors the aws commands draw with. On a stream that is
 // not a color terminal every style renders plain text.
 type awsStyles struct {
-	renderer *lipgloss.Renderer
-	colors   bool
-	bold     lipgloss.Style
-	faint    lipgloss.Style
-	blue     lipgloss.Style
-	green    lipgloss.Style
-	amber    lipgloss.Style
-	red      lipgloss.Style
-	border   lipgloss.Style
-	sky      lipgloss.Style
-	violet   lipgloss.Style
-	pink     lipgloss.Style
+	bold   lipgloss.Style
+	faint  lipgloss.Style
+	blue   lipgloss.Style
+	green  lipgloss.Style
+	amber  lipgloss.Style
+	red    lipgloss.Style
+	border lipgloss.Style
+	sky    lipgloss.Style
+	violet lipgloss.Style
+	pink   lipgloss.Style
 }
 
 func newAWSStyles(out io.Writer) awsStyles {
@@ -38,23 +36,37 @@ func newAWSStyles(out io.Writer) awsStyles {
 }
 
 // awsStylesFrom draws with the CLI's shared palette, so the aws screens look
-// like the rest of the CLI. Without color every style is plain, and none of
-// them asks the terminal for its background.
+// like the rest of the CLI. The aws commands print straight to the terminal
+// rather than through a screen's program, so each color is reduced to the
+// terminal's profile here. Without color every style is plain.
 func awsStylesFrom(t termui.Styles) awsStyles {
-	return awsStyles{
-		renderer: t.Renderer,
-		colors:   t.Color,
-		bold:     t.Bold,
-		faint:    t.Muted,
-		blue:     t.Accent,
-		green:    t.Success,
-		amber:    t.Warning,
-		red:      t.Danger,
-		border:   t.Slate,
-		sky:      t.Sky,
-		violet:   t.Violet,
-		pink:     t.Pink,
+	fit := func(st lipgloss.Style) lipgloss.Style {
+		if !t.Color {
+			return lipgloss.NewStyle()
+		}
+		if _, unset := st.GetForeground().(lipgloss.NoColor); unset {
+			return st
+		}
+		return st.Foreground(t.Profile.Convert(st.GetForeground()))
 	}
+	return awsStyles{
+		bold:   fit(t.Bold),
+		faint:  fit(t.Muted),
+		blue:   fit(t.Accent),
+		green:  fit(t.Success),
+		amber:  fit(t.Warning),
+		red:    fit(t.Danger),
+		border: fit(t.Slate),
+		sky:    fit(t.Sky),
+		violet: fit(t.Violet),
+		pink:   fit(t.Pink),
+	}
+}
+
+// strong is st in bold. Without color it stays plain, as every aws style
+// does, so text printed to a file or a pipe carries no escapes.
+func (s awsStyles) strong(st lipgloss.Style) lipgloss.Style {
+	return st.Inherit(s.bold)
 }
 
 // awsCreatePlan is everything create shows before it asks to go ahead.
@@ -125,14 +137,14 @@ func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
 	var body []string
 	body = append(body, "")
 	for _, r := range rows {
-		left := fmt.Sprintf("%s %s %s", r.sign, s.sky.Bold(true).Render(padRight(r.name, 20)), s.faint.Render(r.detail))
+		left := fmt.Sprintf("%s %s %s", r.sign, s.strong(s.sky).Render(padRight(r.name, 20)), s.faint.Render(r.detail))
 		body = append(body, joinEnds(left, s.amber.Render(r.cost), awsPlanWidth-4))
 	}
 	body = append(body, "")
 	total := awsdeploy.TotalHourly(costs)
 	body = append(body, fmt.Sprintf("%s %s %s %s", s.faint.Render(padRight("Cost", 7)),
-		s.amber.Bold(true).Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
-		s.amber.Bold(true).Render(fmt.Sprintf("≈ $%.0f a month", total*awsdeploy.HoursPerMonth))))
+		s.strong(s.amber).Render(fmt.Sprintf("≈ $%.2f an hour", total)), s.faint.Render("·"),
+		s.strong(s.amber).Render(fmt.Sprintf("≈ $%.0f a month", total*awsdeploy.HoursPerMonth))))
 	body = append(body, s.faint.Render(padRight("", 7)+" on-demand prices, billed to this account"))
 	body = append(body, s.faint.Render(padRight("Image", 7))+" "+p.Image)
 	body = append(body, s.faint.Render(padRight("Undo", 7))+" "+s.pink.Render(p.Undo))
@@ -153,7 +165,7 @@ func monthly(dollars float64) string {
 func drawBox(s awsStyles, title string, lines []string, width int) string {
 	var b strings.Builder
 	top := "╭─ " + title + " " + strings.Repeat("─", max(0, width-lipgloss.Width(title)-3)) + "╮"
-	b.WriteString("  " + s.border.Render("╭─ ") + s.blue.Bold(true).Render(title) + s.border.Render(strings.TrimPrefix(top, "╭─ "+title)) + "\n")
+	b.WriteString("  " + s.border.Render("╭─ ") + s.strong(s.blue).Render(title) + s.border.Render(strings.TrimPrefix(top, "╭─ "+title)) + "\n")
 	for _, line := range lines {
 		pad := max(0, width-2-lipgloss.Width(line))
 		b.WriteString("  " + s.border.Render("│") + "  " + line + strings.Repeat(" ", pad) + s.border.Render("│") + "\n")

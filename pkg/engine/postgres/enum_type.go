@@ -18,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
-	"github.com/block/schemabot/pkg/ui"
 )
 
 // planEnumType plans one enum types file against the type of the same name
@@ -166,7 +165,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			DDL:           statement.SQL,
 			ExecutionMode: mode,
 			ModeReason:    engine.SanitizeBlockedCause(reason),
-			Notes:         []string{enumStepRollbackNote(report.Type, want, parsed)},
+			Notes:         []string{enumStepRollbackNote(want)},
 		})
 	}
 	return changes, nil
@@ -176,15 +175,13 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 // rollback of the apply keeps it. PostgreSQL cannot drop an enum label, and a
 // rollback restores only the namespace's tables, so neither a created type
 // nor an added label is undone. The plan says so before anyone applies.
-// The type and the label come from the schema files, so each renders in a
-// code span sized past any backtick run in it, the label as the string
-// constant SQL would quote it: the PR comment then shows both as written,
-// and a label that reads as a mention or a link stays literal.
-func enumStepRollbackNote(typeName string, operation ddl.StatementType, parsed pgstatement.Statement) string {
+// The step's statement names the type and the label, so the note does not,
+// and a plan that creates many types says it once.
+func enumStepRollbackNote(operation ddl.StatementType) string {
 	if operation == ddl.StatementCreateType {
-		return presentation.RollbackKeepsTypeNote(codeName(typeName))
+		return presentation.RollbackKeepsTypeNote
 	}
-	return presentation.RollbackKeepsLabelNote(ui.CodeSpan(enumLabelLiteral(parsed.AddedEnumValue())), codeName(typeName))
+	return presentation.RollbackKeepsLabelNote
 }
 
 // AddedEnumLabelLiteral returns the label an ALTER TYPE ... ADD VALUE

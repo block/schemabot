@@ -19,6 +19,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/localdemo"
 	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/localsetup"
@@ -181,7 +182,10 @@ func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
 	if cliname.FromArgs(os.Args[1:]) == "" {
 		invocation = initCommandName(invocation, os.Args[0])
 	}
-	fmt.Print(initCompletion(&display, cmd.Environment, selected, invocation))
+	styles := termui.ForOutput(os.Stdout)
+	if _, err := fmt.Fprint(styles.Writer(os.Stdout), initCompletion(styles, &display, cmd.Environment, selected, invocation)); err != nil {
+		return fmt.Errorf("print init completion: %w", err)
+	}
 	if !cmd.interactive {
 		slog.Debug("init is not interactive; printing the GitHub step instead of offering it")
 		fmt.Printf("  To have SchemaBot plan pull requests, connect GitHub:\n\n    %s\n\n", createAppCommand(invocation, cmd.SchemaDir))

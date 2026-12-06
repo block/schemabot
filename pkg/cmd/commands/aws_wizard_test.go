@@ -1,13 +1,14 @@
 package commands
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -57,18 +58,18 @@ func (m *awsCreateWizard) run(msg tea.Msg) {
 	}
 }
 
-func awsKey(name string) tea.KeyMsg {
+func awsKey(name string) tea.KeyPressMsg {
 	switch name {
 	case "enter":
-		return tea.KeyMsg{Type: tea.KeyEnter}
+		return keyEnter
 	case "esc":
-		return tea.KeyMsg{Type: tea.KeyEsc}
+		return keyEsc
 	case "down":
-		return tea.KeyMsg{Type: tea.KeyDown}
+		return keyDown
 	case "shift+tab":
-		return tea.KeyMsg{Type: tea.KeyShiftTab}
+		return keyShiftTab
 	}
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(name)}
+	return tea.KeyPressMsg{Code: []rune(name)[0], Text: name}
 }
 
 // The wizard names the account, the role, the AWS profile and the region
@@ -78,10 +79,10 @@ func awsKey(name string) tea.KeyMsg {
 func TestAWSWizardWalksFromSignInToThePlan(t *testing.T) {
 	var prepared string
 	m := newTestAWSWizard(false, &prepared)
-	assert.Contains(t, m.View(), "› Checking your AWS sign-in")
+	assert.Contains(t, stripANSI(m.render()), "› Checking your AWS sign-in")
 
 	m.run(awsWizardSignedInMsg{identity: wizardIdentity})
-	view := trimLineEnds(m.View())
+	view := trimLineEnds(stripANSI(m.render()))
 	assert.Contains(t, view, "SchemaBot  /  create on AWS")
 	assert.Contains(t, view, "✓ Account   1234-5678-9012  acme-dev\n")
 	assert.Contains(t, view, "assumed-role/Admin/alex · AWS profile default\n")
@@ -91,10 +92,10 @@ func TestAWSWizardWalksFromSignInToThePlan(t *testing.T) {
 	assert.Contains(t, view, "↑/↓ choose · enter continue · esc cancel")
 
 	m.run(awsKey("down"))
-	assert.Contains(t, trimLineEnds(m.View()), "› MySQL\n")
+	assert.Contains(t, trimLineEnds(stripANSI(m.render())), "› MySQL\n")
 	m.run(awsKey("enter"))
 	assert.Equal(t, "mysql", prepared)
-	view = trimLineEnds(m.View())
+	view = trimLineEnds(stripANSI(m.render()))
 	assert.Contains(t, view, "✓ Database  MySQL\n")
 	assert.Contains(t, view, "╭─ Creates")
 	assert.Contains(t, view, "MySQL database")
@@ -105,7 +106,7 @@ func TestAWSWizardWalksFromSignInToThePlan(t *testing.T) {
 	m.run(awsKey("enter"))
 	assert.Equal(t, awsWizardConfirmed, m.outcome)
 	assert.Equal(t, "mysql", m.plan.Setup.Engine)
-	view = trimLineEnds(m.View())
+	view = trimLineEnds(stripANSI(m.render()))
 	assert.Contains(t, view, "╭─ Creates", "the plan said yes to stays on the screen")
 	assert.NotContains(t, view, "esc cancel")
 }
@@ -120,13 +121,13 @@ func TestAWSWizardDatabaseChoice(t *testing.T) {
 	assert.Equal(t, "postgres", prepared)
 	m.run(awsKey("shift+tab"))
 	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
-	assert.NotContains(t, m.View(), "✓ Database")
+	assert.NotContains(t, stripANSI(m.render()), "✓ Database")
 
 	fixed := newTestAWSWizard(false, &prepared)
 	fixed.engine, fixed.engineSource = "mysql", "from --type"
 	fixed.run(awsWizardSignedInMsg{identity: wizardIdentity})
 	assert.Equal(t, awsWizardConfirming, fixed.stage, "no question when --type says")
-	view := trimLineEnds(fixed.View())
+	view := trimLineEnds(stripANSI(fixed.render()))
 	assert.Contains(t, view, "✓ Database  MySQL  from --type\n")
 	assert.Contains(t, view, "enter create · esc cancel")
 	fixed.run(awsKey("shift+tab"))
@@ -139,7 +140,7 @@ func TestAWSWizardOffersToSignIn(t *testing.T) {
 	var prepared string
 	m := newTestAWSWizard(false, &prepared)
 	m.run(awsWizardSignedInMsg{err: &awsSignInNeeded{err: errors.New("no credentials")}})
-	view := trimLineEnds(m.View())
+	view := trimLineEnds(stripANSI(m.render()))
 	assert.Contains(t, view, "! You are not signed in to AWS  no credentials, or the session ended")
 	assert.Contains(t, view, "Profile default. Signing in runs aws sso login, then setup continues.")
 	assert.Contains(t, view, "enter sign in · esc cancel")
@@ -155,7 +156,7 @@ func TestAWSWizardEnds(t *testing.T) {
 	failed.run(awsWizardSignedInMsg{err: errors.New("no region")})
 	assert.Equal(t, awsWizardFailed, failed.outcome)
 	require.EqualError(t, failed.err, "no region")
-	assert.Contains(t, failed.View(), "✗ Checking your AWS sign-in")
+	assert.Contains(t, stripANSI(failed.render()), "✗ Checking your AWS sign-in")
 
 	cancelled := newTestAWSWizard(false, &prepared)
 	cancelled.run(awsWizardSignedInMsg{identity: wizardIdentity})
@@ -182,10 +183,9 @@ func TestAWSWizardStaysCancelledAfterLateMessages(t *testing.T) {
 	assert.Equal(t, awsWizardCancelled, m.outcome)
 }
 
-// On a terminal too short for the plan, the logo gives way to the one-line
-// heading, and the screen scrolls with the keys kept in view, so the
-// account at the top and the question at the bottom can both be read
-// before saying yes.
+// On a terminal too short for the plan, the screen scrolls with the keys
+// kept in view, so the account at the top and the question at the bottom
+// can both be read before saying yes.
 func TestAWSWizardScrollsAPlanTallerThanTheTerminal(t *testing.T) {
 	var prepared string
 	m := newTestAWSWizard(false, &prepared)
@@ -194,50 +194,54 @@ func TestAWSWizardScrollsAPlanTallerThanTheTerminal(t *testing.T) {
 	m.run(awsKey("enter"))
 	require.Equal(t, awsWizardConfirming, m.stage)
 
-	top := trimLineEnds(m.View())
+	top := trimLineEnds(stripANSI(m.render()))
 	lines := strings.Split(top, "\n")
 	assert.LessOrEqual(t, len(lines), 15, "the screen fits the terminal")
 	assert.Contains(t, top, "✓ Account   1234-5678-9012  acme-dev\n")
 	assert.Equal(t, "  pgup/pgdown scroll · enter create · shift+tab back · esc cancel", lines[len(lines)-1])
 
 	for range 5 {
-		m.run(tea.KeyMsg{Type: tea.KeyPgDown})
+		m.run(tea.KeyPressMsg{Code: tea.KeyPgDown})
 	}
-	bottom := trimLineEnds(m.View())
+	bottom := trimLineEnds(stripANSI(m.render()))
 	assert.LessOrEqual(t, len(strings.Split(bottom, "\n")), 15)
 	assert.NotContains(t, bottom, "1234-5678-9012  acme-dev")
 	assert.Contains(t, bottom, "Create it in 1234-5678-9012 (acme-dev), us-west-2?")
 
-	m.run(tea.KeyMsg{Type: tea.KeyPgUp})
-	m.run(tea.KeyMsg{Type: tea.KeyPgUp})
-	m.run(tea.KeyMsg{Type: tea.KeyPgUp})
-	assert.Equal(t, top, trimLineEnds(m.View()), "pgup returns to the top")
+	m.run(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	m.run(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	m.run(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	assert.Equal(t, top, trimLineEnds(stripANSI(m.render())), "pgup returns to the top")
 
 	m.run(tea.WindowSizeMsg{Width: 80, Height: 60})
-	tall := trimLineEnds(m.View())
+	tall := trimLineEnds(stripANSI(m.render()))
 	assert.NotContains(t, tall, "pgup/pgdown scroll", "a tall terminal shows the whole plan")
 	assert.Contains(t, tall, "enter create · shift+tab back · esc cancel")
 }
 
-// Without color the wizard is plain text and still: no escapes, no ticks,
-// and a fixed marker on the check that is running.
+// Without color the wizard is plain text and still: what reaches the
+// terminal carries no escapes, nothing ticks, and the check that is running
+// has a fixed marker.
 func TestAWSWizardWithoutColorIsPlainAndStill(t *testing.T) {
 	var prepared string
 	m := newTestAWSWizard(false, &prepared)
 	assert.Nil(t, m.tick())
 	m.run(awsWizardSignedInMsg{identity: wizardIdentity})
 	m.run(awsKey("enter"))
-	assert.NotContains(t, m.View(), "\x1b[")
+	var out bytes.Buffer
+	_, err := io.WriteString(m.styles.Writer(&out), m.render())
+	require.NoError(t, err)
+	assert.NotContains(t, out.String(), "\x1b[")
 }
 
 // With color the running check shimmers and spins between ticks.
 func TestAWSWizardAnimatesTheCheck(t *testing.T) {
 	var prepared string
 	m := newTestAWSWizard(true, &prepared)
-	first := m.View()
+	first := m.render()
 	for range 8 {
 		m.Update(awsWizardTickMsg{})
 	}
-	assert.NotEqual(t, first, m.View())
-	assert.True(t, strings.Contains(stripANSI(m.View()), "Checking your AWS sign-in"))
+	assert.NotEqual(t, first, m.render())
+	assert.True(t, strings.Contains(stripANSI(m.render()), "Checking your AWS sign-in"))
 }
