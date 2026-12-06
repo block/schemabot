@@ -1301,12 +1301,14 @@ ever sent, and when the requests cannot be read.
 ]
 ```
 
-`left_constraints` names the constraints a cancelled schema change added and
-could not remove, which still check writes on the target. On PostgreSQL that is
-the helper `CHECK` a cancelled `SET NOT NULL` adds, when a transaction holding
-the table kept the cancel from dropping it. Each entry carries the `deployment`
-whose target holds it, the `table`, the constraint's `name`, its `effect` on
-writes, and the `removal` statement that drops it. `retrying` is `true` while
+`left_constraints` names the constraints a cancelled or failed schema change
+added and could not remove, which still check writes on the target. On
+PostgreSQL that is the helper `CHECK` a `SET NOT NULL` adds, or a constraint
+added `NOT VALID` whose validation failed, when a transaction holding the table
+kept SchemaBot from dropping it. Each entry carries the `deployment` whose
+target holds it, the `table`, the constraint's `name`, its `effect` on writes,
+the `removal` statement that drops it, and the `outcome` of the schema change
+that added it: `cancelled` or `failed`. `retrying` is `true` while
 SchemaBot retries the drop on that deployment, and `next_attempt_at` says when
 the next retry runs. It is `false` once SchemaBot stopped retrying, and
 `stopped_because` says why, such as another apply created on the same
@@ -1328,6 +1330,7 @@ cannot be read; the apply log names the same constraints either way.
     "name": "users_name_not_null_check",
     "effect": "rejects writes that break CHECK (name IS NOT NULL)",
     "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "outcome": "cancelled",
     "retrying": true,
     "next_attempt_at": "2026-03-04T17:31:00Z"
   }
@@ -1352,6 +1355,7 @@ Once a later apply on the deployment stops the retries, the entry names it:
     "name": "users_name_not_null_check",
     "effect": "rejects writes that break CHECK (name IS NOT NULL)",
     "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "outcome": "cancelled",
     "retrying": false,
     "stopped_because": "apply-7f3c9e2a was created on the same target, and it was planned against the table with the constraint on it",
     "later_apply": "apply-7f3c9e2a"

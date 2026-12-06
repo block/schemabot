@@ -14,10 +14,21 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
+
+// setColors pins whether stdout takes color for the test, so assertions on
+// styled or plain output don't depend on where the test runs.
+func setColors(t *testing.T, on bool) {
+	t.Helper()
+	prev := ui.Colors
+	ui.Colors = on
+	t.Cleanup(func() { ui.Colors = prev })
+}
 
 // captureOutput captures stdout during fn execution.
 func captureOutput(t *testing.T, fn func()) string {
@@ -138,7 +149,8 @@ func TestLogEmitter_Emit(t *testing.T) {
 		require.Regexp(t, `^\d{2}:\d{2}:\d{2} `, plain)
 	})
 
-	t.Run("contains ANSI color codes", func(t *testing.T) {
+	t.Run("contains ANSI color codes when stdout takes color", func(t *testing.T) {
+		setColors(t, true)
 		e := &logEmitter{}
 		output := captureOutput(t, func() {
 			e.emit("msg", "Table complete", "table", "users")
@@ -787,12 +799,12 @@ func TestCollapseDDL(t *testing.T) {
 }
 
 func TestMsgColor(t *testing.T) {
-	assert.Equal(t, ansiGreen, msgColor("Table complete"))
-	assert.Equal(t, ansiGreen, msgColor("Apply completed"))
-	assert.Equal(t, ansiRed, msgColor("Table failed"))
-	assert.Equal(t, ansiRed, msgColor("Table stopped"))
-	assert.Equal(t, ansiYellow, msgColor("Table started"))
-	assert.Equal(t, ansiYellow, msgColor("Cutting over"))
+	assert.Equal(t, templates.SGRGreen, msgColor("Table complete"))
+	assert.Equal(t, templates.SGRGreen, msgColor("Apply completed"))
+	assert.Equal(t, templates.SGRRed, msgColor("Table failed"))
+	assert.Equal(t, templates.SGRRed, msgColor("Table stopped"))
+	assert.Equal(t, templates.SGRYellow, msgColor("Table started"))
+	assert.Equal(t, templates.SGRYellow, msgColor("Cutting over"))
 	assert.Equal(t, "", msgColor("Copying rows"))
 }
 
