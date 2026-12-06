@@ -1209,7 +1209,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				ts.announced = true
 				ts.taskID = tbl.TaskID
 				ts.lastEmit = time.Now()
-				kvs := tableKVs("Table started", tbl, ts)
+				kvs := tableKVs(rowNoun(tbl)+" started", tbl, ts)
 				if tbl.DDL != "" {
 					kvs = append(kvs, "ddl", collapseDDL(tbl.DDL))
 				}
@@ -1255,7 +1255,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 					if tbl.RowsTotal > 0 {
 						log.emitProgressHeartbeat(tbl, ts)
 					} else {
-						kvs := append(tableKVs("Table running", tbl, ts), "status", "in progress")
+						kvs := append(tableKVs(rowNoun(tbl)+" running", tbl, ts), "status", "in progress")
 						kvs = appendShardSummary(kvs, tbl.Shards)
 						log.emit(kvs...)
 					}
@@ -1413,14 +1413,7 @@ func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProg
 
 // tableKVs returns the common identity and provenance fields for a table log line.
 func tableKVs(msg string, tbl *apitypes.TableProgressResponse, ts *tableLogState) []string {
-	key := "table"
-	if rowIsType(tbl) {
-		key = "type"
-		if rest, ok := strings.CutPrefix(msg, "Table "); ok {
-			msg = "Type " + rest
-		}
-	}
-	kvs := []string{"msg", msg, key, tbl.TableName}
+	kvs := []string{"msg", msg, strings.ToLower(rowNoun(tbl)), tbl.TableName}
 	taskID := ts.taskID
 	if taskID == "" {
 		taskID = tbl.TaskID
@@ -1440,15 +1433,13 @@ func tableKVs(msg string, tbl *apitypes.TableProgressResponse, ts *tableLogState
 	return kvs
 }
 
-// rowIsType reports whether a progress row creates or alters a type rather
-// than a table, so its log lines name it as one.
-func rowIsType(tbl *apitypes.TableProgressResponse) bool {
-	switch ddl.OpToStatementType(tbl.ChangeType) {
-	case ddl.StatementCreateType, ddl.StatementAlterType:
-		return true
-	default:
-		return false
+// rowNoun is what a progress row's log lines call it: "Type" for a row that
+// creates or alters a type, "Table" otherwise.
+func rowNoun(tbl *apitypes.TableProgressResponse) string {
+	if op := ddl.OpToStatementType(tbl.ChangeType); op == ddl.StatementCreateType || op == ddl.StatementAlterType {
+		return "Type"
 	}
+	return "Table"
 }
 
 // appendShardSummary appends shard progress info to a log line's key-value pairs.
@@ -1479,18 +1470,19 @@ func appendShardSummary(kvs []string, shards []*apitypes.ShardProgressResponse) 
 // emitTableStateChange emits a log line for a table state transition.
 func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, tblStatus string, ts *tableLogState, at time.Time) {
 	dur, known := e.tableDuration(tbl, ts)
+	noun := rowNoun(tbl)
 
 	switch tblStatus {
 	case state.Apply.Completed:
-		kvs := withDuration(tableKVs("Table complete", tbl, ts), dur, known)
+		kvs := withDuration(tableKVs(noun+" complete", tbl, ts), dur, known)
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
 	case state.Apply.RevertWindow:
-		kvs := withDuration(tableKVs("Table deployed — revert window open", tbl, ts), dur, known)
+		kvs := withDuration(tableKVs(noun+" deployed — revert window open", tbl, ts), dur, known)
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
 	case state.Apply.Failed:
-		e.emitAt(at, withDuration(tableKVs("Table failed", tbl, ts), dur, known)...)
+		e.emitAt(at, withDuration(tableKVs(noun+" failed", tbl, ts), dur, known)...)
 	case state.Apply.WaitingForCutover:
 		kvs := tableKVs("Waiting for cutover", tbl, ts)
 		kvs = appendShardSummary(kvs, tbl.Shards)
@@ -1513,17 +1505,17 @@ func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, t
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
 	case state.Apply.FailedRetryable:
-		kvs := tableKVs("Table retrying", tbl, ts)
+		kvs := tableKVs(noun+" retrying", tbl, ts)
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
 	case state.Apply.Stopped:
-		kvs := tableKVs("Table stopped", tbl, ts)
+		kvs := tableKVs(noun+" stopped", tbl, ts)
 		if tbl.PercentComplete > 0 || tbl.RowsCopied > 0 {
 			kvs = append(kvs, "progress", ui.FormatRowCopyPercent(int(tbl.PercentComplete), tbl.RowsCopied, tbl.RowsTotal))
 		}
 		e.emitAt(at, kvs...)
 	default:
-		kvs := tableKVs("Table status changed", tbl, ts)
+		kvs := tableKVs(noun+" status changed", tbl, ts)
 		kvs = append(kvs, "status", tblStatus)
 		kvs = appendShardSummary(kvs, tbl.Shards)
 		e.emitAt(at, kvs...)
