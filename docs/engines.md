@@ -99,8 +99,8 @@ from there to running it.
 
 ### When to use SchemaBot
 
-Use an engine directly when you have a change to run by hand. Use SchemaBot when you want
-everything around the change:
+An engine is the lightest way to run a schema change: one binary and a connection string, with
+nothing to set up. Use SchemaBot when you want everything around the change:
 
 - **GitOps:** your repository is the source of truth for every environment, and each change follows from a commit.
 - **Guardrails:** lint, review gates, and policies, enforced by the server.
