@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/block/schemabot/pkg/caller"
-	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // RunningApplyNotice is the apply that holds a plan's database when the plan
@@ -41,35 +41,20 @@ func (d PlanCommentData) waitingOnRunningApply() bool {
 func writeWaitingOnRunningApply(sb *strings.Builder, data PlanCommentData, namesEnvironment bool) {
 	notice := data.RunningApply
 	replan := AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant)
-	where := ""
+	environment := ""
 	if namesEnvironment {
-		where = " in " + escapeProse(data.Environment)
+		environment = escapeProse(data.Environment)
 	}
-	fmt.Fprintf(sb, "🚧 **Waiting on** %s%s, which is still %s on this database%s.\nOnce it finishes, comment:\n```\n%s\n```\n",
-		inlineCode(notice.ApplyID), notice.origin(data.Repository), runningApplyStateText(notice.State), where, replan)
+	clause := presentation.RunningApplyClause(inlineCode(notice.ApplyID), notice.origin(data.Repository),
+		escapeProse(presentation.RunningApplyStateText(notice.State)), environment)
+	fmt.Fprintf(sb, "%s **Waiting on** %s.\nOnce it finishes, comment:\n```\n%s\n```\n", glyph.Waiting, clause, replan)
 }
 
 // origin is " from this PR" or " from <link>" for the pull request the apply
 // came from, and empty for an apply with none or one whose stored repository
 // is not a valid owner/name.
 func (n *RunningApplyNotice) origin(commentRepo string) string {
-	if n.FromThisPR {
-		return " from this PR"
-	}
-	repo, pr, ok := caller.PullRequest(fmt.Sprintf("%s#%d", n.Repository, n.PullRequest))
-	if !ok {
-		return ""
-	}
-	return " from " + pullRequestRef(commentRepo, repo, pr)
-}
-
-// runningApplyStateText is the state of the running apply as it reads after
-// "is still": the registry's label in lower case, such as "running" or
-// "waiting for cutover". A state the registry does not know reads as the state
-// itself.
-func runningApplyStateText(applyState string) string {
-	if strings.TrimSpace(applyState) == "" {
-		return "in progress"
-	}
-	return escapeProse(strings.ToLower(state.Label(state.NormalizeState(applyState))))
+	return presentation.RunningApplyOrigin(n.Repository, n.PullRequest, n.FromThisPR, func(repo string, pr int) string {
+		return pullRequestRef(commentRepo, repo, pr)
+	})
 }

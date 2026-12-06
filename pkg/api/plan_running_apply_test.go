@@ -9,8 +9,10 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 func runningApply(applyState string) *storage.Apply {
@@ -76,7 +78,7 @@ func TestPlanRunningApplyNamesNothingWithoutAHolder(t *testing.T) {
 // invalid, and stays on a plan that names none. Other notes stay.
 func TestAnnotatePlanRunningApplyDropsInvalidIndexRebuildNotes(t *testing.T) {
 	const keep = "Takes a lock on the table."
-	rebuild := engine.InvalidIndexRebuildNotePrefix + "public.dq_w_idx:\nOnce no build is running on it, the apply drops the invalid copy and builds it again."
+	rebuild := engine.InvalidIndexRebuildNoteHeading("public.dq_w_idx") + "\nOnce no build is running on it, the apply drops the invalid copy and builds it again."
 	change := func() *apitypes.TableChangeResponse {
 		return &apitypes.TableChangeResponse{TableName: "dq", Notes: []string{rebuild, keep}}
 	}
@@ -118,4 +120,23 @@ func TestAnnotatePlanRunningApplyDropsInvalidIndexRebuildNotes(t *testing.T) {
 	for _, notes := range notesOf(resp) {
 		assert.Equal(t, []string{rebuild, keep}, notes)
 	}
+}
+
+// A rollup the comment draws the other deployments' plans from carries no
+// invalid-index rebuild note on any member, namespace or shard change, while the
+// messages it was built from keep theirs.
+func TestPlanRollupWithoutInvalidIndexRebuildNotes(t *testing.T) {
+	const keep = "Takes a lock on the table."
+	rebuild := engine.InvalidIndexRebuildNoteHeading("public.dq_w_idx") + "\nOnce no build is running on it, the apply drops the invalid copy and builds it again."
+	changes := []*ternv1.SchemaChange{{Namespace: "public", TableChanges: []*ternv1.TableChange{{TableName: "dq", Notes: []string{rebuild, keep}}}}}
+	shards := []*ternv1.ShardPlan{{Namespace: "public", Shard: "-80", Changes: []*ternv1.TableChange{{TableName: "dq", Notes: []string{rebuild}}}}}
+	rollup := PlanRollup{Entries: []DeploymentRollupEntry{{Deployment: "primary", ChangeSet: tern.ChangeSet{Changes: changes, Shards: shards}}}}
+
+	cleared := rollup.WithoutInvalidIndexRebuildNotes()
+
+	cs := cleared.Entries[0].ChangeSet
+	assert.Equal(t, []string{keep}, cs.Changes[0].TableChanges[0].Notes)
+	assert.Empty(t, cs.Shards[0].Changes[0].Notes)
+	assert.Equal(t, []string{rebuild, keep}, changes[0].TableChanges[0].Notes)
+	assert.Equal(t, []string{rebuild}, shards[0].Changes[0].Notes)
 }

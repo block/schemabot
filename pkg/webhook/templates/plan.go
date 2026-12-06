@@ -1110,11 +1110,11 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 // OffersApply reports whether the comment offers `schemabot apply`: the plan
 // has work to run (a change on the primary target, or on another target of a
 // rollout), and nothing withholds the apply instruction (a locked apply, a
-// member apply refusal, or a change the engine refuses). Only a comment that
-// offers an apply shows who can run it, so the handler checks the reader's
-// authorization only then.
+// change the engine refuses, or a running apply that holds the database). Only
+// a comment that offers an apply shows who can run it, so the handler checks
+// the reader's authorization only then.
 func (d PlanCommentData) OffersApply() bool {
-	return environmentHasWork(&d) && !d.IsLocked && !d.applyFailsOnRefusedChange()
+	return environmentHasWork(&d) && !d.IsLocked && !d.applyFailsOnRefusedChange() && !d.waitingOnRunningApply()
 }
 
 // OffersApply reports whether the comment offers `schemabot apply` for any
@@ -1335,10 +1335,10 @@ func retryUnsafeConsent(data PlanCommentData) (unsafeConsent, bool) {
 // the apply with its --allow-unsafe consent, and so numbers the steps that
 // make a destructive drop safe ahead of it. The unsafe warning then leaves
 // the steps to the footer. A comment whose footer offers no such apply — one
-// paused for confirmation, refused, or queued behind a refused environment —
-// keeps them as tips beneath the warning.
+// paused for confirmation, refused, queued behind a refused environment, or
+// waiting on a running apply — keeps them as tips beneath the warning.
 func (d PlanCommentData) applyInstructionCarriesDropSteps() bool {
-	if d.IsLocked || d.MemberApplyRefusal != "" || d.applyWithheld {
+	if d.IsLocked || d.MemberApplyRefusal != "" || d.applyWithheld || d.waitingOnRunningApply() {
 		return false
 	}
 	_, ok := planUnsafeConsent(d)
@@ -5226,7 +5226,8 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 	} else {
 		// Separate sections per environment. One the footer offers no apply
 		// for keeps its drop steps beside its unsafe warning.
-		behindRefused := sortMultiEnvApplies(data).behindRefused
+		applies := sortMultiEnvApplies(data)
+		withheld := slices.Concat(applies.behindRefused, applies.behindWaiting)
 		for _, env := range data.Environments {
 			fmt.Fprintf(&sb, "### %s\n\n", capitalizeFirst(env))
 
@@ -5247,10 +5248,10 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 				sb.WriteString("No plan result.\n\n")
 				continue
 			}
-			if slices.Contains(behindRefused, env) {
-				withheld := *plan
-				withheld.applyWithheld = true
-				plan = &withheld
+			if slices.Contains(withheld, env) {
+				withheldPlan := *plan
+				withheldPlan.applyWithheld = true
+				plan = &withheldPlan
 			}
 
 			writeEnvironmentPlanSection(&sb, plan, budget)
@@ -5491,6 +5492,11 @@ type multiEnvApplies struct {
 	// An environment whose plan carries a change the engine refuses is refused
 	// too, and is offered a re-plan in place of its apply.
 	failOnRefusedChange []string
+	// An environment whose database a running apply holds is offered the
+	// notice in place of its apply. The environments with work after it wait
+	// on it too, since their applies are refused until it has been applied.
+	waiting       []string
+	behindWaiting []string
 }
 
 func sortMultiEnvApplies(data MultiEnvPlanCommentData) multiEnvApplies {
@@ -5505,6 +5511,10 @@ func sortMultiEnvApplies(data MultiEnvPlanCommentData) multiEnvApplies {
 			case environmentHasWork(plan) && plan.applyFailsOnRefusedChange():
 				a.refused = append(a.refused, env)
 				a.failOnRefusedChange = append(a.failOnRefusedChange, env)
+			case plan.waitingOnRunningApply():
+				a.waiting = append(a.waiting, env)
+			case environmentHasWork(plan) && len(a.waiting) > 0:
+				a.behindWaiting = append(a.behindWaiting, env)
 			case environmentHasWork(plan):
 				a.withChanges = append(a.withChanges, env)
 			case plan.MemberApplyRefusal != "":
@@ -5523,6 +5533,8 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 	envsRefused := applies.refused
 	envsBehindRefused := applies.behindRefused
 	envsFailOnRefusedChange := applies.failOnRefusedChange
+	envsWaiting := applies.waiting
+	envsBehindWaiting := applies.behindWaiting
 
 	command := func(baseCommand, environment string) string {
 		return scopedCommand(baseCommand, environment, data.ScopedDatabase, data.Tenant)
@@ -5531,15 +5543,6 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 	// command its author copies is the one the freeze lets through.
 	applyCommand := func(environment string) string {
 		return appendFreezeOverride(command("schemabot apply", environment), data.Plans[environment].Freezes)
-	}
-
-	// An environment whose database a running apply holds is offered the
-	// notice in place of its apply, and so are none of the environments after
-	// it: their applies are refused until it has been applied.
-	var waiting []string
-	if held := slices.IndexFunc(envsWithChanges, func(env string) bool { return data.Plans[env].waitingOnRunningApply() }); held >= 0 {
-		waiting = slices.DeleteFunc(slices.Clone(envsWithChanges[held:]), func(env string) bool { return !data.Plans[env].waitingOnRunningApply() })
-		envsWithChanges = envsWithChanges[:held]
 	}
 
 	// Apply instructions for environments with changes.
@@ -5556,14 +5559,29 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 			sb.WriteString("▶️ **To apply** these changes, comment:\n")
 			fmt.Fprintf(sb, "```\n%s\n```\n", applyCommand(envsWithChanges[0]))
 		}
-	case len(waiting) == 0 && len(envsWithErrors) == 0 && len(envsRefused) == 0:
+	case len(envsWaiting) == 0 && len(envsBehindWaiting) == 0 && len(envsWithErrors) == 0 && len(envsRefused) == 0:
 		sb.WriteString("No changes to apply.\n")
 	}
-	for i, env := range waiting {
-		if i > 0 || len(envsWithChanges) > 0 {
+	// Each environment held by a running apply, or behind one, in promotion
+	// order, so a later environment's line follows the notice it waits on.
+	wroteBefore := len(envsWithChanges) > 0
+	held := ""
+	for _, env := range data.Environments {
+		isWaiting := slices.Contains(envsWaiting, env)
+		if !isWaiting && !slices.Contains(envsBehindWaiting, env) {
+			continue
+		}
+		if wroteBefore {
 			sb.WriteString("\n")
 		}
-		writeWaitingOnRunningApply(sb, *data.Plans[env], true)
+		wroteBefore = true
+		if isWaiting {
+			held = env
+			writeWaitingOnRunningApply(sb, *data.Plans[env], true)
+			continue
+		}
+		fmt.Fprintf(sb, "%s **%s** applies only after %s, and %s is waiting on a running apply (see above).\n",
+			glyph.Waiting, capitalizeFirst(env), held, held)
 	}
 	for _, env := range envsFailOnRefusedChange {
 		sb.WriteString("\n")

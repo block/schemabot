@@ -52,7 +52,7 @@ func invalidIndexRebuildNotes(rebuilds map[string]bool, schema, sql string, pars
 		return nil, nil
 	}
 	lines := []string{
-		engine.InvalidIndexRebuildNotePrefix + qualifiedIndexName(schema, index) + ":",
+		engine.InvalidIndexRebuildNoteHeading(qualifiedIndexName(schema, index)),
 		"Once no build is running on it, the apply drops the invalid copy and builds it again.",
 	}
 	if unique {

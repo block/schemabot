@@ -276,7 +276,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 
 	t.Run("running apply notice", func(t *testing.T) {
 		output := captureOutput(t, func() {
-			templates.WriteRunningApplyNotice(hostile[apitypes.RunningApplyResponse](), hostileServerText)
+			templates.WriteRunningApplyNotice(hostile[apitypes.RunningApplyResponse](), hostileServerText, true)
 		})
 		assertNoServerControlRunes(t, output)
 	})

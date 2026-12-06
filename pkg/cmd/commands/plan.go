@@ -288,7 +288,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		// Single environment
 		templates.WriteEnvironmentHeader(envOrder[0])
 		writeEnvPlan(results[envOrder[0]])
-		writePlanRunningApply(envOrder[0], results[envOrder[0]])
+		writePlanRunningApply(envOrder[0], results[envOrder[0]], false)
 		writePlanFreezes(envOrder[0], results[envOrder[0]])
 	case plansIdentical:
 		// Same plan across all environments. The freezes differ by
@@ -300,7 +300,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold, strings.Join(titled, " & "), templates.ANSIReset)
 		writeEnvPlan(stagingResult)
 		for _, env := range envOrder {
-			writePlanRunningApply(env, results[env])
+			writePlanRunningApply(env, results[env], true)
 			writePlanFreezes(env, results[env])
 		}
 	default:
@@ -308,7 +308,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		for _, env := range envOrder {
 			templates.WriteEnvironmentHeader(env)
 			writeEnvPlan(results[env])
-			writePlanRunningApply(env, results[env])
+			writePlanRunningApply(env, results[env], true)
 			writePlanFreezes(env, results[env])
 		}
 	}
@@ -316,12 +316,13 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 
 // writePlanRunningApply writes, below the plan, the apply that holds
 // environment's database. A plan with no changes offers no apply, so it names
-// none, as the PR plan comment does.
-func writePlanRunningApply(environment string, result *apitypes.PlanResponse) {
+// none, as the PR plan comment does. A plan that shows several environments
+// names the environment, as that comment does.
+func writePlanRunningApply(environment string, result *apitypes.PlanResponse, namesEnvironment bool) {
 	if result == nil || !hasResultChanges(result) {
 		return
 	}
-	templates.WriteRunningApplyNotice(result.RunningApply, environment)
+	templates.WriteRunningApplyNotice(result.RunningApply, environment, namesEnvironment)
 }
 
 // writePlanFreezes writes the freezes that cover environment's change, so the

@@ -2,11 +2,15 @@ package api
 
 import (
 	"context"
-	"strings"
+	"slices"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // runningApplyListLimit bounds the read of the applies holding a database. An
@@ -111,12 +115,58 @@ func dropInvalidIndexRebuildNotes(resp *apitypes.PlanResponse) {
 	}
 }
 
+// WithoutInvalidIndexRebuildNotes returns the rollup with the invalid-index
+// rebuild note removed from every member's change set, so a comment that draws
+// the other deployments' plans from it names no note the primary's plan was
+// cleared of (see AnnotatePlanRunningApply). The change sets are copies: the
+// messages the rollup was built from, among them the primary plan's, keep
+// their notes.
+func (r PlanRollup) WithoutInvalidIndexRebuildNotes() PlanRollup {
+	entries := slices.Clone(r.Entries)
+	for i := range entries {
+		entries[i].ChangeSet = changeSetWithoutInvalidIndexRebuildNotes(entries[i].ChangeSet)
+	}
+	r.Entries = entries
+	return r
+}
+
+func changeSetWithoutInvalidIndexRebuildNotes(cs tern.ChangeSet) tern.ChangeSet {
+	var out tern.ChangeSet
+	for _, sc := range cs.Changes {
+		if sc == nil {
+			out.Changes = append(out.Changes, sc)
+			continue
+		}
+		clone := proto.Clone(sc).(*ternv1.SchemaChange)
+		dropInvalidIndexRebuildNotesFromProto(clone.GetTableChanges())
+		out.Changes = append(out.Changes, clone)
+	}
+	for _, sp := range cs.Shards {
+		if sp == nil {
+			out.Shards = append(out.Shards, sp)
+			continue
+		}
+		clone := proto.Clone(sp).(*ternv1.ShardPlan)
+		dropInvalidIndexRebuildNotesFromProto(clone.GetChanges())
+		out.Shards = append(out.Shards, clone)
+	}
+	return out
+}
+
+func dropInvalidIndexRebuildNotesFromProto(changes []*ternv1.TableChange) {
+	for _, tc := range changes {
+		if tc != nil {
+			tc.Notes = withoutInvalidIndexRebuildNotes(tc.Notes)
+		}
+	}
+}
+
 // withoutInvalidIndexRebuildNotes returns notes without the invalid-index
 // rebuild note, and nil when nothing else is left.
 func withoutInvalidIndexRebuildNotes(notes []string) []string {
 	var kept []string
 	for _, note := range notes {
-		if !strings.HasPrefix(note, engine.InvalidIndexRebuildNotePrefix) {
+		if !engine.IsInvalidIndexRebuildNote(note) {
 			kept = append(kept, note)
 		}
 	}

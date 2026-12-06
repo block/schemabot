@@ -96,3 +96,20 @@ func TestPlanCmd_NamesTheApplyRunningOnTheDatabase(t *testing.T) {
 	require.Equal(t, 1, strings.Count(out, notice), out)
 	assert.Greater(t, strings.Index(out, notice), strings.Index(out, "📋 Plan"), "the notice is below the plan summary")
 }
+
+// Identical plans in two environments print once under a combined header, and
+// the apply that holds one environment's database is named with that
+// environment, so its notice does not read as covering both.
+func TestOutputMultiEnvPlanResult_NamesTheEnvironmentOfARunningApply(t *testing.T) {
+	staging := planWithTablesAndEngine("spirit", createUsers())
+	staging.RunningApply = &apitypes.RunningApplyResponse{ApplyID: runningApplyID, State: "running", Repository: "block/x", PullRequest: 482}
+	production := planWithTablesAndEngine("spirit", createUsers())
+
+	out := stripAnsi(captureStdout(func() {
+		outputMultiEnvPlanResult(map[string]*apitypes.PlanResponse{"staging": staging, "production": production}, "testapp", "testapp")
+	}))
+
+	assert.Contains(t, out, "Staging & Production")
+	assert.Equal(t, 1, strings.Count(out, "🚧 Waiting on "+runningApplyID+" from block/x#482, which is still running on this database in staging. Once it finishes, plan again. Watch it: schemabot progress "+runningApplyID+" -e staging\n"), out)
+	assert.Equal(t, 1, strings.Count(out, "Waiting on"), out)
+}
