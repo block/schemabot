@@ -21,7 +21,7 @@ func TestMySQLRetryBudget(t *testing.T) {
 }
 
 func TestPostgresRetryBudget(t *testing.T) {
-	db := startStoragePostgres(t, "retry_budget")
+	db, _, _ := startStoragePostgres(t, "retry_budget")
 	applyPostgresTestSchema(t, db)
 	testRetryBudget(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

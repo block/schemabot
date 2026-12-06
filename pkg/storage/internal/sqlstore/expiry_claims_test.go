@@ -32,7 +32,7 @@ func TestMySQLRetryableExpiryOperationFence(t *testing.T) {
 }
 
 func TestPostgresRetryableExpiryOperationFence(t *testing.T) {
-	db := startStoragePostgres(t, "expiry_fence")
+	db, _, _ := startStoragePostgres(t, "expiry_fence")
 	applyPostgresTestSchema(t, db)
 	testRetryableExpiryOperationFence(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -48,7 +48,7 @@ func TestMySQLRetryableExpiryLeaseMeanings(t *testing.T) {
 }
 
 func TestPostgresRetryableExpiryLeaseMeanings(t *testing.T) {
-	db := startStoragePostgres(t, "expiry_lease_meanings")
+	db, _, _ := startStoragePostgres(t, "expiry_lease_meanings")
 	applyPostgresTestSchema(t, db)
 	testRetryableExpiryLeaseMeanings(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -500,7 +500,7 @@ func TestMySQLRetryableExpiryDecidesEachCandidateAlone(t *testing.T) {
 }
 
 func TestPostgresRetryableExpiryDecidesEachCandidateAlone(t *testing.T) {
-	db := startStoragePostgres(t, "expiry_candidate_isolation")
+	db, _, _ := startStoragePostgres(t, "expiry_candidate_isolation")
 	applyPostgresTestSchema(t, db)
 	testRetryableExpiryDecidesEachCandidateAlone(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -664,7 +664,7 @@ func TestPostgresBatchedLeaseRecheckStaysIndexed(t *testing.T) {
 	// database rather than letting it hang on the test binary's own deadline.
 	ctx, cancel := context.WithTimeout(t.Context(), planGuardDeadline)
 	defer cancel()
-	db := startStoragePostgres(t, "expiry_gate_plan")
+	db, _, _ := startStoragePostgres(t, "expiry_gate_plan")
 	applyPostgresTestSchema(t, db)
 	clearPostgresTables(t, db)
 

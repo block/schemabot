@@ -35,7 +35,7 @@ func TestChangeEventLifecycle(t *testing.T) {
 		testChangeEventLifecycle(t, db, NewMySQL)
 	})
 	t.Run("PostgreSQL", func(t *testing.T) {
-		db := startStoragePostgres(t, "change_events")
+		db, _, _ := startStoragePostgres(t, "change_events")
 		applyPostgresTestSchema(t, db)
 		testChangeEventLifecycle(t, db, NewPostgres)
 	})

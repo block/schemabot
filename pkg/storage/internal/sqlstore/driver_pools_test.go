@@ -18,7 +18,7 @@ func TestMySQLDriverPoolsIgnoreAndPruneStaleHeartbeats(t *testing.T) {
 }
 
 func TestPostgresDriverPoolsIgnoreAndPruneStaleHeartbeats(t *testing.T) {
-	db := startStoragePostgres(t, "driver_pools_stale")
+	db, _, _ := startStoragePostgres(t, "driver_pools_stale")
 	applyPostgresTestSchema(t, db)
 	clearPostgresTables(t, db)
 	testDriverPoolsIgnoreAndPruneStaleHeartbeats(t, NewPostgres(db))

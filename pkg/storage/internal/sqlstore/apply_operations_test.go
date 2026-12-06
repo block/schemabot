@@ -2744,7 +2744,7 @@ func TestApplyOperationStore_FindNextApplyOperation_FailedRetryableRedispatchAdm
 		testFailedRetryableRedispatchAdmitsOneDriver(t, NewMySQL(testDB))
 	})
 	t.Run("PostgreSQL", func(t *testing.T) {
-		db := startStoragePostgres(t, "retry_claim_lease")
+		db, _, _ := startStoragePostgres(t, "retry_claim_lease")
 		applyPostgresTestSchema(t, db)
 		testFailedRetryableRedispatchAdmitsOneDriver(t, NewPostgres(db))
 	})

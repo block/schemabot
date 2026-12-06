@@ -21,7 +21,7 @@ func TestMySQLEndedOperationStopAndRetryExpiry(t *testing.T) {
 }
 
 func TestPostgresEndedOperationStopAndRetryExpiry(t *testing.T) {
-	db := startStoragePostgres(t, "ended_operation_expiry")
+	db, _, _ := startStoragePostgres(t, "ended_operation_expiry")
 	applyPostgresTestSchema(t, db)
 	testEndedOperationStopAndRetryExpiry(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

@@ -21,7 +21,7 @@ func TestMySQLDeferredCutoverQueue(t *testing.T) {
 }
 
 func TestPostgresDeferredCutoverQueue(t *testing.T) {
-	db := startStoragePostgres(t, "deferred_cutover_queue")
+	db, _, _ := startStoragePostgres(t, "deferred_cutover_queue")
 	applyPostgresTestSchema(t, db)
 	testDeferredCutoverQueue(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

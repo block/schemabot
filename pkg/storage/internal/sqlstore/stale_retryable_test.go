@@ -22,7 +22,7 @@ func TestMySQLMarkStaleApplyRetryableLeases(t *testing.T) {
 }
 
 func TestPostgresMarkStaleApplyRetryableLeases(t *testing.T) {
-	db := startStoragePostgres(t, "stale_retryable")
+	db, _, _ := startStoragePostgres(t, "stale_retryable")
 	applyPostgresTestSchema(t, db)
 	testMarkStaleApplyRetryableLeases(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

@@ -1034,7 +1034,7 @@ func TestMySQLUpsertShardProgressKeepsOneRowPerShard(t *testing.T) {
 }
 
 func TestPostgresUpsertShardProgressKeepsOneRowPerShard(t *testing.T) {
-	db := startStoragePostgres(t, "shard_row_unique")
+	db, _, _ := startStoragePostgres(t, "shard_row_unique")
 	applyPostgresTestSchema(t, db)
 	testUpsertShardProgressKeepsOneRowPerShard(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
