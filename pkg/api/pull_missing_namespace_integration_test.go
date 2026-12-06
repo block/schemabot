@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -124,13 +125,13 @@ func sharedMySQLPullNamespaces(t *testing.T, dsn string) []string {
 
 // expectedMissingNamespaceMessage is the 404 message for a pull of a missing
 // namespace on a target whose namespaces are names: the first
-// pullMissingNamespaceListed in name order, then a count of the rest.
+// engine.MissingNamespaceListed in name order, then a count of the rest.
 func expectedMissingNamespaceMessage(database string, names []string) string {
 	sorted := slices.Sorted(slices.Values(names))
 	more := ""
-	if len(sorted) > pullMissingNamespaceListed {
-		more = fmt.Sprintf(", and %d more", len(sorted)-pullMissingNamespaceListed)
-		sorted = sorted[:pullMissingNamespaceListed]
+	if len(sorted) > engine.MissingNamespaceListed {
+		more = fmt.Sprintf(", and %d more", len(sorted)-engine.MissingNamespaceListed)
+		sorted = sorted[:engine.MissingNamespaceListed]
 	}
 	quoted := make([]string, len(sorted))
 	for i, name := range sorted {

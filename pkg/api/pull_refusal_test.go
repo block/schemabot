@@ -288,3 +288,48 @@ func TestPullSchemaHandlerAnswersAMissingNamespaceAsNotFound(t *testing.T) {
 		})
 	}
 }
+
+// A pull of the whole database reads the namespaces each target's entry selects.
+// When one of them is missing on its target, the caller named nothing to
+// correct, so the answer is a 400 that sends the operator to the server config
+// rather than a 404 that tells the caller to ask for another namespace. A
+// caller who names that namespace still gets the 404.
+func TestPullSchemaHandlerAnswersAMissingSelectedNamespaceAsConfiguration(t *testing.T) {
+	missing := &engine.MissingNamespaceError{Namespace: "ns_0", Available: []string{"ns_1"}}
+	tests := []struct {
+		name       string
+		namespaces []string
+		wantStatus int
+		wantCode   string
+		wantError  string
+	}{
+		{
+			name:       "the server config selected the namespace",
+			wantStatus: http.StatusBadRequest,
+			wantCode:   apitypes.ErrCodeInvalidRequest,
+			wantError: "pull schema failed: namespace `ns_0` is selected for `orders` in the server config but doesn't exist on the target. " +
+				"Create it on the target, or remove it from the target's namespaces in the server config. The server log names the target",
+		},
+		{
+			name:       "the caller named the namespace",
+			namespaces: []string{"ns_0"},
+			wantStatus: http.StatusNotFound,
+			wantCode:   apitypes.ErrCodeNotFound,
+			wantError:  "Namespace `ns_0` doesn't exist in `orders`. Namespaces: `ns_1`.",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &mockTernClient{isRemote: true, pullSchemaErr: fmt.Errorf("remote data plane has no namespace: %w", missing)}
+			svc := namespaceSelectionService(t, client, &capturingPlanStore{})
+
+			rec := postJSON(t, svc.handlePullSchema, "/api/pull",
+				apitypes.PullSchemaRequest{Database: "orders", Environment: "production", Namespaces: tt.namespaces})
+
+			require.Equal(t, tt.wantStatus, rec.Code, rec.Body.String())
+			resp := decodeErrorResponse(t, rec)
+			assert.Equal(t, tt.wantCode, resp.ErrorCode)
+			assert.Equal(t, tt.wantError, resp.Error)
+		})
+	}
+}

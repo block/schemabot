@@ -5,6 +5,11 @@ import (
 	"fmt"
 )
 
+// MissingNamespaceListed is how many of a target's namespaces a refusal of a
+// missing namespace names before it counts the rest. Every refusal of one uses
+// it, so the engine's answer and SchemaBot's list the same names.
+const MissingNamespaceListed = 10
+
 // MissingNamespaceError is a requested namespace the target does not have.
 // Available lists the namespaces the target does have, in name order, so a
 // caller can say which to ask for instead. A caller that maps namespaces, such

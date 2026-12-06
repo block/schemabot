@@ -2062,10 +2062,6 @@ func pullFailureMessage(database, environment string) string {
 		"Retry in a moment. %s", database, environment, retryFailureTail)
 }
 
-// pullMissingNamespaceListed is how many of a target's namespaces the answer to
-// a pull of a missing namespace names before it counts the rest.
-const pullMissingNamespaceListed = 10
-
 // missingPullNamespaceMessage is the 404 body of a pull of a namespace the
 // target does not have. It names the namespaces the target does have, in name
 // order and bounded, so the caller picks one instead of guessing again. A target
@@ -2081,9 +2077,9 @@ func missingPullNamespaceMessage(database string, missing *engine.MissingNamespa
 	}
 	listed := available
 	more := ""
-	if len(available) > pullMissingNamespaceListed {
-		listed = available[:pullMissingNamespaceListed]
-		more = fmt.Sprintf(", and %d more", len(available)-pullMissingNamespaceListed)
+	if len(available) > engine.MissingNamespaceListed {
+		listed = available[:engine.MissingNamespaceListed]
+		more = fmt.Sprintf(", and %d more", len(available)-engine.MissingNamespaceListed)
 	}
 	names := make([]string, len(listed))
 	for i, name := range listed {

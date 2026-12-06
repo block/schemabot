@@ -201,6 +201,19 @@ Pull failed
   Error: Namespace `nosuch` doesn't exist in `shop`. Namespaces: `billing`, `public`.
 ```
 
+The `404` is only for a namespace the caller named. A pull without a namespace
+reads the namespaces the server config selects for each target, and when one of
+those is missing, asking for another namespace changes nothing. That answer is
+`400` with `error_code` `invalid_request`, and it sends the operator to the
+server config:
+
+```json
+{
+  "error": "pull schema failed: namespace `billing` is selected for `shop` in the server config but doesn't exist on the target. Create it on the target, or remove it from the target's namespaces in the server config. The server log names the target",
+  "error_code": "invalid_request"
+}
+```
+
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
 failing, the server logs name the cause. A `501` means the database's engine
