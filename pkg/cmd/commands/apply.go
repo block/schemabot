@@ -154,7 +154,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		// live tables the plan was not shown. Every other path reaches the
 		// body, which discloses them on both of its own branches.
 		if cmd.Output != OutputFormatJSON {
-			templates.WriteExemptTables(planResult.ExemptTables)
+			templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
 			templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(planResult))
 		}
 		return nil

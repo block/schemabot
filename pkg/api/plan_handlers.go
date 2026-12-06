@@ -60,6 +60,11 @@ type PlanRequest struct {
 	// environment. Forwarded to the data plane so it can refuse engine shapes
 	// that cannot honor the exclusion.
 	IgnoredNamespaces []string `json:"ignored_namespaces,omitempty"`
+	// IgnoreNamespaces is the config's ignore_namespaces resolved for the
+	// environment, whether or not a schema directory matched an entry.
+	// IgnoredNamespaces names only the entries that removed a directory, so
+	// an entry whose directory is gone appears here alone.
+	IgnoreNamespaces []string `json:"ignore_namespaces,omitempty"`
 	// IgnoreTables lists the live tables the config's ignore_tables withholds
 	// from the planner, so a table no schema file declares is not proposed for
 	// DROP TABLE. Unlike ignored namespaces the exclusion cannot be expressed
@@ -1005,13 +1010,16 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		Target:            resolvedTarget.Target,
 		SchemaPath:        trustedSchemaPath,
 		IgnoredNamespaces: req.IgnoredNamespaces,
+		IgnoreNamespaces:  req.IgnoreNamespaces,
 		// The namespaces the planned member's entry (the primary's, or for a
 		// narrowed plan the named member's) leaves to other targets, so an
 		// engine that diffs the whole target as one unit refuses rather than
 		// planning their live tables as drops.
-		UnselectedNamespaces: unselected,
-		IgnoreTables:         req.IgnoreTables,
-		DropTables:           req.DropTables,
+		UnselectedNamespaces:      unselected,
+		SelectedNamespaces:        resolvedTarget.Namespaces,
+		ReportUnmanagedNamespaces: true,
+		IgnoreTables:              req.IgnoreTables,
+		DropTables:                req.DropTables,
 		// Always stated, never left absent: absence tells the data plane the
 		// caller predates the grouping choice, and this caller has made one.
 		GroupedExecution: new(req.GroupedExecution),

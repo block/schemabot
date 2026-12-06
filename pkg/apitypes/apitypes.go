@@ -993,6 +993,11 @@ type PlanRequest struct {
 	// target as one unit (a database-scoped MySQL DSN), where a withheld
 	// namespace's live tables would otherwise be planned as drops.
 	IgnoredNamespaces []string `json:"ignored_namespaces,omitempty"`
+	// IgnoreNamespaces is the config's ignore_namespaces resolved for the
+	// environment, whether or not a schema directory matched an entry.
+	// IgnoredNamespaces names only the entries that removed a directory, so
+	// an entry whose directory is gone appears here alone.
+	IgnoreNamespaces []string `json:"ignore_namespaces,omitempty"`
 	// IgnoreTables lists the live tables the config's ignore_tables withholds
 	// from the planner, so a live table no schema file declares is not proposed
 	// for DROP TABLE. Unlike ignored namespaces the exclusion cannot be

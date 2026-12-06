@@ -682,6 +682,18 @@ func (c *LocalClient) canonicalizePlanResult(result *engine.PlanResult) error {
 	return nil
 }
 
+// canonicalNamespaceIfMapped is canonicalNamespace for a caller that treats a
+// physical namespace no override maps as not SchemaBot's, rather than as an
+// error.
+func (c *LocalClient) canonicalNamespaceIfMapped(namespace string) (string, bool) {
+	for canonical, physical := range c.config.SchemaOverrides {
+		if physical == namespace {
+			return canonical, true
+		}
+	}
+	return "", false
+}
+
 // remapsPostgresNamespaces reports whether this target translates canonical
 // namespaces to physical PostgreSQL schemas at the engine boundary. MySQL
 // resolves its overrides through per-namespace credentials instead.
@@ -2186,6 +2198,10 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		if c.config.Type == storage.DatabaseTypePostgres {
 			if history := c.newAppliedHistory(req.Environment); history != nil {
 				planReq.AppliedSchemaFiles = history.LastApplied
+				if req.GetReportUnmanagedNamespaces() {
+					planReq.NamespacesManaged = history.managedNamespacesFunc(
+						slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces(), req.GetSelectedNamespaces())
+				}
 			}
 		}
 		result, err := eng.Plan(ctx, planReq)
@@ -2299,7 +2315,8 @@ type appliedHistory struct {
 	environment string
 
 	mu        sync.Mutex
-	completed []*storage.Apply // nil until the applies are first read
+	loaded    bool             // whether completed holds the applies, possibly none
+	completed []*storage.Apply // the completed applies, newest first
 	next      int              // the next apply in completed to read
 	found     map[string]*schema.Namespace
 }
@@ -2336,30 +2353,109 @@ func (h *appliedHistory) LastApplied(ctx context.Context, namespace string) (*sc
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	files, _, err := h.lookup(ctx, stored)
+	return files, err
+}
+
+// lookup returns the files of the newest completed apply that addressed the
+// canonical namespace stored, and whether any did. The caller holds h.mu.
+func (h *appliedHistory) lookup(ctx context.Context, stored string) (*schema.Namespace, bool, error) {
+	c := h.client
 	if files, ok := h.found[stored]; ok {
-		return files, nil
+		return files, true, nil
 	}
-	if h.completed == nil {
+	if !h.loaded {
 		applies, err := c.storage.Applies().GetByDatabase(ctx, c.config.Database, c.config.Type, h.environment)
 		if err != nil {
-			return nil, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
+			return nil, false, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
 		}
 		h.completed = completedNewestFirst(applies)
+		h.loaded = true
 	}
 	for h.next < len(h.completed) {
 		apply := h.completed[h.next]
 		if err := h.read(ctx, apply); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		h.next++
 		if files, ok := h.found[stored]; ok {
-			return files, nil
+			return files, true, nil
 		}
 	}
 	c.logger.Debug("no completed apply addressed the namespace; its files are read as written",
 		"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment,
 		"namespace", stored, "applies_read", len(h.completed))
-	return nil, nil
+	return nil, false, nil
+}
+
+// managedNamespacesFunc is the plan's engine.NamespacesManaged. The ignored
+// list is the plan's ignore_namespaces, resolved for the environment, and
+// unselected and selected are the target entry's selection, all in the
+// canonical names the schema files use. They are the whole policy the config
+// states, not the namespaces the current files still hold, so a namespace
+// whose directory is gone is withheld the same way it was while the directory
+// existed.
+func (h *appliedHistory) managedNamespacesFunc(ignored, unselected, selected []string) engine.NamespacesManaged {
+	return func(ctx context.Context, namespaces []string) ([]string, error) {
+		return h.Managed(ctx, namespaces, ignored, unselected, selected)
+	}
+}
+
+// withheldFromTarget reports whether the target's entry leaves the canonical
+// namespace to another target: it names the namespace as unselected, or selects
+// namespaces and this is not among them.
+func withheldFromTarget(namespace string, unselected, selected []string) bool {
+	return slices.Contains(unselected, namespace) || (len(selected) > 0 && !slices.Contains(selected, namespace))
+}
+
+// Managed returns the namespaces, among those the engine names (physical names
+// on its side), that SchemaBot managed on this route: a completed apply
+// addressed one. A namespace the target does not select, or that
+// ignore_namespaces withholds, is never returned. The applies are read by one
+// walk that stops when every name is found.
+func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unselected, selected []string) ([]string, error) {
+	c := h.client
+	stored := make(map[string]string, len(namespaces)) // canonical -> the engine's name
+	for _, namespace := range namespaces {
+		canonical := namespace
+		if c.remapsPostgresNamespaces() {
+			var ok bool
+			if canonical, ok = c.canonicalNamespaceIfMapped(namespace); !ok {
+				c.logger.Debug("namespace is not one this target maps; SchemaBot never managed it",
+					"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", namespace)
+				continue
+			}
+		}
+		if withheldFromTarget(canonical, unselected, selected) {
+			c.logger.Debug("namespace is left to another target by the targets entry; no notice for it",
+				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", canonical)
+			continue
+		}
+		stored[canonical] = namespace
+	}
+	if len(stored) == 0 {
+		return nil, nil
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var result []string
+	for _, canonical := range slices.Sorted(maps.Keys(stored)) {
+		_, applied, err := h.lookup(ctx, canonical)
+		if err != nil {
+			return nil, err
+		}
+		if !applied {
+			continue
+		}
+		if slices.Contains(ignored, canonical) {
+			c.logger.Debug("namespace is ignored by ignore_namespaces; no notice for it",
+				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", canonical)
+			continue
+		}
+		result = append(result, stored[canonical])
+	}
+	return result, nil
 }
 
 // read remembers each namespace apply's plans on this deployment addressed
@@ -2398,6 +2494,11 @@ func (c *LocalClient) appliedPlanIDs(ctx context.Context, apply *storage.Apply) 
 		return nil, fmt.Errorf("load the operations of completed apply %s on database %q: %w", apply.ApplyIdentifier, c.config.Database, err)
 	}
 	if len(ops) == 0 {
+		if apply.Deployment != "" && apply.Deployment != c.config.Database {
+			c.logger.Debug("completed apply ran on another deployment; it adds no schema files last applied",
+				append(apply.LogAttrs(), "operation_deployment", c.config.Database)...)
+			return nil, nil
+		}
 		return []int64{apply.PlanID}, nil
 	}
 	var planIDs []int64

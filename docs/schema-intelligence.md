@@ -2505,8 +2505,17 @@ resume re-plan withholds by the same rules the reviewed plan did. Tables a
 planner skips by their names are reported with the naming convention as the
 `reason`: `archive naming` on MySQL and PostgreSQL targets, and
 `leading underscore` on MySQL targets. PlanetScale targets skip tables whose
-names start with `_` without reporting them. The PR comment and CLI name the
+names start with `_` without reporting them. A PostgreSQL plan also reports the
+tables of a namespace SchemaBot managed before and the schema files no longer
+include, with `reason` `unmanaged namespace`: the plan drops nothing for it, and
+the PR comment and CLI say how to keep managing the tables or plan their drop
+(see [Removing a namespace](namespaces.md#removing-a-namespace)). The PR comment and CLI name the
 first 50 tables of a group and count the rest; the response lists them all.
+
+When the namespace name contains the plan's environment name, the way
+forward names the namespace's own directory ("Restore the schema directory that
+declared `nsx_development`") because a templated directory is not named after
+the namespace.
 
 A table the repository lists under `drop_tables` (see
 [Dropping Tables](namespaces.md#dropping-tables)) is not in those groups when

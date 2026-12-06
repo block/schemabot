@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/text/cases"
@@ -697,8 +698,9 @@ func WriteIgnoredNamespaces(ignored, unmatched []string) {
 // WriteExemptTables disclosure: one line per namespace holding live tables no
 // schema file declares that the plan leaves in place rather than dropping, so
 // a reader can tell an exempted table from a declared one. No-op when nothing
-// was exempted, which is the ordinary case.
-func WriteExemptTables(groups []*apitypes.ExemptTablesResponse) {
+// was exempted, which is the ordinary case. environment is the plan's, for the
+// wording that depends on it; empty when the caller has none.
+func WriteExemptTables(groups []*apitypes.ExemptTablesResponse, environment string) {
 	wrote := false
 	for _, group := range groups {
 		if group == nil || len(group.Tables) == 0 {
@@ -709,8 +711,11 @@ func WriteExemptTables(groups []*apitypes.ExemptTablesResponse) {
 		if more > 0 {
 			names += fmt.Sprintf(", and %d more", more)
 		}
-		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n",
-			group.Namespace, exemptCauseText(presentation.ExemptTablesCause(group.Reason)), names)
+		cause := presentation.ExemptTablesCause(group.Reason)
+		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", group.Namespace, exemptCauseText(cause), names)
+		if cause.UnmanagedNamespace {
+			fmt.Println("   " + presentation.UnmanagedNamespaceAction(group.Namespace, environment, strconv.Quote))
+		}
 		wrote = true
 	}
 	if wrote {

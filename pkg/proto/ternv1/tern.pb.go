@@ -1762,9 +1762,26 @@ type PlanRequest struct {
 	// nothing. An engine that does not support the list refuses a plan that
 	// carries it, and the engine refuses an entry that ignore_tables also
 	// withholds or that a schema file declares.
-	DropTables    []string `protobuf:"bytes,16,rep,name=drop_tables,json=dropTables,proto3" json:"drop_tables,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	DropTables []string `protobuf:"bytes,16,rep,name=drop_tables,json=dropTables,proto3" json:"drop_tables,omitempty"`
+	// The config's ignore_namespaces entries, resolved for the environment,
+	// whether or not a schema directory matched one. ignored_namespaces lists
+	// only the entries that removed a directory, so an entry whose directory is
+	// gone appears here alone. A plan reads this list to stay silent about a
+	// namespace the config says to leave alone.
+	IgnoreNamespaces []string `protobuf:"bytes,17,rep,name=ignore_namespaces,json=ignoreNamespaces,proto3" json:"ignore_namespaces,omitempty"`
+	// The namespaces the target's entry in its database's targets list selects,
+	// or empty when it selects none and so holds every declared namespace.
+	// unselected_namespaces lists only the left-out namespaces whose directory
+	// still exists, so a namespace whose directory is gone is left out of this
+	// target only by being absent from this list.
+	SelectedNamespaces []string `protobuf:"bytes,18,rep,name=selected_namespaces,json=selectedNamespaces,proto3" json:"selected_namespaces,omitempty"`
+	// Set on a plan a person reviews, so the plan reports namespaces the files
+	// leave out that SchemaBot never managed. An internal re-plan (a rollback,
+	// a dispatch or a resume) leaves it off: it plans only the namespaces its
+	// source changed, so every other namespace would read as unmanaged.
+	ReportUnmanagedNamespaces bool `protobuf:"varint,19,opt,name=report_unmanaged_namespaces,json=reportUnmanagedNamespaces,proto3" json:"report_unmanaged_namespaces,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *PlanRequest) Reset() {
@@ -1900,6 +1917,27 @@ func (x *PlanRequest) GetDropTables() []string {
 		return x.DropTables
 	}
 	return nil
+}
+
+func (x *PlanRequest) GetIgnoreNamespaces() []string {
+	if x != nil {
+		return x.IgnoreNamespaces
+	}
+	return nil
+}
+
+func (x *PlanRequest) GetSelectedNamespaces() []string {
+	if x != nil {
+		return x.SelectedNamespaces
+	}
+	return nil
+}
+
+func (x *PlanRequest) GetReportUnmanagedNamespaces() bool {
+	if x != nil {
+		return x.ReportUnmanagedNamespaces
+	}
+	return false
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses
@@ -6370,7 +6408,7 @@ const file_tern_proto_rawDesc = "" +
 	"tableCount\x1aW\n" +
 	"\x0fNamespacesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xd9\x05\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xf7\x06\n" +
 	"\vPlanRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12H\n" +
@@ -6391,7 +6429,10 @@ const file_tern_proto_rawDesc = "" +
 	"\x10direct_execution\x18\x0e \x01(\v2\x1e.tern.v1.DirectExecutionPolicyR\x0fdirectExecution\x123\n" +
 	"\x15unselected_namespaces\x18\x0f \x03(\tR\x14unselectedNamespaces\x12\x1f\n" +
 	"\vdrop_tables\x18\x10 \x03(\tR\n" +
-	"dropTables\x1aT\n" +
+	"dropTables\x12+\n" +
+	"\x11ignore_namespaces\x18\x11 \x03(\tR\x10ignoreNamespaces\x12/\n" +
+	"\x13selected_namespaces\x18\x12 \x03(\tR\x12selectedNamespaces\x12>\n" +
+	"\x1breport_unmanaged_namespaces\x18\x13 \x01(\bR\x19reportUnmanagedNamespaces\x1aT\n" +
 	"\x10SchemaFilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.tern.v1.SchemaFilesR\x05value:\x028\x01B\x14\n" +

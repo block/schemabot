@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/schema"
 )
 
 // desiredFileHolds is what a PostgreSQL schema file may declare, the fact
@@ -209,7 +210,7 @@ func undeclaredStatementMessage(kind statement.Kind) string {
 func refusedFileMessage(err error) string {
 	switch {
 	case errors.Is(err, statement.ErrEmptyDesired):
-		return "The file holds no statements. Declare a table or an enum type in it, or delete the file."
+		return "The file holds no statements. Declare a table or an enum type in it, or delete the file. To keep the namespace with no tables, make the file hold only the line `" + strings.TrimSpace(schema.EmptyNamespaceDeclaration) + "`"
 	case errors.Is(err, statement.ErrNoCreateTable):
 		return "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to."
 	default:

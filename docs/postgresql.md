@@ -1161,6 +1161,9 @@ This happens when:
 
 - A pull request deletes a table's file. Deleting every file in one namespace
   drops every table in it. Deleting every schema file fails the plan instead.
+  A namespace whose whole directory is gone plans no drop; the plan lists its
+  tables as no longer managed. See
+  [Removing a namespace](namespaces.md#removing-a-namespace).
 - You onboard an existing database, and some tables have no file yet.
 - Another tool creates a table in the namespace.
 

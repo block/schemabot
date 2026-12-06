@@ -640,6 +640,25 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-unmanaged-namespace"></a><strong>Postgres Plan (Unmanaged Namespace)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+ℹ️ Tables in `orders` are no longer managed by SchemaBot (no schema directory): `line_items`, `orders`
+
+Restore `orders/` to keep managing them, or keep it with only a `schema.sql` holding `-- This namespace is empty. Add CREATE TABLE declarations here.` to plan their drop.
+
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-no-changes-enum-label-kept"></a><strong>Postgres Plan (No Changes, Enum Label Kept)</strong></summary>
 
 
