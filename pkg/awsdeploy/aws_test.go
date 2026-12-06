@@ -97,3 +97,22 @@ func TestEnsureStateBucketFinishesAnEarlierSetup(t *testing.T) {
 	assert.False(t, created)
 	assert.Contains(t, fake.requests, "PUT versioning")
 }
+
+// The shop sample marker is written once the sample loads, read by the next
+// create so it does not load the sample twice, and cleared by destroy.
+func TestSeedMarker(t *testing.T) {
+	fake := &fakeS3{}
+	client := fakeS3Client(t, fake)
+
+	seeded, err := Seeded(t.Context(), client, "schemabot-tfstate", "schemabot")
+	require.NoError(t, err)
+	assert.False(t, seeded)
+
+	require.NoError(t, MarkSeeded(t.Context(), client, "schemabot-tfstate", "schemabot"))
+	seeded, err = Seeded(t.Context(), client, "schemabot-tfstate", "schemabot")
+	require.NoError(t, err)
+	assert.True(t, seeded)
+
+	require.NoError(t, ClearSeeded(t.Context(), client, "schemabot-tfstate", "schemabot"))
+	assert.Equal(t, []string{"HEAD", "PUT", "HEAD", "DELETE"}, fake.requests)
+}
