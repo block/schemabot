@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ const followFetchLimit = 500
 type LogsCmd struct {
 	ApplyIDArg  string `arg:"" optional:"" help:"Apply ID (positional)" name:"apply_id"`
 	Database    string `short:"d" help:"Database name (required unless apply_id provided)"`
-	Environment string `short:"e" help:"Target environment (required unless apply_id provided)"`
+	Environment string `short:"e" help:"Target environment (required unless apply_id provided; an apply_id is found without it)"`
 	ApplyID     string `short:"a" help:"Apply ID (e.g., apply_abc123)" name:"apply-id"`
 	Limit       int    `short:"n" help:"Show the newest N log entries" default:"50"`
 	Follow      bool   `short:"f" help:"Print the newest N entries, then poll for new ones until interrupted"`
@@ -69,6 +70,32 @@ func (cmd *LogsCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	scope := client.LogScope{Target: cmd.Target, Shard: cmd.Shard}
+	if cmd.ApplyID != "" && cmd.Environment != "" {
+		noteLogsEnvironmentMismatch(ep, cmd.ApplyID, cmd.Environment)
+	}
+	err = cmd.readLogs(ctx, ep, scope)
+	if cmd.ApplyID != "" {
+		return applyNotFoundOr(cmd.ApplyID, err)
+	}
+	return err
+}
+
+// noteLogsEnvironmentMismatch tells an operator who named an environment that
+// the apply whose logs they asked for ran in another one. The logs response
+// does not name the environment, so one read of the apply finds it. The note
+// goes to stderr, so the logs, text or JSON, stay clean on stdout. A read that
+// fails adds nothing here: the logs read that follows reports its own failure.
+func noteLogsEnvironmentMismatch(endpoint, applyID, environment string) {
+	progress, err := client.GetProgress(endpoint, applyID)
+	if err != nil {
+		slog.Debug("could not read the apply to compare its environment", "apply_id", applyID, "error", err)
+		return
+	}
+	noteApplyEnvironmentMismatch(applyID, environment, progress.Environment)
+}
+
+// readLogs reads or follows the logs the command asked for.
+func (cmd *LogsCmd) readLogs(ctx context.Context, ep string, scope client.LogScope) error {
 	switch {
 	case cmd.Follow && cmd.Deployment != "":
 		return followDeploymentLogs(ctx, ep, cmd.ApplyID, cmd.Deployment, scope, cmd.Limit)

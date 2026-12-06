@@ -1670,7 +1670,8 @@ started shard's own figure.
 GET /api/progress/apply/apply-example-74
 ```
 
-Response excerpt (illustrative values):
+Response excerpt while the apply runs (illustrative values); once it settles,
+`engine` reads `postgres`, as described under `engine` above:
 
 ```json
 {

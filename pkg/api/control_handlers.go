@@ -321,7 +321,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return nil, nil, fmt.Errorf("load apply %s for rollback: %w", req.ApplyIdentifier, err)
 	}
 	if apply == nil {
-		return nil, nil, controlHTTPErrorf(http.StatusNotFound, "apply not found: %s. Check the apply ID.", req.ApplyIdentifier)
+		return nil, nil, controlHTTPCodeErrorf(http.StatusNotFound, apitypes.ErrCodeNotFound, "no schema change found for apply %q on this server; check the ID against the applies schemabot status lists", req.ApplyIdentifier)
 	}
 
 	if err := validateRollbackSourceScope(req, apply); err != nil {
@@ -677,7 +677,13 @@ func (s *Service) writeControlError(w http.ResponseWriter, opName string, apply 
 		s.writeErrorCode(w, status, code, controlInternalFailureMessage(opName, apply))
 	} else {
 		s.logger.Warn(opName+" rejected", attrs...)
-		s.writeErrorCode(w, status, ControlOperationErrorCode(err), opName+" rejected: "+err.Error())
+		code := ControlOperationErrorCode(err)
+		message := opName + " rejected: " + err.Error()
+		if code == apitypes.ErrCodeNotFound {
+			// An absence is a sentence of its own, as status words it.
+			message = err.Error()
+		}
+		s.writeErrorCode(w, status, code, message)
 	}
 }
 
