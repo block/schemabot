@@ -927,7 +927,7 @@ func TestApplyCmd_JSONOutputNamesTheUnsafeChanges(t *testing.T) {
 
 			require.Error(t, runErr)
 			assert.NotErrorIs(t, runErr, ErrSilent, "nothing else reports the refusal in JSON mode")
-			assert.Equal(t, "apply blocked: 1 unsafe change(s) detected (legacy: drops a table); to proceed with these destructive changes, re-run with: "+cliname.Name()+" "+tc.rerun, runErr.Error())
+			assert.Equal(t, "apply blocked by 1 unsafe change(s) (legacy: drops a table). To proceed with these destructive changes, rerun with '"+cliname.Name()+" "+tc.rerun+"'.", runErr.Error())
 			assert.NotContains(t, out, "Apply blocked", "the human warning is not printed in JSON mode:\n%s", out)
 			assert.NotContains(t, *paths, "/api/apply")
 		})

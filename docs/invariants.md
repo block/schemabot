@@ -1824,6 +1824,15 @@ make, and saying so plainly is the actionable answer. What it rules out is a dea
 condition and leaves the operator to infer the remedy from the code. This has a hard boundary in
 AV-8: guidance is written by SchemaBot, never assembled out of an untrusted error string.
 
+An error a surface shows reads as one prefix and then SchemaBot's own sentences, never a chain of
+the internal prefixes callers wrapped around it on the way up. An error that carries a message
+SchemaBot wrote is shown by that message alone, and the wrapping context stays in the logs.
+*Enforced:* the CLI's top-level printer (`displayText` in `pkg/cmd/cli/cli.go`, for the terminal
+line and the JSON error alike) shows the message of the outermost error that implements
+`usermsg.Messager` (`pkg/cmd/internal/usermsg/usermsg.go`), and `userMessageRegistry` in
+`pkg/cmd/commands/user_message_test.go` holds every implementer's message to that shape and fails
+for an implementer it does not list.
+
 ### UX-5: One vocabulary, one meaning, every surface
 
 The severity glyphs are a closed set with fixed meanings, and they mean the same thing wherever

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/alecthomas/kong"
@@ -212,15 +213,15 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 	}{
 		"absence the command decided": {
 			err:  &commands.NotFoundError{Message: `no schema change found for apply "apply-1" on this server`},
-			want: `{"error":{"code":"not_found","message":"no schema change found for apply \"apply-1\" on this server"}}`,
+			want: `{"error":{"code":"not_found","message":"no schema change found for apply \"apply-1\" on this server."}}`,
 		},
 		"unsafe change the command refused": {
-			err:  &commands.UnsafeChangesBlockedError{Summary: "apply blocked: 1 unsafe change(s) detected (legacy: drops a table)"},
-			want: `{"error":{"code":"unsafe_opt_in_required","message":"apply blocked: 1 unsafe change(s) detected (legacy: drops a table)"}}`,
+			err:  &commands.UnsafeChangesBlockedError{Summary: "apply blocked by 1 unsafe change(s) (legacy: drops a table). Rerun with 'schemabot apply -e staging --allow-unsafe'."},
+			want: `{"error":{"code":"unsafe_opt_in_required","message":"apply blocked by 1 unsafe change(s) (legacy: drops a table). Rerun with 'schemabot apply -e staging --allow-unsafe'."}}`,
 		},
 		"server error code": {
-			err:  fmt.Errorf("get logs: %w", &client.APIError{Status: 404, ErrorCode: "not_found", Message: "apply not found"}),
-			want: `{"error":{"code":"not_found","message":"get logs: apply not found"}}`,
+			err:  fmt.Errorf("get logs: %w", &client.APIError{Status: 404, ErrorCode: "not_found", Message: "apply not found", Authored: true}),
+			want: `{"error":{"code":"not_found","message":"apply not found."}}`,
 		},
 		"plain error": {
 			err:  errors.New("dial tcp: connection refused\x1b[2J"),
@@ -420,5 +421,42 @@ func TestReportFailureAnswersInJSONForAHostBinary(t *testing.T) {
 		var out bytes.Buffer
 		assert.Zero(t, reportCommandFailure(&out, parse("stop", "apply-1", "-e", "staging", "--json"), nil))
 		assert.Empty(t, out.String())
+	})
+}
+
+// An error that carries a message SchemaBot wrote is printed as one "Error:"
+// and that message, however many layers callers wrapped around it, on the
+// terminal and in JSON alike, so an operator reads SchemaBot's sentences and
+// none of the internal prefixes on the way up (UX-4). An answer SchemaBot did
+// not write, such as a proxy's error page, declines, and prints as it arrived.
+func TestAnErrorPrintsAsOnePrefixAndSchemaBotsOwnSentences(t *testing.T) {
+	refusal := &commands.NotFoundError{Message: `no schema change found for apply "apply-af39a664d723466a" on this server; check the ID against the applies schemabot status lists`}
+	message := `no schema change found for apply "apply-af39a664d723466a" on this server; check the ID against the applies schemabot status lists.`
+	wrapped := fmt.Errorf("get progress: %w", fmt.Errorf("resolve apply apply-af39a664d723466a: %w", refusal))
+
+	t.Run("text", func(t *testing.T) {
+		stderr := captureMainStderr(t, func() { reportFailure(io.Discard, jsonErrorNone, "", wrapped) })
+		assert.Equal(t, "Error: "+message+"\n", stderr)
+	})
+	t.Run("json", func(t *testing.T) {
+		var out bytes.Buffer
+		reportFailure(&out, jsonErrorLine, "", wrapped)
+		assert.Equal(t, `{"error":{"code":"not_found","message":`+strconv.Quote(message)+`}}`+"\n", out.String())
+	})
+	t.Run("server answer", func(t *testing.T) {
+		apiErr := &client.APIError{Status: 409, ErrorCode: "active_apply_exists", Message: "apply apply-other is still running on orders. Wait for it to finish", Authored: true}
+		stderr := captureMainStderr(t, func() { reportFailure(io.Discard, jsonErrorNone, "", fmt.Errorf("apply orders: %w", apiErr)) })
+		assert.Equal(t, "Error: apply apply-other is still running on orders. Wait for it to finish.\n", stderr)
+	})
+	t.Run("an answer that is not SchemaBot's keeps the chain", func(t *testing.T) {
+		proxy := &client.APIError{Status: 502, Message: "HTTP 502: bad gateway"}
+		stderr := captureMainStderr(t, func() { reportFailure(io.Discard, jsonErrorNone, "", fmt.Errorf("get logs: %w", proxy)) })
+		assert.Equal(t, "Error: get logs: HTTP 502: bad gateway\n", stderr)
+	})
+	t.Run("an error with no message of its own prints as it is", func(t *testing.T) {
+		stderr := captureMainStderr(t, func() {
+			reportFailure(io.Discard, jsonErrorNone, "", fmt.Errorf("read schema: %w", errors.New("permission denied")))
+		})
+		assert.Equal(t, "Error: read schema: permission denied\n", stderr)
 	})
 }

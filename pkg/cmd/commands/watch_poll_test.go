@@ -277,7 +277,7 @@ func TestProgressPoller_FailsAfterConsecutiveTransientFailures(t *testing.T) {
 	require.Error(t, err)
 	var connErr *client.ConnectionError
 	require.ErrorAs(t, err, &connErr)
-	assert.Contains(t, err.Error(), "fetch progress for apply "+scriptedApplyID+": 10 consecutive attempts failed")
+	assert.Contains(t, err.Error(), "could not fetch progress for apply "+scriptedApplyID+" after 10 consecutive attempts")
 	assert.Contains(t, err.Error(), "this watch does not affect the apply; watch it again with 'schemabot progress "+scriptedApplyID+"'")
 	assert.Len(t, *waits, maxConsecutiveProgressFailures-1)
 	assert.Equal(t, maxConsecutiveProgressFailures-1, strings.Count(out, "Progress unavailable, retrying"))

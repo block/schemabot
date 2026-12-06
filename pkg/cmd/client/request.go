@@ -23,6 +23,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -252,6 +253,11 @@ type APIError struct {
 	ErrorCode string // Error code from API response (e.g., "not_found", "storage_error")
 	Message   string
 
+	// Authored is set when the answer was SchemaBot's own JSON error, so
+	// Message is a sentence the server wrote and not the start of whatever
+	// else answered, such as a proxy's error page.
+	Authored bool
+
 	// Blockers, OverrideRequest and OverrideOnReason are set on a
 	// change_gate_refused answer: what refused the change, the override
 	// request SchemaBot recorded for the caller, if any, and whether a repeat
@@ -291,6 +297,17 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return e.Message
+}
+
+// UserMessage is the server's message when the answer was SchemaBot's own
+// JSON error, which the server wrote as complete sentences for the operator.
+// A body from anything else, such as a proxy's error page, is not SchemaBot's
+// to vouch for, so it declines and the printer shows it as it arrived.
+func (e *APIError) UserMessage() string {
+	if !e.Authored {
+		return ""
+	}
+	return usermsg.EndSentence(e.Message)
 }
 
 // RetryAfter reports whether this request should be retried and how long to
@@ -576,6 +593,7 @@ func parseAPIError(resp *http.Response, body []byte) *APIError {
 	}
 	var errResp apitypes.ErrorResponse
 	if json.Unmarshal(body, &errResp) == nil {
+		apiErr.Authored = errResp.Error != ""
 		apiErr.ErrorCode = errResp.ErrorCode
 		apiErr.RetryAfterSeconds = errResp.RetryAfterSeconds
 		apiErr.Blockers = errResp.Blockers

@@ -977,7 +977,7 @@ func WriteUnsafeChangesBlocked(changes []UnsafeChange, rerun []string) {
 // name so it runs as pasted. rerun is built as for WriteUnsafeChangesBlocked.
 func UnsafeChangesBlockedSummary(changes []UnsafeChange, rerun []string) string {
 	findings := unsafeFindingLines(changes)
-	return fmt.Sprintf("apply blocked: %d unsafe change(s) detected (%s); to proceed with these destructive changes, re-run with: %s",
+	return fmt.Sprintf("apply blocked by %d unsafe change(s) (%s). To proceed with these destructive changes, rerun with '%s'.",
 		len(findings), strings.Join(findings, "; "), cliname.Command(rerun...))
 }
 

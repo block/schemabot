@@ -748,7 +748,7 @@ func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, 
 	if output == OutputFormatJSON {
 		summary := templates.UnsafeChangesBlockedSummary(unsafeChanges, retry)
 		if override == "" && anyFreezeInEffect(planResult.Freezes) {
-			summary += "; " + templates.FrozenRetrySummary(environment, planResult.Freezes)
+			summary += " " + templates.FrozenRetrySummary(environment, planResult.Freezes)
 		}
 		return &UnsafeChangesBlockedError{Summary: summary}
 	}

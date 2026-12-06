@@ -50,10 +50,10 @@ func (cmd *LogsCmd) Run(ctx context.Context, g *Globals) error {
 	// When apply ID is provided, database is not required
 	if cmd.ApplyID == "" {
 		if cmd.Database == "" {
-			return fmt.Errorf("--database is required (or provide an apply_id)")
+			return &usageError{message: "a database or an apply ID is required. Rerun with -d <database> -e <environment>, or pass the apply ID."}
 		}
 		if cmd.Environment == "" {
-			return fmt.Errorf("--environment is required (or provide an apply_id)")
+			return &usageError{message: "an environment is required unless you pass an apply ID. Rerun with -e <environment>."}
 		}
 	}
 	if cmd.Deployment != "" && cmd.ApplyID == "" {
@@ -580,7 +580,7 @@ func followFailureOutcome(err error, failures int, pacing followPacing) (time.Du
 		return 0, fmt.Errorf("stopped following logs: %w", err)
 	}
 	if failures >= maxConsecutiveProgressFailures {
-		return 0, fmt.Errorf("stopped following logs after %d consecutive failed polls; following logs does not affect the apply; run the same logs command again to keep following: %w", failures, err)
+		return 0, authored(fmt.Sprintf("stopped following logs after %d consecutive failed polls; following logs does not affect the apply; run the same logs command again to keep following", failures), err)
 	}
 	wait := pacing.retryWait(err, failures)
 	fmt.Fprintf(os.Stderr, "Warning: failed to fetch logs (attempt %d/%d), retrying in %s: %s\n",

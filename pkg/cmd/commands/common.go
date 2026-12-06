@@ -23,6 +23,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -107,9 +108,23 @@ func (cf *ControlFlags) Resolve(g *Globals) (string, error) {
 // RequireApplyID returns an error if ApplyID is not set.
 func (cf *ControlFlags) RequireApplyID() error {
 	if cf.ApplyID == "" {
-		return fmt.Errorf("apply_id is required")
+		return applyIDRequired()
 	}
 	return nil
+}
+
+// usageError is a command run without something it needs. Its message is
+// SchemaBot's own sentences and ends in what to run instead.
+type usageError struct{ message string }
+
+func (e *usageError) Error() string       { return e.message }
+func (e *usageError) UserMessage() string { return usermsg.EndSentence(e.message) }
+
+// applyIDRequired is the refusal of a command that acts on an apply and was
+// not told which one.
+func applyIDRequired() error {
+	return &usageError{message: fmt.Sprintf("an apply ID is required. Find it with '%s'.",
+		cliname.Command("status", "-d", "<database>"))}
 }
 
 // ErrSilent is returned when an error condition has already been displayed
@@ -583,10 +598,10 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 // requireControlScope validates the explicit fields that scope a control operation.
 func requireControlScope(applyID, environment string) error {
 	if applyID == "" {
-		return fmt.Errorf("apply_id is required")
+		return applyIDRequired()
 	}
 	if environment == "" {
-		return fmt.Errorf("--environment is required")
+		return &usageError{message: "an environment is required. Rerun with -e <environment>."}
 	}
 	return nil
 }

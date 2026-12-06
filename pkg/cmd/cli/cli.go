@@ -21,6 +21,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -271,6 +272,18 @@ func reportFailure(stdout io.Writer, format jsonErrorFormat, color string, err e
 	fmt.Fprint(os.Stderr, errorLine(color, "Error", err))
 }
 
+// displayText is the text main shows for err. An error in the chain that
+// carries a message SchemaBot wrote supplies the whole of it, so the prefixes
+// callers wrapped around that error never reach the operator, and the text
+// is one "Error:" followed by SchemaBot's own sentences. Any other error is
+// shown as it is.
+func displayText(err error) string {
+	if message, ok := usermsg.Of(err); ok {
+		return message
+	}
+	return err.Error()
+}
+
 // errorLine is the line main writes to the operator's terminal to report err:
 // the label ("Error" or "Warning"), then the text of err, wrapped in color
 // when one is given. An error a command returns can quote the server, or a
@@ -279,7 +292,7 @@ func reportFailure(stdout io.Writer, format jsonErrorFormat, color string, err e
 // The color is main's own and is added around the cleaned text. main writes to
 // stderr only through this function.
 func errorLine(color, label string, err error) string {
-	line := label + ": " + ui.TerminalSafe(err.Error())
+	line := label + ": " + ui.TerminalSafe(displayText(err))
 	if color != "" {
 		line = color + line + templates.ANSIReset
 	}
@@ -334,10 +347,10 @@ type jsonErrorBody struct {
 }
 
 // writeJSONError writes err to w as a jsonError in the given format. Like
-// errorLine, it removes control runes from the text, which can quote the
-// server.
+// errorLine, it writes the text displayText chooses and removes control runes
+// from it, which can quote the server.
 func writeJSONError(w io.Writer, format jsonErrorFormat, err error) {
-	body := jsonErrorBody{Message: ui.TerminalSafe(err.Error())}
+	body := jsonErrorBody{Message: ui.TerminalSafe(displayText(err))}
 	var coded interface{ ErrorCode() string }
 	var apiErr *client.APIError
 	switch {
