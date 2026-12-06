@@ -85,8 +85,6 @@ func TestWriterWithoutColorStripsEveryEscape(t *testing.T) {
 	assert.Equal(t, "✓ connected red", b.String())
 }
 
-// The logo is five lines of drawing with the name and the task beside it.
-// Without color the drawing cannot be seen, so it is the one-line heading.
 // The animated heading reads the same as Brand, and its colors move with
 // the frame and come round again after a full cycle. Without color it is
 // the plain heading.
