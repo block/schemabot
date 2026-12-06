@@ -183,6 +183,9 @@ type ShardProgress struct {
 	RowsTotal       int64
 	ETASeconds      int64
 	PercentComplete int
+	// Started is true when the target reported that it started the change,
+	// for a target rolled up across a rollout's targets.
+	Started         bool
 	CutoverAttempts int
 	// ChecksumRowsChecked and ChecksumRowsTotal are how far a checksumming
 	// target's verify has got, once its engine reports a total.

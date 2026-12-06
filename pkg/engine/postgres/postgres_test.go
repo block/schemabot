@@ -1950,7 +1950,7 @@ func TestRefuseTableDeclaredTwice(t *testing.T) {
 			files: map[string]string{
 				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY",
 			},
-			wantErr: `public/users.sql, line 1: The statement has a syntax error`,
+			wantErr: `public/users.sql, line 1: The parser stopped at column`,
 		},
 	}
 	for _, tc := range tests {
