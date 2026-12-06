@@ -79,7 +79,7 @@ func TestPlanListsSyntaxErrorsAndFileRefusalsTogether(t *testing.T) {
 
 	assert.Equal(t, "public/broken.sql", refused.Problems[0].File)
 	assert.Equal(t, 1, refused.Problems[0].Line)
-	assert.Contains(t, refused.Problems[0].Message, "The statement has a syntax error at column")
+	assert.Contains(t, refused.Problems[0].Message, "The parser stopped at column")
 
 	assert.Equal(t, engine.PlanProblem{
 		File:    "public/indexes.sql",

@@ -332,7 +332,7 @@ func TestCancelCmdAsksBeforeCancelling(t *testing.T) {
 		require.NoError(t, err)
 		assertSentOnce(t, *requests)
 		assert.Contains(t, out, "✖ Schema change cancelled")
-		assert.Contains(t, out, "Cancelled:   2 table(s)")
+		assert.Contains(t, out, "Cancelled:   2 tables")
 	})
 }
 
@@ -352,8 +352,8 @@ func TestCancelCmdCancelsAStoppedSchemaChange(t *testing.T) {
 	assert.Equal(t, "✖ Schema change cancelled\n\n"+
 		"Database:    orders\n"+
 		"Environment: staging\n"+
-		"Cancelled:   2 table(s)\n"+
-		"Skipped:     1 table(s) (already terminal)\n\n"+
+		"Cancelled:   2 tables\n"+
+		"Skipped:     1 table (already terminal)\n\n"+
 		"This schema change cannot be resumed.\n", out)
 }
 
@@ -394,7 +394,7 @@ func TestCancelCmdReportsACancelThatHasNotTakenEffect(t *testing.T) {
 			assert.Equal(t, "⏳ Cancel requested\n\n"+
 				"Database:    orders\n"+
 				"Environment: staging\n"+
-				"Cancelling:  1 table(s)\n\n"+
+				"Cancelling:  1 table\n\n"+
 				tc.recorded+
 				"A new apply is refused until it ends.\n\n"+
 				"To watch it end:\n"+
@@ -426,7 +426,7 @@ func TestCancelCmdReportsACancelStillPendingOnAFailedRollout(t *testing.T) {
 	assert.Equal(t, "⏳ Cancel requested\n\n"+
 		"Database:    orders\n"+
 		"Environment: staging\n"+
-		"Cancelling:  1 table(s)\n\n"+
+		"Cancelling:  1 table\n\n"+
 		"The cancel is recorded. The schema change ended "+state.Apply.Failed+", and the cancel ends any part still running when SchemaBot next picks it up.\n"+
 		"A new apply is refused until it ends.\n\n"+
 		"To watch it end:\n"+
@@ -482,7 +482,7 @@ func TestCancelCmdReportsASchemaChangeThatEndedFirst(t *testing.T) {
 // cancel or leaving the operator waiting for one. The command exits non-zero,
 // so a script never takes the running schema change for a cancelled one.
 func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
-	const reason = "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
+	const reason = "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"
 	server, requests := serveControlTestStub(t, controlTestStub{
 		applyState:  state.Apply.Running,
 		controlPath: "/api/cancel",
@@ -515,7 +515,7 @@ func TestCancelCmdReportsADeclinedCancel(t *testing.T) {
 // also keeps the question, since the declined cancel stays pending and ends
 // the schema change before that step starts.
 func TestCancelCmdRefusesBeforeAskingWhenTheRunningStepCannotBeCancelled(t *testing.T) {
-	const reason = "A running constraint validation cannot be cancelled: it ends on its own within 1d, and leaves the constraint NOT VALID if the scan does not finish"
+	const reason = "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint NOT VALID if the scan runs out of time"
 	declining := map[string]string{apitypes.CancelDeclineMetadataKey: reason}
 
 	t.Run("refused before the prompt", func(t *testing.T) {
@@ -998,8 +998,8 @@ func TestStartCmdWatchesTheSchemaChangeItStarts(t *testing.T) {
 	assert.Equal(t, "▶️  Schema change resumed\n\n"+
 		"Database:    orders\n"+
 		"Environment: staging\n"+
-		"Resumed:     3 table(s)\n"+
-		"Skipped:     1 table(s) (already complete)\n\n"+
+		"Resumed:     3 tables\n"+
+		"Skipped:     1 table (already complete)\n\n"+
 		"Resuming from checkpoint...\n\n"+
 		controlWatchMarker, out)
 	assertWatchedOnce(t, server.URL, *watches)

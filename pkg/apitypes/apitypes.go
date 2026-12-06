@@ -121,6 +121,7 @@ const (
 	ErrCodeSchemaRefused           = "schema_refused"            // Plan refused for the declared schema as written; follow the remedy the error names, then plan again, since an immediate retry gets the same answer
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
 	ErrCodeAlreadyFinished         = "already_finished"          // Stop or cancel refused: the schema change already finished, so the command has nothing to act on
+	ErrCodeStoppedAfterStart       = "stopped_after_start"       // Start refused: a stop sent after it keeps the schema change stopped; send a new start to resume it
 	ErrCodeStopUnsupportedCancel   = "stop_unsupported_cancel"   // Stop refused: the engine can't pause this schema change; cancel ends it
 	ErrCodeStopUnsupportedFinishes = "stop_unsupported_finishes" // Stop refused: the engine can't pause this schema change, which finishes on its own; follow its progress
 	ErrCodeStopUnsupported         = "stop_unsupported"          // Stop refused: the engine can't pause this schema change; cancel ends it, and progress follows it if it finishes on its own
@@ -1079,6 +1080,12 @@ type ControlRequest struct {
 	// (ControlStatusAlreadyHandled) and is not run again. Only in-process
 	// callers set it: the HTTP routes never read it.
 	CommandID string `json:"-"`
+	// SentAt is when the operator sent the command, for a caller that can
+	// deliver it late, such as a PR comment that waits in the event inbox. A
+	// start sent before the apply's latest stop is refused, so a late start
+	// never undoes a stop sent after it. Only in-process callers set it: the
+	// HTTP routes never read it, and a zero SentAt skips the check.
+	SentAt time.Time `json:"-"`
 }
 
 // =============================================================================
@@ -2433,6 +2440,9 @@ const (
 type StopResponse struct {
 	Accepted     bool   `json:"accepted"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// StoppedCount is the number of tables the stop acts on, and SkippedCount
+	// the tables that had already finished. A table is one table on one
+	// rollout member, however many tasks it carries.
 	StoppedCount int64  `json:"stopped_count"`
 	SkippedCount int64  `json:"skipped_count"`
 	Status       string `json:"status,omitempty"`
@@ -2440,8 +2450,11 @@ type StopResponse struct {
 
 // CancelResponse is the HTTP response for POST /api/cancel.
 type CancelResponse struct {
-	Accepted       bool   `json:"accepted"`
-	ErrorMessage   string `json:"error_message,omitempty"`
+	Accepted     bool   `json:"accepted"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	// CancelledCount is the number of tables the cancel acts on, and
+	// SkippedCount the tables that had already finished. A table is one table
+	// on one rollout member, however many tasks it carries.
 	CancelledCount int64  `json:"cancelled_count"`
 	SkippedCount   int64  `json:"skipped_count"`
 	Status         string `json:"status,omitempty"`
@@ -2458,6 +2471,9 @@ type StartResponse struct {
 	Accepted     bool   `json:"accepted"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// SkippedCount is the number of tables that had already finished, and
+	// StartedCount the tables the start resumes. A table is one table on one
+	// rollout member, however many tasks it carries.
 	SkippedCount int64  `json:"skipped_count"`
 	Status       string `json:"status,omitempty"`
 	StartedCount int64  `json:"started_count"`
@@ -2517,13 +2533,13 @@ type ProgressResponse struct {
 	// against this apply, so a caller that issued one can tell whether it took
 	// effect. Set only on apply-id lookups.
 	ControlRequests []ControlRequestOutcome `json:"control_requests,omitempty"`
-	// LeftConstraints names the constraints a cancelled schema change added
+	// LeftConstraints names the constraints a cancelled or failed schema change added
 	// and could not remove, which still check writes on the target. Empty
 	// when nothing it added is left.
 	LeftConstraints []LeftConstraint `json:"left_constraints,omitempty"`
 }
 
-// LeftConstraint is one constraint a cancelled schema change left on a live
+// LeftConstraint is one constraint a cancelled or failed schema change left on a live
 // table, and what SchemaBot is doing about it.
 type LeftConstraint struct {
 	// Deployment is the deployment whose target holds the constraint.
@@ -2536,6 +2552,9 @@ type LeftConstraint struct {
 	Effect string `json:"effect"`
 	// Removal is the statement that drops it.
 	Removal string `json:"removal"`
+	// Outcome is how the schema change that added it ended: "cancelled" or
+	// "failed".
+	Outcome string `json:"outcome"`
 	// Retrying reports that SchemaBot still retries dropping it. It is false
 	// once SchemaBot stopped retrying, which leaves the drop to the operator.
 	Retrying bool `json:"retrying"`
@@ -2706,14 +2725,18 @@ type TableProgressResponse struct {
 	// The engine's throttler is pausing this table's active phase (row copy or
 	// checksum verification). ThrottleReason names the signal for display and is
 	// empty when Throttled is false.
-	Throttled      bool                     `json:"throttled,omitempty"`
-	ThrottleReason string                   `json:"throttle_reason,omitempty"`
-	IsInstant      bool                     `json:"is_instant,omitempty"`
-	ProgressDetail string                   `json:"progress_detail,omitempty"`
-	TaskID         string                   `json:"task_id,omitempty"`
-	StartedAt      string                   `json:"started_at,omitempty"`
-	CompletedAt    string                   `json:"completed_at,omitempty"`
-	Shards         []*ShardProgressResponse `json:"shards,omitempty"`
+	Throttled      bool   `json:"throttled,omitempty"`
+	ThrottleReason string `json:"throttle_reason,omitempty"`
+	IsInstant      bool   `json:"is_instant,omitempty"`
+	// ConstraintsRemoved marks a completed table whose constraints SchemaBot
+	// removed after the apply failed or was cancelled: the statement ran, but
+	// what it added is no longer on the table.
+	ConstraintsRemoved bool                     `json:"constraints_removed,omitempty"`
+	ProgressDetail     string                   `json:"progress_detail,omitempty"`
+	TaskID             string                   `json:"task_id,omitempty"`
+	StartedAt          string                   `json:"started_at,omitempty"`
+	CompletedAt        string                   `json:"completed_at,omitempty"`
+	Shards             []*ShardProgressResponse `json:"shards,omitempty"`
 }
 
 // ShardProgressResponse contains per-shard progress for Vitess schema changes.

@@ -402,7 +402,8 @@ func TestOutputMultiEnvPlanResult_IdenticalPlans(t *testing.T) {
 
 	// Should NOT show separate environment headers for identical plans
 	assert.NotContains(t, output, "Staging\n", "Expected no separate 'Staging' header for identical plans")
-	assert.NotContains(t, output, "Production\n", "Expected no separate 'Production' header for identical plans")
+	assert.NotContains(t, output, "\nProduction\n", "Expected no separate 'Production' header for identical plans")
+	assert.Contains(t, output, "Staging & Production")
 }
 
 // The combined plan of identical environments names no environment, as the

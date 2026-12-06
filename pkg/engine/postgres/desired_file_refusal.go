@@ -105,7 +105,7 @@ func desiredFileProblems(file, content string, err error) []engine.PlanProblem {
 		return []engine.PlanProblem{{
 			File:      file,
 			Line:      syntaxErr.Line,
-			Message:   fmt.Sprintf("The statement has a syntax error at column %d: %s. Correct it in this file.", syntaxErr.Column, syntaxErr.Message),
+			Message:   fmt.Sprintf("The parser stopped at column %d: %s. Correct it in this file.", syntaxErr.Column, syntaxErr.Message),
 			Statement: syntaxErr.SourceLine,
 		}}
 	}

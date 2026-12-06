@@ -238,27 +238,74 @@ func settledApplyLogEligibility(d Dialect, age time.Duration) (string, []any) {
 }
 
 // settledApplyLogPageQuery renders the statement that selects one page of apply
-// log ids belonging to applies that pass the eligibility test from
-// settledApplyLogEligibility, which supplies the settled states it binds. The
-// page limit is bound after them.
+// log ids, each with the completed_at, state, and id of its apply, belonging to
+// applies that pass the eligibility test from settledApplyLogEligibility. When
+// startAfterCursor is set, it also keeps only applies after a cursor. It binds
+// the settled states the eligibility test supplies, then, when startAfterCursor
+// is set, the cursor's completed_at three times, its state twice, and its apply
+// id, then the page limit.
 //
-// The order is the parent apply's completed_at and nothing else, so both
-// databases read the page through the applies completed_at index and probe
-// apply_logs by apply_id, and stop once the page is full. Ordering by the log id
-// would let the database walk apply_logs from the start to avoid a sort, and a
-// call that finds nothing left to delete would then scan the whole table,
-// including the logs of stopped and recent applies. Adding the apply id or the
-// log id after completed_at is no better: the index does not provide that order,
-// so MySQL would read and sort every matching log before it could apply the limit.
-func settledApplyLogPageQuery(eligible string) string {
+// The order is the parent apply's (completed_at, state, id), which is the order
+// of the applies completed_at index: MySQL's InnoDB index on (completed_at,
+// state) carries the primary key after them, and PostgreSQL's index on the same
+// pair hands the rows over sorted by both, leaving only the apply id to sort
+// within one (completed_at, state) group. So both databases read the page
+// through that index, probe apply_logs by apply_id, and stop once the page is
+// full. The apply id makes the order total, so applies that completed in the
+// same second come in the same order on every call, and the entries of one apply
+// are next to each other in the page. Ordering by the log id would let the
+// database walk apply_logs from the start to avoid a sort, and a call that finds
+// nothing left to delete would then scan the whole table, including the logs of
+// stopped and recent applies. Ordering by (completed_at, id) without the state
+// is no better: the index does not provide that order, so MySQL would read and
+// sort every matching log before it could apply the limit.
+//
+// The cursor test keeps an apply that completed after the cursor's apply, or in
+// the same instant with a later state, or in the same instant and state with a
+// higher id. It leads with completed_at >= the cursor's so both databases start
+// the index range at the cursor, and a call skips the applies before it instead
+// of probing them. The test is spelled out column by column rather than as a
+// row comparison because MySQL builds an index range from this form that
+// starts exactly at the cursor, and does not from a row comparison, with which
+// it can read every apply from the cursor to the cutoff and sort them.
+func settledApplyLogPageQuery(eligible string, startAfterCursor bool) string {
+	after := ""
+	if startAfterCursor {
+		after = `
+			AND a.completed_at >= ?
+			AND (a.completed_at > ?
+				OR (a.completed_at = ? AND (a.state > ? OR (a.state = ? AND a.id > ?))))`
+	}
 	return `
-		SELECT l.id
+		SELECT l.id, a.completed_at, a.state, a.id
 		FROM apply_logs l
 		JOIN applies a ON a.id = l.apply_id
-		WHERE ` + eligible + `
-		ORDER BY a.completed_at
+		WHERE ` + eligible + after + `
+		ORDER BY a.completed_at, a.state, a.id
 		LIMIT ?
 	`
+}
+
+// nextApplyLogPurgeCursor returns the cursor that follows a page whose entries'
+// applies, in page order, are pageApplies. A page shorter than limit holds
+// every eligible entry after the cursor, so the walk has finished with every
+// apply in it. A full page can stop part way through its last apply, so the
+// walk has finished only with the apply before that one, and with none when the
+// page is all one apply.
+func nextApplyLogPurgeCursor(after storage.ApplyLogPurgeCursor, pageApplies []storage.ApplyLogPurgeCursor, limit int) storage.ApplyLogPurgeCursor {
+	if len(pageApplies) == 0 {
+		return after
+	}
+	last := pageApplies[len(pageApplies)-1]
+	if len(pageApplies) < limit {
+		return last
+	}
+	for i := len(pageApplies) - 1; i >= 0; i-- {
+		if pageApplies[i].ApplyID != last.ApplyID {
+			return pageApplies[i]
+		}
+	}
+	return after
 }
 
 // DeleteForSettledAppliesOlderThan deletes at most limit log entries of applies
@@ -282,38 +329,51 @@ func settledApplyLogPageQuery(eligible string) string {
 // delete by id. The DELETE repeats the settled and cutoff tests on the parent
 // apply and the lease test, so an entry whose apply stopped being settled or
 // was claimed between the two statements is not deleted.
-func (s *applyLogStore) DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error) {
+//
+// The page starts after the cursor after, and the returned cursor names the
+// last apply this call finished with (see nextApplyLogPurgeCursor), so a run of
+// calls walks the settled applies once instead of probing every apply an
+// earlier call already emptied. On an error the cursor comes back unchanged.
+func (s *applyLogStore) DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int, after storage.ApplyLogPurgeCursor) (int64, storage.ApplyLogPurgeCursor, error) {
 	if age.Microseconds() <= 0 {
-		return 0, fmt.Errorf("delete apply logs of settled applies: age must be positive, got %s", age)
+		return 0, after, fmt.Errorf("delete apply logs of settled applies: age must be positive, got %s", age)
 	}
 	if limit <= 0 {
-		return 0, fmt.Errorf("delete apply logs of settled applies: limit must be positive, got %d", limit)
+		return 0, after, fmt.Errorf("delete apply logs of settled applies: limit must be positive, got %d", limit)
 	}
 	if limit > storage.MaxApplyLogPurgeBatch {
-		return 0, fmt.Errorf("delete apply logs of settled applies: limit %d is above the largest batch, %d", limit, storage.MaxApplyLogPurgeBatch)
+		return 0, after, fmt.Errorf("delete apply logs of settled applies: limit %d is above the largest batch, %d", limit, storage.MaxApplyLogPurgeBatch)
 	}
 
 	eligible, eligibleArgs := settledApplyLogEligibility(s.dialect, age)
 
-	selectArgs := append(slices.Clone(eligibleArgs), limit)
-	rows, err := s.db.QueryContext(ctx, settledApplyLogPageQuery(eligible), selectArgs...)
+	selectArgs := slices.Clone(eligibleArgs)
+	if !after.IsStart() {
+		selectArgs = append(selectArgs,
+			after.CompletedAt, after.CompletedAt, after.CompletedAt, after.State, after.State, after.ApplyID)
+	}
+	selectArgs = append(selectArgs, limit)
+	rows, err := s.db.QueryContext(ctx, settledApplyLogPageQuery(eligible, !after.IsStart()), selectArgs...)
 	if err != nil {
-		return 0, fmt.Errorf("select apply logs of applies settled more than %s ago: %w", age, err)
+		return 0, after, fmt.Errorf("select apply logs of applies settled more than %s ago: %w", age, err)
 	}
 	defer utils.CloseAndLog(rows)
 	ids := make([]any, 0, limit)
+	pageApplies := make([]storage.ApplyLogPurgeCursor, 0, limit)
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return 0, fmt.Errorf("scan apply log id: %w", err)
+		var apply storage.ApplyLogPurgeCursor
+		if err := rows.Scan(&id, &apply.CompletedAt, &apply.State, &apply.ApplyID); err != nil {
+			return 0, after, fmt.Errorf("scan apply log id: %w", err)
 		}
 		ids = append(ids, id)
+		pageApplies = append(pageApplies, apply)
 	}
 	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("iterate apply log ids: %w", err)
+		return 0, after, fmt.Errorf("iterate apply log ids: %w", err)
 	}
 	if len(ids) == 0 {
-		return 0, nil
+		return 0, after, nil
 	}
 	if s.afterPurgeSelect != nil {
 		s.afterPurgeSelect()
@@ -332,13 +392,13 @@ func (s *applyLogStore) DeleteForSettledAppliesOlderThan(ctx context.Context, ag
 			)
 	`, deleteArgs...)
 	if err != nil {
-		return 0, fmt.Errorf("delete %d apply logs of applies settled more than %s ago: %w", len(ids), age, err)
+		return 0, after, fmt.Errorf("delete %d apply logs of applies settled more than %s ago: %w", len(ids), age, err)
 	}
 	deleted, err := result.RowsAffected()
 	if err != nil {
-		return 0, fmt.Errorf("read deleted apply logs rows affected: %w", err)
+		return 0, after, fmt.Errorf("read deleted apply logs rows affected: %w", err)
 	}
-	return deleted, nil
+	return deleted, nextApplyLogPurgeCursor(after, pageApplies, limit), nil
 }
 
 // settledApplyLogCountQuery renders the statement that counts the apply log
