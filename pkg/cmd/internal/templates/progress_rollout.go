@@ -7,7 +7,6 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
-	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
@@ -431,6 +430,7 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 				RowsTotal:       t.RowsTotal,
 				ETASeconds:      t.ETASeconds,
 				PercentComplete: t.PercentComplete,
+				Started:         t.Started,
 
 				ChecksumRowsChecked: t.ChecksumRowsChecked,
 				ChecksumRowsTotal:   t.ChecksumRowsTotal,
@@ -513,36 +513,8 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 	return rolled
 }
 
-// keepsAcrossTargetsBar reports whether a table rolled up across targets leads
-// with its progress bar rather than a phase: while targets are working on the
-// change in different phases, and while a rollout that can still run its
-// queued targets has completed the change on others. One target's phase never
-// speaks for siblings in another, so the bar holds until every target
-// completes and the list under it says where each one stands. When every
-// target is in the same phase past the copy, that phase speaks for the table
-// (presentation.OnePhaseSpeaksForParts), and so does a revert on any target
-// (presentation.RevertSpeaksForParts). The PR comment applies the same rule.
-func keepsAcrossTargetsBar(t TableProgress) bool {
-	if !t.AcrossTargets {
-		return false
-	}
-	statuses := make([]string, len(t.Shards))
-	for i, s := range t.Shards {
-		statuses[i] = s.Status
-	}
-	if presentation.RevertSpeaksForParts(statuses) {
-		return false
-	}
-	if slices.ContainsFunc(t.Shards, func(s ShardProgress) bool { return state.IsInFlightTaskState(s.Status) }) {
-		if !presentation.OnePhaseSpeaksForParts(statuses) {
-			return true
-		}
-	}
-	return !t.RolloutSettled && isPartlyCompletedAcrossTargets(t)
-}
-
 // formatAcrossTargetsProgress renders a table rolled up across targets that
-// keeps its bar (keepsAcrossTargetsBar): the bar at the table's progress
+// keeps its bar (presentation.KeepsBarAcrossTargets): the bar at the table's progress
 // across every target (presentation.PercentAcrossTargets), the rows of the
 // targets working or done, and each target's line. ok is false while nothing
 // is copied and no target's rows are known, reported or planned, which leaves
@@ -609,51 +581,13 @@ func stoppedRowsAcrossTargets(targets []ShardProgress) (copied, total int64) {
 	return copied, total
 }
 
-// isHaltedAcrossTargets reports whether a table rolled up across targets has
-// halted: a target failed, is retrying, was stopped or was cancelled, even
-// while another target is still working on the change. Its rolled-up rows
-// cover only the targets that reported them, so no one bar or percentage
-// speaks for the table.
-func isHaltedAcrossTargets(t TableProgress) bool {
-	return t.AcrossTargets && state.IsState(t.Status,
-		state.Task.Failed, state.Task.FailedRetryable, state.Task.Stopped, state.Task.Cancelled)
-}
-
-// isPartlyCompletedAcrossTargets reports whether a table rolled up across
-// targets has completed on some of them and is queued on the rest, with
-// nothing in between. A target in its revert window has completed the change,
-// and a target that has reported no progress has not started it. Its
-// rolled-up status is queued, the revert window or complete, but the change is
-// live only where it completed, so its line leads with that, as the PR
-// comment's does.
-func isPartlyCompletedAcrossTargets(t TableProgress) bool {
-	if !t.AcrossTargets || !state.IsState(t.Status, state.Task.Pending, state.Task.RevertWindow, state.Task.Completed) {
-		return false
-	}
-	completed, queued := partlyCompletedCounts(t.Shards)
-	return completed > 0 && queued > 0 && completed+queued == len(t.Shards)
-}
-
-// partlyCompletedCounts counts the targets that have completed a change and
-// the targets still queued for it.
-func partlyCompletedCounts(targets []ShardProgress) (completed, queued int) {
-	for _, target := range targets {
-		switch {
-		case state.IsState(target.Status, state.Task.Completed, state.Task.RevertWindow):
-			completed++
-		case state.IsState(target.Status, state.Task.Pending):
-			queued++
-		}
-	}
-	return completed, queued
-}
-
 // formatPartlyCompletedAcrossTargets renders a table completed on some targets
-// and queued on the rest: how many completed, then how many are queued, or not
-// started once the rollout has settled, with each target's line beneath.
+// and queued on the rest (presentation.PartlyCompletedAcrossTargets): how many
+// completed, then how many are queued, or not started once the rollout has
+// settled, with each target's line beneath.
 func formatPartlyCompletedAcrossTargets(t TableProgress) string {
 	var b strings.Builder
-	completed, queued := partlyCompletedCounts(t.Shards)
+	completed, queued, _ := presentation.PartlyCompletedAcrossTargets(shardTaskStatuses(t))
 	fmt.Fprintf(&b, indentTable+progressSymbol(t.ChangeType)+"%s: ✓ Complete on %d of %d targets · %d %s\n", t.TableName, completed, len(t.Shards), queued, pendingTargetsWord(t))
 	if t.DDL != "" {
 		b.WriteString(formatTableDDL(t))
@@ -706,7 +640,7 @@ func formatHaltedAcrossTargets(t TableProgress) string {
 	if stoppedBeforeAnyTargetStarted(t) {
 		// Every target would only repeat that it stopped, so the line says it
 		// once, as the PR comment does.
-		writeTableLine(&b, t, "%s", haltedAcrossTargetsPhrase(t))
+		writeTableLine(&b, t, "%s", presentation.HaltedAcrossTargetsLabel(t.Status, anyTargetStarted(t.Shards)))
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
 		}
@@ -715,7 +649,7 @@ func formatHaltedAcrossTargets(t TableProgress) string {
 	}
 	stopped, ok := stoppedAcrossTargets(t.Shards)
 	if !ok || !state.IsState(t.Status, state.Task.Stopped) || !anyTargetStarted(t.Shards) {
-		writeTableLine(&b, t, "%s%s", haltedAcrossTargetsPhrase(t), coverage)
+		writeTableLine(&b, t, "%s%s", presentation.HaltedAcrossTargetsLabel(t.Status, anyTargetStarted(t.Shards)), coverage)
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
 		}
@@ -790,29 +724,6 @@ func targetsCoverage(t TableProgress) string {
 	return presentation.TargetCoverage(done, running, queued, failed, retrying, runningWord(t), pendingTargetsWord(t))
 }
 
-// haltedAcrossTargetsPhrase names a halted table's state across its targets.
-// A stop or cancel reads "not started" only when no target got as far as
-// copying a row or completing the change: once one has, the change is
-// partly or wholly live, and "not started" would be false.
-func haltedAcrossTargetsPhrase(t TableProgress) string {
-	notStarted := ""
-	if !anyTargetStarted(t.Shards) {
-		notStarted = " (not started)"
-	}
-	switch t.Status {
-	case state.Task.Failed:
-		return glyph.Failed + " Failed"
-	case state.Task.FailedRetryable:
-		return "Retrying"
-	case state.Task.Stopped:
-		return "⏹️ Stopped" + notStarted
-	case state.Task.Cancelled:
-		return "🚫 Cancelled" + notStarted
-	default:
-		return t.Status
-	}
-}
-
 // stoppedBeforeAnyTargetStarted reports whether a table across targets
 // stopped on every target before any of them started it
 // (presentation.EveryTargetStopped).
@@ -824,15 +735,12 @@ func stoppedBeforeAnyTargetStarted(t TableProgress) bool {
 	return presentation.EveryTargetStopped(statuses) && !anyTargetStarted(t.Shards)
 }
 
-// anyTargetStarted reports whether any target completed the change or copied
-// at least one row of it.
+// anyTargetStarted reports whether any target began the change
+// (presentation.TargetBegan), the way the PR comment decides it.
 func anyTargetStarted(targets []ShardProgress) bool {
-	for _, target := range targets {
-		if target.Status == state.Task.Completed || target.RowsCopied > 0 {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(targets, func(t ShardProgress) bool {
+		return presentation.TargetBegan(presentation.Part{Status: t.Status, PercentComplete: t.PercentComplete, RowsCopied: t.RowsCopied}, t.Started)
+	})
 }
 
 // countsTowardRolledRows reports whether a target's rows join the table's

@@ -578,15 +578,15 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	if t.AcrossTargets && t.BuildWork.IsConcurrentIndexBuild() {
 		return formatIndexBuildAcrossTargets(t)
 	}
-	if keepsAcrossTargetsBar(t) {
+	if t.AcrossTargets && presentation.KeepsBarAcrossTargets(shardTaskStatuses(t), t.RolloutSettled) {
 		if out, ok := formatAcrossTargetsProgress(t); ok {
 			return out
 		}
 	}
-	if isHaltedAcrossTargets(t) {
+	if t.AcrossTargets && presentation.HaltedAcrossTargets(t.Status) {
 		return formatHaltedAcrossTargets(t)
 	}
-	if isPartlyCompletedAcrossTargets(t) {
+	if _, _, partly := presentation.PartlyCompletedAcrossTargets(shardTaskStatuses(t)); t.AcrossTargets && partly {
 		return formatPartlyCompletedAcrossTargets(t)
 	}
 	if isNotStartedAcrossTargets(t) {
