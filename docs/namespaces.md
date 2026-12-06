@@ -169,7 +169,7 @@ contains the deletion. After it merges, the default branch carries no record
 that the namespace existed.
 
 On PostgreSQL, a plan that finds a namespace with no directory still says so,
-when SchemaBot managed the namespace before (an apply or a stored plan of this
+when SchemaBot managed the namespace before (an apply of this
 database and environment addressed it) and the namespace still holds tables. The
 plan stays a plan of the files it was given: it drops nothing for the missing
 namespace, because a directory that was renamed or moved looks the same as one
@@ -187,7 +187,7 @@ directory's does, the notice says "Restore the schema directory that declared
 
 The notice does not fail the plan or block an apply. A namespace listed in
 `ignore_namespaces`, or left out by a targets entry's `namespaces` list, is never
-listed, and neither is a schema SchemaBot never managed.
+listed, and neither is a schema no apply addressed.
 
 To keep a namespace declared while it holds no tables, leave one `.sql` file in
 its directory whose whole content is the empty-namespace declaration:

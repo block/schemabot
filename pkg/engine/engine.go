@@ -607,8 +607,8 @@ type Credentials struct {
 type AppliedSchemaFiles func(ctx context.Context, namespace string) (*schema.Namespace, error)
 
 // NamespacesManaged returns, among the namespaces named, those SchemaBot
-// managed on a plan's target in the plan's environment: an apply or a stored
-// plan built from schema files addressed them. A namespace the plan's
+// managed on a plan's target in the plan's environment: a completed apply
+// addressed them. A namespace the plan's
 // configuration withholds is never returned. An error means the history could
 // not be read, and the engine must not plan as if the namespaces had never been
 // managed. Answering reads the history once for the whole list, so an engine
@@ -713,13 +713,6 @@ type PlanResult struct {
 	// planned as a drop and a missing one appears nowhere in the plan. Empty
 	// when every entry matched or the request carried none.
 	UnmatchedDropTables []string
-
-	// IgnoredManagedNamespaces lists the namespaces, by the names the schema
-	// files use, that a plan's ignore_namespaces configuration kept out of the
-	// disclosure of namespaces SchemaBot managed and the schema files no longer
-	// include. The data plane sets it when it answers NamespacesManaged; an
-	// engine does not.
-	IgnoredManagedNamespaces []string
 }
 
 // ExemptTables describes live tables exempt from a plan verdict in one namespace.

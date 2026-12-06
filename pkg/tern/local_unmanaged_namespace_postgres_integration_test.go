@@ -22,9 +22,8 @@ import (
 // its file. The plan for the remaining files has no changes, and says that
 // ns85's tables are no longer managed instead of reading as a clean verdict
 // over a namespace it stopped looking at. Namespace ns86 was planned but never
-// applied, so its directory going away is disclosed the same way. Legacy was
-// never part of any plan or apply, so its tables are the target's own and
-// draw no notice. A namespace the configuration ignores or leaves unselected
+// applied and legacy was never part of any plan or apply, so their tables are
+// treated as the target's own and draw no notice. A namespace the configuration ignores or leaves unselected
 // is silent. Keeping ns85's directory with only the empty-namespace marker
 // plans the drop of its tables as an unsafe change and shows no notice, since
 // the schema files again declare the namespace.
@@ -125,32 +124,24 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 	require.Len(t, planned.Changes, 1)
 	require.Equal(t, "ns86", planned.Changes[0].GetNamespace())
 
-	// Both directories are gone: no change is planned, and both namespaces are
-	// disclosed with their live tables. Legacy, which no plan or apply ever
-	// addressed, is not.
+	// Both directories are gone: no change is planned, and ns85 is disclosed
+	// with its live tables. ns86, which no apply addressed, and legacy are not.
 	gone := plan(map[string]*ternv1.SchemaFiles{"keep": keep}, nil, nil)
 	assert.Empty(t, gone.Changes, "a namespace with no directory plans no drop")
-	assert.Equal(t, map[string][]string{"ns85": {"t85"}, "ns86": {"t86"}}, unmanaged(gone))
+	assert.Equal(t, map[string][]string{"ns85": {"t85"}}, unmanaged(gone))
 
 	// The configuration says to leave a namespace alone, so there is nothing to disclose.
 	silent := plan(map[string]*ternv1.SchemaFiles{"keep": keep}, []string{"ns85"}, []string{"ns86"})
 	assert.Empty(t, silent.Changes)
 	assert.Empty(t, unmanaged(silent), "a namespace the config ignores, or a targets entry leaves unselected, draws no notice whether or not its directory exists")
-	assert.Equal(t, []string{"ns85"}, silent.GetIgnoredManagedNamespaces(),
-		"the plan reports the entry that kept a managed namespace out, and not the unselected one")
-
-	// An entry that names nothing SchemaBot managed excluded nothing, so the
-	// plan does not report it and a caller still warns about it.
-	typo := plan(map[string]*ternv1.SchemaFiles{"keep": keep}, []string{"ns85", "typo"}, nil)
-	assert.Equal(t, []string{"ns85"}, typo.GetIgnoredManagedNamespaces())
-	assert.Equal(t, map[string][]string{"ns86": {"t86"}}, unmanaged(typo))
 
 	// A targets entry that selects namespaces leaves the others to another
 	// target, whether or not their directories exist: only a selected namespace
 	// whose directory is gone is disclosed.
-	selected := planSelecting(map[string]*ternv1.SchemaFiles{"keep": keep}, nil, nil, []string{"keep", "ns86"})
+	selected := planSelecting(map[string]*ternv1.SchemaFiles{"keep": keep}, nil, nil, []string{"keep", "ns85"})
 	assert.Empty(t, selected.Changes)
-	assert.Equal(t, map[string][]string{"ns86": {"t86"}}, unmanaged(selected))
+	assert.Equal(t, map[string][]string{"ns85": {"t85"}}, unmanaged(selected))
+	assert.Empty(t, unmanaged(planSelecting(map[string]*ternv1.SchemaFiles{"keep": keep}, nil, nil, []string{"keep"})))
 
 	// ns85 keeps its directory, holding only the empty-namespace marker.
 	grouped, _, err := schema.GroupFilesByNamespace(map[string]string{
@@ -163,7 +154,7 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 	for namespace, declared := range grouped {
 		files[namespace] = &ternv1.SchemaFiles{Files: declared.Files}
 	}
-	dropped := plan(files, nil, []string{"ns86"})
+	dropped := plan(files, nil, nil)
 	require.Len(t, dropped.Changes, 1)
 	require.Equal(t, "ns85", dropped.Changes[0].GetNamespace())
 	require.Len(t, dropped.Changes[0].TableChanges, 1)

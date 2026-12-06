@@ -1781,8 +1781,7 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			ExemptTables: protoExemptTables(result.ExemptTables),
 			// An entry that names no table drops nothing, so a clean plan
 			// is also where it has to be reported.
-			UnmatchedDropTables:      result.UnmatchedDropTables,
-			IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
+			UnmatchedDropTables: result.UnmatchedDropTables,
 			// A plan with nothing to run can still carry a finding, such as
 			// an enum label the file dropped that stays on the type.
 			LintViolations: protoLintViolations(result.LintViolations),
@@ -1828,15 +1827,14 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 
 	changes, violations, protoShards := c.planResultToProtoChanges(result)
 	return &ternv1.PlanResponse{
-		PlanId:                   result.PlanID,
-		Engine:                   c.protoEngine(),
-		Changes:                  changes,
-		LintViolations:           violations,
-		Shards:                   protoShards,
-		ExistingCopies:           c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
-		ExemptTables:             protoExemptTables(result.ExemptTables),
-		UnmatchedDropTables:      result.UnmatchedDropTables,
-		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
+		PlanId:              result.PlanID,
+		Engine:              c.protoEngine(),
+		Changes:             changes,
+		LintViolations:      violations,
+		Shards:              protoShards,
+		ExistingCopies:      c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
+		ExemptTables:        protoExemptTables(result.ExemptTables),
+		UnmatchedDropTables: result.UnmatchedDropTables,
 	}, nil
 }
 
@@ -2197,13 +2195,11 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		// what SchemaBot last applied to tell a removed declaration from one
 		// never made. The MySQL family plans everything a file leaves out as a
 		// removal, so no other engine reads the history.
-		var planHistory *appliedHistory
 		if c.config.Type == storage.DatabaseTypePostgres {
-			if history := c.newAppliedHistory(req.Environment, localPlanTarget(req, c.config.Database)); history != nil {
+			if history := c.newAppliedHistory(req.Environment); history != nil {
 				planReq.AppliedSchemaFiles = history.LastApplied
 				planReq.NamespacesManaged = history.managedNamespacesFunc(
 					slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces(), req.GetSelectedNamespaces())
-				planHistory = history
 			}
 		}
 		result, err := eng.Plan(ctx, planReq)
@@ -2217,9 +2213,6 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 			if err := c.canonicalizePlanResult(result); err != nil {
 				return nil, err
 			}
-		}
-		if planHistory != nil {
-			result.IgnoredManagedNamespaces = planHistory.ignoredManagedNamespaces()
 		}
 		return result, nil
 	}
@@ -2319,29 +2312,18 @@ type appliedHistory struct {
 	client      *LocalClient
 	environment string
 
-	// target is the route's target on the deployment this client serves: the
-	// target the plan was made for, which scopes the stored plans read.
-	target string
-
 	mu        sync.Mutex
 	loaded    bool             // whether completed holds the applies, possibly none
 	completed []*storage.Apply // the completed applies, newest first
 	next      int              // the next apply in completed to read
 	found     map[string]*schema.Namespace
-	planned   map[string]bool // the namespaces a stored plan of this route addressed, among those asked about
-	asked     map[string]bool // the namespaces the stored plans have been asked about
-
-	// ignoredManaged holds the managed namespaces ignore_namespaces kept out
-	// of the disclosure.
-	ignoredManaged map[string]bool
 }
 
 // newAppliedHistory returns the history a PostgreSQL plan in environment
-// reads, or nil when it has none to read. target is the target the plan is
-// made for. An empty environment matches
+// reads, or nil when it has none to read. An empty environment matches
 // nothing rather than every environment, so a plan that names none never
 // reads another environment's history.
-func (c *LocalClient) newAppliedHistory(environment, target string) *appliedHistory {
+func (c *LocalClient) newAppliedHistory(environment string) *appliedHistory {
 	if environment == "" {
 		c.logger.Debug("plan names no environment; the engine plans without the schema files last applied",
 			"database", c.config.Database, "database_type", c.config.Type)
@@ -2352,11 +2334,7 @@ func (c *LocalClient) newAppliedHistory(environment, target string) *appliedHist
 			"database", c.config.Database, "database_type", c.config.Type, "environment", environment)
 		return nil
 	}
-	return &appliedHistory{
-		client: c, environment: environment, target: target,
-		found: make(map[string]*schema.Namespace), planned: make(map[string]bool), asked: make(map[string]bool),
-		ignoredManaged: make(map[string]bool),
-	}
+	return &appliedHistory{client: c, environment: environment, found: make(map[string]*schema.Namespace)}
 }
 
 // LastApplied is the plan's engine.AppliedSchemaFiles. namespace is the
@@ -2430,15 +2408,9 @@ func withheldFromTarget(namespace string, unselected, selected []string) bool {
 
 // Managed returns the namespaces, among those the engine names (physical names
 // on its side), that SchemaBot managed on this route: a completed apply
-// addressed one, or a stored plan of this database, environment, deployment
-// and target was built from schema files that did. A plan that was never
-// applied counts, so a namespace that was onboarded and planned but not yet
-// applied is not forgotten when its directory goes. A namespace the target
-// does not select, or that ignore_namespaces withholds, is never returned; one
-// ignore_namespaces withholds that SchemaBot managed is remembered
-// (ignoredManagedNamespaces). The history is read once for the whole list:
-// the applies by one walk that stops when every name is found, and the stored
-// plans by one query.
+// addressed one. A namespace the target does not select, or that
+// ignore_namespaces withholds, is never returned. The applies are read by one
+// walk that stops when every name is found.
 func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unselected, selected []string) ([]string, error) {
 	c := h.client
 	stored := make(map[string]string, len(namespaces)) // canonical -> the engine's name
@@ -2465,87 +2437,23 @@ func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unsel
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	managed := make(map[string]bool, len(stored))
-	var unapplied []string
-	for canonical := range stored {
+	var result []string
+	for _, canonical := range slices.Sorted(maps.Keys(stored)) {
 		_, applied, err := h.lookup(ctx, canonical)
 		if err != nil {
 			return nil, err
 		}
-		if applied {
-			managed[canonical] = true
+		if !applied {
 			continue
 		}
-		unapplied = append(unapplied, canonical)
-	}
-	if len(unapplied) > 0 {
-		if err := h.readPlanned(ctx, unapplied); err != nil {
-			return nil, err
-		}
-		for _, canonical := range unapplied {
-			if h.planned[canonical] {
-				managed[canonical] = true
-			}
-		}
-	}
-
-	var result []string
-	for _, canonical := range slices.Sorted(maps.Keys(managed)) {
 		if slices.Contains(ignored, canonical) {
 			c.logger.Debug("namespace is ignored by ignore_namespaces; no notice for it",
 				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", canonical)
-			h.ignoredManaged[canonical] = true
 			continue
 		}
 		result = append(result, stored[canonical])
 	}
 	return result, nil
-}
-
-// readPlanned remembers which of namespaces a stored plan of this route
-// addressed, asking storage once about those it has not been asked about. The
-// stored record of planned namespaces holds only plans made since it was
-// introduced, so a namespace that was planned before then, never applied, and
-// has since lost its directory is not disclosed. Applied namespaces come from
-// apply history, and the gap changes only whether a plan discloses such a
-// namespace, never what the plan changes. The caller holds h.mu.
-func (h *appliedHistory) readPlanned(ctx context.Context, namespaces []string) error {
-	var unasked []string
-	for _, namespace := range namespaces {
-		if !h.asked[namespace] {
-			unasked = append(unasked, namespace)
-		}
-	}
-	if len(unasked) == 0 {
-		return nil
-	}
-	c := h.client
-	addressed, err := c.storage.Plans().ListAddressedNamespaces(ctx, storage.PlanRoute{
-		Database:     c.config.Database,
-		DatabaseType: c.config.Type,
-		Environment:  h.environment,
-		Deployment:   c.config.Database,
-		Target:       h.target,
-	}, unasked)
-	if err != nil {
-		return fmt.Errorf("list the namespaces among %v that the stored plans of database %q in %s addressed: %w", unasked, c.config.Database, h.environment, err)
-	}
-	for _, namespace := range unasked {
-		h.asked[namespace] = true
-	}
-	for _, namespace := range addressed {
-		h.planned[namespace] = true
-	}
-	return nil
-}
-
-// ignoredManagedNamespaces lists, sorted, the namespaces ignore_namespaces
-// kept out of the disclosure because SchemaBot managed them: the entries that
-// excluded something though no directory matched them.
-func (h *appliedHistory) ignoredManagedNamespaces() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return slices.Sorted(maps.Keys(h.ignoredManaged))
 }
 
 // read remembers each namespace apply's plans on this deployment addressed

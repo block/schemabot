@@ -61,11 +61,4 @@ func TestRenderPlanComment_UnmanagedNamespaceNoticeNamesTheTemplatedDirectory(t 
 	assert.Contains(t, inline, "Tables in `nsx_development` are no longer managed by SchemaBot (no schema directory): `t85`\n\n"+action+"\n\n")
 	assert.NotContains(t, inline, "nsx_development/")
 
-	many := make([]string, 8)
-	for i := range many {
-		many[i] = fmt.Sprintf("t%d", i)
-	}
-	_, body, found := strings.Cut(RenderPlanComment(plan(many...)), "</summary>")
-	require.True(t, found)
-	assert.Contains(t, body, action)
 }

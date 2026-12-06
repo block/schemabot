@@ -1046,7 +1046,7 @@ func TestPlanOutputPreservesTargetDialect(t *testing.T) {
 			second := `ALTER TABLE "OrderHistory" ADD COLUMN "Archived" boolean DEFAULT false;`
 			table := &apitypes.TableChangeResponse{TableName: "OrderHistory", ChangeType: "alter", DDL: first}
 			result := &apitypes.PlanResponse{Database: "shop", DatabaseType: databaseType, Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{table, {TableName: "OrderHistory", ChangeType: "alter", DDL: second}}}}}
-			output := captureOutput(t, func() { writePlanBody(result, false) })
+			output := captureOutput(t, func() { writePlanBody(result, "", false) })
 			shownFirst, shownSecond := first, second
 			if databaseType == "postgres" {
 				shownFirst = `ALTER TABLE "OrderHistory"` + "\n           " + `ADD COLUMN "DeliveryNote" text DEFAULT 'Leave at reception, ring bell';`
@@ -1161,7 +1161,7 @@ func TestWritePlanBody_ShowsDropOfUnderscoreTable(t *testing.T) {
 
 	for name, isApply := range map[string]bool{"plan": false, "apply": true} {
 		t.Run(name, func(t *testing.T) {
-			out := stripAnsi(captureStdout(func() { writePlanBody(plan, isApply) }))
+			out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", isApply) }))
 			assert.Contains(t, out, "- _jobs_old\n       DROP TABLE `_jobs_old`;", "the statement is shown under its table:\n%s", out)
 			assert.Contains(t, out, "📋 Plan: 1 table to drop", "the summary counts the drop:\n%s", out)
 			if !isApply {

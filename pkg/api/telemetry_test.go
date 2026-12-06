@@ -975,9 +975,6 @@ func TestExecutePlanTrace(t *testing.T) {
 // mockPlanStore returns nil for all lookups, simulating "plan not found".
 type mockPlanStore struct{}
 
-func (m *mockPlanStore) ListAddressedNamespaces(context.Context, storage.PlanRoute, []string) ([]string, error) {
-	return nil, nil
-}
 func (m *mockPlanStore) Create(context.Context, *storage.Plan) (int64, error)      { return 0, nil }
 func (m *mockPlanStore) Get(context.Context, string) (*storage.Plan, error)        { return nil, nil }
 func (m *mockPlanStore) GetByID(context.Context, int64) (*storage.Plan, error)     { return nil, nil }

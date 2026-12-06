@@ -335,9 +335,6 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 	if err := doPostIntoWithClient(ctx, planHTTPClient, endpoint, "/api/plan", req, &result); err != nil {
 		return nil, err
 	}
-	if result.Environment == "" {
-		result.Environment = environment
-	}
 	return &result, nil
 }
 

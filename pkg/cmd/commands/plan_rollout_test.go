@@ -61,7 +61,7 @@ func TestWritePlanBody_ThreeTargetRolloutGroupsTargetsByPlan(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002", "%s", out)
 	assert.Contains(t, out, "▸ target prod/payments-003", "%s", out)
 	assertBefore(t, out, "▸ targets prod/payments-001, prod/payments-002", "ADD COLUMN `region`")
@@ -87,7 +87,7 @@ func TestWritePlanBody_SixtyFourTargetRolloutFoldsItsMembers(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.NotContains(t, out, "diverge", "one plan across the rollout is not divergence")
 	assert.Contains(t, out, "▸ all 64 targets", "%s", out)
 	assert.Contains(t, out, "prod/payments-001, prod/payments-002,", "%s", out)
@@ -115,7 +115,7 @@ func TestWritePlanBody_LongTargetNamesFoldUnderTheHeading(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "▸ all 3 targets\n  prod/payments-ledger-primary-001, prod/payments-ledger-primary-002,\n  prod/payments-ledger-primary-003\n", "%s", out)
 	for line := range strings.SplitSeq(out, "\n") {
 		assert.LessOrEqual(t, utf8.RuneCountInString(line), 76, "every line fits the terminal: %q", line)
@@ -141,7 +141,7 @@ func TestWritePlanBody_RolloutWithNoGroupsShowsOnlyItsAttention(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "2 targets need attention before an apply can run on them", "%s", out)
 	assert.NotContains(t, out, "ADD COLUMN `region`", "the primary's changes are not the rollout's plan")
 	assert.NotContains(t, out, "No schema changes detected", "unknown work is never reported as none")
@@ -169,7 +169,7 @@ func TestWritePlanBody_DivergingRolloutEndsOnOneSummary(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	want := strings.Join([]string{
 		"▸ 61 of 64 targets",
 		"  prod/payments-001, prod/payments-002, prod/payments-003,",
@@ -225,7 +225,7 @@ func TestWritePlanBody_RolloutSummaryCountsEachChangeOnce(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Equal(t, 1, strings.Count(out, "📋 Plan:"), "%s", out)
 	assert.True(t, strings.HasSuffix(out, "📋 Plan: 1 table to alter, 1 index to create\n\n"), "the one summary closes the plan:\n%s", out)
 }
@@ -258,7 +258,7 @@ func TestWritePlanBody_RolloutSummaryCountsATableEveryGroupAltersOnce(t *testing
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "▸ targets primary/testapp_1, primary/testapp_2\n", "%s", out)
 	assert.Contains(t, out, "▸ target primary/testapp_3\n", "%s", out)
 	assert.True(t, strings.HasSuffix(out, "\n📋 Plan: 1 table to alter\n\n"), "the one summary closes the plan as the comment's does:\n%s", out)
@@ -295,7 +295,7 @@ func TestWritePlanBody_RolloutGroupHeadingAndNamespaceHeaderAreOneBlankLineApart
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002\n\n  ── ns_0 ──\n", "%s", out)
 	assert.NotContains(t, out, "prod/payments-002\n\n\n", "no second blank line under the heading:\n%s", out)
 	assert.Contains(t, out, "▸ target prod/payments-003\n\n  No schema changes detected\n", "%s", out)
@@ -315,7 +315,7 @@ func TestWritePlanBody_ConvergedRolloutEndsOnNoChanges(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Equal(t, "▸ targets prod/payments-001, prod/payments-002, prod/payments-003\n\n✓ No schema changes detected.\n\n", out)
 }
 
@@ -339,7 +339,7 @@ func TestWritePlanBody_ConvergedGroupsBesideAnUnplannedTargetGetNoVerdict(t *tes
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assertBefore(t, out, "• prod/payments-003 — could not be planned", "▸ targets prod/payments-001, prod/payments-002")
 	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002\n\n  No schema changes detected\n", "%s", out)
 	assert.NotContains(t, out, "✓", "no rollout-wide verdict while a target's work is unknown:\n%s", out)
@@ -381,7 +381,7 @@ func TestWritePlanBody_DirectExecutionNoticeNamesEachNamespace(t *testing.T) {
 		assert.Equal(t, reason, n.Reason)
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Contains(t, out, "1. ns_0.refunds: "+reason+"\n  2. ns_1.refunds: "+reason+"\n", "%s", out)
 }
 
@@ -443,7 +443,7 @@ func TestWritePlanBody_SixtyFourTargetRolloutSplitStatesCoverage(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assertBefore(t, out, "▸ 40 of 64 targets", "ADD COLUMN `region`")
 	assertBefore(t, out, "ADD COLUMN `region`", "▸ 24 of 64 targets")
 	assertBefore(t, out, "▸ 24 of 64 targets", "ADD COLUMN `zone`")
@@ -473,7 +473,7 @@ func TestWritePlanBody_RolloutDisclosesDirectExecutionUnderTheTargetThatRunsIt(t
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	const notice = "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:"
 	assert.Equal(t, 1, strings.Count(out, notice), "only the target that runs it natively discloses it:\n%s", out)
 	assertBefore(t, out, "▸ target prod/payments-002", notice)
@@ -502,7 +502,7 @@ func TestWritePlanBody_ErroredPrimaryNamesTheTargetsThatWereNotPlanned(t *testin
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Equal(t, "Errors:\n  • orders.sql: syntax error\n\n"+
 		"⚠️ 2 targets need attention before an apply can run on them:\n"+
 		"  • prod/payments-002 — "+notPlanned+"\n"+
@@ -526,7 +526,7 @@ func TestWritePlanBody_RolloutNamesUnplannedMembersFirst(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assertBefore(t, out, "1 target needs attention before an apply can run on it:", "▸ targets prod/payments-001, prod/payments-002")
 	assert.Contains(t, out, "• prod/payments-003 — could not be planned; see server logs for the cause, then plan again")
 }

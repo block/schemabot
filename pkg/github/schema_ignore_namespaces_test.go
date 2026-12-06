@@ -65,28 +65,15 @@ func schemaRequestClient(t *testing.T, namespaces ...string) *InstallationClient
 
 // The plan request carries the config's ignore_namespaces, resolved for the
 // environment, whether or not a directory matched an entry. IgnoredNamespaces
-// stays the entries that removed a directory, which is what the plan comment
-// discloses.
+// stays the entries that removed a directory.
 func TestCreateSchemaRequestForConfigCarriesIgnoreNamespacesWithoutTheirDirectories(t *testing.T) {
 	config := &SchemabotConfig{Database: "app", Type: "postgres", IgnoreNamespaces: []string{"ns85", "scratch_{env}"}}
 
-	t.Run("directory gone", func(t *testing.T) {
-		ic := schemaRequestClient(t, "keep")
-		result, err := ic.CreateSchemaRequestForConfig(t.Context(), "octocat/hello-world", 1, "staging", config, "schema", nil)
-		require.NoError(t, err)
+	ic := schemaRequestClient(t, "keep")
+	result, err := ic.CreateSchemaRequestForConfig(t.Context(), "octocat/hello-world", 1, "staging", config, "schema", nil)
+	require.NoError(t, err)
 
-		assert.Empty(t, result.IgnoredNamespaces)
-		assert.Equal(t, []string{"ns85", "scratch_staging"}, result.IgnoreNamespaces)
-		assert.Contains(t, result.SchemaFiles, "keep")
-	})
-
-	t.Run("directory present", func(t *testing.T) {
-		ic := schemaRequestClient(t, "keep", "ns85")
-		result, err := ic.CreateSchemaRequestForConfig(t.Context(), "octocat/hello-world", 1, "staging", config, "schema", nil)
-		require.NoError(t, err)
-
-		assert.Equal(t, []string{"ns85"}, result.IgnoredNamespaces)
-		assert.Equal(t, []string{"ns85", "scratch_staging"}, result.IgnoreNamespaces)
-		assert.NotContains(t, result.SchemaFiles, "ns85")
-	})
+	assert.Empty(t, result.IgnoredNamespaces)
+	assert.Equal(t, []string{"ns85", "scratch_staging"}, result.IgnoreNamespaces)
+	assert.Contains(t, result.SchemaFiles, "keep")
 }
