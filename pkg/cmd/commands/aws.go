@@ -181,7 +181,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	if recorded != nil {
 		recordedProfile = recorded.AWSProfile
 	}
-	choose, err := cmd.settleProfile(ctx, recordedProfile, asks)
+	choose, err := cmd.settleProfile(recordedProfile, asks)
 	if err != nil {
 		return err
 	}
@@ -516,7 +516,7 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 // there is. With someone to ask it returns true, and the wizard finds the
 // profiles while its screen is up; with nobody to ask, several profiles
 // leave the AWS SDK's default profile in place.
-func (cmd *AWSCreateCmd) settleProfile(ctx context.Context, recorded string, asks bool) (bool, error) {
+func (cmd *AWSCreateCmd) settleProfile(recorded string, asks bool) (bool, error) {
 	if profile, decided := settleAWSProfile(cmd.AWSProfile, recorded); decided {
 		if profile == "" {
 			slog.Debug("AWS access keys in the environment; no AWS profile is used")
@@ -527,7 +527,7 @@ func (cmd *AWSCreateCmd) settleProfile(ctx context.Context, recorded string, ask
 	if asks {
 		return true, nil
 	}
-	profiles, err := listAWSProfiles(ctx)
+	profiles, err := listAWSProfiles()
 	if err != nil {
 		return false, err
 	}

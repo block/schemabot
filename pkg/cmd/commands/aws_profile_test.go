@@ -33,13 +33,15 @@ func clearAWSProfileEnv(t *testing.T) (config, credentials string) {
 // in, and the sections that are not profiles are left out.
 func TestAWSProfilesComeFromTheConfigFiles(t *testing.T) {
 	config, credentials := clearAWSProfileEnv(t)
-	require.NoError(t, os.WriteFile(config, []byte(`[profile sandbox]
+	require.NoError(t, os.WriteFile(config, []byte(`# A role whose source profile has keys only in the credentials file.
+[profile sandbox]
 role_arn = arn:aws:iam::123456789012:role/Admin
-source_profile = default
+source_profile = keys
 
 [sso-session corp]
 sso_start_url = https://example.awsapps.com/start
 sso_region = us-east-1
+sso_account_id = 999999999999
 
 [default]
 sso_session = corp
@@ -49,6 +51,11 @@ region = us-west-2
 
 [profile console]
 login_session = arn:aws:iam::444455556666:user/alex
+s3 =
+  role_arn = arn:aws:iam::777777777777:role/Nested
+
+[profile plain]
+region = eu-west-1
 
 [services local]
 s3 =
@@ -61,11 +68,12 @@ aws_secret_access_key = secret
 [default]
 `), 0o600))
 
-	profiles, err := listAWSProfiles(t.Context())
+	profiles, err := listAWSProfiles()
 	require.NoError(t, err)
 	assert.Equal(t, []awsProfileChoice{
 		{Name: "default", Detail: "1111-2222-3333 · ReadOnly"},
 		{Name: "console", Detail: "console sign-in"},
+		{Name: "plain"},
 		{Name: "sandbox", Detail: "1234-5678-9012 · Admin"},
 		{Name: "keys", Detail: "access keys"},
 	}, profiles)
@@ -83,7 +91,7 @@ func TestAWSProfilesFromALargeCredentialsFile(t *testing.T) {
 	}
 	require.NoError(t, os.WriteFile(credentials, []byte(file.String()), 0o600))
 
-	profiles, err := listAWSProfiles(t.Context())
+	profiles, err := listAWSProfiles()
 	require.NoError(t, err)
 	require.Len(t, profiles, 20001)
 	assert.Equal(t, awsProfileChoice{Name: "default"}, profiles[0])
@@ -94,14 +102,15 @@ func TestAWSProfilesFromALargeCredentialsFile(t *testing.T) {
 // Without AWS files there is nothing to choose from.
 func TestAWSProfilesWithoutFiles(t *testing.T) {
 	clearAWSProfileEnv(t)
-	profiles, err := listAWSProfiles(t.Context())
+	profiles, err := listAWSProfiles()
 	require.NoError(t, err)
 	assert.Empty(t, profiles)
 }
 
-// A named profile is used without asking, in the order the AWS SDK reads
-// one; keys in the environment mean no profile; the profile the setup was
-// created with comes after anything named.
+// A named profile is used without asking, in the order the AWS CLI reads
+// one: the flag, then keys in the environment, which mean no profile, then
+// the profile the environment names, then the one the setup was created
+// with.
 func TestAWSProfileSettlesWithoutAsking(t *testing.T) {
 	clearAWSProfileEnv(t)
 	profile, decided := settleAWSProfile("", "")
@@ -112,11 +121,6 @@ func TestAWSProfileSettlesWithoutAsking(t *testing.T) {
 	assert.True(t, decided)
 	assert.Equal(t, "recorded", profile)
 
-	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
-	profile, decided = settleAWSProfile("", "recorded")
-	assert.True(t, decided)
-	assert.Empty(t, profile, "keys in the environment come before any profile")
-
 	t.Setenv("AWS_DEFAULT_PROFILE", "staging")
 	profile, _ = settleAWSProfile("", "recorded")
 	assert.Equal(t, "staging", profile)
@@ -125,8 +129,31 @@ func TestAWSProfileSettlesWithoutAsking(t *testing.T) {
 	profile, _ = settleAWSProfile("", "recorded")
 	assert.Equal(t, "sandbox", profile)
 
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+	profile, decided = settleAWSProfile("", "recorded")
+	assert.True(t, decided)
+	assert.Empty(t, profile, "keys in the environment come before the profile it names")
+	assert.Empty(t, awsEnvProfile(), "a setup made with keys records no profile")
+
 	profile, _ = settleAWSProfile("flag", "recorded")
 	assert.Equal(t, "flag", profile)
+}
+
+// A profile someone names replaces access keys in the environment, so the
+// AWS SDK and Terraform sign in with it, and the setup records it, rather
+// than signing in to the keys' account under the profile's name.
+func TestAWSNamedProfileReplacesEnvironmentKeys(t *testing.T) {
+	clearAWSProfileEnv(t)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_SESSION_TOKEN", "token")
+	require.NoError(t, applyAWSProfile("sandbox", ""))
+	for _, name := range awsEnvKeys {
+		_, set := os.LookupEnv(name)
+		assert.False(t, set, name)
+	}
+	assert.Equal(t, "sandbox", os.Getenv("AWS_PROFILE"))
+	assert.Equal(t, "sandbox", awsEnvProfile())
 }
 
 // Create uses a named profile or the one the setup was created with. With
@@ -137,12 +164,12 @@ func TestAWSCreateSettlesTheProfile(t *testing.T) {
 	config, _ := clearAWSProfileEnv(t)
 	require.NoError(t, os.WriteFile(config, []byte("[profile only]\nregion = us-west-2\n"), 0o600))
 	cmd := &AWSCreateCmd{}
-	choose, err := cmd.settleProfile(t.Context(), "", true)
+	choose, err := cmd.settleProfile("", true)
 	require.NoError(t, err)
 	assert.True(t, choose, "the wizard finds the profiles while its screen is up")
 	assert.Empty(t, os.Getenv("AWS_PROFILE"))
 
-	choose, err = cmd.settleProfile(t.Context(), "", false)
+	choose, err = cmd.settleProfile("", false)
 	require.NoError(t, err)
 	assert.False(t, choose)
 	assert.Equal(t, "only", os.Getenv("AWS_PROFILE"))
@@ -150,12 +177,12 @@ func TestAWSCreateSettlesTheProfile(t *testing.T) {
 
 	t.Setenv("AWS_PROFILE", "")
 	require.NoError(t, os.WriteFile(config, []byte("[default]\n[profile sandbox]\n"), 0o600))
-	choose, err = cmd.settleProfile(t.Context(), "", false)
+	choose, err = cmd.settleProfile("", false)
 	require.NoError(t, err)
 	assert.False(t, choose)
 	assert.Empty(t, os.Getenv("AWS_PROFILE"), "with nobody to ask, the SDK's default stays")
 
-	choose, err = cmd.settleProfile(t.Context(), "sandbox", true)
+	choose, err = cmd.settleProfile("sandbox", true)
 	require.NoError(t, err)
 	assert.False(t, choose)
 	assert.Equal(t, "sandbox", os.Getenv("AWS_PROFILE"), "a setup signs in with the profile it was created with")
