@@ -434,7 +434,7 @@ func TestE2EMergeGateReplansSiblingPRAndSkipsOriginator(t *testing.T) {
 	assert.True(t, refreshed.HasChanges)
 	assert.Contains(t, refreshed.ChangeSummary, "re-planned: schema for "+dbName+" in staging changed")
 	assert.Contains(t, refreshed.ChangeSummary, applyIdentifier)
-	assert.Contains(t, refreshed.ChangeSummary, "by `tester` from the CLI")
+	assert.Contains(t, refreshed.ChangeSummary, "by tester from the CLI")
 	assert.NotContains(t, refreshed.ChangeSummary, "@host", "the requester's machine stays out of the Change column")
 	assert.Empty(t, refreshed.BlockingReason)
 

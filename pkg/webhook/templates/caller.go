@@ -19,14 +19,14 @@ const maxCallerNameRunes = 64
 // that it cannot break out of, which also keeps an "@" in it from notifying
 // anyone.
 func CallerMarkdown(storedCaller string) string {
-	person := caller.PersonOf(storedCaller)
-	name := clampCallerName(person.Name)
+	person, cli := caller.PersonOf(storedCaller)
+	name := clampCallerName(person)
 	switch {
-	case person.Channel == caller.ChannelCLI && name == "":
+	case cli && name == "":
 		return "the CLI"
 	case name == "":
 		return ""
-	case person.Channel == caller.ChannelCLI:
+	case cli:
 		return inlineCode(name) + " from the CLI"
 	default:
 		return inlineCode(name)

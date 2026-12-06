@@ -3,7 +3,6 @@ package templates
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -38,26 +37,16 @@ func TestCallerMarkdown(t *testing.T) {
 	})
 }
 
-// A command run from the CLI is stored as cli:<user>@<host>. Every PR-facing
-// template that names the stored caller must name the person and keep the
+// A command run from the CLI is stored as cli:<user>@<host>. The PR-facing
+// templates that name the stored caller must name the person and keep the
 // workstation out of the comment, which is public on an open source repository.
+// The control rejection, apply lock, and rollback lock renderings are covered
+// beside their own templates.
 func TestCallerFacingTemplatesNameThePersonNotTheMachine(t *testing.T) {
 	const stored = "cli:armand@workstation-7.example.local"
 	renderers := map[string]func(string) string{
-		"control rejection": func(c string) string {
-			return RenderControlRejections([]ControlRejectionData{{Operation: "stop", Message: "no running schema change", RequestedBy: c}})
-		},
-		"apply blocked by a CLI lock": func(c string) string {
-			return RenderApplyBlockedByOtherPR(ApplyLockConflictData{
-				Database: "testapp", DatabaseType: "mysql", Environment: "staging",
-				LockOwner: c, LockCreated: time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC),
-			})
-		},
 		"apply plan lock": func(c string) string {
 			return RenderPlanComment(PlanCommentData{Database: "testapp", Environment: "staging", IsLocked: true, LockOwner: c, LockAcquired: "2026-06-04 12:00:00"})
-		},
-		"rollback blocked by lock": func(c string) string {
-			return RenderRollbackBlockedByLock("testapp", "staging", c, "", 0, "", LockedDatabaseApply{})
 		},
 		"rollback lock not owned": func(c string) string {
 			return RenderRollbackLockNotOwned("testapp", "staging", c)

@@ -19,16 +19,16 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/caller"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
-	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 const (
@@ -1556,37 +1556,41 @@ func isOriginatingChange(check *storage.Check, req *storage.MergeGateRequest) bo
 
 // mergeGateNote renders the attribution line appended to a refreshed
 // check's stored change summary, so the aggregate's Change column says why an
-// unchanged PR was re-planned. RequestedBy is rendered as the person who
-// drove the apply, never the machine, and is caller-influenced text, so the
-// note is sanitized for markdown-table rendering. The requester is added only
-// whole: when "by <requester>" would not fit the column, the note says
-// nothing about who drove the apply, so the requester's code span is never cut.
+// unchanged PR was re-planned. The requester is named as the person who drove
+// the apply, never the machine, as plain text: RequestedBy is
+// caller-influenced, so the text is sanitized for markdown-table rendering and
+// clamped to the column width.
 func mergeGateNote(req *storage.MergeGateRequest) string {
 	note := fmt.Sprintf("re-planned: schema for %s in %s changed (apply %s", req.DatabaseName, req.Environment, req.ApplyIdentifier)
-	if requester := templates.CallerMarkdown(req.RequestedBy); requester != "" {
-		if withRequester := note + " by " + requester + ")"; utf8.RuneCountInString(withRequester) <= maxDriftSummaryLen {
-			return sanitizeSummaryCell(withRequester)
-		}
+	if requester := requesterText(req.RequestedBy); requester != "" {
+		note += " by " + requester
 	}
 	return sanitizeSummaryCell(note + ")")
 }
 
-// refreshNoteSeparator joins a plan's change summary to the refresh note.
-const refreshNoteSeparator = " · "
+// requesterText names the person behind a stored caller as plain text for a
+// table cell. A backtick in the name is neutralized so it cannot open a code
+// span.
+func requesterText(storedCaller string) string {
+	name, cli := caller.PersonOf(storedCaller)
+	name = strings.ReplaceAll(name, "`", "'")
+	switch {
+	case cli && name == "":
+		return "the CLI"
+	case cli:
+		return name + " from the CLI"
+	default:
+		return name
+	}
+}
 
 // appendRefreshNote joins a plan's own change summary with the refresh
 // attribution note, keeping the combined value within the stored column width.
-// The note says why the check was re-planned and carries the requester's code
-// span, so it is kept whole and the plan's summary is shortened to make room.
 func appendRefreshNote(changeSummary, note string) string {
 	if changeSummary == "" {
 		return note
 	}
-	room := maxDriftSummaryLen - utf8.RuneCountInString(note) - utf8.RuneCountInString(refreshNoteSeparator)
-	if room < 2 {
-		return note
-	}
-	return sanitizeSummaryCell(clampSummaryCell(changeSummary, room) + refreshNoteSeparator + note)
+	return sanitizeSummaryCell(changeSummary + " · " + note)
 }
 
 func (h *Handler) mergeGateStore() storage.MergeGateRequestStore {

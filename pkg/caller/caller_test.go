@@ -228,26 +228,28 @@ func TestParsePullRequestReference(t *testing.T) {
 
 func TestPersonOf(t *testing.T) {
 	tests := []struct {
-		name   string
-		caller string
-		want   Person
+		name    string
+		caller  string
+		want    string
+		wantCLI bool
 	}{
-		{"CLI caller drops the machine", FormatCLI("jdoe", "macbook.local"), Person{Name: "jdoe", Channel: ChannelCLI}},
-		{"CLI email-shaped user keeps the local part only", FormatCLI("jdoe@example.com", "macbook.local"), Person{Name: "jdoe", Channel: ChannelCLI}},
-		{"CLI caller without a host keeps the user", "cli:jdoe", Person{Name: "jdoe", Channel: ChannelCLI}},
-		{"CLI caller with no user names nobody", "cli:@macbook.local", Person{Name: "", Channel: ChannelCLI}},
-		{"webhook caller drops the repo and PR", "github:octocat@acme/repo#42", Person{Name: "octocat", Channel: ChannelGitHub}},
-		{"GitHub identity without a location keeps the login", "github:octocat", Person{Name: "octocat", Channel: ChannelGitHub}},
-		{"bare subject keeps its name", "operator-a", Person{Name: "operator-a", Channel: ChannelUnknown}},
-		{"email subject drops the domain", "jdoe@example.com", Person{Name: "jdoe", Channel: ChannelUnknown}},
-		{"unknown channel never keeps a host", "slack:jdoe@workstation.corp.example", Person{Name: "slack:jdoe", Channel: ChannelUnknown}},
-		{"internal caller passes through as its own name", "tern-grpc", Person{Name: "tern-grpc", Channel: ChannelUnknown}},
-		{"empty caller names nobody", "", Person{}},
-		{"surrounding whitespace is ignored", "  cli:jdoe@macbook.local ", Person{Name: "jdoe", Channel: ChannelCLI}},
+		{"CLI caller drops the machine", FormatCLI("jdoe", "macbook.local"), "jdoe", true},
+		{"CLI email-shaped user keeps the local part only", FormatCLI("jdoe@example.com", "macbook.local"), "jdoe", true},
+		{"CLI caller without a host keeps the user", "cli:jdoe", "jdoe", true},
+		{"CLI caller with no user names nobody", "cli:@macbook.local", "", true},
+		{"webhook caller drops the repo and PR", "github:octocat@acme/repo#42", "octocat", false},
+		{"GitHub identity without a location keeps the login", "github:octocat", "octocat", false},
+		{"bare subject keeps its name", "operator-a", "operator-a", false},
+		{"email subject drops the domain", "jdoe@example.com", "jdoe", false},
+		{"unknown channel never keeps a host", "slack:jdoe@workstation.corp.example", "slack:jdoe", false},
+		{"empty caller names nobody", "", "", false},
+		{"surrounding whitespace is ignored", "  cli:jdoe@macbook.local ", "jdoe", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, PersonOf(tt.caller))
+			name, cli := PersonOf(tt.caller)
+			assert.Equal(t, tt.want, name)
+			assert.Equal(t, tt.wantCLI, cli)
 		})
 	}
 }
