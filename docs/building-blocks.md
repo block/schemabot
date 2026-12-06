@@ -3,7 +3,8 @@
 SchemaBot runs MySQL changes through [Spirit](https://github.com/block/spirit) and PostgreSQL
 changes through [pg-sprite](https://github.com/block/pg-sprite). Both are open source engines that
 work without SchemaBot, as a CLI or a Go library, so you can start with one binary and add
-SchemaBot when you want more.
+SchemaBot when you want more. Vitess changes run through PlanetScale, whose CLI you can use the
+same way.
 
 The engines do the hard part: changing large live tables while your application keeps reading and
 writing them. SchemaBot adds the workflow around them: the plan, your policies, and the apply from
@@ -63,6 +64,25 @@ pg-sprite migrate --desired schema/orders.sql
 
 `pg-sprite lint` checks a file with no database at all. pg-sprite's
 [quick start](https://github.com/block/pg-sprite#quick-start) covers the rest.
+
+## PlanetScale for Vitess
+
+SchemaBot runs Vitess changes through PlanetScale
+[deploy requests](https://planetscale.com/docs/vitess/schema-changes/deploy-requests), and
+PlanetScale's own [`pscale` CLI](https://planetscale.com/docs/cli) drives them directly. Make the
+change on a branch, open a deploy request, review its diff, and deploy it. Vitess runs it online on
+every shard:
+
+```bash
+brew install pscale
+pscale branch create app add-note
+pscale shell app add-note        # ALTER TABLE orders ADD COLUMN note TEXT;
+pscale deploy-request create app add-note
+pscale deploy-request diff app 1
+pscale deploy-request deploy app 1
+```
+
+The [`deploy-request` reference](https://planetscale.com/docs/cli/deploy-request) covers the rest.
 
 ## When to use SchemaBot
 
