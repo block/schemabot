@@ -62,43 +62,53 @@ It is the same shape as OkHttp and Retrofit: each works on its own, and they wor
 change first. Otherwise it copies rows and replays changes in parallel, checks every row by checksum
 before cutover, and resumes from a checkpoint after a crash.
 
-Preview a change, then run it online:
+Run one statement online:
 
 ```bash
 brew install block/tap/spirit
-spirit diff --source-dsn 'user:pass@tcp(localhost:3306)/app' \
-            --target-alter 'ALTER TABLE orders ADD COLUMN note TEXT'
-spirit diff --source-dsn 'user:pass@tcp(localhost:3306)/app' --target-dir schema/
 spirit migrate --host localhost:3306 --username user --password pass \
                --database app --statement 'ALTER TABLE orders ADD COLUMN note TEXT'
 ```
 
-`diff` lints the change and prints the DDL without running anything. Given `--target-dir`, a
-directory of `CREATE TABLE` files, it works out the change from the schema you want. `migrate` runs
-it without blocking reads or writes. Spirit's [usage guide](https://github.com/block/spirit/blob/main/docs/README.md)
+Or describe the schema you want and let Spirit work out the statement. Keep a directory of
+`CREATE TABLE` files, edit one, and `diff` prints the DDL that moves the live database there,
+linted, without running anything. Pass that DDL to `migrate --statement` to run it:
+
+```bash
+spirit diff --source-dsn 'user:pass@tcp(localhost:3306)/app' --target-dir schema/
+```
+
+`migrate` never blocks reads or writes. Spirit's [usage guide](https://github.com/block/spirit/blob/main/docs/README.md)
 covers the rest.
 
 ### pg-sprite for PostgreSQL
 
-[pg-sprite](https://github.com/block/pg-sprite) changes tables on PostgreSQL 14 through 18. Give it
-an `ALTER` or a desired `CREATE TABLE` file, and it works out what the change would lock and
-rewrite, runs the safest sequence that reaches the same end state, and refuses when it cannot prove
-one. Everyday changes run with short locks; rewriting a whole table is in preview.
+[pg-sprite](https://github.com/block/pg-sprite) changes tables on PostgreSQL 14 through 18. It works
+out what a change would lock and rewrite, runs the safest sequence that reaches the same end state,
+and refuses when it cannot prove one. Everyday changes run with short locks; rewriting a whole table
+is in preview.
 
-Preview a change, then run it online:
+Run one statement online, with a dry run first that shows the locks and steps and executes nothing:
 
 ```bash
 brew install block/tap/pg-sprite
 export PGSPRITE_URL='postgres://user:pass@localhost:5432/app'
 pg-sprite migrate --dry-run --alter 'ALTER TABLE orders ADD COLUMN note TEXT'
-pg-sprite diff --desired schema/orders.sql
 pg-sprite migrate --alter 'ALTER TABLE orders ADD COLUMN note TEXT'
 ```
 
-`--dry-run` shows the locks and steps the change would take while executing nothing. `diff` does
-the same from a `CREATE TABLE` file of the schema you want, which `pg-sprite pull` writes from the
-live tables. `migrate` runs it, and `pg-sprite lint` checks a file with no database at all.
-pg-sprite's [quick start](https://github.com/block/pg-sprite#quick-start) covers the rest.
+Or describe the schema you want and let pg-sprite work out the statements. `pull` writes one
+`CREATE TABLE` file per live table; edit one, and `diff` shows the plan that moves the live table
+there without running anything. `migrate --desired` runs it:
+
+```bash
+pg-sprite pull --out schema
+pg-sprite diff --desired schema/orders.sql
+pg-sprite migrate --desired schema/orders.sql
+```
+
+`pg-sprite lint` checks a file with no database at all. pg-sprite's
+[quick start](https://github.com/block/pg-sprite#quick-start) covers the rest.
 
 ### When to use SchemaBot
 
