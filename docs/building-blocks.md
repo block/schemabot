@@ -1,4 +1,4 @@
-# Building blocks: Spirit and pg-sprite
+# Building blocks: use as much as you need
 
 SchemaBot runs MySQL changes through [Spirit](https://github.com/block/spirit) and PostgreSQL
 changes through [pg-sprite](https://github.com/block/pg-sprite). Both are open source engines that
