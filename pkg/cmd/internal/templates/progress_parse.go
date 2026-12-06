@@ -46,8 +46,8 @@ type ProgressData struct {
 	// StoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	StoppedByFreeze *apitypes.FreezeStopRef
-	// LeftConstraints names the constraints a cancelled schema change added
-	// and could not remove, empty when it left none.
+	// LeftConstraints names the constraints a cancelled or failed schema change
+	// added and could not remove, empty when it left none.
 	LeftConstraints []apitypes.LeftConstraint
 }
 
