@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -149,4 +150,80 @@ func TestDurableIssueCommentDriverRefusesAStartPostedBeforeALaterStop(t *testing
 	body := requireComment(t, comments, "start refused answer")
 	assert.Contains(t, body, "A stop sent after this start keeps apply `apply-123` stopped. To resume it, comment `schemabot start apply-123 -e staging` again.")
 	assert.Empty(t, comments, "the refusal must post only one answer")
+}
+
+// A queued start comment whose payload carries no posted time cannot be ordered
+// against a stop sent while it waited, so the driver refuses it rather than
+// read it as sent now. The reply names the start to comment again, nothing is
+// started, and the delivery completes rather than retrying a refusal.
+func TestDurableIssueCommentDriverRefusesAQueuedStartWithNoPostedTime(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot start apply-123 -e staging")
+	store := newScriptedWebhookEventStore(event)
+	controls := &durableStartControlStore{}
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		applies:       &planControlApplyStore{apply: durableStartTestApply(state.Apply.Stopped)},
+		controls:      controls,
+	}
+	h, comments := newDurableDriverHarness(t, st, nil, nil)
+	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	select {
+	case <-store.completed:
+	default:
+		require.FailNow(t, "expected the refused start command to complete its delivery")
+	}
+	require.Empty(t, store.failed)
+	body := requireComment(t, comments, "start refused answer")
+	assert.Contains(t, body, "SchemaBot could not tell when this start was sent, so it cannot tell whether a later stop keeps apply `apply-123` stopped. To resume it, comment `schemabot start apply-123 -e staging` again.")
+	assert.Zero(t, controls.metadataWrites.Load(), "the refused start records nothing")
+	assert.Empty(t, comments, "the refusal must post only one answer")
+}
+
+// A start whose apply lookup fails is retried: an intermediate attempt posts
+// nothing, and the attempt that exhausts the delivery posts one answer, which
+// does not quote the storage error.
+func TestDurableIssueCommentDriverRetriesAStartAndAnswersOnceOnTheLastAttempt(t *testing.T) {
+	lookupFailed := errors.New("apply lookup failed")
+	for name, tc := range map[string]struct {
+		priorAttempts int
+		wantAnswer    bool
+	}{
+		"an intermediate attempt": {priorAttempts: 0},
+		"the last attempt":        {priorAttempts: maxDurableWebhookAttempts - 1, wantAnswer: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			event := durableStartCommentEvent(t, time.Now().Add(-time.Minute))
+			event.Attempts = tc.priorAttempts
+			store := newScriptedWebhookEventStore(event)
+			st := &durableWebhookTestStorage{
+				webhookEvents: store,
+				applies:       &planControlApplyStore{err: lookupFailed},
+				controls:      &durableStartControlStore{},
+			}
+			h, comments := newDurableDriverHarness(t, st, nil, nil)
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			var failure scriptedWebhookFailure
+			select {
+			case failure = <-store.failed:
+			default:
+				require.FailNow(t, "expected the start delivery to be marked failed")
+			}
+			require.Empty(t, store.completed)
+			if !tc.wantAnswer {
+				assert.NotNil(t, failure.retryAfter, "an intermediate attempt is retried")
+				assert.Empty(t, comments, "an intermediate attempt posts nothing")
+				return
+			}
+			assert.Nil(t, failure.retryAfter, "the last attempt is terminal")
+			body := requireComment(t, comments, "terminal start failure")
+			assert.Contains(t, body, "Start Failed")
+			assert.NotContains(t, body, lookupFailed.Error())
+			assert.Empty(t, comments, "the last attempt must post only one answer")
+		})
+	}
 }
