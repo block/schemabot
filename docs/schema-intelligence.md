@@ -2625,8 +2625,10 @@ and is omitted when every entry matched.
 
 `ignored_managed_namespaces` lists the namespaces that `ignore_namespaces` kept
 out of the plan, in name order. Each is a namespace SchemaBot managed on the
-target, still holding tables no schema file declares, so without the entry the
-plan would disclose it as no longer managed. The CLI does not report such an
+target that still holds a table the plan would disclose, so without the entry
+the plan would disclose it as no longer managed. A namespace holding only
+archive tables, or only tables `ignore_tables` withholds, would draw no
+disclosure, so it is not listed. The CLI does not report such an
 entry as matching nothing, even when no schema directory matches it. The field
 describes the primary target, is carried on the response to the plan request
 only, and is omitted when nothing was kept out. A deployment whose data plane

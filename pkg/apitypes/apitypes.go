@@ -1196,8 +1196,9 @@ type PlanResponse struct {
 	// matched or the config lists none.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
 	// IgnoredManagedNamespaces lists the namespaces SchemaBot managed on the
-	// target, still holding tables no schema file declares, that the
-	// request's ignore_namespaces kept out of the plan, in name order. Each
+	// target, still holding a table the unmanaged namespace disclosure would
+	// name, that the request's ignore_namespaces kept out of the plan, in
+	// name order. Each
 	// would otherwise be disclosed as no longer managed, so the entry naming
 	// it excludes something even when no schema directory matches it. Like
 	// UnmatchedDropTables it describes the target at planning time and a

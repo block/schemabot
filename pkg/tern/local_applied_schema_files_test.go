@@ -304,7 +304,7 @@ func TestAppliedHistoryManagedReadsARemappedNamespaceUnderItsCanonicalName(t *te
 
 	_, ignoredManaged, err := applied.Managed(t.Context(), []string{"orders_tenant_7"}, []string{"orders"}, nil, nil)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"orders"}, ignoredManaged, "a namespace kept out is reported by the canonical name its ignore_namespaces entry uses")
+	assert.Equal(t, []string{"orders_tenant_7"}, ignoredManaged, "the config names the canonical namespace, and the engine is answered with its physical schema")
 }
 
 // The target's selection is part of the policy: a namespace the entry does not
@@ -333,8 +333,8 @@ func TestPlanWithEnginePassesTheWholePolicyToTheManagedLookup(t *testing.T) {
 	completed := time.Now()
 	var got []string
 	eng := fakePlanEngine{planFn: func(ctx context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
-		var err error
-		got, err = req.NamespacesManaged(ctx, []string{"removed", "ignored", "configured", "other_target", "elsewhere"})
+		answer, err := req.NamespacesManaged(ctx, []string{"removed", "ignored", "configured", "other_target", "elsewhere"})
+		got = answer.Managed
 		return &engine.PlanResult{NoChanges: true}, err
 	}}
 	names := []string{"removed", "ignored", "other_target", "configured"}
@@ -425,4 +425,23 @@ func TestAppliedHistoryIgnoresAppliesOfAnotherDeployment(t *testing.T) {
 	require.NotNil(t, applied)
 
 	assert.Equal(t, []string{"here"}, managedAmong(t, applied, []string{"here", "elsewhere"}, nil, nil, nil))
+}
+
+// On a target that maps canonical namespaces to physical schemas, the plan
+// names each namespace ignore_namespaces kept out by the canonical name its
+// ignore_namespaces entry uses, in name order.
+func TestCanonicalizePlanResultNamesIgnoredManagedNamespacesCanonically(t *testing.T) {
+	client := &LocalClient{
+		config: LocalConfig{
+			Database:        "testapp",
+			Type:            storage.DatabaseTypePostgres,
+			SchemaOverrides: map[string]string{"orders": "orders_tenant_7", "billing": "billing_tenant_7"},
+		},
+		logger: slog.Default(),
+	}
+	result := &engine.PlanResult{IgnoredManagedNamespaces: []string{"orders_tenant_7", "billing_tenant_7"}}
+
+	require.NoError(t, client.canonicalizePlanResult(result))
+
+	assert.Equal(t, []string{"billing", "orders"}, result.IgnoredManagedNamespaces)
 }

@@ -2815,9 +2815,9 @@ type PlanResponse struct {
 	// order the config lists them. Such an entry plans no drop, so the plan
 	// names it rather than reading as if the table were seen and kept.
 	UnmatchedDropTables []string `protobuf:"bytes,9,rep,name=unmatched_drop_tables,json=unmatchedDropTables,proto3" json:"unmatched_drop_tables,omitempty"`
-	// The namespaces SchemaBot managed on the target, still holding tables no
-	// schema file declares, that the request's ignore_namespaces kept out of the
-	// plan, in name order. Each would otherwise be disclosed as no longer
+	// The namespaces SchemaBot managed on the target, still holding a table the
+	// unmanaged namespace disclosure would name, that the request's
+	// ignore_namespaces kept out of the plan, in name order. Each would otherwise be disclosed as no longer
 	// managed, so the entry that names it excludes something even when no
 	// schema directory matches it. A data plane that predates the field leaves
 	// it empty.

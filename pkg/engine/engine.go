@@ -606,15 +606,25 @@ type Credentials struct {
 // history, so an engine asks only for a namespace it needs.
 type AppliedSchemaFiles func(ctx context.Context, namespace string) (*schema.Namespace, error)
 
-// NamespacesManaged returns, among the namespaces named, those SchemaBot
-// managed on a plan's target in the plan's environment: a completed apply
-// addressed them. A namespace the plan's
-// configuration withholds is never returned. An error means the history could
-// not be read, and the engine must not plan as if the namespaces had never been
-// managed. Answering reads the history once for the whole list, so an engine
-// asks once, and only about namespaces that hold live tables no schema file
-// declares.
-type NamespacesManaged func(ctx context.Context, namespaces []string) ([]string, error)
+// NamespacesManaged sorts, among the namespaces named, those SchemaBot managed
+// on a plan's target in the plan's environment: a completed apply addressed
+// them. A namespace the target's selection leaves to another target is never
+// returned. An error means the history could not be read, and the engine must
+// not plan as if the namespaces had never been managed. Answering reads the
+// history once for the whole list, so an engine asks once, and only about
+// namespaces that hold live tables no schema file declares.
+type NamespacesManaged func(ctx context.Context, namespaces []string) (ManagedNamespaces, error)
+
+// ManagedNamespaces is the answer to NamespacesManaged, in the engine's names.
+type ManagedNamespaces struct {
+	// Managed are the namespaces whose live tables the engine discloses.
+	Managed []string
+	// Ignored are the namespaces SchemaBot managed that the configuration's
+	// ignore_namespaces withholds. The engine discloses nothing for them, and
+	// reports in PlanResult.IgnoredManagedNamespaces each one that still holds
+	// a table the disclosure would have named.
+	Ignored []string
+}
 
 // PlanRequest contains the input for computing a schema change plan.
 type PlanRequest struct {
@@ -715,13 +725,12 @@ type PlanResult struct {
 	UnmatchedDropTables []string
 
 	// IgnoredManagedNamespaces lists the namespaces SchemaBot managed on the
-	// target, which still hold tables no schema file declares, that the
-	// configuration's ignore_namespaces kept out of the plan, in name order.
-	// Each would otherwise be disclosed as a namespace SchemaBot no longer
-	// manages, so the ignore_namespaces entry naming it excludes something
-	// even when no schema directory matches it. The engine does not fill it:
-	// the caller that answers NamespacesManaged knows the configuration and
-	// records it. Empty when the plan asked nothing about namespaces.
+	// target that the configuration's ignore_namespaces kept out of the plan
+	// and that still hold a table the unmanaged namespace disclosure would have
+	// named, in name order. Each would otherwise be disclosed as a namespace
+	// SchemaBot no longer manages, so the ignore_namespaces entry naming it
+	// excludes something even when no schema directory matches it. Empty when
+	// the plan asked nothing about namespaces.
 	IgnoredManagedNamespaces []string
 }
 
