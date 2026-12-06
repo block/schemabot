@@ -7499,7 +7499,7 @@ func TestRollbackPlanAnswersAnUnknownApplyAsNotFound(t *testing.T) {
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-	assert.Contains(t, resp.Error, "apply not found: apply_missing")
+	assert.Equal(t, `no schema change found for apply "apply_missing" on this server; check the ID against the applies schemabot status lists`, resp.Error)
 }
 
 func TestRollbackPlanCanonicalizesEnvironment(t *testing.T) {

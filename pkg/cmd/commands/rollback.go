@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -44,7 +43,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		return planErr
 	})
 	if err != nil {
-		return rollbackPlanFailure(ep, cmd.ApplyID, err)
+		return err
 	}
 
 	database := planResult.Database
@@ -200,22 +199,4 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		return releaseUnsubmittedLock(ep, database, dbType, owner, lockID, err)
 	}
 	return err
-}
-
-// rollbackPlanFailure explains a failed rollback plan call. A server that
-// predates the not_found answer rejects an unknown apply with another code, and
-// not_found can name something other than the apply, such as its database, so
-// the answer alone does not say whether the apply is missing. One read of the
-// apply, which the server answers by its ID alone, does. Only an apply the
-// server has no record of is reported as unknown; any other failure is the plan
-// call's own error, returned as it came.
-func rollbackPlanFailure(endpoint, applyID string, planErr error) error {
-	_, readErr, err := readApplyProgress(endpoint, applyID, false)
-	if err != nil {
-		return err
-	}
-	if readErr != nil {
-		slog.Debug("could not read the apply to tell why the rollback plan failed", "apply_id", applyID, "plan_error", planErr, "error", readErr)
-	}
-	return planErr
 }

@@ -3,7 +3,6 @@ package commands
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -70,9 +69,6 @@ func TestUnknownApplyIsReportedAsNotFound(t *testing.T) {
 		"cutover":     func() error { return (&CutoverCmd{ControlFlags: flags}).Run(t.Context(), g) },
 		"revert":      func() error { return (&RevertCmd{ControlFlags: flags}).Run(g) },
 		"skip-revert": func() error { return (&SkipRevertCmd{ControlFlags: flags}).Run(g) },
-		"rollback": func() error {
-			return (&RollbackCmd{ApplyID: controlTestApplyID, Environment: "staging"}).Run(t.Context(), g)
-		},
 	}
 	routes := []struct {
 		name, spelling, environment, want string
@@ -358,61 +354,4 @@ func TestProgressRetriesATransientFirstReadWhenWatching(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, int32(1), requests.Load())
 	})
-}
-
-// An operator rolls back an apply that exists, and the server answers the plan
-// request with a not_found about something other than the apply. The command
-// reports the server's answer as it came, not that the apply is unknown.
-func TestRollbackReportsANotFoundThatIsNotTheApply(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/progress/apply/" + controlTestApplyID:
-			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
-				State: state.Apply.Completed, Database: "orders", ApplyID: controlTestApplyID, Environment: "staging",
-			}))
-		case "/api/rollback/plan":
-			w.WriteHeader(http.StatusNotFound)
-			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "database orders not found", ErrorCode: apitypes.ErrCodeNotFound}))
-		default:
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	}))
-	t.Cleanup(server.Close)
-
-	run := withCommandContext(t, (&RollbackCmd{ApplyID: controlTestApplyID, Environment: "staging"}).Run)
-	_, err := runControlCmd(server.URL, run)
-
-	require.Error(t, err)
-	var notFound *NotFoundError
-	assert.False(t, errors.As(err, &notFound), "the apply exists, so its absence is not reported")
-	assert.Contains(t, err.Error(), "database orders not found")
-}
-
-// A server that predates the not_found answer rejects a rollback plan for an
-// unknown apply with a plain 400 and no code. The CLI reads the apply, finds it
-// missing, and still prints the clean not-found line with the not_found code.
-func TestRollbackSaysAnUnknownApplyIsNotFoundWhenTheServerRejectsItWithoutACode(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/progress/apply/" + controlTestApplyID:
-			w.WriteHeader(http.StatusNotFound)
-			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "apply not found", ErrorCode: apitypes.ErrCodeNotFound}))
-		case "/api/rollback/plan":
-			w.WriteHeader(http.StatusBadRequest)
-			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "rollback plan rejected: apply not found: " + controlTestApplyID}))
-		default:
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	}))
-	t.Cleanup(server.Close)
-
-	run := withCommandContext(t, (&RollbackCmd{ApplyID: controlTestApplyID, Environment: "staging"}).Run)
-	_, err := runControlCmd(server.URL, run)
-
-	var notFound *NotFoundError
-	require.ErrorAs(t, err, &notFound)
-	assert.Equal(t, `no schema change found for apply "`+controlTestApplyID+`" on this server; check the ID against the applies schemabot status lists`, err.Error())
-	assert.Equal(t, apitypes.ErrCodeNotFound, notFound.ErrorCode())
 }
