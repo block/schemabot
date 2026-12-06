@@ -946,7 +946,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			sb.WriteString("\n")
 			writeIgnoredNamespaces(&sb, data.IgnoredNamespaces)
 			writeExemptTables(&sb, data.ExemptTables)
-			writeUnmatchedDropTables(&sb, data.shownUnmatchedDropTables())
+			writeUnmatchedDropTables(&sb, data)
 		}
 		return appendAgentHint(sb.String(), data.AgentHint)
 	}
@@ -1649,7 +1649,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 		}
 		writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
 		writeExemptTables(sb, data.ExemptTables)
-		writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
+		writeUnmatchedDropTables(sb, data)
 		return
 	}
 
@@ -1673,7 +1673,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 	// then which drop_tables entries planned nothing.
 	writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
 	writeExemptTables(sb, data.ExemptTables)
-	writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
+	writeUnmatchedDropTables(sb, data)
 	writeRollbackBlockers(sb, data.shownRollbackBlockers(), len(data.BlockedChanges) == 0)
 }
 
@@ -2130,18 +2130,21 @@ func exemptTablesEqual(a, b ExemptTablesData) bool {
 	return a.Namespace == b.Namespace && a.Reason == b.Reason && slices.Equal(a.Tables, b.Tables)
 }
 
-// writeUnmatchedDropTables renders one line per drop_tables entry that names
-// no live table on the target, naming the first entries of a long list and
-// counting the rest. The entry comes from the repository's config, so it
-// renders as inline code whatever characters it holds. No-op when every entry
-// matched, which is the ordinary case.
-func writeUnmatchedDropTables(sb *strings.Builder, entries []string) {
-	shown, more := presentation.UnmatchedDropTableEntries(entries)
+// writeUnmatchedDropTables renders one line per drop_tables entry the plan
+// reports as naming no live table, naming the first entries of a long list
+// and counting the rest. A rollout plan, one with a deployment rollup, says
+// no target has the table, since its entries are the ones no target matched.
+// The entry comes from the repository's config, so it renders as inline code
+// whatever characters it holds. No-op when every entry matched, which is the
+// ordinary case.
+func writeUnmatchedDropTables(sb *strings.Builder, data PlanCommentData) {
+	rollout := data.DeploymentDrift != nil
+	shown, more := presentation.UnmatchedDropTableEntries(data.shownUnmatchedDropTables())
 	for _, entry := range shown {
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesEntry("`drop_tables`", inlineCode(entry)))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesEntry("`drop_tables`", inlineCode(entry), rollout))
 	}
 	if more > 0 {
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesMore("`drop_tables`", more))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesMore("`drop_tables`", more, rollout))
 	}
 }
 
@@ -2166,7 +2169,7 @@ func (d PlanCommentData) shownUnmatchedDropTables() []string {
 func writeMultiEnvUnmatchedDropTables(sb *strings.Builder, data MultiEnvPlanCommentData) {
 	for _, env := range data.Environments {
 		if plan := data.Plans[env]; plan != nil {
-			writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
+			writeUnmatchedDropTables(sb, *plan)
 			return
 		}
 	}
@@ -5385,7 +5388,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
 		writeExemptTables(sb, plan.ExemptTables)
-		writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
+		writeUnmatchedDropTables(sb, *plan)
 		return
 	}
 

@@ -18,7 +18,7 @@ import (
 func TestUnmatchedDropTablesSurfacesSaySameSentence(t *testing.T) {
 	entries := []string{"_events_olds", "_Events_Old"}
 
-	cli := captureStdout(t, func() { WriteUnmatchedDropTables(entries) })
+	cli := captureStdout(t, func() { WriteUnmatchedDropTables(entries, false) })
 	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
 		Database: "testapp", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
 		UnmatchedDropTables: entries,
@@ -31,6 +31,32 @@ func TestUnmatchedDropTablesSurfacesSaySameSentence(t *testing.T) {
 	}
 }
 
+// On a rollout plan both surfaces say no target has the table, since the
+// entries are the ones no target matched, and neither says "the target",
+// which beside one target's DROP reads as the primary target alone.
+func TestUnmatchedDropTablesRolloutSurfacesSayAnyTarget(t *testing.T) {
+	entries := []string{"_events_olds"}
+
+	cli := captureStdout(t, func() { WriteUnmatchedDropTables(entries, true) })
+	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Database: "testapp", Environment: "production", IsMySQL: true, DatabaseType: "mysql",
+		DeploymentDrift: &webhooktemplates.DeploymentDriftData{
+			Computed: true, Clean: true,
+			Deployments: []webhooktemplates.DeploymentDriftEntry{
+				{Deployment: "primary", Target: "app_1", Primary: true, Class: "match"},
+				{Deployment: "primary", Target: "app_2", Class: "match"},
+			},
+			UnmatchedDropTables: entries,
+		},
+	})
+
+	sentence := "drop_tables entry _events_olds names no table on any target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone."
+	assert.Contains(t, strings.ReplaceAll(cli, `"`, ""), "⚠️  "+sentence+"\n")
+	assert.Contains(t, strings.ReplaceAll(comment, "`", ""), "⚠️ "+sentence+"\n", comment)
+	assert.NotContains(t, cli, "on the target")
+	assert.NotContains(t, comment, "names no table on the target", comment)
+}
+
 // A list past the limit names the same first entries and counts the rest in
 // the same sentence on both surfaces.
 func TestManyUnmatchedDropTablesSurfacesCountTheSameRest(t *testing.T) {
@@ -39,7 +65,7 @@ func TestManyUnmatchedDropTablesSurfacesCountTheSameRest(t *testing.T) {
 		entries = append(entries, fmt.Sprintf("_events_old_%02d", i))
 	}
 
-	cli := captureStdout(t, func() { WriteUnmatchedDropTables(entries) })
+	cli := captureStdout(t, func() { WriteUnmatchedDropTables(entries, false) })
 	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
 		Database: "testapp", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
 		UnmatchedDropTables: entries,
@@ -57,5 +83,5 @@ func TestManyUnmatchedDropTablesSurfacesCountTheSameRest(t *testing.T) {
 
 // Nothing is written when every entry matched.
 func TestWriteUnmatchedDropTablesWritesNothingWhenEveryEntryMatched(t *testing.T) {
-	assert.Empty(t, captureStdout(t, func() { WriteUnmatchedDropTables(nil) }))
+	assert.Empty(t, captureStdout(t, func() { WriteUnmatchedDropTables(nil, false) }))
 }
