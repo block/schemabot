@@ -333,7 +333,7 @@ type PlanCommentData struct {
 
 	// RunningApply is the apply that held this environment's database when it
 	// was planned, nil when none did or when the lookup failed. A comment with
-	// work to run shows it below the plan summary.
+	// work to run ends in it, in place of the apply instruction.
 	RunningApply *RunningApplyNotice
 
 	// ScopedDatabase is the database this comment's copy-paste commands name,
@@ -1039,7 +1039,6 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// Summary and options (after DDL, matching CLI layout). Target plans are
 	// summarized together, as a sharded keyspace's shards are.
 	writePlanSummary(&sb, summary, summaryStatements, summaryKeyspaceUpdates)
-	writePlanRunningApply(&sb, data)
 	writeOptions(&sb, data)
 
 	// Footer
@@ -1095,6 +1094,8 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)
 	case data.applyFailsOnRefusedChange():
 		writeRefusedChangeReplan(&sb, "this plan", AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant))
+	case data.waitingOnRunningApply():
+		writeWaitingOnRunningApply(&sb, data, false)
 	default:
 		applyCmd := appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target)
 		if data.Tenant != "" {
@@ -5452,7 +5453,6 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	// Summary (after DDL, matching CLI layout). Target plans are summarized
 	// together, as a sharded keyspace's shards are.
 	writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
-	writePlanRunningApply(sb, *plan)
 
 	// An apply this section's other targets' plans would refuse is not offered
 	// in the footer, so the section says why.
@@ -5533,6 +5533,15 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 		return appendFreezeOverride(command("schemabot apply", environment), data.Plans[environment].Freezes)
 	}
 
+	// An environment whose database a running apply holds is offered the
+	// notice in place of its apply, and so are none of the environments after
+	// it: their applies are refused until it has been applied.
+	var waiting []string
+	if held := slices.IndexFunc(envsWithChanges, func(env string) bool { return data.Plans[env].waitingOnRunningApply() }); held >= 0 {
+		waiting = slices.DeleteFunc(slices.Clone(envsWithChanges[held:]), func(env string) bool { return !data.Plans[env].waitingOnRunningApply() })
+		envsWithChanges = envsWithChanges[:held]
+	}
+
 	// Apply instructions for environments with changes.
 	switch {
 	case len(envsWithChanges) >= 2:
@@ -5547,8 +5556,14 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 			sb.WriteString("▶️ **To apply** these changes, comment:\n")
 			fmt.Fprintf(sb, "```\n%s\n```\n", applyCommand(envsWithChanges[0]))
 		}
-	case len(envsWithErrors) == 0 && len(envsRefused) == 0:
+	case len(waiting) == 0 && len(envsWithErrors) == 0 && len(envsRefused) == 0:
 		sb.WriteString("No changes to apply.\n")
+	}
+	for i, env := range waiting {
+		if i > 0 || len(envsWithChanges) > 0 {
+			sb.WriteString("\n")
+		}
+		writeWaitingOnRunningApply(sb, *data.Plans[env], true)
 	}
 	for _, env := range envsFailOnRefusedChange {
 		sb.WriteString("\n")

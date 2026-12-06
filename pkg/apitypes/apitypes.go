@@ -1151,9 +1151,10 @@ type PlanResponse struct {
 	Freezes []Freeze `json:"freezes,omitempty"`
 	// RunningApply names the apply that already holds the database this plan
 	// was made for, so a reader knows an apply of the plan is refused until
-	// that apply finishes. Like Freezes it describes the target at planning time and is carried on the
-	// response to the plan request only. Nil when no apply holds the
-	// database, or when SchemaBot could not read the applies.
+	// that apply finishes. Like Freezes it describes the target at planning
+	// time and is carried on the response to the plan request only. Nil when
+	// no apply holds the database, or when SchemaBot could not read the
+	// applies.
 	RunningApply *RunningApplyResponse `json:"running_apply,omitempty"`
 	// RollbackKeeps lists, on a rollback plan only, the changes the apply
 	// being rolled back made that the rollback leaves in place, in the order

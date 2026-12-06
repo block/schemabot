@@ -3237,14 +3237,13 @@ ALTER TABLE `orders`
 
 📋 **Plan**: **1** table to alter
 
-⏳ `apply-9f2c41d7a3b8e605` from [#482](https://github.com/block/schemabot/pull/482) is still running on this database. Applying this plan is refused until it finishes. Once it ends, run `schemabot plan -e staging` again.
-
 
 ---
 
-▶️ **To apply**, comment:
+🚧 **Waiting on** `apply-9f2c41d7a3b8e605` from [#482](https://github.com/block/schemabot/pull/482), which is still running on this database.
+Once it finishes, comment:
 ```
-schemabot apply -e staging
+schemabot plan -e staging
 ```
 
 </details>

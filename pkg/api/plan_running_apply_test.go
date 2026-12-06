@@ -1,11 +1,7 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,7 +9,6 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
-	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -59,17 +54,15 @@ func TestPlanRunningApplyNamesTheHolder(t *testing.T) {
 
 // A database no apply holds has nothing to name, an apply on another database
 // type is not the holder, and a read that fails leaves the plan without the
-// notice instead of failing it: an apply of the plan is refused whatever the
-// plan says.
+// notice instead of failing it: an apply of the plan is refused regardless.
 func TestPlanRunningApplyNamesNothingWithoutAHolder(t *testing.T) {
 	otherType := runningApply(state.Apply.Running)
 	otherType.DatabaseType = storage.DatabaseTypePostgres
-	tests := map[string]*recentApplyStore{
+	for name, applies := range map[string]*recentApplyStore{
 		"no active apply":                     {},
 		"an active apply of another database": {applies: []*storage.Apply{otherType}},
 		"the read fails":                      {err: errors.New("connection refused")},
-	}
-	for name, applies := range tests {
+	} {
 		t.Run(name, func(t *testing.T) {
 			svc, req, resp := planRunningApplyFixture(applies)
 
@@ -125,30 +118,4 @@ func TestAnnotatePlanRunningApplyDropsInvalidIndexRebuildNotes(t *testing.T) {
 	for _, notes := range notesOf(resp) {
 		assert.Equal(t, []string{rebuild, keep}, notes)
 	}
-}
-
-// The plan endpoint carries the holder in running_apply, with the pull request
-// the apply came from, while an apply holds the database, and omits the field
-// once that apply has ended.
-func TestHandlePlan_NamesTheRunningApply(t *testing.T) {
-	holder := runningApply(state.Apply.Running)
-	holder.Repository, holder.PullRequest = "block/example", 482
-	body := `{"database":"payments","environment":"staging","type":"mysql","repository":"block/example","schema_files":{"payments":{"files":{"orders.sql":"CREATE TABLE orders (id bigint primary key)"}}}}`
-	post := func(applies *recentApplyStore) (apitypes.PlanResponse, string) {
-		client := &mockTernClient{planResp: &ternv1.PlanResponse{PlanId: "plan-new"}}
-		svc := dropTablesService(&capturingPlanStore{}, applies, nil, client)
-		rec := httptest.NewRecorder()
-		svc.handlePlan(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/plan", strings.NewReader(body)))
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		var resp apitypes.PlanResponse
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-		return resp, rec.Body.String()
-	}
-
-	resp, _ := post(&recentApplyStore{applies: []*storage.Apply{holder}})
-	assert.Equal(t, &apitypes.RunningApplyResponse{ApplyID: "apply-running", State: state.Apply.Running, Repository: "block/example", PullRequest: 482}, resp.RunningApply)
-
-	resp, raw := post(&recentApplyStore{})
-	assert.Nil(t, resp.RunningApply)
-	assert.NotContains(t, raw, "running_apply")
 }

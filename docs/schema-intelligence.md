@@ -2038,7 +2038,7 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 ### Plan while a change is running
 
-A plan made while an apply holds the database says so, so nobody applies a change that is already in flight. The plan names the running apply and the pull request it came from, and says an apply of the plan is refused until it finishes.
+A plan made while an apply holds the database says so, so nobody applies a change that is already in flight. The plan names the running apply and the pull request it came from, and says to plan again once it finishes.
 
 ```sh
 schemabot plan -e staging
@@ -2049,10 +2049,10 @@ Output excerpt:
 ```text
 📋 Plan: 1 table to alter
 
-⏳ apply-example-73 from block/example#482 is still running on this database. Applying this plan is refused until it finishes. Watch it: schemabot progress apply-example-73 -e staging
+🚧 Waiting on apply-example-73 from block/example#482, which is still running on this database. Once it finishes, plan again. Watch it: schemabot progress apply-example-73 -e staging
 ```
 
-The PR plan comment shows the same notice below the plan summary, in the environment whose database the apply holds, with the pull request as a link, or "from this PR" when the apply came from the pull request the comment is on. It ends in the command to plan again once the apply ends. An apply started from the CLI has no pull request, so the notice leaves out the "from" part. While a running apply holds the database, the plan carries no invalid-index rebuild note, since the apply may be the one building the index; plan again once it ends to see the notes.
+The PR plan comment ends in the same notice, in place of its apply instruction, with the pull request as a link, or "from this PR" when the apply came from the pull request the comment is on, and the command to plan again once it finishes. An apply started from the CLI has no pull request, so the notice leaves out the "from" part. In a comment for several environments, the environment whose database the apply holds gets the notice, and the environments after it are offered no apply until it has been applied. While a running apply holds the database, the plan carries no invalid-index rebuild note, since the apply may be the one building the index; plan again once it ends to see the notes.
 
 <details>
 <summary>API equivalent</summary>

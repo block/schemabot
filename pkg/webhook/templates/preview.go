@@ -1174,9 +1174,9 @@ func PreviewCommentPlanFrozenApproval() string {
 }
 
 // PreviewCommentPlanRunningApply renders a plan made while an apply from
-// another pull request is already running on the database: the notice below
-// the plan summary links that pull request and says an apply of the plan is
-// refused until it finishes.
+// another pull request is already running on the database: the footer links
+// that pull request and replaces the apply instruction with the command to plan
+// again once it finishes.
 func PreviewCommentPlanRunningApply() string {
 	return RenderPlanComment(PlanCommentData{
 		Database: "testapp", SchemaName: "testapp", Environment: "staging",

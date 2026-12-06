@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
@@ -16,8 +17,7 @@ const runningApplyListLimit = 20
 // AnnotatePlanRunningApply sets resp.RunningApply, so the PR plan comment the
 // webhook builds from resp tells the same story as the plan the API returns.
 // A plan that names a running apply carries no invalid-index rebuild notes: an
-// index that apply is still building reads as invalid, and the plan made once
-// the apply ends is the one whose notes are true.
+// index that apply is still building reads as invalid.
 func (s *Service) AnnotatePlanRunningApply(ctx context.Context, req PlanRequest, resp *apitypes.PlanResponse) {
 	resp.RunningApply = s.planRunningApply(ctx, req, resp)
 	if resp.RunningApply != nil {
@@ -26,13 +26,10 @@ func (s *Service) AnnotatePlanRunningApply(ctx context.Context, req PlanRequest,
 }
 
 // planRunningApply names the apply that holds the database a plan was made
-// for, so a reader of the plan knows an apply of the plan is refused until it
-// ends.
-//
-// The holder is read with the lookup the status list uses for active applies:
-// a plan narrowed to one rollout member asks about that member's deployment,
-// and a plan of the whole rollout about the database and environment, as the
-// apply's own preflight does.
+// for. The holder is read with the lookup the status list uses for active
+// applies: a plan narrowed to one rollout member asks about that member's
+// deployment, and a plan of the whole rollout about the database and
+// environment, as the apply's own preflight does.
 //
 // It only informs: apply creation reads the active applies again under the
 // target lock and is the one that refuses (storage.ErrActiveApplyExists). A
@@ -119,7 +116,7 @@ func dropInvalidIndexRebuildNotes(resp *apitypes.PlanResponse) {
 func withoutInvalidIndexRebuildNotes(notes []string) []string {
 	var kept []string
 	for _, note := range notes {
-		if !engine.IsInvalidIndexRebuildNote(note) {
+		if !strings.HasPrefix(note, engine.InvalidIndexRebuildNotePrefix) {
 			kept = append(kept, note)
 		}
 	}

@@ -300,6 +300,7 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold, strings.Join(titled, " & "), templates.ANSIReset)
 		writeEnvPlan(stagingResult)
 		for _, env := range envOrder {
+			writePlanRunningApply(env, results[env])
 			writePlanFreezes(env, results[env])
 		}
 	default:
@@ -314,9 +315,8 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 }
 
 // writePlanRunningApply writes, below the plan, the apply that holds
-// environment's database, so the operator learns before applying that an apply
-// of the plan is refused until it ends. A plan with no changes offers no apply,
-// so it names none, as the PR plan comment does.
+// environment's database. A plan with no changes offers no apply, so it names
+// none, as the PR plan comment does.
 func writePlanRunningApply(environment string, result *apitypes.PlanResponse) {
 	if result == nil || !hasResultChanges(result) {
 		return
@@ -968,18 +968,6 @@ func sortEnvironments(envs []string) {
 // staging's clean section would hide it. Whatever writePlanBody renders has to
 // be in here, or an environment that differs only in that detail folds away.
 func planFingerprint(result *apitypes.PlanResponse) string {
-	fingerprint := planBodyFingerprint(result)
-	// The notice naming the running apply renders in its environment's own
-	// section, so an environment that has one never folds into a combined
-	// section that would drop it.
-	if running := result.RunningApply; running != nil {
-		fingerprint += fmt.Sprintf(" running_apply=%+v", *running)
-	}
-	return fingerprint
-}
-
-// planBodyFingerprint is planFingerprint without the running apply.
-func planBodyFingerprint(result *apitypes.PlanResponse) string {
 	// Check for errors first
 	if len(result.Errors) > 0 {
 		return fmt.Sprintf("errors:%q", result.Errors)

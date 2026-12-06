@@ -12,10 +12,9 @@ import (
 )
 
 // RunningApplyNoticeText is the line written below a plan made while an apply
-// holds its database: which apply it is, the pull request it came from, what
-// state it is in, that an apply of this plan is refused until it ends, and the
-// command that watches it. The state and the apply ID come from the server
-// response, so control runes are removed from both, and the pull request is
+// holds its database: which apply it is, the pull request it came from, its
+// state, that the plan is made again once it finishes, and the command that
+// watches it. Server text has control runes removed, and the pull request is
 // named only when its repository is a valid owner/name. Empty when the plan
 // names no running apply.
 func RunningApplyNoticeText(running *apitypes.RunningApplyResponse, environment string) string {
@@ -28,14 +27,12 @@ func RunningApplyNoticeText(running *apitypes.RunningApplyResponse, environment 
 		origin = fmt.Sprintf(" from %s#%d", repo, pr)
 	}
 	watch := cliname.Command("progress", applyID, "-e", ui.TerminalSafeLine(environment))
-	return fmt.Sprintf("⏳ %s%s is still %s on this database. Applying this plan is refused until it finishes. Watch it: %s",
+	return fmt.Sprintf("🚧 Waiting on %s%s, which is still %s on this database. Once it finishes, plan again. Watch it: %s",
 		applyID, origin, runningApplyStateText(running.State), watch)
 }
 
-// runningApplyStateText is the state of the running apply as it reads after
-// "is still": the registry's label in lower case, such as "running" or
-// "waiting for cutover". A state the registry does not know reads as the state
-// itself.
+// runningApplyStateText is the registry's label for the running apply's state
+// in lower case, such as "running" or "waiting for cutover".
 func runningApplyStateText(applyState string) string {
 	if applyState == "" {
 		return "in progress"

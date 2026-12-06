@@ -1849,8 +1849,7 @@ func markRefused(ks *templates.KeyspaceChangeData, statement string, refused boo
 }
 
 // runningApplyNotice is the plan comment's notice for the apply the plan
-// response names as holding the database, nil when it names none. repo and pr
-// are the pull request the comment is posted on.
+// response names, nil when it names none. repo and pr are the comment's PR.
 func runningApplyNotice(running *apitypes.RunningApplyResponse, repo string, pr int) *templates.RunningApplyNotice {
 	if running == nil || running.ApplyID == "" {
 		return nil

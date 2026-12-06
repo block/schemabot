@@ -9,9 +9,8 @@ import (
 )
 
 // RunningApplyNotice is the apply that holds a plan's database when the plan
-// was made, shown so the author knows an apply of this plan is refused until
-// that apply ends. It only informs: applying reads the active applies again
-// and is the one that refuses.
+// was made, shown in the comment's footer. It only informs: applying reads the
+// active applies again and is the one that refuses.
 type RunningApplyNotice struct {
 	// ApplyID is the running apply's identifier.
 	ApplyID string
@@ -26,21 +25,28 @@ type RunningApplyNotice struct {
 	FromThisPR bool
 }
 
-// writePlanRunningApply writes the notice for the plan environment's database
-// below the plan summary: which apply is running, the pull request it came
-// from, what state it is in, that applying this plan is refused until it ends,
-// and the command to run once it has. The apply ID, state and pull request
-// come from storage, so each is written as code, as prose that cannot break
-// the comment's markup, or as a link built only from a valid owner/name and
-// pull request number.
-func writePlanRunningApply(sb *strings.Builder, data PlanCommentData) {
+// waitingOnRunningApply reports whether the comment ends in the notice for the
+// apply that holds the database, in place of the apply instruction: the plan
+// has work to run and names a running apply.
+func (d PlanCommentData) waitingOnRunningApply() bool {
+	return d.RunningApply != nil && d.RunningApply.ApplyID != "" && environmentHasWork(&d)
+}
+
+// writeWaitingOnRunningApply writes, in place of the apply instruction, which
+// apply holds the plan's database, the pull request it came from, what state it
+// is in, and the command to run once it has finished. The apply ID, state and
+// pull request come from storage, so each is escaped or validated. A comment
+// for several environments names the environment, so each notice reads as its
+// own.
+func writeWaitingOnRunningApply(sb *strings.Builder, data PlanCommentData, namesEnvironment bool) {
 	notice := data.RunningApply
-	if notice == nil || notice.ApplyID == "" || !environmentHasWork(&data) {
-		return
-	}
 	replan := AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant)
-	fmt.Fprintf(sb, "⏳ %s%s is still %s on this database. Applying this plan is refused until it finishes. Once it ends, run %s again.\n\n",
-		inlineCode(notice.ApplyID), notice.origin(data.Repository), runningApplyStateText(notice.State), inlineCode(replan))
+	where := ""
+	if namesEnvironment {
+		where = " in " + escapeProse(data.Environment)
+	}
+	fmt.Fprintf(sb, "🚧 **Waiting on** %s%s, which is still %s on this database%s.\nOnce it finishes, comment:\n```\n%s\n```\n",
+		inlineCode(notice.ApplyID), notice.origin(data.Repository), runningApplyStateText(notice.State), where, replan)
 }
 
 // origin is " from this PR" or " from <link>" for the pull request the apply
