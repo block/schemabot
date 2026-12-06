@@ -2829,7 +2829,19 @@ func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, 
 // command re-arms it. A request answers only one such command, so a producer
 // of unordered ids cannot rely on its joiners being recorded.
 func (r *ApplyControlRequest) JoinedByControlCommand(commandID string) (bool, error) {
-	if r == nil || commandID == "" || r.Status != ControlRequestPending {
+	if r == nil || r.Status != ControlRequestPending {
+		return false, nil
+	}
+	return r.TakesControlCommand(commandID)
+}
+
+// TakesControlCommand is the rule JoinedByControlCommand applies, whatever r's
+// status: r carries no command yet, or carries an earlier command from the
+// same origin. A command that found r pending and reaches it only after it
+// settled is recorded by this rule, so a re-send of that command finds r
+// settled (SettledByControlCommand) rather than starting r's operation again.
+func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" {
 		return false, nil
 	}
 	recorded, err := r.ControlCommandID()

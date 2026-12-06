@@ -3197,61 +3197,101 @@ func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply
 // still pending as already requested. A non-empty commandID joins that pending
 // start (joinPendingStartCommand), so a re-send of this command after the start
 // settles is answered as already handled rather than starting the schema
-// change again.
+// change again. When the start settled between the read and the join, the
+// command is answered with that outcome as already handled.
 func (s *Service) pendingStartResponseIfPresent(ctx context.Context, apply *storage.Apply, commandID string) (*ternv1.StartResponse, string, bool, error) {
-	resp, status, found, err := pendingControlResponseIfPresent(ctx, s, apply, storage.ControlOperationStart, startResponseStatusAlreadyRequested, startResponseFromControlRequest)
-	if err != nil || !found || commandID == "" {
-		return resp, status, found, err
-	}
-	if err := s.joinPendingStartCommand(ctx, apply, commandID); err != nil {
-		return nil, "", false, err
-	}
-	return resp, status, found, nil
-}
-
-// joinPendingStartCommand records commandID on the apply's pending start when
-// it is the latest command to reach it (storage.ApplyControlRequest.
-// JoinedByControlCommand). The write is made under the request's row lock and
-// only while the request is still pending, so it never re-arms a start that
-// settled after the pending read: re-arming one would start the schema change
-// again without running the change gates or the state checks a new start gets.
-func (s *Service) joinPendingStartCommand(ctx context.Context, apply *storage.Apply, commandID string) error {
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
-		return fmt.Errorf("control request store is not available")
+		return nil, "", false, fmt.Errorf("control request store is not available")
 	}
-	joined := false
+	pending, err := controlStore.GetPending(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("load pending %s control request for apply %s: %w", storage.ControlOperationStart, apply.ApplyIdentifier, err)
+	}
+	if pending == nil {
+		return nil, "", false, nil
+	}
+	resp, err := startResponseFromControlRequest(pending)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if commandID == "" {
+		return resp, startResponseStatusAlreadyRequested, true, nil
+	}
+	settled, err := s.joinPendingStartCommand(ctx, apply, pending.Revision, commandID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if settled != nil {
+		resp, err := startResponseFromControlRequest(settled)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return resp, startResponseStatusAlreadyHandled, true, nil
+	}
+	return resp, startResponseStatusAlreadyRequested, true, nil
+}
+
+// joinPendingStartCommand records commandID on the start request it read as
+// pending at revision observed, when it is the latest command to reach it
+// (storage.ApplyControlRequest.TakesControlCommand). The write is made under
+// the request's row lock and changes only its metadata, so it never re-arms a
+// start: re-arming one would start the schema change again without running
+// the change gates or the state checks a new start gets.
+//
+// A start that settled after the read, such as one a stop withdrew, still
+// records the command and is returned, so the caller answers this command
+// with that outcome and a re-send of it finds the start settled
+// (SettledByControlCommand) instead of starting the schema change again. A
+// request re-armed since the read is a later start and is left alone.
+func (s *Service) joinPendingStartCommand(ctx context.Context, apply *storage.Apply, observed int64, commandID string) (*storage.ApplyControlRequest, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, fmt.Errorf("control request store is not available")
+	}
+	var current *storage.ApplyControlRequest
+	recorded := false
 	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationStart, func(req *storage.ApplyControlRequest) ([]byte, error) {
-		joined = false
-		join, err := req.JoinedByControlCommand(commandID)
+		current, recorded = req, false
+		if req.Revision != observed {
+			return nil, nil
+		}
+		take, err := req.TakesControlCommand(commandID)
 		if err != nil {
 			return nil, err
 		}
-		if !join {
+		if !take {
 			return nil, nil
 		}
 		metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
 		if err != nil {
 			return nil, err
 		}
-		joined = true
+		recorded = true
 		return metadata, nil
 	})
 	if err != nil {
-		return fmt.Errorf("record command %s on the pending start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+		return nil, fmt.Errorf("record command %s on the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
 	}
+	attrs := append(apply.LogAttrs(), "command_id", commandID, "observed_revision", observed)
 	switch {
 	case !found:
-		s.logger.Warn("start request disappeared before this command could join it; a re-send of the command is handled as a new start",
-			append(apply.LogAttrs(), "command_id", commandID)...)
-	case joined:
-		s.logger.Info("start command joined the pending start request",
-			append(apply.LogAttrs(), "command_id", commandID)...)
+		s.logger.Warn("start request disappeared before this command could join it; a re-send of the command is handled as a new start", attrs...)
+		return nil, nil
+	case current.Revision != observed:
+		s.logger.Info("start request was re-armed by a later start since this command read it; the command is not recorded on it",
+			append(attrs, "revision", current.Revision)...)
+		return nil, nil
+	case current.Status != storage.ControlRequestPending:
+		s.logger.Warn("start request settled between this command's read and its join; answering the command with that outcome as already handled",
+			append(attrs, "status", current.Status, "recorded", recorded)...)
+		return current, nil
+	case recorded:
+		s.logger.Info("start command joined the pending start request", attrs...)
 	default:
-		s.logger.Info("start command not recorded on the start request: it has settled since it was read, or it carries a later or unordered command",
-			append(apply.LogAttrs(), "command_id", commandID)...)
+		s.logger.Info("start command not recorded on the pending start request: it carries the same, an earlier, or an unordered command", attrs...)
 	}
-	return nil
+	return nil, nil
 }
 
 // repeatedStartCommandResponse answers a re-send of the start command

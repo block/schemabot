@@ -219,7 +219,7 @@ func TestRenderStartCommandAlreadyHandled(t *testing.T) {
 				d.Startable = true
 				d.Failed = true
 			},
-			want: "SchemaBot already handled this start command, and it did not take effect. The schema change is `stopped`. To start it, comment `schemabot start apply_abc123 -e staging`.\n",
+			want: "SchemaBot already handled this start command, and it did not finish successfully. The schema change is `stopped`. To start it, comment `schemabot start apply_abc123 -e staging`.\n",
 		},
 		{
 			name: "failed, schema change settled",
@@ -228,7 +228,14 @@ func TestRenderStartCommandAlreadyHandled(t *testing.T) {
 				d.Settled = true
 				d.Failed = true
 			},
-			want: "SchemaBot already handled this start command, and it did not take effect. The schema change is now `failed`; the PR progress comment shows how it ended.\n",
+			want: "SchemaBot already handled this start command, and it did not finish successfully. The schema change is now `failed`; the PR progress comment shows how it ended.\n",
+		},
+		{
+			name: "apply could not be read",
+			modify: func(d *StartCommandAlreadyHandledData) {
+				d.Startable = true
+			},
+			want: "SchemaBot already handled this start command. The PR progress comment shows where the schema change is.\n",
 		},
 	}
 	for _, tt := range tests {

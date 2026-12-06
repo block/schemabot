@@ -249,15 +249,17 @@ type StartCommandAlreadyHandledData struct {
 	RequestedBy string
 	// Tenant is the deployment's tenant, which a retry command must carry.
 	Tenant string
-	// Failed is true when the command's start did not take effect. A start
-	// that did not fail may still be one a stop withdrew before it took
-	// effect, so the answer reports the schema change as it is now rather
-	// than claiming it resumed.
+	// Failed is true when the command's start did not finish successfully.
+	// A failed start may still have resumed part of the schema change before
+	// it failed, and a start that did not fail may be one a stop withdrew
+	// before it took effect, so the answer reports the schema change as it is
+	// now rather than claiming what the start did.
 	Failed bool
 	// ApplyState is the apply's state when the command was answered, and
-	// Startable and Settled describe it. Startable is true when a new start
-	// would be admitted, and Settled when the schema change's outcome can no
-	// longer change (state.SettledApplyStates).
+	// Startable and Settled describe it. Startable is true when the apply's
+	// state admits a new start, and Settled when the schema change's outcome
+	// can no longer change (state.SettledApplyStates). ApplyState is empty
+	// when the apply could not be read, and the answer then names no state.
 	ApplyState string
 	Startable  bool
 	Settled    bool
@@ -282,9 +284,11 @@ func RenderStartCommandAlreadyHandled(data StartCommandAlreadyHandledData) strin
 func startAlreadyHandledStatusLine(data StartCommandAlreadyHandledData) string {
 	handled := "SchemaBot already handled this start command."
 	if data.Failed {
-		handled = "SchemaBot already handled this start command, and it did not take effect."
+		handled = "SchemaBot already handled this start command, and it did not finish successfully."
 	}
 	switch {
+	case data.ApplyState == "":
+		return handled + " The PR progress comment shows where the schema change is."
 	case data.Startable:
 		retry := TenantCommand("schemabot start "+data.ApplyID, data.Environment, data.Tenant)
 		return fmt.Sprintf("%s The schema change is `%s`. To start it, comment `%s`.", handled, data.ApplyState, retry)

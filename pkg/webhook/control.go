@@ -502,7 +502,7 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 		// No acknowledgement is recorded: it belongs to the command's first
 		// run, and this reply promises no resume a withdrawal notice would
 		// need to follow.
-		h.postStartCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, outcome.apply, resp)
+		h.postStartCommandAlreadyHandled(ctx, repo, pr, installationID, requestedBy, result, resp)
 		return false, nil
 	}
 
@@ -528,38 +528,46 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 }
 
 // postStartCommandAlreadyHandled answers a start command that already ran with
-// how that run ended. The apply as loaded for this command says whether a new
-// start would be admitted, so the reply offers one only then.
-func (h *Handler) postStartCommandAlreadyHandled(repo string, pr int, installationID int64, requestedBy string, result CommandResult, apply *storage.Apply, resp *apitypes.StartResponse) {
-	h.logger.Info("start PR command already ran; answering with its outcome instead of starting again",
-		"repo", repo,
-		"pr", pr,
-		"apply_id", result.ApplyID,
-		"environment", result.Environment,
-		"requested_by", requestedBy,
-		"comment_id", result.CommentID,
-		"failed", !resp.Accepted,
-		"apply_state", apply.State,
-		"error_message", resp.ErrorMessage)
-	applyState := state.NormalizeState(apply.State)
-	h.postComment(repo, pr, installationID, templates.RenderStartCommandAlreadyHandled(templates.StartCommandAlreadyHandledData{
+// how that run ended. The apply is read again after the start intake answered,
+// since it can finish or be superseded while the command is authorized, and
+// the reply offers a start only when the apply's state as read now admits one.
+// When that read fails, the reply names no state and offers no start.
+func (h *Handler) postStartCommandAlreadyHandled(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, resp *apitypes.StartResponse) {
+	data := templates.StartCommandAlreadyHandledData{
 		ApplyID:     result.ApplyID,
 		Environment: result.Environment,
 		RequestedBy: requestedBy,
 		Tenant:      h.deploymentTenant(),
 		Failed:      !resp.Accepted,
-		ApplyState:  applyState,
-		Startable:   startWouldBeAdmitted(apply, applyState),
-		Settled:     state.IsState(applyState, state.SettledApplyStates...),
-	}))
+	}
+	attrs := []any{"repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment}
+	apply, err := h.service.Storage().Applies().GetByApplyIdentifier(ctx, result.ApplyID)
+	switch {
+	case err != nil:
+		h.logger.Warn("failed to reload apply to answer a start command that already ran; the reply names no state and offers no start",
+			append(attrs, "error", err)...)
+	case apply == nil:
+		h.logger.Warn("apply not found when answering a start command that already ran; the reply names no state and offers no start", attrs...)
+	default:
+		attrs = apply.LogAttrs()
+		data.ApplyState = state.NormalizeState(apply.State)
+		data.Startable = applyStateAdmitsStart(apply, data.ApplyState)
+		data.Settled = state.IsState(data.ApplyState, state.SettledApplyStates...)
+	}
+	h.logger.Info("start PR command already ran; answering with its outcome instead of starting again",
+		append(attrs, "requested_by", requestedBy, "comment_id", result.CommentID,
+			"failed", !resp.Accepted, "error_message", resp.ErrorMessage)...)
+	h.postComment(repo, pr, installationID, templates.RenderStartCommandAlreadyHandled(data))
 }
 
-// startWouldBeAdmitted reports whether a new start of the apply would be
-// admitted as it stands, by the rules the start intake applies: no other apply
+// applyStateAdmitsStart reports whether the apply's own state admits a new
+// start, by the rules the start intake applies to it: no other apply
 // superseded it, and it waits for its deploy, or is stopped and does not defer
 // its deploy. A running apply is left out, since only its task rows can say
-// whether anything is left to start.
-func startWouldBeAdmitted(apply *storage.Apply, applyState string) bool {
+// whether anything is left to start. The intake's other refusals, such as a
+// stop still pending or no stopped tasks to resume, answer a start that
+// reaches them with their own reason.
+func applyStateAdmitsStart(apply *storage.Apply, applyState string) bool {
 	if apply.SupersededBy != "" {
 		return false
 	}

@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -21,11 +22,17 @@ type settledStartControlStore struct {
 	storage.ControlRequestStore
 	start          *storage.ApplyControlRequest
 	metadataWrites atomic.Int32
+	// onStartRead, when set, runs as the start intake reads the start request,
+	// after the command was authorized.
+	onStartRead func()
 }
 
 func (s *settledStartControlStore) GetByOperation(_ context.Context, _ int64, op storage.ControlOperation) (*storage.ApplyControlRequest, error) {
 	if op != storage.ControlOperationStart {
 		return nil, nil
+	}
+	if s.onStartRead != nil {
+		s.onStartRead()
 	}
 	return s.start, nil
 }
@@ -58,8 +65,13 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 		applyState   string
 		supersededBy string
 		deferDeploy  bool
-		want         string
-		notWant      string
+		// stateAfterAuth, when set, is the state the apply reaches while the
+		// command is being authorized.
+		stateAfterAuth string
+		// applyUnread makes the apply unreadable once the intake answered.
+		applyUnread bool
+		want        string
+		notWant     string
 	}{
 		{
 			name:       "the start was handled and the schema change runs on",
@@ -87,7 +99,7 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			status:     storage.ControlRequestFailed,
 			errMessage: "no stopped tasks on db-eu-west-1.internal",
 			applyState: state.Apply.Stopped,
-			want:       "it did not take effect. The schema change is `stopped`. To start it, comment `schemabot start apply-123 -e staging --tenant alpha`.",
+			want:       "it did not finish successfully. The schema change is `stopped`. To start it, comment `schemabot start apply-123 -e staging --tenant alpha`.",
 		},
 		{
 			name:       "the start failed and the deploy still waits",
@@ -110,6 +122,22 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			applyState:  state.Apply.Stopped,
 			deferDeploy: true,
 			want:        "The schema change is now `stopped`; the PR progress comment shows where it is.",
+			notWant:     "To start it",
+		},
+		{
+			name:           "the schema change completes while the command is authorized",
+			status:         storage.ControlRequestCompleted,
+			applyState:     state.Apply.Stopped,
+			stateAfterAuth: state.Apply.Completed,
+			want:           "The schema change is now `completed`; the PR progress comment shows how it ended.",
+			notWant:        "To start it",
+		},
+		{
+			name:        "the apply cannot be read once the intake answered",
+			status:      storage.ControlRequestCompleted,
+			applyState:  state.Apply.Stopped,
+			applyUnread: true,
+			want:        "SchemaBot already handled this start command. The PR progress comment shows where the schema change is.",
 			notWant:     "To start it",
 		},
 	}
@@ -135,8 +163,19 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 				RequestedBy:  formatGitHubCaller("testuser", "octocat/hello-world", 1),
 				Metadata:     metadata,
 			}}
+			applies := &planControlApplyStore{apply: apply}
+			controls.onStartRead = func() {
+				switch {
+				case tt.applyUnread:
+					applies.apply, applies.err = nil, errors.New("dial tcp 10.0.0.1:3306: connect: connection refused")
+				case tt.stateAfterAuth != "":
+					later := *apply
+					later.State = tt.stateAfterAuth
+					applies.apply = &later
+				}
+			}
 			st := &settledStartStorage{
-				planControlStorage: planControlStorage{applies: &planControlApplyStore{apply: apply}},
+				planControlStorage: planControlStorage{applies: applies},
 				controls:           controls,
 			}
 			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
@@ -156,6 +195,7 @@ func TestStartCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 				assert.NotContains(t, body, tt.notWant)
 			}
 			assert.NotContains(t, body, "eu-west")
+			assert.NotContains(t, body, "10.0.0.1")
 			assert.NotContains(t, body, "Request Accepted", "the redelivery does not acknowledge a start again")
 			assert.Zero(t, controls.metadataWrites.Load(), "the redelivery records no start acknowledgement")
 		})
