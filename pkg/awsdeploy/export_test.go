@@ -89,3 +89,22 @@ func TestExportTakesTheAppCredentialsAsVariables(t *testing.T) {
 		"the folder create runs in keeps reading the saved files")
 	assert.NotContains(t, string(created), "variable \"github_private_key\"")
 }
+
+// A setup built from a checkout records its module as a path from the
+// setup's folder. The export points at the same module from its own folder,
+// so Terraform still finds it there.
+func TestExportKeepsAModuleOnDiskReachable(t *testing.T) {
+	root := t.TempDir()
+	module := filepath.Join(root, "checkout", "terraform", "aws")
+	require.NoError(t, os.MkdirAll(module, 0o755))
+	dir := filepath.Join(root, "config", "aws", "schemabot")
+	settings := testSettings("postgres")
+	settings.ModuleSource = "../../../checkout/terraform/aws"
+	require.NoError(t, WriteRoot(dir, settings))
+	target := filepath.Join(root, "exports", "schemabot-terraform")
+
+	require.NoError(t, Export(dir, target, settings))
+	main, err := os.ReadFile(filepath.Join(target, "main.tf"))
+	require.NoError(t, err)
+	assert.Contains(t, string(main), `source = "../../checkout/terraform/aws"`)
+}
