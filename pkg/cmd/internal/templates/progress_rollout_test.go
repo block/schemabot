@@ -43,6 +43,9 @@ type rolloutTarget struct {
 	// externalOperationID is the target's own data-plane operation.
 	externalOperationID string
 	isInstant           bool
+	// constraintsRemoved marks a completed target whose constraints SchemaBot
+	// removed after the apply stopped.
+	constraintsRemoved bool
 	// startedAt is when a driver started the target.
 	startedAt string
 	// alreadyConverged marks a target that already held the change when the
@@ -92,7 +95,7 @@ func targetRolloutData(targets []rolloutTarget) ProgressData {
 			Deployment: "prod", Target: name, Namespace: "orders", TableName: "orders",
 			ChangeType: "alter", DDL: ddl, Status: target.status,
 			RowsCopied: target.rowsCopied, RowsTotal: target.rowsTotal, ETASeconds: target.eta, PercentComplete: percent,
-			IsInstant: target.isInstant, EstimatedRows: target.estimatedRows, EstimatedBytes: target.estimatedBytes,
+			IsInstant: target.isInstant, ConstraintsRemoved: target.constraintsRemoved, EstimatedRows: target.estimatedRows, EstimatedBytes: target.estimatedBytes,
 			Throttled:           target.throttled,
 			ThrottleReason:      target.throttleReason,
 			ChecksumRowsChecked: target.checksumChecked, ChecksumRowsTotal: target.checksumTotal,
@@ -1220,4 +1223,28 @@ func TestFormatTargetRollup_UnreportedTargetCountsAtItsOperationState(t *testing
 		assert.Contains(t, out, "~ orders: "+ui.ProgressBarRowCopy(25)+" 25%\n", "%s", out)
 		assert.Contains(t, out, "• Rows: 500 / 1,000 across 1 of 2 targets")
 	})
+}
+
+// A step that completed on every target, where SchemaBot then removed the
+// constraint it added on some or all of them, never reads as complete on a
+// target that no longer has the constraint.
+func TestWriteProgress_TargetRollupRemovedConstraint(t *testing.T) {
+	for name, tc := range map[string]struct {
+		removed []bool
+		want    string
+	}{
+		"every target": {[]bool{true, true}, "orders: ↩ Constraint added, then removed\n"},
+		"some targets": {[]bool{true, false}, "✓ Complete on 1 of 2 targets · ↩ Constraint added, then removed on 1 of 2 targets"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := targetRolloutData([]rolloutTarget{completedTarget(), completedTarget()})
+			data.State = state.Apply.Failed
+			for i := range data.Tables {
+				data.Tables[i].ConstraintsRemoved = tc.removed[i]
+			}
+			out := renderRollout(t, data)
+
+			assert.Contains(t, out, tc.want, "%s", out)
+		})
+	}
 }

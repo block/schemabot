@@ -25,6 +25,8 @@ type parityTarget struct {
 	eta           int64
 	estimatedRows *int64
 	throttled     bool
+	// removed marks a completed target whose constraints SchemaBot removed.
+	removed bool
 	// throttleReason names the signal of a throttled target.
 	throttleReason string
 }
@@ -191,13 +193,31 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 			},
 			headline: "🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 50%",
 		},
+		{
+			name: "complete on one target and its constraint removed on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000},
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000, removed: true},
+			},
+			headline:   "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete on 1 of 2 targets · ↩ Constraint added, then removed on 1 of 2 targets",
+			prHeadline: "✅ Complete on 1 of 2 targets · ↩ Constraint added, then removed on 1 of 2 targets",
+		},
+		{
+			name: "constraint removed on one target and cancelled before another started",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000, removed: true},
+				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
+			},
+			headline:   "🚫 Cancelled · ↩ Constraint added, then removed on 1 of 2 targets",
+			prHeadline: "⊘ Cancelled · 1 not started · ↩ Constraint added, then removed on 1 of 2 targets",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rollout := make([]rolloutTarget, len(tc.targets))
 			for i, target := range tc.targets {
 				rollout[i] = rolloutTarget{
-					opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total,
+					opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total, constraintsRemoved: target.removed,
 				}
 			}
 			cli := tableHeadline(t, renderRollout(t, targetRolloutData(rollout)), cliTableHeadline)
@@ -247,6 +267,7 @@ func renderCLIRollout(t *testing.T, targets []parityTarget) string {
 		rollout[i] = rolloutTarget{
 			opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total,
 			eta: target.eta, estimatedRows: target.estimatedRows, throttled: target.throttled, throttleReason: target.throttleReason,
+			constraintsRemoved: target.removed,
 		}
 	}
 	return renderRollout(t, targetRolloutData(rollout))
@@ -285,7 +306,7 @@ func prTargetDetail(name string, target parityTarget) *webhooktemplates.ApplySta
 		Tables: []webhooktemplates.TableProgressData{{
 			TableName: "orders", DDL: addRegion, Status: target.status,
 			RowsCopied: target.copied, RowsTotal: target.total, ETASeconds: target.eta, EstimatedRows: target.estimatedRows,
-			Throttled: target.throttled, ThrottleReason: target.throttleReason,
+			Throttled: target.throttled, ThrottleReason: target.throttleReason, ConstraintsRemoved: target.removed,
 		}},
 	}
 }
