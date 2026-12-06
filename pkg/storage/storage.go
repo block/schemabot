@@ -472,12 +472,13 @@ type CheckStore interface {
 	ListRemovableOnPRClose(ctx context.Context, repo string, pr int, merged bool) ([]*Check, error)
 
 	// DeleteListedIfUnchanged deletes each row ListRemovableOnPRClose listed
-	// only while every column it was listed with, updated_at included, is
-	// unchanged, and returns the rows it kept because they were written since
-	// the listing. A row is compared and deleted under its row lock, so a
-	// write after the comparison cannot be deleted. A listed row already gone
-	// is neither deleted nor kept, and a row inserted since the listing is
-	// never touched.
+	// only while every column it was listed with, updated_at and the write
+	// revision included, is unchanged, and returns the rows it kept because
+	// they were written since the listing, even when a write stored the values
+	// the row already held. A row is compared and deleted under its row lock,
+	// so a write after the comparison cannot be deleted. A listed row already
+	// gone is neither deleted nor kept, and a row inserted since the listing
+	// is never touched.
 	DeleteListedIfUnchanged(ctx context.Context, listed []*Check) (kept []*Check, err error)
 }
 

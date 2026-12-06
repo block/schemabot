@@ -2209,6 +2209,58 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.JSONEq(t, `{"targets": 2}`, string(render), "the rewritten aggregate is not deleted")
 	})
 
+	// A close lists the PR's plan-only rows, and before the delete runs the PR
+	// reopens at the same commit: its plan stores exactly the listed values on
+	// two of the rows, through both plan write paths, in the same second as the
+	// listed write. The delete keeps both, because every write raises the
+	// write revision, and still deletes the row nothing wrote again.
+	t.Run("DeleteListedIfUnchanged_KeepsAnIdenticalRewriteInTheSameSecond", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		planRow := func(database string) *storage.Check {
+			return &storage.Check{
+				Repository: "org/repo", PullRequest: 123, HeadSHA: "sha-closed",
+				Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: database,
+				CheckRunID: 100, HasChanges: true, Status: "completed", Conclusion: "action_required",
+			}
+		}
+		for _, database := range []string{"untouched", "upserted", "replanned"} {
+			require.NoError(t, store.Checks().Upsert(ctx, planRow(database)))
+		}
+		removable, err := store.Checks().ListRemovableOnPRClose(ctx, "org/repo", 123, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{"untouched", "upserted", "replanned"}, checkDatabaseNames(removable))
+
+		require.NoError(t, store.Checks().Upsert(ctx, planRow("upserted")))
+		stored, err := store.Checks().UpsertPlanResult(ctx, planRow("replanned"), storage.PlanDriftClean, storage.UnorderedPlan)
+		require.NoError(t, err)
+		require.True(t, stored, "the reopened PR's plan result lands")
+
+		for _, row := range removable {
+			current, err := store.Checks().Get(ctx, "org/repo", 123, "staging", storage.DatabaseTypeMySQL, row.DatabaseName)
+			require.NoError(t, err)
+			require.NotNil(t, current)
+			// Every rewrite landed in the listed write's second.
+			row.UpdatedAt = current.UpdatedAt
+		}
+
+		kept, err := store.Checks().DeleteListedIfUnchanged(ctx, removable)
+		require.NoError(t, err)
+		require.Equal(t, []string{"upserted", "replanned"}, checkDatabaseNames(kept), "an identical rewrite is kept and reported")
+		for i, row := range kept {
+			listed := removable[i+1]
+			require.Equal(t, listed.DatabaseName, row.DatabaseName)
+			assert.Equal(t, listed.WriteRevision+1, row.WriteRevision, "the rewrite of %s raised the write revision", row.DatabaseName)
+			assert.Equal(t, listed.HeadSHA, row.HeadSHA, "the rewrite of %s stored the listed values", row.DatabaseName)
+			assert.Equal(t, listed.Conclusion, row.Conclusion, "the rewrite of %s stored the listed values", row.DatabaseName)
+		}
+
+		remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"replanned", "upserted"}, checkDatabaseNames(remaining),
+			"the rewritten rows survive the close; the untouched row is deleted")
+	})
+
 	t.Run("Upsert_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
 		err := store.Checks().Upsert(t.Context(), &storage.Check{
