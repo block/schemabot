@@ -3568,7 +3568,7 @@ func TestPullSchemaHandlerRejectsUnknownRouteAsBadRequest(t *testing.T) {
 		{
 			name:     "unknown environment",
 			body:     `{"database":"orders","environment":"sandbox","type":"cockroach"}`,
-			wantBody: `database "orders" environment "sandbox" is not configured on this server`,
+			wantBody: `database "orders" has no environment "sandbox" on this server. Use one of its environments: production.`,
 		},
 	}
 	for _, tt := range tests {
@@ -3659,7 +3659,7 @@ func TestPlanHandlerValidatesTypeAgainstServerConfig(t *testing.T) {
 			name:     "unknown environment",
 			body:     `{"database":"payments","environment":"sandbox","type":"mysql","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
 			wantCode: http.StatusBadRequest,
-			wantBody: `database "payments" environment "sandbox" is not configured on this server`,
+			wantBody: `database "payments" has no environment "sandbox" on this server. Use one of its environments: production.`,
 		},
 	}
 	for _, tt := range tests {

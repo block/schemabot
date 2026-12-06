@@ -2278,7 +2278,7 @@ Staging
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
-Error: apply refused: 1 change the engine refuses to execute (listed above)
+Error: nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.
 ```
 
 A reason with several independent causes lists each on its own line, and a

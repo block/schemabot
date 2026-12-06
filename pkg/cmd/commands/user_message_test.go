@@ -31,6 +31,7 @@ func userMessageRegistry() []usermsg.Messager {
 	return []usermsg.Messager{
 		&client.APIError{Status: 409, ErrorCode: "active_apply_exists", Message: "apply-7 is stopped on orders in production. Start or cancel it, then apply again.", Authored: true},
 		&NotFoundError{Message: `no schema change found for apply "apply-1" on this server; check the ID against the applies schemabot status lists`},
+		&PlanBlockedError{Summary: "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again."},
 		&UnsafeChangesBlockedError{Summary: "apply blocked by 1 unsafe change(s) (legacy: drops a table). To proceed with these destructive changes, rerun with `schemabot apply -s schema -e staging --allow-unsafe`."},
 		&refusalError{text: strings.Join(templates.ChangeGateRefusedText(templates.ChangeGateRefusedData{
 			Environment: "production", Operation: "apply",

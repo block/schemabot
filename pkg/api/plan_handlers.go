@@ -167,6 +167,28 @@ func requestedRouteNotConfigured(err error) bool {
 	return errors.As(err, &dbNotConfigured) || errors.As(err, &envNotConfigured)
 }
 
+// unconfiguredRouteMessage is the 400 body of a request that names a database
+// or environment this server has no configuration for. It is the answer
+// itself, without the step that found the miss, and it names where the right
+// value is: the databases command for an unknown database, and the database's
+// own environments for an unknown environment, so the caller picks one rather
+// than guessing again.
+func (s *Service) unconfiguredRouteMessage(err error) string {
+	if envErr, ok := errors.AsType[*EnvironmentNotConfiguredError](err); ok {
+		environments, listErr := s.config.DatabaseEnvironments(envErr.Database)
+		if listErr != nil {
+			s.logger.Warn("could not list the database's environments for the unconfigured environment answer; answering without them",
+				"database", envErr.Database, "environment", envErr.Environment, "error", listErr)
+			return fmt.Sprintf("database %q has no environment %q on this server. Use an environment this server configures for it.", envErr.Database, envErr.Environment)
+		}
+		return fmt.Sprintf("database %q has no environment %q on this server. Use one of its environments: %s.", envErr.Database, envErr.Environment, strings.Join(environments, ", "))
+	}
+	if dbErr, ok := errors.AsType[*DatabaseNotConfiguredError](err); ok {
+		return fmt.Sprintf("database %q is not configured on this server. Check the name against the databases command's list.", dbErr.Database)
+	}
+	return err.Error()
+}
+
 // RemoteDeploymentUnavailableError carries routing metadata for remote
 // schema change service availability failures so callers can render actionable
 // operator-facing errors without parsing strings.
@@ -289,7 +311,7 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("pull schema rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, s.unconfiguredRouteMessage(err))
 			return
 		}
 		if unselectedErr, ok := errors.AsType[*UnselectedPullNamespaceError](err); ok {
@@ -755,7 +777,7 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("plan rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeError(w, http.StatusBadRequest, s.unconfiguredRouteMessage(err))
 			return
 		}
 		s.logger.Error("plan failed: the environment's rollout members did not resolve, so the rollout rendering check refuses the plan",
@@ -783,7 +805,7 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("plan rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeError(w, http.StatusBadRequest, s.unconfiguredRouteMessage(err))
 			return
 		}
 		if NamespacePlacementRefused(err) {
@@ -1997,7 +2019,7 @@ func (s *Service) refusedSchema(w http.ResponseWriter, req PlanRequest, err erro
 	text, problems, cut := ternconv.BoundPlanRefusal(text, problems)
 	omitted += cut
 	s.writeJSON(w, http.StatusUnprocessableEntity, apitypes.ErrorResponse{
-		Error:           "plan failed: " + text,
+		Error:           text,
 		ErrorCode:       apitypes.ErrCodeSchemaRefused,
 		Problems:        planProblemsToAPI(problems),
 		ProblemsOmitted: omitted,
@@ -2036,7 +2058,7 @@ func authoredPlanFailureText(err error) (string, bool) {
 //     text, without the cause of a refusal SchemaBot worded itself) or a remote
 //     data plane that answered FailedPrecondition (the status message, without
 //     the "rpc error" framing);
-//   - a schema file the drop check could not parse.
+//   - a schema file the drop check could not parse, as the parser's complaint.
 func schemaRefusalText(err error) (string, bool) {
 	if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
 		text, _ := refusal.AuthoredText()
@@ -2051,8 +2073,12 @@ func schemaRefusalText(err error) (string, bool) {
 		}
 	}
 	if check, ok := errors.AsType[*UnselectedTableDropCheckError](err); ok {
-		if _, parse := errors.AsType[*schemaFileParseError](check.Err); parse {
-			return check.Error(), true
+		if parseErr, parse := errors.AsType[*schemaFileParseError](check.Err); parse {
+			// The parser's complaint names the file and the statement, which
+			// is what its author fixes; the drop check that read the file is
+			// SchemaBot's own step and stays in the server log.
+			text, _ := parseErr.AuthoredText()
+			return text, true
 		}
 	}
 	return "", false
@@ -2172,7 +2198,7 @@ func pullUnavailableMessage(database, environment string) string {
 // server log unless it is text written for the reader.
 func planFailureMessage(database, environment string, err error) string {
 	if text, ok := authoredPlanFailureText(err); ok {
-		return "plan failed: " + text
+		return text
 	}
 	return fmt.Sprintf("plan failed for database %q in environment %q: SchemaBot hit an internal error. "+
 		"Plan again in a moment. %s", database, environment, retryFailureTail)
@@ -2183,7 +2209,7 @@ func planFailureMessage(database, environment string, err error) string {
 // recorded, because that depends on how far planning got.
 func planRolloutFailureMessage(database, environment string, err error) string {
 	if text, ok := authoredPlanFailureText(err); ok {
-		return "plan failed: " + text
+		return text
 	}
 	return fmt.Sprintf("plan failed for database %q in environment %q: SchemaBot could not finish planning every rollout member. "+
 		"Plan again in a moment. %s", database, environment, retryFailureTail)

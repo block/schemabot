@@ -90,7 +90,7 @@ func TestPullSchemaHandlerAnswersEveryRefusalAsInvalidRequest(t *testing.T) {
 			name:      "environment not configured",
 			service:   typed(storage.DatabaseTypeMySQL, &mockTernClient{}),
 			body:      `{"database":"orders","environment":"sandbox"}`,
-			wantError: `resolve target for orders/sandbox: database "orders" environment "sandbox" is not configured on this server`,
+			wantError: `database "orders" has no environment "sandbox" on this server. Use one of its environments: production.`,
 		},
 		{
 			name: "namespace no targets entry selects",
