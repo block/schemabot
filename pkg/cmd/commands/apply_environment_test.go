@@ -69,6 +69,9 @@ func TestUnknownApplyIsReportedAsNotFound(t *testing.T) {
 		"cutover":     func() error { return (&CutoverCmd{ControlFlags: flags}).Run(t.Context(), g) },
 		"revert":      func() error { return (&RevertCmd{ControlFlags: flags}).Run(g) },
 		"skip-revert": func() error { return (&SkipRevertCmd{ControlFlags: flags}).Run(g) },
+		"rollback": func() error {
+			return (&RollbackCmd{ApplyID: controlTestApplyID, Environment: "staging", AutoApprove: true}).Run(t.Context(), g)
+		},
 	}
 	routes := []struct {
 		name, spelling, environment, want string
@@ -354,4 +357,21 @@ func TestProgressRetriesATransientFirstReadWhenWatching(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, int32(1), requests.Load())
 	})
+}
+
+// An operator stops an apply while a gateway in front of the server answers 502
+// with no body. The command ends on the read before the stop, and the error says
+// so, so the operator knows the stop was never sent.
+func TestControlCommandNamesTheReadAFailedPreReadInterrupted(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(server.Close)
+
+	err := (&StopCmd{ControlFlags: ControlFlags{ApplyID: controlTestApplyID, Environment: "staging"}, JSON: true}).Run(&Globals{Endpoint: server.URL})
+
+	require.Error(t, err)
+	assert.Equal(t, "get progress for apply "+controlTestApplyID+": HTTP 502", err.Error())
+	var notFound *NotFoundError
+	assert.NotErrorAs(t, err, &notFound)
 }

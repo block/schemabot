@@ -43,7 +43,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		return planErr
 	})
 	if err != nil {
-		return err
+		return applyNotFoundOr(cmd.ApplyID, err)
 	}
 
 	database := planResult.Database

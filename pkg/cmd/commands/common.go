@@ -634,8 +634,9 @@ func applyNotFoundOr(applyID string, err error) error {
 }
 
 // loadApplyProgress reads an apply's progress before a command acts on it. An
-// apply the server has no record of is the not-found answer; any other failure
-// is the client's own error, which already reads as a sentence.
+// apply the server has no record of is the not-found answer. Any other failure
+// is wrapped with the read it interrupted, so an operator whose command ends on
+// a bare gateway status can tell the command was never sent.
 func loadApplyProgress(endpoint, applyID string, showLoader bool) (*apitypes.ProgressResponse, error) {
 	var result *apitypes.ProgressResponse
 	err := withLoading("Loading schema change progress...", showLoader, func() error {
@@ -643,8 +644,11 @@ func loadApplyProgress(endpoint, applyID string, showLoader bool) (*apitypes.Pro
 		result, getErr = client.GetProgress(endpoint, applyID)
 		return getErr
 	})
+	if serverHasNoSuchApply(err) {
+		return nil, applyNotFound(applyID)
+	}
 	if err != nil {
-		return nil, applyNotFoundOr(applyID, err)
+		return nil, fmt.Errorf("get progress for apply %s: %w", ui.TerminalSafeLine(applyID), err)
 	}
 	return result, nil
 }
