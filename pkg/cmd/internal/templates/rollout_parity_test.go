@@ -326,6 +326,29 @@ func TestThrottledTableReadsTheSameRolledUpAsOnOneTarget(t *testing.T) {
 	prOne := webhooktemplates.RenderApplyStatusComment(*prTargetDetail("payments-002", held))
 	assert.Equal(t, throttleReasonShown(t, cliOne), throttleReasonShown(t, cli), "CLI rolled-up reason against one target")
 	assert.Equal(t, throttleReasonShown(t, prOne), throttleReasonShown(t, pr), "PR comment rolled-up reason against one target")
+
+	// Two targets held back on different signals give one note naming both,
+	// with both tips, on both surfaces.
+	const threads = "threads-running 41 >= 32"
+	both := []parityTarget{
+		held,
+		{opState: state.ApplyOperation.Running, status: state.Task.Running, copied: 600, total: 1000, eta: 60, throttled: true, throttleReason: threads},
+	}
+	joined := reason + "; " + threads
+	wantJoined := joined + " · " + ui.ThrottleTip(joined)
+	assert.Equal(t, wantJoined, throttleReasonShown(t, renderCLIRollout(t, both)), "CLI reason for two signals")
+	assert.Equal(t, wantJoined, throttleReasonShown(t, renderPRRollout(both)), "PR comment reason for two signals")
+
+	// A finished target whose last report was throttled, beside a running
+	// target that is not, leaves the line unmarked on both surfaces.
+	stale := []parityTarget{
+		{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000, throttled: true, throttleReason: reason},
+		{opState: state.ApplyOperation.Running, status: state.Task.Running, copied: 600, total: 1000, eta: 60},
+	}
+	for name, out := range map[string]string{"CLI": renderCLIRollout(t, stale), "PR comment": renderPRRollout(stale)} {
+		assert.NotContains(t, out, ui.ThrottledSuffix(true), name)
+		assert.NotContains(t, out, "Throttled:", name)
+	}
 }
 
 var throttleNoteReason = regexp.MustCompile(`(?m)Throttled: (.+?)(?: \(\[docs\]\(\S+\)\))?_?$`)

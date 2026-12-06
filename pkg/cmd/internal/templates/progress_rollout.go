@@ -469,7 +469,7 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 				rolled.ChecksumRowsTotal += t.ChecksumRowsTotal
 				rolled.ETASeconds = max(rolled.ETASeconds, t.ETASeconds)
 			}
-			throttles = append(throttles, presentation.TargetThrottle{Throttled: t.Throttled, Reason: t.ThrottleReason})
+			throttles = append(throttles, presentation.TargetThrottle{Status: status, Throttled: t.Throttled, Reason: t.ThrottleReason})
 			if t.BuildWork.IsConcurrentIndexBuild() && state.IsState(status, state.Task.Running) {
 				// Marks the line as an index build. Its counters are one
 				// target's, so the rolled-up line draws only the bar.

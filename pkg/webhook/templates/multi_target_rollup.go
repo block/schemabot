@@ -96,7 +96,7 @@ func writeTargetRollup(sb *strings.Builder, data MultiDeploymentApplyData, g pre
 func targetsThrottle(cells []TableProgressData) presentation.TableFacts {
 	throttles := make([]presentation.TargetThrottle, len(cells))
 	for i, c := range cells {
-		throttles[i] = presentation.TargetThrottle{Throttled: c.Throttled, Reason: c.ThrottleReason}
+		throttles[i] = presentation.TargetThrottle{Status: c.Status, Throttled: c.Throttled, Reason: c.ThrottleReason}
 	}
 	var f presentation.TableFacts
 	f.Throttled, f.ThrottleReason = presentation.ThrottleAcrossTargets(throttles)
