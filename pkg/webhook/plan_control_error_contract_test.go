@@ -397,7 +397,7 @@ func TestPlanOnPullRequestPastFileCapNamesTheCap(t *testing.T) {
 	h.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", "", "", "", 12345, "", "alice", 0)
 
 	body := requireComment(t, comments, "file cap plan comment")
-	assert.Contains(t, body, "it changes more files than GitHub will report for a single pull request")
+	assert.Contains(t, body, prFileCapExceededSentence)
 	assert.Contains(t, body, "Split this pull request")
 	assert.NotContains(t, body, planControlRetryLine)
 }
