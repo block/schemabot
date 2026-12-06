@@ -487,8 +487,8 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 	}{
 		{name: "unread version", serverVersion: "", change: setExpression},
 		{name: "PostgreSQL 17", serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: setExpression},
-		{name: "PostgreSQL 16", serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back, which drops the column's indexes and constraints too, and the next plan adds back the ones the file declares"},
-		{name: "drop and re-add on an unread version", serverVersion: "not a version", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; this server has no SET EXPRESSION, so the statement drops the column and adds it back, which drops the column's indexes and constraints too, and the next plan adds back the ones the file declares"},
+		{name: "PostgreSQL 16", serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares"},
+		{name: "drop and re-add on an unread version", serverVersion: "not a version", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; this server has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, stepVerdict{
@@ -502,6 +502,23 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 			}, "public", "events", nil))
 		})
 	}
+}
+
+// A step that shows a drop and re-add is blocked even when the planner routes
+// it to run natively: the statement drops the column and its data, so it is
+// only ever shown for the operator to run by hand.
+func TestExecutionVerdictBlocksADropAndAddWhateverItsDisposition(t *testing.T) {
+	const dropAndAdd = `ALTER TABLE public.events DROP COLUMN search, ADD COLUMN search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED`
+	got := executionVerdict(pgplan.FormatVersion, "16.14", pgplan.Statement{
+		Kind:        schemadiff.ChangeSetGeneratedExpression,
+		Disposition: router.DispositionExecute,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		ExecSQL:     []string{dropAndAdd},
+		DropAndAdd:  dropAndAdd,
+	}, "public", "events", nil)
+	assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
+	assert.Contains(t, got.reason, "PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table")
 }
 
 // A foreign key that references a table the target does not have fails the

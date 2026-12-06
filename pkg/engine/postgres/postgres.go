@@ -1602,7 +1602,8 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 
 // renderedSteps returns the statements a planned step shows: what the planner
 // executes, else the drop and re-add it shows in place of a SET EXPRESSION the
-// server cannot run, else the statement itself. The step is blocked either way.
+// server cannot run, else the statement itself. A step that shows a drop and
+// re-add is blocked whatever its disposition (executionVerdict).
 func renderedSteps(statement pgplan.Statement) []string {
 	switch {
 	case len(statement.ExecSQL) > 0:
@@ -2015,6 +2016,12 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			return verdict
 		}
 	}
+	if statement.DropAndAdd != "" {
+		// The drop and re-add is shown for the operator to run by hand. It
+		// drops the column and its data, so it is never applied here, even
+		// if the planner routes the step to run.
+		return stepVerdict{mode: engine.ExecutionModeBlocked, reason: generatedExpressionRefusalReason(table, serverVersion, true)}
+	}
 	if statement.Disposition == router.DispositionExecute && statement.Route == planner.RouteNative &&
 		statement.Backend == router.BackendNative && len(statement.ExecSQL) > 0 {
 		return stepVerdict{}
@@ -2056,7 +2063,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
-			return blocked(generatedExpressionRefusalReason(table, serverVersion, statement.DropAndAdd != ""))
+			return blocked(generatedExpressionRefusalReason(table, serverVersion, false))
 		}
 		reason, unknown, ok := operationRefusalReason(statement.Decisions, table, policies)
 		if ok {
@@ -2484,7 +2491,7 @@ func generatedExpressionRefusalReason(table, serverVersion string, dropAndAdd bo
 		} else {
 			slog.Warn("server version unreadable; generated column refusal names no version", "table", table, "server_version", serverVersion)
 		}
-		change = fmt.Sprintf("run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; %s has no SET EXPRESSION, so the statement drops the column and adds it back, which drops the column's indexes and constraints too, and the next plan adds back the ones the file declares", server)
+		change = fmt.Sprintf("run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; %s has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares", server)
 	} else if !ok {
 		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy", "table", table, "server_version", serverVersion)
 	}
