@@ -811,9 +811,11 @@ func TestMsgColor(t *testing.T) {
 // An apply that created an enum type, a table that uses it and an index in
 // one transaction finished two seconds after it started. Replaying its log
 // prints one row per statement, as the terminal view and the PR comment do,
-// stamps each line with the time the apply recorded, counts the set as the
-// one table it is stored under, and reports the two seconds it ran rather than
-// the time since it started.
+// names the type as a type, stamps each line with the time the apply
+// recorded, prints the lines in time order (every start, then every end, since
+// the statements share the step's times), counts the set as the one table it
+// is stored under, and reports the two seconds it ran rather than the time
+// since it started.
 func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes(t *testing.T) {
 	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
 	output := runLogProgress(t, &apitypes.ProgressResponse{
@@ -826,13 +828,19 @@ func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes
 		}},
 	})
 
-	for _, object := range []string{"order_kind", "orders", "orders_kind_idx"} {
-		assert.Equal(t, 1, strings.Count(output, "Table started table="+object+" "), "one started line per statement: %s", output)
-		assert.Equal(t, 1, strings.Count(output, "Table complete table="+object+" "), "one complete line per statement: %s", output)
+	for _, row := range []string{"Type started type=order_kind ", "Table started table=orders ", "Table started table=orders_kind_idx ",
+		"Type complete type=order_kind ", "Table complete table=orders ", "Table complete table=orders_kind_idx "} {
+		assert.Equal(t, 1, strings.Count(output, row), "one line per statement and event: %s", output)
 	}
+	assert.NotContains(t, output, "table=order_kind", "the type is not named as a table")
 	assert.Contains(t, output, `tables="1/1 succeeded"`, "the type, table and index are one step on orders")
-	assert.Contains(t, output, "10:00:00 Table started table=order_kind")
+	assert.Contains(t, output, "10:00:00 Type started type=order_kind")
 	assert.Contains(t, output, "10:00:02 Table complete table=orders_kind_idx duration=2s")
+	var stamps []string
+	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
+		stamps = append(stamps, strings.Fields(line)[0])
+	}
+	assert.IsNonDecreasing(t, stamps, "the replayed lines are in time order: %s", output)
 	assert.Regexp(t, `10:00:02 Apply completed duration=2s`, output, "the summary reports how long the apply ran")
 }
 
@@ -901,7 +909,9 @@ func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedEnd(t *te
 	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded an end")
 }
 
-// A replayed apply that recorded no start reports no apply duration.
+// A replayed apply that recorded no start reports no apply duration, and a
+// step that recorded only its end prints its start at that end, ahead of its
+// completion.
 func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *testing.T) {
 	output := runLogProgress(t, &apitypes.ProgressResponse{
 		ApplyID: "apply-no-start", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
@@ -914,6 +924,11 @@ func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *
 
 	assert.Contains(t, output, "Apply completed", output)
 	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded a start")
+	started := strings.Index(output, "10:00:02 Table started table=orders")
+	completed := strings.Index(output, "10:00:02 Table complete table=orders")
+	require.NotEqual(t, -1, started, "the start is stamped with the recorded end: %s", output)
+	require.NotEqual(t, -1, completed, output)
+	assert.Less(t, started, completed, "the start prints before the completion")
 }
 
 // A staged table shows a row per step, and the summary counts it once: t1's
