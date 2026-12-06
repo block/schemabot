@@ -285,9 +285,7 @@ func testRetryAndRolloutFinishEvents(t *testing.T, store *Storage, delivered <-c
 	// claim compares them with; a time from the test process's clock is read
 	// in the process's time zone and can land in the future.
 	backdateOperationLease(t, ctx, store, opID, 2*storage.ApplyLeaseStaleAfter)
-	_, err = store.db.ExecContext(ctx,
-		"UPDATE applies SET updated_at = "+agedHeartbeatExpr(store, 2*storage.ApplyLeaseStaleAfter)+" WHERE id = ?", apply.ID)
-	require.NoError(t, err)
+	backdateApplyHeartbeat(t, ctx, store, apply.ID, 2*storage.ApplyLeaseStaleAfter)
 	recovered, err := store.ApplyOperations().FindNextApplyOperation(ctx, "recover-same-state")
 	require.NoError(t, err)
 	require.NotNil(t, recovered)

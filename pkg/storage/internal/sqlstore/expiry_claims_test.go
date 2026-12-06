@@ -389,6 +389,15 @@ func backdateOperationLease(t *testing.T, ctx context.Context, store *Storage, o
 	require.NoError(t, err)
 }
 
+// backdateApplyHeartbeat ages the apply's heartbeat on either dialect, against
+// the database's own clock, which is what the claim path compares it with.
+func backdateApplyHeartbeat(t *testing.T, ctx context.Context, store *Storage, applyID int64, age time.Duration) {
+	t.Helper()
+	_, err := store.db.ExecContext(ctx,
+		"UPDATE applies SET updated_at = "+agedHeartbeatExpr(store, age)+" WHERE id = ?", applyID)
+	require.NoError(t, err)
+}
+
 // Exercise both orderings at the candidate-scan boundary using actual row locks
 // and the public operation claim. Parent claims alone cannot protect fan-out.
 func testRetryableExpiryOperationFence(t *testing.T, newStore func(*testing.T) *Storage) {
