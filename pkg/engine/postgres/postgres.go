@@ -1157,6 +1157,11 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 					return nil, nil, nil, fmt.Errorf("note what a step of table %q does to its rows: %w", report.Table, err)
 				}
 				notes = append(workNotes, notes...)
+				identityNotes, err := identityAlwaysNotes(sql)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("note a switch to GENERATED ALWAYS for table %q: %w", report.Table, err)
+				}
+				notes = append(identityNotes, notes...)
 			}
 			replacementMetadata, err := stepReplacementMetadata(statement, sql)
 			if err != nil {
