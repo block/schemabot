@@ -27,18 +27,20 @@ type initField struct{ label, hint, value string }
 // The wizard edits a private draft. Only explicit confirmation copies it back;
 // initialize remains the sole registration and verification path (AZ-7, AZ-8, AZ-9).
 type initWizard struct {
-	connectionEditor                         initConnectionEditor
-	draftConnections                         map[string]string
-	integrated, choosingStorage              bool
-	connectionSummary                        string
-	existingProject                          string
-	originalNamespaces                       []string
-	checkingConnection, connectionChecked    bool
-	applicationConnected                     bool
-	check                                    func(context.Context, string, string) error
-	fields                                   []initField
-	step, width                              int
-	height, scroll                           int
+	connectionEditor                      initConnectionEditor
+	draftConnections                      map[string]string
+	integrated, choosingStorage           bool
+	connectionSummary                     string
+	existingProject                       string
+	originalNamespaces                    []string
+	checkingConnection, connectionChecked bool
+	applicationConnected                  bool
+	check                                 func(context.Context, string, string) error
+	fields                                []initField
+	step, width                           int
+	height, scroll                        int
+	// frame moves the heading's gradient.
+	frame                                    int
 	spinner                                  spinner.Model
 	input                                    textinput.Model
 	styles                                   termui.Styles
@@ -95,7 +97,7 @@ func newInitWizard(cmd *InitCmd, profile string, output io.Writer) *initWizard {
 	return m
 }
 func (m *initWizard) Init() tea.Cmd {
-	return textinput.Blink
+	return tea.Batch(textinput.Blink, brandTick(m.styles))
 }
 func (m *initWizard) loadField() {
 	m.scroll = 0
@@ -164,6 +166,12 @@ func (m *initWizard) validate() string {
 }
 func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case initBrandTickMsg:
+		if m.cancelled || m.confirmed {
+			return m, nil
+		}
+		m.frame++
+		return m, brandTick(m.styles)
 	case initConnectionMsg:
 		if msg.generation != m.generation || !m.checkingConnection {
 			return m, nil
@@ -329,22 +337,10 @@ func (m *initWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// contentView is the wizard's screen. It opens with the logo when the whole
-// screen fits under it, and with the one-line heading when the terminal is
-// too short or too narrow, so the logo never pushes a choice out of view.
+// contentView is the wizard's screen.
 func (m *initWizard) contentView() string {
 	content, _ := m.screen()
 	return content
-}
-
-// screen renders the wizard's screen, and the rows of the choice the
-// operator has selected, so scrolling can keep that choice in view.
-func (m *initWizard) screen() (string, lineSpan) {
-	content, selected := m.contentViewWith(logoHeading(m.styles, m.width))
-	if m.height > 0 && len(strings.Split(content, "\n")) > m.height-2 {
-		return m.contentViewWith(m.styles.Brand)
-	}
-	return content, selected
 }
 
 // lineSpan is a run of rows on a screen, first to last. A span whose last
@@ -364,19 +360,22 @@ func (m *initWizard) keepSelectionInView() {
 	m.scroll = max(m.scroll, selected.last-available+1)
 }
 
-// logoHeading draws the logo heading where it fits in width cells, and the
-// one-line heading where it does not, so the name beside the drawing never
-// wraps onto a line of its own between the drawing's rows.
-func logoHeading(s termui.Styles, width int) func(task string) string {
-	return func(task string) string {
-		if logo := s.Logo(task); lipgloss.Width(logo) <= width {
-			return logo
-		}
-		return s.Brand(task)
+// initBrandTickMsg moves the heading's gradient on a screen that has no
+// other animation.
+type initBrandTickMsg struct{}
+
+// brandTick schedules the heading's next frame. Without color the heading
+// stands still, so it schedules nothing.
+func brandTick(s termui.Styles) tea.Cmd {
+	if !s.Color {
+		return nil
 	}
+	return tea.Tick(termui.TickInterval, func(time.Time) tea.Msg { return initBrandTickMsg{} })
 }
 
-func (m *initWizard) contentViewWith(heading func(task string) string) (string, lineSpan) {
+// screen renders the wizard's screen, and the rows of the choice the
+// operator has selected, so scrolling can keep that choice in view.
+func (m *initWizard) screen() (string, lineSpan) {
 	none := lineSpan{first: 0, last: -1}
 	// The command says what a cancelled setup left behind once the wizard has
 	// closed, so the wizard clears instead of saying it twice.
@@ -394,7 +393,7 @@ func (m *initWizard) contentViewWith(heading func(task string) string) (string, 
 	if m.step > 5 {
 		stage = "review setup"
 	}
-	b.WriteString(heading(stage) + "\n\n")
+	b.WriteString(s.AnimatedBrand(stage, m.frame) + "\n\n")
 	selected := none
 	if m.confirmed {
 		return "", none
