@@ -1218,7 +1218,7 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed\n", inlineCode(table.TableName))
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
-		if taskErrorAddsDetail(table.Namespace, table.TableName, table.ErrorMessage, applyError) {
+		if taskErrorAddsDetail(dialect == schema.DialectPostgres, table.Namespace, table.TableName, table.ErrorMessage, applyError) {
 			writeTableErrorLine(sb, glyph.Failed, table.ErrorMessage)
 		}
 

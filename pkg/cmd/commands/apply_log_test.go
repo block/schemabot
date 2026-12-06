@@ -526,10 +526,15 @@ func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
 		inSchema := func(schema string, status string) *apitypes.TableProgressResponse {
 			return &apitypes.TableProgressResponse{TableName: "dup", Keyspace: schema, TaskID: "task-" + schema, Status: status}
 		}
-		output := runLogProgress(t,
+		frames := []*apitypes.ProgressResponse{
 			waiting(presentation.TableFailedReason("bulk.dup", reason), inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.FailedRetryable)),
 			waiting(reason, inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.FailedRetryable)),
-			done(inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.Completed)))
+			done(inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.Completed)),
+		}
+		for _, frame := range frames {
+			frame.Engine = storage.EnginePostgres
+		}
+		output := runLogProgress(t, frames...)
 		assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
 		assert.Contains(t, output, `Retrying reason="`+reason+`"`)
 		assert.NotContains(t, output, "bulk.dup failed", "the qualified form reads the same as the bare error")

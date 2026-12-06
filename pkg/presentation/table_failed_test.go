@@ -63,6 +63,7 @@ func TestTaskFailedReasonKeepsTheBareNameOutsidePostgres(t *testing.T) {
 		assert.Equal(t, "table orders failed: lock wait timeout", TaskFailedReason(task), databaseType)
 		assert.Equal(t, "orders", TaskReasonName(task), databaseType)
 	}
+	assert.Equal(t, []string{"orders"}, TableReasonNames(false, "shop", "orders"))
 }
 
 // A watcher strips the table prefix from a reason that names the table by its
@@ -70,11 +71,11 @@ func TestTaskFailedReasonKeepsTheBareNameOutsidePostgres(t *testing.T) {
 func TestTableTaskErrorDropsTheSchemaQualifiedPrefix(t *testing.T) {
 	const taskError = "check constraint violated"
 	reason := TaskFailedReason(postgresTask("bulk", "dup", taskError))
-	bulk := TableReasonNames("bulk", "dup")
-	public := TableReasonNames("public", "dup")
+	bulk := TableReasonNames(true, "bulk", "dup")
+	public := TableReasonNames(true, "public", "dup")
 
 	assert.Equal(t, []string{"dup", "bulk.dup"}, bulk)
-	assert.Equal(t, []string{"dup"}, TableReasonNames("", "dup"))
+	assert.Equal(t, []string{"dup"}, TableReasonNames(true, "", "dup"))
 	assert.Equal(t, taskError, TableTaskError(reason, bulk...))
 	assert.Equal(t, taskError, TableTaskError(reason, append(public, bulk...)...))
 	assert.Equal(t, reason, TableTaskError(reason, public...), "the same table name in another schema keeps the reason")
@@ -100,8 +101,8 @@ func TestQualifiedTableNameKeepsDistinctPairsDistinct(t *testing.T) {
 // when two tables' names differ only in where the dot falls.
 func TestTableTaskErrorStripsOnlyTheFailedTablesQualifiedPrefix(t *testing.T) {
 	const taskError = "check constraint violated"
-	dotInTable := TableReasonNames("a", "b.t")
-	dotInSchema := TableReasonNames("a.b", "t")
+	dotInTable := TableReasonNames(true, "a", "b.t")
+	dotInSchema := TableReasonNames(true, "a.b", "t")
 
 	reasonDotInTable := TableFailedReason(QualifiedTableName("a", "b.t"), taskError)
 	reasonDotInSchema := TableFailedReason(QualifiedTableName("a.b", "t"), taskError)

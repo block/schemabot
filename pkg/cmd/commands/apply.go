@@ -1356,8 +1356,9 @@ func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProg
 	waiting := state.IsState(result.State, state.Apply.FailedRetryable)
 	retrying := 0
 	var names []string
+	postgres := presentation.IsPostgresEngine(result.Engine)
 	for _, tbl := range tables {
-		names = append(names, presentation.TableReasonNames(tbl.Keyspace, tbl.TableName)...)
+		names = append(names, presentation.TableReasonNames(postgres, tbl.Keyspace, tbl.TableName)...)
 		if state.IsState(tbl.Status, state.Task.FailedRetryable) {
 			retrying++
 		}

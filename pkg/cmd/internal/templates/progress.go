@@ -1809,9 +1809,10 @@ func progressRetryReason(data ProgressData) string {
 		return ""
 	}
 	var names []string
+	postgres := presentation.IsPostgresEngine(data.Engine)
 	retrying := 0
 	for _, table := range data.Tables {
-		names = append(names, presentation.TableReasonNames(table.Namespace, table.TableName)...)
+		names = append(names, presentation.TableReasonNames(postgres, table.Namespace, table.TableName)...)
 		if state.IsState(table.Status, state.Task.FailedRetryable) {
 			retrying++
 		}

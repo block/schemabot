@@ -30,11 +30,17 @@ func quoteNameComponent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// IsPostgresEngine reports whether engine is the PostgreSQL engine's name.
+func IsPostgresEngine(engine string) bool {
+	return strings.EqualFold(engine, storage.EnginePostgres)
+}
+
 // TableReasonNames lists the names a failure reason can call a table: its bare
-// name and, when it has a namespace, its qualified name. TableTaskError and
-// RetryReason match a reason's prefix against these.
-func TableReasonNames(namespace, table string) []string {
-	if namespace == "" {
+// name and, for a PostgreSQL table with a namespace, its qualified name, the
+// same split TaskReasonName makes. TableTaskError and RetryReason match a
+// reason's prefix against these.
+func TableReasonNames(postgres bool, namespace, table string) []string {
+	if !postgres || namespace == "" {
 		return []string{table}
 	}
 	return []string{table, QualifiedTableName(namespace, table)}

@@ -344,7 +344,7 @@ func (m WatchModel) retryingLine() string {
 	if m.consecutiveErrors > 0 || m.followFailed {
 		return ""
 	}
-	reason := presentation.RetryReason(m.applyError, tableNames(m.tables), retryingTables(m.tables))
+	reason := presentation.RetryReason(m.applyError, tableNames(m.engine, m.tables), retryingTables(m.tables))
 	if reason == "" {
 		return ""
 	}
@@ -353,10 +353,11 @@ func (m WatchModel) retryingLine() string {
 }
 
 // tableNames lists the names a failure reason can call the tables.
-func tableNames(tables []templates.TableProgress) []string {
+func tableNames(engine string, tables []templates.TableProgress) []string {
 	var names []string
+	postgres := presentation.IsPostgresEngine(engine)
 	for _, table := range tables {
-		names = append(names, presentation.TableReasonNames(table.Namespace, table.TableName)...)
+		names = append(names, presentation.TableReasonNames(postgres, table.Namespace, table.TableName)...)
 	}
 	return names
 }
