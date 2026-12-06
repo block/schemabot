@@ -5,11 +5,13 @@ package webhook
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,10 +30,10 @@ import (
 // An apply finishes while GitHub accepts the request for the PR head and never
 // answers. The terminal refresh runs on the apply's drive path with no deadline
 // from its caller, so it must give up on its own rather than hold that path.
-// The stored check write comes first and lands, so the stored check is complete
-// and terminal check reconciliation has nothing left to retry. Nothing is
-// published on a head the refresh never read, so the PR keeps showing the apply
-// as running and merge stays blocked, and the log says so.
+// The stored check write comes first and lands, so the stored check is
+// complete, and it stays marked as an outcome no Check Run has shown. Nothing
+// is published on a head the refresh never read, so the PR keeps showing the
+// apply as running and merge stays blocked, and the log says so.
 func TestRefreshChecksForTerminalApplyGivesUpWhenGitHubNeverAnswers(t *testing.T) {
 	f := newTerminalRefreshTimeoutFixture(t, "octocat/terminal-refresh-timeout", "terminal_refresh_timeout_db", nil)
 
@@ -43,6 +45,7 @@ func TestRefreshChecksForTerminalApplyGivesUpWhenGitHubNeverAnswers(t *testing.T
 	stored := f.storedCheck(t)
 	assert.Equal(t, checkStatusCompleted, stored.Status, "the stored check write lands before GitHub is asked for the head")
 	assert.Equal(t, checkConclusionSuccess, stored.Conclusion)
+	assert.NotEmpty(t, stored.OutcomePublishToken, "the stored outcome is still owed a publish")
 
 	warnings := logRecordsContaining(t, f.logs, terminalCheckRefreshCutAfterStoredCheck)
 	require.Len(t, warnings, 1, "one line says the refresh reached its deadline and what the PR is left showing")
@@ -82,6 +85,101 @@ func TestRefreshChecksForTerminalApplyGivesUpWhenStorageNeverAnswers(t *testing.
 	assert.Equal(t, false, warnings[0]["stored_check_completed"])
 }
 
+// An apply finishes while GitHub never answers the read of the PR head, so the
+// terminal refresh gives up after its stored check write landed and before any
+// aggregate fold ran. The deployment is neither an aggregate leader nor scoped
+// to environments, and nothing else happens on the PR. Once GitHub answers
+// again, a later terminal check reconciliation pass publishes the stored
+// outcome, so the PR stops showing the finished apply as running, and the pass
+// after that sends GitHub nothing.
+func TestTerminalCheckReconciliationPublishesAnOutcomeCutBeforeTheFold(t *testing.T) {
+	f := newTerminalRefreshTimeoutFixture(t, "octocat/terminal-outcome-cut-before-fold", "terminal_outcome_cut_before_fold_db", nil)
+
+	f.refresh(t)
+	require.Zero(t, f.publishes.Load(), "the refresh gave up before any Check Run write")
+	require.NotEmpty(t, f.storedCheck(t).OutcomePublishToken)
+
+	f.headAnswers.Store(true)
+	f.reconcileUntilPublished(t)
+	f.assertOutcomePublishedAndSettled(t)
+}
+
+// An apply finishes and its stored check write lands, but GitHub rejects the
+// aggregate Check Run write. The bounded re-fold that failure arms lives in
+// the pod's memory, so it is held off here the way a restart would lose it. A
+// later terminal check reconciliation pass publishes the stored outcome
+// through the same aggregate fold, and the pass after that sends GitHub
+// nothing.
+func TestTerminalCheckReconciliationPublishesAnOutcomeWhoseCheckRunWriteFailed(t *testing.T) {
+	f := newTerminalRefreshTimeoutFixture(t, "octocat/terminal-outcome-write-failed", "terminal_outcome_write_failed_db", nil)
+	f.handler.participantRefoldDelayOverride = time.Hour
+	f.headAnswers.Store(true)
+	f.checkRunWritesFail.Store(true)
+
+	f.refresh(t)
+	require.Positive(t, f.publishes.Load(), "the refresh reached the Check Run write")
+	require.Zero(t, f.published.Load(), "GitHub accepted no Check Run write")
+	stored := f.storedCheck(t)
+	require.Equal(t, checkStatusCompleted, stored.Status)
+	require.NotEmpty(t, stored.OutcomePublishToken, "a failed Check Run write leaves the outcome owed a publish")
+
+	f.checkRunWritesFail.Store(false)
+	f.reconcileUntilPublished(t)
+	f.assertOutcomePublishedAndSettled(t)
+}
+
+// An apply finishes and its terminal refresh publishes the outcome on the
+// first try. Terminal check reconciliation has nothing to publish again, so
+// its pass sends GitHub nothing.
+func TestTerminalCheckRefreshThatPublishesLeavesNothingToReconcile(t *testing.T) {
+	f := newTerminalRefreshTimeoutFixture(t, "octocat/terminal-outcome-published", "terminal_outcome_published_db", nil)
+	f.headAnswers.Store(true)
+
+	f.refresh(t)
+	require.Equal(t, int64(1), f.published.Load(), "the refresh published the outcome")
+	f.assertOutcomePublishedAndSettled(t)
+}
+
+// reconcileUntilPublished runs terminal check reconciliation until a Check
+// Run is published. A pass publishes only a row that has settled past the
+// refresh deadline, so the first passes may find nothing yet.
+func (f *terminalRefreshTimeoutFixture) reconcileUntilPublished(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(webhookIntegrationPollDeadline)
+	for f.published.Load() == 0 {
+		require.True(t, time.Now().Before(deadline), "terminal check reconciliation never published the stored outcome")
+		f.handler.ReconcileTerminalApplyOutcomes(t.Context())
+		if f.published.Load() == 0 {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+}
+
+// assertOutcomePublishedAndSettled checks that exactly one Check Run carrying
+// the apply's success was published, that the stored outcome is no longer
+// owed a publish, and that a reconciliation pass then sends GitHub nothing.
+func (f *terminalRefreshTimeoutFixture) assertOutcomePublishedAndSettled(t *testing.T) {
+	t.Helper()
+	assert.Equal(t, int64(1), f.published.Load(), "the outcome is published once")
+	got := f.lastPublished.Load()
+	require.NotNil(t, got)
+	assert.Equal(t, terminalRefreshTimeoutHeadSHA, got.HeadSHA)
+	assert.Equal(t, checkStatusCompleted, got.Status)
+	assert.Equal(t, checkConclusionSuccess, got.Conclusion, "the Check Run shows the apply's stored success")
+
+	stored := f.storedCheck(t)
+	assert.Empty(t, stored.OutcomePublishToken, "a published outcome is not owed again")
+	owed, err := f.store.Applies().FindTerminalWithUnpublishedCheck(t.Context(), 0, terminalCheckReconcileBatch)
+	require.NoError(t, err)
+	for _, a := range owed {
+		assert.NotEqual(t, f.apply.ApplyIdentifier, a.ApplyIdentifier, "reconciliation does not find a published outcome")
+	}
+
+	before := f.requests.Load()
+	f.handler.ReconcileTerminalApplyOutcomes(t.Context())
+	assert.Equal(t, before, f.requests.Load(), "a reconciliation pass sends GitHub nothing for a published outcome")
+}
+
 // stalledCheckCompletionStorage holds the write that completes a stored check
 // until its context ends, the way a storage connection that stops answering
 // does.
@@ -110,20 +208,33 @@ func (s *stalledCheckCompletionStore) CompleteForApply(ctx context.Context, _ *s
 const terminalRefreshTestDeadline = time.Second
 
 // terminalRefreshTimeoutFixture is a completed apply that still owns an
-// in-progress stored check, on a PR whose head GitHub never answers for.
+// in-progress stored check, on a PR whose head GitHub never answers for until
+// headAnswers is set.
 type terminalRefreshTimeoutFixture struct {
 	handler *Handler
 	// store is the real storage, without the wrapper the handler runs on.
 	store     storage.Storage
 	apply     *storage.Apply
 	headReads atomic.Int64
+	// publishes counts Check Run writes GitHub was sent, published the ones
+	// it accepted, and requests every request it was sent.
 	publishes atomic.Int64
-	logs      *syncBuffer
+	published atomic.Int64
+	requests  atomic.Int64
+	// headAnswers makes GitHub answer the read of the PR head, and
+	// checkRunWritesFail makes it reject Check Run writes.
+	headAnswers        atomic.Bool
+	checkRunWritesFail atomic.Bool
+	lastPublished      atomic.Pointer[checkRunCapture]
+	logs               *syncBuffer
 }
 
 const (
 	terminalRefreshTimeoutPR  = 24
 	terminalRefreshTimeoutEnv = "production"
+	// terminalRefreshTimeoutHeadSHA is both the commit the apply started on
+	// and the PR head, so a publish owes no re-plan.
+	terminalRefreshTimeoutHeadSHA = "applysha1"
 )
 
 // newTerminalRefreshTimeoutFixture builds the fixture for repo and database.
@@ -154,16 +265,44 @@ func newTerminalRefreshTimeoutFixture(t *testing.T, repo, database string, wrap 
 	})
 
 	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reconciliation scans every repository's rows, so only this fixture's
+		// repository is counted.
+		if strings.HasPrefix(r.URL.Path, "/repos/"+repo+"/") {
+			f.requests.Add(1)
+		}
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(server.Close)
 
-	mux.HandleFunc(fmt.Sprintf("GET /repos/%s/pulls/%d", repo, terminalRefreshTimeoutPR), func(_ http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(fmt.Sprintf("GET /repos/%s/pulls/%d", repo, terminalRefreshTimeoutPR), func(w http.ResponseWriter, r *http.Request) {
 		f.headReads.Add(1)
-		<-r.Context().Done()
+		if !f.headAnswers.Load() {
+			<-r.Context().Done()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(terminalRefreshTimeoutHeadSHA)},
+			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:  &gh.User{Login: new("testuser")},
+			State: new("open"),
+		})
 	})
-	mux.HandleFunc("POST /repos/"+repo+"/check-runs", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /repos/"+repo+"/check-runs", func(w http.ResponseWriter, r *http.Request) {
 		f.publishes.Add(1)
+		if f.checkRunWritesFail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		var got checkRunCapture
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.lastPublished.Store(&got)
+		f.published.Add(1)
 		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 9001})
 	})
 
 	f.store = mysqlstore.New(db)
@@ -199,7 +338,7 @@ func newTerminalRefreshTimeoutFixture(t *testing.T, repo, database string, wrap 
 	require.NoError(t, f.store.Checks().Upsert(ctx, &storage.Check{
 		Repository:   repo,
 		PullRequest:  terminalRefreshTimeoutPR,
-		HeadSHA:      "applysha1",
+		HeadSHA:      terminalRefreshTimeoutHeadSHA,
 		Environment:  terminalRefreshTimeoutEnv,
 		DatabaseType: "mysql",
 		DatabaseName: database,

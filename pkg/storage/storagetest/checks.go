@@ -477,6 +477,102 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, owner.ID, stored.ApplyID)
 	})
 
+	// Every terminal outcome write leaves a token naming it, so reconciliation
+	// can find a stored outcome no Check Run was shown. A publish clears only
+	// the token it read: an outcome written after that read stays owed, and
+	// the clear leaves updated_at alone. A row is found only while its apply is
+	// the newest for the target and it has settled for the given time.
+	t.Run("OutcomePublishTokenTracksUnpublishedOutcomes", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		lock := CreateLock(t, store, "outcome_token_db", storage.DatabaseTypeMySQL)
+		apply := &storage.Apply{
+			ApplyIdentifier: "outcome-token-apply", LockID: lock.ID, PlanID: 720,
+			Database: lock.DatabaseName, DatabaseType: lock.DatabaseType,
+			Repository: lock.Repository, PullRequest: lock.PullRequest, Environment: "staging",
+			Engine: storage.EngineForType(lock.DatabaseType), State: state.Apply.Completed, InstallationID: 4242,
+		}
+		id, err := store.Applies().Create(ctx, apply)
+		require.NoError(t, err)
+		apply.ID = id
+
+		check := &storage.Check{
+			Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "abc",
+			Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+			ApplyID: apply.ID, HasChanges: true, Status: "in_progress",
+		}
+		require.NoError(t, store.Checks().Upsert(ctx, check))
+		get := func() *storage.Check {
+			stored, err := store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			return stored
+		}
+		unpublished := func(settledFor time.Duration) []string {
+			applies, err := store.Applies().FindTerminalWithUnpublishedCheck(ctx, settledFor, 10)
+			require.NoError(t, err)
+			var ids []string
+			for _, a := range applies {
+				ids = append(ids, a.ApplyIdentifier)
+			}
+			return ids
+		}
+		assert.Empty(t, get().OutcomePublishToken, "a row no terminal write touched owes no publish")
+
+		completion := *check
+		completion.Status = "completed"
+		completion.Conclusion = "success"
+		completion.HasChanges = false
+		updated, err := store.Checks().CompleteForApply(ctx, &completion, apply)
+		require.NoError(t, err)
+		require.True(t, updated)
+		completed := get()
+		firstToken := completed.OutcomePublishToken
+		require.NotEmpty(t, firstToken, "the completion leaves a token naming it")
+		assert.Equal(t, []string{apply.ApplyIdentifier}, unpublished(0))
+		assert.Empty(t, unpublished(time.Hour), "a row written moments ago is left to the publisher that wrote it")
+
+		// A later terminal write for the same target replaces the token, so a
+		// publisher that read the first one cannot clear the second.
+		demand := *completed
+		demand.Conclusion = "action_required"
+		demand.HasChanges = true
+		updated, err = store.Checks().MarkActionRequiredForApply(ctx, &demand, apply)
+		require.NoError(t, err)
+		require.True(t, updated)
+		rewritten := get()
+		secondToken := rewritten.OutcomePublishToken
+		require.NotEmpty(t, secondToken)
+		assert.NotEqual(t, firstToken, secondToken, "each terminal write names itself")
+
+		cleared, err := store.Checks().ClearOutcomePublishToken(ctx, completed, firstToken)
+		require.NoError(t, err)
+		assert.False(t, cleared, "a token a later write replaced is not cleared")
+		assert.Equal(t, secondToken, get().OutcomePublishToken)
+		assert.Equal(t, []string{apply.ApplyIdentifier}, unpublished(0), "the newer outcome is still owed a publish")
+
+		cleared, err = store.Checks().ClearOutcomePublishToken(ctx, rewritten, secondToken)
+		require.NoError(t, err)
+		assert.True(t, cleared)
+		afterClear := get()
+		assert.Empty(t, afterClear.OutcomePublishToken)
+		// Both times are read back from storage, so no dialect rounding sits
+		// between them.
+		assert.WithinDuration(t, rewritten.UpdatedAt, afterClear.UpdatedAt, 0, "the clear is not a write of stored check state")
+		assert.Equal(t, "action_required", afterClear.Conclusion)
+		assert.Empty(t, unpublished(0), "a published outcome is not owed again")
+
+		// A newer apply for the target owns what the target shows next, so the
+		// older apply's row is not returned even while it still owes a publish.
+		updated, err = store.Checks().MarkActionRequiredForApply(ctx, &demand, apply)
+		require.NoError(t, err)
+		require.True(t, updated)
+		require.NotEmpty(t, get().OutcomePublishToken)
+		CreateApplyWithStateAndEnv(t, store, lock, "outcome-token-newer", 721, state.Apply.Running, "staging")
+		assert.Empty(t, unpublished(0))
+	})
+
 	t.Run("MarkActionRequiredForApplyGuards", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -2274,6 +2370,10 @@ func TestChecks(t *testing.T, h Harness) {
 	})
 	t.Run("CompleteForApply_DBError", func(t *testing.T) {
 		_, err := h.NewUnreachableStorage(t).Checks().CompleteForApply(t.Context(), check, apply)
+		require.Error(t, err)
+	})
+	t.Run("ClearOutcomePublishToken_DBError", func(t *testing.T) {
+		_, err := h.NewUnreachableStorage(t).Checks().ClearOutcomePublishToken(t.Context(), check, "token")
 		require.Error(t, err)
 	})
 	t.Run("MarkActionRequiredForApply_DBError", func(t *testing.T) {
