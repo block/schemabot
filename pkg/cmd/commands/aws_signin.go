@@ -60,12 +60,20 @@ func signInAWS(ctx context.Context, region string, in *os.File, out io.Writer) (
 	if !ok {
 		return awsIdentity{}, err
 	}
-	login := exec.CommandContext(ctx, command[0], command[1:]...)
-	login.Stdin, login.Stdout, login.Stderr = in, out, out
-	if runErr := login.Run(); runErr != nil {
-		return awsIdentity{}, fmt.Errorf("sign in to AWS with `%s`: %w", strings.Join(command, " "), runErr)
+	if err := runAWSSignIn(ctx, command); err != nil {
+		return awsIdentity{}, err
 	}
 	return withSpinner(out, "Checking your AWS sign-in", check)
+}
+
+// runAWSSignIn runs the AWS CLI's sign-in on the terminal.
+func runAWSSignIn(ctx context.Context, command []string) error {
+	login := exec.CommandContext(ctx, command[0], command[1:]...)
+	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := login.Run(); err != nil {
+		return fmt.Errorf("sign in to AWS with `%s`: %w", strings.Join(command, " "), err)
+	}
+	return nil
 }
 
 // awsCanAsk reports whether someone is at the terminal to answer a
