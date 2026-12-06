@@ -150,6 +150,53 @@ func TestExecuteCutover_RecordsEachCommandOnce(t *testing.T) {
 		assert.Equal(t, failed.Revision+1, stored.Revision)
 	})
 
+	t.Run("a later command that finds the cutover pending joins it and its re-send does not retry a failure", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+		pending := storedCutoverCommand(t, control, apply.ID)
+		later := storage.NewControlCommandID(1, 1002)
+
+		resp, err := sendCutoverCommand(t, svc, later)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		joined := storedCutoverCommand(t, control, apply.ID)
+		recorded, err := joined.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, later, recorded, "the later command is recorded on the cutover it joined")
+		assert.Equal(t, storage.ControlRequestPending, joined.Status)
+		assert.Equal(t, pending.Revision, joined.Revision, "joining keeps the request the driver settles")
+
+		require.NoError(t, control.FailPending(t.Context(), apply.ID, storage.ControlOperationCutover, "cutover lock wait timed out"))
+		failed := storedCutoverCommand(t, control, apply.ID)
+		for _, resent := range []string{later, command} {
+			resp, err := sendCutoverCommand(t, svc, resent)
+			require.NoError(t, err)
+			assert.False(t, resp.Accepted, "a re-send of %s reads as the failure", resent)
+			assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+			assert.Equal(t, "cutover lock wait timed out", resp.ErrorMessage)
+		}
+		stored := storedCutoverCommand(t, control, apply.ID)
+		assert.Equal(t, storage.ControlRequestFailed, stored.Status, "no re-send retries the failed cutover")
+		assert.Equal(t, failed.Revision, stored.Revision)
+	})
+
+	t.Run("a command with no order against the recorded one leaves it recorded", func(t *testing.T) {
+		control := &memoryControlRequestStore{}
+		svc, apply := newCutoverCommandTestService(t, control)
+		_, err := sendCutoverCommand(t, svc, command)
+		require.NoError(t, err)
+
+		resp, err := sendCutoverCommand(t, svc, "external-command-7")
+		require.NoError(t, err)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		recorded, err := storedCutoverCommand(t, control, apply.ID).ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, command, recorded, "an unordered command does not replace the one that answers every earlier command from its origin")
+	})
+
 	t.Run("a delayed re-send of an earlier command answers with the newer command's outcome", func(t *testing.T) {
 		control := &memoryControlRequestStore{}
 		svc, apply := newCutoverCommandTestService(t, control)

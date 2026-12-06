@@ -452,6 +452,51 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
 		assert.ElementsMatch(t, opIDs, pendingBinding(t, applyID), "the re-send leaves the binding as the command chose it")
 	})
+
+	// A second comment asks for the cutover while the first comment's cutover
+	// is still pending. It is answered as already requested and recorded on
+	// that cutover, so when the cutover fails, a redelivery of the second
+	// comment is answered with the failure instead of retrying it.
+	t.Run("DeferredApplyRecordsALaterCommandOnThePendingCutover", func(t *testing.T) {
+		resetMatrixTables(t, ctx, db)
+		applyID := seedShardedCutoverApply(t, stor, storage.CutoverPolicyBarrier, true)
+		opIDs := parkEveryShard(t, applyID)
+		sendCommand := func(t *testing.T, command string) (*apitypes.ControlResponse, error) {
+			t.Helper()
+			apply := getApply(t, ctx, stor, applyID)
+			resp, _, err := svc.executeCutoverForApply(ctx, nil, apply, apply.ApplyIdentifier, "github:alice@octocat/hello-world#7", "", command)
+			return resp, err
+		}
+		first := storage.NewControlCommandID(applyID, 1001)
+		second := storage.NewControlCommandID(applyID, 1002)
+		_, err := sendCommand(t, first)
+		require.NoError(t, err)
+		pending, err := stor.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationCutover)
+		require.NoError(t, err)
+		require.NotNil(t, pending)
+
+		resp, err := sendCommand(t, second)
+		require.NoError(t, err)
+		assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+		joined, err := stor.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationCutover)
+		require.NoError(t, err)
+		require.NotNil(t, joined)
+		recorded, err := joined.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, second, recorded, "the second command is recorded on the cutover it joined")
+		assert.Equal(t, pending.Revision, joined.Revision, "joining keeps the request the driver settles")
+		assert.ElementsMatch(t, opIDs, pendingBinding(t, applyID), "joining leaves the binding as the first command chose it")
+
+		require.NoError(t, stor.ControlRequests().FailPending(ctx, applyID, storage.ControlOperationCutover, "cutover lock wait timed out"))
+		resp, err = sendCommand(t, second)
+		require.NoError(t, err)
+		assert.False(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		settled, err := stor.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationCutover)
+		require.NoError(t, err)
+		require.NotNil(t, settled)
+		assert.Equal(t, storage.ControlRequestFailed, settled.Status, "the redelivery does not retry the failed cutover")
+	})
 }
 
 // seedShardedCutoverApply stores a running apply under cutoverPolicy whose one
