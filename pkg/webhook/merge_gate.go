@@ -24,11 +24,11 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
-	"github.com/block/schemabot/pkg/caller"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 const (
@@ -1569,19 +1569,13 @@ func mergeGateNote(req *storage.MergeGateRequest) string {
 }
 
 // requesterText names the person behind a stored caller as plain text for a
-// table cell. A backtick in the name is neutralized so it cannot open a code
-// span.
+// table cell, in the same wording as the PR comments
+// (templates.CallerAttribution). A backtick in the name is neutralized so it
+// cannot open a code span.
 func requesterText(storedCaller string) string {
-	name, cli := caller.PersonOf(storedCaller)
-	name = strings.ReplaceAll(name, "`", "'")
-	switch {
-	case cli && name == "":
-		return "the CLI"
-	case cli:
-		return name + " from the CLI"
-	default:
-		return name
-	}
+	return templates.CallerAttribution(storedCaller, func(name string) string {
+		return strings.ReplaceAll(name, "`", "'")
+	})
 }
 
 // appendRefreshNote joins a plan's own change summary with the refresh

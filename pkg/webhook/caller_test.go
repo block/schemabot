@@ -44,7 +44,9 @@ func TestMergeGateNoteNamesThePersonAsPlainText(t *testing.T) {
 	assert.Equal(t, "re-planned: schema for orders in staging changed (apply apply-1 by a'b c / d from the CLI)",
 		note("cli:a`b\nc | d@host"))
 
+	// A long name is clamped as the PR comments clamp it, so the cell still
+	// says the CLI and stays inside the column.
 	long := note("cli:" + strings.Repeat("x", 500) + "@host")
-	assert.Len(t, []rune(long), maxDriftSummaryLen)
-	assert.True(t, strings.HasSuffix(long, "…"))
+	assert.LessOrEqual(t, len([]rune(long)), maxDriftSummaryLen)
+	assert.True(t, strings.HasSuffix(long, "… from the CLI)"), long)
 }

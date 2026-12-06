@@ -19,6 +19,15 @@ const maxCallerNameRunes = 64
 // that it cannot break out of, which also keeps an "@" in it from notifying
 // anyone.
 func CallerMarkdown(storedCaller string) string {
+	return CallerAttribution(storedCaller, inlineCode)
+}
+
+// CallerAttribution is the one wording every surface uses to say who acted:
+// "the CLI" when a CLI caller names no one, "<name> from the CLI", or the name
+// alone, and "" when the caller names nobody. markup sets the name for the
+// surface, such as a code span in a comment or plain text in a table cell; it
+// receives the name flattened to one line and clamped.
+func CallerAttribution(storedCaller string, markup func(string) string) string {
 	person, cli := caller.PersonOf(storedCaller)
 	name := clampCallerName(person)
 	switch {
@@ -27,9 +36,9 @@ func CallerMarkdown(storedCaller string) string {
 	case name == "":
 		return ""
 	case cli:
-		return inlineCode(name) + " from the CLI"
+		return markup(name) + " from the CLI"
 	default:
-		return inlineCode(name)
+		return markup(name)
 	}
 }
 
