@@ -41,6 +41,9 @@ type rolloutTarget struct {
 	// externalOperationID is the target's own data-plane operation.
 	externalOperationID string
 	isInstant           bool
+	// constraintsRemoved marks a completed target whose constraints SchemaBot
+	// removed after the apply stopped.
+	constraintsRemoved bool
 	// startedAt is when a driver started the target.
 	startedAt string
 	// alreadyConverged marks a target that already held the change when the
@@ -90,7 +93,7 @@ func targetRolloutData(targets []rolloutTarget) ProgressData {
 			Deployment: "prod", Target: name, Namespace: "orders", TableName: "orders",
 			ChangeType: "alter", DDL: ddl, Status: target.status,
 			RowsCopied: target.rowsCopied, RowsTotal: target.rowsTotal, ETASeconds: target.eta, PercentComplete: percent,
-			IsInstant: target.isInstant, EstimatedRows: target.estimatedRows, EstimatedBytes: target.estimatedBytes,
+			IsInstant: target.isInstant, ConstraintsRemoved: target.constraintsRemoved, EstimatedRows: target.estimatedRows, EstimatedBytes: target.estimatedBytes,
 			Throttled:           target.throttled,
 			ChecksumRowsChecked: target.checksumChecked, ChecksumRowsTotal: target.checksumTotal,
 		})
@@ -1228,7 +1231,7 @@ func TestWriteProgress_TargetRollupRemovedConstraint(t *testing.T) {
 		want    string
 	}{
 		"every target": {[]bool{true, true}, "orders: ↩ Constraint added, then removed\n"},
-		"some targets": {[]bool{true, false}, "✓ Complete · ↩ Constraint added, then removed on 1 of 2 targets"},
+		"some targets": {[]bool{true, false}, "✓ Complete on 1 of 2 targets · ↩ Constraint added, then removed on 1 of 2 targets"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			data := targetRolloutData([]rolloutTarget{completedTarget(), completedTarget()})

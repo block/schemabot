@@ -848,7 +848,7 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		parts = append(parts, fmt.Sprintf("%d/%d complete", completed, total))
 	}
 	if removed > 0 {
-		parts = append(parts, fmt.Sprintf("%d %s", removed, strings.ToLower(presentation.ConstraintsRemovedLabel)))
+		parts = append(parts, presentation.ConstraintsRemovedCount(removed))
 	}
 	if running > 0 {
 		label := "running"
@@ -2183,6 +2183,7 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 			ChecksumRowsTotal:   t.ChecksumRowsTotal,
 			Throttled:           t.Throttled,
 			ThrottleReason:      t.ThrottleReason,
+			ConstraintsRemoved:  t.ConstraintsRemoved,
 			Shards:              shardProgressFromResponse(t.Shards),
 			PlannedShards:       int(t.PlannedShards),
 			Started:             t.StartedAt != "",

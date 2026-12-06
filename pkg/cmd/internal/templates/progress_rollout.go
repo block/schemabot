@@ -782,6 +782,9 @@ func targetsCoverage(t TableProgress) string {
 			retrying++
 		}
 	}
+	// A target whose constraints SchemaBot removed has not completed the
+	// change, so its line names it apart (presentation.ConstraintsRemovedClause).
+	done -= t.ConstraintsRemovedTargets
 	return presentation.TargetCoverage(done, running, queued, failed, retrying, runningWord(t), pendingTargetsWord(t))
 }
 

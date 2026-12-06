@@ -216,6 +216,13 @@ func TestRenderTableProgress_RemovedConstraintStep(t *testing.T) {
 	})
 	assert.Contains(t, summary.String(), "1/2 complete")
 	assert.Contains(t, summary.String(), "1 constraint added, then removed")
+
+	var plural strings.Builder
+	writeProgressSummary(&plural, []TableProgressData{
+		{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true},
+		{TableName: "sessions", Status: state.Task.Completed, ConstraintsRemoved: true},
+	})
+	assert.Contains(t, plural.String(), "2 constraints added, then removed")
 }
 
 // A step rolled up across targets never reads as complete on a target where
@@ -229,7 +236,11 @@ func TestWriteTargetTableLine_RemovedConstraint(t *testing.T) {
 		want  string
 	}{
 		"every target": {[]TableProgressData{cell(true), cell(true)}, "**`users`**: ↩ Constraint added, then removed (2 targets)\n"},
-		"some targets": {[]TableProgressData{cell(true), cell(false), cell(false)}, "**`users`**: ✅ Complete on 2 of 3 targets · ↩ Constraint added, then removed on 1\n"},
+		"some targets": {[]TableProgressData{cell(true), cell(false), cell(false)}, "**`users`**: ✅ Complete on 2 of 3 targets · ↩ Constraint added, then removed on 1 of 3 targets\n"},
+		// A cancel after the first target completed the step and SchemaBot
+		// removed its constraint, before the second target started it.
+		"cancelled before the next target started": {[]TableProgressData{cell(true), {TableName: "users", Status: state.Task.Cancelled}}, "**`users`**: ⊘ Cancelled · 1 not started · ↩ Constraint added, then removed on 1 of 2 targets\n"},
+		"failed on the next target":                {[]TableProgressData{cell(true), {TableName: "users", Status: state.Task.Failed}}, "**`users`**: ❌ Failed · 1 failed · ↩ Constraint added, then removed on 1 of 2 targets\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var sb strings.Builder

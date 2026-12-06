@@ -528,6 +528,13 @@ func isInstantAlter(t TableProgress) bool {
 func writeTableLine(b *strings.Builder, t TableProgress, format string, args ...any) {
 	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", ui.TerminalSafeLine(t.TableName))
 	fmt.Fprintf(b, format, args...)
+	if !t.ConstraintsRemoved {
+		// Whatever state the table is in, the targets that had its constraints
+		// removed are named, as on the PR comment.
+		if clause := presentation.ConstraintsRemovedClause(t.ConstraintsRemovedTargets, len(t.Shards)); clause != "" {
+			b.WriteString(" · " + clause)
+		}
+	}
 	b.WriteString("\n")
 }
 
@@ -619,8 +626,8 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 		}
 		if t.ConstraintsRemovedTargets > 0 {
 			// Some targets kept what the step added and others had it
-			// removed, so the line says on how many it was removed.
-			label += fmt.Sprintf(" · ↩ %s on %d of %d targets", presentation.ConstraintsRemovedLabel, t.ConstraintsRemovedTargets, len(t.Shards))
+			// removed, so the line is complete only on those that kept it.
+			label += " on " + presentation.CoveragePhrase(presentation.TargetNoun, len(t.Shards)-t.ConstraintsRemovedTargets, len(t.Shards))
 		}
 		if isInstantAlter(t) {
 			label = "⚡ Applied instantly"
