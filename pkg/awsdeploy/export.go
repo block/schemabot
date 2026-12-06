@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 //go:embed root/README.md
@@ -39,6 +40,11 @@ func Export(dir, target string, s Settings) error {
 		return fmt.Errorf("create %s: %w", target, err)
 	}
 	s.Exported = true
+	moduleSource, err := rebaseModuleSource(dir, target, s.ModuleSource)
+	if err != nil {
+		return err
+	}
+	s.ModuleSource = moduleSource
 	var main bytes.Buffer
 	if err := mainTemplate.Execute(&main, s); err != nil {
 		return fmt.Errorf("render main.tf for %s: %w", s.Name, err)
@@ -62,4 +68,32 @@ func Export(dir, target string, s Settings) error {
 		return fmt.Errorf("write %s: %w", filepath.Join(target, "README.md"), err)
 	}
 	return nil
+}
+
+// rebaseModuleSource keeps a module on disk reachable from the exported
+// folder. Terraform reads a source that starts with ./ or ../ as a path from
+// the folder it runs in, so a module from a checkout, recorded as a path from
+// the setup's folder, is worked out again from target. Any other source is
+// an address that reads the same from anywhere.
+func rebaseModuleSource(dir, target, source string) (string, error) {
+	if !strings.HasPrefix(source, "./") && !strings.HasPrefix(source, "../") {
+		return source, nil
+	}
+	module, err := filepath.Abs(filepath.Join(dir, filepath.FromSlash(source)))
+	if err != nil {
+		return "", fmt.Errorf("find the module %s from %s: %w", source, dir, err)
+	}
+	from, err := filepath.Abs(target)
+	if err != nil {
+		return "", fmt.Errorf("find %s: %w", target, err)
+	}
+	rel, err := filepath.Rel(from, module)
+	if err != nil {
+		return "", fmt.Errorf("find the module %s from %s: %w", module, target, err)
+	}
+	rel = filepath.ToSlash(rel)
+	if !strings.HasPrefix(rel, "../") {
+		rel = "./" + rel
+	}
+	return rel, nil
 }

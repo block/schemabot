@@ -15,11 +15,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
-	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
@@ -112,14 +110,16 @@ func (s awsSetup) refuseMove(account, region string) error {
 
 func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	out := os.Stdout
+	style := newAWSStyles(out)
 	terraform, err := awsdeploy.FindTerraform(ctx)
 	if err != nil {
 		return err
 	}
-	cfg, account, err := loadAWS(ctx, cmd.Region, out)
+	identity, err := signInAWS(ctx, cmd.Region, os.Stdin, out)
 	if err != nil {
 		return err
 	}
+	cfg := identity.Config
 	dir, err := awsSetupDir(cmd.Name)
 	if err != nil {
 		return err
@@ -143,7 +143,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	previous := liveAWSSetup(recorded)
 	if previous != nil {
-		if err := previous.refuseMove(account, cfg.Region); err != nil {
+		if err := previous.refuseMove(identity.Account, cfg.Region); err != nil {
 			return err
 		}
 	}
@@ -153,7 +153,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	setup := awsSetup{Settings: awsdeploy.Settings{
 		Name: cmd.Name, Region: cfg.Region, Engine: engine,
-		Bucket: awsdeploy.StateBucketName(account, cfg.Region), DeletionProtection: true,
+		Bucket: awsdeploy.StateBucketName(identity.Account, cfg.Region), DeletionProtection: true,
 	}, Profile: g.Profile}
 	if previous != nil {
 		// A connected App stays connected when create runs again.
@@ -163,31 +163,28 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	if setup.Profile == "" {
 		setup.Profile = awsProfileName
 	}
-	var release bool
-	setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(g.Version)
-	if !release {
-		_, _ = fmt.Fprintf(out, "This CLI is not a release, so it uses the newest build of main: %s\n", setup.Image)
-	}
-	if cmd.ModuleSource != "" {
-		setup.ModuleSource = cmd.ModuleSource
-	}
-	if cmd.Image != "" {
-		setup.Image = cmd.Image
+	checkout, imageNote, err := cmd.sources(ctx, g.Version, dir, &setup)
+	if err != nil {
+		return err
 	}
 	if err := setup.Validate(); err != nil {
 		return err
 	}
 
-	_, _ = fmt.Fprintf(out, "\n%s creates, in %s:\n", cliname.Name(), setup.Region)
-	_, _ = fmt.Fprintf(out, "  - SchemaBot (%s) on ECS Express Mode, with an HTTPS URL\n", setup.Image)
-	_, _ = fmt.Fprintf(out, "  - a %s server on RDS (db.t4g.micro) for SchemaBot's state and the shop sample\n", engineTitle(setup.Engine))
-	_, _ = fmt.Fprintf(out, "  - secrets, IAM roles and logs, and the S3 bucket %s for the Terraform state\n", setup.Bucket)
-	if cmd.connectsGitHub(setup) {
-		_, _ = fmt.Fprintln(out, "Then it connects a GitHub App: your browser opens to create and install it, and it opens a demo pull request.")
+	plan := awsCreatePlan{
+		Identity:       identity,
+		Setup:          setup,
+		Updating:       previous != nil,
+		Image:          imageNote,
+		ConnectsGitHub: cmd.connectsGitHub(setup),
+		Undo:           awsUndoCommand(cmd.awsSetupFlags),
 	}
-	_, _ = fmt.Fprintf(out, "It costs about $50 a month. `%s aws destroy` deletes it.\n\n", cliname.Name())
+	if checkout != nil {
+		plan.BuildRepository = awsDevRepository()
+	}
+	_, _ = fmt.Fprint(out, renderAWSPlan(style, plan))
 	if !cmd.Yes {
-		ok, err := confirm(os.Stdin, out, "Create it?")
+		ok, err := confirm(os.Stdin, out, awsConsentQuestion(style, plan))
 		if err != nil {
 			return err
 		}
@@ -196,6 +193,14 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		}
 	}
 
+	if checkout != nil {
+		_, _ = fmt.Fprintln(out, "\nBuilding SchemaBot from this checkout. The first build takes a few minutes.")
+		image, err := checkout.buildImage(ctx, setup.Region, os.Stderr)
+		if err != nil {
+			return err
+		}
+		setup.Image = image
+	}
 	s3Client := s3.NewFromConfig(cfg)
 	created, err := awsdeploy.EnsureStateBucket(ctx, s3Client, setup.Bucket, setup.Region)
 	if err != nil {
@@ -257,12 +262,12 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	if madeDefault {
 		profileFlag = ""
 	}
-	_, _ = fmt.Fprintf(out, "\nSchemaBot is running at %s\n", outputs.URL)
-	_, _ = fmt.Fprintf(out, "The CLI profile %q holds its URL and an API token", setup.Profile)
+	_, _ = fmt.Fprintf(out, "\n  %s %s  %s\n", style.green.Render("✓"), style.bold.Render("SchemaBot is running"), style.blue.Render(outputs.URL))
+	profileNote := fmt.Sprintf("The CLI profile %q holds its URL and an API token", setup.Profile)
 	if madeDefault {
-		_, _ = fmt.Fprint(out, ", and is your default profile")
+		profileNote += ", and is your default profile"
 	}
-	_, _ = fmt.Fprintf(out, ".\n\nTry it:\n  %s databases%s\n", cliname.Name(), profileFlag)
+	_, _ = fmt.Fprintf(out, "    %s\n\n  Try it\n    %s\n", style.faint.Render(profileNote+"."), style.blue.Render(cliname.Name()+" databases"+profileFlag))
 
 	switch {
 	case cmd.connectsGitHub(setup):
@@ -281,7 +286,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			return err
 		}
 	default:
-		_, _ = fmt.Fprintf(out, "\nWebhook URL for a GitHub App: %s\n", outputs.WebhookURL)
+		_, _ = fmt.Fprintf(out, "\n  %s\n    %s\n", "Webhook URL for a GitHub App", style.blue.Render(outputs.WebhookURL))
 	}
 	if setup.Demo != nil {
 		// An earlier create connected the App but stopped before SchemaBot
@@ -295,8 +300,75 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			_, _ = fmt.Fprintf(out, "\nTo finish the demo pull request, %s and run `%s` again.\n", missing, cmd.rerunCommand())
 		}
 	}
-	_, _ = fmt.Fprintf(out, "Terraform folder: %s\n", dir)
+	_, _ = fmt.Fprintf(out, "\n  %s\n", style.faint.Render("Terraform folder: "+dir))
 	return nil
+}
+
+// sources picks the module and image the setup runs. A release uses its own
+// tag for both. Any other build run inside a SchemaBot checkout builds the
+// server from that checkout and uses the module beside it, so trying a
+// change is one command; outside a checkout it uses the newest build of
+// main. --module-source and --image each replace their own default and
+// leave the other as it is. It returns the checkout to build the image
+// from, if any, and the image as the plan describes it.
+func (cmd *AWSCreateCmd) sources(ctx context.Context, version, dir string, setup *awsSetup) (*awsCheckout, string, error) {
+	var release bool
+	setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(version)
+	var checkout *awsCheckout
+	if !release && (cmd.Image == "" || cmd.ModuleSource == "") {
+		found, err := findSchemaBotCheckout(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		checkout = found
+	}
+	build, imageNote, err := cmd.pickSources(setup, release, checkout, dir)
+	if err != nil {
+		return nil, "", err
+	}
+	if build != nil {
+		if err := checkBuildTools(exec.LookPath); err != nil {
+			return nil, "", err
+		}
+	}
+	return build, imageNote, nil
+}
+
+// pickSources settles the module and the image from the release defaults
+// already in setup, the checkout create runs in, if any, and the flags. The
+// checkout supplies whichever of the two no flag names. It returns the
+// checkout when the image is built from it.
+func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *awsCheckout, dir string) (*awsCheckout, string, error) {
+	imageNote := setup.Image
+	if !release {
+		imageNote = setup.Image + " (newest build of main)"
+	}
+	switch {
+	case cmd.ModuleSource != "":
+		setup.ModuleSource = cmd.ModuleSource
+	case checkout != nil:
+		moduleSource, err := checkout.moduleSource(dir)
+		if err != nil {
+			return nil, "", err
+		}
+		setup.ModuleSource = moduleSource
+	}
+	switch {
+	case cmd.Image != "":
+		setup.Image = cmd.Image
+		return nil, cmd.Image, nil
+	case checkout != nil:
+		return checkout, "built from this checkout at " + checkout.Commit, nil
+	}
+	return nil, imageNote, nil
+}
+
+// imageTag is the tag of an image reference.
+func imageTag(image string) string {
+	if i := strings.LastIndex(image, ":"); i >= 0 && !strings.Contains(image[i:], "/") {
+		return image[i+1:]
+	}
+	return image
 }
 
 // rerunCommand is the create command that picks this setup up again, with
@@ -363,7 +435,7 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, _, err := loadAWS(ctx, setup.Region, io.Discard); err != nil {
+	if _, err := loadAWS(ctx, setup.Region, io.Discard); err != nil {
 		return err
 	}
 	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: io.Discard, Stderr: os.Stderr}
@@ -417,7 +489,7 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	cfg, _, err := loadAWS(ctx, setup.Region, out)
+	cfg, err := loadAWS(ctx, setup.Region, out)
 	if err != nil {
 		return err
 	}
@@ -527,24 +599,13 @@ func (cmd *AWSExportCmd) Run() error {
 
 // loadAWS loads the AWS credentials and region the AWS CLI would use, and
 // says which account they reach before anything is changed.
-func loadAWS(ctx context.Context, region string, out io.Writer) (aws.Config, string, error) {
-	var options []func(*awsconfig.LoadOptions) error
-	if region != "" {
-		options = append(options, awsconfig.WithRegion(region))
-	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, options...)
+func loadAWS(ctx context.Context, region string, out io.Writer) (aws.Config, error) {
+	identity, err := signInAWS(ctx, region, os.Stdin, out)
 	if err != nil {
-		return aws.Config{}, "", fmt.Errorf("load AWS credentials: %w", err)
+		return aws.Config{}, err
 	}
-	if cfg.Region == "" {
-		return aws.Config{}, "", fmt.Errorf("no AWS region: pass --region, or set AWS_REGION or a region in your AWS config")
-	}
-	identity, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-	if err != nil {
-		return aws.Config{}, "", fmt.Errorf("sign in to AWS (run `aws sso login` or set AWS credentials): %w", err)
-	}
-	_, _ = fmt.Fprintf(out, "AWS account %s as %s, region %s\n", aws.ToString(identity.Account), aws.ToString(identity.Arn), cfg.Region)
-	return cfg, aws.ToString(identity.Account), nil
+	_, _ = fmt.Fprintf(out, "AWS account %s as %s, region %s\n", identity.Account, identity.ARN, identity.Config.Region)
+	return identity.Config, nil
 }
 
 // awsSetupDir is where a setup's Terraform folder lives.
