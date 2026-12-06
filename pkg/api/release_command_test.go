@@ -158,6 +158,80 @@ func TestExecuteReleaseForApply_RecordsEachCommandOnce(t *testing.T) {
 	})
 }
 
+// A release command that finds another release pending, with or without a
+// command of its own, joins it: the pending release records the command
+// without re-arming, and once that release fails, a redelivery of the joining
+// command is answered with the failure instead of retrying the release the
+// operator did not ask to retry.
+func TestExecuteReleaseForApply_JoiningCommandIsRecorded(t *testing.T) {
+	joining := storage.NewControlCommandID(3, 1002)
+
+	tests := []struct {
+		name  string
+		first string
+	}{
+		{name: "another command's release", first: storage.NewControlCommandID(3, 1001)},
+		{name: "a release with no command", first: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			control := &memoryControlRequestStore{}
+			svc := newReleaseTestService(pauseRolloutOps(), control)
+			_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", tc.first)
+			require.NoError(t, err)
+			pending := storedReleaseCommand(t, control, 3)
+
+			resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+			require.NoError(t, err)
+			assert.True(t, resp.Accepted)
+			assert.Equal(t, apitypes.ControlStatusAlreadyRequested, resp.Status)
+			assert.Equal(t, http.StatusAccepted, httpStatus)
+			joined := storedReleaseCommand(t, control, 3)
+			assert.Equal(t, storage.ControlRequestPending, joined.Status)
+			assert.Equal(t, pending.Revision, joined.Revision, "joining does not re-arm the release")
+			commandID, err := joined.ControlCommandID()
+			require.NoError(t, err)
+			assert.Equal(t, joining, commandID, "the pending release records the command that joined it")
+
+			require.NoError(t, control.FailPending(t.Context(), 3, storage.ControlOperationRelease, "deployment eu-west is still failing"))
+			failed := storedReleaseCommand(t, control, 3)
+
+			resp, _, err = svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+			require.NoError(t, err)
+			assert.False(t, resp.Accepted, "a redelivery of the joining command reads as the failure")
+			assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+			assert.Equal(t, "deployment eu-west is still failing", resp.ErrorMessage)
+			stored := storedReleaseCommand(t, control, 3)
+			assert.Equal(t, storage.ControlRequestFailed, stored.Status, "the failed release is not re-armed")
+			assert.Equal(t, failed.Revision, stored.Revision)
+		})
+	}
+
+	// The release can settle on another pod between the latch read and the
+	// join. The join never re-arms it: the command is recorded on the settled
+	// release and answered with its outcome.
+	t.Run("a release that completes before the join", func(t *testing.T) {
+		memory := &memoryControlRequestStore{}
+		svc := newReleaseTestService(pauseRolloutOps(), memory)
+		_, _, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "alice", storage.NewControlCommandID(3, 1001))
+		require.NoError(t, err)
+		pending := storedReleaseCommand(t, memory, 3)
+		svc.storage.(*releaseTestStorage).control = &settlingControlStore{memoryControlRequestStore: memory}
+
+		resp, httpStatus, err := svc.executeReleaseForApply(t.Context(), pausedReleaseCommandApply(), "bob", joining)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusAlreadyHandled, resp.Status)
+		assert.Equal(t, http.StatusAccepted, httpStatus)
+		stored := storedReleaseCommand(t, memory, 3)
+		assert.Equal(t, storage.ControlRequestCompleted, stored.Status, "the completed latch is not rewound to pending")
+		assert.Equal(t, pending.Revision, stored.Revision)
+		commandID, err := stored.ControlCommandID()
+		require.NoError(t, err)
+		assert.Equal(t, joining, commandID)
+	})
+}
+
 // staleReleaseReadControlStore answers the first staleReads reads of an
 // apply's release request as if none existed, the way a read taken before
 // another pod's write does. Writes, and reads of other operations, see the
