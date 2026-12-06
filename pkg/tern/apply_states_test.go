@@ -401,3 +401,13 @@ func TestApplyQuiesceDecision(t *testing.T) {
 		})
 	}
 }
+
+// While the drive has not yet recorded the outcome of an apply whose tasks
+// have all finished, the recorded running state answers, so no surface reads
+// the outcome before the release that runs ahead of it has marked its tasks.
+func TestRecordedStateOverride_OutcomeNotYetRecorded(t *testing.T) {
+	assert.Equal(t, state.Apply.Running, recordedStateOverride(state.Apply.Failed, state.Apply.Running))
+	assert.Equal(t, state.Apply.Running, recordedStateOverride(state.Apply.Completed, state.Apply.Running))
+	assert.Equal(t, state.Apply.Failed, recordedStateOverride(state.Apply.Failed, state.Apply.Failed))
+	assert.Equal(t, state.Apply.Running, recordedStateOverride(state.Apply.Running, state.Apply.Running), "tasks still running answer for themselves")
+}

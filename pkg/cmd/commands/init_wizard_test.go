@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -22,46 +22,46 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
 )
 
-func wizardKey(m *initWizard, k tea.KeyType) { m.Update(tea.KeyMsg{Type: k}) }
+func wizardKey(m *initWizard, k tea.KeyPressMsg) { m.Update(k) }
 
 func TestInitWizardNavigationAndValidation(t *testing.T) {
 	t.Setenv("DATABASE_URL", "test-only")
 	t.Setenv("SCHEMABOT_STORAGE_DSN", "test-only")
 	m := newInitWizard(&InitCmd{Namespaces: []string{"public"}, StorageDSN: "env:SCHEMABOT_STORAGE_DSN"}, "default", io.Discard)
 	m.editing = true
-	wizardKey(m, tea.KeyDown)
+	wizardKey(m, keyDown)
 	require.Equal(t, "postgres", m.fields[0].value)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	m.input.SetValue("Bad Name")
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, 1, m.step)
 	require.NotEmpty(t, m.err)
 	m.input.SetValue("shop")
-	wizardKey(m, tea.KeyEnter)
-	wizardKey(m, tea.KeyShiftTab)
+	wizardKey(m, keyEnter)
+	wizardKey(m, keyShiftTab)
 	require.Equal(t, "shop", m.input.Value())
-	wizardKey(m, tea.KeyEnter)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
+	wizardKey(m, keyEnter)
 	m.connectionEditor.mode = "reference"
 	m.input.SetValue("postgres://secret")
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, 3, m.step)
 	require.Contains(t, m.err, "env:VARIABLE")
 	m.input.SetValue("env:DATABASE_URL")
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	m.Update(initConnectionMsg{generation: m.generation})
-	wizardKey(m, tea.KeyEnter)
-	wizardKey(m, tea.KeyEnter)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
+	wizardKey(m, keyEnter)
+	wizardKey(m, keyEnter)
 	m.Update(initConnectionMsg{generation: m.generation})
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, "public", m.input.Value())
 	for m.step < len(m.fields) {
-		wizardKey(m, tea.KeyEnter)
+		wizardKey(m, keyEnter)
 	}
 	require.False(t, m.confirmed)
-	require.Contains(t, strings.Join(strings.Fields(m.View()), " "), "We’ll set up SchemaBot and verify your schema files.")
-	wizardKey(m, tea.KeyEnter)
+	require.Contains(t, strings.Join(strings.Fields(m.View().Content), " "), "We’ll set up SchemaBot and verify your schema files.")
+	wizardKey(m, keyEnter)
 	require.True(t, m.confirmed)
 }
 func TestInitWizardReviewExistingFilesAndCancel(t *testing.T) {
@@ -72,8 +72,8 @@ func TestInitWizardReviewExistingFilesAndCancel(t *testing.T) {
 	m := newInitWizard(&InitCmd{SchemaDir: root}, "default", io.Discard)
 	m.step = len(m.fields)
 	m.loadField()
-	require.Contains(t, m.View(), "Review your setup")
-	wizardKey(m, tea.KeyEsc)
+	require.Contains(t, m.View().Content, "Review your setup")
+	wizardKey(m, keyEsc)
 	require.False(t, m.confirmed)
 	require.True(t, m.cancelled)
 	data, err := os.ReadFile(path)
@@ -131,16 +131,16 @@ func TestInitWizardMissingVariableAndNarrowTerminal(t *testing.T) {
 	m.step = 3
 	m.loadField()
 	m.connectionEditor.mode = "reference"
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, 3, m.step)
 	require.Contains(t, m.err, "this connection is empty")
 	m.Update(tea.WindowSizeMsg{Width: 40, Height: 24})
-	require.NotEmpty(t, m.View())
+	require.NotEmpty(t, m.View().Content)
 }
 func TestInitProgressCancellationWaitsForCleanup(t *testing.T) {
 	cancelled := false
 	m := &initProgress{cancel: func() { cancelled = true }}
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	_, cmd := m.Update(keyCtrlC)
 	require.True(t, cancelled)
 	require.True(t, m.stopping)
 	require.Nil(t, cmd)
@@ -149,13 +149,13 @@ func TestInitProgressCancellationWaitsForCleanup(t *testing.T) {
 	require.NotNil(t, cmd)
 }
 func TestInitCompletionQuotesNextCommand(t *testing.T) {
-	output := initCompletion(&initResult{SchemaDir: "my schema", Profile: "dev's profile"}, "development", "default", "schemabot")
+	output := initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "my schema", Profile: "dev's profile"}, "development", "default", "schemabot")
 	require.Contains(t, output, "-s 'my schema'")
 	require.Contains(t, output, "--profile 'dev'\"'\"'s profile'")
 }
 
 func TestInitCompletionOmitsDefaultProfile(t *testing.T) {
-	output := initCompletion(&initResult{SchemaDir: "schema", Profile: "default"}, "development", "default", "schemabot")
+	output := initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "default"}, "development", "default", "schemabot")
 	require.Contains(t, output, "schemabot plan -s schema -e development\n")
 	require.NotContains(t, output, "--profile")
 }
@@ -253,13 +253,13 @@ func TestInitWizardNarrowReviewCanScroll(t *testing.T) {
 	m := newInitWizard(&InitCmd{}, "default", io.Discard)
 	m.step = len(m.fields)
 	m.Update(tea.WindowSizeMsg{Width: 40, Height: 14})
-	before := m.View()
+	before := m.View().Content
 	require.Contains(t, before, "scroll")
 	for line := range strings.SplitSeq(before, "\n") {
 		require.LessOrEqual(t, lipgloss.Width(line), 40)
 	}
-	wizardKey(m, tea.KeyDown)
-	require.NotEqual(t, before, m.View())
+	wizardKey(m, keyDown)
+	require.NotEqual(t, before, m.View().Content)
 	require.False(t, m.confirmed)
 }
 
@@ -271,13 +271,13 @@ func TestInitWizardDiscoverySelectsOneAndReviewsDefaults(t *testing.T) {
 	m.Update(initNamespacesMsg{generation: 1, names: []string{"public"}})
 	require.Equal(t, len(m.fields), m.step)
 	require.Equal(t, "public", m.fields[5].value)
-	require.Contains(t, m.View(), "Namespaces")
-	require.Contains(t, m.View(), "public")
+	require.Contains(t, m.View().Content, "Namespaces")
+	require.Contains(t, m.View().Content, "public")
 	require.False(t, m.confirmed)
-	wizardKey(m, tea.KeyShiftTab)
+	wizardKey(m, keyShiftTab)
 	require.Equal(t, 7, m.step)
 	m.input.SetValue("my-profile")
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, "my-profile", m.fields[7].value)
 }
 func TestInitWizardDiscoveryPickerKeepsSelectionAcrossSearch(t *testing.T) {
@@ -286,15 +286,34 @@ func TestInitWizardDiscoveryPickerKeepsSelectionAcrossSearch(t *testing.T) {
 	m.generation = 1
 	m.loadField()
 	m.Update(initNamespacesMsg{generation: 1, names: []string{"analytics", "public", "reports"}})
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Contains(t, m.err, "at least one")
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ")})
+	m.Update(typed(" "))
 	m.input.SetValue("reports")
 	m.cursor = 0
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" ")})
-	wizardKey(m, tea.KeyEnter)
+	m.Update(typed(" "))
+	wizardKey(m, keyEnter)
 	require.Equal(t, "analytics, reports", m.fields[5].value)
 	require.Equal(t, len(m.fields), m.step)
+}
+
+// A search pasted into the namespace picker filters it the way typing does,
+// and moves the cursor to the first match so it can be selected.
+func TestInitWizardDiscoveryPickerPastedSearchResetsTheCursor(t *testing.T) {
+	m := newInitWizard(&InitCmd{}, "default", io.Discard)
+	m.step = 5
+	m.generation = 1
+	m.loadField()
+	m.Update(initNamespacesMsg{generation: 1, names: []string{"analytics", "public", "reports"}})
+	wizardKey(m, keyDown)
+	wizardKey(m, keyDown)
+	require.Equal(t, 2, m.cursor)
+	m.Update(tea.PasteMsg{Content: "analytics"})
+	require.Equal(t, "analytics", m.input.Value())
+	require.Equal(t, 0, m.cursor)
+	m.Update(typed(" "))
+	wizardKey(m, keyEnter)
+	require.Equal(t, "analytics", m.fields[5].value)
 }
 func TestInitWizardDiscoveryFailureAndStaleResponse(t *testing.T) {
 	m := newInitWizard(&InitCmd{}, "default", io.Discard)
@@ -334,18 +353,18 @@ func TestInitWizardConfirmsConfiguredConnections(t *testing.T) {
 	t.Setenv("SCHEMABOT_STORAGE_DSN", "postgres://demo:secret@localhost:5432/state?sslmode=disable")
 	m := newInitWizard(&InitCmd{Type: "postgres", Database: "shop", DSN: "env:DATABASE_URL", StorageDSN: "env:SCHEMABOT_STORAGE_DSN"}, "default", io.Discard)
 	require.Equal(t, 3, m.step)
-	require.Contains(t, m.View(), "localhost:5432")
-	require.Contains(t, m.View(), `Database: "shop"`)
-	require.NotContains(t, m.View(), "secret")
-	wizardKey(m, tea.KeyEnter)
+	require.Contains(t, m.View().Content, "localhost:5432")
+	require.Contains(t, m.View().Content, `Database: "shop"`)
+	require.NotContains(t, m.View().Content, "secret")
+	wizardKey(m, keyEnter)
 	require.True(t, m.checkingConnection)
 	require.Equal(t, 3, m.step)
 	m.Update(initConnectionMsg{generation: m.generation})
-	require.Contains(t, m.View(), "✓ Connected")
-	wizardKey(m, tea.KeyEnter)
+	require.Contains(t, m.View().Content, "✓ Connected")
+	wizardKey(m, keyEnter)
 	require.Equal(t, 4, m.step)
-	wizardKey(m, tea.KeyEnter) // Confirm standalone, then check its connection.
-	require.Contains(t, m.View(), `Database: "state"`)
+	wizardKey(m, keyEnter) // Confirm standalone, then check its connection.
+	require.Contains(t, m.View().Content, `Database: "state"`)
 	require.False(t, m.confirmed)
 }
 
@@ -377,19 +396,19 @@ func TestInitConnectionSummaryRedactsCredentials(t *testing.T) {
 func TestInitConnectionFailureRetryAndEdit(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://demo:secret@localhost/shop?sslmode=disable")
 	m := newInitWizard(&InitCmd{Type: "postgres", Database: "shop"}, "default", io.Discard)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	m.Update(initConnectionMsg{generation: m.generation, err: fmt.Errorf("couldn’t connect")})
 	require.Equal(t, 3, m.step)
 	require.False(t, m.connectionChecked)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.True(t, m.checkingConnection)
 	m.Update(initConnectionMsg{generation: m.generation - 1})
 	require.True(t, m.checkingConnection)
 	m.Update(initConnectionMsg{generation: m.generation})
 	require.True(t, m.connectionChecked)
-	wizardKey(m, tea.KeyShiftTab)
+	wizardKey(m, keyShiftTab)
 	m.connectionEditor.mode = "reference"
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("X")})
+	m.Update(typed("X"))
 	require.False(t, m.connectionChecked)
 }
 
@@ -437,7 +456,7 @@ func TestInitWizardRejectsTrailingNamespaceBeforeReview(t *testing.T) {
 	m.step = 5
 	m.loadField()
 	m.input.SetValue("public,")
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, 5, m.step)
 	require.NotEmpty(t, m.err)
 	require.False(t, m.confirmed)
@@ -464,18 +483,18 @@ func TestInitCatalogNamesCannotControlTerminal(t *testing.T) {
 	require.Contains(t, m.namespaceView(), `\x1b`)
 	m.Update(initNamespacesMsg{generation: 1, names: []string{name}})
 	require.NotContains(t, m.notice, name)
-	require.NotContains(t, m.View(), name)
+	require.NotContains(t, m.View().Content, name)
 }
 
 func TestInitManualNamespaceFallback(t *testing.T) {
 	m := newInitWizard(&InitCmd{}, "default", io.Discard)
 	m.step = 5
 	m.err = "discovery failed"
-	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("m")})
+	m.Update(typed("m"))
 	require.True(t, m.explicitNamespaces)
 	m.input.SetValue("sales, west")
 	require.Empty(t, m.validate())
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.Equal(t, []string{"sales", "west"}, m.namespaceChoices(nil))
 }
 
@@ -512,7 +531,7 @@ func TestInitRejectsUnrelatedFilesBeforeReview(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "README.md"), []byte("keep"), 0600))
 	m := newInitWizard(&InitCmd{SchemaDir: root}, "default", io.Discard)
 	m.step = len(m.fields)
-	wizardKey(m, tea.KeyEnter)
+	wizardKey(m, keyEnter)
 	require.False(t, m.confirmed)
 	require.Equal(t, 6, m.step)
 	require.Contains(t, m.err, "schemabot.yaml")
@@ -543,12 +562,12 @@ func TestInitWizardChecksFolderBeforeReviewAndKeepsStateStepReachable(t *testing
 	m.loadField()
 	require.Equal(t, 6, m.step)
 	require.Contains(t, m.err, "placeholder")
-	require.NotContains(t, m.View(), "check them against your database without changing them")
+	require.NotContains(t, m.View().Content, "check them against your database without changing them")
 	require.FileExists(t, filepath.Join(root, ".gitkeep"))
 	m.step = 5
 	m.explicitNamespaces = false
 	m.loadField()
-	wizardKey(m, tea.KeyShiftTab)
+	wizardKey(m, keyShiftTab)
 	require.Equal(t, 4, m.step)
 }
 
@@ -610,7 +629,7 @@ func (p initCancelKeyProgram) Run() (tea.Model, error) {
 	finished := make(chan tea.Msg, 1)
 	go func() { finished <- p.model.run() }()
 	<-p.running
-	p.model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	p.model.Update(keyEsc)
 	p.model.Update(<-finished)
 	return p.model, nil
 }
@@ -674,7 +693,7 @@ func TestInitReviewEscapesFlagValues(t *testing.T) {
 	for _, i := range []int{0, 1, 2, 3, 4, 5, 6, 7} {
 		m.fields[i].value = "value\x1b[2J"
 	}
-	view := m.View()
+	view := m.View().Content
 	require.NotContains(t, view, "\x1b[2J")
 	require.Contains(t, view, `\x1b[2J`)
 }
@@ -685,7 +704,7 @@ func TestInitCompletionShowsSchemaFiles(t *testing.T) {
 	for _, name := range []string{"customers.sql", "orders.sql", "schemabot.yaml"} {
 		require.NoError(t, os.WriteFile(filepath.Join(root, "shop", name), nil, 0600))
 	}
-	output := initCompletion(&initResult{SchemaDir: root, Tables: 2}, "development", "", "schemabot")
+	output := initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: root, Tables: 2}, "development", "", "schemabot")
 	require.Contains(t, output, root+"/")
 	require.Contains(t, output, "└── shop/\n      ├── customers.sql\n      └── orders.sql")
 	require.NotContains(t, output, "schemabot.yaml")
@@ -734,7 +753,7 @@ func TestInitWizardDetectsExistingProjectBeforeReview(t *testing.T) {
 	m := newInitWizard(&InitCmd{SchemaDir: root}, "default", io.Discard)
 	require.Equal(t, "shop", m.fields[1].value)
 	require.Equal(t, "mysql", m.fields[0].value)
-	require.Contains(t, m.View(), "Found")
+	require.Contains(t, m.View().Content, "Found")
 	for _, changed := range []int{0, 1} {
 		m := newInitWizard(&InitCmd{SchemaDir: root}, "default", io.Discard)
 		m.fields[changed].value = "other"
@@ -745,7 +764,7 @@ func TestInitWizardDetectsExistingProjectBeforeReview(t *testing.T) {
 		require.False(t, m.confirmed)
 		next := filepath.Join(t.TempDir(), "schema")
 		m.input.SetValue(next)
-		wizardKey(m, tea.KeyEnter)
+		wizardKey(m, keyEnter)
 		require.Empty(t, m.err)
 		require.Equal(t, len(m.fields), m.step)
 	}
@@ -762,7 +781,7 @@ func TestInitProgressHeading(t *testing.T) {
 		t.Run(heading, func(t *testing.T) {
 			m := newInitProgress(heading, termui.New(io.Discard, false), func() {})
 			m.Update(initStageMsg("A stage whose wording can change"))
-			require.Contains(t, m.View(), "SchemaBot  /  "+heading)
+			require.Contains(t, m.View().Content, "SchemaBot  /  "+heading)
 		})
 	}
 }
@@ -771,14 +790,14 @@ func TestInitProgressHeading(t *testing.T) {
 // before the next step, so the operator learns at setup that SchemaBot will
 // not manage them rather than reading that the schema is ready.
 func TestInitCompletionNamesSkippedTables(t *testing.T) {
-	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, SkippedTables: []initSkippedTable{
+	output := stripAnsi(initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "default", Tables: 1, SkippedTables: []initSkippedTable{
 		{Namespace: "public", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
 	}}, "development", "default", "schemabot"))
 	require.Contains(t, output, "Not managed: 1 table has no schema file, so schemabot.yaml lists it in ignore_tables:\n    public.audit_log: unlogged tables cannot be rendered as a desired schema\n\n  Make your first edit")
 	require.Contains(t, output, "  Schema ready for 1 of 2 tables\n")
 	require.NotContains(t, output, "Your schema is ready")
 
-	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
+	output = initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
 	require.NotContains(t, output, "Not managed")
 }
 
@@ -791,7 +810,7 @@ func TestInitCompletionWhenEveryTableIsSkipped(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "public"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "public", "schema.sql"), []byte("-- empty"), 0o600))
 	t.Chdir(root)
-	output := stripAnsi(initCompletion(&initResult{SchemaDir: ".", Profile: "default", SkippedTables: []initSkippedTable{
+	output := stripAnsi(initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: ".", Profile: "default", SkippedTables: []initSkippedTable{
 		{Namespace: "public", Table: "audit_log", Reason: "unlogged tables cannot be rendered as a desired schema"},
 		{Namespace: "public", Table: "events_raw", Reason: "unlogged tables cannot be rendered as a desired schema"},
 	}}, "development", "default", "schemabot"))
@@ -807,7 +826,7 @@ func TestInitCompletionWhenEveryTableIsSkipped(t *testing.T) {
 		"  SchemaBot leaves them alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n"+
 		"    schemabot plan -s . -e development\n\n", output)
 
-	empty := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default"}, "development", "default", "schemabot"))
+	empty := stripAnsi(initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "default"}, "development", "default", "schemabot"))
 	require.Contains(t, empty, "Your schema is ready", "an empty namespace is ready for its first table")
 }
 
@@ -845,14 +864,14 @@ func TestInitAcceptsVitessOnlyAsASample(t *testing.T) {
 // kind, so the developer knows a database built from the files won't have
 // them. An import with none says nothing about them.
 func TestInitCompletionNamesUnmanagedObjects(t *testing.T) {
-	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, UnmanagedObjects: []initUnmanagedObject{
+	output := stripAnsi(initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "default", Tables: 1, UnmanagedObjects: []initUnmanagedObject{
 		{Namespace: "app", Kind: "view", Name: "open_orders"},
 		{Namespace: "app", Kind: "function", Name: "touch_updated_at"},
 		{Namespace: "billing", Kind: "partition", Name: "invoices_2026"},
 	}}, "development", "default", "schemabot"))
 	require.Contains(t, output, "Not in the schema files: 3 objects SchemaBot doesn't manage. It leaves them as they are, but a database built from these files won't have them:\n    app: 1 view: open_orders\n    app: 1 function: touch_updated_at\n    billing: 1 partition: invoices_2026\n")
 
-	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
+	output = initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
 	require.NotContains(t, output, "Not in the schema files")
 }
 
@@ -860,13 +879,13 @@ func TestInitCompletionNamesUnmanagedObjects(t *testing.T) {
 // completion with the statements that clear it, so the operator learns of an
 // index the table does not deliver even though no file declares it.
 func TestInitCompletionNamesLeftOutIndexes(t *testing.T) {
-	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1, LeftOutIndexes: []initLeftOutIndex{
+	output := stripAnsi(initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "default", Tables: 1, LeftOutIndexes: []initLeftOutIndex{
 		{Namespace: "app", Table: "events", Index: "events_name_idx", Reason: "invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY app.events_name_idx."},
 	}}, "development", "default", "schemabot"))
 	require.Contains(t, output, "Left out: 1 invalid index, not in the schema files:\n    app.events.events_name_idx: invalid, a concurrent build that did not finish. To keep it, declare it in the table's schema file and the apply builds it again. Otherwise drop it with DROP INDEX CONCURRENTLY app.events_name_idx.\n\n  Make your first edit")
 	require.Contains(t, output, "✓ Your schema is ready", "every table is managed, so the schema is ready")
 
-	output = initCompletion(&initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
+	output = initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "default", Tables: 1}, "development", "default", "schemabot")
 	require.NotContains(t, output, "Left out")
 }
 

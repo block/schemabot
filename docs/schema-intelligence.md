@@ -166,6 +166,21 @@ A PostgreSQL pull that every retry would meet the same way answers `400` with
 }
 ```
 
+`schemabot pull` with `--json` or `-o json` writes such a refusal to stdout as
+one JSON error carrying the code, and exits non-zero:
+
+```console
+$ schemabot pull -d shop -e staging --namespace nosuch --json
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "pull schema for database shop environment staging: pull schema failed: schema \"nosuch\" does not exist. Pull one of billing, public, or pull without a namespace to get every schema"
+  }
+}
+$ echo $?
+1
+```
+
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
 failing, the server logs name the cause. A `501` means the database's engine
@@ -972,6 +987,55 @@ GET /api/progress/apply/apply-example-42
 
 The completed task supplies the DDL evidence; the PR URL supplies the review
 context.
+
+A completed step is not always still on the table. When an apply fails or is
+cancelled, SchemaBot removes the constraints its completed steps added that
+would otherwise go on checking the application's writes. Such a step keeps
+`"status": "completed"`, since its statement ran, and adds
+`"constraints_removed": true`; read it as undone, not as part of the schema:
+
+```sh
+schemabot status apply-example-57
+```
+
+Output excerpt:
+
+```text
+~ users: ❌ Failed
+  ALTER TABLE public.users
+      VALIDATE CONSTRAINT users_name_not_null_check;
+
+~ users: ↩ Constraint added, then removed
+  ALTER TABLE public.users
+      ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID;
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+GET /api/progress/apply/apply-example-57
+```
+
+```json
+{
+  "apply_id": "apply-example-57",
+  "state": "failed",
+  "database": "accounts",
+  "tables": [{
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+    "status": "completed",
+    "constraints_removed": true
+  }, {
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users VALIDATE CONSTRAINT users_name_not_null_check",
+    "status": "failed"
+  }]
+}
+```
+
+</details>
 
 `options` lists the options the apply was submitted with, each set to
 `"true"`: `defer_cutover`, `defer_deploy`, `skip_revert`, `allow_unsafe`, and
