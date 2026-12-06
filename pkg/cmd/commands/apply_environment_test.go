@@ -44,61 +44,63 @@ func unknownApplyServer(t *testing.T) *httptest.Server {
 	return server
 }
 
-// An operator whose CLI routed this run to staging asks for an apply that ran
-// in development. Status, logs, and progress each say the apply isn't in
-// staging and how to reach another environment, instead of a bare absence.
-func TestApplyReadsNameTheEnvironmentTheyCheckedWhenTheApplyIsNotThere(t *testing.T) {
-	routeEnvironment(t, "-e", "staging")
+// An operator asks for an apply ID the server has no record of, from every
+// command that takes one, with and without -o json, and whichever way the CLI
+// routes on -e. Every command answers as status does: a CLI that routes on -e
+// says the apply isn't in the environment it checked and asks for another,
+// without suggesting the one just checked, and any other CLI sends the operator
+// to the applies the server lists. The answer carries the not_found code and
+// never the wrapped read failure that repeats the ID.
+func TestUnknownApplyIsReportedAsNotFound(t *testing.T) {
 	server := unknownApplyServer(t)
 	g := &Globals{Endpoint: server.URL}
-
-	runs := map[string]func() error{
+	flags := ControlFlags{ApplyID: controlTestApplyID, Environment: "staging"}
+	commands := map[string]func() error{
 		"status": func() error { return (&StatusCmd{ApplyIDArg: controlTestApplyID, JSON: true}).Run(g) },
 		"logs": func() error {
-			return (&LogsCmd{ApplyIDArg: controlTestApplyID, Limit: 10, JSON: true}).Run(t.Context(), g)
+			return (&LogsCmd{ApplyIDArg: controlTestApplyID, Environment: "staging", Limit: 10, JSON: true}).Run(t.Context(), g)
 		},
-		"progress": func() error {
-			return (&ProgressCmd{ControlFlags: ControlFlags{ApplyID: controlTestApplyID}, Watch: true}).Run(t.Context(), g)
+		"progress":    func() error { return (&ProgressCmd{ControlFlags: flags, Watch: true}).Run(t.Context(), g) },
+		"stop":        func() error { return (&StopCmd{ControlFlags: flags}).Run(g) },
+		"stop json":   func() error { return (&StopCmd{ControlFlags: flags, JSON: true}).Run(g) },
+		"cancel":      func() error { return (&CancelCmd{ControlFlags: flags, AutoApprove: true}).Run(g) },
+		"cancel json": func() error { return (&CancelCmd{ControlFlags: flags, AutoApprove: true, JSON: true}).Run(g) },
+		"start":       func() error { return (&StartCmd{ControlFlags: flags}).Run(t.Context(), g) },
+		"release":     func() error { return (&ReleaseCmd{ControlFlags: flags}).Run(t.Context(), g) },
+		"cutover":     func() error { return (&CutoverCmd{ControlFlags: flags}).Run(t.Context(), g) },
+		"revert":      func() error { return (&RevertCmd{ControlFlags: flags}).Run(g) },
+		"skip-revert": func() error { return (&SkipRevertCmd{ControlFlags: flags}).Run(g) },
+		"rollback": func() error {
+			return (&RollbackCmd{ApplyID: controlTestApplyID, Environment: "staging"}).Run(t.Context(), g)
 		},
 	}
-	for name, run := range runs {
-		t.Run(name, func(t *testing.T) {
-			err := run()
-
-			var notFound *NotFoundError
-			require.ErrorAs(t, err, &notFound)
-			assert.Equal(t, "apply "+controlTestApplyID+" isn't in staging; it may have run in another environment. "+
-				"Rerun with -e <environment>.", err.Error())
-			assert.Equal(t, 1, ExitCodeFor(err))
-		})
+	routes := []struct {
+		name, spelling, environment, want string
+	}{
+		{"routed to staging", "-e", "staging", "apply " + controlTestApplyID + " isn't in staging; it may have run in another environment. Rerun with -e <environment>."},
+		{"routed to development", "--environment", "development", "apply " + controlTestApplyID + " isn't in development; it may have run in another environment. Rerun with -e <environment>."},
+		{"not routed on -e", "", "", `no schema change found for apply "` + controlTestApplyID + `" on this server; check the ID against the applies schemabot status lists`},
 	}
-}
+	for _, route := range routes {
+		for name, run := range commands {
+			t.Run(route.name+"/"+name, func(t *testing.T) {
+				if route.spelling != "" {
+					routeEnvironment(t, route.spelling, route.environment)
+				}
 
-// The rerun hint never suggests the environment already checked, since that
-// would repeat the lookup that just failed.
-func TestApplyNotFoundHintDoesNotRepeatTheCheckedEnvironment(t *testing.T) {
-	routeEnvironment(t, "-e", "development")
+				err := run()
 
-	err := applyNotFound(controlTestApplyID)
-
-	var notFound *NotFoundError
-	require.ErrorAs(t, err, &notFound)
-	assert.Equal(t, "apply "+controlTestApplyID+" isn't in development; it may have run in another environment. Rerun with -e <environment>.", err.Error())
-	assert.NotContains(t, err.Error(), "-e development")
-}
-
-// A CLI with no environment routing has one server per run, so -e would not
-// change where the apply is looked up. The absence says so, and sends the
-// operator to the applies the server lists, rather than naming an environment
-// nothing checked.
-func TestApplyReadsDoNotNameAnEnvironmentTheCLIDidNotRouteOn(t *testing.T) {
-	server := unknownApplyServer(t)
-
-	err := (&LogsCmd{ApplyIDArg: controlTestApplyID, Environment: "staging", Limit: 10}).Run(t.Context(), &Globals{Endpoint: server.URL})
-
-	var notFound *NotFoundError
-	require.ErrorAs(t, err, &notFound)
-	assert.Equal(t, `no schema change found for apply "`+controlTestApplyID+`" on this server; check the ID against the applies schemabot status lists`, err.Error())
+				var notFound *NotFoundError
+				require.ErrorAs(t, err, &notFound)
+				assert.Equal(t, route.want, err.Error())
+				assert.Equal(t, apitypes.ErrCodeNotFound, notFound.ErrorCode())
+				assert.Equal(t, 1, ExitCodeFor(err))
+				if route.environment != "" {
+					assert.NotContains(t, err.Error(), "-e "+route.environment)
+				}
+			})
+		}
+	}
 }
 
 // An operator runs progress for a development apply without -e. The watcher
@@ -206,6 +208,7 @@ func TestHintsNameTheEnvironmentOnce(t *testing.T) {
 			require.True(t, ok)
 
 			hints := map[string]string{
+				"unknown apply":      applyNotFound("apply-7c2e").Error(),
 				"progress command":   templates.ProgressCommand("apply-7c2e", "development"),
 				"control command":    templates.ControlCommand("start", "apply-7c2e", "development"),
 				"resume hint":        resumeWatchHint("apply-7c2e", "development"),
@@ -355,38 +358,6 @@ func TestProgressRetriesATransientFirstReadWhenWatching(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, int32(1), requests.Load())
 	})
-}
-
-// An operator runs each control command with -e for an apply ID the server has
-// no record of, with and without -o json. Every command answers as status
-// does, with the clean not-found line and the not_found code, instead of the
-// wrapped read failure that repeats the ID.
-func TestControlCommandsSayAnUnknownApplyIsNotFound(t *testing.T) {
-	server := unknownApplyServer(t)
-	flags := ControlFlags{ApplyID: controlTestApplyID, Environment: "staging"}
-	commands := map[string]func(*Globals) error{
-		"stop":        (&StopCmd{ControlFlags: flags}).Run,
-		"stop json":   (&StopCmd{ControlFlags: flags, JSON: true}).Run,
-		"cancel":      (&CancelCmd{ControlFlags: flags, AutoApprove: true}).Run,
-		"cancel json": (&CancelCmd{ControlFlags: flags, AutoApprove: true, JSON: true}).Run,
-		"start":       withCommandContext(t, (&StartCmd{ControlFlags: flags}).Run),
-		"release":     withCommandContext(t, (&ReleaseCmd{ControlFlags: flags}).Run),
-		"cutover":     withCommandContext(t, (&CutoverCmd{ControlFlags: flags}).Run),
-		"revert":      (&RevertCmd{ControlFlags: flags}).Run,
-		"skip-revert": (&SkipRevertCmd{ControlFlags: flags}).Run,
-		"rollback":    withCommandContext(t, (&RollbackCmd{ApplyID: controlTestApplyID, Environment: "staging"}).Run),
-	}
-	want := `no schema change found for apply "` + controlTestApplyID + `" on this server; check the ID against the applies schemabot status lists`
-	for name, run := range commands {
-		t.Run(name, func(t *testing.T) {
-			_, err := runControlCmd(server.URL, run)
-
-			var notFound *NotFoundError
-			require.ErrorAs(t, err, &notFound)
-			assert.Equal(t, want, err.Error())
-			assert.Equal(t, apitypes.ErrCodeNotFound, notFound.ErrorCode())
-		})
-	}
 }
 
 // An operator rolls back an apply that exists, and the server answers the plan

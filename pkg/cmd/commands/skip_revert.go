@@ -26,23 +26,18 @@ func (cmd *SkipRevertCmd) Run(g *Globals) error {
 	}
 
 	// Check current state
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
-	if serverHasNoSuchApply(err) {
-		return applyNotFound(cmd.ApplyID)
+	result, readErr, err := readApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
+	if err != nil {
+		return err
 	}
-	if err == nil {
+	if readErr == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if !state.IsState(result.State, state.Apply.RevertWindow) {
 			return fmt.Errorf("cannot skip revert: apply is in state %q (expected revert_window)", result.State)
 		}
 	} else {
 		slog.Warn("could not verify apply state before skip-revert, proceeding anyway",
-			"apply_id", cmd.ApplyID, "environment", cmd.Environment, "error", err)
+			"apply_id", cmd.ApplyID, "environment", cmd.Environment, "error", readErr)
 	}
 
 	var resp *apitypes.ControlResponse

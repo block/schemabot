@@ -61,11 +61,8 @@ func (cmd *ProgressCmd) Run(ctx context.Context, g *Globals) error {
 		result, loadErr = client.GetProgressCtx(ctx, ep, cmd.ApplyID)
 		return loadErr
 	})
-	if serverHasNoSuchApply(err) {
-		return applyNotFound(cmd.ApplyID)
-	}
 	if err != nil {
-		return err
+		return applyNotFoundOr(cmd.ApplyID, err)
 	}
 
 	// The JSON snapshot carries the environment itself, so it adds no line.

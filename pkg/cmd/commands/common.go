@@ -624,6 +624,53 @@ func controlEnvironmentRequired(endpoint, applyID string) error {
 		cliname.Command("status", safeID), safeID)}
 }
 
+// applyNotFoundOr is the not-found answer when err says the server has no
+// record of the apply, and err itself otherwise, including nil.
+func applyNotFoundOr(applyID string, err error) error {
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(applyID)
+	}
+	return err
+}
+
+// progressReadFailure is the error for a failed read of an apply's progress:
+// the not-found answer for an unknown apply, and the read's own failure,
+// naming the apply, for anything else.
+func progressReadFailure(applyID string, err error) error {
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(applyID)
+	}
+	return fmt.Errorf("get progress for apply %s: %w", applyID, err)
+}
+
+// readApplyProgress reads an apply's progress for a command that goes on
+// without it. err is the not-found answer when the server has no such apply,
+// which no command goes on from; readErr is any other failed read, which the
+// command may tolerate.
+func readApplyProgress(endpoint, applyID string, showLoader bool) (result *apitypes.ProgressResponse, readErr, err error) {
+	loadErr := withLoading("Loading schema change progress...", showLoader, func() error {
+		var getErr error
+		result, getErr = client.GetProgress(endpoint, applyID)
+		return getErr
+	})
+	if serverHasNoSuchApply(loadErr) {
+		return nil, nil, applyNotFound(applyID)
+	}
+	return result, loadErr, nil
+}
+
+// loadApplyProgress reads an apply's progress for a command that needs it.
+func loadApplyProgress(endpoint, applyID string, showLoader bool) (*apitypes.ProgressResponse, error) {
+	result, readErr, err := readApplyProgress(endpoint, applyID, showLoader)
+	if err != nil {
+		return nil, err
+	}
+	if readErr != nil {
+		return nil, progressReadFailure(applyID, readErr)
+	}
+	return result, nil
+}
+
 // noteApplyEnvironmentMismatch writes one line to stderr when an operator named
 // an environment and the apply they asked for, which the server finds by its ID
 // alone, ran in another one. The apply is still shown, so the line is what tells

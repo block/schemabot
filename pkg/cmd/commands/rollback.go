@@ -210,12 +210,12 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 // server has no record of is reported as unknown; any other failure is the plan
 // call's own error, returned as it came.
 func rollbackPlanFailure(endpoint, applyID string, planErr error) error {
-	_, err := client.GetProgress(endpoint, applyID)
-	if serverHasNoSuchApply(err) {
-		return applyNotFound(applyID)
-	}
+	_, readErr, err := readApplyProgress(endpoint, applyID, false)
 	if err != nil {
-		slog.Debug("could not read the apply to tell why the rollback plan failed", "apply_id", applyID, "plan_error", planErr, "error", err)
+		return err
+	}
+	if readErr != nil {
+		slog.Debug("could not read the apply to tell why the rollback plan failed", "apply_id", applyID, "plan_error", planErr, "error", readErr)
 	}
 	return planErr
 }

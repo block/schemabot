@@ -30,16 +30,11 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	// Check current state first
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
-	if serverHasNoSuchApply(err) {
-		return applyNotFound(cmd.ApplyID)
+	result, readErr, err := readApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
+	if err != nil {
+		return err
 	}
-	if err == nil {
+	if readErr == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if state.IsState(result.State, state.Apply.Completed) {
 			if cmd.JSON {

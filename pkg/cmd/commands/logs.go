@@ -74,8 +74,8 @@ func (cmd *LogsCmd) Run(ctx context.Context, g *Globals) error {
 		noteLogsEnvironmentMismatch(ep, cmd.ApplyID, cmd.Environment)
 	}
 	err = cmd.readLogs(ctx, ep, scope)
-	if cmd.ApplyID != "" && serverHasNoSuchApply(err) {
-		return applyNotFound(cmd.ApplyID)
+	if cmd.ApplyID != "" {
+		return applyNotFoundOr(cmd.ApplyID, err)
 	}
 	return err
 }

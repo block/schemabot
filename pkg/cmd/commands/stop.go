@@ -28,17 +28,9 @@ func (cmd *StopCmd) Run(g *Globals) error {
 	}
 
 	// Check current state first
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
-	if serverHasNoSuchApply(err) {
-		return applyNotFound(cmd.ApplyID)
-	}
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
 	if err != nil {
-		return fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
+		return err
 	}
 	populateControlDisplayFields(&cmd.Database, result)
 

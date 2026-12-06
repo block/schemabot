@@ -268,10 +268,7 @@ func showApplyByID(endpoint, applyID, environment string, outputJSON, showLoader
 		return loadErr
 	})
 	if err != nil {
-		if serverHasNoSuchApply(err) {
-			return applyNotFound(applyID)
-		}
-		return err
+		return applyNotFoundOr(applyID, err)
 	}
 
 	if outputJSON {
