@@ -66,9 +66,8 @@ func ReadLeftConstraints(left []apitypes.LeftConstraint, view LeftConstraintView
 }
 
 // leftConstraintOutcome is how the schema change that left c ended, in the
-// words the headline uses. A failed apply's release is the only other kind
-// SchemaBot records, so anything else reads as the cancel it was before
-// releases recorded their outcome.
+// words the headline uses. A response from a server that sends no outcome
+// reads as a cancel.
 func leftConstraintOutcome(c apitypes.LeftConstraint) string {
 	if c.Outcome == "failed" {
 		return "failed"
