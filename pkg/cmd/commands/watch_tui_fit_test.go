@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,11 +45,11 @@ func frameRows(frame string) int {
 // between saying how many lines did not fit and how to print them all.
 func TestWatchViewFitsTheWindow(t *testing.T) {
 	m := tallRollout(12)
-	full := m.View()
+	full := m.View().Content
 	require.Greater(t, frameRows(full), 20, "the fixture must be taller than the window")
 
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
-	fitted := updated.(WatchModel).View()
+	fitted := updated.(WatchModel).View().Content
 	plain := stripANSI(fitted)
 
 	assert.Equal(t, 20, frameRows(fitted))
@@ -68,27 +68,27 @@ func TestWatchViewFitsTheWindow(t *testing.T) {
 // shown whole.
 func TestWatchViewUntrimmedWhenItFits(t *testing.T) {
 	m := tallRollout(12)
-	full := m.View()
+	full := m.View().Content
 
 	m.windowHeight = frameRows(full)
-	assert.Equal(t, full, m.View())
+	assert.Equal(t, full, m.View().Content)
 
 	m.windowHeight = 0
-	assert.Equal(t, full, m.View())
+	assert.Equal(t, full, m.View().Content)
 }
 
 // A window too short to hold the footer and a line of body shows the frame
 // as it is rather than dropping the keys the operator needs.
 func TestWatchViewUntrimmedWhenTheFooterFillsTheWindow(t *testing.T) {
 	m := tallRollout(12)
-	full := m.View()
+	full := m.View().Content
 	_, footer := m.multiDeploymentProgressSections()
 
 	m.windowHeight = frameRows(footer) + m.hiddenLinesNoteRows()
-	assert.Equal(t, full, m.View())
+	assert.Equal(t, full, m.View().Content)
 
 	m.windowHeight++
-	assert.Equal(t, m.windowHeight, frameRows(m.View()), "one more row leaves room for a line of body")
+	assert.Equal(t, m.windowHeight, frameRows(m.View().Content), "one more row leaves room for a line of body")
 }
 
 // A rollout that finished while trimmed leaves its last frame on screen after
@@ -97,10 +97,10 @@ func TestWatchViewUntrimmedWhenTheFooterFillsTheWindow(t *testing.T) {
 func TestWatchViewEndedOffersOnlyTheStatusCommand(t *testing.T) {
 	m := tallRollout(12)
 	m.state = state.Apply.Completed
-	full := m.View()
+	full := m.View().Content
 	m.windowHeight = 20
 
-	fitted := m.View()
+	fitted := m.View().Content
 	plain := stripANSI(fitted)
 
 	assert.Equal(t, 20, frameRows(fitted))
@@ -151,17 +151,17 @@ func TestFitToWindowWithoutAFooter(t *testing.T) {
 func TestRolloutViewAcknowledgesAPendingStop(t *testing.T) {
 	m := tallRollout(4)
 	m.stopTriggered = true
-	lines := strings.Split(m.View(), "\n")
+	lines := strings.Split(m.View().Content, "\n")
 	require.GreaterOrEqual(t, len(lines), 2)
 	assert.True(t, strings.HasSuffix(stripANSI(lines[0]), "Stopping on all 4 deployments..."), "status line acknowledges the stop and keeps the targets' counts: %q", lines[0])
-	assert.Contains(t, m.View(), "running table copy", "the targets keep their reported state until the stop lands")
+	assert.Contains(t, m.View().Content, "running table copy", "the targets keep their reported state until the stop lands")
 
 	m.state = state.Apply.Stopped
 	for i := range m.operations {
 		m.operations[i].State = state.ApplyOperation.Stopped
 		m.tables[i].Status = state.Task.Stopped
 	}
-	assert.NotContains(t, m.View(), "Stopping")
+	assert.NotContains(t, m.View().Content, "Stopping")
 }
 
 // A stop freeze's note is wrapped to the terminal's width, so its last
@@ -186,7 +186,7 @@ func TestStoppedByFreezeNoteWrapsToTheWindow(t *testing.T) {
 			m.stoppedByFreeze = freeze
 			m.windowWidth, m.windowHeight = 70, 80
 
-			view := stripANSI(m.View())
+			view := stripANSI(m.View().Content)
 
 			assert.Contains(t, strings.ReplaceAll(view, "\n", " "), "--override")
 			for line := range strings.SplitSeq(view, "\n") {

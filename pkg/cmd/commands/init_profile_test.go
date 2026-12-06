@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 )
 
 // init names its profile in schemabot.yaml without disturbing the rest of a
@@ -47,10 +49,10 @@ func TestRecordInitProfileRefusesANonMappingConfig(t *testing.T) {
 }
 
 func TestInitCompletionSaysWhichProfileItReplaced(t *testing.T) {
-	output := stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "petstore", PreviousProfile: "staging", Tables: 1}, "development", "petstore", "schemabot"))
+	output := stripAnsi(initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "petstore", PreviousProfile: "staging", Tables: 1}, "development", "petstore", "schemabot"))
 	assert.Contains(t, output, "schemabot.yaml named profile staging. It now names petstore, the profile setup saved. Pass --profile staging to reach the old one.")
 	assert.Contains(t, output, "schemabot plan -s schema -e development\n")
-	assert.NotContains(t, stripAnsi(initCompletion(&initResult{SchemaDir: "schema", Profile: "petstore", Tables: 1}, "development", "petstore", "schemabot")), "named profile")
+	assert.NotContains(t, stripAnsi(initCompletion(termui.New(io.Discard, false), &initResult{SchemaDir: "schema", Profile: "petstore", Tables: 1}, "development", "petstore", "schemabot")), "named profile")
 }
 
 // Only a sample project's schemabot.yaml names a profile: a sample belongs to

@@ -3,11 +3,13 @@ package termui
 import (
 	"io"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var ansi = regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -68,7 +70,48 @@ func TestSpinnerCycles(t *testing.T) {
 // asks the terminal for its background even when the output is plain.
 func TestPlainStylesHaveNoColor(t *testing.T) {
 	s := New(io.Discard, false)
-	for _, style := range []lipgloss.Style{s.Accent, s.Success, s.Warning, s.Danger, s.Muted} {
+	for _, style := range []lipgloss.Style{s.Accent, s.Success, s.Warning, s.Danger, s.Muted, s.Violet, s.Pink, s.Sky, s.Slate} {
 		assert.Equal(t, lipgloss.NoColor{}, style.GetForeground())
 	}
+}
+
+// Text written through a colorless stream's writer is plain byte for byte:
+// bold and resets are stripped along with color.
+func TestWriterWithoutColorStripsEveryEscape(t *testing.T) {
+	s := New(io.Discard, false)
+	var b strings.Builder
+	_, err := io.WriteString(s.Writer(&b), s.Success.Bold(true).Render("✓ connected")+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("#FF0000")).Render("red"))
+	require.NoError(t, err)
+	assert.Equal(t, "✓ connected red", b.String())
+}
+
+// The animated heading reads the same as Brand, and its colors move with
+// the frame and come round again after a full cycle. Without color it is
+// the plain heading.
+func TestAnimatedBrand(t *testing.T) {
+	plain := New(io.Discard, false)
+	assert.Equal(t, plain.Brand("connect"), plain.AnimatedBrand("connect", 7))
+
+	s := New(io.Discard, true)
+	assert.Equal(t, "SchemaBot  /  connect", ansi.ReplaceAllString(s.AnimatedBrand("connect", 0), ""))
+	assert.NotEqual(t, s.AnimatedBrand("connect", 0), s.AnimatedBrand("connect", brandCycleTicks/4), "the colors move")
+	assert.Equal(t, s.AnimatedBrand("connect", 3), s.AnimatedBrand("connect", 3+brandCycleTicks), "the cycle comes round")
+}
+
+// The running marker turns its color through the palette and keeps its
+// glyph; without color it is the fixed marker.
+func TestRunningMarker(t *testing.T) {
+	assert.Equal(t, GlyphRunning, New(io.Discard, false).Running(7))
+	s := New(io.Discard, true)
+	assert.Equal(t, Spinner(0), ansi.ReplaceAllString(s.Running(0), ""))
+	later := 2 * spinnerHueTicks
+	colorOf := func(frame int) string { return strings.Replace(s.Running(frame), Spinner(frame), "", 1) }
+	assert.NotEqual(t, colorOf(0), colorOf(later), "the color moves on")
+}
+
+// The bar fills its share of the cells, with or without color.
+func TestBar(t *testing.T) {
+	assert.Equal(t, "━━━━━━─────", New(io.Discard, false).Bar(0.55, 11))
+	assert.Equal(t, "━━━━━━─────", ansi.ReplaceAllString(New(io.Discard, true).Bar(0.55, 11), ""))
+	assert.Equal(t, "───", New(io.Discard, false).Bar(-1, 3))
 }
