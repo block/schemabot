@@ -764,7 +764,7 @@ func rolloutApply(target string) string {
 			}
 			response = plan
 		case "GET /api/locks/shop/mysql", "POST /api/locks/acquire":
-			response = map[string]any{"lock": nil}
+			response = fixtureLockAnswer(r)
 		case "POST /api/apply":
 			var request apitypes.ApplyRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -933,6 +933,19 @@ func splitAtConfirmation(output string) (string, string) {
 		panic("apply prompt missing: " + output)
 	}
 	return before + prompt, strings.TrimPrefix(after, "\n")
+}
+
+// fixtureLockAnswer answers the lock lookup with no lock held, and an
+// acquire with the lock it created for the requesting owner.
+func fixtureLockAnswer(r *http.Request) map[string]any {
+	if r.Method != http.MethodPost {
+		return map[string]any{"lock": nil}
+	}
+	var request map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		panic(err)
+	}
+	return map[string]any{"lock": map[string]any{"database": request["database"], "database_type": request["database_type"], "owner": request["owner"]}, "created": true}
 }
 
 func main() {
@@ -1118,6 +1131,8 @@ func rollbackDemo() Demo {
 				if request["database"] != "shop" || request["database_type"] != "mysql" || request["owner"] == "" {
 					panic("wrong rollback lock")
 				}
+				response = map[string]any{"lock": map[string]any{"database": "shop", "database_type": "mysql", "owner": request["owner"]}, "created": true}
+				break
 			}
 			response = map[string]any{"lock": nil}
 		case "POST /api/apply":

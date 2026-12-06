@@ -29,6 +29,30 @@ const ApplyLeaseStaleAfter = time.Minute
 // locks.
 const MaxApplyLogPurgeBatch = 10000
 
+// ApplyLogPurgeCursor marks how far a run of
+// ApplyLogStore.DeleteForSettledAppliesOlderThan calls has walked through the
+// settled applies, in the order the purge takes them. It names the last apply
+// whose eligible log entries the walk has finished with, so the next call
+// starts after it instead of probing every apply it has already emptied.
+//
+// The zero value starts the walk at the apply that settled longest ago. A
+// caller passes back the cursor the previous call returned and otherwise treats
+// it as opaque. Applies whose entries only became eligible behind the cursor,
+// such as one a driver still leased when the walk passed it, are found by the
+// next walk that starts from the zero value, so a caller goes back to the zero
+// value once a walk reaches the end.
+type ApplyLogPurgeCursor struct {
+	CompletedAt time.Time
+	State       string
+	ApplyID     int64
+}
+
+// IsStart reports whether the cursor starts the walk at the apply that settled
+// longest ago.
+func (c ApplyLogPurgeCursor) IsStart() bool {
+	return c.ApplyID == 0
+}
+
 // ApplyDriveStallAfter bounds how long a drive may go without mirroring any
 // task progress to storage before its driver presumes the drive goroutine is
 // wedged and cancels the run. A healthy drive's poll loop writes every task row
@@ -915,9 +939,10 @@ type WebhookEventStore interface {
 
 	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
 	// state (WebhookEventStatesTerminal) and were received more than age ago,
-	// oldest first, and returns how many it deleted. It never deletes a pending,
-	// processing, or retryable row, however old. The cutoff is measured on the
-	// database clock, so clock skew between server pods cannot move it. A caller
+	// oldest first after the cursor after, and returns how many it deleted. It
+	// never deletes a pending, processing, or retryable row, however old. The
+	// cutoff is measured on the database clock, so clock skew between server
+	// pods cannot move it. A caller
 	// that wants to drain a backlog calls it repeatedly until it returns fewer
 	// rows than limit. A short count can also mean another caller deleted part
 	// of the same page or a redelivery reopened a row in it, so a sweep runs
@@ -942,7 +967,17 @@ type WebhookEventStore interface {
 	// that cover nothing (failed outside its cool-off, failed synthesized,
 	// superseded, other event types or actions, rows with no pull request) are
 	// deleted on age alone.
-	DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error)
+	//
+	// The call reads only rows after the cursor after, and returns the cursor to
+	// pass to the next call: the last row it selected to delete, or the zero
+	// value when it selected fewer than limit rows, because the walk has
+	// reached the end and WebhookEventPurgeCursor says why the next walk starts
+	// from the oldest row. Rows received in the same instant are taken in id
+	// order, so a run of calls takes each of them once. A call that selected a
+	// full page but deleted fewer rows, because a redelivery or a concurrent
+	// purge took some of them in the meantime, still returns its last row, so
+	// a caller passes back whatever cursor the call returned.
+	DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int, after WebhookEventPurgeCursor) (int64, WebhookEventPurgeCursor, error)
 
 	// CountTerminalOlderThan returns how many rows DeleteTerminalOlderThan
 	// would be free to delete for the same age: terminal rows received more than
@@ -2627,7 +2662,16 @@ type ApplyLogStore interface {
 	// the same age cuts at the same instant on every pod. A non-positive age or
 	// limit, or a limit above MaxApplyLogPurgeBatch, is an error and deletes
 	// nothing.
-	DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error)
+	//
+	// The call reads only applies after the cursor after, and returns the cursor
+	// to pass to the next call: the last apply it finished with, or after itself
+	// when it finished with none. Applies that settled in the same second are
+	// taken in a fixed order, so a run of calls takes each of them once. A call
+	// that deletes fewer than limit entries either found nothing more to take
+	// after the cursor or lost some entries to a driver that claimed their apply
+	// in the meantime. Either way a caller can start again from the zero value,
+	// and ApplyLogPurgeCursor says why it should.
+	DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int, after ApplyLogPurgeCursor) (int64, ApplyLogPurgeCursor, error)
 
 	// CountForSettledAppliesOlderThan returns how many log entries
 	// DeleteForSettledAppliesOlderThan would be free to delete for the same age,
@@ -2650,6 +2694,11 @@ type ControlRequestStore interface {
 	// returned with alreadyPending=true. Re-arming a settled request keeps the
 	// operator command it carries (ApplyControlRequest.ControlCommandID), so a
 	// later re-send of that command still finds the request settled by it.
+	// Re-arming a stop request keeps the later of the two stops' sent times
+	// (WithStopSentAt). A start it would record is refused with
+	// ErrStartSentBeforeLatestStop when ctx carries the start's sent time
+	// (WithStartSentAt) and the apply's stop request refuses it
+	// (ApplyControlRequest.RefusesStartSentAt).
 	RequestPending(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingCommand records req as RequestPending does, for the
@@ -2679,7 +2728,13 @@ type ControlRequestStore interface {
 	// pending when operationLease is set and an operation was already claimed,
 	// so the drive that claimed it stands down. operationLease reports whether
 	// the apply's operations are driven under their own leases (see
-	// tern.ApplyDrivesUnderOperationLease).
+	// tern.ApplyDrivesUnderOperationLease). With no start queued, the outcome
+	// is QueuedStartNone and, under the same lock, the stop's sent time is
+	// recorded on the apply's stop request, so a start sent before it is
+	// refused: a stop request that failed, or none at all, is recorded
+	// completed, and one already in effect takes only the later sent time. A
+	// stop that carries no sent time, or a freeze's stop, records nothing then.
+	// Re-arming the stop request keeps the later of the two sent times.
 	StopQueuedStart(ctx context.Context, stop *ApplyControlRequest, operationLease bool) (*ApplyControlRequest, QueuedStartStop, error)
 
 	// UpdateMetadata rewrites the metadata of the apply's request for operation

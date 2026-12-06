@@ -2632,7 +2632,7 @@ func TestCancelOfAValidationNamesItsBound(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, engine.IsUnsupportedOperation(err))
 	assert.True(t, engine.DeclinesRunningStepOnly(err), "the decline speaks for the running validation, so a queued step can still be cancelled")
-	assert.Equal(t, "A running constraint validation cannot be cancelled: it ends on its own within 1d, and leaves the constraint NOT VALID if the scan does not finish", err.Error())
+	assert.Equal(t, "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint NOT VALID if the scan runs out of time", err.Error())
 	assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a refused cancel leaves the validation running")
 
 	ctx, cancel := context.WithTimeout(t.Context(), backgroundApplyDeadline)
@@ -4953,6 +4953,15 @@ func TestFindViolatingRowsNamesEachFaultAndItsRows(t *testing.T) {
 			detail: `existing rows in "app"."lines" break MATCH FULL foreign key "lines_order_fkey"; ` +
 				"list them with `SELECT c.shop_id, c.order_id FROM ONLY app.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; " +
 				"add the missing rows to app.orders, or set every key column or none, then apply again",
+		},
+		{
+			name: "MATCH FULL rows whose recorded definition names the parent unqualified outside public",
+			err:  &pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "lines_order_fkey", Detail: "MATCH FULL does not allow mixing of null and nonnull key values."},
+			step: failedStep{schema: "shop", table: "lines", sql: "ALTER TABLE shop.lines VALIDATE CONSTRAINT lines_order_fkey",
+				validates: &schemadiff.ConstraintValidation{Constraint: "lines_order_fkey", Def: "FOREIGN KEY (shop_id, order_id) REFERENCES orders(shop_id, id) MATCH FULL NOT VALID", ParentSchema: "shop"}},
+			detail: `existing rows in "lines" break MATCH FULL foreign key "lines_order_fkey"; ` +
+				"list them with `SELECT c.shop_id, c.order_id FROM ONLY shop.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM shop.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; " +
+				"add the missing rows to shop.orders, or set every key column or none, then apply again",
 		},
 		{
 			name: "NULLs under the check a SET NOT NULL validates first",

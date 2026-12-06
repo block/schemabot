@@ -56,6 +56,9 @@ type TableProgressData struct {
 	Throttled      bool
 	ThrottleReason string
 	IsInstant      bool
+	// ConstraintsRemoved marks a completed step whose constraints SchemaBot
+	// removed after the apply failed or was cancelled.
+	ConstraintsRemoved bool
 	// ChangeType is the statement's operation: create, alter, or drop. A
 	// change that reports no progress reads by what it does.
 	ChangeType string
@@ -782,7 +785,7 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		return
 	}
 
-	var completed, running, catchingUp, checksumming, queued, waiting, failed, retrying, stopped, recovering, cutting, cancelled, other int
+	var completed, removed, running, catchingUp, checksumming, queued, waiting, failed, retrying, stopped, recovering, cutting, cancelled, other int
 	var runningTables []TableProgressData
 	var runningEstimateExceeded bool
 
@@ -796,6 +799,10 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		}
 		switch state.NormalizeTaskStatus(t.Status) {
 		case state.Task.Completed:
+			if t.ConstraintsRemoved {
+				removed++
+				continue
+			}
 			completed++
 		case state.Task.Running:
 			running++
@@ -839,6 +846,9 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 	// For single-table: "running (45%)" or "waiting for cutover" (no fractions)
 	if completed > 0 && multi {
 		parts = append(parts, fmt.Sprintf("%d/%d complete", completed, total))
+	}
+	if removed > 0 {
+		parts = append(parts, presentation.ConstraintsRemovedCount(removed))
 	}
 	if running > 0 {
 		label := "running"
@@ -1175,6 +1185,13 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		writePlannedRows(sb, table.EstimatedRows, table.EstimatedBytes, "")
 
 	case state.Task.Completed:
+		if table.ConstraintsRemoved {
+			// The statement ran, but what it added is gone, so the row drops
+			// the full bar that would read as a change still on the table.
+			fmt.Fprintf(sb, "**%s**: ↩ %s\n", inlineCode(table.TableName), presentation.ConstraintsRemovedLabel)
+			writeDDLLine(sb, dialect, table.DDL, budget)
+			break
+		}
 		bar := ui.ProgressBarComplete()
 		fmt.Fprintf(sb, "**%s**: %s \u2705 Complete\n", inlineCode(table.TableName), bar)
 		writeDDLLine(sb, dialect, table.DDL, budget)
@@ -1225,14 +1242,14 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 	case state.Task.FailedRetryable:
 		bar := ui.ProgressBarStopped(ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied))
 		if state.IsState(applyState, state.Apply.FailedRetryable) {
-			fmt.Fprintf(sb, "**%s**: %s \U0001f504 Interrupted — retrying automatically (attempt %d/%d)\n",
-				inlineCode(table.TableName), bar, applyAttempt+1, storage.MaxRecoveryAttempts)
+			fmt.Fprintf(sb, "**%s**: %s %s (attempt %d/%d)\n",
+				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel, applyAttempt+1, storage.MaxRecoveryAttempts)
 		} else {
 			// The apply is paused by a data plane that retries on its own; its
 			// attempt count does not cross the wire, so announce the retry
 			// without inventing a number.
-			fmt.Fprintf(sb, "**%s**: %s \U0001f504 Interrupted — retrying automatically\n",
-				inlineCode(table.TableName), bar)
+			fmt.Fprintf(sb, "**%s**: %s %s\n",
+				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel)
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
 		if table.ErrorMessage != "" {
@@ -1391,15 +1408,17 @@ func tableFacts(table TableProgressData, work apitypes.BuildWork) presentation.T
 
 // writeTableDetails writes a table's detail lines as list items. A note is
 // set apart in italics after the info glyph, with its docs link inside the
-// span. Engine prose in a note is escaped like any other, so a delimiter in it
-// cannot end the italic span and a mention in it notifies nobody.
+// span. A note renders like an engine reason: the engine's code spans stay
+// code, and the prose around them is escaped, so a delimiter in it cannot end
+// the italic span and a mention in it notifies nobody. The note is folded onto
+// one line first, so no span can reach a second line and open a block.
 func writeTableDetails(sb *strings.Builder, details []presentation.TableDetail) {
 	for _, d := range details {
 		if !d.Note {
 			fmt.Fprintf(sb, "- %s\n", d.Text)
 			continue
 		}
-		text := escapeProse(d.Text)
+		text := engineReasonMarkdown(strings.Join(strings.Fields(d.Text), " "))
 		if d.DocsURL != "" {
 			text += fmt.Sprintf(" ([docs](%s))", d.DocsURL)
 		}
@@ -1644,7 +1663,9 @@ func countTableOutcomes(tables []TableProgressData) (completed, failed int) {
 	for _, t := range tables {
 		switch state.NormalizeTaskStatus(t.Status) {
 		case state.Task.Completed:
-			completed++
+			if !t.ConstraintsRemoved {
+				completed++
+			}
 		case state.Task.Failed:
 			failed++
 		}
@@ -2052,6 +2073,9 @@ func summaryTableHeading(t TableProgressData, labelCompleted, applyFailed bool) 
 
 	switch normalized {
 	case state.Task.Completed:
+		if t.ConstraintsRemoved {
+			return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), presentation.ConstraintsRemovedLabel)
+		}
 		if labelCompleted {
 			return fmt.Sprintf("**%s** — Completed\n", inlineCode(t.TableName))
 		}
@@ -2161,6 +2185,7 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 			ChecksumRowsTotal:   t.ChecksumRowsTotal,
 			Throttled:           t.Throttled,
 			ThrottleReason:      t.ThrottleReason,
+			ConstraintsRemoved:  t.ConstraintsRemoved,
 			Shards:              shardProgressFromResponse(t.Shards),
 			PlannedShards:       int(t.PlannedShards),
 			Started:             t.StartedAt != "",
