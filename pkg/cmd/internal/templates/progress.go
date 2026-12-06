@@ -988,10 +988,10 @@ func WriteStopSuccess(data StopData) {
 		fmt.Println("The start requested earlier had not taken effect yet, so this stop withdrew it.")
 	} else {
 		if data.StoppedCount > 0 {
-			fmt.Printf("Stopped:     %d table(s)\n", data.StoppedCount)
+			fmt.Printf("Stopped:     %d %s\n", data.StoppedCount, ui.Pluralize("table", data.StoppedCount))
 		}
 		if data.SkippedCount > 0 {
-			fmt.Printf("Skipped:     %d table(s) (already complete)\n", data.SkippedCount)
+			fmt.Printf("Skipped:     %d %s (already complete)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 		}
 	}
 	fmt.Println()
@@ -1018,10 +1018,10 @@ func WriteCancelSuccess(data CancelData) {
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
-		fmt.Printf("Cancelled:   %d table(s)\n", data.CancelledCount)
+		fmt.Printf("Cancelled:   %d %s\n", data.CancelledCount, ui.Pluralize("table", data.CancelledCount))
 	}
 	if data.SkippedCount > 0 {
-		fmt.Printf("Skipped:     %d table(s) (already terminal)\n", data.SkippedCount)
+		fmt.Printf("Skipped:     %d %s (already terminal)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 	}
 	fmt.Println()
 	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
@@ -1056,7 +1056,7 @@ func WriteCancelPending(data CancelPendingData) {
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
-		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
+		fmt.Printf("Cancelling:  %d %s\n", data.CancelledCount, ui.Pluralize("table", data.CancelledCount))
 	}
 	fmt.Println()
 	switch {
@@ -1183,10 +1183,10 @@ func WriteStartSuccess(data StartData) {
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.StartedCount > 0 {
-		fmt.Printf("Resumed:     %d table(s)\n", data.StartedCount)
+		fmt.Printf("Resumed:     %d %s\n", data.StartedCount, ui.Pluralize("table", data.StartedCount))
 	}
 	if data.SkippedCount > 0 {
-		fmt.Printf("Skipped:     %d table(s) (already complete)\n", data.SkippedCount)
+		fmt.Printf("Skipped:     %d %s (already complete)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 	}
 	fmt.Println()
 	fmt.Printf("%sResuming from checkpoint...%s\n", ANSIDim, ANSIReset)

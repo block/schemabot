@@ -1254,7 +1254,7 @@ confirmation only when the key is set and no table is pending:
 
 ```json
 "metadata": {
-  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
+  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"
 }
 ```
 
@@ -1294,7 +1294,7 @@ ever sent, and when the requests cannot be read.
     "operation": "cancel",
     "status": "failed",
     "revision": 0,
-    "error_message": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
+    "error_message": "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own",
     "requested_by": "cli:alice",
     "settled_at": "2026-03-04T17:22:41Z"
   }
