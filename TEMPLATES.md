@@ -1322,8 +1322,8 @@ ALTER TABLE public.posts
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target, then plan again.
-- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target, then plan again.
+- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again.
+- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.ledgers_id_seq AS bigint. Then plan again.
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
