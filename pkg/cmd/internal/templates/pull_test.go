@@ -282,6 +282,7 @@ func TestWritePullSchema_LintAuditRendersAsComments(t *testing.T) {
 // section, and a pull that did not ask for lint lists the empty namespace as it
 // always has.
 func TestWritePullSchemaLintSkipsEmptyNamespaces(t *testing.T) {
+	setColors(t, false)
 	response := func(emptyLint []*apitypes.LintViolationResponse, emptyNamespace *apitypes.PulledNamespace) *apitypes.PullSchemaResponse {
 		emptyNamespace.Lint = emptyLint
 		return &apitypes.PullSchemaResponse{
