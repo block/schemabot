@@ -328,23 +328,16 @@ func annotation(s string) string {
 	return styled(ANSIDim(), s)
 }
 
-// styled wraps s in an ANSI code when stdout is an interactive terminal, and
-// returns it untouched otherwise. colorWrap owns the escape shape; this adds
-// the color gate the pull rendering needs, because redirecting a pull to a
-// .sql file must produce the plain text byte for byte.
+// styled wraps s in an ANSI code. Every ANSI code is empty when stdout is not
+// an interactive terminal, so redirecting a pull to a .sql file produces the
+// plain text byte for byte.
 func styled(code, s string) string {
-	if !ui.Colors {
-		return s
-	}
 	return colorWrap(code)(s)
 }
 
 // emphasis bolds a name inside an annotation line, resuming the dim style
 // afterwards. Only meaningful within annotation(); plain when colors are off.
 func emphasis(s string) string {
-	if !ui.Colors {
-		return s
-	}
 	return ANSIReset() + ANSIBold() + s + ANSIReset() + ANSIDim()
 }
 

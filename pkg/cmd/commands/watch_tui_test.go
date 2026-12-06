@@ -369,6 +369,7 @@ func TestWatchModel_EstimateExceededUsesActivityLabel(t *testing.T) {
 }
 
 func TestWatchModel_MultiDeploymentView(t *testing.T) {
+	setColors(t, true)
 	progress := multiDeploymentTUITestProgress()
 	msg := parseProgressResult(&progress)
 
@@ -457,6 +458,7 @@ func TestWatchModel_MultiDeploymentCutoverFollowsDeferCutover(t *testing.T) {
 // The retry's label carries the fact that decides whether to retry: a new
 // apply plans again from the live schema and runs only what is not applied yet.
 func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
+	setColors(t, true)
 	render := func(applyState, failedOpState string) string {
 		m := NewWatchModel("http://localhost:8080", "orders", "production", false)
 		m.applyID = "apply-rollout-end"
@@ -493,6 +495,7 @@ func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 // without its pre-stop percent, and the detach key, never the stopped outcome
 // and the start command that would ask for the start again.
 func TestWatchModel_MultiTargetRolloutResumingAwaitsItsTargets(t *testing.T) {
+	setColors(t, true)
 	m := NewWatchModel("http://localhost:8080", "orders", "staging", true)
 	m.applyID = "apply-rollout-resuming"
 	m.state = state.Apply.Resuming

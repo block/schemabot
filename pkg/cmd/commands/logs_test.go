@@ -1039,6 +1039,7 @@ const (
 // source label and a warning each stay on the one line they are printed on, so
 // neither can add a line that reads as a log entry.
 func TestShowDeploymentLogsDropsTerminalEscapes(t *testing.T) {
+	setColors(t, true)
 	createdAt := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 	response := apitypes.DeploymentLogsResponse{
 		ApplyID:    "apply-a",
