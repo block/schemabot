@@ -396,6 +396,9 @@ func reachesServer(command string) bool {
 		return false
 	case command == "init", command == "version":
 		return false
+	case command == "aws" || strings.HasPrefix(command, "aws "):
+		// The aws commands sign in to AWS, and create makes the profile.
+		return false
 	default:
 		return true
 	}
