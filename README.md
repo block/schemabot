@@ -25,7 +25,7 @@
 
 SchemaBot is declarative and GitOps-driven. Describe the schema you want in your repository, and SchemaBot works out how to get there. From a weekend project to a production fleet, agents and engineers change the schema from a terminal or a pull request, and SchemaBot enforces your policies and runs it safely. Destructive changes need an explicit opt-in, and guardrails live on the server, not in the agent's prompt.
 
-Block runs SchemaBot for the majority of its production schema changes, including MySQL tables spanning terabytes and Vitess databases with hundreds of shards.
+Block runs its production schema change traffic on SchemaBot, across more than 700 databases, from small internal tools to the systems that move money.
 
 ## The PR workflow
 
