@@ -87,3 +87,21 @@ func TestProgressRowsPerStatementSplitsASetIntoRows(t *testing.T) {
 	assert.Contains(t, rows[0].DDL, "CREATE TYPE app.order_kind")
 	assert.Same(t, plain, rows[3], "a step that is not a set keeps its row")
 }
+
+// A set stopped part-way reports its percent on the step's own table only. The
+// statements commit together, so the type and index rows have no progress of
+// their own until the step completes, and the log output prints none for them.
+func TestProgressRowsPerStatementKeepsAnUnfinishedSetsPercentOnItsOwnRow(t *testing.T) {
+	set := &apitypes.TableProgressResponse{
+		TaskID: "task-001", TableName: "orders", Keyspace: "app", Status: "stopped", ChangeType: "create", PercentComplete: 40,
+		DDL: "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);",
+	}
+
+	rows := ProgressRowsPerStatement(storage.DatabaseTypePostgres, "apply-set", []*apitypes.TableProgressResponse{set})
+	require.Len(t, rows, 3)
+	assert.Equal(t, []string{"order_kind", "orders", "orders_kind_idx"}, []string{rows[0].TableName, rows[1].TableName, rows[2].TableName})
+	assert.Equal(t, []int32{0, 40, 0}, []int32{rows[0].PercentComplete, rows[1].PercentComplete, rows[2].PercentComplete})
+	for _, row := range rows {
+		assert.Equal(t, "stopped", row.Status)
+	}
+}
