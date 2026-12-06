@@ -582,13 +582,7 @@ func (m *awsCreateWizard) stageHints() []string {
 	case awsWizardChoosingDatabase:
 		return []string{"↑/↓ choose", "enter continue", "esc cancel"}
 	case awsWizardConfirming:
-		hints := []string{"enter create"}
-		switch {
-		case m.plan.Resuming:
-			hints[0] = "enter finish"
-		case m.plan.Updating:
-			hints[0] = "enter update"
-		}
+		hints := []string{"enter " + string(m.plan.action())}
 		if m.engineSource == "" {
 			hints = append(hints, "shift+tab back")
 		}

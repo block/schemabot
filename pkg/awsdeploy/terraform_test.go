@@ -181,3 +181,25 @@ func TestUnprotectDatabaseSkipsAStateWithoutADatabase(t *testing.T) {
 	assert.False(t, applied)
 	assert.Equal(t, []string{"state list " + databaseAddress}, calls())
 }
+
+// What a setup already has is read from its state by resource type,
+// whichever module holds each resource.
+func TestResourceTypesReadsTheState(t *testing.T) {
+	tf, calls := stateTerraform(t, databaseAddress+"\nmodule.schemabot.aws_iam_role.task\nmodule.schemabot.data.aws_vpc.selected\naws_s3_object.marker\n")
+	require.NoError(t, os.Mkdir(filepath.Join(tf.Dir, ".terraform"), 0o700))
+	types, err := tf.ResourceTypes(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"aws_db_instance": true, "aws_iam_role": true, "data.aws_vpc": true, "aws_s3_object": true}, types)
+	assert.Equal(t, []string{"state list"}, calls())
+}
+
+// A root folder Terraform never set up has nothing yet, and Terraform does
+// not run.
+func TestResourceTypesOfARootNeverSetUp(t *testing.T) {
+	tf, _ := stateTerraform(t, databaseAddress+"\n")
+	types, err := tf.ResourceTypes(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, types)
+	_, err = os.Stat(filepath.Join(tf.Dir, "calls"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "terraform ran")
+}

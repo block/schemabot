@@ -100,7 +100,7 @@ func TestAWSWizardWalksFromSignInToThePlan(t *testing.T) {
 	assert.Contains(t, view, "✓ Database  MySQL\n")
 	assert.Contains(t, view, "╭─ Creates")
 	assert.Contains(t, view, "MySQL database")
-	assert.Contains(t, view, "Create it in 1234-5678-9012 (acme-dev), us-west-2?")
+	assert.Contains(t, view, "Create schemabot in AWS account 1234-5678-9012 (acme-dev), us-west-2?")
 	assert.Contains(t, view, "enter create · shift+tab back · esc cancel")
 	assert.Equal(t, awsWizardCancelled, m.outcome, "nothing is decided before enter on the plan")
 
@@ -225,7 +225,7 @@ func TestAWSWizardScrollsAPlanTallerThanTheTerminal(t *testing.T) {
 	bottom := trimLineEnds(stripANSI(m.render()))
 	assert.LessOrEqual(t, len(strings.Split(bottom, "\n")), 15)
 	assert.NotContains(t, bottom, "1234-5678-9012  acme-dev")
-	assert.Contains(t, bottom, "Create it in 1234-5678-9012 (acme-dev), us-west-2?")
+	assert.Contains(t, bottom, "Create schemabot in AWS account 1234-5678-9012 (acme-dev), us-west-2?")
 
 	m.run(tea.KeyPressMsg{Code: tea.KeyPgUp})
 	m.run(tea.KeyPressMsg{Code: tea.KeyPgUp})

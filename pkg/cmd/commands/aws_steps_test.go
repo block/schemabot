@@ -53,6 +53,47 @@ func TestAWSStepList_View(t *testing.T) {
 	assert.Contains(t, m.render(), "✗ Create SchemaBot and its database")
 }
 
+// A resource's time and its step's time tick on the same frame: the step
+// below started 17.4 seconds before the server update, and the two always
+// read 17 seconds apart.
+func TestAWSStepList_ResourceTimeTicksWithTheStep(t *testing.T) {
+	start := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	now := start
+	steps := []awsStep{{Title: "Update SchemaBot", Tracks: true}}
+	m := newAWSStepList(termui.New(io.Discard, false), steps, "/tmp/create.log", func() {})
+	m.now = func() time.Time { return now }
+	m.Update(awsStepStartMsg{index: 0})
+	m.Update(awsStepResourcesMsg{total: 1, working: []awsResourceWork{
+		{Label: "the SchemaBot server", Action: "update", Started: start.Add(17400 * time.Millisecond)},
+	}})
+	for _, tc := range []struct {
+		at             time.Duration
+		step, resource string
+	}{
+		{46200 * time.Millisecond, "46s", "29s"},
+		{46900 * time.Millisecond, "46s", "29s"},
+		{47 * time.Second, "47s", "30s"},
+	} {
+		now = start.Add(tc.at)
+		view := m.render()
+		assert.Contains(t, view, "Update SchemaBot   ", tc.at)
+		assert.Regexp(t, `Update SchemaBot +`+tc.step+`\n`, view, tc.at)
+		assert.Contains(t, view, "updating the SchemaBot server · "+tc.resource, tc.at)
+	}
+}
+
+// Before Terraform starts on any resource, the step says Terraform is
+// working out what to change, so the wait has a reason.
+func TestAWSStepList_SaysTerraformIsPlanning(t *testing.T) {
+	steps := []awsStep{{Title: "Update SchemaBot", Tracks: true}, {Title: "Load the shop sample"}}
+	m := newAWSStepList(termui.New(io.Discard, false), steps, "/tmp/create.log", func() {})
+	m.Update(awsStepStartMsg{index: 0})
+	assert.Contains(t, m.render(), "└ Terraform is working out what to change")
+	m.Update(awsStepEndMsg{index: 0})
+	m.Update(awsStepStartMsg{index: 1})
+	assert.NotContains(t, m.render(), "working out", "a step that runs no apply has nothing to plan")
+}
+
 // ctrl+c stops the steps by cancelling them, which interrupts Terraform
 // instead of killing it, and the list says Terraform is finishing up.
 func TestAWSStepList_CtrlCStopsSafely(t *testing.T) {

@@ -192,10 +192,11 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 				return awsCreatePlan{}, err
 			}
 		}
-		if _, err := findTerraform(); err != nil {
+		terraform, err := findTerraform()
+		if err != nil {
 			return awsCreatePlan{}, err
 		}
-		return cmd.plan(ctx, g, dir, previous, identity, engine)
+		return cmd.plan(ctx, g, dir, terraform, previous, identity, engine)
 	}
 
 	var plan awsCreatePlan
@@ -270,11 +271,13 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	var outputs awsdeploy.Outputs
 	var madeDefault bool
 	var steps []awsStep
-	applyTitle := "Create SchemaBot and its database"
-	if previous != nil && !plan.Resuming {
-		applyTitle = "Update SchemaBot and its database"
-	}
 	skipApply := appliedBefore(previous, setup.Settings)
+	// Creating the database is the long wait; a setup that has one only
+	// updates SchemaBot around it.
+	applyTitle, applyHint := "Create SchemaBot and its database", "the database takes about ten minutes"
+	if plan.Existing != nil && plan.Existing.has("aws_db_instance") {
+		applyTitle, applyHint = "Update SchemaBot", ""
+	}
 	setup.Unfinished = &awsUnfinished{Applied: skipApply}
 	steps = append(steps,
 		awsStep{
@@ -297,8 +300,9 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			},
 		},
 		awsStep{
-			Title: applyTitle,
-			Hint:  "the database takes about ten minutes",
+			Title:  applyTitle,
+			Hint:   applyHint,
+			Tracks: !skipApply,
 			Run: func(ctx context.Context, r awsStepReport) error {
 				if skipApply {
 					slog.Info("aws create skips the apply an unfinished create already ran", "name", setup.Name, "region", setup.Region, "account", plan.Identity.Account)
@@ -526,7 +530,7 @@ func newestMainNote(image string) string {
 // plan works out what create will do in the account it signed in to, with
 // the database chosen: the setup's settings, where the server's image comes
 // from, and what the plan box shows.
-func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, error) {
+func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform string, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, error) {
 	cfg := identity.Config
 	setup := awsSetup{Settings: awsdeploy.Settings{
 		Name: cmd.Name, Region: cfg.Region, Engine: engine,
@@ -558,16 +562,55 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 	if err := setup.Validate(); err != nil {
 		return awsCreatePlan{}, err
 	}
+	var existing *awsExisting
+	if previous != nil {
+		found, err := findAWSExisting(ctx, awsdeploy.Terraform{Binary: terraform, Dir: dir}, s3.NewFromConfig(cfg), previous)
+		if err != nil {
+			return awsCreatePlan{}, err
+		}
+		existing = found
+	}
 	plan := awsCreatePlan{
 		Identity:       identity,
 		Setup:          setup,
-		Updating:       previous != nil,
+		Existing:       existing,
 		Resuming:       resuming,
 		Image:          imageNote,
 		ConnectsGitHub: cmd.connectsGitHub(setup),
 		Undo:           awsUndoCommand(cmd.awsSetupFlags),
 	}
 	return plan, nil
+}
+
+// findAWSExisting finds what a setup that exists already has: the
+// resources in its Terraform state, the shop sample, this CLI's profile for
+// it, and its GitHub App. It reads the state and one S3 marker, and changes
+// nothing.
+func findAWSExisting(ctx context.Context, tf awsdeploy.Terraform, s3Client *s3.Client, previous *awsSetup) (*awsExisting, error) {
+	resources, err := tf.ResourceTypes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("find what setup %s already has: %w", previous.Name, err)
+	}
+	seeded, err := awsdeploy.Seeded(ctx, s3Client, previous.Bucket, previous.Name)
+	if err != nil {
+		return nil, fmt.Errorf("find what setup %s already has: %w", previous.Name, err)
+	}
+	config, err := client.LoadConfig()
+	if err != nil {
+		return nil, fmt.Errorf("find what setup %s already has: %w", previous.Name, err)
+	}
+	_, hasProfile := config.Profiles[previous.Profile]
+	existing := &awsExisting{
+		Resources:    resources,
+		Image:        previous.Image,
+		ModuleSource: previous.ModuleSource,
+		Seeded:       seeded,
+		CLIProfile:   hasProfile,
+		GitHubApp:    previous.GitHub != nil,
+	}
+	slog.Info("aws create found an existing setup", "name", previous.Name, "region", previous.Region,
+		"resources", len(resources), "seeded", seeded, "cli_profile", hasProfile, "github_app", existing.GitHubApp)
+	return existing, nil
 }
 
 // settleProfile picks the AWS profile create signs in with when nobody
@@ -757,7 +800,7 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 	}
 	cfg := identity.Config
 	_, _ = fmt.Fprintf(out, "This deletes %s in %s: the service, its secrets and roles, and the %s server with SchemaBot's state and the shop database.\n", setup.Name, setup.Region, engineTitle(setup.Engine))
-	_, _ = fmt.Fprintf(out, "RDS keeps a final snapshot of the server, named %s-final-<suffix>.\n", setup.Name)
+	_, _ = fmt.Fprintln(out, "No snapshot is kept: the data in it is gone for good.")
 	if !cmd.Yes {
 		if !ui.IsTerminal(os.Stdin) {
 			return fmt.Errorf("pass --yes to delete %s without a terminal", setup.Name)

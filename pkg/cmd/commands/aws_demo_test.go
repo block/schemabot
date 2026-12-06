@@ -62,7 +62,7 @@ func TestAWSCreateDemo(t *testing.T) {
 			r.Note("created the state bucket")
 			return nil
 		}},
-		{Title: "Create SchemaBot and its database", Hint: "the database takes about ten minutes", Run: demoAWSApply},
+		{Title: "Create SchemaBot and its database", Hint: "the database takes about ten minutes", Tracks: true, Run: demoAWSApply},
 		{Title: "Load the shop sample", Run: func(ctx context.Context, r awsStepReport) error {
 			time.Sleep(1800 * time.Millisecond)
 			return nil
