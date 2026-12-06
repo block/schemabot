@@ -2428,6 +2428,9 @@ const (
 type StopResponse struct {
 	Accepted     bool   `json:"accepted"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// StoppedCount is the number of tables the stop acts on, and SkippedCount
+	// the tables that had already finished. A table is one table on one
+	// rollout member, however many tasks it carries.
 	StoppedCount int64  `json:"stopped_count"`
 	SkippedCount int64  `json:"skipped_count"`
 	Status       string `json:"status,omitempty"`
@@ -2435,8 +2438,11 @@ type StopResponse struct {
 
 // CancelResponse is the HTTP response for POST /api/cancel.
 type CancelResponse struct {
-	Accepted       bool   `json:"accepted"`
-	ErrorMessage   string `json:"error_message,omitempty"`
+	Accepted     bool   `json:"accepted"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	// CancelledCount is the number of tables the cancel acts on, and
+	// SkippedCount the tables that had already finished. A table is one table
+	// on one rollout member, however many tasks it carries.
 	CancelledCount int64  `json:"cancelled_count"`
 	SkippedCount   int64  `json:"skipped_count"`
 	Status         string `json:"status,omitempty"`
@@ -2453,6 +2459,9 @@ type StartResponse struct {
 	Accepted     bool   `json:"accepted"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// SkippedCount is the number of tables that had already finished, and
+	// StartedCount the tables the start resumes. A table is one table on one
+	// rollout member, however many tasks it carries.
 	SkippedCount int64  `json:"skipped_count"`
 	Status       string `json:"status,omitempty"`
 	StartedCount int64  `json:"started_count"`

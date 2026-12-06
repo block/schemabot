@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -2072,7 +2071,7 @@ func (s *Service) queueCancelForApplyOwner(ctx context.Context, apply *storage.A
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	cancelledCount, skippedCount := storage.ControlTableCounts(tasks)
+	cancelledCount, skippedCount := s.controlTableCounts(ctx, apply, tasks, "cancel")
 	if cancelledCount == 0 && skippedCount == 0 {
 		// The apply owns no task rows: it was queued before its first drive
 		// created them, or it is a VSchema-only apply that never has any. The
@@ -2219,7 +2218,7 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 	if err != nil {
 		return nil, "", fmt.Errorf("get tasks for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	stoppedCount, skippedCount := storage.ControlTableCounts(tasks)
+	stoppedCount, skippedCount := s.controlTableCounts(ctx, apply, tasks, "stop")
 	if state.IsState(apply.State, state.Apply.Stopped) {
 		resp, responseStatus, resumed, err := s.stopQueuedStart(ctx, apply, caller, stoppedCount, skippedCount)
 		if err != nil || resumed == nil {
@@ -2543,7 +2542,7 @@ type StartRequest struct {
 
 type startControlRequestMetadata struct {
 	StartedCount int64 `json:"started_count,omitempty"`
-	// SkippedCount preserves how many task rows were already terminal when the
+	// SkippedCount preserves how many tables had already finished when the
 	// start was accepted. Duplicate start calls use this metadata so clients see
 	// the same "already complete" count as the original request.
 	SkippedCount int64 `json:"skipped_count,omitempty"`
@@ -2827,30 +2826,15 @@ func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *stora
 		return nil, "", fmt.Errorf("list apply_operations for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	neverStarted := neverStartedStoppedOperationIDs(ops)
-	operationsWithTasks := make(map[int64]bool)
+	members := storage.OperationMembers(ops)
 	steps := make([]storage.TableStep, 0, len(tasks))
 	for _, task := range tasks {
-		if task.ApplyOperationID != nil {
-			operationsWithTasks[*task.ApplyOperationID] = true
-		}
-		steps = append(steps, storage.TableStep{
-			Namespace: task.Namespace,
-			Table:     task.TableName,
-			ID:        strconv.FormatInt(task.ID, 10),
-			Resumable: state.IsState(task.State, state.Task.Stopped) || taskQueuedUnderNeverStartedStop(task, neverStarted),
-			Terminal:  state.IsTerminalTaskState(task.State),
-		})
+		step := storage.NewTableStep(task, members)
+		step.Resumable = state.IsState(task.State, state.Task.Stopped) || taskQueuedUnderNeverStartedStop(task, neverStarted)
+		steps = append(steps, step)
 	}
 	startedCount, skippedCount := startTableCounts(steps)
-	// An operation with no tasks, such as a finalizer that publishes the
-	// change once its shards complete, is resumable work of its own when a
-	// stop caught it before it began.
-	for id := range neverStarted {
-		if !operationsWithTasks[id] {
-			startedCount++
-		}
-	}
-	if startedCount == 0 {
+	if startedCount == 0 && !stoppedTasklessOperation(neverStarted, tasks) {
 		if state.IsState(apply.State, state.Apply.Stopped) {
 			return nil, "", controlConflictf("no stopped tasks for apply %s", apply.ApplyIdentifier)
 		}
@@ -2859,12 +2843,46 @@ func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *stora
 	if state.IsRunningApplyState(apply.State) {
 		s.logger.Info("queueing start for stopped tasks while stored apply is still running",
 			append(apply.LogAttrs(),
-				"stopped_count", startedCount, "terminal_count", skippedCount)...)
+				"resumed_tables", startedCount, "finished_tables", skippedCount)...)
 		if err := s.ensureStoredApplyStoppedForStartClaim(ctx, apply); err != nil {
 			return nil, "", err
 		}
 	}
 	return s.persistStartRequestForOperator(ctx, apply, caller, startedCount, skippedCount)
+}
+
+// controlTableCounts counts the tables a stop or cancel acts on and the tables
+// already finished (storage.ControlTableCounts). The counts only describe the
+// control, so apply operations that cannot be read never refuse it: the tasks
+// are counted without their rollout members, and the warning says the same
+// table on two members counted once.
+func (s *Service) controlTableCounts(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, operation string) (int64, int64) {
+	ops, err := s.storage.ApplyOperations().ListByApply(ctx, apply.ID)
+	if err != nil {
+		s.logger.Warn("apply operations could not be read for the control's table counts; the same table on two rollout members counts once",
+			append(apply.LogAttrs(), "operation", operation, "error", err)...)
+		ops = nil
+	}
+	return storage.ControlTableCounts(tasks, ops)
+}
+
+// stoppedTasklessOperation reports whether a stop caught an operation with no
+// tasks before it began, such as a finalizer that publishes the change once its
+// shards complete. It holds no table, so it adds nothing to the start's table
+// count, but it is still work the start resumes.
+func stoppedTasklessOperation(neverStarted map[int64]bool, tasks []*storage.Task) bool {
+	operationsWithTasks := make(map[int64]bool)
+	for _, task := range tasks {
+		if task.ApplyOperationID != nil {
+			operationsWithTasks[*task.ApplyOperationID] = true
+		}
+	}
+	for id := range neverStarted {
+		if !operationsWithTasks[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // neverStartedStoppedOperationIDs returns the operations a stop caught before
@@ -2913,13 +2931,10 @@ func (s *Service) queueRemoteStoppedApplyForOperator(ctx context.Context, client
 		return nil, "", controlConflictf("schema change is not stopped (remote state: %s, current state: %s)", remoteState, apply.State)
 	}
 	startedCount, skippedCount := remoteStoppedApplyStartCounts(resp.Tables)
-	if startedCount == 0 {
-		startedCount = 1
-	}
 	if state.IsRunningApplyState(apply.State) {
 		s.logger.Info("queueing remote start while stored apply is still running",
 			append(apply.LogAttrs(),
-				"remote_state", remoteState, "stopped_count", startedCount, "terminal_count", skippedCount)...)
+				"remote_state", remoteState, "resumed_tables", startedCount, "finished_tables", skippedCount)...)
 		if err := s.ensureStoredApplyStoppedForStartClaim(ctx, apply); err != nil {
 			return nil, "", err
 		}
@@ -2948,6 +2963,8 @@ func (s *Service) ensureStoredApplyStoppedForStartClaim(ctx context.Context, app
 	return nil
 }
 
+// remoteStoppedApplyStartCounts counts a remote apply's tables for a start.
+// A remote apply runs on one member, so its tables carry no member.
 func remoteStoppedApplyStartCounts(tables []*ternv1.TableProgress) (int64, int64) {
 	steps := make([]storage.TableStep, 0, len(tables))
 	for _, table := range tables {

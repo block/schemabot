@@ -62,9 +62,38 @@ func TestControlTableCountsCountTables(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			active, skipped := ControlTableCounts(tc.tasks)
+			active, skipped := ControlTableCounts(tc.tasks, nil)
 			assert.Equal(t, tc.wantActive, active, "tables acted on")
 			assert.Equal(t, tc.wantSkipped, skipped, "tables already finished")
 		})
 	}
+}
+
+// A table is one table on one rollout member. An apply that alters orders on
+// two targets stops two tables, while the shards of orders on one target, each
+// run as its own operation, stop one.
+func TestControlTableCountsCountOneTablePerMember(t *testing.T) {
+	ops := []*ApplyOperation{
+		{ID: 10, Deployment: "region-a", Target: "shop-001"},
+		{ID: 11, Deployment: "region-a", Target: "shop-002"},
+		{ID: 20, Deployment: "region-b", Target: "commerce"},
+		{ID: 21, Deployment: "region-b", Target: "commerce"},
+	}
+	task := func(id, operationID int64, taskState string) *Task {
+		return &Task{ID: id, ApplyOperationID: &operationID, Namespace: "app", TableName: "orders", State: taskState}
+	}
+
+	active, skipped := ControlTableCounts([]*Task{
+		task(1, 10, state.Task.Running),
+		task(2, 11, state.Task.Running),
+	}, ops)
+	assert.Equal(t, int64(2), active, "orders on two targets is two tables")
+	assert.Equal(t, int64(0), skipped)
+
+	active, skipped = ControlTableCounts([]*Task{
+		task(3, 20, state.Task.Running),
+		task(4, 21, state.Task.Completed),
+	}, ops)
+	assert.Equal(t, int64(1), active, "the shards of orders on one target are one table")
+	assert.Equal(t, int64(0), skipped)
 }

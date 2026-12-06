@@ -947,3 +947,42 @@ func TestLogEmitter_EmitApplySummaryCountsTablesNotSteps(t *testing.T) {
 		})
 	}
 }
+
+// A stop and the apply log count the same tables. The apply alters orders on
+// two targets, with a staged change of two steps on the first: the stop counts
+// two tables, and the apply log of that stopped apply ends with the same two.
+func TestStopAndApplyLogCountTheSameTables(t *testing.T) {
+	ops := []*storage.ApplyOperation{
+		{ID: 10, Deployment: "commerce-a", Target: "shop-001"},
+		{ID: 11, Deployment: "commerce-a", Target: "shop-002"},
+	}
+	task := func(id, operationID int64) *storage.Task {
+		return &storage.Task{ID: id, ApplyOperationID: &operationID, Namespace: "app", TableName: "orders", State: state.Task.Running}
+	}
+	stopped, skipped := storage.ControlTableCounts([]*storage.Task{task(1, 10), task(2, 10), task(3, 11)}, ops)
+	assert.Equal(t, int64(2), stopped)
+	assert.Equal(t, int64(0), skipped)
+
+	row := func(taskID, target string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{
+			TaskID: taskID, Keyspace: "app", Deployment: "commerce-a", Target: target,
+			TableName: "orders", DDL: "ALTER TABLE orders ADD COLUMN status INT", Status: state.Apply.Stopped,
+		}
+	}
+	frame := &apitypes.ProgressResponse{
+		ApplyID: "apply-test", State: state.Apply.Stopped,
+		Tables: []*apitypes.TableProgressResponse{row("1", "shop-001"), row("2", "shop-001"), row("3", "shop-002")},
+	}
+	poller := &progressPoller{
+		ctx: t.Context(), applyID: "apply-test", environment: "staging",
+		fetch: func() (*apitypes.ProgressResponse, error) { return frame, nil },
+		sleep: func(time.Duration) {},
+	}
+	var watchErr error
+	output := stripANSI(captureOutput(t, func() {
+		watchErr = watchApplyProgressLog(poller, logHeartbeatDefault)
+	}))
+	require.ErrorContains(t, watchErr, "was stopped", "a stopped apply ends the watch with the resume command")
+	assert.Contains(t, output, `tables="0/2 succeeded"`, output)
+	assert.Contains(t, output, "stopped=2", output)
+}
