@@ -406,14 +406,22 @@ func printAWSStopped(out io.Writer, style awsStyles, rerun, undo, logPath string
 
 // sources picks the module and image the setup runs, and never builds
 // either. A release uses its own tag for both, and any other build runs the
-// newest image of main. Run inside a SchemaBot checkout, a build that is not
-// a release uses the module beside it, which Terraform reads from disk, so
-// trying a change to the module is one command. --module-source and --image
-// each replace their own default. It returns the image as the plan
-// describes it.
+// newest image of main, pinned by its digest so that each create rolls the
+// service to the build that is newest then. Run inside a SchemaBot
+// checkout, a build that is not a release uses the module beside it, which
+// Terraform reads from disk, so trying a change to the module is one
+// command. --module-source and --image each replace their own default. It
+// returns the image as the plan describes it.
 func (cmd *AWSCreateCmd) sources(ctx context.Context, version, dir string, setup *awsSetup) (string, error) {
 	var release bool
 	setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(version)
+	if !release && cmd.Image == "" {
+		newest, err := awsdeploy.NewestMainImage(ctx, http.DefaultClient)
+		if err != nil {
+			return "", fmt.Errorf("find the newest SchemaBot image of main, or pass --image: %w", err)
+		}
+		setup.Image = newest
+	}
 	var checkout *awsCheckout
 	if !release && cmd.ModuleSource == "" {
 		found, err := findSchemaBotCheckout(ctx)
@@ -446,7 +454,17 @@ func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *aw
 	case release:
 		return setup.Image, nil
 	}
-	return setup.Image + " (newest build of main)", nil
+	return newestMainNote(setup.Image), nil
+}
+
+// newestMainNote describes a pinned build of main for the plan: the tag it
+// was resolved from, and the start of its digest.
+func newestMainNote(image string) string {
+	repository, digest, pinned := strings.Cut(image, "@")
+	if !pinned {
+		return image + " (newest build of main)"
+	}
+	return fmt.Sprintf("%s:latest (main, %.19s)", repository, digest)
 }
 
 // plan works out what create will do in the account it signed in to, with
@@ -526,11 +544,18 @@ func (cmd *AWSCreateCmd) fixedEngine(previous *awsSetup) (engine, source string,
 }
 
 // rerunCommand is the create command that picks this setup up again, with
-// the name and region it was given, so following it never starts another.
+// the name, region, module and image it was given, so following it never
+// starts another or finishes this one from different sources.
 func (cmd *AWSCreateCmd) rerunCommand() string {
 	command := cliname.Name() + " aws create" + cmd.nameFlag()
 	if cmd.Region != "" {
 		command += " --region " + shellQuoteArg(cmd.Region)
+	}
+	if cmd.ModuleSource != "" {
+		command += " --module-source " + shellQuoteArg(cmd.ModuleSource)
+	}
+	if cmd.Image != "" {
+		command += " --image " + shellQuoteArg(cmd.Image)
 	}
 	return command
 }

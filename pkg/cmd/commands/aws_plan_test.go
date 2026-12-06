@@ -63,7 +63,7 @@ func TestRenderAWSPlan_DrawsAStraightBox(t *testing.T) {
 			p := testAWSPlan()
 			p.Updating, p.ConnectsGitHub = true, true
 			p.Setup.Engine = "mysql"
-			p.Image = "ghcr.io/block/schemabot:latest (newest build of main)"
+			p.Image = "ghcr.io/block/schemabot:latest (main, sha256:dd3f507048e5)"
 			return p
 		}(),
 	} {

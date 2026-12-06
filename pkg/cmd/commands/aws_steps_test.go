@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -190,4 +191,25 @@ func TestAWSStepsStoppedWithCtrlCIsNotAnError(t *testing.T) {
 		"  Run schemabot aws create again to finish, or schemabot aws destroy to remove it.\n"+
 		"  The full log is in /Users/alex/.schemabot/aws/schemabot/create.log\n", out.String())
 	assert.NotContains(t, out.String(), "Error")
+}
+
+// With the output redirected there is no screen to read ctrl+c, so the
+// signal cancels the command's context instead. A step that fails because
+// of it is a stop too; a step that fails on a deadline is still a failure.
+func TestAWSPlainStepsStoppedBySignalAreNotAnError(t *testing.T) {
+	waits := []awsStep{{Title: "Create SchemaBot and its database", Run: func(ctx context.Context, _ awsStepReport) error {
+		<-ctx.Done()
+		return fmt.Errorf("terraform apply: %w", ctx.Err())
+	}}}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var out bytes.Buffer
+	require.ErrorIs(t, runAWSStepsPlain(ctx, &out, waits), errAWSStepsStopped)
+
+	ctx, cancelDeadline := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancelDeadline()
+	err := runAWSStepsPlain(ctx, &out, waits)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotErrorIs(t, err, errAWSStepsStopped)
 }

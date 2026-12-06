@@ -82,4 +82,4 @@ make build
 bin/schemabot aws create
 ```
 
-The plan's image row says `ghcr.io/block/schemabot:latest (newest build of main)`. Run `create` again after changing the module to pick the change up. `--image` runs another image, such as one you pushed yourself, and `--module-source` another module.
+The plan's image row says `ghcr.io/block/schemabot:latest (main, sha256:…)`: create pins the service to the digest `latest` has when it runs, so running `create` again rolls it to the newest build and picks up a change to the module. `--image` runs another image, such as one you pushed yourself, and `--module-source` another module.

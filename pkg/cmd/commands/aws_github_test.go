@@ -168,7 +168,8 @@ func testAWSSettings() awsdeploy.Settings {
 }
 
 // The command create suggests running again picks up the same setup: it
-// carries the setup's name and region when they are not the defaults.
+// carries the setup's name and region when they are not the defaults, and
+// the module and image it was given, so it finishes from the same sources.
 func TestAWSCreateRerunCommandNamesTheSetup(t *testing.T) {
 	cmd := &AWSCreateCmd{}
 	cmd.Name = defaultAWSSetupName
@@ -176,6 +177,9 @@ func TestAWSCreateRerunCommandNamesTheSetup(t *testing.T) {
 
 	cmd.Name, cmd.Region = "trial", "eu-west-1"
 	assert.Equal(t, "schemabot aws create --name trial --region eu-west-1", cmd.rerunCommand())
+
+	cmd.ModuleSource, cmd.Image = "../schemabot/terraform/aws", "ghcr.io/acme/schemabot:test"
+	assert.Equal(t, "schemabot aws create --name trial --region eu-west-1 --module-source ../schemabot/terraform/aws --image ghcr.io/acme/schemabot:test", cmd.rerunCommand())
 }
 
 // Status and destroy name the connected App and its settings page.

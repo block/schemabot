@@ -305,6 +305,16 @@ func runAWSSteps(ctx context.Context, out *os.File, logPath string, steps []awsS
 	return model.result(runAWSStepProgram(runCtx, cancel, steps, model.started, program))
 }
 
+// stoppedBySignal marks err as errAWSStepsStopped when the command's
+// context was cancelled, which is how ctrl+c or SIGTERM reaches the steps
+// when no screen reads the keys. A deadline is a failure, not a stop.
+func stoppedBySignal(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return fmt.Errorf("%w: %w", errAWSStepsStopped, err)
+	}
+	return err
+}
+
 // result is how the steps ended: err as it is, or, when the operator
 // pressed ctrl+c, err marked as errAWSStepsStopped.
 func (m *awsStepList) result(err error) error {
@@ -379,7 +389,7 @@ func runAWSStepsPlain(ctx context.Context, out io.Writer, steps []awsStep) error
 		elapsed := formatStepDuration(time.Since(started))
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "✗ %s (%s)\n", step.Title, elapsed)
-			return err
+			return stoppedBySignal(ctx, err)
 		}
 		if note != "" {
 			note = ", " + note

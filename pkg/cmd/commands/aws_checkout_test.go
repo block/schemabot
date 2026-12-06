@@ -33,24 +33,29 @@ func TestAWSSignInNeeded_Reason(t *testing.T) {
 }
 
 // Inside a checkout, a build that is not a release uses the checkout's
-// module and the newest image of main: create never builds an image.
+// module and the newest image of main, pinned by the digest sources looked
+// up: create never builds an image.
 // --image and --module-source each replace only their own default, and a
 // release uses its own tag for both.
 func TestAWSCreatePicksEachSourceOnItsOwn(t *testing.T) {
 	const dir = "/home/alex/.config/schemabot/aws/schemabot"
 	checkout := &awsCheckout{Root: "/src/schemabot"}
+	const newest = "ghcr.io/block/schemabot@sha256:dd3f507048e5cb9f08ecdc0bbc3dcd54c5128f23d32cc59b1f76e9171379b8c5"
 	defaults := func(version string) (*awsSetup, bool) {
 		setup := &awsSetup{}
 		var release bool
 		setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(version)
+		if !release {
+			setup.Image = newest
+		}
 		return setup, release
 	}
 
 	setup, release := defaults("v0.1.91-166-g89044b2b6")
 	note, err := (&AWSCreateCmd{}).pickSources(setup, release, checkout, dir)
 	require.NoError(t, err)
-	assert.Equal(t, "ghcr.io/block/schemabot:latest (newest build of main)", note)
-	assert.Equal(t, "ghcr.io/block/schemabot:latest", setup.Image)
+	assert.Equal(t, "ghcr.io/block/schemabot:latest (main, sha256:dd3f507048e5)", note)
+	assert.Equal(t, newest, setup.Image)
 	assert.Equal(t, "../../../../../../src/schemabot/terraform/aws", setup.ModuleSource)
 
 	setup, release = defaults("v0.1.91-166-g89044b2b6")
@@ -68,7 +73,8 @@ func TestAWSCreatePicksEachSourceOnItsOwn(t *testing.T) {
 	setup, release = defaults("v0.1.91-166-g89044b2b6")
 	note, err = (&AWSCreateCmd{}).pickSources(setup, release, nil, dir)
 	require.NoError(t, err)
-	assert.Equal(t, "ghcr.io/block/schemabot:latest (newest build of main)", note)
+	assert.Equal(t, "ghcr.io/block/schemabot:latest (main, sha256:dd3f507048e5)", note)
+	assert.Equal(t, newest, setup.Image)
 	assert.Equal(t, "github.com/block/schemabot//terraform/aws?ref=main", setup.ModuleSource)
 
 	setup, release = defaults("v0.1.92")
