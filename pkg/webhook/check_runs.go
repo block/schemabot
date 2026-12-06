@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
@@ -53,6 +54,12 @@ type checkBlockReason struct {
 	// failed". Empty keeps the default. It changes only the words: the Check
 	// Run still fails.
 	title string
+}
+
+// checkTitle is the title a failing aggregate Check Run shows when b is
+// posted: b's own title, or "Plan failed" when it names none.
+func (b checkBlockReason) checkTitle() string {
+	return cmp.Or(b.title, planFailedCheckText)
 }
 
 // schemaRemovedAfterApplyBlock is used when the latest PR commit removes a
