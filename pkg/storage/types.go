@@ -69,8 +69,8 @@ const MaxWebhookEventPurgeBatch = 10000
 // passes back the cursor the previous call returned and otherwise treats it as
 // opaque. A row can become deletable behind the cursor, such as a kept row
 // whose pull request gets a newer covering row, and only a walk that starts
-// from the zero value finds it, so a caller goes back to the zero value once a
-// walk reaches the end.
+// from the zero value finds it, so a call that reaches the end of the walk
+// returns the zero value.
 type WebhookEventPurgeCursor struct {
 	ReceivedAt time.Time
 	ID         int64

@@ -2622,8 +2622,11 @@ The strongest invariants are enforced by structure, so regressions fail CI inste
   one copy of a safety-critical condition cannot quietly diverge from another (OW-6).
 - **Cross-dialect schema parity.** The embedded per-dialect storage schemas are pinned against
   each other by tests: a table file present for one dialect and not the other, or an index that
-  differs in table, ordered columns, or uniqueness, fails CI. A guard whose correctness rests on
-  a unique index therefore cannot hold on one dialect and quietly not on the other (MG-5, AV-9).
+  differs in table, ordered columns, or uniqueness, fails CI. The one allowed difference is a
+  non-unique PostgreSQL index named in `postgresIndexesSpellingOutTheMySQLPrimaryKey`
+  (`pkg/schema/postgres_test.go`), which may end with the row id that InnoDB already stores at
+  the end of its MySQL counterpart. A guard whose correctness rests on a unique index therefore
+  cannot hold on one dialect and quietly not on the other (MG-5, AV-9).
 - **Severity vocabulary.** A custom analyzer blocks a commit that introduces a severity glyph as a
   literal outside the package that owns the vocabulary, so a new rendering site cannot introduce a
   sixth meaning or reuse an existing glyph for a new one (UX-5). This one is weaker than the rest

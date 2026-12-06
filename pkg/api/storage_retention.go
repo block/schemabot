@@ -179,23 +179,26 @@ func (s *Service) runStorageRetentionPass(ctx context.Context, settings storageR
 // and a pass stopped at its batch cap leaves the next pass to continue from
 // there.
 //
-// The cursor goes back to the start whenever a batch comes back short, which is
-// the batch that ends the pass. Starting over is what keeps a row from being
-// kept for good. A row received from now on lands after the cursor. A row the
+// The store sends the cursor back to the start when a batch's page selects
+// fewer rows than the limit, which means the walk reached the end. A full page
+// whose delete came back short, because a redelivery reopened a row or another
+// caller deleted one, still ends the pass but keeps the cursor at that page's
+// last row, so the next pass continues from there. Starting over is what keeps
+// a row from being kept for good. A row received from now on lands after the cursor. A row the
 // walk has passed can still become deletable behind it: a kept row whose pull
 // request gets a newer covering row, or a failed row whose cool-off ends. The
 // next pass starts from the oldest row and deletes it then. The cursor lives
 // only in memory, so a restarted process starts from the oldest row, and an
 // instance that wins the election again resumes where its own last pass
 // stopped; either way the walk reaches the end and starts over. A failed batch
-// keeps the cursor where it was.
+// keeps the cursor where it was. The lock holds the cursor across the call, so
+// two batches can never start from the same row.
 func (s *Service) purgeWebhookEventBatch(ctx context.Context, age time.Duration, limit int) (int64, error) {
+	s.webhookEventPurgeMu.Lock()
+	defer s.webhookEventPurgeMu.Unlock()
 	deleted, next, err := s.storage.WebhookEvents().DeleteTerminalOlderThan(ctx, age, limit, s.webhookEventPurgeCursor)
 	if err != nil {
 		return deleted, err
-	}
-	if deleted < int64(limit) {
-		next = storage.WebhookEventPurgeCursor{}
 	}
 	s.webhookEventPurgeCursor = next
 	return deleted, nil

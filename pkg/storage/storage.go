@@ -945,13 +945,14 @@ type WebhookEventStore interface {
 	// deleted on age alone.
 	//
 	// The call reads only rows after the cursor after, and returns the cursor to
-	// pass to the next call: the last row it selected to delete, or after itself
-	// when it selected none. Rows received in the same instant are taken in id
-	// order, so a run of calls takes each of them once. A call that deletes
-	// fewer than limit rows either found nothing more to take after the cursor
-	// or lost some rows to a redelivery or a concurrent purge in the meantime.
-	// Either way a caller can start again from the zero value, and
-	// WebhookEventPurgeCursor says why it should.
+	// pass to the next call: the last row it selected to delete, or the zero
+	// value when it selected fewer than limit rows, because the walk has
+	// reached the end and WebhookEventPurgeCursor says why the next walk starts
+	// from the oldest row. Rows received in the same instant are taken in id
+	// order, so a run of calls takes each of them once. A call that selected a
+	// full page but deleted fewer rows, because a redelivery or a concurrent
+	// purge took some of them in the meantime, still returns its last row, so
+	// a caller passes back whatever cursor the call returned.
 	DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int, after WebhookEventPurgeCursor) (int64, WebhookEventPurgeCursor, error)
 
 	// CountTerminalOlderThan returns how many rows DeleteTerminalOlderThan

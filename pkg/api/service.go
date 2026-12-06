@@ -265,9 +265,10 @@ type Service struct {
 	// each driver to decide whether it is the reserved one.
 	operatorDrivers atomic.Int64
 	// webhookEventPurgeCursor is how far the storage retention pass has walked
-	// through the webhook inbox. Only that pass reads and writes it, and its
-	// loop runs one pass at a time; see purgeWebhookEventBatch for when it
-	// moves and when it starts over.
+	// through the webhook inbox. Only that pass reads and writes it, under
+	// webhookEventPurgeMu; see purgeWebhookEventBatch for when it moves and
+	// when it starts over.
+	webhookEventPurgeMu     sync.Mutex
 	webhookEventPurgeCursor storage.WebhookEventPurgeCursor
 	// heldClaims tracks the apply leases this process's drivers are currently
 	// driving under, keyed by apply id. Shutdown hands them back explicitly so a

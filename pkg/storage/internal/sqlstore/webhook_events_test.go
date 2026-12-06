@@ -601,18 +601,22 @@ func assertPurgeCursorWalksTheInboxOnce(t *testing.T, store storage.Storage, db 
 	var cursorIDs []int64
 	var deletedPerCall []int64
 	cursor := storage.WebhookEventPurgeCursor{}
+	var walked storage.WebhookEventPurgeCursor
 	for range 10 {
 		deleted, next := purge(2, cursor)
 		deletedPerCall = append(deletedPerCall, deleted)
 		cursorIDs = append(cursorIDs, next.ID)
+		if !next.IsStart() {
+			walked = next
+		}
 		cursor = next
 		if deleted < 2 {
 			break
 		}
 	}
 	assert.Equal(t, []int64{2, 2, 2, 0}, deletedPerCall, "the kept rows never fill a page")
-	assert.Equal(t, []int64{ids["gone-2"], ids["gone-4"], ids["gone-6"], ids["gone-6"]}, cursorIDs,
-		"each call moves the cursor to the last row it selected, and a call that selects nothing keeps it")
+	assert.Equal(t, []int64{ids["gone-2"], ids["gone-4"], ids["gone-6"], 0}, cursorIDs,
+		"each full page moves the cursor to the last row it selected, and the page that comes back short ends the walk")
 	for _, deliveryID := range []string{"kept-1", "kept-2", "kept-3", "kept-4"} {
 		assert.True(t, exists(deliveryID), "%s is the only covering row of its pull request", deliveryID)
 	}
@@ -624,9 +628,9 @@ func assertPurgeCursorWalksTheInboxOnce(t *testing.T, store storage.Storage, db 
 	counted, err := store.WebhookEvents().CountTerminalOlderThan(ctx, retention)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), counted, "kept-1 is now deletable")
-	deleted, next := purge(2, cursor)
+	deleted, next := purge(2, walked)
 	assert.Equal(t, int64(0), deleted, "a call after the cursor does not read the rows behind it")
-	assert.Equal(t, cursor, next)
+	assert.True(t, next.IsStart(), "a call that selects nothing has reached the end of the walk")
 	assert.True(t, exists("kept-1"))
 	deleted, _ = purge(2, storage.WebhookEventPurgeCursor{})
 	assert.Equal(t, int64(1), deleted, "a walk from the oldest row finds the row that became deletable behind the old cursor")
@@ -678,6 +682,31 @@ func assertPurgeCursorWalksTheInboxOnce(t *testing.T, store storage.Storage, db 
 	for _, row := range sameInstant {
 		assert.Equal(t, row.state == completed, exists(row.deliveryID), "%s", row.deliveryID)
 	}
+
+	// A full page whose delete comes back short, because a redelivery reopened
+	// one of its rows between the select and the delete, has not reached the end
+	// of the walk: the cursor still moves to the page's last row, so the next
+	// call continues after it rather than from the oldest row.
+	seed("short-gone-1", 301, superseded, old+3*time.Hour)
+	reopenedID := seed("short-reopened", 302, superseded, old+2*time.Hour)
+	seed("short-gone-2", 303, superseded, old+time.Hour)
+	inbox := store.WebhookEvents().(*webhookEventStore)
+	t.Cleanup(func() { inbox.hooks = webhookEventHooks{} })
+	inbox.hooks.afterPurgeSelect = func() {
+		inbox.hooks.afterPurgeSelect = nil
+		_, hookErr := db.ExecContext(ctx, rebind(`UPDATE webhook_events SET state = ? WHERE delivery_id = ?`),
+			storage.WebhookEventPending, "short-reopened")
+		require.NoError(t, hookErr)
+	}
+	deleted, next = purge(2, storage.WebhookEventPurgeCursor{})
+	assert.Equal(t, int64(1), deleted, "the reopened row is not deleted")
+	assert.Equal(t, reopenedID, next.ID, "a full page keeps the cursor at its last row even when its delete came back short")
+	deleted, next = purge(2, next)
+	assert.Equal(t, int64(1), deleted, "the next call continues after the page")
+	assert.True(t, next.IsStart(), "its page came back short, so the walk has reached the end")
+	assert.False(t, exists("short-gone-1"))
+	assert.False(t, exists("short-gone-2"))
+	assert.True(t, exists("short-reopened"))
 }
 
 // createCoalescingEvent inserts a delivery for the SupersedeIfCovered tests

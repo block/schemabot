@@ -849,7 +849,12 @@ func webhookPurgeCandidateArgs() []any {
 // last row the page selected. Every kept row the page read on its way lies
 // between the two cursors, so a run of calls reads each kept row once instead
 // of reading every kept row older than the next deletable one on every call.
-// On an error the cursor comes back unchanged.
+// A page that selects fewer than limit rows has reached the end of the walk,
+// and the returned cursor is the zero value. The page size decides this, not
+// the delete count: a full page whose delete came back short, because a
+// redelivery reopened a row or another caller deleted one in the meantime,
+// still returns its last row, so the next call does not walk again from the
+// oldest row. On an error the cursor comes back unchanged.
 func (s *webhookEventStore) DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {
 	if age.Microseconds() <= 0 {
 		return 0, after, fmt.Errorf("delete terminal webhook events: age must be positive, got %s", age)
@@ -885,8 +890,13 @@ func (s *webhookEventStore) DeleteTerminalOlderThan(ctx context.Context, age tim
 	if err := rows.Err(); err != nil {
 		return 0, after, fmt.Errorf("iterate terminal webhook event ids: %w", err)
 	}
+	if len(ids) < limit {
+		// The page ran out of candidates before it filled, so the walk has
+		// reached the end and the next call starts from the oldest row.
+		next = storage.WebhookEventPurgeCursor{}
+	}
 	if len(ids) == 0 {
-		return 0, after, nil
+		return 0, next, nil
 	}
 	if s.hooks.afterPurgeSelect != nil {
 		s.hooks.afterPurgeSelect()
