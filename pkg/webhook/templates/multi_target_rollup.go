@@ -90,16 +90,26 @@ func writeTargetRollup(sb *strings.Builder, data MultiDeploymentApplyData, g pre
 	writeFailedTargets(sb, data.Model, g)
 }
 
-// anyTargetThrottled reports whether the engine's throttler is holding back
-// any target's run of the table, so the rolled-up headline says so, as the
-// CLI's does.
-func anyTargetThrottled(cells []TableProgressData) bool {
-	for _, c := range cells {
-		if c.Throttled {
-			return true
-		}
+// targetsThrottle is the throttle of a table rolled up across the targets
+// that run it (presentation.ThrottleAcrossTargets), so the rolled-up line
+// marks and explains it as the CLI's does.
+func targetsThrottle(cells []TableProgressData) presentation.TableFacts {
+	throttles := make([]presentation.TargetThrottle, len(cells))
+	for i, c := range cells {
+		throttles[i] = presentation.TargetThrottle{Status: c.Status, Throttled: c.Throttled, Reason: c.ThrottleReason}
 	}
-	return false
+	var f presentation.TableFacts
+	f.Throttled, f.ThrottleReason = presentation.ThrottleAcrossTargets(throttles)
+	return f
+}
+
+// writeThrottleNote writes the reason the throttler gives for holding back a
+// table rolled up across targets (presentation.ThrottleNote), in the PR
+// comment's markup for a note.
+func writeThrottleNote(sb *strings.Builder, throttle presentation.TableFacts) {
+	if note, ok := presentation.ThrottleNote(throttle); ok {
+		writeTableDetails(sb, []presentation.TableDetail{note})
+	}
 }
 
 // lineRunsIndexBuild reports whether a target running the line's table is in
@@ -342,12 +352,19 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	// started.
 	var cancelled, neverStarted int
 	var running int
+	// removed counts the completed targets where SchemaBot removed the
+	// constraints the step added.
+	var removed int
 	statuses := make([]string, len(cells))
 	for i, c := range cells {
 		statuses[i] = c.Status
 		switch state.NormalizeTaskStatus(c.Status) {
 		case state.Task.Completed, state.Task.RevertWindow:
 			// A target in its revert window has completed the change.
+			if c.ConstraintsRemoved {
+				removed++
+				continue
+			}
 			done++
 		case state.Task.Pending:
 			queued++
@@ -372,11 +389,13 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	pendingWord := presentation.PendingWord(settled)
 	coverage := presentation.TargetCoverage(done, running, pending, failed, retrying, presentation.RunningCopying, pendingWord)
 	status := presentation.RollupTaskStatus(statuses)
+	throttle := targetsThrottle(cells)
 	if indexBuild && running > 0 {
 		// The percent across targets is a whole-number mean of each target's
 		// whole percent, so it has no decimals to show.
-		fmt.Fprintf(sb, "**%s**: %s%s\n", name, ui.IndexBuildProgress(presentation.IndexBuildPercentAcrossTargets(parts), apitypes.BuildWork{}), ui.ThrottledSuffix(anyTargetThrottled(cells)))
+		fmt.Fprintf(sb, "**%s**: %s%s\n", name, ui.IndexBuildProgress(presentation.IndexBuildPercentAcrossTargets(parts), apitypes.BuildWork{}), ui.ThrottledSuffix(throttle.Throttled))
 		writeDDL()
+		writeThrottleNote(sb, throttle)
 		writeMemberList(sb, presentation.TargetNoun, strip, pendingWord, presentation.RunningApplying, budget)
 		return
 	}
@@ -389,19 +408,34 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 			// headline carries only the table's progress across all of them,
 			// the way a sharded table's does.
 			fmt.Fprintf(sb, "**%s**: %s %s%s\n", name, ui.ProgressBarRowCopy(pct),
-				presentation.AcrossTargetsPercent(pct, rows.Exact(len(cells)), rows.Copied, rows.Total), ui.ThrottledSuffix(anyTargetThrottled(cells)))
+				presentation.AcrossTargetsPercent(pct, rows.Exact(len(cells)), rows.Copied, rows.Total), ui.ThrottledSuffix(throttle.Throttled))
 			writeDDL()
 			if line := rows.RowsLine(len(cells), targetsTableBytes(cells)); line != "" {
 				sb.WriteString("- " + line + "\n")
 			}
+			writeThrottleNote(sb, throttle)
 			writeMemberList(sb, presentation.TargetNoun, strip, pendingWord, presentation.RunningCopying, budget)
 			return
 		}
 	}
-	if _, _, partly := presentation.PartlyCompletedAcrossTargets(statuses); partly {
-		// Complete on some targets and queued on the rest: the change is live
-		// where it completed, so the line leads with that, not with Queued.
-		fmt.Fprintf(sb, "**%s**: %s on %d of %d targets%s\n", name, shardedTableStatusPhrase(state.Task.Completed), done, len(cells), presentation.TargetCoverage(0, 0, pending, 0, 0, presentation.RunningCopying, pendingWord))
+	// A step that completed on the targets that kept it reads as complete on
+	// those, and the targets where SchemaBot removed what it added follow it.
+	var removedTail string
+	if clause := presentation.ConstraintsRemovedClause(removed, len(cells)); clause != "" {
+		removedTail = " · " + clause
+	}
+	// The shared helper counts a target whose constraints were removed as
+	// completed, so done, which leaves those out, must be non-zero too.
+	if _, _, partly := presentation.PartlyCompletedAcrossTargets(statuses); (partly && done > 0) || (status == state.Task.Completed && done > 0 && removed > 0) {
+		// Complete on some targets and queued or removed on the rest: the
+		// change is live where it completed, so the line leads with that, not
+		// with Queued.
+		fmt.Fprintf(sb, "**%s**: %s on %d of %d targets%s%s\n", name, shardedTableStatusPhrase(state.Task.Completed), done, len(cells), presentation.TargetCoverage(0, 0, pending, 0, 0, presentation.RunningCopying, pendingWord), removedTail)
+		writeDDL()
+		return
+	}
+	if removed > 0 && status == state.Task.Completed {
+		fmt.Fprintf(sb, "**%s**: ↩ %s (%s)\n", name, presentation.ConstraintsRemovedLabel, targetNoun.Count(len(cells)))
 		writeDDL()
 		return
 	}
@@ -426,14 +460,14 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 	}
 	if status == state.Task.Cancelled {
 		phrase, coverage = cancelledTargetsLine(cancelledTargets{
-			done: done, cancelled: cancelled, neverStarted: neverStarted, pending: pending, targets: len(cells),
+			done: done, removed: removed, cancelled: cancelled, neverStarted: neverStarted, pending: pending, targets: len(cells),
 		}, phrase, settled, lists)
 	}
 	if lists {
 		// The list counts the targets, so the headline does not repeat them.
 		coverage = ""
 	}
-	fmt.Fprintf(sb, "**%s**: %s%s\n", name, phrase, coverage)
+	fmt.Fprintf(sb, "**%s**: %s%s%s\n", name, phrase, coverage, removedTail)
 	writeDDL()
 	if status == state.Task.Pending && !settled {
 		writePlannedRows(sb, targetsPlannedRows(cells), targetsTableBytes(cells), presentation.PlannedRowsSpan(len(cells)))
@@ -464,17 +498,18 @@ func anyTargetBegan(cells []TableProgressData) bool {
 // cancelledTargets counts where a table stands on each of its targets when
 // the cancel reached it: done completed it first, cancelled were stopped
 // part-way through it, neverStarted were cancelled before they started it,
-// and pending have not started it and were not cancelled.
+// and pending have not started it and were not cancelled. removed completed
+// it and had SchemaBot remove what it added, which the line names itself.
 type cancelledTargets struct {
-	done, cancelled, neverStarted, pending, targets int
+	done, removed, cancelled, neverStarted, pending, targets int
 }
 
 // cancelledTargetsLine is the phrase and coverage of a table line whose
 // rolled-up status is cancelled, given label, the table's halt as
 // presentation.HaltedAcrossTargetsLabel names it. The line reads as label
-// alone when no target completed the table, was cancelled part-way through it,
-// or is still to run it; otherwise it counts the targets the cancel stopped,
-// unless the list under the line names them.
+// alone when no target completed the table, had its constraints removed, was
+// cancelled part-way through it, or is still to run it; otherwise it counts
+// the targets the cancel stopped, unless the list under the line names them.
 //
 // A target that was not cancelled can still be queued to run the table: a
 // failure cancels only the tasks queued behind it on its own target, and the
@@ -487,7 +522,7 @@ func cancelledTargetsLine(t cancelledTargets, label string, settled, lists bool)
 	} else {
 		queued = t.pending
 	}
-	if t.done == 0 && t.cancelled == 0 && queued == 0 {
+	if t.done == 0 && t.removed == 0 && t.cancelled == 0 && queued == 0 {
 		return label, ""
 	}
 	// The counts below say which targets the cancel reached before they

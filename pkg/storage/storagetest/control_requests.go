@@ -259,9 +259,130 @@ func TestControlRequests(t *testing.T, h Harness) {
 		assert.Nil(t, row)
 	})
 
+	// stopSentAt returns a stop request for applyID sent at sentAt, by caller.
+	stopSentAt := func(t *testing.T, applyID int64, caller string, sentAt time.Time) *storage.ApplyControlRequest {
+		t.Helper()
+		metadata, _, err := storage.WithStopSentAt([]byte(`{"stopped_count":2}`), sentAt)
+		require.NoError(t, err)
+		return &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending, RequestedBy: caller,
+			Metadata: metadata,
+		}
+	}
+	requireStopSentAt := func(t *testing.T, store storage.Storage, applyID int64, want time.Time) *storage.ApplyControlRequest {
+		t.Helper()
+		row, err := store.ControlRequests().GetByOperation(t.Context(), applyID, storage.ControlOperationStop)
+		require.NoError(t, err)
+		require.NotNil(t, row, "stop request row")
+		got, found, err := row.StopSentAt()
+		require.NoError(t, err)
+		require.True(t, found, "the stop request records when it was sent")
+		assert.WithinDuration(t, want, got, time.Second, "the stop records when it was sent")
+		return row
+	}
+	startSentAt := func(t *testing.T, store storage.Storage, applyID int64, sentAt time.Time) error {
+		t.Helper()
+		_, _, err := store.ControlRequests().RequestPending(storage.WithStartSentAt(t.Context(), sentAt), &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending, RequestedBy: "start-operator",
+		})
+		return err
+	}
+	t1 := time.Date(2026, time.December, 1, 14, 30, 0, 0, time.UTC)
+	t2, t3, t4 := t1.Add(10*time.Second), t1.Add(20*time.Second), t1.Add(30*time.Second)
+
+	// StopQueuedStart_RecordsTheSentTimeWithoutAQueuedStart verifies a stop on
+	// a stopped apply with no start waiting, and no stop request yet, records
+	// itself completed with its sent time, so the write that records a start
+	// sent before it refuses that start, and one sent after it is recorded.
+	t.Run("StopQueuedStart_RecordsTheSentTimeWithoutAQueuedStart", func(t *testing.T) {
+		store := h.NewStorage(t)
+		applyID := createControlRequestApply(t, store, "control_stop_none_sent_db", "apply_control_stop_none_sent")
+
+		_, outcome, err := store.ControlRequests().StopQueuedStart(t.Context(), stopSentAt(t, applyID, "stop-operator", t2), true)
+		require.NoError(t, err)
+		assert.Equal(t, storage.QueuedStartNone, outcome)
+		row := requireStopSentAt(t, store, applyID, t2)
+		assert.Equal(t, storage.ControlRequestCompleted, row.Status)
+		assert.Equal(t, "stop-operator", row.RequestedBy)
+
+		require.ErrorIs(t, startSentAt(t, store, applyID, t1), storage.ErrStartSentBeforeLatestStop)
+		require.ErrorIs(t, startSentAt(t, store, applyID, t2), storage.ErrStartSentBeforeLatestStop, "a tie goes to the stop")
+		start, err := store.ControlRequests().GetByOperation(t.Context(), applyID, storage.ControlOperationStart)
+		require.NoError(t, err)
+		assert.Nil(t, start, "a refused start records nothing")
+		require.NoError(t, startSentAt(t, store, applyID, t3))
+		requireRequestStatus(t, store, applyID, storage.ControlOperationStart, storage.ControlRequestPending)
+	})
+
+	// StopQueuedStart_KeepsTheStopInEffect verifies a stop that finds a stop
+	// request already in effect takes only the later sent time: it keeps who
+	// sent the stop in effect and its status, and a stop delivered late does
+	// not move the time back.
+	t.Run("StopQueuedStart_KeepsTheStopInEffect", func(t *testing.T) {
+		store := h.NewStorage(t)
+		applyID := createControlRequestApply(t, store, "control_stop_in_effect_db", "apply_control_stop_in_effect")
+		_, outcome, err := store.ControlRequests().StopQueuedStart(t.Context(), stopSentAt(t, applyID, "earlier-operator", t3), true)
+		require.NoError(t, err)
+		require.Equal(t, storage.QueuedStartNone, outcome)
+
+		_, _, err = store.ControlRequests().StopQueuedStart(t.Context(), stopSentAt(t, applyID, "late-operator", t2), true)
+		require.NoError(t, err)
+		row := requireStopSentAt(t, store, applyID, t3)
+		assert.Equal(t, "earlier-operator", row.RequestedBy, "the stop in effect keeps who sent it")
+
+		_, _, err = store.ControlRequests().StopQueuedStart(t.Context(), stopSentAt(t, applyID, "later-operator", t4), true)
+		require.NoError(t, err)
+		row = requireStopSentAt(t, store, applyID, t4)
+		assert.Equal(t, "earlier-operator", row.RequestedBy)
+		assert.Equal(t, storage.ControlRequestCompleted, row.Status)
+	})
+
+	// StopQueuedStart_RecordsOverAFailedStop verifies a stop request that
+	// failed, and so did not stop the apply, is re-armed completed by a stop
+	// that finds the apply stopped, so a start sent before that stop is refused.
+	t.Run("StopQueuedStart_RecordsOverAFailedStop", func(t *testing.T) {
+		store := h.NewStorage(t)
+		applyID := createControlRequestApply(t, store, "control_stop_over_failed_db", "apply_control_stop_over_failed")
+		_, _, err := store.ControlRequests().RequestPending(t.Context(), stopRequest(applyID))
+		require.NoError(t, err)
+		require.NoError(t, store.ControlRequests().FailPending(t.Context(), applyID, storage.ControlOperationStop, "engine refused the stop"))
+
+		_, outcome, err := store.ControlRequests().StopQueuedStart(t.Context(), stopSentAt(t, applyID, "stop-operator", t2), true)
+		require.NoError(t, err)
+		assert.Equal(t, storage.QueuedStartNone, outcome)
+		row := requireStopSentAt(t, store, applyID, t2)
+		assert.Equal(t, storage.ControlRequestCompleted, row.Status)
+		require.ErrorIs(t, startSentAt(t, store, applyID, t1), storage.ErrStartSentBeforeLatestStop)
+	})
+
+	// RequestPending_RearmingAStopKeepsTheLaterSentTime verifies a stop that
+	// re-arms a settled stop request, or withdraws a queued start, never moves
+	// the recorded sent time back: a stop sent earlier but delivered later
+	// keeps the later stop's time, so a start sent between the two stays
+	// refused.
+	t.Run("RequestPending_RearmingAStopKeepsTheLaterSentTime", func(t *testing.T) {
+		store := h.NewStorage(t)
+		applyID := createControlRequestApply(t, store, "control_stop_rearm_sent_db", "apply_control_stop_rearm_sent")
+		_, _, err := store.ControlRequests().RequestPending(t.Context(), stopSentAt(t, applyID, "later-operator", t3))
+		require.NoError(t, err)
+		require.NoError(t, store.ControlRequests().CompletePending(t.Context(), applyID, storage.ControlOperationStop))
+
+		_, _, err = store.ControlRequests().RequestPending(t.Context(), stopSentAt(t, applyID, "late-operator", t1))
+		require.NoError(t, err)
+		requireStopSentAt(t, store, applyID, t3)
+		require.NoError(t, store.ControlRequests().CompletePending(t.Context(), applyID, storage.ControlOperationStop))
+		require.ErrorIs(t, startSentAt(t, store, applyID, t2), storage.ErrStartSentBeforeLatestStop)
+
+		requestStart(t, store, applyID)
+		_, outcome, err := store.ControlRequests().StopQueuedStart(t.Context(), stopSentAt(t, applyID, "late-operator", t1), true)
+		require.NoError(t, err)
+		require.Equal(t, storage.QueuedStartWithdrawn, outcome)
+		requireStopSentAt(t, store, applyID, t3)
+	})
+
 	// StopQueuedStart_WritesNothingWithoutAQueuedStart verifies a stop on a
-	// stopped apply with no start waiting records nothing: there is nothing
-	// for it to stop.
+	// stopped apply with no start waiting records nothing when it carries no
+	// sent time: there is nothing for it to stop, and it refuses no start.
 	t.Run("StopQueuedStart_WritesNothingWithoutAQueuedStart", func(t *testing.T) {
 		store := h.NewStorage(t)
 		applyID := createControlRequestApply(t, store, "control_withdraw_none_db", "apply_control_withdraw_none")

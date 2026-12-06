@@ -397,6 +397,7 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 	// size is summed the same way, since each target copies its own data.
 	var planned, plannedAll, plannedBytes int64
 	allPlanned, allSized := true, true
+	var throttles []presentation.TargetThrottle
 	for _, i := range members {
 		d := v.Model.Deployments[i]
 		tables := byMember[rolloutMemberKey{d.Deployment, d.Target}]
@@ -435,6 +436,9 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 				PlannedRows:         plannedRows,
 			})
 			allInstant = allInstant && t.IsInstant
+			if t.ConstraintsRemoved {
+				rolled.ConstraintsRemovedTargets++
+			}
 			if t.EstimatedBytes == nil {
 				allSized = false
 			} else {
@@ -467,9 +471,7 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 				rolled.ChecksumRowsTotal += t.ChecksumRowsTotal
 				rolled.ETASeconds = max(rolled.ETASeconds, t.ETASeconds)
 			}
-			if t.Throttled && !rolled.Throttled {
-				rolled.Throttled, rolled.ThrottleReason = true, t.ThrottleReason
-			}
+			throttles = append(throttles, presentation.TargetThrottle{Status: status, Throttled: t.Throttled, Reason: t.ThrottleReason})
 			if t.BuildWork.IsConcurrentIndexBuild() && state.IsState(status, state.Task.Running) {
 				// Marks the line as an index build. Its counters are one
 				// target's, so the rolled-up line draws only the bar.
@@ -479,6 +481,8 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 		}
 	}
 	rolled.Status = presentation.RollupTaskStatus(statuses)
+	rolled.ConstraintsRemoved = rolled.ConstraintsRemovedTargets > 0 && rolled.ConstraintsRemovedTargets == len(members)
+	rolled.Throttled, rolled.ThrottleReason = presentation.ThrottleAcrossTargets(throttles)
 	rolled.IsInstant = reported > 0 && allInstant
 	if allPlanned && reported > 0 {
 		rolled.EstimatedRows = &plannedAll
@@ -541,7 +545,8 @@ func formatAcrossTargetsProgress(t TableProgress) (out string, ok bool) {
 
 // formatIndexBuildAcrossTargets writes a table whose targets are building an
 // index: the bar for the build across its targets, which has no rows to
-// count, then its DDL and where each target stands.
+// count, then its DDL, the throttle's reason while one holds a target back,
+// and where each target stands.
 func formatIndexBuildAcrossTargets(t TableProgress) string {
 	var b strings.Builder
 	// The percent across targets is a whole-number mean of each target's whole
@@ -550,6 +555,7 @@ func formatIndexBuildAcrossTargets(t TableProgress) string {
 	if t.DDL != "" {
 		b.WriteString(formatTableDDL(t))
 	}
+	writeThrottleTooltip(&b, t)
 	b.WriteString(formatPartProgress(t.Shards, presentation.TargetNoun, pendingTargetsWord(t), presentation.RunningApplying))
 	return b.String()
 }
@@ -711,6 +717,9 @@ func targetsCoverage(t TableProgress) string {
 			retrying++
 		}
 	}
+	// A target whose constraints SchemaBot removed has not completed the
+	// change, so its line names it apart (presentation.ConstraintsRemovedClause).
+	done -= t.ConstraintsRemovedTargets
 	return presentation.TargetCoverage(done, running, queued, failed, retrying, runningWord(t), pendingTargetsWord(t))
 }
 

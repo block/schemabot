@@ -183,10 +183,19 @@ var planPublishVerificationFailedBlock = checkBlockReason{
 // tells the author how to get a plan instead of asking them to retry the check.
 var prFileCapExceededBlock = checkBlockReason{
 	blockingReason: checkstate.BlockPRFileCapExceeded,
-	message: "SchemaBot cannot determine whether this PR contains managed schema changes: the PR changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. " +
+	message: "SchemaBot cannot determine whether this PR contains managed schema changes. " + prFileCapExceededSentence + " " +
 		"SchemaBot fails this check closed rather than planning from a partial diff, and retrying the check returns the same incomplete list. " +
-		"Split this PR so GitHub reports the full changed-file list — if it carries schema changes, move them into their own smaller PR and SchemaBot will plan them there.",
+		prFileCapSplitAdvice,
 }
+
+// prFileCapExceededSentence and prFileCapSplitAdvice state GitHub's
+// changed-file cap and its remedy. The check summary and the plan and apply
+// comments all use them, so every surface names the cap and the fix the same
+// way.
+const (
+	prFileCapExceededSentence = "This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete."
+	prFileCapSplitAdvice      = "Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
+)
 
 var prSchemaCapBlock = checkBlockReason{
 	blockingReason: checkstate.BlockPRSchemaCapExceeded,

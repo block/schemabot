@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // planControlRetryAdvice ends a failure line whose cause may clear on a later
@@ -39,28 +40,40 @@ func planNotStartedMessage(failedStep string) string {
 
 // planReconciliationFailureMessage is the PR comment detail for a plan whose
 // check of the pull request's schema files failed. A closed pull request is a
-// refusal SchemaBot wrote, shown as it stands. A pull request past GitHub's
-// changed-file cap fails the same way on every attempt, so its line says to
-// split the pull request instead of running the command again, and a quota
-// reserve refusal names when the reads go out again. Every other failure is a
-// GitHub read or a storage read whose text stays in the server log. database
-// is empty for a plan that names no database.
+// refusal SchemaBot wrote, shown as it stands. Failures running the command
+// again cannot clear get the line from prFilesRetryCannotClearMessage. Every
+// other failure is a GitHub read or a storage read whose text stays in the
+// server log. database is empty for a plan that names no database.
 func planReconciliationFailureMessage(err error, database string) string {
 	if closed, ok := errors.AsType[*closedPRRefreshError](err); ok {
 		return closed.Error()
 	}
-	if errors.Is(err, ghclient.ErrPRFilesIncomplete) {
-		return "SchemaBot cannot plan this pull request: it changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete and running the command again returns the same list. " +
-			"Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
-	}
-	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](err); ok {
-		return "SchemaBot is holding back its remaining GitHub API quota for check runs, so the plan did not start. " +
-			"Comment the command again after the quota resets at " + quotaResetTime(refusal.ResetAt) + "."
+	if message, ok := prFilesRetryCannotClearMessage(err, "plan"); ok {
+		return message
 	}
 	if database == "" {
 		return planNotStartedMessage("check the schema files in this pull request")
 	}
 	return planNotStartedMessage(fmt.Sprintf("check the schema files in this pull request for `%s`", database))
+}
+
+// prFilesRetryCannotClearMessage is the PR comment line for a plan or apply
+// whose read of the pull request's changed files failed in a way that running
+// the command again cannot clear right away. A pull request past GitHub's
+// changed-file cap fails the same way on every attempt, so its line says to
+// split the pull request, and a quota reserve refusal names when the reads go
+// out again. command is the command that did not start, "plan" or "apply". It
+// reports false for every other failure, whose line the caller writes.
+func prFilesRetryCannotClearMessage(err error, command string) (string, bool) {
+	if errors.Is(err, ghclient.ErrPRFilesIncomplete) {
+		return "SchemaBot cannot " + command + " this pull request. " + prFileCapExceededSentence +
+			" Running the command again returns the same list. " + prFileCapSplitAdvice, true
+	}
+	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](err); ok {
+		return "SchemaBot is holding back its remaining GitHub API quota for check runs, so the " + command + " did not start. " +
+			"Comment the command again after the quota resets at " + quotaResetTime(refusal.ResetAt) + ".", true
+	}
+	return "", false
 }
 
 // planHeadVerificationFailedMessage is the PR comment line for a plan that
@@ -99,12 +112,15 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 		"the SchemaBot server logs have the cause.", command, applyID)
 }
 
-// nothingToControlMessage is the PR comment line for a stop or cancel refused
-// because the schema change has nothing left for it to act on, from the
-// refusal's error code and text. A finished schema change needs nothing more,
-// and the refusal says how it finished; a stopped one names the start that
-// resumes it.
-func nothingToControlMessage(code, refusal, applyID, environment string) (string, bool) {
+// nothingToControlMessage is the PR comment line for a control command refused
+// because there is nothing left for it to act on, from the refusal's error
+// code and text. A finished schema change needs nothing more, and the refusal
+// says how it finished; a stopped one names the start that resumes it. A start
+// sent before a later stop leaves the schema change stopped, and the line names
+// the new start that resumes it. The start carries the deployment's tenant, as
+// a command on a tenanted deployment must.
+func nothingToControlMessage(code, refusal, applyID, environment, tenant string) (string, bool) {
+	start := "`" + templates.TenantCommand("schemabot start "+applyID, environment, tenant) + "`"
 	switch code {
 	case apitypes.ErrCodeAlreadyFinished:
 		if refusal == "" {
@@ -112,7 +128,9 @@ func nothingToControlMessage(code, refusal, applyID, environment string) (string
 		}
 		return capitalizeSentence(refusal), true
 	case apitypes.ErrCodeAlreadyStopped:
-		return fmt.Sprintf("Apply `%s` is already stopped. To resume it, comment `schemabot start %s -e %s`.", applyID, applyID, environment), true
+		return fmt.Sprintf("Apply `%s` is already stopped. To resume it, comment %s.", applyID, start), true
+	case apitypes.ErrCodeStoppedAfterStart:
+		return fmt.Sprintf("A stop sent after this start keeps apply `%s` stopped. To resume it, comment %s again.", applyID, start), true
 	default:
 		return "", false
 	}
