@@ -32,7 +32,7 @@ CREATE INDEX dup_idx ON tiered (tier);`,
 	blocked := blockedReasons(t, plan)
 	require.Len(t, blocked, 2, "both tables that create dup_idx are blocked: %v", blocked)
 	for _, table := range []string{"orders", "tiered"} {
-		assert.Equal(t, "public/"+table+".sql: `orders` and `tiered` each give a relation the name `dup_idx`, and a schema can hold only one relation with a given name, so the second would fail after the first applied. Rename it in all but one of their files, then plan again.",
+		assert.Equal(t, "public/"+table+".sql: `orders` and `tiered` each give a relation the name `dup_idx`, and a schema holds one relation of a name, so the second would fail after the first applied. Rename it in all but one of their files, then plan again.",
 			blocked[table])
 	}
 	planned := plannedStatements(plan)

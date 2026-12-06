@@ -24,7 +24,7 @@ type relationNameClaimError struct {
 }
 
 func (e *relationNameClaimError) Error() string {
-	return fmt.Sprintf("%s each give a relation the name `%s`, and a schema can hold only one relation with a given name, so the second would fail after the first applied. Rename it in all but one of their files, then plan again.",
+	return fmt.Sprintf("%s each give a relation the name `%s`, and a schema holds one relation of a name, so the second would fail after the first applied. Rename it in all but one of their files, then plan again.",
 		backtickList(e.tables), e.name)
 }
 
