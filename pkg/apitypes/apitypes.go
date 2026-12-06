@@ -2701,14 +2701,18 @@ type TableProgressResponse struct {
 	// The engine's throttler is pausing this table's active phase (row copy or
 	// checksum verification). ThrottleReason names the signal for display and is
 	// empty when Throttled is false.
-	Throttled      bool                     `json:"throttled,omitempty"`
-	ThrottleReason string                   `json:"throttle_reason,omitempty"`
-	IsInstant      bool                     `json:"is_instant,omitempty"`
-	ProgressDetail string                   `json:"progress_detail,omitempty"`
-	TaskID         string                   `json:"task_id,omitempty"`
-	StartedAt      string                   `json:"started_at,omitempty"`
-	CompletedAt    string                   `json:"completed_at,omitempty"`
-	Shards         []*ShardProgressResponse `json:"shards,omitempty"`
+	Throttled      bool   `json:"throttled,omitempty"`
+	ThrottleReason string `json:"throttle_reason,omitempty"`
+	IsInstant      bool   `json:"is_instant,omitempty"`
+	// ConstraintsRemoved marks a completed table whose constraints SchemaBot
+	// removed after the apply failed or was cancelled: the statement ran, but
+	// what it added is no longer on the table.
+	ConstraintsRemoved bool                     `json:"constraints_removed,omitempty"`
+	ProgressDetail     string                   `json:"progress_detail,omitempty"`
+	TaskID             string                   `json:"task_id,omitempty"`
+	StartedAt          string                   `json:"started_at,omitempty"`
+	CompletedAt        string                   `json:"completed_at,omitempty"`
+	Shards             []*ShardProgressResponse `json:"shards,omitempty"`
 }
 
 // ShardProgressResponse contains per-shard progress for Vitess schema changes.

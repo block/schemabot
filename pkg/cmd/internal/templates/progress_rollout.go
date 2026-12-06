@@ -437,6 +437,9 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 				PlannedRows:         plannedRows,
 			})
 			allInstant = allInstant && t.IsInstant
+			if t.ConstraintsRemoved {
+				rolled.ConstraintsRemovedTargets++
+			}
 			if t.EstimatedBytes == nil {
 				allSized = false
 			} else {
@@ -479,6 +482,7 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 		}
 	}
 	rolled.Status = presentation.RollupTaskStatus(statuses)
+	rolled.ConstraintsRemoved = rolled.ConstraintsRemovedTargets > 0 && rolled.ConstraintsRemovedTargets == len(members)
 	rolled.Throttled, rolled.ThrottleReason = presentation.ThrottleAcrossTargets(throttles)
 	rolled.IsInstant = reported > 0 && allInstant
 	if allPlanned && reported > 0 {
@@ -780,6 +784,9 @@ func targetsCoverage(t TableProgress) string {
 			retrying++
 		}
 	}
+	// A target whose constraints SchemaBot removed has not completed the
+	// change, so its line names it apart (presentation.ConstraintsRemovedClause).
+	done -= t.ConstraintsRemovedTargets
 	return presentation.TargetCoverage(done, running, queued, failed, retrying, runningWord(t), pendingTargetsWord(t))
 }
 

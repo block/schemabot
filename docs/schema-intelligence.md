@@ -988,6 +988,55 @@ GET /api/progress/apply/apply-example-42
 The completed task supplies the DDL evidence; the PR URL supplies the review
 context.
 
+A completed step is not always still on the table. When an apply fails or is
+cancelled, SchemaBot removes the constraints its completed steps added that
+would otherwise go on checking the application's writes. Such a step keeps
+`"status": "completed"`, since its statement ran, and adds
+`"constraints_removed": true`; read it as undone, not as part of the schema:
+
+```sh
+schemabot status apply-example-57
+```
+
+Output excerpt:
+
+```text
+~ users: ❌ Failed
+  ALTER TABLE public.users
+      VALIDATE CONSTRAINT users_name_not_null_check;
+
+~ users: ↩ Constraint added, then removed
+  ALTER TABLE public.users
+      ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID;
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+GET /api/progress/apply/apply-example-57
+```
+
+```json
+{
+  "apply_id": "apply-example-57",
+  "state": "failed",
+  "database": "accounts",
+  "tables": [{
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+    "status": "completed",
+    "constraints_removed": true
+  }, {
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users VALIDATE CONSTRAINT users_name_not_null_check",
+    "status": "failed"
+  }]
+}
+```
+
+</details>
+
 `options` lists the options the apply was submitted with, each set to
 `"true"`: `defer_cutover`, `defer_deploy`, `skip_revert`, `allow_unsafe`, and
 `rollback`, which marks an apply that rolls back an earlier one. It is
