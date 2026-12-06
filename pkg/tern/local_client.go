@@ -2198,8 +2198,10 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		if c.config.Type == storage.DatabaseTypePostgres {
 			if history := c.newAppliedHistory(req.Environment); history != nil {
 				planReq.AppliedSchemaFiles = history.LastApplied
-				planReq.NamespacesManaged = history.managedNamespacesFunc(
-					slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces(), req.GetSelectedNamespaces())
+				if req.GetReportUnmanagedNamespaces() {
+					planReq.NamespacesManaged = history.managedNamespacesFunc(
+						slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces(), req.GetSelectedNamespaces())
+				}
 			}
 		}
 		result, err := eng.Plan(ctx, planReq)

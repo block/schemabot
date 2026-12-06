@@ -342,16 +342,46 @@ func TestPlanWithEnginePassesTheWholePolicyToTheManagedLookup(t *testing.T) {
 		logger: slog.Default(),
 	}
 	req := &ternv1.PlanRequest{
-		Environment:          "staging",
-		IgnoredNamespaces:    []string{"ignored"},
-		IgnoreNamespaces:     []string{"configured"},
-		UnselectedNamespaces: []string{"other_target"},
-		SelectedNamespaces:   []string{"removed", "ignored", "configured"},
+		Environment:               "staging",
+		IgnoredNamespaces:         []string{"ignored"},
+		IgnoreNamespaces:          []string{"configured"},
+		UnselectedNamespaces:      []string{"other_target"},
+		SelectedNamespaces:        []string{"removed", "ignored", "configured"},
+		ReportUnmanagedNamespaces: true,
 	}
 	_, err := client.planWithEngine(t.Context(), req, "testapp", schema.SchemaFiles{"live": appliedNamespace("users.sql", "CREATE TABLE users (id bigint)")})
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"removed"}, got)
+}
+
+// An internal re-plan, such as a rollback that plans only the namespaces its
+// source apply changed, does not ask which namespaces SchemaBot managed: every
+// namespace it leaves out would read as unmanaged. Its history still serves the
+// engine's removed-declaration lookups.
+func TestPlanWithEngineLooksUpManagedNamespacesOnlyForAReviewPlan(t *testing.T) {
+	var seen *engine.PlanRequest
+	eng := fakePlanEngine{planFn: func(_ context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
+		seen = req
+		return &engine.PlanResult{NoChanges: true}, nil
+	}}
+	client := &LocalClient{
+		config:         LocalConfig{Database: "testapp", Type: storage.DatabaseTypePostgres},
+		postgresEngine: eng,
+		storage:        historyUnavailableStorage{},
+		logger:         slog.Default(),
+	}
+	files := schema.SchemaFiles{"orders": appliedNamespace("orders.sql", "CREATE TABLE orders (id bigint)")}
+
+	_, err := client.planWithEngine(t.Context(), &ternv1.PlanRequest{Environment: "staging"}, "testapp", files)
+	require.NoError(t, err)
+	require.NotNil(t, seen)
+	assert.NotNil(t, seen.AppliedSchemaFiles, "the re-plan still reads what was last applied")
+	assert.Nil(t, seen.NamespacesManaged, "an internal re-plan reports no namespace as unmanaged")
+
+	_, err = client.planWithEngine(t.Context(), &ternv1.PlanRequest{Environment: "staging", ReportUnmanagedNamespaces: true}, "testapp", files)
+	require.NoError(t, err)
+	assert.NotNil(t, seen.NamespacesManaged, "a review plan looks the managed namespaces up")
 }
 
 // The history loads the database's applies once for a plan, including when no

@@ -1015,10 +1015,11 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		// narrowed plan the named member's) leaves to other targets, so an
 		// engine that diffs the whole target as one unit refuses rather than
 		// planning their live tables as drops.
-		UnselectedNamespaces: unselected,
-		SelectedNamespaces:   resolvedTarget.Namespaces,
-		IgnoreTables:         req.IgnoreTables,
-		DropTables:           req.DropTables,
+		UnselectedNamespaces:      unselected,
+		SelectedNamespaces:        resolvedTarget.Namespaces,
+		ReportUnmanagedNamespaces: true,
+		IgnoreTables:              req.IgnoreTables,
+		DropTables:                req.DropTables,
 		// Always stated, never left absent: absence tells the data plane the
 		// caller predates the grouping choice, and this caller has made one.
 		GroupedExecution: new(req.GroupedExecution),

@@ -725,6 +725,11 @@ message PlanRequest {
   // still exists, so a namespace whose directory is gone is left out of this
   // target only by being absent from this list.
   repeated string selected_namespaces = 18;
+  // Set on a plan a person reviews, so the plan reports namespaces the files
+  // leave out that SchemaBot never managed. An internal re-plan (a rollback,
+  // a dispatch or a resume) leaves it off: it plans only the namespaces its
+  // source changed, so every other namespace would read as unmanaged.
+  bool report_unmanaged_namespaces = 19;
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses

@@ -1775,8 +1775,13 @@ type PlanRequest struct {
 	// still exists, so a namespace whose directory is gone is left out of this
 	// target only by being absent from this list.
 	SelectedNamespaces []string `protobuf:"bytes,18,rep,name=selected_namespaces,json=selectedNamespaces,proto3" json:"selected_namespaces,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Set on a plan a person reviews, so the plan reports namespaces the files
+	// leave out that SchemaBot never managed. An internal re-plan (a rollback,
+	// a dispatch or a resume) leaves it off: it plans only the namespaces its
+	// source changed, so every other namespace would read as unmanaged.
+	ReportUnmanagedNamespaces bool `protobuf:"varint,19,opt,name=report_unmanaged_namespaces,json=reportUnmanagedNamespaces,proto3" json:"report_unmanaged_namespaces,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *PlanRequest) Reset() {
@@ -1926,6 +1931,13 @@ func (x *PlanRequest) GetSelectedNamespaces() []string {
 		return x.SelectedNamespaces
 	}
 	return nil
+}
+
+func (x *PlanRequest) GetReportUnmanagedNamespaces() bool {
+	if x != nil {
+		return x.ReportUnmanagedNamespaces
+	}
+	return false
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses
@@ -6382,7 +6394,7 @@ const file_tern_proto_rawDesc = "" +
 	"tableCount\x1aW\n" +
 	"\x0fNamespacesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xb7\x06\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xf7\x06\n" +
 	"\vPlanRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12H\n" +
@@ -6405,7 +6417,8 @@ const file_tern_proto_rawDesc = "" +
 	"\vdrop_tables\x18\x10 \x03(\tR\n" +
 	"dropTables\x12+\n" +
 	"\x11ignore_namespaces\x18\x11 \x03(\tR\x10ignoreNamespaces\x12/\n" +
-	"\x13selected_namespaces\x18\x12 \x03(\tR\x12selectedNamespaces\x1aT\n" +
+	"\x13selected_namespaces\x18\x12 \x03(\tR\x12selectedNamespaces\x12>\n" +
+	"\x1breport_unmanaged_namespaces\x18\x13 \x01(\bR\x19reportUnmanagedNamespaces\x1aT\n" +
 	"\x10SchemaFilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.tern.v1.SchemaFilesR\x05value:\x028\x01B\x14\n" +

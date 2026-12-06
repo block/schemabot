@@ -297,7 +297,11 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 			titled = append(titled, cases.Title(language.English).String(env))
 		}
 		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold, strings.Join(titled, " & "), templates.ANSIReset)
-		writeEnvPlan(stagingResult, envOrder[0])
+		// The combined plan belongs to no one environment, so it names none,
+		// as the PR comment's combined plan does: a namespace resolved from a
+		// templated directory differs per environment and would not leave the
+		// plans identical.
+		writeEnvPlan(stagingResult, "")
 		for _, env := range envOrder {
 			writePlanFreezes(env, results[env])
 		}

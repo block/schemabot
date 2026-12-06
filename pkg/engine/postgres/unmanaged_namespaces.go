@@ -86,10 +86,15 @@ func (c poolNamespaceCatalog) DeclarableTables(ctx context.Context, namespace st
 // renamed or moved as retired, so dropping its tables is a decision the
 // schema files have to state.
 //
-// The common case costs one catalog read. The populated schemas no schema
-// file declares are looked up in the history together, in one call, and only
-// those the history says SchemaBot managed have their tables listed, so a
-// target with a schema per tenant reads nothing more per plan.
+// Only a plan a person reviews asks (req.NamespacesManaged is nil on an
+// internal re-plan). The catalog costs one read, and the populated schemas no
+// schema file declares are looked up in the history together, in one call;
+// only those the history says SchemaBot managed have their tables listed. The
+// history lookup is not bounded by the catalog: it reads the plan of each
+// completed apply in the environment, newest first, until it has seen every
+// schema asked about. A populated schema no apply ever addressed, such as a
+// tenant's or an extension's, is never seen, so while one exists every review
+// plan reads the operations and plans of every completed apply once.
 //
 // A schema the history never addressed is the target's own, not SchemaBot's,
 // and is not disclosed. So is a schema with no table a plan could have dropped:
