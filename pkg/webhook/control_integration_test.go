@@ -346,7 +346,7 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
 	})
-	mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", func(w http.ResponseWriter, r *http.Request) {
+	recordReaction := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Content string `json:"content"`
 		}
@@ -354,7 +354,9 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 		reactions <- body.Content
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
+	}
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", recordReaction)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/43/reactions", recordReaction)
 
 	service := apiServiceForStopCommandTest(t, store, database)
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{})
@@ -377,16 +379,44 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 	assert.Equal(t, "github:alice@octocat/hello-world#1", controlReq.RequestedBy)
 	assert.Equal(t, storage.ControlRequestPending, controlReq.Status)
 
-	postStartCommand(t, h, applyIdentifier, "bob")
+	// Bob's is a comment of his own, so it is a new start command that joins
+	// the pending start rather than a re-send of alice's.
+	bobReq := buildWebhookRequest(t, webhookPayloadOpts{
+		comment:   "schemabot start " + applyIdentifier + " -e staging",
+		userLogin: "bob",
+		isPR:      true,
+		commentID: 43,
+	}, nil)
+	bobRR := httptest.NewRecorder()
+	h.ServeHTTP(bobRR, bobReq)
+	require.Equal(t, http.StatusOK, bobRR.Code)
+	assert.Contains(t, bobRR.Body.String(), "start started")
 	secondComment := readComment(t, comments)
 	assert.Contains(t, secondComment, "Start was already requested")
 	assert.Contains(t, secondComment, "@bob")
 
+	// GitHub delivers alice's comment again while the start is pending. It is
+	// the same command, so it is answered as already requested and logs no
+	// second start.
+	postStartCommand(t, h, applyIdentifier, "alice")
+	thirdComment := readComment(t, comments)
+	assert.Contains(t, thirdComment, "Start was already requested")
+	assert.Contains(t, thirdComment, "@alice")
+
 	logs, err := store.ApplyLogs().List(ctx, storage.ApplyLogFilter{ApplyID: applyID, Limit: 20})
 	require.NoError(t, err)
-	assert.True(t, applyLogContains(logs, "Start requested by user (caller: github:alice@octocat/hello-world#1)"))
-	assert.True(t, applyLogContains(logs, "Start requested by user (caller: github:bob@octocat/hello-world#1)"))
+	startLogs := map[string]int{}
+	for _, entry := range logs {
+		if strings.HasPrefix(entry.Message, "Start requested by user") {
+			startLogs[entry.Message]++
+		}
+	}
+	assert.Equal(t, map[string]int{
+		"Start requested by user (caller: github:alice@octocat/hello-world#1)": 1,
+		"Start requested by user (caller: github:bob@octocat/hello-world#1)":   1,
+	}, startLogs, "each start command logs one start, however often it is delivered")
 
+	assertReactionEventually(t, reactions)
 	assertReactionEventually(t, reactions)
 	assertReactionEventually(t, reactions)
 }
