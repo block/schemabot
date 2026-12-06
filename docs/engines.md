@@ -78,7 +78,7 @@ from there to running it.
 Use an engine directly when you have a change to run by hand. Use SchemaBot when you want
 everything around the change:
 
-- **Declarative changes:** it works out each change from the schema in your repository.
+- **Declarative, GitOps-driven changes:** your repository is the source of truth, and SchemaBot works out each change from it.
 - **Guardrails:** lint, review gates, and policies, enforced by the server.
 - **Environments:** promotion through them in order, staging before production.
 - **Control:** follow progress, then stop, time the cutover, cancel, or roll back where the engine supports it.
