@@ -1014,10 +1014,7 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 func (c *LocalClient) missingMappedNamespaceRefusal(namespace string, missing *engine.MissingNamespaceError, cause error) error {
 	c.logger.Warn("PostgreSQL pull refused: the schema a schema override maps to does not exist on the target",
 		"database", c.config.Database, "namespace", namespace, "physical_schema", missing.Namespace, "error", cause)
-	// The engine's MissingNamespaceError names the physical schema and the ones
-	// beside it. It is dropped from the cause chain so that nothing reading the
-	// refusal answers the caller with those names.
-	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(errors.New(cause.Error()),
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(&engine.ConfigurationRefusalError{Err: cause},
 		"namespace %q maps through the target's schema overrides to a schema that does not exist on the target. "+
 			"Create the mapped schema on the target, or correct the schema override for %q in the server config; the server log names the schema",
 		namespace, namespace)}

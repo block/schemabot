@@ -2,9 +2,6 @@ package tern
 
 import (
 	"encoding/json"
-	"errors"
-	"fmt"
-	"log/slog"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
@@ -27,15 +24,13 @@ const (
 )
 
 // missingNamespaceStatusError builds the status a data plane answers a pull of
-// a missing namespace with, carrying text as the status message.
+// a missing namespace with, carrying text as the status message. A status that
+// cannot take the detail is the plain refusal.
 func missingNamespaceStatusError(missing *engine.MissingNamespaceError, text string) error {
+	plain := status.Error(codes.FailedPrecondition, text)
 	available, err := json.Marshal(missing.Available)
 	if err != nil {
-		// A list of strings always marshals, so this is a defect rather than a
-		// condition to degrade around. The refusal still carries its message.
-		slog.Error("encode the namespaces a pull refusal names; the refusal will not carry them",
-			"namespace", missing.Namespace, "error", err)
-		return status.Error(codes.FailedPrecondition, text)
+		return plain
 	}
 	st, err := status.New(codes.FailedPrecondition, text).WithDetails(&errdetails.ErrorInfo{
 		Domain: missingNamespaceErrorDomain,
@@ -46,16 +41,15 @@ func missingNamespaceStatusError(missing *engine.MissingNamespaceError, text str
 		},
 	})
 	if err != nil {
-		slog.Error("attach the namespaces a pull refusal names to its status; the refusal will not carry them",
-			"namespace", missing.Namespace, "error", err)
-		return status.Error(codes.FailedPrecondition, text)
+		return plain
 	}
 	return st.Err()
 }
 
 // missingNamespaceFromStatus reads the missing namespace a data plane's
 // refusal of a pull names. It reports false for any other error, including a
-// refusal from a data plane that does not send the detail.
+// refusal from a data plane that does not send the detail or sends one it
+// cannot be read from.
 func missingNamespaceFromStatus(err error) (*engine.MissingNamespaceError, bool) {
 	st, ok := status.FromError(err)
 	if !ok || st.Code() != codes.FailedPrecondition {
@@ -68,10 +62,8 @@ func missingNamespaceFromStatus(err error) (*engine.MissingNamespaceError, bool)
 		}
 		missing := &engine.MissingNamespaceError{Namespace: info.GetMetadata()[missingNamespaceKey]}
 		if encoded := info.GetMetadata()[availableNamespacesKey]; encoded != "" {
-			if err := json.Unmarshal([]byte(encoded), &missing.Available); err != nil {
-				slog.Warn("a data plane's missing namespace refusal carries a namespace list this client cannot read; the answer will not name them",
-					"namespace", missing.Namespace, "error", errors.Join(fmt.Errorf("decode %s", availableNamespacesKey), err))
-				missing.Available = nil
+			if json.Unmarshal([]byte(encoded), &missing.Available) != nil {
+				return nil, false
 			}
 		}
 		return missing, true

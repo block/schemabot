@@ -232,7 +232,7 @@ func (s *Server) PullSchema(ctx context.Context, req *ternv1.PullSchemaRequest) 
 				"namespace", req.GetNamespace(), "context_error", ctxErr, "error", err)
 			return nil, status.FromContextError(ctxErr).Err()
 		}
-		if missing, ok := errors.AsType[*engine.MissingNamespaceError](err); ok {
+		if missing, ok := engine.CallerMissingNamespace(err); ok {
 			// The requested namespace does not exist, so every retry is refused
 			// the same way. The status names the namespaces the target has; its
 			// message is the refusal's own text when the engine worded one.

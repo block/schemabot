@@ -320,7 +320,7 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 		// A namespace the target does not have is the caller's to correct, and
 		// no retry changes the answer, so it is a 404 that names the namespaces
 		// to ask for rather than a failure the caller is told to retry.
-		if missing, ok := errors.AsType[*engine.MissingNamespaceError](err); ok {
+		if missing, ok := engine.CallerMissingNamespace(err); ok {
 			s.logger.Warn("pull schema rejected for a namespace the target does not have",
 				"database", req.Database, "environment", req.Environment, "namespace", missing.Namespace,
 				"available_count", len(missing.Available), "error", err)

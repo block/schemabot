@@ -139,8 +139,10 @@ func TestPostgresPullRefusesAMissingMappedSchemaWithTheOverrideFix(t *testing.T)
 			assert.Equal(t, `namespace "svc" maps through the target's schema overrides to a schema that does not exist on the target. `+
 				`Create the mapped schema on the target, or correct the schema override for "svc" in the server config; the server log names the schema`, text)
 			assert.NotContains(t, text, "svc-database-qa", "the physical schema stays server configuration")
-			_, namesPhysical := errors.AsType[*engine.MissingNamespaceError](err)
+			_, namesPhysical := engine.CallerMissingNamespace(err)
 			assert.False(t, namesPhysical, "no answer is built from the engine's physical schema names")
+			_, kept := errors.AsType[*engine.MissingNamespaceError](err)
+			assert.True(t, kept, "the engine's error stays in the chain")
 		})
 	}
 }

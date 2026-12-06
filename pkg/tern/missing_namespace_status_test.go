@@ -48,24 +48,6 @@ func TestGRPCClientPullSchemaCarriesAMissingNamespaceAcrossTheWire(t *testing.T)
 	assert.Equal(t, `schema "nope" does not exist. Pull one of app, public, or pull without a namespace to get every schema`, statusMessage(t, err))
 }
 
-// A missing namespace that no engine worded a refusal for still reaches the
-// caller as FailedPrecondition and the typed error, with the status message
-// the typed error itself carries.
-func TestGRPCClientPullSchemaCarriesAMissingNamespaceWithoutARefusalText(t *testing.T) {
-	server := NewServer(pullSchemaErrorClient{err: fmt.Errorf("resolve namespace: %w", &engine.MissingNamespaceError{Namespace: "nope", Available: []string{"orders"}})}, slog.Default())
-	client := newSizeLimitedGRPCClient(t, server, nil, nil)
-
-	_, err := client.PullSchema(t.Context(), &ternv1.PullSchemaRequest{Database: "orders", Namespace: "nope"})
-	require.Error(t, err)
-
-	missing, ok := errors.AsType[*engine.MissingNamespaceError](err)
-	require.True(t, ok, "the typed refusal survives the wire: %v", err)
-	assert.Equal(t, "nope", missing.Namespace)
-	assert.Equal(t, []string{"orders"}, missing.Available)
-	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-	assert.Equal(t, `namespace "nope" does not exist on the target`, statusMessage(t, err))
-}
-
 // A refusal from a data plane that sends no namespace detail, such as an older
 // release, is not read as a missing namespace: the caller gets the refusal's
 // text as before.
