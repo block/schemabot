@@ -73,6 +73,9 @@ type awsSetup struct {
 	// ExportedTo is the folder export copied the Terraform to. From then on
 	// Terraform runs there, and the CLI no longer changes the setup.
 	ExportedTo string `json:"exported_to,omitempty"`
+	// Destroyed is true once a destroy deleted everything the setup had, so
+	// the name can be created again anywhere and with either database.
+	Destroyed bool `json:"destroyed,omitempty"`
 }
 
 // refuseExported stops a command that would change a setup someone now runs
@@ -82,6 +85,29 @@ func (s awsSetup) refuseExported(command string) error {
 		return nil
 	}
 	return fmt.Errorf("%s was exported to %s and is managed there now; run Terraform in that folder instead of `%s aws %s`", s.Name, s.ExportedTo, cliname.Name(), command)
+}
+
+// liveAWSSetup is the setup a create builds on: the recorded one, unless a
+// destroy deleted it.
+func liveAWSSetup(previous *awsSetup) *awsSetup {
+	if previous == nil || previous.Destroyed {
+		return nil
+	}
+	return previous
+}
+
+// refuseMove refuses to point an existing setup at another account or
+// region. Its Terraform state is in a bucket named for its own account and
+// region, so a create with other credentials would start a second setup
+// under the same name and leave status and destroy reading the wrong one.
+func (s awsSetup) refuseMove(account, region string) error {
+	if s.Region != region {
+		return fmt.Errorf("%s is in %s, not %s; pass --region %s, or use another --name", s.Name, s.Region, region, s.Region)
+	}
+	if s.Bucket != awsdeploy.StateBucketName(account, region) {
+		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s; sign in to the account that created it, or use another --name", s.Name, s.Bucket, account)
+	}
+	return nil
 }
 
 func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
@@ -106,12 +132,18 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 	defer unlock()
-	previous, err := readAWSSetup(dir)
+	recorded, err := readAWSSetup(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if recorded != nil {
+		if err := recorded.refuseExported("create"); err != nil {
+			return err
+		}
+	}
+	previous := liveAWSSetup(recorded)
 	if previous != nil {
-		if err := previous.refuseExported("create"); err != nil {
+		if err := previous.refuseMove(account, cfg.Region); err != nil {
 			return err
 		}
 	}
@@ -410,8 +442,8 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 	if outputsErr != nil && !errors.Is(outputsErr, awsdeploy.ErrNoOutputs) {
 		return outputsErr
 	}
-	// Deletion protection comes off in its own apply, so the destroy that
-	// follows can delete the server.
+	// Deletion protection comes off the server in an apply of the server
+	// alone, so the destroy that follows can delete it.
 	setup.DeletionProtection = false
 	if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
 		return err
@@ -422,7 +454,7 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 	if err := tf.Init(ctx); err != nil {
 		return err
 	}
-	if err := tf.Apply(ctx); err != nil {
+	if _, err := tf.UnprotectDatabase(ctx); err != nil {
 		return err
 	}
 	if err := tf.Destroy(ctx); err != nil {
@@ -435,6 +467,10 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 		if err := removeAWSProfile(ctx, setup.Profile, outputs.URL); err != nil {
 			return err
 		}
+	}
+	setup.Destroyed = true
+	if err := writeAWSSetup(dir, setup); err != nil {
+		return err
 	}
 	_, _ = fmt.Fprintf(out, "\nDeleted %s. The state bucket %s stays, with the history of every change.\n", setup.Name, setup.Bucket)
 	if setup.GitHub != nil {
@@ -613,6 +649,9 @@ func loadAWSSetup(name string) (string, awsSetup, error) {
 	}
 	if err != nil {
 		return "", awsSetup{}, err
+	}
+	if setup.Destroyed {
+		return "", awsSetup{}, fmt.Errorf("%s was destroyed; `%s aws create --name %s` makes it again", name, cliname.Name(), name)
 	}
 	return dir, *setup, nil
 }
