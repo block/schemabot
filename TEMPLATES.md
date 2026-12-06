@@ -9015,7 +9015,7 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 
 *Applied by @jackjackbits at 2026-03-15 14:27:00 UTC*
 
-> ❌ **Error:** table users failed: schema change failed: canceling statement due to lock timeout
+> ❌ **Error:** table public.users failed: schema change failed: canceling statement due to lock timeout
 
 1 of 3 statements completed before failure.
 
