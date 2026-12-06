@@ -18,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/changeevents"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 const changeEventTestDeadline = 5 * time.Second
@@ -36,7 +35,7 @@ func TestChangeEventLifecycle(t *testing.T) {
 		testChangeEventLifecycle(t, db, NewMySQL)
 	})
 	t.Run("PostgreSQL", func(t *testing.T) {
-		_, db := testutil.StartSharedPostgres(t, "change_events")
+		db, _, _ := startStoragePostgres(t, "change_events")
 		applyPostgresTestSchema(t, db)
 		testChangeEventLifecycle(t, db, NewPostgres)
 	})
