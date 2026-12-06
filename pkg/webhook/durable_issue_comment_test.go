@@ -164,6 +164,7 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 		{name: "skip-revert", command: action.SkipRevert, comment: "schemabot skip-revert apply_123 -e production", message: "skip-revert queued"},
 		{name: "rollback-confirm", command: action.RollbackConfirm, comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
 		{name: "cutover", command: action.Cutover, comment: "schemabot cutover apply_123 -e production", message: "cutover queued"},
+		{name: "start", command: action.Start, comment: "schemabot start apply_123 -e production", message: "start queued"},
 		{name: "release", command: action.Release, comment: "schemabot release apply_123 -e production", message: "release queued"},
 		{name: "freeze approve", command: action.Freeze, comment: "schemabot freeze approve ovr-1a2b3c", message: "freeze queued"},
 	}
@@ -253,7 +254,7 @@ func TestDurableIssueCommentIsAcknowledgedOnlyOnceStored(t *testing.T) {
 // or deliberately handled in process, never neither: a command added to the
 // parser without a route in either place fails here rather than in review.
 func TestEveryCommentCommandHasOneDispatchRoute(t *testing.T) {
-	inProcess := []string{action.Plan, action.Help, action.Stop, action.Cancel, action.Start, action.FixLint}
+	inProcess := []string{action.Plan, action.Help, action.Stop, action.Cancel, action.FixLint}
 	for _, name := range CommandNames() {
 		_, durable := durableIssueCommentCores[name]
 		assert.NotEqual(t, durable, slices.Contains(inProcess, name),

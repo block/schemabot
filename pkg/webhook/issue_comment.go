@@ -1294,6 +1294,9 @@ var durableIssueCommentCores = map[string]func(ctx context.Context, h *Handler, 
 	action.Cutover: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
 		return h.cutoverCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
 	},
+	action.Start: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.startCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
 	action.Release: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
 		return h.releaseCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
 	},
