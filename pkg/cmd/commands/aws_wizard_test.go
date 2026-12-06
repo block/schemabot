@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -272,21 +273,22 @@ func TestAWSWizardAsksForTheProfile(t *testing.T) {
 	m := newTestAWSWizard(false, &prepared)
 	m.whoAmI = func() (awsIdentity, error) { return wizardIdentity, nil }
 	m.useProfile = func(profile string) error { used = profile; return nil }
-	m.profiles = []awsProfileChoice{
+	m.stage = awsWizardFindingProfiles
+	assert.Contains(t, stripANSI(m.render()), "Finding your AWS profiles", "the screen is up before the profiles are read")
+
+	m.run(awsWizardProfilesMsg{profiles: []awsProfileChoice{
 		{Name: "default", Detail: "1111-2222-3333 · ReadOnly"},
 		{Name: "sandbox", Detail: "1234-5678-9012 · Admin"},
 		{Name: "keys", Detail: "access keys"},
-	}
-	m.stage = awsWizardChoosingProfile
-	m.profileChoice = awsDefaultProfileChoice(m.profiles)
-
+	}})
 	view := trimLineEnds(stripANSI(m.render()))
 	assert.Contains(t, view, "Which AWS profile should SchemaBot use?\n")
 	assert.Contains(t, view, "--aws-profile or AWS_PROFILE skips this.")
 	assert.Contains(t, view, "  › default  1111-2222-3333 · ReadOnly\n")
 	assert.Contains(t, view, "    sandbox  1234-5678-9012 · Admin\n")
 	assert.Contains(t, view, "    keys     access keys\n")
-	assert.Contains(t, view, "↑/↓ choose · enter continue · esc cancel")
+	assert.NotContains(t, view, "type to filter 3", "a short list needs no filter line")
+	assert.Contains(t, view, "↑/↓ choose · type to filter · enter continue · esc cancel")
 
 	m.run(awsKey("down"))
 	m.run(awsKey("enter"))
@@ -294,6 +296,59 @@ func TestAWSWizardAsksForTheProfile(t *testing.T) {
 	assert.Equal(t, "sandbox", m.profile)
 	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
 	assert.Contains(t, stripANSI(m.render()), "AWS profile sandbox")
+}
+
+// The only profile there is is used without asking.
+func TestAWSWizardUsesTheOnlyProfile(t *testing.T) {
+	var prepared, used string
+	m := newTestAWSWizard(false, &prepared)
+	m.whoAmI = func() (awsIdentity, error) { return wizardIdentity, nil }
+	m.useProfile = func(profile string) error { used = profile; return nil }
+	m.stage = awsWizardFindingProfiles
+	m.run(awsWizardProfilesMsg{profiles: []awsProfileChoice{{Name: "sandbox"}}})
+	assert.Equal(t, "sandbox", used)
+	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
+}
+
+// A long profile list shows a window of it with a count of the rest, and
+// typing narrows it to the names that contain what was typed.
+func TestAWSWizardFiltersALongProfileList(t *testing.T) {
+	var prepared, used string
+	m := newTestAWSWizard(false, &prepared)
+	m.whoAmI = func() (awsIdentity, error) { return wizardIdentity, nil }
+	m.useProfile = func(profile string) error { used = profile; return nil }
+	m.stage = awsWizardFindingProfiles
+	profiles := []awsProfileChoice{{Name: "default", Detail: "1111-2222-3333 · ReadOnly"}}
+	for i := range 2000 {
+		profiles = append(profiles, awsProfileChoice{Name: fmt.Sprintf("team-%04d--admin", i), Detail: "access keys"})
+	}
+	profiles = append(profiles, awsProfileChoice{Name: "sandbox-dev--admin", Detail: "access keys"})
+	m.run(awsWizardProfilesMsg{profiles: profiles})
+
+	view := trimLineEnds(stripANSI(m.render()))
+	assert.Contains(t, view, "/ type to filter 2,002 profiles\n")
+	assert.Contains(t, view, "  › default           1111-2222-3333 · ReadOnly\n")
+	assert.Contains(t, view, "    team-0006--admin  access keys\n")
+	assert.NotContains(t, view, "team-0007--admin")
+	assert.Contains(t, view, "    1,994 more\n")
+
+	for _, key := range "sandbox" {
+		m.run(tea.KeyPressMsg{Code: key, Text: string(key)})
+	}
+	view = trimLineEnds(stripANSI(m.render()))
+	assert.Contains(t, view, "/ sandbox  1 of 2,002\n")
+	assert.Contains(t, view, "  › sandbox-dev--admin  access keys\n")
+	assert.NotContains(t, view, "default")
+
+	m.run(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	assert.Contains(t, stripANSI(m.render()), "No profile name contains sandboxx.")
+	m.run(awsKey("enter"))
+	assert.Equal(t, awsWizardChoosingProfile, m.stage, "enter does nothing while no profile matches")
+
+	m.run(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	m.run(awsKey("enter"))
+	assert.Equal(t, "sandbox-dev--admin", used)
+	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
 }
 
 // Credentials that need a sign-in the AWS CLI cannot run end the wizard

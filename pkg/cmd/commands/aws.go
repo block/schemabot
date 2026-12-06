@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -134,10 +135,11 @@ func (s awsSetup) signInHint() string {
 func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	out := os.Stdout
 	style := newAWSStyles(out)
-	terraform, err := awsdeploy.FindTerraform(ctx)
-	if err != nil {
-		return err
-	}
+	// Checking Terraform runs it, which takes a moment, so it runs while
+	// the wizard draws and asks; the plan waits for it.
+	findTerraform := sync.OnceValues(func() (string, error) { return awsdeploy.FindTerraform(ctx) })
+	// Its error reaches the operator from the plan, which calls it again.
+	go func() { _, _ = findTerraform() }()
 	dir, err := awsSetupDir(cmd.Name)
 	if err != nil {
 		return err
@@ -166,6 +168,9 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 				return awsCreatePlan{}, nil, err
 			}
 		}
+		if _, err := findTerraform(); err != nil {
+			return awsCreatePlan{}, nil, err
+		}
 		return cmd.plan(ctx, g, dir, previous, identity, engine)
 	}
 
@@ -176,7 +181,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	if recorded != nil {
 		recordedProfile = recorded.AWSProfile
 	}
-	profiles, err := cmd.settleProfile(ctx, recordedProfile, asks)
+	choose, err := cmd.settleProfile(ctx, recordedProfile, asks)
 	if err != nil {
 		return err
 	}
@@ -186,11 +191,11 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			return err
 		}
 		plan, checkout, err = runAWSCreateWizard(ctx, awsWizardInput{
-			whoAmI:       func() (awsIdentity, error) { return awsWhoAmI(ctx, cmd.Region) },
-			prepare:      prepare,
-			engine:       engine,
-			engineSource: engineSource,
-			profiles:     profiles,
+			whoAmI:        func() (awsIdentity, error) { return awsWhoAmI(ctx, cmd.Region) },
+			prepare:       prepare,
+			engine:        engine,
+			engineSource:  engineSource,
+			chooseProfile: choose,
 		})
 		if err != nil {
 			return err
@@ -229,6 +234,10 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	defer utils.CloseAndLog(logFile)
 	s3Client := s3.NewFromConfig(cfg)
+	terraform, err := findTerraform()
+	if err != nil {
+		return err
+	}
 	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: logFile, Stderr: logFile}
 	var outputs awsdeploy.Outputs
 	var madeDefault bool
@@ -499,28 +508,29 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 
 // settleProfile picks the AWS profile create signs in with when nobody
 // needs to be asked: the one named, the one the setup used, or the only one
-// there is. Otherwise it returns the profiles for the wizard to ask about,
-// or, with nobody to ask, leaves the AWS SDK's default profile in place.
-func (cmd *AWSCreateCmd) settleProfile(ctx context.Context, recorded string, asks bool) ([]awsProfileChoice, error) {
+// there is. With someone to ask it returns true, and the wizard finds the
+// profiles while its screen is up; with nobody to ask, several profiles
+// leave the AWS SDK's default profile in place.
+func (cmd *AWSCreateCmd) settleProfile(ctx context.Context, recorded string, asks bool) (bool, error) {
 	if profile, decided := settleAWSProfile(cmd.AWSProfile, recorded); decided {
 		if profile == "" {
 			slog.Debug("AWS access keys in the environment; no AWS profile is used")
-			return nil, nil
+			return false, nil
 		}
-		return nil, useAWSProfile(profile)
+		return false, useAWSProfile(profile)
+	}
+	if asks {
+		return true, nil
 	}
 	profiles, err := listAWSProfiles(ctx)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	switch {
-	case len(profiles) == 1:
-		return nil, useAWSProfile(profiles[0].Name)
-	case len(profiles) > 1 && asks:
-		return profiles, nil
+	if len(profiles) == 1 {
+		return false, useAWSProfile(profiles[0].Name)
 	}
 	slog.Debug("no AWS profile named and nobody to ask; the AWS SDK picks its default", "profiles", len(profiles))
-	return nil, nil
+	return false, nil
 }
 
 // fixedEngine is the database when nobody needs to be asked: the one the

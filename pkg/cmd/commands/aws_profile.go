@@ -107,41 +107,67 @@ func awsSharedProfile(ctx context.Context, name string) (awsconfig.SharedConfig,
 	})
 }
 
-// listAWSProfiles is every profile in the AWS config and credentials files,
-// default first and the rest by name. It reads the files alone and never
-// calls AWS, which would be slow and would start a sign-in for every SSO
-// profile.
+// listAWSProfiles is every profile in the AWS config and credentials files:
+// the config file's first, default leading and the rest by name, then those
+// only the credentials file names, by name. It reads the files alone and
+// never calls AWS, which would be slow and would start a sign-in for every
+// SSO profile. Tools that sign in through a browser can write thousands of
+// profiles into the credentials file, so it reads that file once, and the
+// detail of each profile comes from the config file alone.
 func listAWSProfiles(ctx context.Context) ([]awsProfileChoice, error) {
 	config, credentials := awsConfigFiles()
 	// The SDK reads one profile at a time and has no list, so the names
-	// come from the section headers, and the SDK reads each profile.
-	names, err := awsProfileNames(config, true)
+	// come from the section headers, and the SDK reads each configured one.
+	configured, err := awsProfileNames(config, true)
 	if err != nil {
 		return nil, err
 	}
-	more, err := awsProfileNames(credentials, false)
+	keyed, err := awsProfileNames(credentials, false)
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	var unique []string
-	for _, name := range append(names, more...) {
+	hasKeys := make(map[string]bool, len(keyed))
+	for _, name := range keyed {
+		hasKeys[name] = true
+	}
+	configured = sortedUnique(configured, true)
+	choices := make([]awsProfileChoice, 0, len(configured)+len(keyed))
+	inConfig := make(map[string]bool, len(configured))
+	for _, name := range configured {
+		inConfig[name] = true
+		detail := awsProfileDetail(ctx, config, name)
+		if detail == "" && hasKeys[name] {
+			detail = "access keys"
+		}
+		choices = append(choices, awsProfileChoice{Name: name, Detail: detail})
+	}
+	for _, name := range sortedUnique(keyed, false) {
+		if !inConfig[name] {
+			// The credentials file holds nothing but keys.
+			choices = append(choices, awsProfileChoice{Name: name, Detail: "access keys"})
+		}
+	}
+	return choices, nil
+}
+
+// sortedUnique sorts names and drops repeats, putting default first when
+// defaultFirst says so.
+func sortedUnique(names []string, defaultFirst bool) []string {
+	seen := make(map[string]bool, len(names))
+	unique := make([]string, 0, len(names))
+	for _, name := range names {
 		if !seen[name] {
 			seen[name] = true
 			unique = append(unique, name)
 		}
 	}
 	sort.SliceStable(unique, func(i, j int) bool {
-		if (unique[i] == "default") != (unique[j] == "default") {
+		if defaultFirst && (unique[i] == "default") != (unique[j] == "default") {
 			return unique[i] == "default"
 		}
 		return unique[i] < unique[j]
 	})
-	choices := make([]awsProfileChoice, 0, len(unique))
-	for _, name := range unique {
-		choices = append(choices, awsProfileChoice{Name: name, Detail: awsProfileDetail(ctx, name)})
-	}
-	return choices, nil
+	return unique
 }
 
 // awsProfileNames reads the profile names from one AWS file's section
@@ -188,10 +214,16 @@ func awsProfileNames(path string, config bool) ([]string, error) {
 	return names, nil
 }
 
-// awsProfileDetail says where a profile signs in, as far as the files say:
-// the account and role of an SSO or role profile, or how it signs in.
-func awsProfileDetail(ctx context.Context, name string) string {
-	shared, err := awsSharedProfile(ctx, name)
+// awsProfileDetail says where a profile in the config file signs in, as far
+// as that file says: the account and role of an SSO or role profile, or how
+// it signs in. It leaves the credentials file out, which only adds keys and
+// can be large enough to make reading it once per profile take minutes.
+func awsProfileDetail(ctx context.Context, config, name string) string {
+	shared, err := awsconfig.LoadSharedConfigProfile(ctx, name, func(o *awsconfig.LoadSharedConfigOptions) {
+		o.ConfigFiles = []string{config}
+		// An empty list, not nil: nil means the default credentials file.
+		o.CredentialsFiles = []string{}
+	})
 	if err != nil {
 		slog.Debug("read an AWS profile for the profile list", "profile", name, "error", err)
 		return ""
@@ -207,8 +239,6 @@ func awsProfileDetail(ctx context.Context, name string) string {
 		return formatAWSAccount(role.AccountID) + " · " + strings.TrimPrefix(role.Resource, "role/")
 	case shared.LoginSession != "":
 		return "console sign-in"
-	case shared.Credentials.HasKeys():
-		return "access keys"
 	}
 	return ""
 }

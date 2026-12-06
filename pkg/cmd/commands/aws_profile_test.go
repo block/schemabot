@@ -1,8 +1,10 @@
 package commands
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,9 +27,10 @@ func clearAWSProfileEnv(t *testing.T) (config, credentials string) {
 	return config, credentials
 }
 
-// The profile list comes from both AWS files: default first, then by name,
-// each with the account and role or the way it signs in, and without the
-// sections that are not profiles.
+// The profile list comes from both AWS files: the config file's first,
+// default leading and the rest by name, then the profiles only the
+// credentials file has. Each shows the account and role or the way it signs
+// in, and the sections that are not profiles are left out.
 func TestAWSProfilesComeFromTheConfigFiles(t *testing.T) {
 	config, credentials := clearAWSProfileEnv(t)
 	require.NoError(t, os.WriteFile(config, []byte(`[profile sandbox]
@@ -63,9 +66,29 @@ aws_secret_access_key = secret
 	assert.Equal(t, []awsProfileChoice{
 		{Name: "default", Detail: "1111-2222-3333 · ReadOnly"},
 		{Name: "console", Detail: "console sign-in"},
-		{Name: "keys", Detail: "access keys"},
 		{Name: "sandbox", Detail: "1234-5678-9012 · Admin"},
+		{Name: "keys", Detail: "access keys"},
 	}, profiles)
+}
+
+// Tools that sign in through a browser can write tens of thousands of
+// profiles into the credentials file. Listing them reads that file once, so
+// the list arrives without a wait that grows with every profile.
+func TestAWSProfilesFromALargeCredentialsFile(t *testing.T) {
+	config, credentials := clearAWSProfileEnv(t)
+	require.NoError(t, os.WriteFile(config, []byte("[default]\nregion = us-west-2\n"), 0o600))
+	var file strings.Builder
+	for i := range 20000 {
+		fmt.Fprintf(&file, "[team-%05d--admin]\naws_access_key_id = AKIDEXAMPLE\naws_secret_access_key = secret\naws_session_token = token\n\n", i)
+	}
+	require.NoError(t, os.WriteFile(credentials, []byte(file.String()), 0o600))
+
+	profiles, err := listAWSProfiles(t.Context())
+	require.NoError(t, err)
+	require.Len(t, profiles, 20001)
+	assert.Equal(t, awsProfileChoice{Name: "default"}, profiles[0])
+	assert.Equal(t, awsProfileChoice{Name: "team-00000--admin", Detail: "access keys"}, profiles[1])
+	assert.Equal(t, awsProfileChoice{Name: "team-19999--admin", Detail: "access keys"}, profiles[20000])
 }
 
 // Without AWS files there is nothing to choose from.
@@ -106,33 +129,35 @@ func TestAWSProfileSettlesWithoutAsking(t *testing.T) {
 	assert.Equal(t, "flag", profile)
 }
 
-// Create uses the only profile there is, asks about several when someone
-// is at the terminal, and otherwise leaves the SDK's default in place.
+// Create uses a named profile or the one the setup was created with. With
+// nothing named, it leaves the choice to the wizard when someone is at the
+// terminal; otherwise it uses the only profile there is, and with several
+// leaves the SDK's default in place.
 func TestAWSCreateSettlesTheProfile(t *testing.T) {
 	config, _ := clearAWSProfileEnv(t)
 	require.NoError(t, os.WriteFile(config, []byte("[profile only]\nregion = us-west-2\n"), 0o600))
 	cmd := &AWSCreateCmd{}
-	profiles, err := cmd.settleProfile(t.Context(), "", true)
+	choose, err := cmd.settleProfile(t.Context(), "", true)
 	require.NoError(t, err)
-	assert.Empty(t, profiles)
+	assert.True(t, choose, "the wizard finds the profiles while its screen is up")
+	assert.Empty(t, os.Getenv("AWS_PROFILE"))
+
+	choose, err = cmd.settleProfile(t.Context(), "", false)
+	require.NoError(t, err)
+	assert.False(t, choose)
 	assert.Equal(t, "only", os.Getenv("AWS_PROFILE"))
 	assert.Equal(t, "only", awsEnvProfile(), "the setup records the profile create used")
 
 	t.Setenv("AWS_PROFILE", "")
 	require.NoError(t, os.WriteFile(config, []byte("[default]\n[profile sandbox]\n"), 0o600))
-	profiles, err = cmd.settleProfile(t.Context(), "", true)
+	choose, err = cmd.settleProfile(t.Context(), "", false)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"default", "sandbox"}, []string{profiles[0].Name, profiles[1].Name})
-	assert.Empty(t, os.Getenv("AWS_PROFILE"))
-
-	profiles, err = cmd.settleProfile(t.Context(), "", false)
-	require.NoError(t, err)
-	assert.Empty(t, profiles)
+	assert.False(t, choose)
 	assert.Empty(t, os.Getenv("AWS_PROFILE"), "with nobody to ask, the SDK's default stays")
 
-	profiles, err = cmd.settleProfile(t.Context(), "sandbox", true)
+	choose, err = cmd.settleProfile(t.Context(), "sandbox", true)
 	require.NoError(t, err)
-	assert.Empty(t, profiles)
+	assert.False(t, choose)
 	assert.Equal(t, "sandbox", os.Getenv("AWS_PROFILE"), "a setup signs in with the profile it was created with")
 }
 
