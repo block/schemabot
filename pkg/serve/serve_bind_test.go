@@ -315,3 +315,25 @@ func TestServeServesEachHandlerOnItsOwnBoundPort(t *testing.T) {
 		require.FailNowf(t, "run did not stop", "the server did not shut down within %s", runShutdownDeadline)
 	}
 }
+
+// A server that reads its GitHub events from the App's delivery log runs
+// where nothing outside the machine is meant to reach it, so its API and
+// metrics listen on loopback only. Without --poll it listens on every
+// interface, as a server GitHub sends webhooks to must.
+func TestPollingServerListensOnLoopbackOnly(t *testing.T) {
+	polling := &Server{pollDeliveries: true}
+	l, err := polling.listener()(t.Context(), "http", "0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, l.Close()) })
+	addr, ok := l.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	assert.True(t, addr.IP.IsLoopback(), "listening on %s", addr)
+
+	webhooks := &Server{}
+	l2, err := webhooks.listener()(t.Context(), "http", "0")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, l2.Close()) })
+	addr2, ok := l2.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	assert.False(t, addr2.IP.IsLoopback(), "listening on %s", addr2)
+}

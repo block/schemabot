@@ -135,7 +135,7 @@ func (c *LocalClient) executeGroupedApply(ctx context.Context, apply *storage.Ap
 			if pauseErr := c.markApplyRetryableWithTasks(ctx, apply, tasks, err.Error()); pauseErr != nil {
 				return pauseErr
 			}
-			logger.Warn("apply paused for operator retry", append(apply.MutableLogAttrs(), "mode", mode, "error", err)...)
+			logger.Warn(retryPauseLogLine(storage.MaxRecoveryAttempts-apply.Attempt), append(apply.MutableLogAttrs(), "mode", mode, "error", err)...)
 			return nil
 		}
 		if failErr := c.failApplyAndNotify(ctx, apply, tasks, err.Error()); failErr != nil {
@@ -332,7 +332,7 @@ func (c *LocalClient) completeTasklessGroupedApply(ctx context.Context, apply *s
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 		message, state.Apply.Running, state.Apply.Completed)
 	metrics.AdjustActiveApplies(ctx, -1, apply.Database, apply.Deployment, apply.Environment)
-	c.notifyTerminalObserver(apply, nil)
+	c.notifyTerminalObserver(ctx, apply, nil)
 	return nil
 }
 
@@ -1381,7 +1381,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		}
 		switch {
 		case retryableFailure:
-			logger.Warn("apply paused for operator retry",
+			logger.Warn(retryPauseLogLine(storage.MaxRecoveryAttempts-apply.Attempt),
 				"mode", groupedApplyMode(apply, options), "error", apply.ErrorMessage, "task_count", len(tasks))
 		case state.IsState(apply.State, state.Apply.Failed):
 			logger.Error("apply failed",
@@ -1392,7 +1392,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		}
 		eventMessage := fmt.Sprintf("Apply completed with state: %s", apply.State)
 		if retryableFailure {
-			eventMessage = "Apply paused for operator retry after retryable engine failure"
+			eventMessage = retryPauseMessage(storage.MaxRecoveryAttempts-apply.Attempt, apply.ErrorMessage)
 		}
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 			eventMessage, ps.lastTaskState, apply.State)
@@ -1404,7 +1404,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			return true
 		}
 
-		c.notifyTerminalObserver(apply, tasks)
+		c.notifyTerminalObserver(ctx, apply, tasks)
 		return true
 	}
 

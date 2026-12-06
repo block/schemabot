@@ -5,18 +5,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
 
 // View implements tea.Model.
-func (m WatchModel) View() string {
+// View is the screen as Bubble Tea draws it.
+func (m WatchModel) View() tea.View {
+	return tea.NewView(m.render())
+}
+
+func (m WatchModel) render() string {
 	if m.detached {
 		return m.detachedView()
 	}
@@ -184,7 +191,7 @@ func (m WatchModel) progressSections() (string, string) {
 	case state.IsState(m.state, state.Apply.Cancelled):
 		f.WriteString("\n\n")
 		f.WriteString("🚫 Schema change cancelled.\n")
-		f.WriteString("The deploy request has been cancelled. Start a new apply to retry.\n")
+		f.WriteString(cancelledNextStep(m.engine) + "\n")
 		m.writeLeftConstraints(&f, false)
 	case state.IsState(m.state, state.Apply.Reverted):
 		f.WriteString("\n\n")
@@ -219,7 +226,7 @@ func (m WatchModel) progressSections() (string, string) {
 		if m.applyID != "" {
 			f.WriteString(templates.FormatNextCommand(templates.ResumeLabel, templates.ControlCommand("start", m.applyID, m.environment)))
 		} else {
-			fmt.Fprintf(&f, "Use '%s' to find the apply ID.\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
+			fmt.Fprintf(&f, "Use '%s' to find the apply ID.\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
 		}
 	case isCuttingOver:
 		// During cutover, show minimal footer - no detach/stop allowed
@@ -247,7 +254,7 @@ func (m WatchModel) progressSections() (string, string) {
 			if m.applyID != "" {
 				fmt.Fprintf(&f, "To proceed: %s\n", templates.ControlCommand("start", m.applyID, m.environment))
 			} else {
-				fmt.Fprintf(&f, "To find the apply ID: %s\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
+				fmt.Fprintf(&f, "To find the apply ID: %s\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
 			}
 			f.WriteString("Watching for deploy... (ESC to detach)\n")
 		}
@@ -261,7 +268,7 @@ func (m WatchModel) progressSections() (string, string) {
 			if m.applyID != "" {
 				fmt.Fprintf(&f, "To proceed: %s\n", templates.ControlCommand("cutover", m.applyID, m.environment))
 			} else {
-				fmt.Fprintf(&f, "To find the apply ID: %s\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
+				fmt.Fprintf(&f, "To find the apply ID: %s\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
 			}
 			f.WriteString("Watching for cutover... (ESC to detach)\n")
 		}
@@ -273,8 +280,25 @@ func (m WatchModel) progressSections() (string, string) {
 			f.WriteString("SchemaBot is recovering after restart.\n")
 			f.WriteString("Cutover will be available once recovery completes. (ESC to detach)\n")
 		}
+	case state.IsState(m.state, state.Apply.FailedRetryable):
+		// The attempt that just failed says why, and SchemaBot retries it on
+		// its own, so the reason reads as a warning rather than a failure.
+		// No stop or cancel acts until the retry starts, so the footer offers
+		// only detach.
+		f.WriteString("\n\n")
+		if line := m.retryingLine(); line != "" && shardFailureCallout == "" {
+			f.WriteString(line + "\n\n")
+		}
+		dimStyle := lipgloss.NewStyle().Faint(true)
+		f.WriteString(dimStyle.Render("ESC to detach"))
+		f.WriteString("\n")
 	case state.IsRunningApplyState(m.state):
 		f.WriteString("\n\n")
+		// A table waiting to retry while others run carries the same reason
+		// on the apply.
+		if line := m.retryingLine(); line != "" && shardFailureCallout == "" && tableRetrying(m.tables) {
+			f.WriteString(line + "\n\n")
+		}
 		f.WriteString(m.formatFooter())
 		f.WriteString("\n")
 		if m.sharded && templates.ShardFailedWhileRunning(m.state, m.operations, m.tables, m.released) {
@@ -287,6 +311,7 @@ func (m WatchModel) progressSections() (string, string) {
 		f.WriteString("\n")
 	}
 
+	f.WriteString(m.cancelConfirmationFooter())
 	f.WriteString(m.changeGateFooter())
 
 	// Fetch error during active progress (mid-flight). State and tables are
@@ -298,6 +323,63 @@ func (m WatchModel) progressSections() (string, string) {
 	}
 
 	return b.String(), f.String()
+}
+
+// cancelledNextStep is the line under a cancelled apply. Only a PlanetScale
+// apply has a deploy request to name.
+func cancelledNextStep(engine string) string {
+	if strings.EqualFold(engine, storage.EnginePlanetScale) {
+		return "The deploy request has been cancelled. Start a new apply to make the change."
+	}
+	return "Start a new apply to make the change."
+}
+
+// retryingLine is why the apply is retrying, from the attempt that failed,
+// as the progress command prints it, or "" when the server gave no reason or
+// the last poll failed, since the fetch error then explains the screen. It
+// reads the apply's own error, never a poll or control request error, as
+// presentation.RetryReason shows it, the way the log-line watcher and the
+// progress command do.
+func (m WatchModel) retryingLine() string {
+	if m.consecutiveErrors > 0 || m.followFailed {
+		return ""
+	}
+	reason := presentation.RetryReason(m.applyError, tableNames(m.tables), retryingTables(m.tables))
+	if reason == "" {
+		return ""
+	}
+	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
+	return warn.Render(m.wrapToWindow("Retrying: " + reason))
+}
+
+// tableNames lists the tables' names.
+func tableNames(tables []templates.TableProgress) []string {
+	names := make([]string, len(tables))
+	for i, table := range tables {
+		names[i] = table.TableName
+	}
+	return names
+}
+
+// retryingTables counts the tables waiting for SchemaBot to retry them.
+func retryingTables(tables []templates.TableProgress) int {
+	retrying := 0
+	for _, table := range tables {
+		if state.IsState(table.Status, state.Task.FailedRetryable) {
+			retrying++
+		}
+	}
+	return retrying
+}
+
+// tableRetrying reports whether a table waits for SchemaBot to retry it.
+func tableRetrying(tables []templates.TableProgress) bool {
+	for _, table := range tables {
+		if state.IsState(table.Status, state.Task.FailedRetryable) {
+			return true
+		}
+	}
+	return false
 }
 
 // fetchErrorLine formats the fetch error with consecutive failure count.
@@ -370,6 +452,22 @@ func (m WatchModel) formatFooter() string {
 		return dimStyle.Render("ESC detach")
 	}
 }
+
+// cancelConfirmationFooter asks the operator to press y before the watcher
+// sends a cancel, which cannot be resumed, and is empty when no question is
+// pending. Every view renders it on its own, whatever footer its state shows,
+// since y cancels whether or not the question was seen. It is wrapped to the window because the inline renderer cuts long
+// lines, which would hide how to answer.
+func (m WatchModel) cancelConfirmationFooter() string {
+	if !m.cancelConfirming {
+		return ""
+	}
+	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
+	return "\n" + warn.Render(m.wrapToWindow(cancelConfirmationPrompt)) + "\n"
+}
+
+// cancelConfirmationPrompt is the question c asks.
+const cancelConfirmationPrompt = "Cancel this apply? It cannot be resumed, and the work done so far is lost. Press y to cancel it, or any other key to keep it running."
 
 // stopCommand names the command the watcher offers for the work in flight:
 // stop on the s key, cancel on the c key, or none where the engine can end
@@ -448,7 +546,7 @@ func (m WatchModel) detachedView() string {
 			fmt.Fprintf(&b, "To cancel:   %s\n", templates.ControlCommand(command, m.applyID, m.environment))
 		}
 	} else {
-		fmt.Fprintf(&b, "Find apply:  %s\n", cliname.Command("status", "-d", m.database, "-e", m.environment))
+		fmt.Fprintf(&b, "Find apply:  %s\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
 	}
 	return b.String()
 }

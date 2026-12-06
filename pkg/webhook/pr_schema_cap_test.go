@@ -39,6 +39,8 @@ type schemaCapTestFixture struct {
 	truncated  atomic.Bool
 	labels     atomic.Bool
 	fileReads  atomic.Int64
+	// comments holds the bodies of the first PR comments posted.
+	comments chan string
 }
 
 type schemaCapTestStore struct {
@@ -76,7 +78,7 @@ func newSchemaCapTestFixture(t *testing.T, configs, local int, policy api.PRSche
 	store := &schemaCapTestStore{durableWebhookTestStorage: durableWebhookTestStorage{settings: settings}, plans: plans}
 	service := api.New(store, cfg, map[string]tern.Client{"remote/staging": planner}, logger)
 	h := NewHandler(service, &fakeClientFactory{client: client}, nil, logger, WithInsecureSkipSignatureVerification())
-	f := &schemaCapTestFixture{Handler: h, client: client, mux: mux, settings: settings, plans: plans}
+	f := &schemaCapTestFixture{Handler: h, client: client, mux: mux, settings: settings, plans: plans, comments: make(chan string, 8)}
 	f.head.Store("head")
 	f.base.Store("main")
 	f.defaultTip.Store("base")
@@ -135,7 +137,15 @@ func newSchemaCapTestFixture(t *testing.T, configs, local int, policy api.PRSche
 		content := "database: " + r.PathValue("db") + "\ntype: mysql\n"
 		assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"type": "file", "encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(content))}))
 	})
-	mux.HandleFunc("POST "+repoPath+"/issues/1/comments", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST "+repoPath+"/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Body string `json:"body"`
+		}
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		select {
+		case f.comments <- body.Body:
+		default:
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprint(w, `{"id":5}`)
 	})

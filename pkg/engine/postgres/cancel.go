@@ -316,7 +316,7 @@ func (e *Engine) cancelStepAwaitingLock(ctx context.Context, key string, tracked
 	single, tracker, logger, bound := tracked.singleTransactionStep, tracked.tracker, tracked.logger, tracked.validationBound
 	e.mu.Unlock()
 	if !single {
-		return nil, cancelUnsupported(bound)
+		return nil, runningStepCancelDecline(single, false, bound)
 	}
 	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), executorProgressReadTimeout)
 	snapshot, err := tracker.Progress(readCtx)
@@ -329,8 +329,8 @@ func (e *Engine) cancelStepAwaitingLock(ctx context.Context, key string, tracked
 			"task_id", key, "error", err)
 	}
 	wait := snapshot.Detail.LockHolderWait
-	if wait == nil {
-		return nil, cancelUnsupported(bound)
+	if decline := runningStepCancelDecline(single, wait != nil, bound); decline != nil {
+		return nil, decline
 	}
 
 	e.mu.Lock()
@@ -367,6 +367,18 @@ func (e *Engine) markSingleTransactionStep(key string) {
 	}
 }
 
+// runningStepCancelDecline is the decline a cancel gets from a step other
+// than an index build, or nil when the cancel can act: the step runs one
+// transactional statement and is still waiting outside the lock queue for a
+// conflicting session to end. Cancel and the progress poll both decide with
+// it, so the hint a poll publishes is the answer a cancel would get.
+func runningStepCancelDecline(singleTransaction, waitingForLock bool, validationBound time.Duration) error {
+	if singleTransaction && waitingForLock {
+		return nil
+	}
+	return cancelUnsupported(validationBound)
+}
+
 // cancelUnsupported is the refusal for a cancel of a running statement that
 // is not an index build. It declines for the running step only: the step
 // ends on its own, and a step queued behind it has not started. A constraint
@@ -375,7 +387,7 @@ func (e *Engine) markSingleTransactionStep(key string) {
 // still checks new writes.
 func cancelUnsupported(validationBound time.Duration) error {
 	if validationBound > 0 {
-		return engine.NewRunningStepDeclineError("a running constraint validation cannot be cancelled: it ends on its own within %s (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", ui.FormatHumanDuration(validationBound))
+		return engine.NewRunningStepDeclineError("A running constraint validation cannot be cancelled: it ends on its own within %s, and leaves the constraint NOT VALID if the scan does not finish", ui.FormatHumanDuration(validationBound))
 	}
-	return engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")
+	return engine.NewRunningStepDeclineError("A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")
 }

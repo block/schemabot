@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -38,7 +39,7 @@ func newEnumTypeClient(t *testing.T, database string) (*LocalClient, storage.Sto
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	_, err := db.ExecContext(t.Context(), `
 		CREATE TYPE public.order_status AS ENUM ('new', 'shipped');
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, status public.order_status NOT NULL)`)
@@ -97,9 +98,9 @@ func TestLocalClientEnumTypeFilePlanAndApply(t *testing.T) {
 		assert.Equal(t, wantDDL[i], change.Ddl)
 		assert.Equal(t, wantType[i], change.ChangeType)
 	}
-	assert.Equal(t, []string{"Rollback keeps the label `'packed'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[0].Notes,
+	assert.Equal(t, []string{presentation.RollbackKeepsLabelNote}, changes[0].Notes,
 		"the plan says a rollback keeps each label before anyone applies it")
-	assert.Equal(t, []string{"Rollback keeps the label `'delivered'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[1].Notes)
+	assert.Equal(t, []string{presentation.RollbackKeepsLabelNote}, changes[1].Notes)
 	assert.Empty(t, changes[2].Notes)
 
 	result, err := client.Apply(t.Context(), &ternv1.ApplyRequest{PlanId: plan.PlanId, Environment: localClientTestEnvironment, DdlChanges: changes})

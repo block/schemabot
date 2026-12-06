@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -2062,7 +2063,7 @@ func (c *LocalClient) finalizeSequentialApply(ctx context.Context, apply *storag
 				"error", err)
 			storedTasks = nil
 		}
-		c.notifyTerminalObserver(apply, storedTasks)
+		c.notifyTerminalObserver(ctx, apply, storedTasks)
 		return nil
 	}
 	previousState := apply.State
@@ -2127,7 +2128,7 @@ func (c *LocalClient) finalizeSequentialApply(ctx context.Context, apply *storag
 		return nil
 	}
 
-	c.notifyTerminalObserver(apply, tasks)
+	c.notifyTerminalObserver(ctx, apply, tasks)
 	return nil
 }
 
@@ -2139,11 +2140,11 @@ func adoptSequentialOutcome(apply *storage.Apply, failedTask *storage.Task, stop
 	switch {
 	case failedTask != nil && failedTask.State == state.Task.FailedRetryable:
 		apply.State = state.Apply.FailedRetryable
-		apply.ErrorMessage = fmt.Sprintf("table %s failed: %s", failedTask.TableName, failedTask.ErrorMessage)
+		apply.ErrorMessage = presentation.TableFailedReason(failedTask.TableName, failedTask.ErrorMessage)
 		apply.CompletedAt = nil
 	case failedTask != nil:
 		apply.State = state.Apply.Failed
-		apply.ErrorMessage = fmt.Sprintf("table %s failed: %s", failedTask.TableName, failedTask.ErrorMessage)
+		apply.ErrorMessage = presentation.TableFailedReason(failedTask.TableName, failedTask.ErrorMessage)
 		apply.CompletedAt = &now
 	case stoppedByUser:
 		apply.State = state.Apply.Stopped

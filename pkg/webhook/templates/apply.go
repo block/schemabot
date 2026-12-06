@@ -22,7 +22,11 @@ import (
 // same table produces several rows carrying that table's name, so rows are
 // counted by progressUnit rather than assumed to be distinct tables.
 type TableProgressData struct {
-	TaskID          string
+	TaskID string
+	// ContinuesStep marks a row after the first of a step that runs several
+	// statements as one transaction. It shares the first row's state, and
+	// the step's progress and lock waits render only on that first row.
+	ContinuesStep   bool
 	Namespace       string
 	TableName       string
 	DDL             string
@@ -52,6 +56,9 @@ type TableProgressData struct {
 	Throttled      bool
 	ThrottleReason string
 	IsInstant      bool
+	// ConstraintsRemoved marks a completed step whose constraints SchemaBot
+	// removed after the apply failed or was cancelled.
+	ConstraintsRemoved bool
 	// ChangeType is the statement's operation: create, alter, or drop. A
 	// change that reports no progress reads by what it does.
 	ChangeType string
@@ -94,21 +101,40 @@ func tableKey(namespace, table string) string {
 }
 
 // progressUnit names what one row counts as in the comment's totals. Every row
-// is one DDL statement, so the totals say "table" only while each row is a
-// distinct (namespace, table) — the shape of any plan that emits one statement
-// per table, whatever the engine. Once a table contributes several rows, the
-// totals say "statement", so a count never claims more tables than the plan
-// touches. Both nouns hold in the first case; only "statement" holds in the
-// second, so the choice never overstates.
+// is one DDL statement, so the totals say "table" only while each row changes
+// a table and is a distinct (namespace, table) — the shape of any plan that
+// emits one statement per table, whatever the engine. Once a table contributes
+// several rows, or a row changes a type, view or index, the totals say
+// "statement", so a count never claims more tables than the plan touches. Both
+// nouns hold in the first case; only "statement" holds in the second, so the
+// choice never overstates.
 func progressUnit(tables []TableProgressData) string {
 	distinct := make(map[string]struct{}, len(tables))
 	for _, t := range tables {
+		if !changesTable(t) {
+			return "statement"
+		}
 		distinct[tableKey(t.Namespace, t.TableName)] = struct{}{}
 	}
 	if len(distinct) == len(tables) {
 		return "table"
 	}
 	return "statement"
+}
+
+// changesTable reports whether a row's statement changes a table. A row with
+// no recorded action predates the action column and is read as a table, as it
+// always was.
+func changesTable(t TableProgressData) bool {
+	if t.ChangeType == "" {
+		return true
+	}
+	switch ddl.OpToStatementType(t.ChangeType) {
+	case ddl.StatementCreateTable, ddl.StatementAlterTable, ddl.StatementDropTable,
+		ddl.StatementRenameTable, ddl.StatementTruncateTable:
+		return true
+	}
+	return false
 }
 
 // countReadyForCutover returns how many rows are parked at the cutover
@@ -348,8 +374,12 @@ func renderApplyStatusCommentBody(data ApplyStatusCommentData, includeLastUpdate
 	return sb.String()
 }
 
+// writeApplyStep writes the running statement's place in the engine's step
+// sequence. A sequence of one step is left out: the running row already shows
+// its statement, and "step 1 of 1" above rows that count several tasks would
+// read as the apply having one step.
 func writeApplyStep(sb *strings.Builder, data ApplyStatusCommentData) {
-	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 0 {
+	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 1 {
 		return
 	}
 	fmt.Fprintf(sb, "\nstep %d of %d", data.Step, data.StepsTotal)
@@ -755,7 +785,7 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		return
 	}
 
-	var completed, running, catchingUp, checksumming, queued, waiting, failed, retrying, stopped, recovering, cutting, cancelled, other int
+	var completed, removed, running, catchingUp, checksumming, queued, waiting, failed, retrying, stopped, recovering, cutting, cancelled, other int
 	var runningTables []TableProgressData
 	var runningEstimateExceeded bool
 
@@ -769,6 +799,10 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 		}
 		switch state.NormalizeTaskStatus(t.Status) {
 		case state.Task.Completed:
+			if t.ConstraintsRemoved {
+				removed++
+				continue
+			}
 			completed++
 		case state.Task.Running:
 			running++
@@ -812,6 +846,9 @@ func writeProgressSummary(sb *strings.Builder, tables []TableProgressData) {
 	// For single-table: "running (45%)" or "waiting for cutover" (no fractions)
 	if completed > 0 && multi {
 		parts = append(parts, fmt.Sprintf("%d/%d complete", completed, total))
+	}
+	if removed > 0 {
+		parts = append(parts, presentation.ConstraintsRemovedCount(removed))
 	}
 	if running > 0 {
 		label := "running"
@@ -969,7 +1006,11 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 				renderResumingTable(sb, dialect, table, budget)
 				continue
 			}
-			renderTableProgress(sb, dialect, table, data.State, data.Attempt, data.ErrorMessage, data.BuildWork, budget)
+			work := data.BuildWork
+			if table.ContinuesStep {
+				work = apitypes.BuildWork{}
+			}
+			renderTableProgress(sb, dialect, table, data.State, data.Attempt, data.ErrorMessage, work, budget)
 		}
 	}
 }
@@ -1121,8 +1162,9 @@ func sortRowsByTable(rows []TableProgressData, statePriority func(tableStatus st
 // renderTableProgress renders a single table's progress as markdown.
 // Mirrors the CLI's writeTableProgressWithState logic but outputs markdown
 // instead of ANSI. applyError is the apply-level error message the comment
-// renders as its own block, so a failed table's identical error is not
-// repeated below the row.
+// renders as its own block, so a failed table's error is not repeated below
+// the row when the block already carries it, verbatim or prefixed with the
+// table's name.
 func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table TableProgressData, applyState string, applyAttempt int, applyError string, work apitypes.BuildWork, budget *ddlBlockBudget) {
 	// Normalize to canonical Task state for consistent matching.
 	status := state.NormalizeTaskStatus(table.Status)
@@ -1143,6 +1185,13 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		writePlannedRows(sb, table.EstimatedRows, table.EstimatedBytes, "")
 
 	case state.Task.Completed:
+		if table.ConstraintsRemoved {
+			// The statement ran, but what it added is gone, so the row drops
+			// the full bar that would read as a change still on the table.
+			fmt.Fprintf(sb, "**%s**: ↩ %s\n", inlineCode(table.TableName), presentation.ConstraintsRemovedLabel)
+			writeDDLLine(sb, dialect, table.DDL, budget)
+			break
+		}
 		bar := ui.ProgressBarComplete()
 		fmt.Fprintf(sb, "**%s**: %s \u2705 Complete\n", inlineCode(table.TableName), bar)
 		writeDDLLine(sb, dialect, table.DDL, budget)
@@ -1178,35 +1227,29 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.Failed:
-		// A progress bar asserts that row copy happened. When the engine failed
-		// before copying a single row (e.g. a preflight check rejected the
-		// change), a red 0% bar reads as a copy that started and stalled — render
-		// the failure without one. An instant DDL change has no row copy phase
-		// at all, so its failure label does not mention one.
-		switch pct := ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied); {
-		case pct > 0:
-			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", inlineCode(table.TableName), ui.ProgressBarFailed(pct))
-		case table.IsInstant:
+		// A table that failed before copying a row renders without a bar, as
+		// the CLI's does. The DDL line below names the step that failed.
+		if bar := ui.FailedRowCopyBar(table.PercentComplete, table.RowsCopied); bar != "" {
+			fmt.Fprintf(sb, "**%s**: %s "+glyph.Failed+" Failed\n", inlineCode(table.TableName), bar)
+		} else {
 			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed\n", inlineCode(table.TableName))
-		default:
-			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed (before row copy started)\n", inlineCode(table.TableName))
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
-		if taskErrorAddsDetail(table.ErrorMessage, applyError) {
+		if taskErrorAddsDetail(table.TableName, table.ErrorMessage, applyError) {
 			writeTableErrorLine(sb, glyph.Failed, table.ErrorMessage)
 		}
 
 	case state.Task.FailedRetryable:
 		bar := ui.ProgressBarStopped(ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied))
 		if state.IsState(applyState, state.Apply.FailedRetryable) {
-			fmt.Fprintf(sb, "**%s**: %s \U0001f504 Interrupted — retrying automatically (attempt %d/%d)\n",
-				inlineCode(table.TableName), bar, applyAttempt+1, storage.MaxRecoveryAttempts)
+			fmt.Fprintf(sb, "**%s**: %s %s (attempt %d/%d)\n",
+				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel, applyAttempt+1, storage.MaxRecoveryAttempts)
 		} else {
 			// The apply is paused by a data plane that retries on its own; its
 			// attempt count does not cross the wire, so announce the retry
 			// without inventing a number.
-			fmt.Fprintf(sb, "**%s**: %s \U0001f504 Interrupted — retrying automatically\n",
-				inlineCode(table.TableName), bar)
+			fmt.Fprintf(sb, "**%s**: %s %s\n",
+				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel)
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
 		if table.ErrorMessage != "" {
@@ -1365,15 +1408,17 @@ func tableFacts(table TableProgressData, work apitypes.BuildWork) presentation.T
 
 // writeTableDetails writes a table's detail lines as list items. A note is
 // set apart in italics after the info glyph, with its docs link inside the
-// span. Engine prose in a note is escaped like any other, so a delimiter in it
-// cannot end the italic span and a mention in it notifies nobody.
+// span. A note renders like an engine reason: the engine's code spans stay
+// code, and the prose around them is escaped, so a delimiter in it cannot end
+// the italic span and a mention in it notifies nobody. The note is folded onto
+// one line first, so no span can reach a second line and open a block.
 func writeTableDetails(sb *strings.Builder, details []presentation.TableDetail) {
 	for _, d := range details {
 		if !d.Note {
 			fmt.Fprintf(sb, "- %s\n", d.Text)
 			continue
 		}
-		text := escapeProse(d.Text)
+		text := engineReasonMarkdown(strings.Join(strings.Fields(d.Text), " "))
 		if d.DocsURL != "" {
 			text += fmt.Sprintf(" ([docs](%s))", d.DocsURL)
 		}
@@ -1470,7 +1515,9 @@ func dialectForEngine(engine, applyID string) schema.Dialect {
 }
 
 // writeDDLLine writes the DDL statement as a sql code block below the table
-// name, drawing on the comment's shared DDL budget.
+// name, drawing on the comment's shared DDL budget. The statement is laid out
+// as it is in the plan comment, its clauses beneath the table name. Each step
+// keeps a row of its own here, since each reports its own status.
 func writeDDLLine(sb *strings.Builder, dialect schema.Dialect, rawDDL string, budget *ddlBlockBudget) {
 	if rawDDL != "" {
 		sb.WriteString("\n")
@@ -1616,7 +1663,9 @@ func countTableOutcomes(tables []TableProgressData) (completed, failed int) {
 	for _, t := range tables {
 		switch state.NormalizeTaskStatus(t.Status) {
 		case state.Task.Completed:
-			completed++
+			if !t.ConstraintsRemoved {
+				completed++
+			}
 		case state.Task.Failed:
 			failed++
 		}
@@ -1973,8 +2022,16 @@ func writeSummaryTableListWithOptions(sb *strings.Builder, data ApplyStatusComme
 			sb.WriteString("\n")
 		}
 
+		// A table's rows stay together, so a heading the previous row already
+		// wrote is not repeated over each of the table's statements.
+		previous := ""
 		for _, t := range g.tables {
-			writeSummaryTableEntry(sb, dialect, t, labelCompleted, applyFailed, budget)
+			heading := summaryTableHeading(t, labelCompleted, applyFailed)
+			if heading != previous {
+				sb.WriteString(heading)
+			}
+			previous = heading
+			writeSummaryTableDDL(sb, dialect, t, budget)
 		}
 
 		if groupCollapsed {
@@ -2005,51 +2062,54 @@ func groupStateEmoji(tables []TableProgressData) string {
 	return "✅"
 }
 
-// writeSummaryTableEntry writes a single table with a text outcome label and
-// DDL block. No emoji — the header carries the group state. labelCompleted
+// summaryTableHeading is a table row's heading: its name with a text outcome
+// label. No emoji — the header carries the group state. labelCompleted
 // controls whether completed tables get a label too: on a summary for an
 // unsuccessful apply, each row must answer "did this table make it?", so
 // completed tables are labeled explicitly. On a successful apply the header
 // already says every table completed, so the label would be noise.
-func writeSummaryTableEntry(sb *strings.Builder, dialect schema.Dialect, t TableProgressData, labelCompleted, applyFailed bool, budget *ddlBlockBudget) {
+func summaryTableHeading(t TableProgressData, labelCompleted, applyFailed bool) string {
 	normalized := state.NormalizeTaskStatus(t.Status)
 
 	switch normalized {
 	case state.Task.Completed:
-		if labelCompleted {
-			fmt.Fprintf(sb, "**%s** — Completed\n", inlineCode(t.TableName))
-		} else {
-			fmt.Fprintf(sb, "**%s**\n", inlineCode(t.TableName))
+		if t.ConstraintsRemoved {
+			return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), presentation.ConstraintsRemovedLabel)
 		}
+		if labelCompleted {
+			return fmt.Sprintf("**%s** — Completed\n", inlineCode(t.TableName))
+		}
+		return fmt.Sprintf("**%s**\n", inlineCode(t.TableName))
 	case state.Task.Failed:
 		label := "Failed"
 		if t.PercentComplete > 0 || t.RowsCopied > 0 {
 			label = fmt.Sprintf("Failed at %s", ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
 		}
-		fmt.Fprintf(sb, "**%s** — %s\n", inlineCode(t.TableName), label)
+		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), label)
 	case state.Task.Stopped:
 		label := "Stopped"
 		if t.PercentComplete > 0 || t.RowsCopied > 0 {
 			label = fmt.Sprintf("Stopped at %s", ui.FormatRowCopyPercent(t.PercentComplete, t.RowsCopied, t.RowsTotal))
 		}
-		fmt.Fprintf(sb, "**%s** — %s\n", inlineCode(t.TableName), label)
+		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), label)
 	case state.Task.Reverted:
-		fmt.Fprintf(sb, "**%s** — Reverted\n", inlineCode(t.TableName))
+		return fmt.Sprintf("**%s** — Reverted\n", inlineCode(t.TableName))
 	case state.Task.Cancelled:
-		fmt.Fprintf(sb, "**%s** — %s\n", inlineCode(t.TableName), presentation.ReadCancelledTask(tableFacts(t, apitypes.BuildWork{}), tableBegan(t), applyFailed).Label)
+		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), presentation.ReadCancelledTask(tableFacts(t, apitypes.BuildWork{}), tableBegan(t), applyFailed).Label)
 	default:
 		// Unknown or in-flight statuses still get a visible label — a bare
 		// table name reads as success, which is wrong for anything but
 		// completed.
-		fmt.Fprintf(sb, "**%s** — %s\n", inlineCode(t.TableName), taskOutcomeLabel(normalized))
+		return fmt.Sprintf("**%s** — %s\n", inlineCode(t.TableName), taskOutcomeLabel(normalized))
 	}
+}
 
+// writeSummaryTableDDL writes a table row's statement under its heading.
+func writeSummaryTableDDL(sb *strings.Builder, dialect schema.Dialect, t TableProgressData, budget *ddlBlockBudget) {
 	if t.DDL != "" {
 		writeSQLFencedBlock(sb, ddl.FormatDDLForDialect(dialect, t.DDL), budget)
-		sb.WriteString("\n")
-	} else {
-		sb.WriteString("\n")
 	}
+	sb.WriteString("\n")
 }
 
 // taskOutcomeLabel says where a table was left when the apply stopped running.
@@ -2107,7 +2167,7 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		if t.TableName == "" {
 			continue
 		}
-		data.Tables = append(data.Tables, TableProgressData{
+		row := TableProgressData{
 			TableName:       t.TableName,
 			DDL:             t.DDL,
 			Status:          state.NormalizeState(t.Status),
@@ -2125,13 +2185,59 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 			ChecksumRowsTotal:   t.ChecksumRowsTotal,
 			Throttled:           t.Throttled,
 			ThrottleReason:      t.ThrottleReason,
+			ConstraintsRemoved:  t.ConstraintsRemoved,
 			Shards:              shardProgressFromResponse(t.Shards),
 			PlannedShards:       int(t.PlannedShards),
 			Started:             t.StartedAt != "",
-		})
+		}
+		rows, err := RowsPerStatement(resp.DatabaseType, t.TableName, row)
+		if err != nil {
+			slog.Warn("progress comment renders a table as one row: its DDL could not be read as one row per statement",
+				"apply_id", resp.ApplyID, "table", t.TableName, "error", err)
+			rows = []TableProgressData{row}
+		}
+		data.Tables = append(data.Tables, rows...)
 	}
 
 	return data
+}
+
+// RowsPerStatement expands one step's row into one row per statement when
+// the step is a set of new objects run as one transaction, as
+// presentation.StepStatements reads it, and returns the row alone otherwise,
+// or when the row carries shards. table is the step's own table. Every row
+// carries the step's state, since the statements commit or roll back
+// together. The step's progress, error and shards stay on the row for its own
+// table, which the apply's error names, and the other rows are marked as
+// continuing the step, so they render once. The CLI splits its rows from the
+// same reading.
+func RowsPerStatement(databaseType, table string, row TableProgressData) ([]TableProgressData, error) {
+	if len(row.Shards) > 0 {
+		return []TableProgressData{row}, nil
+	}
+	stmts, err := presentation.StepStatements(databaseType, table, row.DDL)
+	if err != nil {
+		return nil, err
+	}
+	if stmts == nil {
+		return []TableProgressData{row}, nil
+	}
+	rows := make([]TableProgressData, 0, len(stmts))
+	for _, stmt := range stmts {
+		r := row
+		if !stmt.CarriesStep {
+			r = TableProgressData{
+				Namespace:     row.Namespace,
+				Status:        row.Status,
+				IsInstant:     row.IsInstant,
+				Started:       row.Started,
+				ContinuesStep: true,
+			}
+		}
+		r.TableName, r.DDL, r.ChangeType = stmt.Object, stmt.DDL, stmt.ChangeType
+		rows = append(rows, r)
+	}
+	return rows, nil
 }
 
 // shardProgressFromResponse is a table's per-shard progress as the progress

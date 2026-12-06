@@ -17,7 +17,7 @@ import (
 
 const webhookEventColumns = `id, provider, delivery_id, event, action, repository, pull_request, head_sha, tenant_id,
 	payload, state, attempts, lease_owner, lease_token, lease_expires_at, retry_after, last_error,
-	received_at, started_at, completed_at, created_at, updated_at`
+	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at`
 
 type webhookEventStore struct {
 	db         *rebindDB
@@ -165,13 +165,15 @@ func (s *webhookEventStore) Create(ctx context.Context, event *storage.WebhookEv
 // genuinely in flight, so they dedup (return false). last_error is kept for
 // forensics until the next attempt overwrites it. The reopen clears
 // retry_after: Redeliver is an operator recovery lever, so the reopened row is
-// claimable immediately rather than re-deferred.
+// claimable immediately rather than re-deferred. It also clears
+// quota_wait_noted_at, so a reopened delivery that waits for the GitHub quota
+// tells the pull request again.
 func (s *webhookEventStore) reopenTerminalWebhookEvent(ctx context.Context, provider, deliveryID, payload string, receivedAt time.Time) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events
 		SET state = ?, attempts = 0, payload = ?, received_at = ?,
 			lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
-			retry_after = NULL, completed_at = NULL, started_at = NULL, updated_at = NOW()
+			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL, updated_at = NOW()
 		WHERE provider = ? AND delivery_id = ?
 			AND (state IN (`+placeholders(len(storage.WebhookEventStatesTerminal))+`) OR (state = ? AND lease_expires_at <= `+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond)+`))
 	`, append(append([]any{storage.WebhookEventPending, payload, receivedAt, provider, deliveryID},
@@ -653,6 +655,32 @@ func (s *webhookEventStore) MarkFailedUncharged(ctx context.Context, id int64, l
 	return s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
 }
 
+// RecordQuotaWaitNote sets quota_wait_noted_at while it is unset and the
+// lease token still matches. The conditional write is what makes the note
+// once per delivery across pods: only one write can move the column from NULL,
+// and only the claimant can make it. A write that matched nothing is told
+// apart by checkWebhookEventLeaseResult: a matching token means the note was
+// already recorded. The column records an attempted note; the caller writes it
+// before posting, so a crash or failed post leaves it set with no comment.
+func (s *webhookEventStore) RecordQuotaWaitNote(ctx context.Context, id int64, leaseToken string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE webhook_events
+		SET quota_wait_noted_at = NOW(), updated_at = NOW()
+		WHERE id = ? AND lease_token = ? AND quota_wait_noted_at IS NULL
+	`, id, leaseToken)
+	if err != nil {
+		return false, fmt.Errorf("record quota wait note for webhook event %d: %w", id, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read webhook event %d quota wait note rows affected: %w", id, err)
+	}
+	if rows > 0 {
+		return true, nil
+	}
+	return false, s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
+}
+
 // MarkFailedPermanent dead-letters a claimed event whose failure the driver
 // proved deterministic for its head: the row leaves every retry and
 // reconciler-synthesis path (HasEventForHead reports the head covered) and is
@@ -749,7 +777,10 @@ func (s *webhookEventStore) TerminateStuckProcessing(ctx context.Context, reason
 // can never cover a head, so it is not protected. A row that does not count as
 // coverage (failed outside its cool-off, failed synthesized, superseded) is
 // purgeable on age alone. The guard probes idx_provider_repo_pr (MySQL) and
-// idx_webhook_events_provider_repo_pr (PostgreSQL).
+// idx_webhook_events_provider_repo_pr_id (PostgreSQL). Both hold the id after
+// the pull request, InnoDB's because it ends every secondary index with the
+// primary key, so the probe tests newer.id inside the index and reads only the
+// newer rows of the pull request rather than every row of it.
 //
 // Bind the arguments with webhookPurgeCandidateArgs.
 func (s *webhookEventStore) webhookPurgeCandidate(alias string, cutoff string) string {
@@ -813,45 +844,59 @@ func webhookPurgeCandidateArgs() []any {
 // also tested on the DELETE's target: when a Redeliver that reopened the row
 // commits while the DELETE waits for its lock, PostgreSQL re-reads only the
 // target row against the DELETE's own conditions, not the subquery's.
-func (s *webhookEventStore) DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error) {
+//
+// The page starts after the cursor after, and the returned cursor names the
+// last row the page selected. Every kept row the page read on its way lies
+// between the two cursors, so a run of calls reads each kept row once instead
+// of reading every kept row older than the next deletable one on every call.
+// A page that selects fewer than limit rows has reached the end of the walk,
+// and the returned cursor is the zero value. The page size decides this, not
+// the delete count: a full page whose delete came back short, because a
+// redelivery reopened a row or another caller deleted one in the meantime,
+// still returns its last row, so the next call does not walk again from the
+// oldest row. On an error the cursor comes back unchanged.
+func (s *webhookEventStore) DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {
 	if age.Microseconds() <= 0 {
-		return 0, fmt.Errorf("delete terminal webhook events: age must be positive, got %s", age)
+		return 0, after, fmt.Errorf("delete terminal webhook events: age must be positive, got %s", age)
 	}
 	if limit <= 0 {
-		return 0, fmt.Errorf("delete terminal webhook events: limit must be positive, got %d", limit)
+		return 0, after, fmt.Errorf("delete terminal webhook events: limit must be positive, got %d", limit)
 	}
 	if limit > storage.MaxWebhookEventPurgeBatch {
-		return 0, fmt.Errorf("delete terminal webhook events: limit %d is above the largest batch, %d", limit, storage.MaxWebhookEventPurgeBatch)
+		return 0, after, fmt.Errorf("delete terminal webhook events: limit %d is above the largest batch, %d", limit, storage.MaxWebhookEventPurgeBatch)
 	}
 
 	cutoff := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime,
 		LiteralIntervalAmount(uint64(age.Microseconds())), IntervalMicrosecond)
 
-	selectArgs := append(webhookPurgeCandidateArgs(), limit)
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id
-		FROM webhook_events c
-		WHERE `+s.webhookPurgeCandidate("c", cutoff)+`
-		ORDER BY c.received_at, c.id
-		LIMIT ?
-	`, selectArgs...)
+	selectArgs := webhookPurgeCandidateArgs()
+	if !after.IsStart() {
+		selectArgs = append(selectArgs, after.ReceivedAt, after.ReceivedAt, after.ReceivedAt, after.ID)
+	}
+	selectArgs = append(selectArgs, limit)
+	rows, err := s.db.QueryContext(ctx, s.webhookPurgePageQuery(cutoff, !after.IsStart()), selectArgs...)
 	if err != nil {
-		return 0, fmt.Errorf("select terminal webhook events older than %s: %w", age, err)
+		return 0, after, fmt.Errorf("select terminal webhook events older than %s: %w", age, err)
 	}
 	defer utils.CloseAndLog(rows)
 	ids := make([]any, 0, limit)
+	next := after
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return 0, fmt.Errorf("scan terminal webhook event id: %w", err)
+		if err := rows.Scan(&next.ID, &next.ReceivedAt); err != nil {
+			return 0, after, fmt.Errorf("scan terminal webhook event id: %w", err)
 		}
-		ids = append(ids, id)
+		ids = append(ids, next.ID)
 	}
 	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("iterate terminal webhook event ids: %w", err)
+		return 0, after, fmt.Errorf("iterate terminal webhook event ids: %w", err)
+	}
+	if len(ids) < limit {
+		// The page ran out of candidates before it filled, so the walk has
+		// reached the end and the next call starts from the oldest row.
+		next = storage.WebhookEventPurgeCursor{}
 	}
 	if len(ids) == 0 {
-		return 0, nil
+		return 0, next, nil
 	}
 	if s.hooks.afterPurgeSelect != nil {
 		s.hooks.afterPurgeSelect()
@@ -875,13 +920,49 @@ func (s *webhookEventStore) DeleteTerminalOlderThan(ctx context.Context, age tim
 		)
 	`, deleteArgs...)
 	if err != nil {
-		return 0, fmt.Errorf("delete %d terminal webhook events older than %s: %w", len(ids), age, err)
+		return 0, after, fmt.Errorf("delete %d terminal webhook events older than %s: %w", len(ids), age, err)
 	}
 	deleted, err := result.RowsAffected()
 	if err != nil {
-		return 0, fmt.Errorf("read deleted terminal webhook events rows affected: %w", err)
+		return 0, after, fmt.Errorf("read deleted terminal webhook events rows affected: %w", err)
 	}
-	return deleted, nil
+	return deleted, next, nil
+}
+
+// webhookPurgePageQuery renders the statement that selects one page of purge
+// candidates, each with its received_at, in (received_at, id) order. When
+// startAfterCursor is set, it keeps only rows after a cursor. It binds the
+// candidate arguments, then, when startAfterCursor is set, the cursor's
+// received_at three times and its id, then the page limit.
+//
+// The order is that of the received_at index: MySQL's InnoDB index carries the
+// primary key after received_at, and PostgreSQL's hands the rows over sorted by
+// received_at, leaving only rows received in the same instant to sort by id. So
+// both databases read the page through that index and stop once the page is
+// full. The id makes the order total, so rows received in the same second come
+// in the same order on every call.
+//
+// The cursor test keeps a row received after the cursor's row, or in the same
+// instant with a higher id. It leads with received_at >= the cursor's so both
+// databases start the index range at the cursor, and a call skips the rows
+// before it instead of evaluating the keep guard on them again. The test is
+// spelled out column by column rather than as a row comparison because MySQL
+// builds an index range from this form that starts at the cursor, and does not
+// from a row comparison.
+func (s *webhookEventStore) webhookPurgePageQuery(cutoff string, startAfterCursor bool) string {
+	afterCursor := ""
+	if startAfterCursor {
+		afterCursor = `
+			AND c.received_at >= ?
+			AND (c.received_at > ? OR (c.received_at = ? AND c.id > ?))`
+	}
+	return `
+		SELECT c.id, c.received_at
+		FROM webhook_events c
+		WHERE ` + s.webhookPurgeCandidate("c", cutoff) + afterCursor + `
+		ORDER BY c.received_at, c.id
+		LIMIT ?
+	`
 }
 
 // CountTerminalOlderThan counts the rows DeleteTerminalOlderThan may delete for
@@ -918,12 +999,12 @@ func scanWebhookEvent(row *sql.Row) (*storage.WebhookEvent, error) {
 func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 	var event storage.WebhookEvent
 	var leaseOwner, leaseToken, lastError sql.NullString
-	var leaseExpiresAt, retryAfter, startedAt, completedAt sql.NullTime
+	var leaseExpiresAt, retryAfter, startedAt, completedAt, quotaWaitNotedAt sql.NullTime
 	err := row.Scan(
 		&event.ID, &event.Provider, &event.DeliveryID, &event.Event, &event.Action, &event.Repository, &event.PullRequest,
 		&event.HeadSHA, &event.TenantID, &event.Payload, &event.State, &event.Attempts,
 		&leaseOwner, &leaseToken, &leaseExpiresAt, &retryAfter, &lastError,
-		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt,
+		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -942,6 +1023,9 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 	}
 	if completedAt.Valid {
 		event.CompletedAt = &completedAt.Time
+	}
+	if quotaWaitNotedAt.Valid {
+		event.QuotaWaitNotedAt = &quotaWaitNotedAt.Time
 	}
 	return &event, nil
 }

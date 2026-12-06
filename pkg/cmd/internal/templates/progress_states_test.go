@@ -598,6 +598,7 @@ func captureStdout(t *testing.T, fn func()) string {
 
 func TestProgressSymbol(t *testing.T) {
 	assert.Equal(t, "+ ", progressSymbol("create"))
+	assert.Equal(t, "+ ", progressSymbol("create_type"), "a created type reads as an addition")
 	assert.Equal(t, "- ", progressSymbol("drop"))
 	assert.Equal(t, "~ ", progressSymbol("alter"))
 	assert.Equal(t, "~ ", progressSymbol(""))
@@ -1357,4 +1358,33 @@ func TestThrottleReferenceRequiresActiveRecognizedSignal(t *testing.T) {
 	} {
 		assert.Empty(t, FormatThrottleReference([]TableProgress{table}))
 	}
+}
+
+// A table that failed before copying a row reads "❌ Failed" with no bar in the
+// terminal, as it does in the PR comment; one that failed mid-copy keeps its red
+// bar at the percentage it reached.
+func TestFormatTableProgressFailedBarOnlyAfterRowCopy(t *testing.T) {
+	before := FormatTableProgress(TableProgress{TableName: "orders", Status: state.Apply.Failed})
+	assert.Contains(t, before, glyph.Failed+" Failed")
+	assert.NotContains(t, before, ui.ColorEmpty, "no bar before any row is copied")
+	assert.NotContains(t, before, ui.ColorRed)
+
+	during := FormatTableProgress(TableProgress{TableName: "orders", Status: state.Apply.Failed, PercentComplete: 40, RowsCopied: 4000})
+	assert.Contains(t, during, ui.ProgressBarFailed(40)+" "+glyph.Failed+" Failed")
+}
+
+// A completed step whose constraint SchemaBot removed after the apply failed
+// reads as added then removed, without the full bar that would read as a
+// change still on the table.
+func TestFormatTableProgress_RemovedConstraintStep(t *testing.T) {
+	output := FormatTableProgress(TableProgress{
+		TableName:          "users",
+		ChangeType:         "alter",
+		DDL:                "ALTER TABLE users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+		Status:             state.Apply.Completed,
+		ConstraintsRemoved: true,
+	})
+	assert.Contains(t, output, "↩ Constraint added, then removed")
+	assert.NotContains(t, output, "✓ Complete")
+	assert.NotContains(t, output, ui.ProgressBarComplete())
 }

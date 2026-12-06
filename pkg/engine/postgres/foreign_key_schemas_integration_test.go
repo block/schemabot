@@ -100,6 +100,7 @@ func TestApplyAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
 // into a schema SchemaBot or the server reserves is refused as a plan
 // refusal, with what to change. So is one into public, from public itself
 // or from another namespace, since public is on every plan's search path.
+// A file that also declares row security is held to the same rule.
 func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 	const database = "fk_unreachable_test"
 	dsn, db := testutil.StartSharedPostgres(t, database)
@@ -156,25 +157,84 @@ func TestPlanRefusesAForeignKeyIntoASchemaItMayNotReach(t *testing.T) {
 			wantErr:   `app/orders.sql, line 1: A foreign key cannot reference a table in a system schema`,
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			namespace := tt.namespace
-			if namespace == "" {
-				namespace = "app"
-			}
-			files := schema.SchemaFiles{namespace: {Files: map[string]string{
-				"orders.sql": `CREATE TABLE orders (id bigint PRIMARY KEY, ref_id bigint REFERENCES ` + tt.reference + `)`,
-			}}}
-			maps.Copy(files, tt.managed)
-			_, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
-			require.Error(t, err)
-			assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed: %v", err)
-			assert.ErrorIs(t, err, tt.sentinel)
-			assert.Contains(t, err.Error(), tt.wantErr)
-			assert.NotContains(t, err.Error(), "apply the referenced table first",
-				"the referenced table exists, so creating it first is not the remedy")
-		})
+	security := map[string]string{
+		"without row security": "",
+		"with row security":    "\nALTER TABLE orders ENABLE ROW LEVEL SECURITY;\nCREATE POLICY readers ON orders FOR SELECT USING (true);\n",
 	}
+	for _, tt := range tests {
+		for kind, rowSecurity := range security {
+			t.Run(tt.name+" "+kind, func(t *testing.T) {
+				namespace := tt.namespace
+				if namespace == "" {
+					namespace = "app"
+				}
+				files := schema.SchemaFiles{namespace: {Files: map[string]string{
+					"orders.sql": `CREATE TABLE orders (id bigint PRIMARY KEY, ref_id bigint REFERENCES ` + tt.reference + `);` + rowSecurity,
+				}}}
+				maps.Copy(files, tt.managed)
+				_, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+				require.Error(t, err)
+				assert.True(t, engine.IsPlanRefused(err), "the refusal must be typed: %v", err)
+				assert.ErrorIs(t, err, tt.sentinel)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.NotContains(t, err.Error(), "add a schema file for the referenced table",
+					"the referenced table exists, so declaring it is not the remedy")
+			})
+		}
+	}
+}
+
+// A table file with row security and a foreign key into a schema no schema
+// file manages creates the table, its key, and its policy in one change. The
+// apply rebuilds the table from its file and binds the key to the live
+// referenced table, as the plan did. A later plan of the same file finds
+// nothing to change.
+func TestApplyARowSecurityTableWithAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
+	const database = "fk_unmanaged_rls_apply_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), platformAuthSchema)
+	require.NoError(t, err)
+	credentials := &engine.Credentials{DSN: dsn}
+
+	files := schema.SchemaFiles{"app": {Files: map[string]string{
+		"profiles.sql": "CREATE TABLE profiles (id bigint PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users (id));\n" +
+			"ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;\n" +
+			"CREATE POLICY owners ON profiles FOR SELECT USING (true);\n",
+	}}}
+	eng := New()
+	planned, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+	require.NoError(t, err)
+	require.Len(t, planned.Changes, 1)
+	steps := planned.Changes[0].TableChanges
+	require.Len(t, steps, 1, "the table, its key, and its policy are one change")
+	assert.Contains(t, steps[0].DDL, "REFERENCES auth.users")
+	assert.Contains(t, steps[0].DDL, `CREATE POLICY "owners"`)
+
+	const key = "app-profiles-rls"
+	accepted, err := eng.Apply(t.Context(), &engine.ApplyRequest{
+		Database:    database,
+		Changes:     []engine.SchemaChange{{Namespace: "app", TableChanges: steps}},
+		SchemaFiles: files,
+		Credentials: credentials,
+		ResumeState: &engine.ResumeState{MigrationContext: key},
+	})
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted, accepted.Message)
+	progress := awaitPostgresProgressFor(t, eng, key)
+	require.Equal(t, engine.StateCompleted, progress.State, progress.ErrorMessage)
+
+	var referenced string
+	var secured bool
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT c.confrelid::regclass::text, t.relrowsecurity
+		FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+		WHERE c.conrelid = 'app.profiles'::regclass AND c.contype = 'f'`).Scan(&referenced, &secured))
+	assert.Equal(t, "auth.users", referenced)
+	assert.True(t, secured)
+
+	replanned, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+	require.NoError(t, err)
+	assert.Empty(t, replanned.Changes, "the applied table matches its file")
 }
 
 // An import that pulls app and billing one call at a time names both in every
@@ -215,4 +275,50 @@ func TestPullEachNamespaceOfAnImportAndPlanThemTogether(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Empty(t, planned.Changes, "the files every call wrote describe the database together")
+}
+
+// An existing table with a foreign key into a schema no schema file manages
+// gets its first policy. The apply re-derives the reviewed change from the
+// table's file, which declares the key, and binds the key the way the plan
+// did, so the policy lands.
+func TestApplyAPolicyToATableWithAForeignKeyIntoAnUnmanagedSchema(t *testing.T) {
+	const database = "fk_unmanaged_rls_policy_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), platformAuthSchema+`
+		CREATE TABLE app.profiles (id bigint PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users (id));
+		ALTER TABLE app.profiles ENABLE ROW LEVEL SECURITY`)
+	require.NoError(t, err)
+	credentials := &engine.Credentials{DSN: dsn}
+
+	files := schema.SchemaFiles{"app": {Files: map[string]string{
+		"profiles.sql": "CREATE TABLE profiles (id bigint PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users (id));\n" +
+			"ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;\n" +
+			"CREATE POLICY owners ON profiles FOR SELECT USING (true);\n",
+	}}}
+	eng := New()
+	planned, err := eng.Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: credentials})
+	require.NoError(t, err)
+	require.Len(t, planned.Changes, 1)
+	steps := planned.Changes[0].TableChanges
+	require.Len(t, steps, 1)
+	assert.Contains(t, steps[0].DDL, `CREATE POLICY "owners"`)
+	assert.NotContains(t, steps[0].DDL, "FOREIGN KEY", "the key is already live")
+
+	const key = "app-profiles-policy"
+	accepted, err := eng.Apply(t.Context(), &engine.ApplyRequest{
+		Database:    database,
+		Changes:     []engine.SchemaChange{{Namespace: "app", TableChanges: steps}},
+		SchemaFiles: files,
+		Credentials: credentials,
+		ResumeState: &engine.ResumeState{MigrationContext: key},
+	})
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted, accepted.Message)
+	progress := awaitPostgresProgressFor(t, eng, key)
+	require.Equal(t, engine.StateCompleted, progress.State, progress.ErrorMessage)
+
+	var policies int
+	require.NoError(t, db.QueryRowContext(t.Context(), `
+		SELECT count(*) FROM pg_catalog.pg_policies WHERE schemaname = 'app' AND tablename = 'profiles' AND policyname = 'owners'`).Scan(&policies))
+	assert.Equal(t, 1, policies)
 }

@@ -7,9 +7,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 // desiredFileHolds is what a PostgreSQL schema file may declare, the fact
@@ -102,7 +104,7 @@ func desiredFileProblems(file, content string, err error) []engine.PlanProblem {
 		return []engine.PlanProblem{{
 			File:      file,
 			Line:      syntaxErr.Line,
-			Message:   fmt.Sprintf("The statement has a syntax error at column %d: %s. Correct it in this file.", syntaxErr.Column, syntaxErr.Message),
+			Message:   fmt.Sprintf("The parser stopped at column %d: %s. Correct it in this file.", syntaxErr.Column, syntaxErr.Message),
 			Statement: syntaxErr.SourceLine,
 		}}
 	}
@@ -149,20 +151,12 @@ func refusedStatementMessage(err error) string {
 		return "An index goes in the file of the table it indexes. Move this CREATE INDEX to that file."
 	case errors.Is(err, statement.ErrEnumTypeAlone):
 		return "An enum type's file holds its CREATE TYPE and nothing else. Move this statement to the file it belongs in."
-	case errors.Is(err, statement.ErrRowSecurityForeignKey):
-		return rowSecurityForeignKeyMessage
 	default:
 		// pg-sprite's sentinels name the rule the statement breaks, such as
 		// a policy that reads the table it is defined on.
 		return sentence(err.Error()) + " Change the statement, then plan again."
 	}
 }
-
-// rowSecurityForeignKeyMessage refuses a file that declares row security and
-// a foreign key. The row security path builds the file's table with no
-// stand-in for a referenced table, so it manages no table that declares a
-// foreign key, as it manages no live table in one.
-const rowSecurityForeignKeyMessage = "SchemaBot doesn't manage row security on a table that declares a foreign key yet. Remove either the foreign key or the row security statements from the file."
 
 // disallowedStatementMessage says where a statement a schema file may not
 // hold belongs instead, by the object it declares. Objects SchemaBot does not
@@ -218,8 +212,6 @@ func refusedFileMessage(err error) string {
 		return "The file holds no statements. Declare a table or an enum type in it, or delete the file."
 	case errors.Is(err, statement.ErrNoCreateTable):
 		return "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to."
-	case errors.Is(err, statement.ErrRowSecurityForeignKey):
-		return rowSecurityForeignKeyMessage
 	default:
 		return sentence(err.Error()) + " Correct the file, then plan again."
 	}
@@ -237,4 +229,135 @@ func sentence(text string) string {
 		text += "."
 	}
 	return text
+}
+
+// unsupportedChangeProblem lists a change the diff does not derive as a
+// problem of the file that asks for it. pg-sprite's refusal names the
+// difference and what to run or declare instead. It follows the file's name
+// mid-sentence, so it keeps pg-sprite's lower case and only gains a period.
+func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedChangeError) engine.PlanProblem {
+	message := strings.TrimSpace(unsupported.Error())
+	if !strings.HasSuffix(message, ".") {
+		message += "."
+	}
+	return engine.PlanProblem{File: file, Message: message}
+}
+
+// fileProblems collects the table and enum type files of one namespace that a
+// planner refused as written, so a plan lists every such file of the namespace
+// rather than stopping at the first. Each is fixed in its own file or on the
+// target, and none changes how another file plans.
+//
+// The namespace plans its other files as usual, and each problem is a
+// blocked change on the table or type its file declares, so the plan shows
+// the other tables' statements and lists the problem under Cannot apply with
+// the other refusals (RV-4). A table SchemaBot refuses for how it joins the
+// rest of the change, such as one that uses an enum type the same plan
+// creates, is collected the same way (see splitRefusal). A failure that is
+// not a file problem, such as a lost connection, is returned at once in place
+// of what was collected.
+type fileProblems struct {
+	problems []engine.PlanProblem
+	tables   []string
+}
+
+// add reports whether refusal, from plannerRefusal, refuses the file that
+// declares object, a table or an enum type, as written, and collects it when it does. Any other refusal or failure is the
+// caller's to return. A rejection that code in the database raised is not a
+// problem of the file: its message is the target owners' text, which a
+// blocked change would carry onto the pull request, so it fails the plan and
+// databaseCodeRefusal answers it with SchemaBot's own text.
+func (f *fileProblems) add(object string, refusal error) bool {
+	if _, raised := raisedWhilePlanning(refusal); raised {
+		return false
+	}
+	refused := &engine.PlanRefusedError{}
+	ok := errors.As(refusal, &refused)
+	if !ok || len(refused.Problems) == 0 {
+		return false
+	}
+	f.problems = append(f.problems, refused.Problems...)
+	for range refused.Problems {
+		f.tables = append(f.tables, object)
+	}
+	return true
+}
+
+// splitRefusal is a refusal SchemaBot words itself for tables the
+// namespace's files declare, such as a table that uses an enum type the same
+// plan creates or new tables whose foreign keys form a cycle. Each is fixed by
+// splitting the change, as its text says, and none changes how another file
+// plans.
+type splitRefusal interface {
+	error
+	// refusedTables are the tables the refusal names, each declared by one
+	// of the namespace's files.
+	refusedTables() []string
+}
+
+// addTableRefusal collects refusal as a problem of the file that declares
+// each table it names, so each table is blocked under Cannot apply with its
+// file, and the other files plan (RV-4). files names the file that declares
+// each table.
+func (f *fileProblems) addTableRefusal(namespace string, files map[string]string, refusal splitRefusal) error {
+	for _, table := range refusal.refusedTables() {
+		filename, ok := files[table]
+		if !ok {
+			return fmt.Errorf("list refused table %q in namespace %q: no schema file declares it", table, namespace)
+		}
+		f.problems = append(f.problems, engine.PlanProblem{File: namespace + "/" + filename, Message: refusal.Error()})
+		f.tables = append(f.tables, table)
+	}
+	return nil
+}
+
+// blockedChanges is each collected problem as a blocked change on the table
+// its file declares. The change carries no statement, since the planner
+// produced none for the file; its reason locates the problem in the file and
+// says what to change.
+func (f *fileProblems) blockedChanges() []engine.TableChange {
+	changes := make([]engine.TableChange, 0, len(f.problems))
+	for i, problem := range f.problems {
+		changes = append(changes, engine.TableChange{
+			Table:         f.tables[i],
+			ExecutionMode: engine.ExecutionModeBlocked,
+			ModeReason:    engine.JoinBlockedCauses([]string{engine.SanitizeBlockedCause(fileProblemReason(problem))}),
+		})
+	}
+	return changes
+}
+
+// fileProblemReason is a problem as one line: where it is, as its author
+// would look for it, then what to change. A problem located by line names the
+// line; one located only by its statement names the statement's first line, so
+// a message about "this statement" says which one. The location is plain text,
+// since a surface writes the reason as prose.
+func fileProblemReason(problem engine.PlanProblem) string {
+	location := problem.File
+	switch excerpt := presentation.StatementExcerpt(problem.Statement); {
+	case problem.Line > 0:
+		location += fmt.Sprintf(", line %d", problem.Line)
+	case excerpt != "":
+		location += ", at " + excerpt
+	}
+	return location + ": " + singleLine(problem.Message)
+}
+
+// rejectedStatementProblem is a statement of the file that the server
+// rejected while the planner built the declared table on its scratch schema:
+// a function, column, type, or role that does not exist, two names that
+// collide once the server truncates them, and the like. The server's message,
+// SQLSTATE, and hint name the fault, so the problem says them as the server
+// does and asks for the edit. The statement is the one that ran, which is the
+// file's statement as the planner wrote it out.
+func rejectedStatementProblem(file string, rejected *schemadiff.DesiredStatementError) engine.PlanProblem {
+	message := fmt.Sprintf("PostgreSQL rejects this statement: %s (SQLSTATE %s).", rejected.Err.Message, rejected.Err.Code)
+	if rejected.Err.Hint != "" {
+		message += " " + sentence(rejected.Err.Hint)
+	}
+	return engine.PlanProblem{
+		File:      file,
+		Message:   message + " Correct it in this file, then plan again.",
+		Statement: rejected.Statement,
+	}
 }

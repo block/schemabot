@@ -33,7 +33,7 @@ CREATE INDEX orders_status_idx ON orders (status);`,
 // fresh, empty database.
 func planNewObjectSet(t *testing.T, database string) (string, *sql.DB, *Engine, *engine.PlanResult) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	eng := New()
 	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{
 		Database:    database,
@@ -157,7 +157,7 @@ func TestEngineApplyNewObjectSetRefusedWhenATableAppears(t *testing.T) {
 // seeded with the given SQL.
 func planSetAgainst(t *testing.T, database, seed string, files map[string]string) (string, *sql.DB, *Engine, *engine.PlanResult, error) {
 	t.Helper()
-	dsn, db := testutil.StartPostgres(t, database)
+	dsn, db := testutil.StartSharedPostgres(t, database)
 	if seed != "" {
 		_, err := db.ExecContext(t.Context(), seed)
 		require.NoError(t, err)
@@ -209,9 +209,10 @@ func TestEnginePlanListsASetInTheOrderTheApplyRunsIt(t *testing.T) {
 }
 
 // Two new tables that share a new type each declare an index named
-// shared_idx. pg-sprite would refuse the set at apply, so the plan refuses it
-// and names the rename that fixes it.
-func TestEnginePlanRefusesASetWhoseTablesClaimOneName(t *testing.T) {
+// shared_idx. pg-sprite would refuse the set at apply, so the plan lists both
+// tables under Cannot apply, each with its file, naming the rename that fixes
+// it, and still plans the type's create.
+func TestEnginePlanBlocksASetWhoseTablesClaimOneName(t *testing.T) {
 	files := map[string]string{
 		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
 		"orders.sql": ordersTableFile + `
@@ -222,10 +223,49 @@ CREATE INDEX shared_idx ON orders (status);`,
 );
 CREATE INDEX shared_idx ON refunds (order_status);`,
 	}
-	_, _, _, _, err := planSetAgainst(t, "plan_new_object_set_dup_test", "", files)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "shared_idx")
-	assert.Contains(t, err.Error(), "Rename the object in one of the files")
+	_, _, _, plan, err := planSetAgainst(t, "plan_new_object_set_dup_test", "", files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 2, "both tables of the set are blocked: %v", blocked)
+	for _, table := range []string{"orders", "refunds"} {
+		assert.True(t, strings.HasPrefix(blocked[table], "public/"+table+".sql: `orders` and `refunds` can't be created in one change"), blocked[table])
+		assert.Contains(t, blocked[table], "shared_idx")
+		assert.Contains(t, blocked[table], "Rename the object in one of the files.")
+	}
+	assert.Equal(t, []string{"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')"}, plannedStatements(plan),
+		"the type's create stays in the plan, apart from the refused set")
+}
+
+// The existing customers table adds a column of the new order_status type,
+// which joins it to the orders and refunds set that pg-sprite refuses for its
+// duplicate index name. customers' change runs only inside that set, so it is
+// blocked with it, saying why, rather than left out of the plan.
+func TestEnginePlanBlocksAnExistingTableWithItsRefusedSet(t *testing.T) {
+	files := map[string]string{
+		"order_status.sql": `CREATE TYPE order_status AS ENUM ('new', 'shipped');`,
+		"customers.sql": `CREATE TABLE customers (
+    id bigint PRIMARY KEY,
+    last_order_status order_status
+);`,
+		"orders.sql": ordersTableFile + `
+CREATE INDEX shared_idx ON orders (status);`,
+		"refunds.sql": `CREATE TABLE refunds (
+    id bigint PRIMARY KEY,
+    order_status order_status NOT NULL
+);
+CREATE INDEX shared_idx ON refunds (order_status);`,
+	}
+	_, _, _, plan, err := planSetAgainst(t, "plan_new_object_set_dup_alter_test",
+		`CREATE TABLE public.customers (id bigint PRIMARY KEY)`, files)
+	require.NoError(t, err)
+	blocked := blockedReasons(t, plan)
+	require.Len(t, blocked, 3, "the existing table is blocked with the set: %v", blocked)
+	for _, table := range []string{"customers", "orders", "refunds"} {
+		assert.True(t, strings.HasPrefix(blocked[table], "public/"+table+".sql: `orders` and `refunds` can't be created in one change"), blocked[table])
+		assert.True(t, strings.HasSuffix(blocked[table], "`customers` adds columns of an enum type the same change creates, so it waits with those tables."), blocked[table])
+	}
+	assert.Equal(t, []string{"CREATE TYPE public.order_status AS ENUM ('new', 'shipped')"}, plannedStatements(plan),
+		"only the type's create stays in the plan")
 }
 
 // order_status appears on the target after a set named after orders was

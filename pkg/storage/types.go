@@ -58,6 +58,30 @@ const MaxWebhookEventAttempts = 5
 // holds row locks on a table that stores whole payloads.
 const MaxWebhookEventPurgeBatch = 10000
 
+// WebhookEventPurgeCursor marks how far a run of
+// WebhookEventStore.DeleteTerminalOlderThan calls has walked through the
+// webhook inbox, in the order the purge takes rows: received_at, then id. It
+// names the last row the walk has finished with, so the next call starts after
+// it instead of reading again every row the purge keeps, such as the newest
+// covering row of each pull request, that an earlier call already passed.
+//
+// The zero value starts the walk at the row received longest ago. A caller
+// passes back the cursor the previous call returned and otherwise treats it as
+// opaque. A row can become deletable behind the cursor, such as a kept row
+// whose pull request gets a newer covering row, and only a walk that starts
+// from the zero value finds it, so a call that reaches the end of the walk
+// returns the zero value.
+type WebhookEventPurgeCursor struct {
+	ReceivedAt time.Time
+	ID         int64
+}
+
+// IsStart reports whether the cursor starts the walk at the row received
+// longest ago.
+func (c WebhookEventPurgeCursor) IsStart() bool {
+	return c.ID == 0
+}
+
 // Cutover policies control how a multi-member rollout sequences the copy and
 // cutover phases of its members: the deployments of a deployments map, or the
 // targets of a targets list, each ordered the same way. The value is resolved from the
@@ -1535,15 +1559,17 @@ func (p *Plan) FlatDDLChanges() []TableChange {
 // of the plan runs them. A rollback of that apply leaves every one in place:
 // the originals a plan captures describe only the namespace's tables, so the
 // rollback restores tables, and PostgreSQL cannot drop an enum label at all.
-// A type created together with the new tables that use it travels inside that
-// change's DDL, so each such type is returned as a change of its own.
+// A type created together with the tables that use it travels inside that
+// change's DDL, so each such type is returned as a change of its own. A set
+// that creates no table is stored as an alter of the first existing table it
+// adds a column to, so an alter is read for types the same way.
 func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 	var kept []TableChange
 	for _, tc := range p.FlatDDLChanges() {
 		switch ddl.OpToStatementType(tc.Operation) {
 		case ddl.StatementCreateType, ddl.StatementAlterType:
 			kept = append(kept, tc)
-		case ddl.StatementCreateTable:
+		case ddl.StatementCreateTable, ddl.StatementAlterTable:
 			types, err := p.typesCreatedWith(tc)
 			if err != nil {
 				return nil, err
@@ -1555,8 +1581,8 @@ func (p *Plan) RollbackKeptChanges() ([]TableChange, error) {
 }
 
 // typesCreatedWith returns a create type change for each enum type a set of
-// new objects creates along with tc's table. A change that is not such a set
-// creates no type.
+// new objects creates along with tc's table, whether the set creates the table
+// or adds columns to it. A change that is not such a set creates no type.
 func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
 	set, isSet, err := ReadNewObjectSet(p.DatabaseType, tc.DDL)
 	if err != nil {
@@ -1564,7 +1590,7 @@ func (p *Plan) typesCreatedWith(tc TableChange) ([]TableChange, error) {
 	}
 	if !isSet {
 		// A create that starts with its table, alone or with its indexes,
-		// creates no type.
+		// creates no type, and neither does a plain alter.
 		return nil, nil
 	}
 	types := make([]TableChange, 0, len(set.Types))
@@ -1820,9 +1846,9 @@ func BlockedChangeError(planIdentifier string, changes []TableChange) error {
 	// Independent causes are listed one per line so an operator fixing the
 	// first is not surprised by the second on the next attempt.
 	if causes := engine.BlockedCauses(reason); len(causes) > 1 {
-		return fmt.Errorf("stored plan %s contains a blocked change for table %q:\n- %s", planIdentifier, change.Table, strings.Join(causes, "\n- "))
+		return fmt.Errorf("stored plan %s contains a blocked change for table %q:\n- %s", planIdentifier, change.Table, strings.Join(engine.BlockedCauseTexts(causes, "    "), "\n- "))
 	}
-	return fmt.Errorf("stored plan %s contains a blocked change for table %q: %s", planIdentifier, change.Table, reason)
+	return fmt.Errorf("stored plan %s contains a blocked change for table %q: %s", planIdentifier, change.Table, engine.BlockedCauseText(reason, "  "))
 }
 
 // HasOriginalFilesCapture reports whether every stored namespace has an
@@ -2684,6 +2710,73 @@ func WithControlCommandID(metadata []byte, commandID string) ([]byte, error) {
 	return encoded, nil
 }
 
+// stopSentAtMetadataKey records on an apply's stop request when the latest
+// stop to reach it was sent. A start sent before then is refused, so a start
+// that is delivered late never undoes a stop sent after it (CO-4).
+const stopSentAtMetadataKey = "sent_at"
+
+// WithStopSentAt returns stop request metadata with sentAt recorded as when
+// its stop was sent, keeping a later time already recorded there, so the
+// record only moves forward. changed is false when metadata already records
+// sentAt or a later time, and metadata is then returned as it is.
+func WithStopSentAt(metadata []byte, sentAt time.Time) (updated []byte, changed bool, err error) {
+	payload := map[string]any{}
+	if len(metadata) > 0 {
+		if err := json.Unmarshal(metadata, &payload); err != nil {
+			return nil, false, fmt.Errorf("parse stop request metadata to record when the stop was sent: %w", err)
+		}
+	}
+	recorded, found, err := stopSentAtFromPayload(payload)
+	if err != nil {
+		return nil, false, err
+	}
+	if found && !sentAt.After(recorded) {
+		return metadata, false, nil
+	}
+	payload[stopSentAtMetadataKey] = sentAt.UTC().Format(time.RFC3339Nano)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode stop request metadata with when the stop was sent: %w", err)
+	}
+	return encoded, true, nil
+}
+
+// StopSentAt returns when the latest stop to reach this stop request was sent
+// (WithStopSentAt). found is false when the request records no time, as a
+// stop recorded by an older server does. Metadata that does not parse is an
+// error, so a start is never let through on a record that could not be read.
+func (r *ApplyControlRequest) StopSentAt() (sentAt time.Time, found bool, err error) {
+	if r == nil || len(r.Metadata) == 0 {
+		return time.Time{}, false, nil
+	}
+	payload := map[string]any{}
+	if err := json.Unmarshal(r.Metadata, &payload); err != nil {
+		return time.Time{}, false, fmt.Errorf("parse metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	sentAt, found, err = stopSentAtFromPayload(payload)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("read metadata of %s control request %d: %w", r.Operation, r.ID, err)
+	}
+	return sentAt, found, nil
+}
+
+// stopSentAtFromPayload reads the stop's sent time from decoded metadata.
+func stopSentAtFromPayload(payload map[string]any) (time.Time, bool, error) {
+	raw, found := payload[stopSentAtMetadataKey]
+	if !found {
+		return time.Time{}, false, nil
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return time.Time{}, false, fmt.Errorf("stop request %s is %T, not a timestamp", stopSentAtMetadataKey, raw)
+	}
+	sentAt, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("parse stop request %s %q: %w", stopSentAtMetadataKey, text, err)
+	}
+	return sentAt, true, nil
+}
+
 // NewControlCommandID names an operator command sent from another plane by
 // where it was issued (origin) and its place in the commands issued there
 // (sequence). Commands from one origin are ordered by sequence, so a data plane
@@ -2760,7 +2853,19 @@ func (r *ApplyControlRequest) PendingForControlCommand(commandID string) (bool, 
 // command re-arms it. A request answers only one such command, so a producer
 // of unordered ids cannot rely on its joiners being recorded.
 func (r *ApplyControlRequest) JoinedByControlCommand(commandID string) (bool, error) {
-	if r == nil || commandID == "" || r.Status != ControlRequestPending {
+	if r == nil || r.Status != ControlRequestPending {
+		return false, nil
+	}
+	return r.TakesControlCommand(commandID)
+}
+
+// TakesControlCommand is the rule JoinedByControlCommand applies, whatever r's
+// status: r carries no command yet, or carries an earlier command from the
+// same origin. A command that found r pending and reaches it only after it
+// settled is recorded by this rule, so a re-send of that command finds r
+// settled (SettledByControlCommand) rather than starting r's operation again.
+func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error) {
+	if r == nil || commandID == "" {
 		return false, nil
 	}
 	recorded, err := r.ControlCommandID()
@@ -3321,6 +3426,11 @@ type Task struct {
 	// ModeReason is the admitting deployment's reason for ExecutionMode.
 	ModeReason      string
 	CutoverAttempts int // Number of cutover attempts for this shard
+	// ConstraintsRemoved marks a completed task whose constraints a release
+	// removed after the apply failed or was cancelled: the statement ran, but
+	// what it added to the table is gone. The task stays completed, since its
+	// state records what the statement did; this records what became of it.
+	ConstraintsRemoved bool
 
 	// Execution flags
 	IsInstant         bool   // True if INSTANT DDL (no copy needed)
@@ -3996,4 +4106,11 @@ type WebhookEvent struct {
 	CompletedAt    *time.Time
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	// QuotaWaitNotedAt is when the driver recorded, through
+	// RecordQuotaWaitNote, that it would attempt to tell the pull request this
+	// delivery waits for the GitHub quota to reset. It is written before the
+	// comment is posted, so a set value records an attempt, not a comment on
+	// the PR: a crash, a listen-only repository, or a failed post leaves it set
+	// with no comment. Nil means no note was attempted.
+	QuotaWaitNotedAt *time.Time
 }

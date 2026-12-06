@@ -116,10 +116,10 @@ func previewPostgresBlockedPlanOutput() {
 	})
 
 	changes := []DDLChange{
-		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" ADD CONSTRAINT "events_kind_not_null_check" CHECK ("kind" IS NOT NULL) NOT VALID`},
-		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" VALIDATE CONSTRAINT "events_kind_not_null_check"`},
-		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" ALTER COLUMN "kind" SET NOT NULL`},
-		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" DROP CONSTRAINT "events_kind_not_null_check"`},
+		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" ADD CONSTRAINT "events_kind_not_null_check" CHECK ("kind" IS NOT NULL) NOT VALID`, Refused: true},
+		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" VALIDATE CONSTRAINT "events_kind_not_null_check"`, Refused: true},
+		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" ALTER COLUMN "kind" SET NOT NULL`, Refused: true},
+		{ChangeType: "ALTER", TableName: "events", DDL: `ALTER TABLE "public"."events" DROP CONSTRAINT "events_kind_not_null_check"`, Refused: true},
 	}
 	WriteSQLChanges(changes, schema.DialectPostgres)
 	reason := `statement for table "events": the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`
@@ -130,6 +130,34 @@ func previewPostgresBlockedPlanOutput() {
 			TableName: "events", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason,
 		})
 	}
+	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+}
+
+// previewPostgresBlockedByViewPlanOutput is a PostgreSQL plan the engine
+// refuses because a view reads the column it retypes. The refusal names the
+// view, then lists the steps to take outside SchemaBot in order.
+func previewPostgresBlockedByViewPlanOutput() {
+	WritePlanHeader(PlanHeaderData{
+		Engine:      "postgres",
+		Database:    "testapp",
+		SchemaName:  "testapp",
+		Environment: "staging",
+	})
+
+	changes := []DDLChange{
+		{ChangeType: "ALTER", TableName: "orders", DDL: `ALTER TABLE "public"."orders" ALTER COLUMN "total" TYPE numeric(12,2)`, Refused: true},
+	}
+	WriteSQLChanges(changes, schema.DialectPostgres)
+	reason := engine.BlockedCauseWithSteps(`statement for table "orders" is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:`, []string{
+		"Drop the view.",
+		"Change the column.",
+		"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
+		"Commit, then plan again. The table's reads and writes wait until the commit, through the table's rewrite.",
+	})
+	WritePlanSummary(changes)
+	plan := &apitypes.PlanResponse{Database: "testapp", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
+		{TableName: "orders", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason},
+	}}}}
 	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
 }
 

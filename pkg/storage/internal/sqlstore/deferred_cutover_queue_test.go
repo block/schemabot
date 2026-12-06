@@ -11,7 +11,6 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 func TestMySQLDeferredCutoverQueue(t *testing.T) {
@@ -22,7 +21,7 @@ func TestMySQLDeferredCutoverQueue(t *testing.T) {
 }
 
 func TestPostgresDeferredCutoverQueue(t *testing.T) {
-	_, db := testutil.StartPostgres(t, "deferred_cutover_queue")
+	db, _, _ := startStoragePostgres(t, "deferred_cutover_queue")
 	applyPostgresTestSchema(t, db)
 	testDeferredCutoverQueue(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -101,9 +100,7 @@ func testDeferredCutoverQueue(t *testing.T, newStore func(*testing.T) *Storage) 
 		// A's heartbeat is aged a minute after the stop, so a start that moved
 		// it would change it by far more than the second a timestamp may
 		// tick over between two writes, on either dialect.
-		_, err := store.db.ExecContext(ctx,
-			"UPDATE applies SET updated_at = "+agedHeartbeatExpr(store, time.Minute)+" WHERE id = ?", applyA.ID)
-		require.NoError(t, err)
+		backdateApplyHeartbeat(t, ctx, store, applyA.ID, time.Minute)
 		applyB := createQueueApply(t, store, "apply_queue_second", state.Apply.Running, true, time.Minute)
 		insertQueueOperation(t, store, applyB, "shard-1", state.ApplyOperation.WaitingForCutover, true)
 		shardB := insertQueueOperation(t, store, applyB, "shard-2", state.ApplyOperation.Pending, false)

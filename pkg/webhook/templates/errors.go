@@ -427,6 +427,16 @@ const commandFailedHeaderTemplate = "## " + glyph.Failed + ` {{.CommandName}} Fa
 
 {{end}}{{.Attribution}}`
 
+// nothingToControlTemplate answers a control command that found nothing to
+// act on. The command did not fail, so the heading names the outcome.
+const nothingToControlTemplate = "## " + glyph.Info + ` Nothing to {{.CommandName}}
+
+{{with .EnvironmentHeader}}{{.}}
+
+{{end}}{{.Attribution}}
+
+{{.ErrorDetail}}`
+
 const genericErrorTemplate = commandFailedHeaderTemplate + `
 
 ### Error
@@ -448,6 +458,7 @@ var (
 	tmplMultipleConfigs       = template.Must(template.New("multipleConfigs").Parse(multipleConfigsTemplate))
 	tmplGenericError          = template.Must(template.New("genericError").Parse(genericErrorTemplate))
 	tmplCommandFailedHeader   = template.Must(template.New("commandFailedHeader").Parse(commandFailedHeaderTemplate))
+	tmplNothingToControl      = template.Must(template.New("nothingToControl").Parse(nothingToControlTemplate))
 )
 
 // RenderDatabaseNotFound renders the "database not found" error comment. When
@@ -632,6 +643,17 @@ func RenderGenericError(data SchemaErrorData) string {
 	// notify anyone, or escape into the surrounding comment structure.
 	data.ErrorDetail = quoteBlockLines(errorDetailMarkdown(sanitizeCommentError(data.ErrorDetail)))
 	return offerSupportChannel(renderTemplate(tmplGenericError, data))
+}
+
+// RenderNothingToControl answers a control command that has nothing left to
+// act on, such as a stop of a schema change that already finished, or a start
+// that a stop sent after it keeps from running.
+// ErrorDetail is the line that says why. It is sanitized like any error
+// detail, but shown as a sentence rather than quoted as an error.
+func RenderNothingToControl(data SchemaErrorData) string {
+	data.CommandName = capitalizeFirst(data.CommandName)
+	data.ErrorDetail = errorDetailMarkdown(sanitizeCommentError(data.ErrorDetail))
+	return renderTemplate(tmplNothingToControl, data)
 }
 
 // renderPlanRefusal lists the statements a refused plan names, with where each

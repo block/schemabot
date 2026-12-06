@@ -13,7 +13,9 @@ import (
 )
 
 // ServeCmd starts the SchemaBot HTTP API server.
-type ServeCmd struct{}
+type ServeCmd struct {
+	Poll bool `help:"Read the GitHub App's events from its delivery log instead of receiving webhooks, for a server GitHub cannot reach, such as one on a laptop. The server only makes requests to GitHub, with nothing in between."`
+}
 
 // Run loads the server configuration from the environment and starts the
 // server. The command is a thin wrapper over serve.Run, which holds the server
@@ -36,10 +38,14 @@ func (cmd *ServeCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 
-	return serve.Run(ctx, serverConfig,
+	opts := []serve.Option{
 		serve.WithLogger(logger),
 		serve.WithBuildInfo(g.Version, g.Commit, g.Date),
-	)
+	}
+	if cmd.Poll {
+		opts = append(opts, serve.WithDeliveryPolling())
+	}
+	return serve.Run(ctx, serverConfig, opts...)
 }
 
 // newServerLogger builds the logger a server entrypoint installs as the process

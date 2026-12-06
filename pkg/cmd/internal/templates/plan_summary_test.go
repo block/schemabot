@@ -1,6 +1,8 @@
 package templates
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -8,7 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/state"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -18,7 +22,7 @@ func TestDDLSummaryParts_DeduplicatesTableChanges(t *testing.T) {
 		{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`)"},
 		{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `notes` text"},
 	}
-	require.Equal(t, []string{"2 tables to alter"}, ddlSummaryParts(changes))
+	require.Equal(t, []string{"2 tables to alter"}, ddlSummaryParts(changes, 0))
 }
 
 // A change without a table name cannot be judged a duplicate of anything, so
@@ -31,7 +35,7 @@ func TestDDLSummaryParts_CountsNamelessChangesWithoutMerging(t *testing.T) {
 		{ChangeType: "ALTER", TableName: "orders"},
 		{ChangeType: "ALTER", TableName: "orders"},
 	}
-	require.Equal(t, []string{"3 tables to alter"}, ddlSummaryParts(changes))
+	require.Equal(t, []string{"3 tables to alter"}, ddlSummaryParts(changes, 0))
 }
 
 func TestPlanSummarySurfacesShareCounts(t *testing.T) {
@@ -54,7 +58,7 @@ func TestPlanSummarySurfacesShareCounts(t *testing.T) {
 		}}},
 	}
 
-	assert.Equal(t, []string{"1 table to create", "2 tables to alter", "1 index to create"}, ddlSummaryParts(cliChanges))
+	assert.Equal(t, []string{"1 table to create", "2 tables to alter", "1 index to create"}, ddlSummaryParts(cliChanges, 0))
 	assert.Equal(t, "1 create, 2 alters, 1 index create", webhooktemplates.SummarizeChanges(commentData))
 }
 
@@ -77,7 +81,7 @@ func TestPlanSummarySurfacesShareIndexCounts(t *testing.T) {
 		}}},
 	}
 
-	assert.Equal(t, []string{"1 table to alter", "1 index to create", "1 index to drop"}, ddlSummaryParts(cliChanges))
+	assert.Equal(t, []string{"1 table to alter", "1 index to create", "1 index to drop"}, ddlSummaryParts(cliChanges, 0))
 	assert.Equal(t, "1 alter, 1 index create, 1 index drop", webhooktemplates.SummarizeChanges(commentData))
 }
 
@@ -97,7 +101,7 @@ func TestPlanSummarySurfacesCountIndexOnNewTableAsIndexWork(t *testing.T) {
 		}}},
 	}
 
-	assert.Equal(t, []string{"1 table to create", "1 index to create"}, ddlSummaryParts(cliChanges))
+	assert.Equal(t, []string{"1 table to create", "1 index to create"}, ddlSummaryParts(cliChanges, 0))
 	assert.Equal(t, "1 create, 1 index create", webhooktemplates.SummarizeChanges(commentData))
 }
 
@@ -209,7 +213,7 @@ func TestDDLSummaryParts_CountsEachObjectOfANewObjectSet(t *testing.T) {
 			"CREATE TABLE refunds (id bigint, status order_status)"},
 		{ChangeType: "CREATE", Namespace: "public", TableName: "notes", DDL: "CREATE TABLE notes (id bigint)"},
 	}
-	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes))
+	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes, 0))
 }
 
 // A PostgreSQL set of new objects, stored as one create under its first
@@ -227,6 +231,153 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NUL
 		Changes:      []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{set}}},
 	}
 
-	assert.Equal(t, []string{"2 tables to create", "1 type to create"}, ddlSummaryParts(cliChanges))
+	assert.Equal(t, []string{"2 tables to create", "1 type to create"}, ddlSummaryParts(cliChanges, 0))
 	assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), "**2** tables to create, **1** type to create")
+}
+
+// A PostgreSQL set that also adds columns of its new type to existing tables
+// counts each table it alters on both surfaces (UX-6). A set that creates no
+// table is stored under its first altered table as an alter, and the CLI
+// reads it as a set all the same.
+func TestPlanSummarySurfacesCountTheTablesASetAlters(t *testing.T) {
+	for name, tc := range map[string]struct {
+		changeType string
+		table      string
+		set        string
+		want       []string
+		wantPR     string
+	}{
+		"a type and an existing table": {
+			changeType: "CHANGE_TYPE_ALTER",
+			table:      "orders",
+			set: `CREATE TYPE app.order_status AS ENUM ('pending', 'paid');
+ALTER TABLE app.orders ADD COLUMN status app.order_status;`,
+			want:   []string{"1 table to alter", "1 type to create"},
+			wantPR: "**1** table to alter, **1** type to create",
+		},
+		"a type, a new table and an existing table": {
+			changeType: "CHANGE_TYPE_CREATE",
+			table:      "refunds",
+			set: `CREATE TYPE app.order_status AS ENUM ('pending', 'paid');
+CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NULL);
+ALTER TABLE app.orders ADD COLUMN status app.order_status;`,
+			want:   []string{"1 table to create", "1 table to alter", "1 type to create"},
+			wantPR: "**1** table to create, **1** table to alter, **1** type to create",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cliChanges := []DDLChange{{ChangeType: tc.changeType, Namespace: "app", TableName: tc.table, DDL: tc.set}}
+			commentData := webhooktemplates.PlanCommentData{
+				DatabaseType: "postgres",
+				Changes:      []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{tc.set}}},
+			}
+
+			assert.Equal(t, tc.want, ddlSummaryParts(cliChanges, 0))
+			assert.Contains(t, webhooktemplates.RenderPlanComment(commentData), tc.wantPR)
+		})
+	}
+}
+
+// schemaFileAttack is text a schema file can carry into a plan: it plants a
+// hyperlink, clears the screen, returns to the start of the line, opens a
+// control sequence with a C1 rune and reverses the text after it.
+// schemaFileAttackCleaned is what is left of it once the control runes are
+// removed.
+const (
+	schemaFileAttack        = "\x1b]8;;evil\x07\x1b[2J\r\u009b\u202e"
+	schemaFileAttackCleaned = "]8;;evil[2J"
+)
+
+// sgrPattern matches the color codes the CLI writes itself.
+var sgrPattern = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// A plan's table names, DDL, lint findings and errors come from the schema
+// files, which whoever opened the PR wrote, not the operator running plan.
+// None of them reach the operator's terminal with their control runes: the
+// only escapes left in the plan are the CLI's own colors around the DDL.
+func TestPlanOutputDropsTerminalEscapesFromSchemaFiles(t *testing.T) {
+	cases := map[string]struct {
+		render  func()
+		want    string
+		colored bool
+	}{
+		"a table name": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "CREATE", TableName: "orders" + schemaFileAttack, DDL: "CREATE TABLE `orders` (`id` bigint)"}}, schema.DialectMySQL)
+			},
+			want: "orders" + schemaFileAttackCleaned + "\n",
+		},
+		"a statement": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "CREATE", TableName: "orders", DDL: "CREATE TABLE `orders` (`id` bigint COMMENT 'x" + schemaFileAttack + "')"}}, schema.DialectMySQL)
+			},
+			// The MySQL formatter writes the carriage return back as the
+			// escape `\r`, which the terminal shows as text.
+			want:    "x" + schemaFileAttackCleaned + `\r'`,
+			colored: true,
+		},
+		// The formatters decode some of a literal's escapes, so text that is
+		// clean in the schema file becomes a control rune once formatted.
+		"a PostgreSQL escape string literal": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "ALTER", TableName: "orders", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`}}, schema.DialectPostgres)
+			},
+			want:    "[2Jb",
+			colored: true,
+		},
+		"a MySQL backslash escape": {
+			render: func() {
+				WriteSQLChanges([]DDLChange{{ChangeType: "ALTER", TableName: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `note` varchar(8) DEFAULT 'a\\bb'"}}, schema.DialectMySQL)
+			},
+			want:    "'ab'",
+			colored: true,
+		},
+		"a progress table and statement": {
+			render: func() {
+				fmt.Print(FormatTableProgress(TableProgress{TableName: "orders" + schemaFileAttack, ChangeType: "alter", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`, Dialect: schema.DialectPostgres, Status: state.Apply.Running}))
+			},
+			want: "orders" + schemaFileAttackCleaned,
+		},
+		"a rollback table and statement": {
+			render: func() {
+				WriteRollbackPlan(&apitypes.PlanResponse{Database: "shop", DatabaseType: "postgres", Environment: "staging", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
+					{TableName: "orders" + schemaFileAttack, ChangeType: "alter", DDL: `ALTER TABLE orders ADD COLUMN note text DEFAULT E'a\x1b[2Jb'`},
+				}}}}, "apply-example-85")
+			},
+			want:    "orders" + schemaFileAttackCleaned + " (alter):",
+			colored: true,
+		},
+		"a lint finding's table": {
+			render: func() {
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders" + schemaFileAttack, Message: "has no primary key"}})
+			},
+			want: "  • orders" + schemaFileAttackCleaned + ": has no primary key\n",
+		},
+		"a lint finding's message": {
+			render: func() {
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders", Message: "column \"x" + schemaFileAttack + "\" is unused"}})
+			},
+			want: "  • orders: column \"x" + schemaFileAttackCleaned + "\" is unused\n",
+		},
+		"a plan error": {
+			render: func() {
+				WriteErrors([]string{"syntax error near 'x" + schemaFileAttack + "'"})
+			},
+			want: "  • syntax error near 'x" + schemaFileAttackCleaned + "'\n",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			output := captureStdout(t, tc.render)
+
+			assert.Contains(t, output, tc.want)
+			plain := sgrPattern.ReplaceAllString(output, "")
+			for _, control := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+				assert.NotContains(t, plain, control)
+			}
+			if tc.colored {
+				assert.Regexp(t, sgrPattern, output, "the DDL is colored after it is cleaned, so its colors are not removed with the escapes")
+			}
+		})
+	}
 }

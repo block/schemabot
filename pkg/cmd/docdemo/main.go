@@ -12,21 +12,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/schema"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/muesli/termenv"
-	"os"
-	"time"
 
 	t "github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
@@ -111,7 +109,7 @@ func live(p int, phase string, throttled bool, key string) string {
 	updated, _ := model.Update(batch[0]())
 	if key == "enter" {
 		var cmd tea.Cmd
-		updated, cmd = updated.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		updated, cmd = updated.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 		if cmd == nil {
 			panic("Enter did not request cutover")
 		}
@@ -119,14 +117,14 @@ func live(p int, phase string, throttled bool, key string) string {
 		if cutovers != 1 {
 			panic("expected exactly one cutover request")
 		}
-		_, escape := updated.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		_, escape := updated.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 		if escape != nil {
 			panic("cutover unexpectedly allowed detach")
 		}
 	}
 	if key == "s" {
 		var cmd tea.Cmd
-		updated, cmd = updated.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+		updated, cmd = updated.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
 		if cmd == nil {
 			panic("stop key did not request stop")
 		}
@@ -136,18 +134,18 @@ func live(p int, phase string, throttled bool, key string) string {
 		}
 	}
 	if phase == state.Apply.Running && key == "" {
-		_, enter := updated.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		_, enter := updated.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 		if enter != nil {
 			panic("Enter triggered a control before cutover was ready")
 		}
-		_, escape := updated.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		_, escape := updated.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 		if escape == nil {
 			panic("running watch cannot detach")
 		}
 		if _, ok := escape().(tea.QuitMsg); !ok {
 			panic("Escape did not quit the watcher")
 		}
-		_, stop := updated.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+		_, stop := updated.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
 		if stop == nil {
 			panic("stop key did not request stop")
 		}
@@ -156,7 +154,7 @@ func live(p int, phase string, throttled bool, key string) string {
 			panic("stop request missing")
 		}
 	}
-	view := updated.View()
+	view := updated.View().Content
 	if strings.Contains(view, "Error:") || strings.Contains(view, "Loading...") {
 		panic(view)
 	}
@@ -235,7 +233,7 @@ func vitess(phase string, percentages []int, enter bool) string {
 	updated, _ := model.Update(batch[0]())
 	if enter {
 		var cmd tea.Cmd
-		updated, cmd = updated.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		updated, cmd = updated.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 		if cmd == nil {
 			panic("Vitess Enter control missing")
 		}
@@ -245,16 +243,21 @@ func vitess(phase string, percentages []int, enter bool) string {
 		}
 	}
 	if phase == state.Apply.Running {
-		cancelled, cmd := updated.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		// c asks for confirmation before cancelling, and y confirms it.
+		asked, ask := updated.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+		if ask != nil {
+			panic("c cancelled without asking for confirmation")
+		}
+		cancelled, cmd := asked.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 		if cmd == nil {
-			panic("c did not request cancellation")
+			panic("y did not request cancellation")
 		}
 		cancelled, _ = cancelled.Update(cmd())
-		if requests != 1 || !strings.Contains(cancelled.View(), "Cancelling...") {
+		if requests != 1 || !strings.Contains(cancelled.View().Content, "Cancelling...") {
 			panic("PlanetScale cancellation handler failed")
 		}
 	}
-	view := updated.View()
+	view := updated.View().Content
 	if strings.Contains(view, "Error:") || strings.Contains(view, "Loading...") {
 		panic(view)
 	}
@@ -341,7 +344,7 @@ func freezeDemo() Demo {
 		{4, "", "The freeze refuses it; nothing starts", confirm + "yes\n" + refused},
 		{4, `schemabot unfreeze freeze-abc --reason "Holidays are over"`, "The holidays are over: lift the freeze", lifted},
 	}
-	return Demo{Name: "cli-freeze", Title: "Freeze production for a code freeze or an incident", Height: 740, Bar: "shop · production", Frames: frames}
+	return Demo{Name: "cli-freeze", Title: "Freeze production for a code freeze or an incident", Height: 820, Bar: "shop · production", Frames: frames}
 }
 
 // followLogView uses the actual logs command, API client, and colored formatter.
@@ -693,7 +696,7 @@ func watchViewPressing(response apitypes.ProgressResponse, stop bool) string {
 	updated, _ := model.Update(batch[0]())
 	if stop {
 		var cmd tea.Cmd
-		updated, cmd = updated.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+		updated, cmd = updated.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
 		if cmd == nil {
 			panic("stop key did not request stop")
 		}
@@ -702,7 +705,7 @@ func watchViewPressing(response apitypes.ProgressResponse, stop bool) string {
 			panic("expected one stop request")
 		}
 	}
-	view := updated.View()
+	view := updated.View().Content
 	if strings.Contains(view, "Error:") || strings.Contains(view, "Loading...") {
 		panic(view)
 	}
@@ -935,7 +938,6 @@ func splitAtConfirmation(output string) (string, string) {
 func main() {
 	t.SetPreviewMode()
 	time.Local = time.UTC
-	lipgloss.SetColorProfile(termenv.TrueColor)
 	// A fictional explicit token prevents the fixture from reading cached logins.
 	if err := os.Setenv("SCHEMABOT_TOKEN", "fictional-doc-fixture"); err != nil {
 		panic(err)
@@ -996,7 +998,7 @@ func main() {
 	}
 	plan := renderPlan(false)
 	confirm := renderPlan(true) + t.ApplyPrompt
-	demos := []Demo{{Name: "cli-plan-apply", Title: "Review the plan. Follow the change.", Frames: []Frame{
+	demos := []Demo{{Name: "cli-plan-apply", Title: "Review the plan. Follow the change.", Height: 740, Frames: []Frame{
 		{4, "schemabot plan -s ./schema -e staging", "See the DDL before running it", plan},
 		{2, "schemabot apply -s ./schema -e staging", "Review the plan and type yes to confirm", confirm + "▌"},
 		{0.3, "", "", confirm + "y▌"},
@@ -1191,7 +1193,7 @@ func rollbackDemo() Demo {
 		panic("declined rollback performed a write")
 	}
 	preview, _, found := strings.Cut(declined, "\nRollback cancelled.")
-	if !found || !strings.Contains(ansi.Strip(preview), "ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);") || !strings.Contains(preview, t.ANSIBlue+"ALTER") {
+	if !found || !strings.Contains(ansi.Strip(preview), "ALTER TABLE `orders`\n        ADD INDEX `idx_status`(`status`);") || !strings.Contains(preview, t.ANSIBlue+"ALTER") {
 		panic("rollback preview missing")
 	}
 	fixtureMu.Lock()
@@ -1225,7 +1227,7 @@ func rollbackDemo() Demo {
 		model := commands.NewWatchModel(server.URL, "shop", "staging", true)
 		batch := model.Init()().(tea.BatchMsg)
 		updated, _ := model.Update(batch[0]())
-		return updated.View()
+		return updated.View().Content
 	}
 	started := render(state.Apply.Running, 25)
 	var copying []Frame

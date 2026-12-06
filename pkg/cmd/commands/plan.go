@@ -456,7 +456,7 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 	case len(rolloutWork) > 0:
 		total := combinePlanWork(rolloutWork)
 		fmt.Print(templates.FormatRolloutTableSizes(noun, rollout.TableSizes))
-		templates.WritePlanSummaryWithKeyspaceUpdates(total.changes, total.vschemaChanges, total.finalizes)
+		templates.WritePlanSummaryWithKeyspaceUpdates(total.changes, total.vschemaChanges, total.finalizes, total.withoutStatement)
 	case settled:
 		templates.WriteNoChanges()
 	}
@@ -559,6 +559,14 @@ type planWork struct {
 	// as "no changes".
 	finalize     map[string]bool
 	finalizeOnly map[string]bool
+	// refused counts the plan's blocked changes. A schema file the engine
+	// could not plan as written is a blocked change with no statement, so a
+	// plan made only of those runs nothing yet must not read as "no changes".
+	refused int
+	// withoutStatement counts the blocked changes that carry no statement,
+	// keyed by namespace and table, so the summary counts each as a refused
+	// change, as Cannot apply does.
+	withoutStatement map[[2]string]int
 }
 
 // collectPlanWork gathers what result runs. For a sharded plan the tables are
@@ -584,6 +592,17 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 	}
 	tables := result.RenderedTables()
 	w.renderedTables = len(tables)
+	refused := refusedStatements(result)
+	blocked := result.BlockedChanges()
+	w.refused = len(blocked)
+	for _, bc := range blocked {
+		if bc.WithoutStatement > 0 {
+			if w.withoutStatement == nil {
+				w.withoutStatement = make(map[[2]string]int)
+			}
+			w.withoutStatement[[2]string{bc.Namespace, bc.TableName}] += bc.WithoutStatement
+		}
+	}
 	// Collect DDL changes, grouped by namespace
 	for _, tbl := range tables {
 		ns := renderedNamespace(tbl.Namespace, result.Database)
@@ -594,6 +613,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 			DDL:         tbl.DDL,
 			CatalogOnly: tbl.LabeledCatalogOnly(),
 			Notes:       tbl.Notes,
+			Refused:     refused[[2]string{ns, tbl.DDL}],
 		})
 	}
 	for _, c := range w.namespaceMap {
@@ -602,10 +622,59 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 	return w
 }
 
-// empty reports whether the plan runs nothing: no DDL, no VSchema change, and
-// no finalize.
+// refusedWithoutStatement is how many refused changes carry no statement.
+func (w planWork) refusedWithoutStatement() int {
+	n := 0
+	for _, count := range w.withoutStatement {
+		n += count
+	}
+	return n
+}
+
+// refusedStatements keys each statement an engine refuses by its rendered
+// namespace and DDL, from the namespace view and from every shard. A
+// statement one shard refuses keeps the apply from running, so the summary
+// counts it as refused even where another shard's copy of it was the one
+// rendered, as the PR comment does.
+func refusedStatements(result *apitypes.PlanResponse) map[[2]string]bool {
+	refused := make(map[[2]string]bool)
+	mark := func(t *apitypes.TableChangeResponse, namespace string) {
+		if t.EngineBlocked() && t.DDL != "" {
+			refused[[2]string{renderedNamespace(namespace, result.Database), t.DDL}] = true
+		}
+	}
+	for _, sc := range result.Changes {
+		if sc == nil {
+			continue
+		}
+		for _, t := range sc.TableChanges {
+			if t != nil {
+				mark(t, t.Namespace)
+			}
+		}
+	}
+	for _, sp := range result.Shards {
+		if sp == nil {
+			continue
+		}
+		for _, t := range sp.Changes {
+			if t == nil {
+				continue
+			}
+			namespace := t.Namespace
+			if namespace == "" {
+				namespace = sp.Namespace
+			}
+			mark(t, namespace)
+		}
+	}
+	return refused
+}
+
+// empty reports whether the plan has nothing to show: no DDL, no VSchema
+// change, no finalize, and no change the engine refuses.
 func (w planWork) empty() bool {
-	return w.renderedTables == 0 && len(w.vschemaChanges) == 0 && len(w.finalizeOnly) == 0
+	return w.renderedTables == 0 && len(w.vschemaChanges) == 0 && len(w.finalizeOnly) == 0 && w.refused == 0
 }
 
 // finalizes counts the namespaces whose only work is a finalize. A namespace
@@ -627,6 +696,9 @@ type planSummary struct {
 	// finalizes counts the namespaces whose only work, on some group, is a
 	// finalize.
 	finalizes int
+	// withoutStatement counts the refused changes that carry no statement,
+	// each table at the most any one group refuses of it.
+	withoutStatement int
 }
 
 // combinePlanWork merges the work of a rollout's groups into what the summary
@@ -636,16 +708,23 @@ type planSummary struct {
 // finalize even where another group also runs DDL in it.
 func combinePlanWork(groups []planWork) planSummary {
 	var combined planSummary
-	seenStatements := make(map[[2]string]bool)
+	seenStatements := make(map[[2]string]int)
 	seenVSchema := make(map[string]bool)
 	finalizeOnly := make(map[string]bool)
+	withoutStatement := make(map[[2]string]int)
 	for _, g := range groups {
+		for key, n := range g.withoutStatement {
+			withoutStatement[key] = max(withoutStatement[key], n)
+		}
 		for _, c := range g.allChanges {
 			key := [2]string{c.Namespace, c.DDL}
-			if seenStatements[key] {
+			// A statement one group refuses keeps the rollout from applying,
+			// whichever group's copy of it the summary counts.
+			if at, seen := seenStatements[key]; seen {
+				combined.changes[at].Refused = combined.changes[at].Refused || c.Refused
 				continue
 			}
-			seenStatements[key] = true
+			seenStatements[key] = len(combined.changes)
 			combined.changes = append(combined.changes, c)
 		}
 		for _, vc := range g.vschemaChanges {
@@ -662,6 +741,9 @@ func combinePlanWork(groups []planWork) planSummary {
 		}
 	}
 	combined.finalizes = len(finalizeOnly)
+	for _, n := range withoutStatement {
+		combined.withoutStatement += n
+	}
 	return combined
 }
 
@@ -696,17 +778,18 @@ func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
 	finalizes := w.finalizes()
 	switch {
 	case len(w.vschemaChanges) > 0 || finalizes > 0:
-		templates.WritePlanSummaryWithKeyspaceUpdates(w.allChanges, w.vschemaChanges, finalizes)
+		templates.WritePlanSummaryWithKeyspaceUpdates(w.allChanges, w.vschemaChanges, finalizes, w.refusedWithoutStatement())
 	default:
-		templates.WritePlanSummary(w.allChanges)
+		templates.WritePlanSummaryRefusing(w.allChanges, w.refusedWithoutStatement())
 	}
 	templates.WriteExemptTables(result.ExemptTables)
 	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
-	templates.WriteRollbackBlockers(result.Changes)
+	blocked := templates.BlockedChangeNotices(result)
+	templates.WriteRollbackBlockers(result.Changes, len(blocked) == 0)
 	// The plan closes on its verdict: a blocked change is refused whatever
 	// the apply's flags, so the last thing read is that it cannot apply and
 	// why, in plan and in apply's preview before its refusal.
-	templates.WriteBlockedChanges(templates.BlockedChangeNotices(result), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+	templates.WriteBlockedChanges(blocked, presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
 }
 
 // writePlanGuidance links the guides for the lint findings the output shows.
@@ -900,7 +983,7 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 			finalizes = append(finalizes, sc.Namespace)
 		}
 	}
-	if len(ddls) == 0 && len(vschemas) == 0 && len(finalizes) == 0 {
+	if len(ddls) == 0 && len(vschemas) == 0 && len(finalizes) == 0 && !result.HasBlockedChanges() {
 		return "no-changes"
 	}
 
@@ -912,7 +995,7 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 	// the same DDL but are refused differently render apart.
 	var blocked []string
 	for _, bc := range result.BlockedChanges() {
-		blocked = append(blocked, fmt.Sprintf("%s:%s:%d:%s", bc.Table, bc.Reason, bc.Steps, strings.Join(bc.Shards, ",")))
+		blocked = append(blocked, fmt.Sprintf("%s:%s:%d:%s:%s:%d", bc.Table, bc.Reason, bc.Steps, strings.Join(bc.Shards, ","), strings.Join(bc.Statements, ";"), bc.Unrefused))
 	}
 	var lint []string
 	for _, violation := range result.LintNonErrors() {

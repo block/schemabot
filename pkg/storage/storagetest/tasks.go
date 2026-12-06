@@ -118,6 +118,32 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, status app.order_status NOT NUL
 		assert.Equal(t, 831, owners[0].PullRequest)
 	})
 
+	// New tables a foreign key connects are stored as one set with no enum
+	// type, under the first table. The lookup for a later table of the set
+	// finds the pull request that created it.
+	t.Run("FindTableOwners_FindsATableCreatedInASetWithNoType", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "task_set_no_type_db", storage.DatabaseTypePostgres)
+		apply := CreateApply(t, store, lock, "apply_task_set_no_type", 860)
+		task := newTask(apply, "task_set_no_type", "categories", time.Now().UTC().Truncate(time.Second))
+		task.Repository = "octocat/hello-world"
+		task.PullRequest = 861
+		task.Environment = "staging"
+		task.DDL = `CREATE TABLE app.categories (id bigint PRIMARY KEY);
+CREATE TABLE app.posts (id bigint PRIMARY KEY, category_id bigint REFERENCES app.categories (id));
+CREATE INDEX posts_category_id_idx ON app.posts (category_id);`
+		_, err := store.Tasks().Create(ctx, task)
+		require.NoError(t, err)
+
+		owners, err := store.Tasks().FindTableOwners(ctx, storage.TableRef{
+			Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "posts",
+		})
+		require.NoError(t, err)
+		require.Len(t, owners, 1)
+		assert.Equal(t, 861, owners[0].PullRequest)
+	})
+
 	// A table whose name has to be quoted in the DDL, with a capital letter and
 	// a double quote in it, is found in the set that created it.
 	t.Run("FindTableOwners_FindsAQuotedTableCreatedInASetOfNewObjects", func(t *testing.T) {
@@ -458,6 +484,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		got.Throttled = true
 		got.ThrottleReason = "replica lag"
 		got.CutoverAttempts = 3
+		got.ConstraintsRemoved = true
 		got.IsInstant = true
 		got.EngineMigrationID = "engine-task-1"
 		got.DDL = "ALTER TABLE `app_b`.`users` ADD COLUMN `email` varchar(255)"
@@ -479,6 +506,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		assert.True(t, updated.Throttled)
 		assert.Equal(t, "replica lag", updated.ThrottleReason)
 		assert.Equal(t, 3, updated.CutoverAttempts)
+		assert.True(t, updated.ConstraintsRemoved)
 		assert.True(t, updated.IsInstant)
 		assert.Equal(t, "engine-task-1", updated.EngineMigrationID)
 		assert.Equal(t, "ALTER TABLE `app_b`.`users` ADD COLUMN `email` varchar(255)", updated.DDL,

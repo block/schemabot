@@ -8,14 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
-	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func withTemplateTimestamp(t *testing.T, timestamp string) {
@@ -453,8 +453,8 @@ func TestRenderApplyStatusComment_Throttled(t *testing.T) {
 
 	data.Tables[0].ThrottleReason = "commit-latency 112.4ms >= `100ms` [gradual]"
 	escapedWithTip := RenderApplyStatusComment(data)
-	assert.Contains(t, escapedWithTip, "- ℹ️ _Throttled: commit-latency 112.4ms >= \\`100ms\\` \\[gradual\\] · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_",
-		"a recognized reason is escaped before its tip is appended")
+	assert.Contains(t, escapedWithTip, "- ℹ️ _Throttled: commit-latency 112.4ms >= `100ms` \\[gradual\\] · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_",
+		"a recognized reason keeps its code span and escapes the prose around it before its tip is appended")
 
 	data.Tables[0].ThrottleReason = ""
 	noReason := RenderApplyStatusComment(data)
@@ -469,8 +469,13 @@ func TestRenderApplyStatusComment_Throttled(t *testing.T) {
 	data.Tables[0].Throttled = true
 	data.Tables[0].ThrottleReason = "signal_a 1_000ms >= `500ms` [gradual]"
 	escaped := RenderApplyStatusComment(data)
-	assert.Contains(t, escaped, "- ℹ️ _Throttled: signal_a 1_000ms >= \\`500ms\\` \\[gradual\\]_",
-		"markdown delimiters in an unrecognized reason are escaped and render with no tip; an underscore inside a word cannot end the italic span, so it is left as written")
+	assert.Contains(t, escaped, "- ℹ️ _Throttled: signal_a 1_000ms >= `500ms` \\[gradual\\]_",
+		"markdown delimiters outside the code span in an unrecognized reason are escaped and render with no tip; an underscore inside a word cannot end the italic span, so it is left as written")
+
+	data.Tables[0].ThrottleReason = "lag on `users`\n# heading `x"
+	folded := RenderApplyStatusComment(data)
+	assert.Contains(t, folded, "- ℹ️ _Throttled: lag on `users` # heading \\`x_",
+		"a reason is folded onto one line, so its # is mid-line text that opens no heading, and a backtick that closes no span is escaped as prose")
 
 	data.Tables[0].ThrottleReason = "lag_ held by @octocat and &#64;hubot"
 	mention := RenderApplyStatusComment(data)
@@ -1239,35 +1244,9 @@ func TestRenderApplyStatusComment_FailedBeforeRowCopyHasNoProgressBar(t *testing
 
 	result := RenderApplyStatusComment(data)
 
-	assert.Contains(t, result, "**`profiles`**: ❌ Failed (before row copy started)")
+	assert.Contains(t, result, "**`profiles`**: ❌ Failed\n")
 	assert.NotContains(t, result, "🟥", "no red bar segments for a copy that never started")
 	assert.NotContains(t, result, "⬜", "no empty bar segments for a copy that never started")
-}
-
-// An instant DDL change has no row copy phase, so its failure renders a plain
-// failed label — no progress bar, and no mention of row copy.
-func TestRenderApplyStatusComment_FailedInstantDDLHasPlainLabel(t *testing.T) {
-	data := ApplyStatusCommentData{
-		Database:    "testapp",
-		Environment: "qa",
-		State:       state.Apply.Failed,
-		Engine:      "Spirit",
-		Tables: []TableProgressData{
-			{
-				TableName: "profiles",
-				DDL:       "ALTER TABLE `profiles` ADD COLUMN `nickname` VARCHAR(64) NULL",
-				Status:    state.Task.Failed,
-				IsInstant: true,
-			},
-		},
-	}
-
-	result := RenderApplyStatusComment(data)
-
-	assert.Contains(t, result, "**`profiles`**: ❌ Failed\n")
-	assert.NotContains(t, result, "(before row copy started)", "instant DDL has no row copy phase to reference")
-	assert.NotContains(t, result, "🟥")
-	assert.NotContains(t, result, "⬜")
 }
 
 // A failure after row copy made progress keeps the red progress bar: the bar
@@ -1309,7 +1288,6 @@ func TestRenderApplyStatusComment_FailedAfterCopyProgressKeepsBar(t *testing.T) 
 			result := RenderApplyStatusComment(data)
 
 			assert.Contains(t, result, "❌ Failed")
-			assert.NotContains(t, result, "(before row copy started)")
 			assert.Contains(t, result, "🟥", "failed bar shows the progress the copy actually made")
 		})
 	}
@@ -1370,6 +1348,13 @@ func TestRenderApplyStatusComment_FailedTableErrorLine(t *testing.T) {
 		assert.Equal(t, 1, strings.Count(result, "preflight enumReorder check failed"))
 	})
 
+	t.Run("apply error naming the table is not repeated below the row", func(t *testing.T) {
+		result := render("table users failed: preflight enumReorder check failed", "preflight enumReorder check failed", 0)
+		assert.Contains(t, result, "> ❌ **Error:** table users failed: preflight enumReorder check failed")
+		assert.NotContains(t, result, "> ❌ Last error:")
+		assert.Equal(t, 1, strings.Count(result, "preflight enumReorder check failed"))
+	})
+
 	t.Run("table without an error renders no error line", func(t *testing.T) {
 		result := render("apply-level failure", "", 35)
 		assert.NotContains(t, result, "> ❌ Last error:")
@@ -1387,7 +1372,7 @@ func TestRenderApplyStatusComment_FailedTableErrorLine(t *testing.T) {
 
 	t.Run("pre-copy failure renders error line without a progress bar", func(t *testing.T) {
 		result := render("1 of 2 tables failed", "preflight enumReorder check failed", 0)
-		assert.Contains(t, result, "**`users`**: ❌ Failed (before row copy started)")
+		assert.Contains(t, result, "**`users`**: ❌ Failed\n")
 		assert.Contains(t, result, "> ❌ Last error: preflight enumReorder check failed")
 		assert.NotContains(t, result, "0%")
 	})
@@ -2050,6 +2035,22 @@ func TestApplyStatusFromProgress(t *testing.T) {
 	assert.Equal(t, state.Task.WaitingForCutover, data.Tables[1].Status)
 }
 
+// A table whose constraints SchemaBot removed keeps that mark when the
+// progress response becomes the PR comment's data.
+func TestApplyStatusFromProgress_CarriesConstraintsRemoved(t *testing.T) {
+	data := ApplyStatusFromProgress(&apitypes.ProgressResponse{
+		State: state.Apply.Failed,
+		Tables: []*apitypes.TableProgressResponse{
+			{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true},
+			{TableName: "sessions", Status: state.Task.Completed},
+		},
+	}, "")
+
+	require.Len(t, data.Tables, 2)
+	assert.True(t, data.Tables[0].ConstraintsRemoved)
+	assert.False(t, data.Tables[1].ConstraintsRemoved)
+}
+
 func TestPreviewCommentApplyProgress(t *testing.T) {
 	result := PreviewCommentApplyProgress()
 
@@ -2190,13 +2191,12 @@ func TestSummaryEntryReadsAFinishedCopyAsDone(t *testing.T) {
 		{status: state.Task.Cancelled, want: "**`users`** — Cancelled at 100.00%"},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
-			var sb strings.Builder
-			writeSummaryTableEntry(&sb, schema.DialectMySQL, TableProgressData{
+			heading := summaryTableHeading(TableProgressData{
 				TableName: "users", Status: tc.status,
 				RowsCopied: 3_261_100_506, RowsTotal: 3_291_032_158, PercentComplete: 100,
-			}, true, false, nil)
-			assert.Contains(t, sb.String(), tc.want)
-			assert.NotContains(t, sb.String(), "99.09%")
+			}, true, false)
+			assert.Contains(t, heading, tc.want)
+			assert.NotContains(t, heading, "99.09%")
 		})
 	}
 }
@@ -2991,7 +2991,7 @@ func TestRenderApplySummaryComment_Rollback(t *testing.T) {
 	assert.NotContains(t, completed, "Schema Change Applied")
 	assert.Contains(t, completed, "<details><summary>Apply details (1 table)</summary>")
 	assert.Contains(t, completed, "_Apply ID: `apply-123`_")
-	assert.Contains(t, completed, "ALTER TABLE `users` DROP INDEX `idx_email`")
+	assert.Contains(t, completed, "ALTER TABLE `users`\n    DROP INDEX `idx_email`")
 
 	plural := data
 	plural.Tables = append(plural.Tables,
@@ -3056,4 +3056,41 @@ func TestRenderApplyStatusComment_ShardedPhaseBarSpansEveryShard(t *testing.T) {
 	assert.Contains(t, out, "- Rows: 1,000 / 1,000 across 1 of 4 shards\n", "%s", out)
 	assert.Contains(t, out, "  - ◉ `-40`: checksumming 25.00% · 250 / 1,000 rows verified\n", "%s", out)
 	assert.NotContains(t, out, "Checksumming to verify data")
+}
+
+func TestPriorCheckCommentsQuoteRequestedDatabase(t *testing.T) {
+	const database = "orders` old\n heading"
+	for name, comment := range map[string]string{
+		"pending":    RenderPendingPriorDatabases(database, "production", "qa", "", []string{"orders"}),
+		"check link": RenderApplyBlockedByPriorCheck(database, "production", "qa", "https://example.org/check"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Contains(t, comment, "**Production database requested**: `` orders` old heading ``\n\n")
+		})
+	}
+}
+
+// A table that runs several statements in one apply, such as the steps that
+// add a NOT NULL online, keeps its rows together in the applied summary, and
+// its heading is written once above them rather than over each statement.
+func TestApplySummaryWritesATablesHeadingOnceOverItsStatements(t *testing.T) {
+	steps := []string{
+		"ALTER TABLE accounts ADD CONSTRAINT accounts_email_nn CHECK (email IS NOT NULL) NOT VALID",
+		"ALTER TABLE accounts VALIDATE CONSTRAINT accounts_email_nn",
+		"ALTER TABLE accounts ALTER COLUMN email SET NOT NULL",
+		"ALTER TABLE accounts DROP CONSTRAINT accounts_email_nn",
+	}
+	data := ApplyStatusCommentData{Database: "testapp", Environment: "staging", State: state.Apply.Completed, Engine: "PostgreSQL"}
+	for _, stmt := range steps {
+		data.Tables = append(data.Tables, TableProgressData{TableName: "accounts", Status: state.Task.Completed, DDL: stmt})
+	}
+	data.Tables = append(data.Tables, TableProgressData{TableName: "orders", Status: state.Task.Completed, DDL: "ALTER TABLE orders ADD COLUMN note text"})
+
+	out := RenderApplySummaryComment(data)
+
+	assert.Equal(t, 1, strings.Count(out, "**`accounts`**"), "one heading over the table's statements")
+	assert.Equal(t, 1, strings.Count(out, "**`orders`**"))
+	for _, stmt := range []string{"VALIDATE CONSTRAINT accounts_email_nn", "SET NOT NULL", "DROP CONSTRAINT accounts_email_nn"} {
+		assert.Contains(t, out, stmt, "every statement keeps its block")
+	}
 }

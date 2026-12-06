@@ -61,12 +61,15 @@ func PrepareIntegratedStorage(ctx context.Context, manager localruntime.Manager,
 	// Deliberately omit IF NOT EXISTS: an existing database may belong to someone
 	// else. Users can explicitly connect to it through standalone setup instead.
 	if _, err := db.ExecContext(ctx, "CREATE DATABASE schemabot"); err != nil {
-		return integratedStorageCreationError(err)
+		return integratedStorageCreationError(err, func() string { return runtimeKeepingStateAt(manager, r) })
 	}
 	return nil
 }
 
-func integratedStorageCreationError(err error) error {
+// integratedStorageCreationError words a failed CREATE DATABASE. owner names
+// the local runtime that already keeps its state in the schemabot database,
+// and is asked only when the database exists.
+func integratedStorageCreationError(err error, owner func() string) error {
 	message := "could not create the schemabot database"
 	var my *mysql.MySQLError
 	var pg *pgconn.PgError
@@ -79,7 +82,11 @@ func integratedStorageCreationError(err error) error {
 		denied = pg.Code == "42501"
 	}
 	if exists {
-		message = "the schemabot database already exists, possibly from an earlier setup attempt; if it is yours, choose standalone and connect to it to continue. Existing databases are never adopted automatically"
+		if runtime := owner(); runtime != "" {
+			message = fmt.Sprintf("the schemabot database on this server already holds the state of runtime %q, and a runtime keeps one state database. Pass --runtime %s to add this database to that runtime", runtime, runtime)
+		} else {
+			message = "the schemabot database already exists, possibly from an earlier setup attempt, and existing databases are never adopted automatically. If it is yours, choose standalone, or pass --storage-dsn, and connect to it"
+		}
 	} else if denied {
 		message = "this user cannot create the schemabot database; ask for a separate state database, then choose standalone to connect to it"
 	}

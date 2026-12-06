@@ -641,6 +641,12 @@ type ApplyRequest struct {
 	// Override is the reason to ask for a freeze override when a freeze
 	// refuses the apply; see apitypes.ApplyRequest.Override.
 	Override string `json:"override,omitempty"`
+	// LockID names the database lock row the caller holds for this apply; see
+	// apitypes.ApplyRequest.LockID. Apply creation refuses the apply when that
+	// row is no longer the lock held on the plan's database, so an apply sent
+	// under a lock released before the server read it does not run with no
+	// lock. Absent, the apply records whatever lock is held, or none.
+	LockID *int64 `json:"lock_id,omitempty"`
 	// freezeOverride is the approved override request that admitted this
 	// apply, set by the server after the change gates and never by a caller.
 	freezeOverride *storage.FreezeOverrideRequest
@@ -708,8 +714,12 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The overlap is a plan refusal the repository fixes in schemabot.yaml, so
+	// it is answered as every other refusal is, 422 schema_refused.
 	if err := refuseDropTablesAlsoIgnored(req.DropTables, req.IgnoreTables); err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
+		if !s.refusedSchema(w, req, err) {
+			s.writeError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 
@@ -737,8 +747,14 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	primaryPlan, resp, err := s.ExecutePlanProto(r.Context(), req)
+	ctx, cancel := s.extendOperatorWriteDeadline(w, r, s.planBudget)
+	defer cancel()
+	primaryPlan, resp, err := s.ExecutePlanProto(ctx, req)
 	if err != nil {
+		if planBudgetExceeded(ctx) {
+			s.writePlanBudgetExceeded(w, req, err)
+			return
+		}
 		if _, refused := errors.AsType[*PRSchemaAdmissionError](err); refused {
 			s.writeError(w, http.StatusConflict, err.Error())
 			return
@@ -798,8 +814,12 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	// A plan that cannot say what an apply of it refuses fails, rather than
 	// returning an empty refusal list that reads as nothing being refused. The
 	// error says which step failed.
-	rollout, err := s.planRollout(r.Context(), req, primaryPlan, resp)
+	rollout, err := s.planRollout(ctx, req, primaryPlan, resp)
 	if err != nil {
+		if planBudgetExceeded(ctx) {
+			s.writePlanBudgetExceeded(w, req, err)
+			return
+		}
 		if s.refusedSchema(w, req, err) {
 			return
 		}
@@ -807,8 +827,18 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, planRolloutFailureMessage(req.Database, req.Environment, err))
 		return
 	}
+	// A member whose plan ran out of budget is reported inside the rollout
+	// rather than as an error, so the budget is checked on its own: the plan
+	// did not finish, whatever the rollout says.
+	if planBudgetExceeded(ctx) {
+		s.writePlanBudgetExceeded(w, req, ctx.Err())
+		return
+	}
 	resp.Rollout = rollout
-	resp.Freezes = s.planResponseFreezes(r.Context(), req.Database, req.Environment, req.Repository, resp)
+	// The freeze lookup shares the plan's budget, so a slow freeze store
+	// cannot hold the finished plan past the write deadline. A lookup the
+	// budget ends leaves the freezes off, which the apply checks again.
+	resp.Freezes = s.planResponseFreezes(ctx, req.Database, req.Environment, req.Repository, resp)
 
 	s.writeJSON(w, http.StatusOK, resp)
 }
@@ -1127,6 +1157,13 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		Target:          resolvedTarget.Target,
 		DirectExecution: resolvedDirectExecution(directExecution),
 		NarrowedTo:      narrowedTo,
+	}
+	if client.IsRemote() {
+		if err := s.refuseOversizedApplyRequest(req, resp, route); err != nil {
+			span.RecordError(err)
+			span.SetStatus(otelcodes.Error, "apply request over the size limit")
+			return nil, nil, err
+		}
 	}
 	if err := s.storePlanResponse(ctx, req, resp, route); err != nil {
 		return nil, nil, err
@@ -1455,6 +1492,31 @@ func (s *Service) storePlan(ctx context.Context, req PlanRequest, planIdentifier
 	if planIdentifier == "" {
 		return fmt.Errorf("store plan for database %s deployment %q target %q: plan has no identifier", req.Database, route.Deployment, route.Target)
 	}
+	s.normalizePlanExecutionVerdicts(changes, shards, req.Database, route.Deployment)
+	storedPlan, err := planRow(req, planIdentifier, changes, shards, route)
+	if err != nil {
+		return err
+	}
+	// An identifier the planner supplied can already name a stored row when a
+	// plan is delivered twice, or when the planner stored the row itself, and
+	// re-storing it keeps that row rather than failing. A member's identifier is
+	// minted here per call, so it never collides and this only ever forgives the
+	// supplied kind.
+	_, err = s.storage.Plans().Create(ctx, storedPlan)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, storage.ErrPlanIDExists):
+		return s.keepStoredPlanOnRoute(ctx, storedPlan)
+	default:
+		return fmt.Errorf("store plan %s: %w", planIdentifier, err)
+	}
+}
+
+// planRow builds the plan row storePlan writes for one rollout member. An
+// apply is dispatched from this row, so it is also what the apply request a
+// plan would produce is measured from (refuseOversizedApplyRequest).
+func planRow(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaChange, shards []*ternv1.ShardPlan, route storedPlanRoute) (*storage.Plan, error) {
 	prInt := 0
 	if req.PullRequest != nil {
 		prInt = int(*req.PullRequest)
@@ -1467,14 +1529,13 @@ func (s *Service) storePlan(ctx context.Context, req PlanRequest, planIdentifier
 	if req.HeadSHA != nil {
 		headSHA = *req.HeadSHA
 	}
-	s.normalizePlanExecutionVerdicts(changes, shards, req.Database, route.Deployment)
 	namespaces, err := protoChangesToNamespaces(changes, req.SchemaFiles)
 	if err != nil {
-		return fmt.Errorf("convert plan namespaces: %w", err)
+		return nil, fmt.Errorf("convert plan namespaces: %w", err)
 	}
 	storedShards, err := protoShardPlansToStorage(shards)
 	if err != nil {
-		return fmt.Errorf("convert plan shards: %w", err)
+		return nil, fmt.Errorf("convert plan shards: %w", err)
 	}
 	storedPlan := &storage.Plan{
 		PlanIdentifier:        planIdentifier,
@@ -1497,20 +1558,7 @@ func (s *Service) storePlan(ctx context.Context, req PlanRequest, planIdentifier
 	}
 	storedPlan.RecordIgnoreTables(req.IgnoreTables)
 	storedPlan.RecordDropTables(req.DropTables)
-	// An identifier the planner supplied can already name a stored row when a
-	// plan is delivered twice, or when the planner stored the row itself, and
-	// re-storing it keeps that row rather than failing. A member's identifier is
-	// minted here per call, so it never collides and this only ever forgives the
-	// supplied kind.
-	_, err = s.storage.Plans().Create(ctx, storedPlan)
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, storage.ErrPlanIDExists):
-		return s.keepStoredPlanOnRoute(ctx, storedPlan)
-	default:
-		return fmt.Errorf("store plan %s: %w", planIdentifier, err)
-	}
+	return storedPlan, nil
 }
 
 // keepStoredPlanOnRoute holds the row already stored under a plan's identifier
@@ -1595,6 +1643,10 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "environment is required")
 		return
 	}
+	if req.LockID != nil && *req.LockID < 1 {
+		s.writeError(w, http.StatusBadRequest, "lock_id must be the positive lock ID a lock acquire reported")
+		return
+	}
 	override, ok := s.overrideReasonFromRequest(w, r, req.Override)
 	if !ok {
 		return
@@ -1606,7 +1658,9 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req.viaHTTP = true
-	resp, applyID, err := s.ExecuteApply(r.Context(), req)
+	ctx, cancel := s.extendOperatorWriteDeadline(w, r, s.planBudget)
+	defer cancel()
+	resp, applyID, err := s.ExecuteApply(ctx, req)
 	if err != nil {
 		if _, refused := errors.AsType[*PRSchemaAdmissionError](err); refused {
 			s.writeError(w, http.StatusConflict, err.Error())
@@ -2011,6 +2065,30 @@ func pullBudgetExceededMessage(database, environment string, budget time.Duratio
 		"Pull fewer namespaces with --namespace, or retry in a moment.", database, environment, budget)
 }
 
+// planBudgetExceeded reports whether a plan failed because the plan budget on
+// ctx ran out, whatever error the planner returned on its way out: a remote
+// data plane reports the deadline as its own status rather than as
+// context.DeadlineExceeded.
+func planBudgetExceeded(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+// writePlanBudgetExceeded answers a plan that did not finish within the plan
+// budget with a 504 that says so, rather than a 500 that reads as a fault.
+func (s *Service) writePlanBudgetExceeded(w http.ResponseWriter, req PlanRequest, err error) {
+	s.logger.Error("plan did not finish within the plan budget",
+		"database", req.Database, "environment", req.Environment, "repository", req.Repository,
+		"budget", s.planBudget, "error", err)
+	s.writeError(w, http.StatusGatewayTimeout, planBudgetExceededMessage("plan", req.Database, req.Environment, s.planBudget))
+}
+
+// planBudgetExceededMessage is the 504 body of a plan that did not finish
+// within the plan budget.
+func planBudgetExceededMessage(operation, database, environment string, budget time.Duration) string {
+	return fmt.Sprintf("%s for database %q in environment %q did not finish within %s, the longest a plan may take. "+
+		"Retry it, and if it runs out again, contact your SchemaBot operators.", operation, database, environment, budget)
+}
+
 // pullUnavailableMessage is the 503 body of a pull whose remote deployment
 // could not be reached. The connection error names the address it dialed, so
 // it stays in the server log with the deployment and target.
@@ -2116,20 +2194,52 @@ func isRecordedLockGone(err error) bool {
 // was created.
 type applyLockReleasedError struct {
 	Database string
-	Err      error
+	// NamedLockID is the lock row the caller named, or 0 when it named none.
+	NamedLockID int64
+	Err         error
 }
 
 // Error names which of the two happened, since they need different next steps:
 // a released lock has to be taken again, and a lock taken again may now be
-// someone else's.
+// someone else's. A caller that named its lock row is the command that took
+// it, and taking it is that command's first step, so it is told to run the
+// command again and shown the row it named rather than how the lock was lost.
 func (e *applyLockReleasedError) Error() string {
-	if errors.Is(e.Err, storage.ErrLockReplaced) {
+	replaced := errors.Is(e.Err, storage.ErrLockReplaced)
+	if e.NamedLockID != 0 && replaced {
+		return fmt.Sprintf("this apply names lock row %d, but another lock is held on database %q now, so nothing was queued; run the command again to see who holds it", e.NamedLockID, e.Database)
+	}
+	if e.NamedLockID != 0 {
+		return fmt.Sprintf("this apply names lock row %d, but no lock is held on database %q now, so nothing was queued; run the command again", e.NamedLockID, e.Database)
+	}
+	if replaced {
 		return fmt.Sprintf("the lock on database %q was released and taken again while this apply was being queued, so nothing was queued; check who holds it with `schemabot locks`, then apply again", e.Database)
 	}
 	return fmt.Sprintf("the lock on database %q was released while this apply was being queued, so nothing was queued; take the lock again, then apply again", e.Database)
 }
 
 func (e *applyLockReleasedError) Unwrap() error { return e.Err }
+
+// refuseNamedLockNotHeld refuses an apply whose caller named the lock row it
+// holds (namedLockID) when held, the lock apply creation read for the
+// database, is not that row: the lock was released before the read, or
+// released and taken again. Recording the read lock instead would run the
+// apply under no lock, or under someone else's. A caller that named no lock is
+// not checked, and its apply records whatever lock is held, or none.
+func refuseNamedLockNotHeld(database, databaseType string, namedLockID *int64, held *storage.Lock) error {
+	if namedLockID == nil {
+		return nil
+	}
+	if held == nil {
+		return &applyLockReleasedError{Database: database, NamedLockID: *namedLockID, Err: fmt.Errorf(
+			"the apply names lock row %d for %s/%s, but no lock is held: %w", *namedLockID, database, databaseType, storage.ErrLockNotFound)}
+	}
+	if held.ID != *namedLockID {
+		return &applyLockReleasedError{Database: database, NamedLockID: *namedLockID, Err: fmt.Errorf(
+			"the apply names lock row %d for %s/%s, but lock row %d is held: %w", *namedLockID, database, databaseType, held.ID, storage.ErrLockReplaced)}
+	}
+	return nil
+}
 
 // PlanNotFoundError identifies an apply that names a plan SchemaBot has no
 // record of. It matches storage.ErrPlanNotFound, and carries the plan
@@ -2642,6 +2752,9 @@ func (s *Service) createStoredApply(
 			Err:             err,
 		}
 	}
+	if err := refuseNamedLockNotHeld(plan.Database, plan.DatabaseType, req.LockID, lock); err != nil {
+		return nil, 0, err
+	}
 	if lock != nil {
 		lockID = lock.ID
 	}
@@ -2764,7 +2877,11 @@ func (s *Service) createStoredApply(
 	storedApplyID, err := s.storage.Applies().CreateWithGroupedOperations(ctx, apply, groups)
 	if err != nil {
 		if isRecordedLockGone(err) {
-			return nil, 0, &applyLockReleasedError{Database: plan.Database, Err: err}
+			released := &applyLockReleasedError{Database: plan.Database, Err: err}
+			if req.LockID != nil {
+				released.NamedLockID = *req.LockID
+			}
+			return nil, 0, released
 		}
 		if isApplyCreationStorageRefusal(err) {
 			return nil, 0, fmt.Errorf("store apply and tasks: %w", err)

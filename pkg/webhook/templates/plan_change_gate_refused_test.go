@@ -23,7 +23,7 @@ func TestRenderPlanComment_ChangeGateRefusedReplacesTheAutomaticApplyPromise(t *
 
 	automatic := RenderPlanComment(data)
 	assert.Contains(t, automatic, "🔒 **Lock acquired by** `acme/shop#42` at 2026-09-01 10:00:00 UTC")
-	assert.Contains(t, automatic, "**Applying automatically**\n")
+	assert.Contains(t, automatic, "**Applying now**\n")
 	assert.NotContains(t, automatic, "Not applied")
 
 	data.RefusedByChangeGate = true
@@ -32,7 +32,7 @@ func TestRenderPlanComment_ChangeGateRefusedReplacesTheAutomaticApplyPromise(t *
 	refused := RenderPlanComment(data)
 	assert.Contains(t, refused, "**Not applied** — see the comment below for why.\n")
 	assert.Contains(t, refused, "🔓 **Lock released**\n")
-	assert.NotContains(t, refused, "Applying automatically", "the comment no longer promises a run that did not happen")
+	assert.NotContains(t, refused, "Applying now", "the comment no longer promises a run that did not happen")
 	assert.NotContains(t, refused, "Lock acquired", "the refusal released the lock")
 	assert.Contains(t, refused, "ALTER TABLE `orders` ADD INDEX `idx_user_id` (`user_id`)", "the plan stays as it was posted")
 	assert.Contains(t, refused, "## Schema Change Apply")
@@ -87,7 +87,7 @@ func TestRenderPlanComment_ChangeGateRefusedNamesTheNextStepWhenTheRefusalDidNot
 		"Commenting the apply again retries it. If the gate still refuses it, SchemaBot posts why. If the gate now allows it, **the apply starts**.\n\n"+
 		"To retry, comment:\n```\nschemabot apply -e staging\n```\n")
 	assert.NotContains(t, unposted, "see the comment below", "no comment below exists to point at")
-	assert.NotContains(t, unposted, "Applying automatically")
+	assert.NotContains(t, unposted, "Applying now")
 
 	data.ScopedDatabase = "testapp"
 	data.Tenant = "acme"

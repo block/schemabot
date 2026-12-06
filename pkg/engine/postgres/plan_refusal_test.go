@@ -110,7 +110,7 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 	for _, decline := range declines {
 		t.Run(decline.Error(), func(t *testing.T) {
 			cause := fmt.Errorf(`plan PostgreSQL table "users": %w`, decline)
-			err := plannerRefusal("public", "users.sql", cause)
+			err := plannerRefusal("public", "users.sql", `table "users"`, cause)
 			assert.True(t, engine.IsPlanRefused(err))
 			assert.ErrorIs(t, err, decline)
 			assert.EqualError(t, err, `plan PostgreSQL schema in "public"/"users.sql": `+cause.Error())
@@ -119,7 +119,7 @@ func TestPlannerRefusalTypesOnlyPlannerDeclines(t *testing.T) {
 
 	t.Run("a lost connection is not a refusal", func(t *testing.T) {
 		lost := errors.New("write tcp 127.0.0.1:5432: connection reset by peer")
-		err := plannerRefusal("public", "users.sql", lost)
+		err := plannerRefusal("public", "users.sql", `table "users"`, lost)
 		assert.False(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, lost)
 		assert.EqualError(t, err, `plan PostgreSQL schema in "public"/"users.sql": `+lost.Error())
@@ -151,7 +151,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 			Check: "has_schema_privilege(sb_planner, billing, 'USAGE')",
 			Grant: `GRANT USAGE ON SCHEMA "billing" TO "sb_planner"`,
 		}
-		err := plannerRefusal("billing", "invoices.sql", fmt.Errorf(`plan PostgreSQL table "invoices": %w`, privilege))
+		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, fmt.Errorf(`plan PostgreSQL table "invoices": %w`, privilege))
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, privilege)
 		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs; run `GRANT USAGE ON SCHEMA \"billing\" TO \"sb_planner\"`, then plan again", authoredRefusal(t, err))
@@ -164,14 +164,14 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 			Grant: `GRANT USAGE ON SCHEMA "billing" TO "sb_planner"`,
 			Hint:  "the schema's owner can grant it",
 		}
-		err := plannerRefusal("billing", "invoices.sql", privilege)
+		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, privilege)
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs; run `GRANT USAGE ON SCHEMA \"billing\" TO \"sb_planner\"`, then plan again; the schema's owner can grant it", authoredRefusal(t, err))
 	})
 
 	t.Run("a privilege only the server checked", func(t *testing.T) {
 		denied := &pgconn.PgError{Severity: "ERROR", Code: "42501", Message: "permission denied for schema billing"}
-		err := plannerRefusal("billing", "invoices.sql", fmt.Errorf("look up table facts billing.invoices: %w", denied))
+		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, fmt.Errorf("look up table facts billing.invoices: %w", denied))
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, denied)
 		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for schema billing (SQLSTATE 42501; file "billing"/"invoices.sql")`)
@@ -180,7 +180,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 	t.Run("a referenced table the role cannot read", func(t *testing.T) {
 		denied := &pgconn.PgError{Severity: "ERROR", Code: "42501", Message: "permission denied for table customers"}
 		cause := fmt.Errorf(`plan PostgreSQL table "orders": %w`, fmt.Errorf("%w: public.customers: %w", schemadiff.ErrReferencedTableNotReadable, denied))
-		err := plannerRefusal("public", "orders.sql", cause)
+		err := plannerRefusal("public", "orders.sql", `table "orders"`, cause)
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, schemadiff.ErrReferencedTableNotReadable)
 		assert.EqualError(t, err, `grant SchemaBot's role SELECT on the table a foreign key references, then re-plan: permission denied for table customers (SQLSTATE 42501; file "public"/"orders.sql")`)
@@ -188,7 +188,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 
 	t.Run("a referenced table the role cannot reference", func(t *testing.T) {
 		cause := fmt.Errorf(`plan PostgreSQL table "orders": %w`, fmt.Errorf("%w: public.customers(id)", schemadiff.ErrReferencedTableNotReferenceable))
-		err := plannerRefusal("public", "orders.sql", cause)
+		err := plannerRefusal("public", "orders.sql", `table "orders"`, cause)
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, schemadiff.ErrReferencedTableNotReferenceable)
 		assert.EqualError(t, err, `grant SchemaBot's role REFERENCES on the table a foreign key references, then re-plan: `+
@@ -197,7 +197,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 
 	t.Run("a connection refused for a privilege shows the server's message alone", func(t *testing.T) {
 		denied := &pgconn.PgError{Severity: "FATAL", Code: "42501", Message: "permission denied for database app"}
-		err := plannerRefusal("billing", "invoices.sql", fmt.Errorf("failed to connect to `user=sb_planner database=app`: 10.0.0.7:5432 (db.internal.example): %w", denied))
+		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, fmt.Errorf("failed to connect to `user=sb_planner database=app`: 10.0.0.7:5432 (db.internal.example): %w", denied))
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, denied)
 		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for database app (SQLSTATE 42501; file "billing"/"invoices.sql")`)
@@ -211,13 +211,13 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 			Check: fmt.Sprintf("has_schema_privilege(sb_planner, %s, 'USAGE')", schemaName),
 			Grant: fmt.Sprintf(`GRANT USAGE ON SCHEMA "%s" TO "sb_planner"`, schemaName),
 		}
-		rendered := presentation.InlineError(authoredRefusal(t, plannerRefusal(schemaName, filename, privilege)))
+		rendered := presentation.InlineError(authoredRefusal(t, plannerRefusal(schemaName, filename, "table \"t\"", privilege)))
 		assert.Contains(t, rendered, "run `"+privilege.Grant+"`", "the remedy leads, so the clamp cannot cut the GRANT")
 	})
 
 	t.Run("another server error is not a refusal", func(t *testing.T) {
 		gone := &pgconn.PgError{Severity: "FATAL", Code: "57P01", Message: "terminating connection due to administrator command"}
-		err := plannerRefusal("billing", "invoices.sql", gone)
+		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, gone)
 		assert.False(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, gone)
 	})
@@ -280,7 +280,7 @@ func TestPlanRefusalLocatesASyntaxError(t *testing.T) {
 	problem := refusal.Problems[0]
 	assert.Equal(t, "public/a.sql", problem.File)
 	assert.Equal(t, 3, problem.Line)
-	assert.Equal(t, `The statement has a syntax error at column 13: syntax error at or near "text". Correct it in this file.`, problem.Message)
+	assert.Equal(t, `The parser stopped at column 13: syntax error at or near "text". Correct it in this file.`, problem.Message)
 	assert.Equal(t, "  name text text", problem.Statement)
 }
 
@@ -296,4 +296,26 @@ func TestPlanRefusalLocatesAQualifiedName(t *testing.T) {
 		Message:   "A schema file names objects without their schema, which comes from the file's directory. Remove the schema name.",
 		Statement: "CREATE TABLE public.a (id bigint PRIMARY KEY)",
 	}}, refusal.Problems)
+}
+
+// A schema dropped after the plan checked it is still a refusal of the file
+// that names the schema to create, never an error to retry.
+func TestPlannerRefusalNamesAMissingSchema(t *testing.T) {
+	cause := fmt.Errorf(`plan PostgreSQL table "ch1": plan desired schema: new table par that ch1 references cannot be created: %w: schema app does not exist`, preflight.ErrSchemaNotFound)
+	err := plannerRefusal("app", "ch1.sql", `table "ch1"`, cause)
+	require.True(t, engine.IsPlanRefused(err))
+	refused := &engine.PlanRefusedError{}
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, []engine.PlanProblem{{File: "app/ch1.sql", Message: `the schema "app" that would hold table "ch1" does not exist on the target; create the schema first.`}}, refused.Problems)
+	assert.ErrorIs(t, err, preflight.ErrSchemaNotFound)
+}
+
+// An enum type file whose schema is gone is refused as an enum type, never as
+// a table.
+func TestPlannerRefusalNamesAMissingSchemaOfAnEnumType(t *testing.T) {
+	cause := fmt.Errorf("plan PostgreSQL enum type \"status\": %w: schema app does not exist", preflight.ErrSchemaNotFound)
+	err := plannerRefusal("app", "status.sql", `enum type "status"`, cause)
+	refused := &engine.PlanRefusedError{}
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, []engine.PlanProblem{{File: "app/status.sql", Message: `the schema "app" that would hold enum type "status" does not exist on the target; create the schema first.`}}, refused.Problems)
 }

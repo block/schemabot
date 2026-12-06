@@ -358,6 +358,38 @@ func TestStopOfPostgresApplyIsRefusedBeforeItIsRecorded(t *testing.T) {
 	}
 }
 
+// A stop of a PostgreSQL schema change that already finished says how it
+// finished and that there is nothing to stop, as on every engine, not that
+// PostgreSQL can't pause it or that it can be cancelled.
+func TestStopOfFinishedPostgresApplySaysItFinished(t *testing.T) {
+	cases := []struct{ state, want string }{
+		{state.Apply.Completed, "schema change already completed, so there is nothing to stop"},
+		{state.Apply.Failed, "schema change already failed, so there is nothing to stop"},
+		{state.Apply.Cancelled, "schema change was already cancelled, so there is nothing to stop"},
+	}
+	for _, tc := range cases {
+		finished := tc.state
+		t.Run(finished, func(t *testing.T) {
+			apply := activeTestApply("apply-postgres-done")
+			apply.ID = 1
+			apply.Engine = storage.EnginePostgres
+			apply.DatabaseType = storage.DatabaseTypePostgres
+			apply.State = finished
+			requests := &memoryControlRequestStore{}
+			svc := newControlInternalErrorService(&staticApplyStore{apply: apply}, requests, slog.New(slog.DiscardHandler))
+
+			w, resp := postControlRoute(t, svc, "/api/stop")
+
+			require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+			assert.Equal(t, apitypes.ErrCodeAlreadyFinished, resp.ErrorCode)
+			assert.Contains(t, resp.Error, tc.want)
+			assert.NotContains(t, resp.Error, "can be cancelled")
+			assert.NotContains(t, resp.Error, "schemabot cancel")
+			assert.Empty(t, requests.requests, "a refused stop records no control request")
+		})
+	}
+}
+
 // A refusal the requester caused or must act on keeps its own text and its 4xx
 // status. Stop on an apply whose engine cannot pause is refused with the reason
 // and the command to use instead.

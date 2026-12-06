@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -74,7 +75,7 @@ func TestStopWithdrawsAQueuedStart(t *testing.T) {
 	}
 	stop := func(t *testing.T, apply *storage.Apply) (*apitypes.StopResponse, int, error) {
 		t.Helper()
-		return svc.executeStopForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob")
+		return svc.executeStopForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob", time.Time{})
 	}
 
 	t.Run("WithdrawsTheStartBeforeAnyClaim", func(t *testing.T) {
@@ -91,6 +92,23 @@ func TestStopWithdrawsAQueuedStart(t *testing.T) {
 		requireStatus(t, applyID, storage.ControlOperationStop, storage.ControlRequestCompleted)
 		assert.Equal(t, state.Apply.Stopped, getApply(t, ctx, stor, applyID).State, "the rollout stays stopped")
 		assert.Equal(t, []string{"stop-withdraws-queued-start cli:bob"}, withdrawnCallers, "the PR is told once, with the stop's caller")
+	})
+
+	// The stop command's own path answers a finished apply before it reaches
+	// any engine, and a stopped apply is not finished, so a stop issued as a
+	// command still reaches the queued start and withdraws it.
+	t.Run("TheStopCommandStillWithdrawsTheStartOfAStoppedApply", func(t *testing.T) {
+		applyID := seedStoppedRollout(t, "stop-command-withdraws-queued-start", nil)
+		requestStart(t, applyID)
+
+		apply := getApply(t, ctx, stor, applyID)
+		resp, _, err := svc.stopApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob", time.Time{})
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, apitypes.ControlStatusStartWithdrawn, resp.Status)
+
+		requireStatus(t, applyID, storage.ControlOperationStart, storage.ControlRequestCompleted)
+		assert.Equal(t, state.Apply.Stopped, getApply(t, ctx, stor, applyID).State, "the rollout stays stopped")
 	})
 
 	t.Run("LeavesTheStopToAClaimedOperation", func(t *testing.T) {
@@ -161,7 +179,7 @@ func TestStopWithdrawsAQueuedStart(t *testing.T) {
 		client := &mockTernClient{stopResp: &ternv1.StopResponse{Accepted: true}}
 		apply := getApply(t, ctx, stor, applyID)
 
-		resp, _, err := svc.executeStopForApply(ctx, client, apply, apply.ApplyIdentifier, "cli:bob")
+		resp, _, err := svc.executeStopForApply(ctx, client, apply, apply.ApplyIdentifier, "cli:bob", time.Time{})
 		require.NoError(t, err)
 		assert.True(t, resp.Accepted)
 		assert.Empty(t, resp.Status, "the stop is pending like any stop of a running rollout")
@@ -200,17 +218,120 @@ func TestStopWithdrawsAQueuedStart(t *testing.T) {
 		assert.Empty(t, withdrawnCallers)
 	})
 
-	t.Run("RefusesWithNoStartQueued", func(t *testing.T) {
-		applyID := seedStoppedRollout(t, "stop-already-stopped", nil)
+	// requireStartRefused asserts a start sent at sentAt is refused because the
+	// apply's latest stop was sent after it.
+	requireStartRefused := func(t *testing.T, applyID int64, sentAt time.Time) {
+		t.Helper()
+		err := svc.rejectStartSentBeforeLatestStop(ctx, getApply(t, ctx, stor, applyID), "github:alice", sentAt)
+		require.Error(t, err, "a start sent at %s", sentAt)
+		assert.Equal(t, apitypes.ErrCodeStoppedAfterStart, ControlOperationErrorCode(err))
+	}
+	requireStartAdmitted := func(t *testing.T, applyID int64, sentAt time.Time) {
+		t.Helper()
+		require.NoError(t, svc.rejectStartSentBeforeLatestStop(ctx, getApply(t, ctx, stor, applyID), "github:alice", sentAt), "a start sent at %s", sentAt)
+	}
 
-		_, _, err := stop(t, getApply(t, ctx, stor, applyID))
+	// A stopped rollout with no start queued and no stop request, such as one
+	// stopped by its driver, refuses the stop as already stopped. The stop is
+	// still the operator's latest word, so it is recorded completed with its
+	// sent time, and a start sent before it is refused.
+	t.Run("RefusesWithNoStartQueuedAndRecordsWhenItWasSent", func(t *testing.T) {
+		applyID := seedStoppedRollout(t, "stop-already-stopped", nil)
+		sentAt := time.Date(2026, 1, 15, 14, 30, 10, 0, time.UTC)
+
+		apply := getApply(t, ctx, stor, applyID)
+		_, _, err := svc.executeStopForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob", sentAt)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
 		assert.Equal(t, apitypes.ErrCodeAlreadyStopped, ControlOperationErrorCode(err))
 		assert.ErrorContains(t, err, "schema change is already stopped")
 		row, err := stor.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStop)
 		require.NoError(t, err)
-		assert.Nil(t, row, "a refused stop records nothing")
+		require.NotNil(t, row, "the refused stop records when it was sent")
+		assert.Equal(t, storage.ControlRequestCompleted, row.Status, "nothing is left for a driver to deliver")
+		assert.Equal(t, "cli:bob", row.RequestedBy)
 		assert.Empty(t, withdrawnCallers)
+
+		requireStartRefused(t, applyID, sentAt.Add(-5*time.Second))
+		requireStartAdmitted(t, applyID, sentAt.Add(time.Second))
+	})
+
+	// The operator sends start, stop, start, stop. The first stop withdraws the
+	// first start; the second start is admitted and the second stop withdraws
+	// it too. Redeliveries of either start then leave the rollout stopped, and
+	// only a start sent after the second stop is admitted.
+	t.Run("RefusesEveryStartSentBeforeTheLatestWithdrawingStop", func(t *testing.T) {
+		applyID := seedStoppedRollout(t, "stop-withdraws-then-refuses", nil)
+		t0 := time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
+		firstStart, firstStop, secondStart, secondStop := t0, t0.Add(10*time.Second), t0.Add(20*time.Second), t0.Add(30*time.Second)
+
+		requestStart(t, applyID)
+		apply := getApply(t, ctx, stor, applyID)
+		resp, _, err := svc.executeStopForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob", firstStop)
+		require.NoError(t, err)
+		assert.Equal(t, apitypes.ControlStatusStartWithdrawn, resp.Status)
+		requireStartRefused(t, applyID, firstStart)
+
+		requireStartAdmitted(t, applyID, secondStart)
+		_, _, err = stor.ControlRequests().RequestPending(storage.WithStartSentAt(ctx, secondStart), &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending, RequestedBy: "github:alice",
+		})
+		require.NoError(t, err, "the write that records the start admits it too")
+		resp, _, err = svc.executeStopForApply(ctx, nil, getApply(t, ctx, stor, applyID), apply.ApplyIdentifier, "cli:bob", secondStop)
+		require.NoError(t, err)
+		assert.Equal(t, apitypes.ControlStatusStartWithdrawn, resp.Status)
+
+		requireStartRefused(t, applyID, firstStart)
+		requireStartRefused(t, applyID, secondStart)
+		requireStartAdmitted(t, applyID, secondStop.Add(time.Second))
+		assert.Equal(t, state.Apply.Stopped, getApply(t, ctx, stor, applyID).State)
+	})
+
+	// A stop on a rollout already stopped by an earlier stop is refused as
+	// already stopped, but it is still the operator's latest stop: it moves
+	// the sent time on the earlier stop's request forward, so a start sent
+	// before it that arrives later leaves the rollout stopped. The request
+	// keeps who stopped the rollout and its status. A freeze's sweep finds
+	// nothing to stop here and records nothing.
+	t.Run("RecordsWhenTheLatestStopWasSentOnAStoppedRollout", func(t *testing.T) {
+		applyID := seedStoppedRollout(t, "stop-already-stopped-records-sent-at", nil)
+		first := time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
+		metadata, _, err := storage.WithStopSentAt([]byte(`{"stopped_count":3}`), first)
+		require.NoError(t, err)
+		_, _, err = stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending,
+			RequestedBy: "cli:alice", Metadata: metadata,
+		})
+		require.NoError(t, err)
+		require.NoError(t, stor.ControlRequests().CompletePending(ctx, applyID, storage.ControlOperationStop))
+		settled, err := stor.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStop)
+		require.NoError(t, err)
+		require.NotNil(t, settled)
+
+		later := first.Add(5 * time.Second)
+		apply := getApply(t, ctx, stor, applyID)
+		_, _, err = svc.executeStopForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob", later)
+		require.Error(t, err)
+		assert.Equal(t, apitypes.ErrCodeAlreadyStopped, ControlOperationErrorCode(err))
+
+		stop, err := stor.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStop)
+		require.NoError(t, err)
+		require.NotNil(t, stop)
+		sentAt, found, err := stop.StopSentAt()
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.True(t, later.Equal(sentAt), "recorded %s, want %s", sentAt, later)
+		assert.Equal(t, "cli:alice", stop.RequestedBy, "the stop that stopped the rollout is still named")
+		assert.Equal(t, storage.ControlRequestCompleted, stop.Status)
+		assert.Equal(t, settled.Revision, stop.Revision, "recording the sent time is not a new request")
+
+		_, _, err = svc.stopApply(ctx, nil, apply, apply.ApplyIdentifier, storage.FreezeStopCaller("freeze-abc"), time.Time{})
+		require.Error(t, err)
+		assert.Equal(t, apitypes.ErrCodeAlreadyStopped, ControlOperationErrorCode(err))
+		stop, err = stor.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStop)
+		require.NoError(t, err)
+		sentAt, _, err = stop.StopSentAt()
+		require.NoError(t, err)
+		assert.True(t, later.Equal(sentAt), "a freeze's sweep records nothing on a rollout already stopped")
 	})
 }

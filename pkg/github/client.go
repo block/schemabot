@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -87,7 +88,8 @@ type Client struct {
 
 	// appTransportBase is the transport requests signed with the App JWT go
 	// out on (the slug fetch, installation lookups, the installation list).
-	// Nil means http.DefaultTransport; tests set it to answer without GitHub.
+	// Nil means http.DefaultTransport; WithAppTransport sets it, and tests set
+	// it to answer without GitHub.
 	appTransportBase http.RoundTripper
 
 	// slugFetchMu serialises slug-fetch attempts so concurrent
@@ -149,6 +151,15 @@ type ClientOption func(*Client)
 func WithTrustedCheckAppSlugs(slugs []string) ClientOption {
 	return func(c *Client) {
 		c.trustedCheckAppSlugs = slugs
+	}
+}
+
+// WithAppTransport sets the transport that requests signed with the App
+// JWT go out on, such as the delivery log reads. Nil keeps
+// http.DefaultTransport.
+func WithAppTransport(transport http.RoundTripper) ClientOption {
+	return func(c *Client) {
+		c.appTransportBase = transport
 	}
 }
 
@@ -736,12 +747,16 @@ func githubReadRetryDelay(attempt int, err error) time.Duration {
 	return min(delay, githubUnavailableReadRetryMaxDelay)
 }
 
-// githubRateLimitRetryAfter extracts the Retry-After wait a GitHub
-// secondary rate limit carries, when present.
+// githubRateLimitRetryAfter extracts the Retry-After wait a GitHub rate
+// limit carries, when present: a REST secondary rate limit, or a GraphQL 429.
 func githubRateLimitRetryAfter(err error) (time.Duration, bool) {
 	var abuseErr *gh.AbuseRateLimitError
 	if errors.As(err, &abuseErr) && abuseErr.RetryAfter != nil {
 		return *abuseErr.RetryAfter, true
+	}
+	var unavailable *githubUnavailableError
+	if errors.As(err, &unavailable) && unavailable.retryAfter > 0 {
+		return unavailable.retryAfter, true
 	}
 	return 0, false
 }
@@ -785,6 +800,8 @@ var ErrGitHubUnavailable = errors.New("github unavailable")
 
 type githubUnavailableError struct {
 	err error
+	// retryAfter is the wait GitHub asked for, when it named one.
+	retryAfter time.Duration
 }
 
 func (e *githubUnavailableError) Error() string {
@@ -797,6 +814,82 @@ func (e *githubUnavailableError) Unwrap() error {
 
 func (e *githubUnavailableError) Is(target error) bool {
 	return target == ErrGitHubUnavailable
+}
+
+// graphQLEndpointStatusError is the error for a non-200 answer from the
+// GraphQL endpoint, classified by the rules isTransientGitHubStatus applies to
+// a REST answer: a 5xx, a 429, and a 400 with an empty body are GitHub being
+// unavailable, so a read retries them. A 429 keeps its Retry-After wait, so
+// the retry does not spend the installation's limit sooner than GitHub asked.
+func graphQLEndpointStatusError(resp *http.Response) error {
+	err := fmt.Errorf("GraphQL endpoint returned %s", resp.Status)
+	switch {
+	case resp.StatusCode >= http.StatusInternalServerError:
+		return &githubUnavailableError{err: err}
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return &githubUnavailableError{err: err, retryAfter: retryAfterHeader(resp)}
+	case resp.StatusCode == http.StatusBadRequest && responseBodyIsEmpty(resp):
+		return &githubUnavailableError{err: err}
+	default:
+		return err
+	}
+}
+
+// retryAfterHeader reads a Retry-After header given in seconds. GitHub sends
+// seconds; a missing or unreadable header returns zero, which leaves the
+// retry on its own backoff schedule.
+func retryAfterHeader(resp *http.Response) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// responseBodyIsEmpty reports whether a response carries no body beyond
+// whitespace. It reads at most a few bytes; the caller still closes the body.
+func responseBodyIsEmpty(resp *http.Response) bool {
+	peek, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	return err == nil && len(bytes.TrimSpace(peek)) == 0
+}
+
+// readGraphQL posts one query to the GraphQL endpoint and decodes a 200 answer
+// into out. Its errors carry the same availability marking a REST read gets,
+// so retryGitHubUnavailableRead retries an outage and stops on an answer. A
+// connection that drops before the response or partway through its body is
+// an outage too; a body that arrives whole but is not valid JSON is not.
+//
+// An `errors` list in a 200 answer is left to the caller and never retried:
+// GitHub reports both a primary rate limit and an unanswerable query there,
+// and neither clears within a read's retry window.
+func (ic *InstallationClient) readGraphQL(ctx context.Context, payload []byte, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build query: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ic.client.Client().Do(req)
+	if err != nil {
+		return classifyGraphQLTransportError(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return graphQLEndpointStatusError(resp)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode response: %w", classifyGraphQLTransportError(err))
+	}
+	return nil
+}
+
+// classifyGraphQLTransportError marks a dropped connection, which surfaces as
+// an end-of-file error from the request or the body, as GitHub being
+// unavailable, and otherwise classifies the error as a REST read would.
+func classifyGraphQLTransportError(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &githubUnavailableError{err: err}
+	}
+	return classifyGitHubAPIError(err)
 }
 
 // IsUnavailableError returns true when the error chain contains a GitHub API
@@ -1237,46 +1330,15 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 		if err != nil {
 			return nil, fmt.Errorf("encode merge queue query for branch %s: %w", base, err)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+		result, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationGraphQLMergeQueueEntries, "read merge queue entries", []any{"repo", repo, "branch", base, "after", cursor}, func(ctx context.Context) (mergeQueueEntriesResponse, error) {
+			var result mergeQueueEntriesResponse
+			if err := ic.readGraphQL(ctx, payload, &result); err != nil {
+				return result, fmt.Errorf("read merge queue for branch %s: %w", base, err)
+			}
+			return result, nil
+		})
 		if err != nil {
-			return nil, fmt.Errorf("build merge queue query for branch %s: %w", base, err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := ic.client.Client().Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("read merge queue for branch %s: %w", base, err)
-		}
-		var result struct {
-			Data struct {
-				Repository *struct {
-					MergeQueue *struct {
-						Entries struct {
-							Nodes []struct {
-								HeadCommit *struct {
-									OID string `json:"oid"`
-								} `json:"headCommit"`
-							} `json:"nodes"`
-							PageInfo struct {
-								HasNextPage bool   `json:"hasNextPage"`
-								EndCursor   string `json:"endCursor"`
-							} `json:"pageInfo"`
-						} `json:"entries"`
-					} `json:"mergeQueue"`
-				} `json:"repository"`
-			} `json:"data"`
-			Errors []graphQLError `json:"errors"`
-		}
-		status := resp.StatusCode
-		decodeErr := json.NewDecoder(resp.Body).Decode(&result)
-		closeErr := resp.Body.Close()
-		if status != http.StatusOK {
-			return nil, fmt.Errorf("read merge queue for branch %s: GraphQL endpoint returned %d", base, status)
-		}
-		if decodeErr != nil {
-			return nil, fmt.Errorf("decode merge queue for branch %s: %w", base, decodeErr)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("close merge queue response for branch %s: %w", base, closeErr)
+			return nil, err
 		}
 		if len(result.Errors) > 0 {
 			return nil, fmt.Errorf("read merge queue for branch %s: %s", base, result.Errors[0].Message)
@@ -1301,6 +1363,29 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 		}
 		cursor = queue.Entries.PageInfo.EndCursor
 	}
+}
+
+// mergeQueueEntriesResponse is one page of GitHub's answer to the merge queue
+// entries query.
+type mergeQueueEntriesResponse struct {
+	Data struct {
+		Repository *struct {
+			MergeQueue *struct {
+				Entries struct {
+					Nodes []struct {
+						HeadCommit *struct {
+							OID string `json:"oid"`
+						} `json:"headCommit"`
+					} `json:"nodes"`
+					PageInfo struct {
+						HasNextPage bool   `json:"hasNextPage"`
+						EndCursor   string `json:"endCursor"`
+					} `json:"pageInfo"`
+				} `json:"entries"`
+			} `json:"mergeQueue"`
+		} `json:"repository"`
+	} `json:"data"`
+	Errors []graphQLError `json:"errors"`
 }
 
 // OpenPullRequestHeadedAt returns the number of an open pull request whose
@@ -2915,6 +3000,14 @@ func (ic *InstallationClient) PRFilesProposedAgainstDefaultBranch(ctx context.Co
 	// One cache serves both refs: it is keyed by tree SHA, and the two refs
 	// share the subtrees they have in common.
 	levelCache := make(map[string][]TreeEntry)
+	// Every current path is compared up front, together, so the comparison
+	// takes as long as the deepest path rather than as long as every level
+	// read one after another. The vacated paths below are rare and walk the
+	// levels this already cached.
+	currentDiffers, err := ic.pathsDifferFromDefaultBranch(ctx, repo, headSHA, defaultTipSHA, comparedCurrentPaths(files), levelCache)
+	if err != nil {
+		return nil, defaultTipSHA, err
+	}
 	proposed = make([]PRFile, 0, len(files))
 	for _, file := range files {
 		if !isDiscoveryInputPRFile(file) {
@@ -2926,12 +3019,8 @@ func (ic *InstallationClient) PRFilesProposedAgainstDefaultBranch(ctx context.Co
 		// rename the default branch already holds without proposing the
 		// removal again.
 		keep := false
-		if file.Symlink || isDiscoveryInputFile(file.Filename) {
-			differs, err := ic.pathDiffersFromDefaultBranch(ctx, repo, headSHA, defaultTipSHA, file.Filename, levelCache)
-			if err != nil {
-				return nil, defaultTipSHA, err
-			}
-			keep = differs
+		if comparesCurrentPath(file) {
+			keep = currentDiffers[file.Filename]
 		}
 		// A rename proposes vacating its previous schema or config path only
 		// when the head lacks that path and the default branch still declares
@@ -2954,6 +3043,25 @@ func (ic *InstallationClient) PRFilesProposedAgainstDefaultBranch(ctx context.Co
 		}
 	}
 	return proposed, defaultTipSHA, nil
+}
+
+// comparesCurrentPath reports whether a discovery input's current path is
+// compared with the default branch tip: a schema file or config, or a symlink,
+// which can stand in for either.
+func comparesCurrentPath(file PRFile) bool {
+	return file.Symlink || isDiscoveryInputFile(file.Filename)
+}
+
+// comparedCurrentPaths returns the current path of every changed file
+// comparesCurrentPath measures.
+func comparedCurrentPaths(files []PRFile) []string {
+	var paths []string
+	for _, file := range files {
+		if isDiscoveryInputPRFile(file) && comparesCurrentPath(file) {
+			paths = append(paths, file.Filename)
+		}
+	}
+	return paths
 }
 
 // renamedAwayDiscoveryInputPath reports the path a rename vacated when that
@@ -3140,7 +3248,8 @@ type CheckRunResult struct {
 	Status     string // "queued", "in_progress", "completed"
 	Conclusion string // "success", "failure", "neutral", "action_required"
 	// Title is the run's output title; empty when the run has none.
-	Title string
+	Title   string
+	Summary string
 	// StartedAt is when the Check Run was started; zero when GitHub did not
 	// report a start time. Lets callers judge how long a run that never
 	// completed has been sitting.
@@ -3212,6 +3321,7 @@ func (ic *InstallationClient) FindCheckRunByName(ctx context.Context, repo, head
 						Status:     run.GetStatus(),
 						Conclusion: run.GetConclusion(),
 						Title:      run.GetOutput().GetTitle(),
+						Summary:    run.GetOutput().GetSummary(),
 						StartedAt:  run.GetStartedAt().Time,
 					}
 				}
@@ -3699,21 +3809,14 @@ func (ic *InstallationClient) resolveGitTreeEntry(ctx context.Context, repo, ref
 // SHA, or a ref for its root tree), from the per-change levelCache, then the
 // client's cache of immutable tree levels, then one shallow tree read.
 func (ic *InstallationClient) treeLevel(ctx context.Context, repo, treeSHA string, levelCache map[string][]TreeEntry) ([]TreeEntry, error) {
-	levelEntries, cached := levelCache[treeSHA]
-	if !cached {
-		levelEntries, cached = ic.treeLevels.get(repo, treeSHA)
+	if levelEntries, cached := ic.cachedTreeLevel(repo, treeSHA, levelCache); cached {
+		return levelEntries, nil
 	}
-	if !cached {
-		var err error
-		levelEntries, _, err = ic.fetchGitTreeShallow(ctx, repo, treeSHA)
-		if err != nil {
-			return nil, err
-		}
-		ic.treeLevels.put(repo, treeSHA, levelEntries)
+	levelEntries, _, err := ic.fetchGitTreeShallow(ctx, repo, treeSHA)
+	if err != nil {
+		return nil, err
 	}
-	if levelCache != nil {
-		levelCache[treeSHA] = levelEntries
-	}
+	ic.storeTreeLevel(repo, treeSHA, levelEntries, levelCache)
 	return levelEntries, nil
 }
 

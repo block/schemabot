@@ -14,7 +14,6 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 // claimContentionDeadline bounds each claim and reread in these tests. A row
@@ -39,7 +38,7 @@ func TestMySQLOperationClaimContention(t *testing.T) {
 }
 
 func TestPostgresOperationClaimContention(t *testing.T) {
-	_, db := testutil.StartPostgres(t, "operation_claim_contention")
+	db, _, _ := startStoragePostgres(t, "operation_claim_contention")
 	applyPostgresTestSchema(t, db)
 	testOperationClaimContention(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

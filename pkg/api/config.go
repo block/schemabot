@@ -3097,8 +3097,8 @@ func validateIdentifiers(field string, values []string) error {
 // When Type is empty or "none" (the default), authentication is disabled and
 // all requests are allowed — unchanged from deployments without this config.
 type AuthConfig struct {
-	// Type selects the authenticator: "none" (or "", the default), "oidc", or
-	// "forward_auth".
+	// Type selects the authenticator: "none" (or "", the default), "oidc",
+	// "forward_auth", or "token".
 	Type string `yaml:"type"`
 
 	// Issuer is the OIDC provider's issuer URL. Required when Type is "oidc".
@@ -3117,6 +3117,39 @@ type AuthConfig struct {
 	// SchemaBot runs behind an authenticating reverse proxy that forwards the
 	// verified identity as HTTP headers.
 	ForwardAuth ForwardAuthSettings `yaml:"forward_auth,omitempty"`
+
+	// Tokens lists the named bearer tokens the "token" authenticator accepts.
+	// Required, with at least one entry, when Type is "token".
+	Tokens []APITokenConfig `yaml:"tokens,omitempty"`
+}
+
+// APITokenConfig is one named API token. Callers present the token as
+// "Authorization: Bearer <token>" and act as "token:<name>", so removing an
+// entry revokes exactly that holder.
+type APITokenConfig struct {
+	// Name identifies the token in logs and audit records. Never the value.
+	Name string `yaml:"name"`
+
+	// Token is a secret reference to the token's value: "env:VAR",
+	// "file:/path", "secretsmanager:name#key", or a literal.
+	Token string `yaml:"token"`
+
+	// Access is "read" (the default) or "write". A read token is refused
+	// planning, applies and every other write, so a write grant is always
+	// stated explicitly.
+	Access string `yaml:"access,omitempty"`
+}
+
+// API token access levels.
+const (
+	APITokenAccessRead  = "read"
+	APITokenAccessWrite = "write"
+)
+
+// ReadOnly reports whether the token is limited to reads: every token except
+// one configured with write access.
+func (t APITokenConfig) ReadOnly() bool {
+	return t.Access != APITokenAccessWrite
 }
 
 // ForwardAuthSettings configures the forward-auth authenticator. The proxy's
@@ -3200,6 +3233,11 @@ func (a *AuthConfig) Enabled() bool {
 // Validate checks the auth configuration. Unknown types are rejected so a
 // typo fails closed at startup rather than silently disabling auth.
 func (a *AuthConfig) Validate() error {
+	// Tokens under another type would be ignored, leaving the API to that
+	// type's rules, which for "none" means open to every caller.
+	if len(a.Tokens) > 0 && a.Type != "token" {
+		return fmt.Errorf("auth.tokens is set but auth.type is %q; set auth.type: token to use the tokens, or remove them", a.Type)
+	}
 	switch a.Type {
 	case "", "none":
 		return nil
@@ -3216,9 +3254,43 @@ func (a *AuthConfig) Validate() error {
 		return nil
 	case "forward_auth":
 		return a.ForwardAuth.validate()
+	case "token":
+		return validateAPITokens(a.Tokens)
 	default:
-		return fmt.Errorf("unknown auth type %q (supported: none, oidc, forward_auth)", a.Type)
+		return fmt.Errorf("unknown auth type %q (supported: none, oidc, forward_auth, token)", a.Type)
 	}
+}
+
+// validateAPITokens checks the token list's shape at startup. The values are
+// secret references resolved later, so their length and uniqueness are
+// checked once resolved, by the authenticator.
+func validateAPITokens(tokens []APITokenConfig) error {
+	if len(tokens) == 0 {
+		return fmt.Errorf("auth type token requires at least one entry in tokens")
+	}
+	names := make(map[string]bool, len(tokens))
+	for i, token := range tokens {
+		name := strings.TrimSpace(token.Name)
+		if name == "" {
+			return fmt.Errorf("tokens[%d] needs a name", i)
+		}
+		if name != token.Name {
+			return fmt.Errorf("token name %q must not have leading or trailing whitespace", token.Name)
+		}
+		if names[name] {
+			return fmt.Errorf("token name %q is used more than once", name)
+		}
+		names[name] = true
+		if strings.TrimSpace(token.Token) == "" {
+			return fmt.Errorf("token %q needs a token value or secret reference", name)
+		}
+		switch token.Access {
+		case "", APITokenAccessWrite, APITokenAccessRead:
+		default:
+			return fmt.Errorf("token %q has access %q (supported: read, write)", name, token.Access)
+		}
+	}
+	return nil
 }
 
 // validate checks the forward-auth settings so a misconfigured trust anchor
@@ -4500,11 +4572,28 @@ func (c *ServerConfig) PromotionCheckNameBaseForRepo(repo string) string {
 // STORAGE_DSN environment variable, then to MYSQL_DSN, which is honored for
 // every storage dialect as the legacy fallback name.
 func (c *ServerConfig) StorageDSN() (string, error) {
-	dsn, err := c.resolveStorageDSN()
-	if err != nil || c.Storage.Database == "" {
-		return dsn, err
+	_, dsn, err := c.ResolveStorageDSN()
+	return dsn, err
+}
+
+// ResolveStorageDSN resolves the storage connection once and returns both the
+// value its reference resolved to and the DSN with storage.database applied.
+// A caller that inspects the resolved value, for example to refuse an unset
+// env: reference, parses the same value, and a remote resolver is asked once.
+// When the reference resolves to nothing, both are empty.
+func (c *ServerConfig) ResolveStorageDSN() (resolved, dsn string, err error) {
+	resolved, err = c.resolveStorageDSN()
+	if err != nil {
+		return "", "", err
 	}
-	return storageDatabaseDSN(c.Storage.Dialect, dsn, c.Storage.Database)
+	if resolved == "" || c.Storage.Database == "" {
+		return resolved, resolved, nil
+	}
+	dsn, err = storageDatabaseDSN(c.Storage.Dialect, resolved, c.Storage.Database)
+	if err != nil {
+		return "", "", err
+	}
+	return resolved, dsn, nil
 }
 
 // StorageSchemaDSN returns the DSN that converges the storage schema:

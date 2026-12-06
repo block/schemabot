@@ -222,7 +222,26 @@ func (e *ConfigReadError) Error() string {
 
 func (e *ConfigReadError) Unwrap() error { return e.Err }
 
+// invalidConfigError reports a schemabot.yaml that was read and failed to
+// parse or validate. The file's content at a commit never changes, so it
+// matches ErrInvalidConfig and a caller can treat it as the answer for that
+// commit rather than retry it. It also wraps the cause, so the parser's or
+// validator's own error stays reachable.
+type invalidConfigError struct {
+	path  string
+	cause error
+}
+
+func (e *invalidConfigError) Error() string {
+	return fmt.Sprintf("invalid schemabot.yaml at %s: %v", e.path, e.cause)
+}
+
+func (e *invalidConfigError) Unwrap() []error { return []error{ErrInvalidConfig, e.cause} }
+
 // FetchConfig fetches and parses the schemabot.yaml config file from a specific path.
+// A file that was read and is not a valid config returns an error matching
+// ErrInvalidConfig. A file GitHub could not return is a *ConfigReadError,
+// which a retry can fix, and never matches ErrInvalidConfig.
 func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath, ref string) (*SchemabotConfig, error) {
 	content, err := ic.FetchFileContent(ctx, repo, configPath, ref)
 	if err != nil {
@@ -236,31 +255,31 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 	decoder := yaml.NewDecoder(strings.NewReader(content))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&config); err != nil {
-		return nil, fmt.Errorf("invalid schemabot.yaml at %s: %w", configPath, err)
+		return nil, &invalidConfigError{path: configPath, cause: err}
 	}
 	declaredType := config.Type
 	config.Database = storage.CanonicalKey(config.Database)
 	config.Type = DatabaseType(storage.CanonicalKey(string(config.Type)))
 
 	if config.Database == "" {
-		return nil, fmt.Errorf("invalid schemabot.yaml at %s: database is required", configPath)
+		return nil, &invalidConfigError{path: configPath, cause: errors.New("database is required")}
 	}
 	if config.Type == "" {
-		return nil, fmt.Errorf("invalid schemabot.yaml at %s: type is required; copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')", configPath)
+		return nil, &invalidConfigError{path: configPath, cause: errors.New("type is required; copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')")}
 	}
 	switch config.Type {
 	case DatabaseTypeVitess, DatabaseTypeMySQL, DatabaseTypeStrata, DatabaseTypePostgres:
 	default:
-		return nil, fmt.Errorf("invalid schemabot.yaml at %s: unknown type '%s'; copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')", configPath, declaredType)
+		return nil, &invalidConfigError{path: configPath, cause: fmt.Errorf("unknown type '%s'; copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')", declaredType)}
 	}
 	if err := schema.ValidateIgnoreNamespaces(config.IgnoreNamespaces); err != nil {
-		return nil, fmt.Errorf("invalid schemabot.yaml at %s: %w", configPath, err)
+		return nil, &invalidConfigError{path: configPath, cause: err}
 	}
 	if err := schema.ValidateIgnoreTables(config.IgnoreTables); err != nil {
-		return nil, fmt.Errorf("invalid schemabot.yaml at %s: %w", configPath, err)
+		return nil, &invalidConfigError{path: configPath, cause: err}
 	}
 	if _, err := engine.NewDroppedTables(config.DropTables); err != nil {
-		return nil, fmt.Errorf("invalid schemabot.yaml at %s: %w", configPath, err)
+		return nil, &invalidConfigError{path: configPath, cause: err}
 	}
 
 	return &config, nil

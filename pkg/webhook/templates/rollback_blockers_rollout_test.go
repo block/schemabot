@@ -15,7 +15,7 @@ func TestPlanComment_RolloutNamesNoRollbackBlockers(t *testing.T) {
 		Database: "orders", Environment: "staging", DatabaseType: "postgres",
 		Changes: changes,
 		RollbackBlockers: []RollbackBlockersData{{Namespace: "public", Tables: []RollbackBlockerData{{
-			Table: "orders", Reason: "foreign keys are not supported in desired row security",
+			Table: "orders", Reason: "unlogged tables cannot be rendered as a desired schema",
 		}}}},
 		DeploymentDrift: &DeploymentDriftData{
 			Computed: true, Clean: true, Independent: true,
@@ -29,6 +29,6 @@ func TestPlanComment_RolloutNamesNoRollbackBlockers(t *testing.T) {
 
 	comment := RenderPlanComment(data)
 
-	assert.Contains(t, comment, "ALTER TABLE users ADD COLUMN email text")
+	assert.Contains(t, comment, "ALTER TABLE users\n    ADD COLUMN email text")
 	assert.NotContains(t, comment, "No rollback")
 }

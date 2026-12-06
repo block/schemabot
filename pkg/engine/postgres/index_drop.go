@@ -28,44 +28,77 @@ const indexDropLimit = optimisticApplyCeiling - indexDropHeadroom
 // work around a concurrent index drop.
 const indexDropHeadroom = time.Minute
 
-// indexDropForApply admits a planned index drop. pg-sprite runs one shape:
-// DROP INDEX CONCURRENTLY of one index in the target's schema, checked against
-// the definition the plan recorded. Any other DROP INDEX is refused before
-// work is queued. A blocking drop never reaches here from a plan, which blocks
-// the one the planner writes for a partitioned table's index. It returns
-// whether the statement is an index drop.
-func indexDropForApply(database, namespace, table, sql string, dropped *schemadiff.DroppedObject) (bool, error) {
+// indexDropKind says which of pg-sprite's index drops runs a planned
+// statement.
+type indexDropKind int
+
+const (
+	// indexDropNone is every statement that is not a DROP INDEX.
+	indexDropNone indexDropKind = iota
+	// indexDropConcurrent is a DROP INDEX CONCURRENTLY of one index.
+	indexDropConcurrent
+	// indexDropReplacedPartitioned is the plain DROP INDEX of the old index
+	// of a changed partitioned index, once the plan built its replacement.
+	// PostgreSQL has no concurrent drop for a partitioned index.
+	indexDropReplacedPartitioned
+)
+
+// indexDropForApply admits a planned index drop. pg-sprite runs two shapes,
+// each of one index in the target's schema checked against the definition
+// the plan recorded: DROP INDEX CONCURRENTLY, and the plain DROP INDEX of a
+// partitioned index whose replacement the plan recorded, which only the
+// plan's build-then-drop replacement of a changed partitioned index writes.
+// The blocking drop proves the index is partitioned before it drops
+// anything. Any other DROP INDEX is refused before work is queued.
+func indexDropForApply(database, namespace, table, sql string, dropped *schemadiff.DroppedObject, replaced bool) (indexDropKind, error) {
 	statement, err := pgstatement.ParseOne(sql)
 	if err != nil {
 		slog.Warn("PostgreSQL apply admission could not classify a planned index drop", "database", database, "table", table, "error", err)
-		return false, fmt.Errorf("apply PostgreSQL table %q: planned statement could not be classified", table)
+		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: planned statement could not be classified", table)
 	}
 	if statement.Kind() != pgstatement.KindDropIndex {
-		return false, nil
+		return indexDropNone, nil
 	}
-	concurrent, err := concurrentIndexDropStatement(sql)
+	kind, err := plannedIndexDropKind(statement, replaced)
 	if err != nil {
-		slog.Warn("PostgreSQL apply admission could not classify a planned index drop", "database", database, "table", table, "error", err)
-		return false, fmt.Errorf("apply PostgreSQL table %q: planned statement could not be classified", table)
-	}
-	if !concurrent {
-		slog.Warn("PostgreSQL apply admission refused an index drop that is not one DROP INDEX CONCURRENTLY",
-			"database", database, "namespace", namespace, "table", table)
-		return false, fmt.Errorf("apply PostgreSQL table %q: SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index; re-plan and apply again", table)
+		slog.Warn("PostgreSQL apply admission refused an index drop that is neither one DROP INDEX CONCURRENTLY nor a replaced partitioned index's drop",
+			"database", database, "namespace", namespace, "table", table, "replaced", replaced)
+		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: %w; re-plan and apply again", table, err)
 	}
 	index := statement.IndexRelation()
 	if index.Schema != namespace {
 		slog.Warn("PostgreSQL apply admission refused an index drop in another schema",
 			"database", database, "namespace", namespace, "table", table, "index_schema", index.Schema, "index", index.Name)
-		return false, fmt.Errorf("apply PostgreSQL table %q: the planned index drop names schema %q but the apply targets schema %q; the target's schema route changed after planning, so plan again", table, index.Schema, namespace)
+		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: the planned index drop names schema %q but the apply targets schema %q; the target's schema route changed after planning, so plan again", table, index.Schema, namespace)
 	}
 	if dropped == nil || dropped.Kind != schemadiff.DroppedIndex || dropped.Name != index.Name {
 		slog.Warn("PostgreSQL apply admission refused an index drop whose reviewed record does not name the index",
 			"database", database, "namespace", namespace, "table", table, "index", index.Name)
-		return false, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement drops does not name index %q; re-plan and apply again", table, index.Name)
+		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement drops does not name index %q; re-plan and apply again", table, index.Name)
 	}
-	return true, nil
+	return kind, nil
 }
+
+// plannedIndexDropKind says which drop runs a DROP INDEX of one index:
+// the concurrent drop, or the blocking drop when the statement is plain and
+// the plan recorded the index's replacement.
+func plannedIndexDropKind(statement pgstatement.Statement, replaced bool) (indexDropKind, error) {
+	switch {
+	case statement.IndexTarget() != pgstatement.IndexTargetSingleRelation:
+		return indexDropNone, errUnadmittedIndexDrop
+	case statement.Concurrent():
+		return indexDropConcurrent, nil
+	case replaced:
+		return indexDropReplacedPartitioned, nil
+	default:
+		return indexDropNone, errUnadmittedIndexDrop
+	}
+}
+
+// errUnadmittedIndexDrop refuses a DROP INDEX outside the shapes the apply
+// runs.
+var errUnadmittedIndexDrop = errors.New("SchemaBot drops an index only with DROP INDEX CONCURRENTLY of that one index, " +
+	"or with the plain drop of a changed partitioned index once the plan built its replacement")
 
 // executeIndexDrop drops the reviewed index through pg-sprite's concurrent
 // index drop. Right before the drop, pg-sprite checks the index is still a
@@ -80,6 +113,9 @@ func executeIndexDrop(ctx context.Context, pool *pgxpool.Pool, change nativeAppl
 	}
 	tracker.Start(1, progress.OperationOptimistic)
 	defer func() { tracker.Finish(err) }()
+	if change.indexDrop == indexDropReplacedPartitioned {
+		return executeReplacedPartitionedIndexDrop(ctx, pool, change, logger)
+	}
 	budget := executor.ConcurrentBudget{Overall: indexDropLimit}
 	var dropped executor.DroppedIndex
 	if change.replacement != nil {
@@ -97,6 +133,39 @@ func executeIndexDrop(ctx context.Context, pool *pgxpool.Pool, change nativeAppl
 		"namespace", change.namespace,
 		"table", change.table,
 		"index", change.dropped.Name,
+		"elapsed", dropped.Duration)
+	return nil
+}
+
+// executeReplacedPartitionedIndexDrop drops the old index of a changed
+// partitioned index through pg-sprite's blocking drop, the one drop
+// PostgreSQL has for a partitioned index. It runs in one transaction under
+// the brief lock and statement limits every optimistic statement runs under:
+// the drop locks the table and every partition, so a lock it cannot take
+// within the limit drops nothing. Under that lock, before dropping,
+// pg-sprite checks the index is still the partitioned index of the table
+// with the planned definition, and that the replacement is still valid with
+// the definition the plan built it with. A partitioned index is valid only
+// once every partition has its index attached, so the new definition is
+// enforced on every partition before the old one goes, and the table is
+// never without one.
+func executeReplacedPartitionedIndexDrop(ctx context.Context, pool *pgxpool.Pool, change nativeApply, logger *slog.Logger) error {
+	if change.replacement == nil {
+		return fmt.Errorf("drop reviewed partitioned index %q on PostgreSQL table %q.%q: the plan's record of its replacement is missing", change.dropped.Name, change.namespace, change.table)
+	}
+	dropped, err := executor.ExecuteReplacedBlockingPartitionedIndexDrop(ctx, pool, change.namespace, change.table, change.dropped.Name, change.dropped.Definition,
+		*change.replacement, executor.BlockingBudget{LockTimeout: optimisticLockTimeout, StatementTimeout: optimisticStatementLimit})
+	if err != nil {
+		return fmt.Errorf("drop reviewed partitioned index %q on PostgreSQL table %q.%q for its replacement %q: %w",
+			change.dropped.Name, change.namespace, change.table, change.replacement.Index, err)
+	}
+	logger.Info("PostgreSQL partitioned index dropped after its replacement was built",
+		"database", change.database,
+		"namespace", change.namespace,
+		"table", change.table,
+		"index", change.dropped.Name,
+		"replacement", change.replacement.Index,
+		"partition_indexes", len(dropped.PartitionIndexes),
 		"elapsed", dropped.Duration)
 	return nil
 }

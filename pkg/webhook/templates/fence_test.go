@@ -282,7 +282,7 @@ func TestInlineCode(t *testing.T) {
 
 func TestDDLBlocksContainHostileIdentifier(t *testing.T) {
 	const hostileDDL = "CREATE TABLE \"x\n```\n# injected\" (id int)"
-	const expectedBlock = "````sql\nCREATE TABLE \"x\n```\n# injected\" (id int);\n````\n"
+	const expectedBlock = "````sql\nCREATE TABLE \"x\n```\n# injected\" (\n    id int\n);\n````\n"
 
 	t.Run("plan", func(t *testing.T) {
 		var out strings.Builder
@@ -300,11 +300,13 @@ func TestDDLBlocksContainHostileIdentifier(t *testing.T) {
 
 	t.Run("apply summary", func(t *testing.T) {
 		var out strings.Builder
-		writeSummaryTableEntry(&out, schema.DialectPostgres, TableProgressData{
+		row := TableProgressData{
 			TableName: "x\n```\n# injected",
 			Status:    state.Task.Completed,
 			DDL:       hostileDDL,
-		}, false, false, newDDLBlockBudget(1, commentBodyLimit))
+		}
+		out.WriteString(summaryTableHeading(row, false, false))
+		writeSummaryTableDDL(&out, schema.DialectPostgres, row, newDDLBlockBudget(1, commentBodyLimit))
 
 		assert.Equal(t, "**```` x ``` # injected ````**\n"+expectedBlock+"\n", out.String())
 	})

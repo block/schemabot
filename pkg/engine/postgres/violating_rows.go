@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/block/pg-sprite/pkg/executor"
 	"github.com/block/pg-sprite/pkg/schemadiff"
 	"github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -65,6 +66,21 @@ type violatingRows struct {
 	query  string
 }
 
+// namesViolatingRows reports whether the failure is existing rows breaking
+// the constraint or index the step adds or validates. pg-sprite reports such
+// a failure as a data fault, which the refusal taxonomy words generically;
+// the apply's failure path names the rows' fault and a query that lists
+// them instead, so the owner can find the rows to fix. An index build that
+// rows broke keeps its refusal, which names the index, what became of its
+// leftover, and the query that lists the duplicates.
+func namesViolatingRows(err error, step failedStep) bool {
+	if _, ok := errors.AsType[*executor.InvalidIndexError](err); ok {
+		return false
+	}
+	_, ok := findViolatingRows(err, step)
+	return ok
+}
+
 // findViolatingRows reports how the table's rows broke the step, from the
 // SQLSTATE and the rule the step checks. It reports false for an error that
 // is not a row fault of the constraint or index this step adds or validates,
@@ -119,16 +135,21 @@ func findViolatingRows(err error, step failedStep) (violatingRows, bool) {
 
 // stepRowCheck reads the rule the step checks existing rows against. A
 // VALIDATE CONSTRAINT carries no definition of its own, so the plan's record
-// of the constraint stands in for it; a record of another constraint gives
-// no rule, since its parent and finder belong to a different constraint. A step that
-// is not one statement checks no rule: a duplicate or a missing parent is
-// still named, without a query that lists the rows.
+// of the constraint stands in for it, along with the schema the record says a
+// foreign key's parent lives in, since the recorded definition names a parent
+// unqualified whenever the plan's search_path resolves it. A record of
+// another constraint gives no rule, since its parent and finder belong to a
+// different constraint. A step that is not one statement checks no rule: a
+// duplicate or a missing parent is still named, without a query that lists
+// the rows.
 func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
+	table := statement.RowTable{Schema: step.schema, Table: step.table, Partitioned: step.partitioned}
 	validatedDef := ""
 	if step.validates != nil {
 		validatedDef = step.validates.Def
+		table.ParentSchema = step.validates.ParentSchema
 	}
-	check, ok, err := statement.StepRowCheck(statement.RowTable{Schema: step.schema, Table: step.table, Partitioned: step.partitioned}, step.sql, validatedDef, violatingRowsLimit)
+	check, ok, err := statement.StepRowCheck(table, step.sql, validatedDef, violatingRowsLimit)
 	if err != nil {
 		slog.Warn("failed step is not one statement; its row fault is named without a finder query",
 			"schema", step.schema, "table", step.table, "error", err)

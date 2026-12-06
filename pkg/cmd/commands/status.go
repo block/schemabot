@@ -171,13 +171,27 @@ func (cmd *StatusCmd) statusListData(result *apitypes.StatusResponse) templates.
 		HasMore:        result.HasMore,
 		FailuresOnly:   result.FailuresOnly,
 		Last:           cmd.Last,
-		StateFilter:    result.State,
-		StateCounts:    result.StateCounts,
+		StateFilter:    ui.TerminalSafeLine(result.State),
+		StateCounts:    terminalSafeStateCounts(result.StateCounts),
 		ShowExternalID: cmd.ExternalID,
 		Deployment:     cmd.Deployment,
 		After:          cmd.After,
 		Applies:        activeApplyDataFromResponses(result.Applies),
 	}
+}
+
+// terminalSafeStateCounts removes control runes from the states the server
+// tallies, which the list prints. Two states that differ only in control runes
+// read as one, so their counts are added together.
+func terminalSafeStateCounts(counts map[string]int) map[string]int {
+	if counts == nil {
+		return nil
+	}
+	safe := make(map[string]int, len(counts))
+	for s, n := range counts {
+		safe[ui.TerminalSafeLine(s)] += n
+	}
+	return safe
 }
 
 func activeApplyDataFromResponses(responses []*apitypes.ActiveApplyResponse) []templates.ActiveApplyData {
@@ -224,21 +238,24 @@ func getAllStatusPages(endpoint string, opts client.StatusOptions) (*apitypes.St
 	return merged, nil
 }
 
+// activeApplyDataFromResponse maps one apply of the status list for
+// rendering. The server echoes back its identifiers, state and timestamps,
+// which the list prints in columns, so control runes are removed from them.
 func activeApplyDataFromResponse(a *apitypes.ActiveApplyResponse) templates.ActiveApplyData {
 	return templates.ActiveApplyData{
-		ApplyID:             a.ApplyID,
-		ExternalID:          a.ExternalID,
-		ExternalOperationID: a.ExternalOperationID,
-		Database:            a.Database,
-		Environment:         a.Environment,
-		Deployment:          a.Deployment,
-		State:               a.State,
-		Engine:              a.Engine,
+		ApplyID:             ui.TerminalSafeLine(a.ApplyID),
+		ExternalID:          ui.TerminalSafeLine(a.ExternalID),
+		ExternalOperationID: ui.TerminalSafeLine(a.ExternalOperationID),
+		Database:            ui.TerminalSafeLine(a.Database),
+		Environment:         ui.TerminalSafeLine(a.Environment),
+		Deployment:          ui.TerminalSafeLine(a.Deployment),
+		State:               ui.TerminalSafeLine(a.State),
+		Engine:              ui.TerminalSafeLine(a.Engine),
 		Caller:              a.Caller,
 		ErrorMessage:        ui.TerminalSafe(a.ErrorMessage),
-		StartedAt:           a.StartedAt,
-		CompletedAt:         a.CompletedAt,
-		UpdatedAt:           a.UpdatedAt,
+		StartedAt:           ui.TerminalSafeLine(a.StartedAt),
+		CompletedAt:         ui.TerminalSafeLine(a.CompletedAt),
+		UpdatedAt:           ui.TerminalSafeLine(a.UpdatedAt),
 	}
 }
 
@@ -273,19 +290,6 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 	return nil
 }
 
-// NotFoundError is a command's answer that what it was asked about does not
-// exist. It is an error, so the command exits non-zero and a script never
-// reads an absence as success; ErrorCode names it for JSON output.
-type NotFoundError struct {
-	Message string
-}
-
-func (e *NotFoundError) Error() string { return e.Message }
-
-// ErrorCode is the API's code for an absence, so JSON output names a
-// not-found the same whether the server or the CLI decided it.
-func (e *NotFoundError) ErrorCode() string { return apitypes.ErrCodeNotFound }
-
 // applyNotFound is the answer for an apply ID this server has no record of.
 func applyNotFound(applyID string) error {
 	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies %s lists",
@@ -304,15 +308,18 @@ func serverHasNoSuchApply(err error) bool {
 	return apiErr.Status == http.StatusNotFound && apiErr.ErrorCode == apitypes.ErrCodeNotFound
 }
 
+// applyHistoryDataFromResponse maps one apply of a database's history for
+// rendering, removing control runes from what the server echoes back, as
+// activeApplyDataFromResponse does for the status list.
 func applyHistoryDataFromResponse(a *apitypes.ApplyHistoryResponse) templates.ApplyHistoryData {
 	return templates.ApplyHistoryData{
-		ApplyID:     a.ApplyID,
-		Environment: a.Environment,
-		State:       a.State,
-		Engine:      a.Engine,
+		ApplyID:     ui.TerminalSafeLine(a.ApplyID),
+		Environment: ui.TerminalSafeLine(a.Environment),
+		State:       ui.TerminalSafeLine(a.State),
+		Engine:      ui.TerminalSafeLine(a.Engine),
 		Caller:      a.Caller,
-		StartedAt:   a.StartedAt,
-		CompletedAt: a.CompletedAt,
+		StartedAt:   ui.TerminalSafeLine(a.StartedAt),
+		CompletedAt: ui.TerminalSafeLine(a.CompletedAt),
 		Error:       ui.TerminalSafe(a.Error),
 	}
 }

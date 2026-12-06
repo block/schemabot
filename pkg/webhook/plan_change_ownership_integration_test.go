@@ -236,7 +236,7 @@ func TestE2EPlanDoesNotAttributeAChangeToObjectsTheOtherPullRequestNeverTouched(
 		assert.Contains(t, body, "`payload`")
 		assert.NotContains(t, body, "(changed by open PR", "the rename undoes nothing the open pull request did")
 		assert.NotContains(t, body, "Check before applying")
-		assert.NotContains(t, body, "shows up here as one to undo")
+		assert.NotContains(t, body, "wait for the named PR to merge")
 		assert.Contains(t, body, "▶️ **To apply**")
 	case <-time.After(webhookIntegrationPollDeadline):
 		require.FailNow(t, "timed out waiting for the plan comment")
@@ -409,7 +409,7 @@ func TestE2EPlanDoesNotAttributeATableItCreates(t *testing.T) {
 		assert.Contains(t, body, "add `--allow-unsafe` to confirm", "the finding still needs consent")
 		assert.NotContains(t, body, "changed by open PR", "a created table is attributed to no pull request")
 		assert.NotContains(t, body, "#2")
-		assert.NotContains(t, body, "shows up here as one to undo")
+		assert.NotContains(t, body, "wait for the named PR to merge")
 		assert.NotContains(t, body, "Check before applying")
 	case <-time.After(webhookIntegrationPollDeadline):
 		require.FailNow(t, "timed out waiting for the plan comment")
@@ -703,7 +703,7 @@ func TestE2ELockedAutoApplyCommentOmitsAttributedChange(t *testing.T) {
 	select {
 	case body := <-result.comments:
 		assert.Contains(t, body, "Lock acquired by")
-		assert.Contains(t, body, "Applying automatically")
+		assert.Contains(t, body, "Applying now")
 		assert.NotContains(t, body, "Check before applying")
 		assert.NotContains(t, body, "octocat/hello-world#2")
 	case <-time.After(webhookIntegrationPollDeadline):

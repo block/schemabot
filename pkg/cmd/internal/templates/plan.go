@@ -116,6 +116,9 @@ type DDLChange struct {
 	// Notes are facts the engine reported about running the change that its
 	// DDL does not show, each printed above the DDL as a comment.
 	Notes []string
+	// Refused marks a change an engine refuses. The summary counts it as
+	// refused rather than as work, so it never reads as a table to alter.
+	Refused bool
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -257,23 +260,60 @@ func colorizeDiffLine(line string) string {
 }
 
 // WriteSQLChanges writes the SQL changes section matching the progress view format:
-// table name on its own line with change symbol, DDL indented below.
+// table name on its own line with change symbol, DDL indented below. The
+// consecutive statements that change one table print under one name, in the
+// order the apply runs them, with the change's callouts once beneath them
+// (presentation.SectionCallouts), as the PR comment shows them in one block.
+//
+// The table name and the DDL come from the schema files, which are written by
+// whoever opened the PR rather than the operator reading the plan, so their
+// control runes are removed; formatProgressDDLForDialect cleans the DDL after
+// formatting and before coloring.
 func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	combined := changes
 	if dialect == schema.DialectMySQL {
 		combined = combineAlterStatements(changes)
 	}
-	for _, change := range combined {
+	grouped := groupTableChanges(combined)
+	sectionSteps := make([][]presentation.ChangeStep, len(grouped))
+	for i, change := range grouped {
+		steps := make([]presentation.ChangeStep, len(change))
+		for j, statement := range change {
+			steps[j] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
+		}
+		sectionSteps[i] = steps
+	}
+	callouts := presentation.SectionCallouts(sectionSteps)
+	for i, change := range grouped {
 		// Table name line: "     ~ tablename:"
-		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change.ChangeType), change.TableName)
-		// DDL uses the target dialect; only MySQL statements are combined.
-		fmt.Print(formatProgressDDLForDialect(dialect, change.DDL))
-		// Callouts follow the statement as text, outside its SQL (UX-10).
-		for _, line := range presentation.StatementCallouts(change.CatalogOnly, change.Notes) {
+		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change[0].ChangeType), ui.TerminalSafeLine(change[0].TableName))
+		for _, statement := range change {
+			// DDL uses the target dialect; only MySQL statements are combined.
+			fmt.Print(formatProgressDDLForDialect(dialect, statement.DDL))
+		}
+		// Callouts follow the statements as text, outside their SQL (UX-10).
+		for _, line := range callouts[i] {
 			fmt.Println(indentContent + calloutIndent(line) + line)
 		}
 		fmt.Println()
 	}
+}
+
+// groupTableChanges splits changes into runs of consecutive statements on one
+// table in one namespace, each run one change to that table.
+func groupTableChanges(changes []DDLChange) [][]DDLChange {
+	var groups [][]DDLChange
+	for _, change := range changes {
+		if n := len(groups); n > 0 {
+			last := groups[n-1][0]
+			if last.Namespace == change.Namespace && last.TableName == change.TableName {
+				groups[n-1] = append(groups[n-1], change)
+				continue
+			}
+		}
+		groups = append(groups, []DDLChange{change})
+	}
+	return groups
 }
 
 // calloutIndent returns the extra indent that sets a callout's detail line
@@ -385,7 +425,15 @@ func extractAlterClause(ddl string) string {
 
 // WritePlanSummary writes the Terraform-style summary line.
 func WritePlanSummary(changes []DDLChange) {
-	parts := ddlSummaryParts(changes)
+	WritePlanSummaryRefusing(changes, 0)
+}
+
+// WritePlanSummaryRefusing writes the summary line of a plan that also
+// refuses withoutStatement changes carrying no statement, such as a schema
+// file the engine could not plan as written. The refused clause counts them
+// with the refused statements, so it agrees with Cannot apply.
+func WritePlanSummaryRefusing(changes []DDLChange, withoutStatement int) {
+	parts := ddlSummaryParts(changes, withoutStatement)
 	if len(parts) > 0 {
 		fmt.Printf("📋 Plan: %s\n", strings.Join(parts, ", "))
 	}
@@ -400,13 +448,15 @@ type VSchemaChange struct {
 
 // WritePlanSummaryWithVSchema writes a single plan summary line including VSchema changes.
 func WritePlanSummaryWithVSchema(ddlChanges []DDLChange, vschemaChanges []VSchemaChange) {
-	WritePlanSummaryWithKeyspaceUpdates(ddlChanges, vschemaChanges, 0)
+	WritePlanSummaryWithKeyspaceUpdates(ddlChanges, vschemaChanges, 0, 0)
 }
 
 // WritePlanSummaryWithKeyspaceUpdates writes a single plan summary line
 // including VSchema changes and the keyspaces whose only work is a finalize.
-func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes int) {
-	if parts := planSummaryParts(ddlChanges, vschemaChanges, finalizes); len(parts) > 0 {
+// withoutStatement counts refused changes that carry no statement, as
+// WritePlanSummaryRefusing does.
+func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes, withoutStatement int) {
+	if parts := planSummaryParts(ddlChanges, vschemaChanges, finalizes, withoutStatement); len(parts) > 0 {
 		fmt.Printf("📋 Plan: %s\n", strings.Join(parts, ", "))
 		fmt.Println()
 	}
@@ -415,8 +465,8 @@ func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges 
 // planSummaryParts builds the clauses of the plan summary: the table and
 // index clauses, then VSchema changes and keyspaces whose only work is a
 // finalize.
-func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes int) []string {
-	parts := ddlSummaryParts(ddlChanges)
+func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes, withoutStatement int) []string {
+	parts := ddlSummaryParts(ddlChanges, withoutStatement)
 	if len(vschemaChanges) > 0 {
 		word := "VSchema change"
 		if len(vschemaChanges) > 1 {
@@ -439,15 +489,21 @@ func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, fi
 // Statements outside every bucket (types, extensions, comments) still run, so
 // a mixed plan names them alongside the counted clauses, and a plan made only
 // of them reports its raw statement total so it never reads as "no changes".
-func ddlSummaryParts(changes []DDLChange) []string {
-	var counts ui.PlanCounts
+// withoutStatement counts refused changes that carry no statement, which the
+// refused clause names with the refused statements.
+func ddlSummaryParts(changes []DDLChange, withoutStatement int) []string {
+	counts := ui.PlanCounts{RefusedWithoutStatement: withoutStatement}
 	for _, c := range changes {
+		if c.Refused {
+			counts.AddRefused()
+			continue
+		}
 		// ChangeType arrives either bare ("ALTER") or with the proto enum
 		// prefix ("CHANGE_TYPE_ALTER"); both name the same operation.
 		op := strings.ToLower(strings.TrimPrefix(strings.ToUpper(c.ChangeType), "CHANGE_TYPE_"))
-		if op == ddl.StatementTypeToOp(ddl.StatementCreateTable) {
+		if newObjectSetOperation(op) {
 			if set, ok := newObjectSetIn(c); ok {
-				counts.AddNewObjects(c.Namespace, set.Types, set.Tables)
+				counts.AddNewObjects(c.Namespace, set.Types, set.Tables, set.Alters)
 				continue
 			}
 		}
@@ -456,11 +512,18 @@ func ddlSummaryParts(changes []DDLChange) []string {
 	return ui.PlanSummaryParts(counts, len(changes), false)
 }
 
-// newObjectSetIn reports whether a create change is a PostgreSQL set of new
-// objects: enum types created together with the new tables that use them,
-// stored under the first table. Only the PostgreSQL planner emits one, and no
-// MySQL or Vitess create parses as one, so every other create is counted as
-// the single table it names.
+// newObjectSetOperation reports whether a change of op can be a PostgreSQL set
+// of new objects: one stored under its first new table reports a create, and
+// one that creates no table, stored under its first altered table, an alter.
+func newObjectSetOperation(op string) bool {
+	return op == ddl.StatementTypeToOp(ddl.StatementCreateTable) || op == ddl.StatementTypeToOp(ddl.StatementAlterTable)
+}
+
+// newObjectSetIn reports whether a change is a PostgreSQL set of new objects:
+// new enum types and tables created together in one transaction, with any
+// columns of those types added to existing tables. Only the PostgreSQL planner
+// emits one, and no MySQL or Vitess change parses as one, so every other
+// change is counted as the single table it names.
 func newObjectSetIn(c DDLChange) (ddl.NewObjectSet, bool) {
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {
@@ -501,6 +564,11 @@ func WriteLintViolations(warnings []apitypes.LintViolationResponse) {
 // way WriteLintViolations does, naming the members that raised a finding only
 // some of the rollout's members did. total is how many members the rollout
 // has, so a long list of them reads as coverage.
+//
+// A finding names tables and quotes the schema files, which are written by
+// whoever opened the PR rather than the operator reading the plan, so its
+// control runes are removed. Its label and its message stay on the line that
+// lists the finding.
 func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun presentation.Noun, total int) {
 	if len(warnings) == 0 {
 		return
@@ -509,18 +577,19 @@ func WriteRolloutLintViolations(warnings []apitypes.LintViolationResponse, noun 
 	fmt.Printf("%s Lint Warnings (%d):\n", glyph.Tip, len(findings))
 	for _, f := range findings {
 		w := f.LintViolationResponse
+		message := ui.TerminalSafeInline(w.Message)
 		if label := lintLabel(w, noun, total); label != "" {
-			fmt.Printf("  • %s: %s\n", label, w.Message)
+			fmt.Printf("  • %s: %s\n", ui.TerminalSafeLine(label), message)
 		} else {
-			fmt.Printf("  • %s\n", w.Message)
+			fmt.Printf("  • %s\n", message)
 		}
 		if len(f.tieValues) > 0 {
-			fmt.Printf("    %s\n", presentation.LintTieSentence(f.tieValues, func(name string) string { return name }))
+			fmt.Printf("    %s\n", presentation.LintTieSentence(f.tieValues, ui.TerminalSafeLine))
 		}
 		// The linter's own advice, indented under the finding it belongs to.
 		// Every line is indented, so advice that wraps stays under its finding.
 		if w.Suggestion != "" {
-			for line := range strings.SplitSeq(strings.TrimRight(w.Suggestion, "\n"), "\n") {
+			for line := range strings.SplitSeq(strings.TrimRight(ui.TerminalSafe(w.Suggestion), "\n"), "\n") {
 				fmt.Printf("    %s\n", line)
 			}
 		}
@@ -599,11 +668,12 @@ func WriteNoChanges() {
 	fmt.Println()
 }
 
-// WriteErrors writes error messages.
+// WriteErrors writes error messages. A plan error can quote the schema files,
+// so its control runes are removed; its line breaks are kept.
 func WriteErrors(errors []string) {
 	fmt.Println("Errors:")
 	for _, e := range errors {
-		fmt.Printf("  • %s\n", e)
+		fmt.Printf("  • %s\n", ui.TerminalSafe(e))
 	}
 	fmt.Println()
 }
@@ -682,13 +752,14 @@ func WriteUnmatchedDropTables(entries []string) {
 // WriteRollbackBlockers writes, per namespace, that an apply of the plan
 // cannot be rolled back and which tables are why, as the PR comment does.
 // No-op when every changed namespace's current schema was saved, which is the
-// ordinary case.
-func WriteRollbackBlockers(changes []*apitypes.SchemaChangeResponse) {
+// ordinary case. applies is false when the plan has a change the engine
+// refuses (presentation.RollbackNotCaptured).
+func WriteRollbackBlockers(changes []*apitypes.SchemaChangeResponse, applies bool) {
 	for _, change := range changes {
 		if change == nil || len(change.RollbackBlockers) == 0 {
 			continue
 		}
-		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(change.Namespace))
+		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(change.Namespace, applies))
 		shown, more := presentation.RollbackBlockersShown(len(change.RollbackBlockers))
 		for _, table := range change.RollbackBlockers[:shown] {
 			fmt.Printf("     - %s: %s\n", table.Table, table.Reason)
@@ -749,13 +820,19 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 // own. Shards names the shards it is refused on, empty for a change planned
 // once for its namespace, and TotalShards is how many shards the plan covers.
 type BlockedChange struct {
-	Table  string
-	Causes []string
+	Table string
+	// Causes is each independent reason the engine refuses the change for,
+	// with the steps of its fix when the engine gave them as steps.
+	Causes []engine.BlockedCause
 	// Steps is how many of the table's statements the reason refuses. Zero
 	// reads as one.
 	Steps       int
 	Shards      []string
 	TotalShards int
+	// Statements and Unrefused name which of the table's statements are
+	// refused (apitypes.BlockedChange.Statements).
+	Statements []string
+	Unrefused  int
 }
 
 // BlockedChangeNotices is the plan's blocked changes, each with its engine's
@@ -763,18 +840,14 @@ type BlockedChange struct {
 func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 	var notices []BlockedChange
 	for _, bc := range result.BlockedChanges() {
-		var causes []string
-		for _, cause := range engine.BlockedCauses(bc.Reason) {
-			if cause = presentation.InlineBlockedCause(cause); cause != "" {
-				causes = append(causes, cause)
-			}
-		}
 		notices = append(notices, BlockedChange{
 			Table:       bc.Table,
-			Causes:      causes,
+			Causes:      presentation.InlineBlockedCauses(bc.Reason),
 			Steps:       bc.Steps,
 			Shards:      bc.Shards,
 			TotalShards: bc.TotalShards,
+			Statements:  bc.Statements,
+			Unrefused:   bc.Unrefused,
 		})
 	}
 	return notices
@@ -812,21 +885,45 @@ func BlockedChangeCount(changes []BlockedChange) string {
 	return fmt.Sprintf("%d changes", n)
 }
 
-// BlockedChangeLines lists changes one line per table, "- <table>: <cause>",
+// BlockedChangeLines lists changes one bullet per table, "- <table>: <cause>",
 // with each further cause on its own indented line, since each needs its
-// own fix.
+// own fix. A cause's steps are numbered beneath the line that names it.
 func BlockedChangeLines(changes []BlockedChange) []string {
 	var lines []string
 	for _, c := range changes {
 		table := blockedChangeLabel(c)
+		if len(c.Statements) == 1 {
+			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(c.Statements[0]))
+		}
 		if len(c.Causes) == 0 {
 			lines = append(lines, "- "+table)
-			continue
+		} else {
+			lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0].Headline))
+			lines = append(lines, blockedStepLines("    ", c.Causes[0].Steps)...)
+			for _, cause := range c.Causes[1:] {
+				lines = append(lines, "  - "+cause.Headline)
+				lines = append(lines, blockedStepLines("      ", cause.Steps)...)
+			}
 		}
-		lines = append(lines, fmt.Sprintf("- %s: %s", table, c.Causes[0]))
-		for _, cause := range c.Causes[1:] {
-			lines = append(lines, "  - "+cause)
+		// Statements a reason refuses together are listed under it, one per
+		// line, so the reader can tell which of the table's are refused.
+		if len(c.Statements) > 1 {
+			for _, statement := range c.Statements {
+				lines = append(lines, "  - "+ui.ClampStatement(statement))
+			}
 		}
+		if c.Unrefused > 0 {
+			lines = append(lines, "  - "+presentation.BlockedChangeOthersUnrefused(c.Table, c.Unrefused))
+		}
+	}
+	return lines
+}
+
+// blockedStepLines numbers a cause's steps under the line that names it.
+func blockedStepLines(indent string, steps []string) []string {
+	lines := make([]string, 0, len(steps))
+	for i, step := range steps {
+		lines = append(lines, fmt.Sprintf("%s%d. %s", indent, i+1, step))
 	}
 	return lines
 }

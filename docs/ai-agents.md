@@ -64,7 +64,7 @@ Your agent does not need you to describe your schema. It can look it up.
 | What changes have been planned for it? | `list-plans` lists stored plans, whether or not they were applied |
 
 [Schema intelligence](schema-intelligence.md) walks through each of these,
-including structured columns and indexes, lint findings on the live schema,
+including structured columns and indexes (MySQL only), lint findings on the live schema,
 and databases with several targets. The same answers are available over HTTP,
 so an agent without a shell can use them too.
 

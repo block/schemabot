@@ -80,6 +80,7 @@ func TestHostileIdentifierNeverEscapesItsCodeSpan(t *testing.T) {
 		"no config for a hostile -d":                   RenderNoConfig(SchemaErrorData{DatabaseName: hostileIdentifier}),
 
 		"no managed schema changes for a hostile -e":      RenderNoManagedSchemaChanges(SchemaErrorData{Environment: hostileIdentifier}),
+		"command waiting for the quota reset":             RenderCommandWaitingForQuotaReset("apply", hostileIdentifier, "15:05 UTC"),
 		"command for a database that is not configured":   RenderPRCommandDatabaseNotConfigured(ActorAuthorizationCommentData{CommandName: "apply", Database: hostileIdentifier, Environment: hostileIdentifier}),
 		"reconciliation of one completed apply":           reconcileOne(false),
 		"reconciliation of one in-progress apply":         reconcileOne(true),
@@ -249,7 +250,7 @@ func TestMarkdownReasonDefusesEveryMention(t *testing.T) {
 		"`a`@octocat`b`@hubot",
 	} {
 		t.Run(reason, func(t *testing.T) {
-			mapOutsideCodeSpans(markdownReason(reason), false, func(prose string) string {
+			mapOutsideCodeSpans(markdownReason(reason), func(prose string) string {
 				assert.NotContains(t, prose, "@", "an @ outside a code span can notify")
 				assert.NotContains(t, strings.ReplaceAll(prose, `\&`, ""), "&", "an ampersand outside a code span can start a character reference that spells an @")
 				return prose

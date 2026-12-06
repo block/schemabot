@@ -15,6 +15,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
@@ -91,12 +92,35 @@ func TestRollbackKeyspaceChanges_CarriesNamespaceWork(t *testing.T) {
 			apitypes.VSchemaGeneratedOnlyMetadataKey: "true",
 			apitypes.NeedsFinalizerMetadataKey:       "true",
 		},
-	}})
+	}}, nil)
 	assert.Equal(t, []templates.KeyspaceChangeData{{
 		Keyspace:   "payments_001",
 		Statements: []string{refundNotesDDL},
 		Finalize:   true,
 	}}, got)
+}
+
+// A sharded rollback restores a column on `orders`, and one shard's engine
+// refuses the statement while the namespace-level row does not mark it. The
+// rollback comment counts it as refused, as the plan comment does, so its
+// summary agrees with the rejection beneath it.
+func TestRollbackSummaryCountsAStatementOneShardRefusesAsRefused(t *testing.T) {
+	const ddl = "ALTER TABLE `orders` ADD COLUMN `note` TEXT"
+	got := rollbackKeyspaceChanges([]*apitypes.SchemaChangeResponse{{
+		Namespace:    "commerce",
+		TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", DDL: ddl, ChangeType: "ALTER"}},
+	}}, []*apitypes.ShardPlanResponse{
+		{Namespace: "commerce", Shard: "-80", Changes: []*apitypes.TableChangeResponse{{TableName: "orders", DDL: ddl, ChangeType: "ALTER"}}},
+		{Namespace: "commerce", Shard: "80-", Changes: []*apitypes.TableChangeResponse{{TableName: "orders", DDL: ddl, ChangeType: "ALTER",
+			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "the shard's table is over the direct execution bound"}}},
+	})
+
+	require.Len(t, got, 1)
+	assert.Equal(t, map[string]bool{ddl: true}, got[0].Refused)
+	summary := templates.RenderPlanComment(templates.PlanCommentData{
+		Database: "commerce", Environment: "staging", IsMySQL: true, DatabaseType: "vitess", Changes: got,
+	})
+	assert.Contains(t, summary, "📋 **Plan**: **1** change refused")
 }
 
 // A divergent sharded plan, including a malformed shard row with no DDL,
@@ -131,6 +155,32 @@ func TestPlanSummarySelectionsAgreeForDivergentShards(t *testing.T) {
 	commentSummary := "📋 **Plan**: " + strings.ReplaceAll(strings.Join(cliParts, ", "), "1 table", "**1** table")
 	assert.Contains(t, comment, commentSummary)
 	assert.Len(t, commentData.Errors, 1)
+}
+
+// A sharded plan adds two columns to `orders`, and one shard refuses the
+// second. The PR comment's summary counts that statement as refused, not as
+// work, so the plan reads as one table to alter and one change refused.
+func TestPlanSummaryCountsAStatementOneShardRefusesAsRefused(t *testing.T) {
+	addNote := &apitypes.TableChangeResponse{TableName: "orders", DDL: "ALTER TABLE orders ADD COLUMN note TEXT", ChangeType: "ALTER"}
+	addRef := &apitypes.TableChangeResponse{TableName: "orders", DDL: "ALTER TABLE orders ADD COLUMN ref TEXT", ChangeType: "ALTER"}
+	refusedRef := *addRef
+	refusedRef.ExecutionMode, refusedRef.ModeReason = engine.ExecutionModeBlocked, "SchemaBot lacks a grant it needs"
+	planResp := &apitypes.PlanResponse{
+		Database: "commerce",
+		Engine:   "planetscale",
+		Changes: []*apitypes.SchemaChangeResponse{{
+			Namespace: "commerce", TableChanges: []*apitypes.TableChangeResponse{addNote, addRef},
+		}},
+		Shards: []*apitypes.ShardPlanResponse{
+			{Namespace: "commerce", Shard: "-80", Changes: []*apitypes.TableChangeResponse{addNote, addRef}},
+			{Namespace: "commerce", Shard: "80-", Changes: []*apitypes.TableChangeResponse{addNote, &refusedRef}},
+		},
+	}
+
+	schema := &ghclient.SchemaRequestResult{Database: "commerce", Type: "mysql"}
+	commentData := buildPlanCommentData(schema, planResp, "staging", "", "testuser", "", "")
+	assert.Equal(t, map[string]bool{addRef.DDL: true}, commentData.Changes[0].Refused)
+	assert.Contains(t, templates.RenderPlanComment(commentData), "📋 **Plan**: **1** table to alter, **1** change refused\n")
 }
 
 // Every exempt-table group on the plan response reaches the comment data with
@@ -631,7 +681,7 @@ func TestRenderPlanComment_TenantScopedHints(t *testing.T) {
 		rendered := templates.RenderPlanComment(data)
 
 		assert.Contains(t, rendered, "**Tenant**: `alpha`")
-		assert.Contains(t, rendered, "Applying automatically")
+		assert.Contains(t, rendered, "Applying now")
 		assert.NotContains(t, rendered, "schemabot apply-confirm -e staging --tenant alpha")
 	})
 
@@ -1040,7 +1090,7 @@ func TestRenderMultiEnvPlanComment_SingleChangeInline(t *testing.T) {
 
 	assert.NotContains(t, rendered, "<details>", "a single change renders inline, not collapsed")
 	assert.Contains(t, rendered, "```sql")
-	assert.Contains(t, rendered, "ALTER TABLE `orders` ADD COLUMN `x` int")
+	assert.Contains(t, rendered, "ALTER TABLE `orders`\n    ADD COLUMN `x` int")
 	// The plan summary still appears (below the inline DDL).
 	assert.Contains(t, rendered, "📋 **Plan**")
 }

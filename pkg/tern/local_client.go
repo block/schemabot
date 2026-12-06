@@ -960,7 +960,7 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 		}
 		physical, resolveErr := c.physicalNamespace(canonical)
 		if resolveErr != nil {
-			return nil, fmt.Errorf("resolve PostgreSQL pull namespace: %w", resolveErr)
+			return nil, c.unmappedNamespaceRefusal(canonical, resolveErr)
 		}
 		engineReq = proto.Clone(req).(*ternv1.PullSchemaRequest)
 		engineReq.Namespace = physical
@@ -970,13 +970,19 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 			}
 			physical, resolveErr := c.physicalNamespace(namespace)
 			if resolveErr != nil {
-				return nil, fmt.Errorf("resolve PostgreSQL import namespace: %w", resolveErr)
+				return nil, c.unmappedNamespaceRefusal(namespace, resolveErr)
 			}
 			engineReq.ImportNamespaces[i] = physical
 		}
 	}
 	resp, err := puller.PullSchema(ctx, engineReq)
 	if err != nil {
+		if missing, ok := errors.AsType[*engine.MissingNamespaceError](err); ok && engineReq != req {
+			return nil, c.missingMappedNamespaceRefusal(canonical, missing, err)
+		}
+		if unrepresentable, ok := errors.AsType[*engine.UnrepresentableTablesError](err); ok && engineReq != req {
+			return nil, unrepresentable.Refusal(c.canonicalNameOf)
+		}
 		return nil, fmt.Errorf("engine pull schema for database %s type %s: %w", c.config.Database, c.config.Type, err)
 	}
 	if resp == nil {
@@ -991,6 +997,50 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 		resp.Namespaces = map[string]*ternv1.PulledNamespace{canonical: pulled}
 	}
 	return resp, nil
+}
+
+// missingMappedNamespaceRefusal rewords the engine's refusal of a schema that
+// does not exist for a target that maps namespaces through schema overrides.
+// The engine names the physical schemas it can read, but this target accepts
+// only the namespaces its overrides map, and pulling without a namespace picks
+// the same mapping again, so neither of the engine's suggestions resolves the
+// request. The fix is to create the mapped schema or correct the override. The
+// answer names the namespace the caller asked for; the physical schema is
+// server configuration, so it stays in the operator log.
+func (c *LocalClient) missingMappedNamespaceRefusal(namespace string, missing *engine.MissingNamespaceError, cause error) error {
+	c.logger.Warn("PostgreSQL pull refused: the schema a schema override maps to does not exist on the target",
+		"database", c.config.Database, "namespace", namespace, "physical_schema", missing.Namespace, "error", cause)
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+		"namespace %q maps through the target's schema overrides to a schema that does not exist on the target. "+
+			"Create the mapped schema on the target, or correct the schema override for %q in the server config; the server log names the schema",
+		namespace, namespace)}
+}
+
+// unmappedNamespaceRefusal answers a pull of a namespace this target's schema
+// overrides do not map. The overrides are the namespaces the target serves, so
+// every retry is refused the same way: the answer names the ones it does.
+func (c *LocalClient) unmappedNamespaceRefusal(namespace string, cause error) error {
+	c.logger.Warn("PostgreSQL pull refused: the target's schema overrides do not map the requested namespace",
+		"database", c.config.Database, "namespace", namespace, "error", cause)
+	served := slices.Sorted(maps.Keys(c.config.SchemaOverrides))
+	if len(served) == 1 {
+		return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+			"namespace %q is not one this target serves. Pull %q instead", namespace, served[0])}
+	}
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+		"namespace %q is not one this target serves. Pull one of %s", namespace, strings.Join(served, ", "))}
+}
+
+// canonicalNameOf returns the namespace a caller knows a physical schema by,
+// or the physical name when no override maps it.
+func (c *LocalClient) canonicalNameOf(physical string) string {
+	canonical, err := c.canonicalNamespace(physical)
+	if err != nil {
+		c.logger.Warn("no schema override maps a physical schema the pull named; the refusal names it as the engine read it",
+			"database", c.config.Database, "physical_schema", physical, "error", err)
+		return physical
+	}
+	return canonical
 }
 
 func (c *LocalClient) pullAllNamespaces(ctx context.Context, req *ternv1.PullSchemaRequest) (*ternv1.PullSchemaResponse, error) {
@@ -1077,6 +1127,27 @@ func (c *LocalClient) discoverPullNamespaces(ctx context.Context) ([]string, err
 	return namespaces, nil
 }
 
+// pullConnectionLimit is how many connections one namespace read may hold open
+// to the target. A caller pulling several namespaces of a target at once sends
+// its share of the target's budget; with no limit set, the read gets as many
+// connections as the table reads it overlaps.
+func pullConnectionLimit(req *ternv1.PullSchemaRequest) int {
+	if limit := req.GetMaxConnections(); limit > 0 {
+		return int(limit)
+	}
+	return spirittable.SchemaLoadConcurrency
+}
+
+// limitPullConnections caps a pull's pool at limit and keeps that many
+// connections idle between reads. The table reads overlap up to the cap, and
+// a connection a finished read returns is reused by the next one instead of
+// being closed and dialled again, which against a distant target costs more
+// than the read itself.
+func limitPullConnections(db *sql.DB, limit int) {
+	db.SetMaxOpenConns(limit)
+	db.SetMaxIdleConns(limit)
+}
+
 func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullSchemaRequest, namespace string) (*ternv1.PullSchemaResponse, error) {
 	if c.config.Type == storage.DatabaseTypeVitess {
 		return c.pullVitessSchemaNamespace(ctx, req, namespace)
@@ -1105,6 +1176,7 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 		return nil, fmt.Errorf("open database %s namespace %s for schema pull: %w", c.config.Database, namespace, err)
 	}
 	defer utils.CloseAndLog(db)
+	limitPullConnections(db, pullConnectionLimit(req))
 
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
@@ -4188,8 +4260,12 @@ func (c *LocalClient) TableOwner() string {
 // recordedStateOverride returns the recorded state a progress answer reports
 // in place of the state its tasks derive: a setup phase, which task states
 // cannot express, and a retryable pause or terminal verdict, which the drive
-// records before every task row reflects it. Any other recorded state leaves
-// the task-derived state standing.
+// records before every task row reflects it. A drive also settles every task
+// before it records the apply's outcome, and does work in between, such as
+// removing the constraints a failed apply added, so tasks that read as
+// finished under a record still running answer running: a reader that took
+// them as the outcome would stop following the apply before that work lands.
+// Any other recorded state leaves the task-derived state standing.
 func recordedStateOverride(taskDerived, recorded string) string {
 	switch {
 	case state.IsSetupPhase(recorded):
@@ -4198,8 +4274,16 @@ func recordedStateOverride(taskDerived, recorded string) string {
 		return recorded
 	case state.IsTerminalApplyState(recorded):
 		return recorded
+	case outcomeNotYetRecorded(taskDerived, recorded):
+		return recorded
 	}
 	return taskDerived
+}
+
+// outcomeNotYetRecorded reports whether the tasks read as finished while the
+// drive has not recorded the apply's outcome yet.
+func outcomeNotYetRecorded(taskDerived, recorded string) bool {
+	return state.IsTerminalApplyState(taskDerived) && state.IsState(recorded, state.Apply.Running)
 }
 
 // notAnOperationOfApplyError is applyOperationOfApply's answer that the id a
@@ -4443,6 +4527,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		tp.ChecksumRowsTotal = t.ChecksumRowsTotal
 		tp.Throttled = t.Throttled
 		tp.ThrottleReason = t.ThrottleReason
+		tp.ConstraintsRemoved = t.ConstraintsRemoved
 		// For Spirit the stored figure is the runner-wide remaining-copy
 		// estimate stamped on every still-copying table (see
 		// buildSpiritTableProgress), so in a multi-table apply each table

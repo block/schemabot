@@ -1,13 +1,15 @@
-package main
+package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
@@ -121,13 +124,13 @@ func TestErrorLineDropsTerminalEscapes(t *testing.T) {
 
 // errorLine only protects the terminal if main uses it every time it reports
 // an error, and main cannot be run by a test because it exits the process. So
-// this reads main.go and requires every write to stderr to be
+// this reads cli.go and requires every write to stderr to be
 // fmt.Fprint(os.Stderr, errorLine(...)): a line added later that prints an
 // error as it arrived fails here.
 func TestMainWritesToStderrOnlyThroughErrorLine(t *testing.T) {
 	fileSet := token.NewFileSet()
-	file, err := parser.ParseFile(fileSet, "main.go", nil, 0)
-	require.NoError(t, err, "parse main.go")
+	file, err := parser.ParseFile(fileSet, "cli.go", nil, 0)
+	require.NoError(t, err, "parse cli.go")
 
 	isStderr := func(expr ast.Expr) bool {
 		selector, ok := expr.(*ast.SelectorExpr)
@@ -171,7 +174,7 @@ func TestMainWritesToStderrOnlyThroughErrorLine(t *testing.T) {
 		return true
 	})
 
-	assert.Positive(t, errorLineWrites, "main.go reports errors on stderr")
+	assert.Positive(t, errorLineWrites, "cli.go reports errors on stderr")
 	assert.Equal(t, errorLineWrites, stderrUses, "os.Stderr is used somewhere other than as the destination of an errorLine write")
 }
 
@@ -199,8 +202,8 @@ func TestUsesLocalRuntime_FreezeCommands(t *testing.T) {
 
 // A command asked for JSON output that fails writes its error to stdout as a
 // JSON object, so a script parses the failure instead of meeting text where it
-// expects JSON. The code is the API's when the server gave one, the command's
-// own for an absence it decided, and absent otherwise; the message is cleaned
+// expects JSON. The code is the API's when the server gave one, the API's
+// code for the same refusal when the command decided it, and absent otherwise; the message is cleaned
 // of terminal escapes as errorLine cleans it.
 func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -210,6 +213,10 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 		"absence the command decided": {
 			err:  &commands.NotFoundError{Message: `no schema change found for apply "apply-1" on this server`},
 			want: `{"error":{"code":"not_found","message":"no schema change found for apply \"apply-1\" on this server"}}`,
+		},
+		"unsafe change the command refused": {
+			err:  &commands.UnsafeChangesBlockedError{Summary: "apply blocked: 1 unsafe change(s) detected (legacy: drops a table)"},
+			want: `{"error":{"code":"unsafe_opt_in_required","message":"apply blocked: 1 unsafe change(s) detected (legacy: drops a table)"}}`,
 		},
 		"server error code": {
 			err:  fmt.Errorf("get logs: %w", &client.APIError{Status: 404, ErrorCode: "not_found", Message: "apply not found"}),
@@ -222,22 +229,32 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
-			writeJSONError(&out, tc.err)
+			writeJSONError(&out, jsonErrorDocument, tc.err)
 			assert.JSONEq(t, tc.want, out.String())
 		})
 	}
 }
 
-// Only a command run with --json reports its failure as JSON.
-func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
+// Only a command run with --json or -o json reports its failure as JSON: as a
+// document with --json, and as one line with -o json, whose output is one
+// JSON object per line.
+func TestJSONErrorFormatReadsTheCommandsJSONFlag(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args []string
-		want bool
+		want jsonErrorFormat
 	}{
-		"status with --json":    {args: []string{"status", "apply-1", "--json"}, want: true},
-		"status without --json": {args: []string{"status", "apply-1"}, want: false},
-		"logs with --json":      {args: []string{"logs", "apply-1", "--json"}, want: true},
-		"cutover with --json":   {args: []string{"cutover", "apply-1", "-e", "staging", "--json"}, want: true},
+		"status with --json":    {args: []string{"status", "apply-1", "--json"}, want: jsonErrorDocument},
+		"status without --json": {args: []string{"status", "apply-1"}, want: jsonErrorNone},
+		"logs with --json":      {args: []string{"logs", "apply-1", "--json"}, want: jsonErrorDocument},
+		"cutover with --json":   {args: []string{"cutover", "apply-1", "-e", "staging", "--json"}, want: jsonErrorDocument},
+		"stop with --json":      {args: []string{"stop", "apply-1", "-e", "staging", "--json"}, want: jsonErrorDocument},
+		"cancel with --json":    {args: []string{"cancel", "apply-1", "-e", "staging", "--json"}, want: jsonErrorDocument},
+		"apply with -o json":    {args: []string{"apply", "-s", ".", "-e", "staging", "-o", "json"}, want: jsonErrorLine},
+		"apply with -o log":     {args: []string{"apply", "-s", ".", "-e", "staging", "-o", "log"}, want: jsonErrorNone},
+		"rollback with -o json": {args: []string{"rollback", "apply-1", "-e", "staging", "-o", "json"}, want: jsonErrorLine},
+		"pull with -o json":     {args: []string{"pull", "-d", "shop", "-e", "staging", "-o", "json"}, want: jsonErrorLine},
+		"pull with --json":      {args: []string{"pull", "-d", "shop", "-e", "staging", "--json"}, want: jsonErrorDocument},
+		"pull pretty":           {args: []string{"pull", "-d", "shop", "-e", "staging"}, want: jsonErrorNone},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var cli CLI
@@ -245,7 +262,7 @@ func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
 			require.NoError(t, err)
 			ctx, err := parser.Parse(tc.args)
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, jsonOutputRequested(ctx))
+			assert.Equal(t, tc.want, jsonErrorFormatFor(ctx))
 		})
 	}
 }
@@ -259,13 +276,13 @@ func TestJSONOutputRequestedReadsTheCommandsJSONFlag(t *testing.T) {
 func TestReportFailureWritesOneJSONDocumentForAJSONCommand(t *testing.T) {
 	t.Run("startup failure", func(t *testing.T) {
 		var out bytes.Buffer
-		reportFailure(&out, true, templates.ANSIRed, errors.New("no token configured for profile \"missing\"; run schemabot login"))
+		reportFailure(&out, jsonErrorDocument, templates.ANSIRed, errors.New("no token configured for profile \"missing\"; run schemabot login"))
 		assert.JSONEq(t, `{"error":{"message":"no token configured for profile \"missing\"; run schemabot login"}}`, out.String())
 	})
 	t.Run("already reported", func(t *testing.T) {
 		var out bytes.Buffer
 		stderr := captureMainStderr(t, func() {
-			reportFailure(&out, true, "", fmt.Errorf("%w: %w", commands.ErrSilent, errors.New("refusing to converge storage schema")))
+			reportFailure(&out, jsonErrorDocument, "", fmt.Errorf("%w: %w", commands.ErrSilent, errors.New("refusing to converge storage schema")))
 		})
 		assert.Empty(t, out.String(), "the command's own response is the whole of stdout")
 		assert.Empty(t, stderr, "a silent error was already shown in full")
@@ -273,11 +290,21 @@ func TestReportFailureWritesOneJSONDocumentForAJSONCommand(t *testing.T) {
 	t.Run("carried in the response", func(t *testing.T) {
 		var out bytes.Buffer
 		stderr := captureMainStderr(t, func() {
-			reportFailure(&out, true, "", inJSONResponseError{errors.New("refusing to converge storage schema")})
+			reportFailure(&out, jsonErrorDocument, "", inJSONResponseError{errors.New("refusing to converge storage schema")})
 		})
 		assert.Empty(t, out.String(), "the command's own response is the whole of stdout")
 		assert.Equal(t, "Error: refusing to converge storage schema\n", stderr, "the person at the terminal still reads why")
 	})
+}
+
+// A watched apply or rollback run with -o json writes one JSON object per
+// line, so when it fails, such as on an operator's stop, its error ends the
+// stream as one more line, not as an indented document a line reader cannot
+// parse.
+func TestReportFailureEndsAJSONLinesStreamWithOneLine(t *testing.T) {
+	var out bytes.Buffer
+	reportFailure(&out, jsonErrorLine, templates.ANSIRed, errors.New("the apply was stopped; run 'schemabot start apply-1' to resume"))
+	assert.Equal(t, `{"error":{"message":"the apply was stopped; run 'schemabot start apply-1' to resume"}}`+"\n", out.String())
 }
 
 // inJSONResponseError stands in for an error a command returns after writing
@@ -341,4 +368,57 @@ func TestPlanAndApplySelectTheDirectoryProfileBeforeAuth(t *testing.T) {
 			assert.Equal(t, tc.wantProject, cli.ProfileFromProject)
 		})
 	}
+}
+
+// hostCLI is a binary that runs schemabot's commands under its own parser,
+// the way a wrapper with its own name and commands does.
+type hostCLI struct {
+	commands.Globals
+	Stop commands.StopCmd `cmd:"" help:"Stop a schema change."`
+}
+
+// A wrapper that runs the commands under its own parser reports a failure
+// through ReportFailure. A refused stop run with --json then fails as one JSON
+// error on stdout carrying the server's code, the same as under Main, and the
+// same failure without --json goes to stderr as an error line.
+func TestReportFailureAnswersInJSONForAHostBinary(t *testing.T) {
+	refusal := fmt.Errorf("This schema change can't be paused, and it finishes on its own: %w",
+		&client.APIError{Status: http.StatusBadRequest, ErrorCode: apitypes.ErrCodeStopUnsupportedFinishes})
+	parse := func(args ...string) *kong.Context {
+		var host hostCLI
+		parser, err := kong.New(&host, kong.Name("host"), kong.Writers(io.Discard, io.Discard), kong.Vars{"cli_name": "host"})
+		require.NoError(t, err)
+		ctx, err := parser.Parse(args)
+		require.NoError(t, err)
+		return ctx
+	}
+
+	t.Run("with --json", func(t *testing.T) {
+		var out bytes.Buffer
+		var status int
+		stderr := captureMainStderr(t, func() {
+			status = reportCommandFailure(&out, parse("stop", "apply-1", "-e", "staging", "--json"), refusal)
+		})
+		assert.Equal(t, 1, status)
+		var failure jsonError
+		require.NoError(t, json.Unmarshal(out.Bytes(), &failure), "stdout is one JSON document: %q", out.String())
+		assert.Equal(t, apitypes.ErrCodeStopUnsupportedFinishes, failure.Error.Code)
+		assert.Equal(t, refusal.Error(), failure.Error.Message)
+		assert.Empty(t, stderr, "stdout carries the whole failure")
+	})
+	t.Run("without --json", func(t *testing.T) {
+		var out bytes.Buffer
+		var status int
+		stderr := captureMainStderr(t, func() {
+			status = reportCommandFailure(&out, parse("stop", "apply-1", "-e", "staging"), refusal)
+		})
+		assert.Equal(t, 1, status)
+		assert.Empty(t, out.String())
+		assert.Contains(t, stderr, "Error: This schema change can't be paused")
+	})
+	t.Run("no failure", func(t *testing.T) {
+		var out bytes.Buffer
+		assert.Zero(t, reportCommandFailure(&out, parse("stop", "apply-1", "-e", "staging", "--json"), nil))
+		assert.Empty(t, out.String())
+	})
 }

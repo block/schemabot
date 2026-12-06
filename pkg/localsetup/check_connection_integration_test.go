@@ -20,7 +20,7 @@ import (
 // credentials, and network" line, a bare SQLSTATE, or the password.
 func TestCheckConnectionNamesEachPostgresFailure(t *testing.T) {
 	const password = "private-wrong-password"
-	dsn, _ := testutil.StartPostgres(t, "connection_failures_test")
+	dsn, _ := testutil.StartSharedPostgres(t, "connection_failures_test")
 	base, err := url.Parse(dsn)
 	require.NoError(t, err)
 	with := func(change func(u *url.URL)) string {

@@ -392,7 +392,10 @@ func planetScaleDisplay(ctx context.Context, stor storage.Storage, apply *storag
 // databaseFallback is used as a task's namespace when the task has none, so the
 // single-deployment and per-deployment builders render table identities the same
 // way. shardsByTable (keyed by shardCommentTableKey on the raw namespace) supplies
-// each table's per-shard breakdown when present.
+// each table's per-shard breakdown when present. A task that runs several
+// statements as one step, such as tables created together in one transaction,
+// renders one row per statement, each named for the object its statement
+// changes, so the comment names and counts every table the step created.
 func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shardsByTable map[string][]*storage.Task) []templates.TableProgressData {
 	if len(tasks) == 0 {
 		return nil
@@ -403,7 +406,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 		if ns == "" {
 			ns = databaseFallback
 		}
-		out = append(out, templates.TableProgressData{
+		row := templates.TableProgressData{
 			Namespace:           ns,
 			TableName:           t.TableName,
 			DDL:                 t.DDL,
@@ -419,13 +422,31 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Throttled:           t.Throttled,
 			ThrottleReason:      t.ThrottleReason,
 			IsInstant:           t.IsInstant,
+			ConstraintsRemoved:  t.ConstraintsRemoved,
 			ChangeType:          t.DDLAction,
 			Started:             t.StartedAt != nil,
 			ErrorMessage:        t.ErrorMessage,
 			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
-		})
+		}
+		out = append(out, rowsPerStatement(t, row)...)
 	}
 	return out
+}
+
+// rowsPerStatement is a task's rows in the comment: one per statement for a
+// set of new objects, as templates.RowsPerStatement splits it, and the task's
+// single row otherwise.
+func rowsPerStatement(t *storage.Task, row templates.TableProgressData) []templates.TableProgressData {
+	if t.Shard != "" {
+		return []templates.TableProgressData{row}
+	}
+	rows, err := templates.RowsPerStatement(t.DatabaseType, t.TableName, row)
+	if err != nil {
+		slog.Warn("comment renders a task as one row: its DDL could not be read as one row per statement",
+			append(t.LogAttrs(), "error", err)...)
+		return []templates.TableProgressData{row}
+	}
+	return rows
 }
 
 // shardProgressForTable returns the per-shard summary rows for a table, sorted by

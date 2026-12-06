@@ -1,9 +1,12 @@
 package webhook
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -96,7 +99,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			return false, nil
 		}
 		if !result.SuppressRetryComments {
-			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, "Could not verify the PR database limit. Retry the command.")
+			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyAdmissionFailedMessage(err))
 		}
 		return true, fmt.Errorf("verify PR database limit for %s#%d: %w", repo, pr, err)
 	}
@@ -105,7 +108,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	if handled, err := h.handleNoManagedSchemaChangesForCommand(ctx, client, repo, pr, installationID, action.Apply, environment, databaseName, requestedBy); err != nil {
 		h.logger.Error("failed to check whether apply command needs schema change reconciliation", "repo", repo, "pr", pr, "environment", environment, "database", databaseName, "error", err)
 		if !result.SuppressRetryComments {
-			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyPRChangesCheckFailedMessage(environment))
+			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyPRChangesCheckFailedMessage(err, environment))
 		}
 		return true, fmt.Errorf("apply command managed-schema check %s#%d: %w", repo, pr, err)
 	} else if handled {
@@ -387,7 +390,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			}
 			return true, fmt.Errorf("apply command plan %s#%d: %w", repo, pr, err)
 		}
-		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, userFacingError(err))
+		// The apply plans first, so a plan it cannot produce answers as the
+		// plan command would: headed as a plan failure, with every schema
+		// file problem listed. Nothing was applied.
+		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, schemaResult.Type, err)
 		// Failures other than remote-deployment unavailability are treated
 		// as deterministic: the posted error is the command's answer. Some
 		// of them are not truly deterministic (planning runs against a live
@@ -971,7 +977,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 			return false, nil
 		}
 		if !result.SuppressRetryComments {
-			h.postCommandError(repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, "Could not verify the PR database limit. Retry the command.")
+			h.postCommandError(repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, applyAdmissionFailedMessage(err))
 		}
 		return true, fmt.Errorf("verify PR database limit for %s#%d: %w", repo, pr, err)
 	}
@@ -980,7 +986,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	if handled, err := h.handleNoManagedSchemaChangesForCommand(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, databaseName, requestedBy); err != nil {
 		h.logger.Error("failed to check whether apply-confirm command needs schema change reconciliation", "repo", repo, "pr", pr, "environment", environment, "database", databaseName, "error", err)
 		if !result.SuppressRetryComments {
-			h.postCommandError(repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, applyPRChangesCheckFailedMessage(environment))
+			h.postCommandError(repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, applyPRChangesCheckFailedMessage(err, environment))
 		}
 		return true, fmt.Errorf("apply-confirm command managed-schema check %s#%d: %w", repo, pr, err)
 	} else if handled {
@@ -1655,7 +1661,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 
 		released++
 		h.postComment(repo, pr, installationID, templates.RenderUnlockSuccess(
-			lock.DatabaseName, "", requestedBy))
+			lock.DatabaseName, "", requestedBy, h.unlockedAppliedChange(ctx, repo, pr, installationID, lock)))
 	}
 	if len(releaseErrs) > 0 {
 		if len(inUseAnswers) > 0 {
@@ -1728,6 +1734,173 @@ func (h *Handler) runningApplyOnLockedDatabase(ctx context.Context, lock *storag
 		}
 	}
 	return nil, nil
+}
+
+// unlockedAppliedChange names the schema changes the released lock's holding
+// PR applied to the locked database and still has there, one per environment,
+// unless the PR has merged and its changes are on the default branch. It
+// returns nil for a CLI lock, for a PR with no such change, and for a merged
+// PR. The lookups only word the unlock confirmation, so a failure is logged
+// and the confirmation keeps wording that holds without it.
+func (h *Handler) unlockedAppliedChange(ctx context.Context, repo string, pr int, installationID int64, lock *storage.Lock) *templates.UnlockedAppliedChange {
+	if lock.PullRequest == 0 {
+		h.logger.Debug("released lock was held by the CLI; no PR change to name", "repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType)
+		return nil
+	}
+	applies, err := h.service.Storage().Applies().GetByDatabase(ctx, lock.DatabaseName, lock.DatabaseType, "")
+	if err != nil {
+		h.logger.Warn("unlock confirmation will not name the holder's applied change: apply lookup failed",
+			"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType,
+			"lock_repository", lock.Repository, "lock_pr", lock.PullRequest, "error", err)
+		return nil
+	}
+	standing := standingAppliesBy(applies, lock, func(source *storage.Apply) rollbackRemainder {
+		return h.rollbackRemainder(ctx, source)
+	})
+	if len(standing) == 0 {
+		h.logger.Debug("released lock's holder has no applied change on the database", "repo", repo, "pr", pr,
+			"database", lock.DatabaseName, "database_type", lock.DatabaseType, "lock_repository", lock.Repository, "lock_pr", lock.PullRequest)
+		return nil
+	}
+	change := &templates.UnlockedAppliedChange{
+		Applies:  standing,
+		HolderPR: lock.PullRequest,
+		ThisPR:   strings.EqualFold(lock.Repository, repo) && lock.PullRequest == pr,
+	}
+	client, err := h.clientForRepo(repo, installationID)
+	if err != nil {
+		h.logger.Warn("unlock confirmation will not say whether the holder merged: GitHub client could not be created",
+			"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType,
+			"lock_repository", lock.Repository, "lock_pr", lock.PullRequest, "error", err)
+		change.MergeUnknown = true
+		return change
+	}
+	holder, err := client.FetchPullRequest(ctx, lock.Repository, lock.PullRequest)
+	if err != nil {
+		h.logger.Warn("unlock confirmation will not say whether the holder merged: PR lookup failed",
+			"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType,
+			"lock_repository", lock.Repository, "lock_pr", lock.PullRequest, "error", err)
+		change.MergeUnknown = true
+		return change
+	}
+	if holder.Merged {
+		h.logger.Debug("released lock's holder has merged; its applied changes are on the default branch", "repo", repo, "pr", pr,
+			"database", lock.DatabaseName, "database_type", lock.DatabaseType, "lock_repository", lock.Repository, "lock_pr", lock.PullRequest)
+		return nil
+	}
+	return change
+}
+
+// standingAppliesBy returns, for each environment, the latest completed apply
+// the lock's holding PR made on the locked database that is still standing
+// there, in environment order. Locks are not environment-scoped, so each
+// environment is judged on its own. A rollback restores the schema from
+// before the latest change still standing, so the holder's completed applies
+// in one environment are replayed in order: an apply stands, and a rollback
+// undoes the most recent one still standing. A PR that applied twice and
+// rolled back only the second still has the first standing.
+//
+// A rollback reverses table changes only, so an apply whose rollback kept a
+// change, or whose rollback's remainder could not be read (remainderOf), is
+// still named when nothing else stands in its environment.
+func standingAppliesBy(applies []*storage.Apply, lock *storage.Lock, remainderOf func(*storage.Apply) rollbackRemainder) []templates.StandingApply {
+	byEnvironment := map[string][]*storage.Apply{}
+	for _, a := range applies {
+		if a.Database != lock.DatabaseName || !strings.EqualFold(a.Repository, lock.Repository) || a.PullRequest != lock.PullRequest {
+			continue
+		}
+		if !state.IsState(a.State, state.Apply.Completed) {
+			continue
+		}
+		byEnvironment[a.Environment] = append(byEnvironment[a.Environment], a)
+	}
+	var standing []templates.StandingApply
+	for _, environment := range slices.Sorted(maps.Keys(byEnvironment)) {
+		completed := byEnvironment[environment]
+		slices.SortFunc(completed, func(a, b *storage.Apply) int { return cmp.Compare(a.ID, b.ID) })
+		var stack []*storage.Apply
+		// partlyUndone is the latest rolled-back apply whose rollback left
+		// part of its change, or may have, on the database.
+		var partlyUndone *templates.StandingApply
+		for _, a := range completed {
+			if !a.IsRollback() {
+				stack = append(stack, a)
+				continue
+			}
+			if len(stack) == 0 {
+				continue
+			}
+			source := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			switch remainderOf(source) {
+			case rollbackKeptChanges:
+				partlyUndone = &templates.StandingApply{ApplyID: source.ApplyIdentifier, Environment: environment, RollbackKept: true}
+			case rollbackRemainderUnknown:
+				partlyUndone = &templates.StandingApply{ApplyID: source.ApplyIdentifier, Environment: environment, RollbackUnchecked: true}
+			case rollbackUndidAll:
+				// The rollback restored everything, so nothing of source stands.
+			}
+		}
+		switch {
+		case len(stack) > 0:
+			standing = append(standing, templates.StandingApply{ApplyID: stack[len(stack)-1].ApplyIdentifier, Environment: environment})
+		case partlyUndone != nil:
+			standing = append(standing, *partlyUndone)
+		}
+	}
+	return standing
+}
+
+// rollbackRemainder is what a completed rollback left of the apply it rolled
+// back.
+type rollbackRemainder int
+
+const (
+	// rollbackUndidAll is a rollback that restored everything the apply changed.
+	rollbackUndidAll rollbackRemainder = iota
+	// rollbackKeptChanges is a rollback that kept PostgreSQL types the apply
+	// created or changed.
+	rollbackKeptChanges
+	// rollbackRemainderUnknown is a rollback whose remainder could not be read.
+	rollbackRemainderUnknown
+)
+
+// rollbackRemainder reads what a rollback of source kept. A rollback reverses
+// table changes only, so on PostgreSQL it keeps the types source created or
+// changed, which source's stored plan lists. Other engines have no such
+// changes. A plan that cannot be read is logged and reported as unknown, so
+// the confirmation never calls a database free that may still carry the
+// change.
+func (h *Handler) rollbackRemainder(ctx context.Context, source *storage.Apply) rollbackRemainder {
+	if source.DatabaseType != storage.DatabaseTypePostgres {
+		return rollbackUndidAll
+	}
+	if source.PlanID == 0 {
+		h.logger.Warn("unlock confirmation cannot read what a rollback kept: the rolled-back apply has no stored plan",
+			append(source.LogAttrs(), "operation", "unlock")...)
+		return rollbackRemainderUnknown
+	}
+	plan, err := h.service.Storage().Plans().GetByID(ctx, source.PlanID)
+	if err != nil {
+		h.logger.Warn("unlock confirmation cannot read what a rollback kept: plan lookup failed",
+			append(source.LogAttrs(), "operation", "unlock", "error", err)...)
+		return rollbackRemainderUnknown
+	}
+	if plan == nil {
+		h.logger.Warn("unlock confirmation cannot read what a rollback kept: the rolled-back apply's plan is missing",
+			append(source.LogAttrs(), "operation", "unlock")...)
+		return rollbackRemainderUnknown
+	}
+	kept, err := plan.RollbackKeptChanges()
+	if err != nil {
+		h.logger.Warn("unlock confirmation cannot read what a rollback kept: the plan's changes could not be read",
+			append(source.LogAttrs(), "operation", "unlock", "plan_id", plan.PlanIdentifier, "error", err)...)
+		return rollbackRemainderUnknown
+	}
+	if len(kept) == 0 {
+		return rollbackUndidAll
+	}
+	return rollbackKeptChanges
 }
 
 // lockedDatabaseApplyForComment looks up the running apply for a lock-conflict

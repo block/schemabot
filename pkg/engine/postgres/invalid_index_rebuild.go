@@ -103,3 +103,22 @@ func codeName(parts ...string) string {
 	}
 	return ui.CodeSpan(strings.Join(rendered, "."))
 }
+
+// partitionedIndexBuildNotes explains, beneath a partitioned table's
+// CREATE INDEX ... ON ONLY, the builds the statement stands for: the step
+// shows only the parent's index, and the apply builds one on each partition.
+// A failure names the partition it stopped on, so the plan says where those
+// builds happen.
+func partitionedIndexBuildNotes(schema, sql string, parser ddl.StatementParser) ([]string, error) {
+	index, _, _, err := parser.CreateIndex(sql)
+	if err != nil {
+		return nil, fmt.Errorf("read the index a partitioned build creates: %w", err)
+	}
+	if index == "" {
+		return nil, nil
+	}
+	return []string{
+		"Builds " + qualifiedIndexName(schema, index) + " on each partition:",
+		"The apply builds each partition's index concurrently and attaches it. The index is valid once every partition has one.",
+	}, nil
+}

@@ -430,3 +430,21 @@ func TestEmptyNamespaceDeclarationPreservesIntent(t *testing.T) {
 		require.Equal(t, content, got["public"].Files["schema.sql"])
 	}
 }
+
+// A schema file an editor saved with a UTF-8 byte order mark is grouped
+// without it, so the parser reads the CREATE TABLE as written, and an empty
+// namespace marker saved the same way still declares an empty namespace.
+func TestGroupFilesByNamespace_DropsALeadingByteOrderMark(t *testing.T) {
+	files := map[string]string{
+		"app/orders.sql":     "\ufeffCREATE TABLE orders (id bigint PRIMARY KEY);",
+		"archive/schema.sql": "\ufeff" + EmptyNamespaceDeclaration,
+	}
+
+	result, _, err := GroupFilesByNamespace(files, "schema", "", nil)
+	require.NoError(t, err)
+
+	require.Contains(t, result, "app")
+	assert.Equal(t, "CREATE TABLE orders (id bigint PRIMARY KEY);", result["app"].Files["orders.sql"])
+	require.Contains(t, result, "archive")
+	assert.Empty(t, result["archive"].Files, "the marker declares the namespace with no files")
+}

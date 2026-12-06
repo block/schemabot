@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"fmt"
@@ -22,7 +22,7 @@ import (
 
 // agentSkillDir is the agent skill shipped with the repository, relative to
 // this package.
-const agentSkillDir = "../../skills/schemabot"
+const agentSkillDir = "../../../skills/schemabot"
 
 // skillPlaceholders are the placeholders the skill may use in a command
 // example, each mapped to a value the command's surface accepts. A placeholder

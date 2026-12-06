@@ -124,7 +124,7 @@ func TestRenderPlanComment_DirectEscapesReasonMarkdown(t *testing.T) {
 		},
 	})
 
-	assert.Contains(t, out, "table user_events_v2 \\| column \\`event_id\\` runs directly")
+	assert.Contains(t, out, "table user_events_v2 \\| column `event_id` runs directly")
 }
 
 func TestRenderPlanComment_DirectSanitizesReason(t *testing.T) {
@@ -261,7 +261,24 @@ func TestRenderBlockedChangesApplyRejectedEscapesEveryCause(t *testing.T) {
 	})
 
 	assert.Contains(t, out, "- `users`: planner requires a table rewrite; choose a supported statement\n")
-	assert.Contains(t, out, "  - table \\`users\\` exceeds the \\*native-safe\\* size ceiling; use an online path\n")
+	assert.Contains(t, out, "  - table `users` exceeds the \\*native-safe\\* size ceiling; use an online path\n")
+}
+
+// An engine refusal reason names tables, types, and relations as code spans,
+// and they render as code under Cannot apply while every character outside
+// them stays escaped: a mention outside a span cannot notify, and a lone
+// backtick that closes no span is written as text.
+func TestRenderPlanCommentKeepsEngineReasonCodeSpans(t *testing.T) {
+	out := RenderBlockedChangesApplyRejected(PlanCommentData{
+		Database: "testapp", Environment: "staging",
+		BlockedChanges: []BlockedChangeData{{Table: "bb_dupa", Reason: engine.JoinBlockedCauses([]string{
+			"`bb_dupa` and `bb_dupb` each give a relation the name `bb_dup_idx`; ask @octocat about *it*",
+			"run `SELECT * FROM bb_dupa` and drop the stray ` backtick",
+		})}},
+	})
+
+	assert.Contains(t, out, "- `bb_dupa`: `bb_dupa` and `bb_dupb` each give a relation the name `bb_dup_idx`; ask `@octocat` about \\*it\\*\n")
+	assert.Contains(t, out, "  - run `SELECT * FROM bb_dupa` and drop the stray \\` backtick\n")
 }
 
 // An engine refusal reason is untrusted error text: endpoints are redacted,
@@ -345,4 +362,28 @@ func TestRenderRollbackPlanComment_DisclosesDirectExecution(t *testing.T) {
 
 	data.DirectChanges = nil
 	assert.NotContains(t, RenderRollbackPlanComment(data), "Direct execution", "a rollback plan with no direct change shows no disclosure")
+}
+
+// A statement on a foreign key table that neither the engine's copy, MySQL's
+// native DDL, nor direct execution can run is blocked on the plan comment,
+// which names the table, the clause native DDL cannot make, and the limit
+// that keeps it off direct execution.
+func TestRenderPlanComment_BlockedForeignKeyRebuild(t *testing.T) {
+	out := RenderPlanComment(PlanCommentData{
+		Database: "testapp", Environment: "staging", IsMySQL: true,
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `feed_items` MODIFY COLUMN `type` int NOT NULL AFTER `updated_at`"},
+		}},
+		BlockedChanges: []BlockedChangeData{{
+			Table: "feed_items",
+			Reason: "tables with existing foreign key constraints are not supported, and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `type`; " +
+				"direct execution is enabled but the table is above the configured limit of 100.0 MiB of data and indexes",
+		}},
+	})
+
+	assert.Contains(t, out, "`feed_items`: tables with existing foreign key constraints are not supported, "+
+		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `type`; "+
+		"direct execution is enabled but the table is above the configured limit of 100.0 MiB of data and indexes")
+	assert.Contains(t, out, presentation.BlockedChangesFix)
 }

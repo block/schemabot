@@ -47,7 +47,7 @@ func TestWritePlanDDLBlocks_PostgresCreateSet(t *testing.T) {
 		"CREATE TABLE t (id bigint, v text); CREATE INDEX t_v_idx ON t (v)",
 	}, schema.DialectPostgres, newDDLBlockBudget(1, commentBodyLimit))
 
-	assert.Equal(t, "```sql\nCREATE TABLE t (\n    id bigint,\n    v text\n);\nCREATE INDEX t_v_idx ON t USING btree (v);\n```\n\n", out.String())
+	assert.Equal(t, "```sql\nCREATE TABLE t (\n    id bigint,\n    v text\n);\nCREATE INDEX t_v_idx\n    ON t USING btree (v);\n```\n\n", out.String())
 }
 
 // A new enum type created together with the new tables that use it is one
@@ -61,7 +61,7 @@ func TestWritePlanDDLBlocks_PostgresNewObjectSet(t *testing.T) {
 
 	assert.Equal(t, "```sql\nCREATE TYPE order_status AS ENUM ('new', 'paid');\n"+
 		"CREATE TABLE orders (\n    id bigint,\n    status order_status\n);\n"+
-		"CREATE INDEX orders_status_idx ON orders USING btree (status);\n"+
+		"CREATE INDEX orders_status_idx\n    ON orders USING btree (status);\n"+
 		"CREATE TABLE refunds (\n    id bigint,\n    status order_status\n);\n```\n\n", out.String())
 }
 
@@ -81,9 +81,9 @@ func TestWritePlanDDLBlocks_OneBlockPerStatement(t *testing.T) {
 	}, schema.DialectPostgres, newDDLBlockBudget(1, commentBodyLimit))
 
 	assert.Equal(t, strings.Join([]string{
-		"```sql\nALTER TABLE settings ADD COLUMN prefix text;\n```\n",
-		"```sql\nALTER TABLE ledger ALTER COLUMN amount TYPE numeric;\n```\n",
-		"```sql\nCREATE TABLE t (\n    id bigint,\n    v text\n);\nCREATE INDEX t_v_idx ON t USING btree (v);\n```\n",
-		"```sql\nCREATE INDEX CONCURRENTLY events_at_idx ON events USING btree (at);\n```\n",
+		"```sql\nALTER TABLE settings\n    ADD COLUMN prefix text;\n```\n",
+		"```sql\nALTER TABLE ledger\n    ALTER COLUMN amount TYPE numeric;\n```\n",
+		"```sql\nCREATE TABLE t (\n    id bigint,\n    v text\n);\nCREATE INDEX t_v_idx\n    ON t USING btree (v);\n```\n",
+		"```sql\nCREATE INDEX CONCURRENTLY events_at_idx\n    ON events USING btree (at);\n```\n",
 	}, "\n")+"\n", out.String())
 }

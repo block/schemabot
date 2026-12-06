@@ -266,6 +266,32 @@ func TestStopCommandOnPostgresNamesTheRemedyInCommentTerms(t *testing.T) {
 	}
 }
 
+// A stop of a schema change that is already stopped names the start that
+// resumes it, as does a start that a later stop keeps from running, and a
+// refusal with no such code keeps the failure reply.
+func TestNothingToControlMessage(t *testing.T) {
+	got, ok := nothingToControlMessage(apitypes.ErrCodeAlreadyStopped, "schema change is already stopped", "apply-123", "staging", "")
+	assert.True(t, ok)
+	assert.Equal(t, "Apply `apply-123` is already stopped. To resume it, comment `schemabot start apply-123 -e staging`.", got)
+
+	got, ok = nothingToControlMessage(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped", "apply-123", "staging", "")
+	assert.True(t, ok)
+	assert.Equal(t, "A stop sent after this start keeps apply `apply-123` stopped. To resume it, comment `schemabot start apply-123 -e staging` again.", got)
+
+	got, ok = nothingToControlMessage(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped", "apply-123", "staging", "acme")
+	assert.True(t, ok)
+	assert.Equal(t, "A stop sent after this start keeps apply `apply-123` stopped. To resume it, comment `schemabot start apply-123 -e staging --tenant acme` again.", got,
+		"a tenanted deployment's start names its tenant, or the PR command is refused")
+
+	got, ok = nothingToControlMessage(apitypes.ErrCodeAlreadyFinished, "schema change was already reverted, so there is nothing to stop", "apply-123", "staging", "")
+	assert.True(t, ok)
+	assert.Equal(t, "Schema change was already reverted, so there is nothing to stop.", got)
+
+	got, ok = nothingToControlMessage("", "schema change already completed, so there is nothing to cancel", "apply-123", "staging", "")
+	assert.False(t, ok, "a refusal without the code keeps the failure reply")
+	assert.Empty(t, got)
+}
+
 // Each stop refusal code names its remedy as a PR comment command or as the
 // apply's progress comment, and any other code leaves the line to the
 // refusal's own text.

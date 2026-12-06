@@ -1490,6 +1490,7 @@ var knownRecoveredPanicOperations = map[string]bool{
 	"grpc_handler":           true,
 	"target_probe":           true,
 	"quota_probe":            true,
+	"polled_delivery":        true,
 }
 
 // RecordRecoveredPanic increments the recovered-panic counter for a background
@@ -1916,6 +1917,7 @@ type WebhookFailureReason string
 
 const (
 	WebhookFailurePRFileCap       WebhookFailureReason = "pr_file_cap"
+	WebhookFailureInvalidConfig   WebhookFailureReason = "invalid_config"
 	WebhookFailureInvalidPayload  WebhookFailureReason = "invalid_payload"
 	WebhookFailureUnresolvedRoute WebhookFailureReason = "unresolved_route"
 	WebhookFailureOther           WebhookFailureReason = "other"
@@ -1927,7 +1929,7 @@ const (
 // in logs, not additional metric dimensions.
 func RecordWebhookPermanentFailure(ctx context.Context, appName, eventType, action, repo string, reason WebhookFailureReason) {
 	switch reason {
-	case WebhookFailurePRFileCap, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
+	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
 	default:
 		reason = WebhookFailureOther
 	}
@@ -2262,6 +2264,11 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     (the quota reserve did not keep it back); the row waits for the limit
 //     to reset and the claim's attempt was refunded. Any sustained rate means
 //     the installation is exhausting its quota and check runs are at risk.
+//   - "command_not_driven_deferred": the claimed PR comment command is one
+//     this release does not drive, so the row was left in the inbox for a pod
+//     on a release that does and the claim's attempt was refunded. Expected
+//     briefly during a rolling deploy; a sustained rate outside one means no
+//     running release drives the command.
 //   - "superseded": the claimed auto-plan delivery planned nothing, for one
 //     of two reasons. Either it was discarded without processing because a
 //     newer covering delivery exists for the same pull request, which
@@ -2276,16 +2283,17 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     outcome; the row stays processing until lease expiry hands it to
 //     another driver — investigate storage health.
 var knownWebhookDispatchOutcomes = map[string]bool{
-	"completed":              true,
-	"failed":                 true,
-	"failed_permanent":       true,
-	"retrying":               true,
-	"quota_reserve_deferred": true,
-	"rate_limit_deferred":    true,
-	"superseded":             true,
-	"released":               true,
-	"lease_lost":             true,
-	"finish_error":           true,
+	"completed":                   true,
+	"failed":                      true,
+	"failed_permanent":            true,
+	"retrying":                    true,
+	"quota_reserve_deferred":      true,
+	"rate_limit_deferred":         true,
+	"command_not_driven_deferred": true,
+	"superseded":                  true,
+	"released":                    true,
+	"lease_lost":                  true,
+	"finish_error":                true,
 }
 
 // RecordWebhookDispatchDuration records how long one dispatch claim held a

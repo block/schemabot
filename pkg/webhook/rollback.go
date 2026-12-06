@@ -196,7 +196,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		PullRequest:             pr,
 		RequirePullRequestScope: true,
 	}); err != nil {
-		return h.handleRollbackSourceError(repo, pr, installationID, requestedBy, apply, applyID, result.Environment, result.SuppressRetryComments, err)
+		return h.handleRollbackSourceError(ctx, repo, pr, installationID, requestedBy, apply, applyID, result.Environment, result.SuppressRetryComments, err)
 	}
 
 	// Check for existing lock
@@ -277,7 +277,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		h.logger.Warn("rollback rejected by source apply guardrails after lock acquisition",
 			"repo", repo, "pr", pr, "apply_id", applyID,
 			"environment", result.Environment, "database", database, "error", err)
-		h.postRollbackRejected(repo, pr, installationID, apply, applyID, environment, database, rollbackSourceFailureMessage(err))
+		h.postRollbackRejected(repo, pr, installationID, apply, applyID, environment, database, h.rollbackRejectionReason(ctx, repo, pr, installationID, environment, applyID, err))
 		return false, nil
 	}
 
@@ -465,7 +465,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 		CLIName:          h.cliName(),
 	}
 
-	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes)
+	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes, planResp.Shards)
 	commentData.RollbackKeeps = rollbackKept(planResp)
 	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
@@ -492,7 +492,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 // validation failure and returns its durability disposition: a missing apply
 // and a guardrail rejection are deterministic answers, while an internal
 // validation failure stays retryable for a durable driver.
-func (h *Handler) handleRollbackSourceError(repo string, pr int, installationID int64, requestedBy string, apply *storage.Apply, applyID, environment string, suppressRetryComments bool, err error) (bool, error) {
+func (h *Handler) handleRollbackSourceError(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, apply *storage.Apply, applyID, environment string, suppressRetryComments bool, err error) (bool, error) {
 	if api.ControlOperationHTTPStatus(err) == http.StatusNotFound {
 		h.postComment(repo, pr, installationID, templates.RenderRollbackApplyNotFound(applyID))
 		return false, nil
@@ -518,8 +518,26 @@ func (h *Handler) handleRollbackSourceError(repo string, pr int, installationID 
 		"repo", repo, "pr", pr, "apply_id", applyID,
 		"environment", environment, "database", database,
 		"command", action.Rollback, "error", err)
-	h.postRollbackRejected(repo, pr, installationID, apply, applyID, environment, "", rollbackSourceFailureMessage(err))
+	h.postRollbackRejected(repo, pr, installationID, apply, applyID, environment, "", h.rollbackRejectionReason(ctx, repo, pr, installationID, environment, applyID, err))
 	return false, nil
+}
+
+// rollbackRejectionReason is the reason a rollback rejection comment shows.
+// A refusal whose remedy is to undo the apply without a rollback names the
+// way for the state this pull request is in, which the server does not read;
+// the scope check has already confirmed the apply came from this pull
+// request. When the state cannot be read, the server's wording stands, since
+// it names the way for every state.
+func (h *Handler) rollbackRejectionReason(ctx context.Context, repo string, pr int, installationID int64, environment, applyID string, err error) string {
+	undo, ok := errors.AsType[*api.RollbackUndoError](err)
+	if !ok {
+		return rollbackSourceFailureMessage(err)
+	}
+	remedy := templates.RollbackUndoRemedy(undo.ApplyID, h.prStateForRemedy(ctx, repo, pr, installationID, environment, applyID))
+	if remedy == "" {
+		return rollbackSourceFailureMessage(err)
+	}
+	return undo.Reason + ". " + remedy
 }
 
 // postRollbackRetryableError posts the error comment for a rollback exit that
@@ -1555,15 +1573,26 @@ func planHasChanges(plan *storage.Plan) bool {
 
 // rollbackKeyspaceChanges maps a rollback plan's changes onto the comment's
 // per-keyspace sections: each keyspace's DDL plus the namespace-level work the
-// engine planned beside it.
-func rollbackKeyspaceChanges(changes []*apitypes.SchemaChangeResponse) []templates.KeyspaceChangeData {
+// engine planned beside it. A statement any of shards refuses is marked
+// refused, as the plan comment marks it. A plan carries a namespace-level
+// change for every namespace a shard changes, so each shard's refusals have
+// a section to land in.
+func rollbackKeyspaceChanges(changes []*apitypes.SchemaChangeResponse, shards []*apitypes.ShardPlanResponse) []templates.KeyspaceChangeData {
+	refusedOnShards := shardRefusals(shards)
 	var out []templates.KeyspaceChangeData
 	for _, sc := range changes {
 		nsData := templates.KeyspaceChangeData{
 			Keyspace: sc.Namespace,
 		}
 		for _, t := range sc.TableChanges {
+			if !t.HasStatement() {
+				continue
+			}
 			nsData.Statements = append(nsData.Statements, t.DDL)
+			markRefused(&nsData, t.DDL, t.EngineBlocked())
+		}
+		for _, stmt := range refusedOnShards[sc.Namespace] {
+			markRefused(&nsData, stmt, true)
 		}
 		setNamespaceWork(&nsData, sc)
 		out = append(out, nsData)

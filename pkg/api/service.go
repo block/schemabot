@@ -182,6 +182,10 @@ type Service struct {
 	// newLocalTernClientFn builds a local client. Nil means newLocalTernClient;
 	// tests replace it to control when a resolution finishes and how.
 	newLocalTernClientFn func(key, database, dbType string, envConfig EnvironmentConfig) (tern.Client, error)
+	// maxApplyRequestBytes is the largest apply request a plan's remote data
+	// plane is taken to accept. Zero means tern.DefaultMaxRecvMsgBytes; tests
+	// lower it so a plan can cross it without megabytes of schema.
+	maxApplyRequestBytes int
 	logger               *slog.Logger
 	// checkRunBackfiller replays the auto-plan flow for a PR to recreate
 	// missing Check Runs; wired from the webhook handler at serve startup,
@@ -199,6 +203,11 @@ type Service struct {
 	// pullBudget bounds one POST /api/pull's reads. New sets it to
 	// apitypes.PullBudget; a test shortens it to watch the budget end a pull.
 	pullBudget time.Duration
+
+	// planBudget bounds one plan, apply, or rollback plan request. New sets it
+	// to apitypes.PlanRequestBudget; a test shortens it to watch the budget end
+	// a plan.
+	planBudget time.Duration
 
 	// checksInspectLimiter bounds GET /api/checks/inspect per caller. Nil when
 	// the endpoint's rate limiting is disabled; built and rebuilt alongside
@@ -241,7 +250,13 @@ type Service struct {
 	// but claim nothing and drive nothing. They are waited on apart from the
 	// drivers so that a reaper which does not return cannot decide whether the
 	// stages that bring this process's own drives down get to run.
-	maintenanceWg        sync.WaitGroup
+	maintenanceWg sync.WaitGroup
+	// applyLogPurgeCursor is how far the storage retention pass has walked
+	// through the settled applies whose log entries it purges. Only that pass
+	// reads and writes it, under applyLogPurgeMu; see purgeApplyLogBatch for
+	// when it moves and when it starts over.
+	applyLogPurgeMu      sync.Mutex
+	applyLogPurgeCursor  storage.ApplyLogPurgeCursor
 	operatorPollInterval time.Duration
 	strandedReaperEvery  time.Duration
 	// operatorHeartbeatEvery overrides OperatorHeartbeatInterval in tests.
@@ -255,6 +270,12 @@ type Service struct {
 	// operatorDrivers is the driver pool size StartOperator resolved, read by
 	// each driver to decide whether it is the reserved one.
 	operatorDrivers atomic.Int64
+	// webhookEventPurgeCursor is how far the storage retention pass has walked
+	// through the webhook inbox. Only that pass reads and writes it, under
+	// webhookEventPurgeMu; see purgeWebhookEventBatch for when it moves and
+	// when it starts over.
+	webhookEventPurgeMu     sync.Mutex
+	webhookEventPurgeCursor storage.WebhookEventPurgeCursor
 	// heldClaims tracks the apply leases this process's drivers are currently
 	// driving under, keyed by apply id. Shutdown hands them back explicitly so a
 	// peer driver picks the work up on its next poll, instead of waiting out the
@@ -490,6 +511,7 @@ func New(st storage.Storage, config *ServerConfig, ternClients map[string]tern.C
 		clock:                clock.Real{},
 		operatorPollInterval: OperatorPollInterval,
 		pullBudget:           apitypes.PullBudget,
+		planBudget:           apitypes.PlanRequestBudget,
 		strandedReaperEvery:  StrandedReaperInterval,
 		retryableExpiryEvery: RetryableExpiryInterval,
 		remoteHealthInterval: RemoteDeploymentHealthCheckInterval,

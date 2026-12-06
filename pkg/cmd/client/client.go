@@ -329,7 +329,7 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 		req.PullRequest = &prVal
 	}
 	var result apitypes.PlanResponse
-	if err := doPostIntoWithClient(ctx, httpClient, endpoint, "/api/plan", req, &result); err != nil {
+	if err := doPostIntoWithClient(ctx, planHTTPClient, endpoint, "/api/plan", req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -343,7 +343,7 @@ func CallRollbackPlanAPI(endpoint, applyID, environment string) (*apitypes.PlanR
 		"environment": environment,
 	}
 	var result apitypes.PlanResponse
-	if err := doPostInto(endpoint, "/api/rollback/plan", body, &result); err != nil {
+	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/rollback/plan", body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -364,13 +364,16 @@ func CallApplyAPI(endpoint, planID, environment, caller string, options map[stri
 // runs, a client capability rather than consent; see
 // apitypes.ApplyRequest.RendersRollout.
 func CallApplyAPIForTarget(endpoint, planID, environment, caller, target string, rendersRollout bool, options map[string]string) (*apitypes.ApplyResponse, error) {
-	return CallApplyAPIWithOverride(endpoint, planID, environment, caller, target, rendersRollout, "", options)
+	return CallApplyAPIWithOverride(endpoint, planID, environment, caller, target, rendersRollout, "", 0, options)
 }
 
 // CallApplyAPIWithOverride is CallApplyAPIForTarget that also asks a freeze
 // approver to let the apply through when a freeze refuses it. An empty override
-// asks for nothing.
-func CallApplyAPIWithOverride(endpoint, planID, environment, caller, target string, rendersRollout bool, override string, options map[string]string) (*apitypes.ApplyResponse, error) {
+// asks for nothing. lockID is the lock row the caller holds for the apply, as
+// its acquire reported it; the server refuses the apply when that row is no
+// longer held (apitypes.ApplyRequest.LockID). Zero names no lock, for a caller
+// that holds none or a server that did not report the row.
+func CallApplyAPIWithOverride(endpoint, planID, environment, caller, target string, rendersRollout bool, override string, lockID int64, options map[string]string) (*apitypes.ApplyResponse, error) {
 	req := apitypes.ApplyRequest{
 		PlanID:         planID,
 		Environment:    environment,
@@ -380,8 +383,11 @@ func CallApplyAPIWithOverride(endpoint, planID, environment, caller, target stri
 		RendersRollout: rendersRollout,
 		Override:       strings.TrimSpace(override),
 	}
+	if lockID != 0 {
+		req.LockID = &lockID
+	}
 	var result apitypes.ApplyResponse
-	if err := doPostInto(endpoint, "/api/apply", req, &result); err != nil {
+	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/apply", req, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -893,7 +899,12 @@ func AcquireLock(endpoint, database, dbType, owner, repo string, pr int) (*LockI
 		Created bool      `json:"created"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return nil, false, fmt.Errorf("parse response: %w", err)
+		return nil, false, &UnreadableAnswerError{Method: http.MethodPost, Path: "/api/locks/acquire", Err: err}
+	}
+	if result.Lock == nil {
+		// A success that names no lock says nothing about what the server
+		// did, so it is no more readable than a body that does not decode.
+		return nil, false, &UnreadableAnswerError{Method: http.MethodPost, Path: "/api/locks/acquire", Err: errors.New("the answer names no lock")}
 	}
 
 	return result.Lock, result.Created, nil

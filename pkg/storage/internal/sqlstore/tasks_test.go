@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 // An operation lease scopes a task update to the task's own operation and is
@@ -603,6 +603,53 @@ func TestTaskStore_GetByApplyIDReturnsTasksInCreationOrder(t *testing.T) {
 	}
 }
 
+// GetByApplyID orders tasks as storage.CompareTasksInPlanOrder does: by
+// creation time first and by id only within a creation time. A task created
+// later is returned after one created earlier even when its id is smaller, so
+// code that re-sorts tasks with the comparator reads them as the drive runs
+// them.
+func TestTaskStore_GetByApplyIDOrdersAsCompareTasksInPlanOrder(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "testdb", "mysql")
+	apply := createTestApply(t, store, lock, "apply_tasks_plan_order", 1)
+
+	later := time.Now().Truncate(time.Second)
+	earlier := later.Add(-time.Hour)
+	for i, createdAt := range []time.Time{later, earlier, earlier, later} {
+		table := fmt.Sprintf("table_%d", i)
+		_, err := store.Tasks().Create(ctx, &storage.Task{
+			TaskIdentifier: fmt.Sprintf("task_plan_order_%d", i),
+			ApplyID:        apply.ID,
+			PlanID:         apply.PlanID,
+			Database:       apply.Database,
+			DatabaseType:   apply.DatabaseType,
+			Engine:         storage.EngineSpirit,
+			Environment:    apply.Environment,
+			State:          state.Task.Pending,
+			TableName:      table,
+			DDL:            "ALTER TABLE " + table + " ADD COLUMN email VARCHAR(255)",
+			DDLAction:      "ALTER",
+			CreatedAt:      createdAt,
+			UpdatedAt:      createdAt,
+		})
+		require.NoError(t, err)
+	}
+
+	tasks, err := store.Tasks().GetByApplyID(ctx, apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 4)
+	identifiers := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		identifiers = append(identifiers, task.TaskIdentifier)
+	}
+	assert.Equal(t, []string{"task_plan_order_1", "task_plan_order_2", "task_plan_order_0", "task_plan_order_3"}, identifiers,
+		"creation time orders first, and id breaks a tie")
+	assert.True(t, slices.IsSortedFunc(tasks, storage.CompareTasksInPlanOrder), "the store and the comparator agree")
+}
+
 func TestTaskStore_GetByApplyIDIncludesShardScopedDriveTasks(t *testing.T) {
 	clearTables(t)
 	ctx := t.Context()
@@ -987,7 +1034,7 @@ func TestMySQLUpsertShardProgressKeepsOneRowPerShard(t *testing.T) {
 }
 
 func TestPostgresUpsertShardProgressKeepsOneRowPerShard(t *testing.T) {
-	_, db := testutil.StartPostgres(t, "shard_row_unique")
+	db, _, _ := startStoragePostgres(t, "shard_row_unique")
 	applyPostgresTestSchema(t, db)
 	testUpsertShardProgressKeepsOneRowPerShard(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -1250,6 +1297,52 @@ func TestTaskStore_FindTableOwners(t *testing.T) {
 	owners, err = store.Tasks().FindTableOwners(ctx, ref)
 	require.NoError(t, err)
 	assert.Empty(t, owners, "an object no task names has no owner")
+}
+
+// A PostgreSQL set of new objects is stored as one task under its first
+// table. A set that creates an enum type and adds a column of it to existing
+// tables owns each table it alters, as well as each table it creates, so
+// another pull request's later drop of that column names the set's pull
+// request. A table the set only mentions is not one it owns.
+func TestTaskStore_FindTableOwnersIncludesTheTablesASetAlters(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB)
+
+	lock := createTestLock(t, store, "shop", storage.DatabaseTypePostgres)
+	apply := createTestApply(t, store, lock, "apply_set_alter_owners", 1)
+	createdAt := time.Now().Add(-time.Hour).Truncate(time.Second)
+	_, err := store.Tasks().Create(ctx, &storage.Task{
+		TaskIdentifier: "task_set_alters",
+		ApplyID:        apply.ID,
+		PlanID:         apply.PlanID,
+		Database:       apply.Database,
+		DatabaseType:   storage.DatabaseTypePostgres,
+		Engine:         storage.EnginePostgres,
+		Repository:     "octocat/hello-world",
+		PullRequest:    21,
+		Environment:    "staging",
+		State:          state.Task.Completed,
+		TableName:      "orders",
+		DDL: "CREATE TYPE public.order_status AS ENUM ('new', 'paid');\n" +
+			"ALTER TABLE public.orders ADD COLUMN status public.order_status;\n" +
+			"ALTER TABLE public.customers ADD COLUMN last_status public.order_status",
+		DDLAction: "ALTER",
+		CreatedAt: createdAt,
+		UpdatedAt: createdAt,
+	})
+	require.NoError(t, err)
+
+	ref := storage.TableRef{Database: apply.Database, DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", TableName: "customers"}
+	owners, err := store.Tasks().FindTableOwners(ctx, ref)
+	require.NoError(t, err)
+	require.Len(t, owners, 1)
+	assert.Equal(t, 21, owners[0].PullRequest)
+
+	ref.TableName = "order_status"
+	owners, err = store.Tasks().FindTableOwners(ctx, ref)
+	require.NoError(t, err)
+	assert.Empty(t, owners, "a name the set only mentions is not a table it owns")
 }
 
 // A long-lived table accumulates an owner for every pull request that ever

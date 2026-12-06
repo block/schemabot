@@ -133,6 +133,7 @@ var unmarkedErrorTypes = map[string]string{
 	"MemberWorkRefusedError":          "answers an apply",
 	"PlanMemberMismatchError":         "answers an apply",
 	"unsafeOptInRequiredError":        "answers an apply",
+	"RollbackUndoError":               "answers a rollback",
 	"RolloutShapeRefusedError":        "answers an apply",
 	"DeferredCutoverCapacityError":    "answers an apply",
 	"RolloutRollbackUnsupportedError": "answers a rollback",

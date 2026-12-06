@@ -74,33 +74,41 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
 		return nil
 	}
+	// JSON output refuses a blocked or unsafe rollback before printing the
+	// plan, as apply does, so a refused rollback's stdout is only the JSON
+	// error: the error itself names each change it refuses.
+	unsafeChanges := planResult.UnsafeChanges()
+	retry := []string{"rollback", cmd.ApplyID, "-e", cmd.Environment, "--allow-unsafe"}
+	if cmd.Output == OutputFormatJSON {
+		if err := blockedPlanError("rollback", planResult, false); err != nil {
+			return err
+		}
+		if len(unsafeChanges) > 0 && !cmd.AllowUnsafe {
+			return &UnsafeChangesBlockedError{Summary: templates.UnsafeChangesBlockedSummary(unsafeChanges, retry)}
+		}
+	}
 	templates.WriteRollbackPlan(planResult, cmd.ApplyID)
-	templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
-	templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+	// A rollback the engine refuses does not run, so what it would leave in
+	// place is not listed; the refusal below names what no PR can undo.
+	if !planResult.HasBlockedChanges() {
+		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
+		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+	}
 
 	// A rollback plan gets the same execution verdicts as an apply plan, and
 	// the server refuses to submit a blocked one, so it is refused here,
 	// below the plan that shows the refused statement, before any prompt or
 	// lock.
-	if err := blockedPlanError("rollback", planResult, cmd.Output != OutputFormatJSON); err != nil {
-		if cmd.Output == OutputFormatJSON {
-			return err
-		}
+	if err := blockedPlanError("rollback", planResult, true); err != nil {
 		templates.WriteBlockedChanges(templates.BlockedChangeNotices(planResult), presentation.RollbackBlockedChangesHeading, presentation.RollbackBlockedChangesRemedy)
+		templates.WriteRejectedRollbackLabels(planResult)
 		return err
 	}
 
 	// Unsafe changes need --allow-unsafe, exactly as for apply. Neither the
 	// confirmation prompt nor -y stands in for it: a rollback that drops a table
 	// is as destructive as an apply that does.
-	unsafeChanges := planResult.UnsafeChanges()
 	if len(unsafeChanges) > 0 && !cmd.AllowUnsafe {
-		retry := []string{"rollback", cmd.ApplyID, "-e", cmd.Environment, "--allow-unsafe"}
-		if cmd.Output == OutputFormatJSON {
-			// JSON output prints no warning block, so the error itself names
-			// each unsafe change and the command that allows it.
-			return errors.New(templates.UnsafeChangesBlockedSummary(unsafeChanges, retry))
-		}
 		templates.WriteUnsafeChangesBlocked(unsafeChanges, retry)
 		return ErrSilent
 	}
@@ -186,7 +194,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	// a rollout-wide rollback where members are planned on their own, since
 	// none of them has a rollback plan. So showing this plan shows what runs
 	// on every member, though not which members those are.
-	_, err = applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", cmd.DeferCutover, deferDeploy, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	_, err = applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", lockID, cmd.DeferCutover, deferDeploy, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil && lockCreated && neverSubmitted(err) {
 		return releaseUnsubmittedLock(ep, database, dbType, owner, lockID, err)
 	}

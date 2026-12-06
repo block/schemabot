@@ -110,12 +110,9 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 	}, executableDDL(t, result, "shipments"), "the new table is created with its foreign key")
 }
 
-// A schema file whose foreign key references a table that does not exist on
-// the target fails the plan, even when another file in the same plan creates
-// that table, because the planner binds each foreign key to the live
-// referenced table's shape. The error names the fix: leave the foreign key
-// out of the file, apply the referenced table first, then add the foreign key
-// outside SchemaBot.
+// A schema file whose foreign key references a table that neither exists on
+// the target nor is declared by another file of the namespace fails the plan,
+// naming the file and the fix: declare the referenced table.
 func TestEnginePlanForeignKeyToMissingTable(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "plan_foreign_key_missing_test")
 	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.orders (id bigint PRIMARY KEY, customer_id bigint NOT NULL)`)
@@ -124,8 +121,7 @@ func TestEnginePlanForeignKeyToMissingTable(t *testing.T) {
 		Database: "plan_foreign_key_missing_test",
 		SchemaFiles: schema.SchemaFiles{
 			"public": {Files: map[string]string{
-				"customers.sql": "CREATE TABLE customers (id bigint PRIMARY KEY)",
-				"orders.sql":    "CREATE TABLE orders (id bigint PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers (id))",
+				"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers (id))",
 			}},
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
@@ -137,7 +133,7 @@ func TestEnginePlanForeignKeyToMissingTable(t *testing.T) {
 	assert.True(t, engine.IsPlanRefused(err))
 	assert.Contains(t, err.Error(), `plan PostgreSQL schema in "public"/"orders.sql"`)
 	assert.Contains(t, err.Error(), "public.customers")
-	assert.Contains(t, err.Error(), "a foreign key can reference only a table that already exists on the target, so apply the referenced table first, then add the foreign key to the file in a later change")
+	assert.Contains(t, err.Error(), "; a foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table")
 }
 
 // executableDDL returns the DDL of the table's planned changes, in plan order,

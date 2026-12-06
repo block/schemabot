@@ -781,7 +781,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		return nil, fmt.Errorf("plan database %s: %w", database, err)
 	}
 	if err := drops.RefuseIgnored(ignored); err != nil {
-		return nil, &engine.PlanRefusedError{Err: fmt.Errorf("plan database %s: %w", database, err)}
+		return nil, fmt.Errorf("plan database %s: %w", database, err)
 	}
 	current, err := e.fetchCurrentSchema(ctx, req.Credentials.DSN, database, ignored, drops)
 	if err != nil {
@@ -1569,6 +1569,11 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, dsn, database string, i
 		return nil, fmt.Errorf("open target database: %w", err)
 	}
 	defer utils.CloseAndLog(db)
+	// The loader overlaps its table reads up to SchemaLoadConcurrency. The pool
+	// lives for this one load, so it is capped there and keeps its connections
+	// open between reads rather than redialling a distant target for each one.
+	db.SetMaxOpenConns(table.SchemaLoadConcurrency)
+	db.SetMaxIdleConns(table.SchemaLoadConcurrency)
 
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.

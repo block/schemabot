@@ -5,6 +5,7 @@ package tern
 import (
 	"database/sql"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,19 +27,28 @@ const releaseRetryHelper = "users_name_not_null_check"
 // stays and goes on rejecting NULL writes. The release records what it left,
 // and the apply log says SchemaBot retries the drop. Once the transaction
 // ends, the operator's retry drops the helper, NULL writes land again, and
-// the record completes.
+// the record completes. The step stays unmarked: only the release that runs
+// before the outcome is recorded marks a step, so every surface that already
+// rendered the outcome keeps agreeing with the stored tasks.
 func TestLocalClientPostgresRetriesTheHelperDropALockHolderBlocked(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
 
 	rig := cancelSetNotNullBehindAReader(t, "release_retry")
+	tasks, err := rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "the helper is still on the table, so no step is marked")
 
 	require.NoError(t, rig.reader.Rollback())
 	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
 
 	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry drops the helper once the reader ends")
-	_, err := rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
+	tasks, err = rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, tasks)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "a retry after the outcome is recorded marks no step")
+	_, err = rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
 	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
 
 	release := onlyRelease(t, rig.stor, rig.apply.ID)
@@ -134,6 +144,42 @@ func TestLocalClientPostgresRetryLeavesAConstraintReplacedUnderTheSameName(t *te
 		"the retry does not report removing the replacement")
 }
 
+// A cancel lands while the SET NOT NULL of an apply making users.name NOT
+// NULL waits on a lock, after the helper's ADD and VALIDATE completed. The
+// cancel path hands the release the apply's tasks newest first, so the
+// helper's DROP comes before its ADD. The release reads them in plan order,
+// so it drops the helper as the plan's own, and the column accepts NULL
+// again, as it did before the apply.
+//
+// The apply runs to completion first, and the table is then put back as such
+// a cancel leaves it, because a cancel cannot be timed to land between the
+// helper's validation and the SET NOT NULL.
+func TestLocalClientPostgresCancelAfterTheHelperValidatesDropsTheHelper(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig, steps := completeSetNotNull(t, "release_after_validate")
+	for _, ddl := range []string{`ALTER TABLE public.users ALTER COLUMN name DROP NOT NULL`, steps[0].Ddl, steps[1].Ddl} {
+		_, err := rig.targetDB.ExecContext(t.Context(), ddl)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper))
+
+	tasks, err := rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 4)
+	tasks[2].State = state.Task.Cancelled
+	tasks[3].State = state.Task.Cancelled
+	newestFirst := slices.Clone(tasks)
+	slices.Reverse(newestFirst)
+	require.NoError(t, rig.client.releaseCancelledArtifacts(t.Context(), rig.client.getEngine(), rig.apply, newestFirst))
+
+	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release drops the helper the plan added")
+	_, err = rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
+	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
+}
+
 // releaseRetryRig is a cancelled SET NOT NULL whose release left the helper
 // behind an open reader.
 type releaseRetryRig struct {
@@ -157,42 +203,11 @@ type releaseRetryRig struct {
 // a reader would hold them on before the SET NOT NULL itself.
 func cancelSetNotNullBehindAReader(t *testing.T, database string) *releaseRetryRig {
 	t.Helper()
-	_, storageDSN := setupMySQLContainer(t)
-	setupStorageSchema(t, storageDSN)
-	cleanupTasks(t, storageDSN)
-	cleanupArtifactReleases(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
-	_, err := targetDB.ExecContext(t.Context(), `
-		CREATE TABLE public.users (id bigint PRIMARY KEY, name text);
-		INSERT INTO public.users VALUES (1, 'ada'), (2, 'grace')`)
-	require.NoError(t, err)
+	rig, steps := completeSetNotNull(t, database)
+	stor, client, targetDB, apply := rig.stor, rig.client, rig.targetDB, rig.apply
+	addHelper := steps[0].Ddl
 
-	stor := createStorage(t, storageDSN)
-	t.Cleanup(func() { utils.CloseAndLog(stor) })
-	client, err := NewLocalClient(LocalConfig{Database: database, Type: storage.DatabaseTypePostgres, TargetDSN: targetDSN,
-		SchemaOverrides: map[string]string{"logical": "public"}}, stor, slog.Default())
-	require.NoError(t, err)
-	t.Cleanup(func() { utils.CloseAndLog(client) })
-
-	plan, err := client.Plan(t.Context(), &ternv1.PlanRequest{Database: database, Type: storage.DatabaseTypePostgres,
-		SchemaFiles: map[string]*ternv1.SchemaFiles{"logical": {Files: map[string]string{
-			"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL);",
-		}}}})
-	require.NoError(t, err)
-	require.Len(t, plan.Changes, 1)
-	require.Len(t, plan.Changes[0].TableChanges, 4, "helper, validate, SET NOT NULL, drop helper")
-	addHelper := plan.Changes[0].TableChanges[0].Ddl
-	require.Contains(t, addHelper, `ADD CONSTRAINT "`+releaseRetryHelper+`"`)
-
-	result, err := client.Apply(t.Context(), &ternv1.ApplyRequest{PlanId: plan.PlanId, Environment: localClientTestEnvironment,
-		DdlChanges: plan.Changes[0].TableChanges})
-	require.NoError(t, err)
-	require.True(t, result.Accepted, result.ErrorMessage)
-	startTestOperator(t, stor, client, result.ApplyId)
-	apply := waitForTerminalApply(t, stor, result.ApplyId)
-	require.True(t, state.IsState(apply.State, state.Apply.Completed), "apply settled %s: %s", apply.State, apply.ErrorMessage)
-
-	_, err = targetDB.ExecContext(t.Context(), `ALTER TABLE public.users ALTER COLUMN name DROP NOT NULL`)
+	_, err := targetDB.ExecContext(t.Context(), `ALTER TABLE public.users ALTER COLUMN name DROP NOT NULL`)
 	require.NoError(t, err)
 	_, err = targetDB.ExecContext(t.Context(), addHelper)
 	require.NoError(t, err)
@@ -228,7 +243,50 @@ func cancelSetNotNullBehindAReader(t *testing.T, database string) *releaseRetryR
 		`SchemaBot retries dropping users_name_not_null_check on public.users until the drop succeeds, starting in 1m0s`),
 		"the apply log says SchemaBot retries the drop")
 
-	return &releaseRetryRig{database: database, storageDSN: storageDSN, stor: stor, client: client, targetDB: targetDB, reader: reader, apply: apply}
+	rig.reader = reader
+	return rig
+}
+
+// completeSetNotNull runs an apply making users.name NOT NULL to completion
+// and returns a rig with no reader, along with the plan's steps: the helper's
+// ADD, its VALIDATE, the SET NOT NULL, and the helper's DROP.
+func completeSetNotNull(t *testing.T, database string) (*releaseRetryRig, []*ternv1.TableChange) {
+	t.Helper()
+	_, storageDSN := setupMySQLContainer(t)
+	setupStorageSchema(t, storageDSN)
+	cleanupTasks(t, storageDSN)
+	cleanupArtifactReleases(t, storageDSN)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
+	_, err := targetDB.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY, name text);
+		INSERT INTO public.users VALUES (1, 'ada'), (2, 'grace')`)
+	require.NoError(t, err)
+
+	stor := createStorage(t, storageDSN)
+	t.Cleanup(func() { utils.CloseAndLog(stor) })
+	client, err := NewLocalClient(LocalConfig{Database: database, Type: storage.DatabaseTypePostgres, TargetDSN: targetDSN,
+		SchemaOverrides: map[string]string{"logical": "public"}}, stor, slog.Default())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(client) })
+
+	plan, err := client.Plan(t.Context(), &ternv1.PlanRequest{Database: database, Type: storage.DatabaseTypePostgres,
+		SchemaFiles: map[string]*ternv1.SchemaFiles{"logical": {Files: map[string]string{
+			"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL);",
+		}}}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.Len(t, plan.Changes[0].TableChanges, 4, "helper, validate, SET NOT NULL, drop helper")
+	require.Contains(t, plan.Changes[0].TableChanges[0].Ddl, `ADD CONSTRAINT "`+releaseRetryHelper+`"`)
+
+	result, err := client.Apply(t.Context(), &ternv1.ApplyRequest{PlanId: plan.PlanId, Environment: localClientTestEnvironment,
+		DdlChanges: plan.Changes[0].TableChanges})
+	require.NoError(t, err)
+	require.True(t, result.Accepted, result.ErrorMessage)
+	startTestOperator(t, stor, client, result.ApplyId)
+	apply := waitForTerminalApply(t, stor, result.ApplyId)
+	require.True(t, state.IsState(apply.State, state.Apply.Completed), "apply settled %s: %s", apply.State, apply.ErrorMessage)
+	return &releaseRetryRig{database: database, storageDSN: storageDSN, stor: stor, client: client, targetDB: targetDB, apply: apply},
+		plan.Changes[0].TableChanges
 }
 
 // onlyRelease loads the one artifact release the apply recorded.

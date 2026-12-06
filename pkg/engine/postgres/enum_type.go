@@ -18,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
-	"github.com/block/schemabot/pkg/ui"
 )
 
 // planEnumType plans one enum types file against the type of the same name
@@ -29,9 +28,9 @@ import (
 // live label the file no longer lists stays on the type, since PostgreSQL
 // cannot drop one, and the plan warns for it. A file the live type cannot
 // converge onto (a name that holds another kind of type, a replaced or
-// reordered label) fails the plan with the
-// planner's refusal, since PostgreSQL cannot drop or move an enum label and
-// no plan could reach the file. Every label the type lacks is one ALTER TYPE
+// reordered label) returns the planner's refusal, since PostgreSQL cannot
+// drop or move an enum label and no plan could reach the file. The caller
+// blocks the type with that file problem and plans the other files. Every label the type lacks is one ALTER TYPE
 // ... ADD VALUE change, executable when the connected role may alter the
 // type. A step the role cannot run is blocked with the grant it needs.
 //
@@ -64,7 +63,7 @@ func planEnumType(ctx context.Context, pool *pgxpool.Pool, database, namespace s
 
 // linterEnumLabelKept names the warning for a live enum label the file no
 // longer lists.
-const linterEnumLabelKept = "enum_label_kept"
+const linterEnumLabelKept = presentation.LinterEnumLabelKept
 
 // enumLabelKeptWarnings warns for each label the live type carries that the
 // file no longer lists. PostgreSQL cannot drop an enum label, so the plan
@@ -142,7 +141,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			return nil, err
 		}
 		mode, reason := "", ""
-		verdict := executionVerdict(report.FormatVersion, "", statement, report.Schema, report.Type)
+		verdict := executionVerdict(report.FormatVersion, "", statement, report.Schema, report.Type, nil)
 		if verdict.mode != "" {
 			// The table mapping words its reasons for a table, so the
 			// blocked step gets a sentence of its own that names the type,
@@ -166,7 +165,7 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 			DDL:           statement.SQL,
 			ExecutionMode: mode,
 			ModeReason:    engine.SanitizeBlockedCause(reason),
-			Notes:         []string{enumStepRollbackNote(report.Type, want, parsed)},
+			Notes:         []string{enumStepRollbackNote(want)},
 		})
 	}
 	return changes, nil
@@ -176,15 +175,13 @@ func enumTypeChanges(database, namespace string, report pgplan.Report, parser dd
 // rollback of the apply keeps it. PostgreSQL cannot drop an enum label, and a
 // rollback restores only the namespace's tables, so neither a created type
 // nor an added label is undone. The plan says so before anyone applies.
-// The type and the label come from the schema files, so each renders in a
-// code span sized past any backtick run in it, the label as the string
-// constant SQL would quote it: the PR comment then shows both as written,
-// and a label that reads as a mention or a link stays literal.
-func enumStepRollbackNote(typeName string, operation ddl.StatementType, parsed pgstatement.Statement) string {
+// The step's statement names the type and the label, so the note does not,
+// and a plan that creates many types says it once.
+func enumStepRollbackNote(operation ddl.StatementType) string {
 	if operation == ddl.StatementCreateType {
-		return presentation.RollbackKeepsTypeNote(codeName(typeName))
+		return presentation.RollbackKeepsTypeNote
 	}
-	return presentation.RollbackKeepsLabelNote(ui.CodeSpan(enumLabelLiteral(parsed.AddedEnumValue())), codeName(typeName))
+	return presentation.RollbackKeepsLabelNote
 }
 
 // AddedEnumLabelLiteral returns the label an ALTER TYPE ... ADD VALUE

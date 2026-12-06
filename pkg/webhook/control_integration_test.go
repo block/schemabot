@@ -346,7 +346,7 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
 	})
-	mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", func(w http.ResponseWriter, r *http.Request) {
+	recordReaction := func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Content string `json:"content"`
 		}
@@ -354,7 +354,9 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 		reactions <- body.Content
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-	})
+	}
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", recordReaction)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/43/reactions", recordReaction)
 
 	service := apiServiceForStopCommandTest(t, store, database)
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{})
@@ -377,16 +379,44 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 	assert.Equal(t, "github:alice@octocat/hello-world#1", controlReq.RequestedBy)
 	assert.Equal(t, storage.ControlRequestPending, controlReq.Status)
 
-	postStartCommand(t, h, applyIdentifier, "bob")
+	// Bob's is a comment of his own, so it is a new start command that joins
+	// the pending start rather than a re-send of alice's.
+	bobReq := buildWebhookRequest(t, webhookPayloadOpts{
+		comment:   "schemabot start " + applyIdentifier + " -e staging",
+		userLogin: "bob",
+		isPR:      true,
+		commentID: 43,
+	}, nil)
+	bobRR := httptest.NewRecorder()
+	h.ServeHTTP(bobRR, bobReq)
+	require.Equal(t, http.StatusOK, bobRR.Code)
+	assert.Contains(t, bobRR.Body.String(), "start started")
 	secondComment := readComment(t, comments)
 	assert.Contains(t, secondComment, "Start was already requested")
 	assert.Contains(t, secondComment, "@bob")
 
+	// GitHub delivers alice's comment again while the start is pending. It is
+	// the same command, so it is answered as already requested and logs no
+	// second start.
+	postStartCommand(t, h, applyIdentifier, "alice")
+	thirdComment := readComment(t, comments)
+	assert.Contains(t, thirdComment, "Start was already requested")
+	assert.Contains(t, thirdComment, "@alice")
+
 	logs, err := store.ApplyLogs().List(ctx, storage.ApplyLogFilter{ApplyID: applyID, Limit: 20})
 	require.NoError(t, err)
-	assert.True(t, applyLogContains(logs, "Start requested by user (caller: github:alice@octocat/hello-world#1)"))
-	assert.True(t, applyLogContains(logs, "Start requested by user (caller: github:bob@octocat/hello-world#1)"))
+	startLogs := map[string]int{}
+	for _, entry := range logs {
+		if strings.HasPrefix(entry.Message, "Start requested by user") {
+			startLogs[entry.Message]++
+		}
+	}
+	assert.Equal(t, map[string]int{
+		"Start requested by user (caller: github:alice@octocat/hello-world#1)": 1,
+		"Start requested by user (caller: github:bob@octocat/hello-world#1)":   1,
+	}, startLogs, "each start command logs one start, however often it is delivered")
 
+	assertReactionEventually(t, reactions)
 	assertReactionEventually(t, reactions)
 	assertReactionEventually(t, reactions)
 }
@@ -573,6 +603,104 @@ func TestE2EStartCommandRejectsCompletedApply(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, pendingStart)
 	assertReactionEventually(t, reactions)
+}
+
+// An operator comments cancel or stop on a schema change that already
+// finished. The command has nothing to act on, so the reply is headed by that
+// outcome rather than as a failure, its line says how the schema change
+// finished, and no control request is recorded.
+func TestE2EControlCommandOnFinishedApplyIsHeadedByTheOutcome(t *testing.T) {
+	tests := []struct {
+		name            string
+		applyIdentifier string
+		database        string
+		finished        string
+		operation       storage.ControlOperation
+		post            func(t *testing.T, h *Handler, applyIdentifier, user string)
+		heading         string
+		want            string
+	}{
+		{
+			name:            "cancel of a completed schema change",
+			applyIdentifier: "apply_cfab3457",
+			database:        "cancel_pr_comments_completed_db",
+			finished:        state.Apply.Completed,
+			operation:       storage.ControlOperationCancel,
+			post:            postCancelCommand,
+			heading:         "## ℹ️ Nothing to Cancel",
+			want:            "Schema change already completed, so there is nothing to cancel.",
+		},
+		{
+			name:            "stop of a failed schema change",
+			applyIdentifier: "apply_cfab3458",
+			database:        "stop_pr_comments_failed_db",
+			finished:        state.Apply.Failed,
+			operation:       storage.ControlOperationStop,
+			post:            postStopCommand,
+			heading:         "## ℹ️ Nothing to Stop",
+			want:            "Schema change already failed, so there is nothing to stop.",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
+			require.NoError(t, err)
+			require.NoError(t, schemabotDB.PingContext(ctx))
+
+			store := mysqlstore.New(schemabotDB)
+			cleanupStopCommandTestRows(t, schemabotDB, tt.applyIdentifier, tt.database)
+			t.Cleanup(func() {
+				cleanupStopCommandTestRows(t, schemabotDB, tt.applyIdentifier, tt.database)
+				utils.CloseAndLog(schemabotDB)
+			})
+
+			applyID := createStopCommandApply(t, store, tt.applyIdentifier, tt.database)
+			storedApply, err := store.Applies().GetByApplyIdentifier(ctx, tt.applyIdentifier)
+			require.NoError(t, err)
+			require.NotNil(t, storedApply)
+			storedApply.State = tt.finished
+			storedApply.UpdatedAt = time.Now().UTC()
+			require.NoError(t, store.Applies().Update(ctx, storedApply))
+
+			client, mux := setupGitHubServer(t)
+			comments := make(chan string, 10)
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Body string `json:"body"`
+				}
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				comments <- body.Body
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+			})
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+			})
+
+			service := apiServiceForStopCommandTest(t, store, tt.database)
+			service.RegisterTernClient(tt.database, "staging", &stopCommandTernClient{})
+			h := &Handler{
+				insecureSkipSignatureVerification: true,
+				service:                           service,
+				ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+				logger:                            testLogger(),
+			}
+
+			tt.post(t, h, tt.applyIdentifier, "alice")
+			comment := readComment(t, comments)
+			assert.True(t, strings.HasPrefix(comment, tt.heading), "the heading names the outcome, got: %q", comment)
+			assert.Contains(t, comment, tt.want)
+			assert.Contains(t, comment, "@alice")
+			assert.NotContains(t, comment, "Failed")
+			assert.NotContains(t, comment, "### Error")
+
+			pending, err := store.ControlRequests().GetPending(ctx, applyID, tt.operation)
+			require.NoError(t, err)
+			assert.Nil(t, pending, "a command with nothing to act on records no request")
+		})
+	}
 }
 
 // TestE2ECutoverCommandRecordsDurableRequest verifies that a PR comment

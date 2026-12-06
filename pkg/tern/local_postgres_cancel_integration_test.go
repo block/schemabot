@@ -41,7 +41,7 @@ func TestLocalClientPostgresCancelEndsTheRunningIndexBuild(t *testing.T) {
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, note text);
 		INSERT INTO public.orders SELECT g, 'note ' || g FROM pg_catalog.generate_series(1, 1000) g`)
@@ -132,7 +132,7 @@ func TestLocalClientPostgresCancelOfAStepWaitingForItsLock(t *testing.T) {
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `CREATE TABLE public.orders (id bigint PRIMARY KEY, note text)`)
 	require.NoError(t, err)
 
@@ -224,6 +224,8 @@ func TestLocalClientPostgresFailedValidationRemovesTheSetNotNullHelper(t *testin
 	require.Len(t, tasks, 4)
 	assert.Equal(t, []string{state.Task.Completed, state.Task.Failed, state.Task.Cancelled, state.Task.Cancelled}, taskStates(tasks),
 		"the steps after the failed validation never run")
+	assert.Equal(t, []bool{true, false, false, false}, taskConstraintsRemoved(tasks),
+		"the step that added the helper is marked, so it does not read as a change still on the table")
 
 	assert.Zero(t, checkConstraintCount(t, targetDB, helper), "the failure drops the helper the apply added")
 	_, err = targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
@@ -257,6 +259,9 @@ func TestLocalClientPostgresFailedValidationLeavesAHelperTheApplyDidNotAdd(t *te
 	assert.Equal(t, state.Apply.Failed, apply.State, apply.ErrorMessage)
 
 	assert.Equal(t, 1, checkConstraintCount(t, targetDB, helper), "the helper the apply found stays")
+	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "no step added the helper, so none is marked")
 	logs, err := stor.ApplyLogs().GetByApply(t.Context(), apply.ID)
 	require.NoError(t, err)
 	assert.Zero(t, countLogMessagesContaining(logs, "Removed constraint"), "the drive removed nothing the apply did not add")
@@ -274,7 +279,7 @@ func applySetNotNullOverANullRow(t *testing.T, database, setup string, addsHelpe
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY, name text);
 		INSERT INTO public.users VALUES (1, 'ada'), (2, NULL)`)
@@ -353,7 +358,7 @@ func TestLocalClientPostgresFailedValidationRemovesTheForeignKey(t *testing.T) {
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.users (id bigint PRIMARY KEY);
 		CREATE TABLE public.orders (id bigint PRIMARY KEY, user_id bigint);
@@ -391,6 +396,8 @@ func TestLocalClientPostgresFailedValidationRemovesTheForeignKey(t *testing.T) {
 	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
 	require.NoError(t, err)
 	assert.Equal(t, []string{state.Task.Completed, state.Task.Failed}, taskStates(tasks))
+	assert.Equal(t, []bool{true, false}, taskConstraintsRemoved(tasks),
+		"the step that added the key is marked, so it does not read as a change still on the table")
 
 	var keys int
 	require.NoError(t, targetDB.QueryRowContext(t.Context(),
@@ -422,7 +429,7 @@ func TestLocalClientPostgresCancelDuringCommitLeavesTheApplyFailed(t *testing.T)
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, _ := testutil.StartPostgres(t, database)
+	targetDSN, _ := testutil.StartSharedPostgres(t, database)
 
 	stor := createStorage(t, storageDSN)
 	t.Cleanup(func() { utils.CloseAndLog(stor) })
@@ -476,4 +483,104 @@ func TestLocalClientPostgresCancelDuringCommitLeavesTheApplyFailed(t *testing.T)
 	require.Len(t, tasks, 1)
 	assert.Equal(t, state.Task.Failed, tasks[0].State, "the step whose commit outcome is unknown is recorded failed, not cancelled")
 	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestFailed)
+}
+
+// An operator cancels a PostgreSQL apply while its VALIDATE CONSTRAINT waits
+// for a lock another session holds. The engine lets the running validation end
+// on its own, and the attempt fails retryably when its lock budget runs out. A
+// retryable failure is not an outcome the cancel loses to, so the cancel takes
+// effect there: the apply ends cancelled, the request completes, and the
+// validation and the SET NOT NULL after it never run, even once the lock is
+// released.
+func TestLocalClientPostgresCancelTakesEffectWhenTheValidationFailsRetryably(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	const (
+		database = "cancel_validate_lock"
+		helper   = "users_name_not_null_check"
+	)
+	_, storageDSN := setupMySQLContainer(t)
+	setupStorageSchema(t, storageDSN)
+	cleanupTasks(t, storageDSN)
+	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	_, err := targetDB.ExecContext(t.Context(), `
+		CREATE TABLE public.users (id bigint PRIMARY KEY, name text);
+		INSERT INTO public.users VALUES (1, 'ada'), (2, 'grace');
+		ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID`)
+	require.NoError(t, err)
+
+	stor := createStorage(t, storageDSN)
+	t.Cleanup(func() { utils.CloseAndLog(stor) })
+	client, err := NewLocalClient(LocalConfig{Database: database, Type: storage.DatabaseTypePostgres, TargetDSN: targetDSN,
+		SchemaOverrides: map[string]string{"logical": "public"}}, stor, slog.Default())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(client) })
+
+	plan, err := client.Plan(t.Context(), &ternv1.PlanRequest{Database: database, Type: storage.DatabaseTypePostgres,
+		SchemaFiles: map[string]*ternv1.SchemaFiles{"logical": {Files: map[string]string{
+			"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL);",
+		}}}})
+	require.NoError(t, err)
+	require.Len(t, plan.Changes, 1)
+	require.NotEmpty(t, plan.Changes[0].TableChanges)
+	require.Equal(t, `ALTER TABLE "public"."users" VALIDATE CONSTRAINT "users_name_not_null_check"`, plan.Changes[0].TableChanges[0].Ddl,
+		"the plan starts at the helper's validation")
+
+	// SHARE conflicts with the SHARE UPDATE EXCLUSIVE lock VALIDATE needs, so
+	// every validation attempt waits out its lock budget and fails retryably.
+	holder, err := targetDB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	_, err = holder.ExecContext(t.Context(), `LOCK TABLE public.users IN SHARE MODE`)
+	require.NoError(t, err)
+
+	result, err := client.Apply(t.Context(), &ternv1.ApplyRequest{PlanId: plan.PlanId, Environment: localClientTestEnvironment,
+		DdlChanges: plan.Changes[0].TableChanges})
+	require.NoError(t, err)
+	require.True(t, result.Accepted, result.ErrorMessage)
+	startTestOperator(t, stor, client, result.ApplyId)
+
+	require.Eventually(t, func() bool {
+		var waiting int
+		require.NoError(t, targetDB.QueryRowContext(t.Context(), `
+			SELECT count(*) FROM pg_catalog.pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND datname = current_database()`).Scan(&waiting))
+		return waiting > 0
+	}, postgresCancelDeadline, 50*time.Millisecond, "the validation never waited on the SHARE lock")
+
+	cancelResp, err := client.Cancel(t.Context(), &ternv1.CancelRequest{ApplyId: result.ApplyId, Environment: localClientTestEnvironment})
+	require.NoError(t, err)
+	require.True(t, cancelResp.Accepted, cancelResp.ErrorMessage)
+
+	apply := resolveDispatchedApply(t, stor, result.ApplyId)
+	require.Eventually(t, func() bool {
+		req, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+		require.NoError(t, err)
+		return req != nil && req.Status != storage.ControlRequestPending
+	}, postgresCancelDeadline, 50*time.Millisecond, "the cancel request never settled")
+	requireControlRequestStatus(t, stor, apply.ID, storage.ControlOperationCancel, storage.ControlRequestCompleted)
+	apply = waitForTerminalApply(t, stor, result.ApplyId)
+	assert.Equal(t, state.Apply.Cancelled, apply.State, apply.ErrorMessage)
+
+	require.NoError(t, holder.Rollback())
+	var validated bool
+	require.NoError(t, targetDB.QueryRowContext(t.Context(),
+		`SELECT convalidated FROM pg_catalog.pg_constraint WHERE conrelid = 'public.users'::regclass AND conname = $1`, helper).Scan(&validated))
+	assert.False(t, validated, "the cancelled validation never ran")
+	var nullable string
+	require.NoError(t, targetDB.QueryRowContext(t.Context(),
+		`SELECT is_nullable FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'name'`).Scan(&nullable))
+	assert.Equal(t, "YES", nullable, "the SET NOT NULL after the validation never ran")
+}
+
+// taskConstraintsRemoved lists, in task order, whether a release removed the
+// constraints each task added.
+func taskConstraintsRemoved(tasks []*storage.Task) []bool {
+	removed := make([]bool, 0, len(tasks))
+	for _, task := range tasks {
+		removed = append(removed, task.ConstraintsRemoved)
+	}
+	return removed
 }

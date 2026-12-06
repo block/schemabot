@@ -778,7 +778,9 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 		err       *executor.InvalidIndexError
 		withTable bool
 		room      int
-		want      string
+		// around is how the table is written, in parentheses by default.
+		around tableAround
+		want   string
 		// belowFloor marks a room the marks alone cannot fit, whose
 		// rendering is wider than the room.
 		belowFloor bool
@@ -814,6 +816,18 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 			want: `"..."."` + strings.Repeat("a", 19) + `..."`,
 		},
 		{
+			name:      "a partition outside its parent's schema is qualified",
+			err:       &executor.InvalidIndexError{Schema: "public", Index: "orders_ref_key", Table: "orders_2024"},
+			withTable: true, room: 70, around: tableAround{open: " on partition ", schema: "archive"},
+			want: `"public"."orders_ref_key" on partition "archive"."orders_2024"`,
+		},
+		{
+			name:      "a qualified partition is cut before the index, its schema before its name",
+			err:       &executor.InvalidIndexError{Schema: "public", Index: "orders_ref_key", Table: "orders_archive_2024"},
+			withTable: true, room: 60, around: tableAround{open: " on partition ", schema: "reporting_archive"},
+			want: `"..."."orders_ref_key" on partition "..."."orders_archiv..."`,
+		},
+		{
 			name:       "no room at all still shows where each name stood",
 			err:        &executor.InvalidIndexError{Schema: "public", Index: "orders_ref_idx", Table: "orders"},
 			room:       0,
@@ -830,7 +844,11 @@ func TestInvalidIndexNamesCutsTheIndexLast(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := invalidIndexNames(tt.err, tt.withTable, tt.room)
+			around := tt.around
+			if around == (tableAround{}) {
+				around = tableInParens
+			}
+			got := invalidIndexNames(tt.err, tt.withTable, around, tt.room)
 
 			assert.Equal(t, tt.want, got)
 			if tt.belowFloor {
@@ -1280,9 +1298,6 @@ func TestPartitionedKeyAndDetachOutcomesNameTheirRemedies(t *testing.T) {
 		{code: executor.CodePartitionedKeyParentConflict, reason: "partitioned-key-parent-conflict",
 			cause:  `partitioned table "users" already has the key's name in use, or a primary key`,
 			remedy: "rename the key in the schema file, or free the name, then re-plan against the current schema"},
-		{code: executor.CodePartitionedKeySubPartitioned, reason: "unsupported-statement-shape",
-			cause:  `a partition of "users" is itself partitioned, which the key build does not run`,
-			remedy: "add the key to that partition by hand, then re-plan against the current schema"},
 	}
 	for _, tt := range tests {
 		t.Run(string(tt.code), func(t *testing.T) {
@@ -1808,6 +1823,56 @@ func TestClassifyApplyFailureSynchronousStandbyMissing(t *testing.T) {
 	assert.NotContains(t, failure.detail, "replica_a")
 }
 
+// A step whose wait for a conflicting lock runs out never requests its own
+// lock, and the drive retries it. Every attempt's detail leads with what to do
+// if the retries run out, conditioned on every conflicting lock clearing, and
+// then names the session that still held one when the wait ended and what
+// pg_stat_activity showed of it. It never presents that session's time as the
+// whole wait, since another session may have held a lock earlier in the same
+// wait. The session's application name, which its client sets, stays out of
+// the detail.
+func TestClassifyApplyFailureLingeringHolder(t *testing.T) {
+	idle := fmt.Errorf("run step: %w", &executor.LingeringHolderError{
+		PID: 72617, Table: "public.accounts", Watched: 30 * time.Second,
+		State: "idle in transaction", TransactionAge: 40 * time.Second, ApplicationName: "report_job",
+	})
+	failure := classifyApplyFailure(idle, failedStep{table: "accounts"})
+	assert.True(t, failure.retryable, "the step runs once the conflicting locks clear")
+	assert.True(t, failure.lockBudget, "the drive logs it as a lost lock budget")
+	assert.Equal(t, "The step did not run and did not block the table's reads or writes. "+
+		"SchemaBot retries it, and if the retries run out, apply again once no session holds a conflicting lock on public.accounts. "+
+		"Session 72617 (idle in transaction, transaction open for 40s) still held one when the step's wait ended; "+
+		"an idle transaction keeps its lock until its client commits or rolls back", failure.detail)
+	assert.NotContains(t, failure.detail, "report_job")
+
+	// A second session took over the conflicting lock 4 seconds before the
+	// wait ended, so the error watched it for 4 seconds of the 30.
+	overlapping := &executor.LingeringHolderError{PID: 30338, Table: "public.orders", Watched: 4 * time.Second}
+	failure = classifyApplyFailure(overlapping, failedStep{table: "orders"})
+	assert.True(t, failure.retryable)
+	assert.Equal(t, "The step did not run and did not block the table's reads or writes. "+
+		"SchemaBot retries it, and if the retries run out, apply again once no session holds a conflicting lock on public.orders. "+
+		"Session 30338 still held one when the step's wait ended", failure.detail)
+	assert.NotContains(t, failure.detail, "4s")
+}
+
+// The status listing clamps a failure reason from the tail, so the remedy of
+// a step whose wait ran out leads the detail and survives the clamp for a
+// table name of any legal length.
+func TestLingeringHolderRemedySurvivesStatusReasonClamp(t *testing.T) {
+	longest := strings.Repeat("a", maxIdentifierLength)
+	err := &executor.LingeringHolderError{
+		PID: 2147483647, Table: longest + "." + longest, Watched: 30 * time.Second,
+		State: "idle in transaction", TransactionAge: 26 * time.Hour,
+	}
+	detail := classifyApplyFailure(err, failedStep{table: longest}).detail
+	require.Greater(t, len(detail), statusReasonColumnWidth, "the clamp has to cut this detail for the test to mean anything")
+	const remedy = "apply again once no session holds a conflicting lock"
+	at := strings.Index(detail, remedy)
+	require.GreaterOrEqual(t, at, 0, detail)
+	assert.LessOrEqual(t, at+len(remedy), statusReasonKeptWidth, detail)
+}
+
 func TestClassifyApplyFailureCommittedCreatePrefix(t *testing.T) {
 	err := &executor.SequenceStepError{Step: 2, Total: 3, Err: errors.New("server failure")}
 
@@ -2102,9 +2167,11 @@ func TestProgressMetadataIsStableWhilePositionIsUnchanged(t *testing.T) {
 
 	assert.Equal(t, map[string]string{
 		"phase": "preflight", "step": "2", "steps_total": "3",
-		"statement":          "CREATE INDEX widgets_name_idx ON public.widgets (name)",
-		"executor_operation": string(progress.OperationBrief),
+		"statement":                       "CREATE INDEX widgets_name_idx ON public.widgets (name)",
+		"executor_operation":              string(progress.OperationBrief),
+		apitypes.CancelDeclineMetadataKey: first.Metadata[apitypes.CancelDeclineMetadataKey],
 	}, first.Metadata)
+	assert.NotEmpty(t, first.Metadata[apitypes.CancelDeclineMetadataKey], "a running statement that is not an index build publishes why a cancel would be declined")
 	assert.Equal(t, first.Metadata, second.Metadata)
 }
 
@@ -2565,7 +2632,7 @@ func TestCancelOfAValidationNamesItsBound(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, engine.IsUnsupportedOperation(err))
 	assert.True(t, engine.DeclinesRunningStepOnly(err), "the decline speaks for the running validation, so a queued step can still be cancelled")
-	assert.Equal(t, "a running constraint validation cannot be cancelled: it ends on its own within 1d (validate_max_duration), and leaves the constraint NOT VALID if the scan does not finish", err.Error())
+	assert.Equal(t, "A running constraint validation cannot be cancelled: it ends on its own within 1d, and leaves the constraint NOT VALID if the scan does not finish", err.Error())
 	assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a refused cancel leaves the validation running")
 
 	ctx, cancel := context.WithTimeout(t.Context(), backgroundApplyDeadline)
@@ -4886,6 +4953,15 @@ func TestFindViolatingRowsNamesEachFaultAndItsRows(t *testing.T) {
 			detail: `existing rows in "lines" break MATCH FULL foreign key "lines_order_fkey"; ` +
 				"list them with `SELECT c.shop_id, c.order_id FROM ONLY app.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM app.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; " +
 				"add the missing rows to app.orders, or set every key column or none, then apply again",
+		},
+		{
+			name: "MATCH FULL rows whose recorded definition names the parent unqualified outside public",
+			err:  &pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "lines_order_fkey", Detail: "MATCH FULL does not allow mixing of null and nonnull key values."},
+			step: failedStep{schema: "shop", table: "lines", sql: "ALTER TABLE shop.lines VALIDATE CONSTRAINT lines_order_fkey",
+				validates: &schemadiff.ConstraintValidation{Constraint: "lines_order_fkey", Def: "FOREIGN KEY (shop_id, order_id) REFERENCES orders(shop_id, id) MATCH FULL NOT VALID", ParentSchema: "shop"}},
+			detail: `existing rows in "lines" break MATCH FULL foreign key "lines_order_fkey"; ` +
+				"list them with `SELECT c.shop_id, c.order_id FROM ONLY shop.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM shop.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; " +
+				"add the missing rows to shop.orders, or set every key column or none, then apply again",
 		},
 		{
 			name: "NULLs under the check a SET NOT NULL validates first",

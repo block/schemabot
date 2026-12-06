@@ -1,11 +1,13 @@
 package webhook
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -290,4 +292,95 @@ func TestTableProgressFromTasks_CarriesWhetherTheTaskStarted(t *testing.T) {
 	assert.True(t, rows[0].Started, "a task with a start time began its table")
 	assert.Equal(t, "users", rows[1].TableName)
 	assert.False(t, rows[1].Started, "a task with no start time never began its table")
+}
+
+// A PostgreSQL apply creates two tables that reference each other in one
+// transaction, which runs as one step, and adds a column to a third table.
+// The applied summary heads each created table with its own name and counts
+// three tables. A second apply creates an enum type, adds a value to another,
+// and adds a column: the summary counts three statements, not three tables.
+func TestFormatSummaryCommentNamesAndCountsEveryObjectAStepChanged(t *testing.T) {
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-example-1",
+		Database:        "app",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Engine:          "postgres",
+		Environment:     "staging",
+		State:           state.Apply.Completed,
+	}
+	task := func(table, action, ddl string) *storage.Task {
+		return &storage.Task{DatabaseType: storage.DatabaseTypePostgres, Namespace: "app", TableName: table, DDLAction: action, DDL: ddl, State: state.Task.Completed}
+	}
+
+	t.Run("tables created in one step", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("owners", "create", "CREATE TABLE app.owners (id bigint PRIMARY KEY); CREATE TABLE app.items (id bigint PRIMARY KEY, owner_id bigint NOT NULL REFERENCES app.owners (id));"),
+			task("orders", "alter", "ALTER TABLE app.orders ADD COLUMN note text;"),
+		}, nil, "")
+
+		assert.Contains(t, body, "Apply details (3 tables)")
+		assert.Contains(t, body, "**`owners`**\n```sql\nCREATE TABLE app.owners")
+		assert.Contains(t, body, "**`items`**\n```sql\nCREATE TABLE app.items")
+		assert.Contains(t, body, "**`orders`**\n```sql\nALTER TABLE app.orders")
+	})
+
+	t.Run("an index beside a new type and table", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("orders", "create", "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);"),
+		}, nil, "")
+
+		assert.Contains(t, body, "**`order_kind`**\n```sql\nCREATE TYPE app.order_kind")
+		assert.Contains(t, body, "**`orders`**\n```sql\nCREATE TABLE app.orders")
+		assert.Contains(t, body, "**`orders_kind_idx`**\n```sql\nCREATE INDEX orders_kind_idx")
+		assert.Equal(t, 1, strings.Count(body, "**`orders`**"), "the index row is named after the index, not its table")
+	})
+
+	t.Run("a table created with its indexes", func(t *testing.T) {
+		// The table and each index commit on their own, so one state for
+		// every statement would misreport a failed index; the step keeps
+		// one row.
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("orders", "create", "CREATE TABLE app.orders (id bigint PRIMARY KEY, note text); CREATE INDEX orders_note_idx ON app.orders (note);"),
+		}, nil, "")
+
+		assert.Contains(t, body, "**`orders`**\n```sql\nCREATE TABLE app.orders")
+		assert.NotContains(t, body, "**`orders_note_idx`**")
+	})
+
+	t.Run("types beside a table", func(t *testing.T) {
+		body := formatSummaryComment(apply, []*storage.Task{
+			task("order_kind", "create_type", "CREATE TYPE app.order_kind AS ENUM ('x', 'y');"),
+			task("order_status", "alter_type", "ALTER TYPE app.order_status ADD VALUE 'held';"),
+			task("orders", "alter", "ALTER TABLE app.orders ADD COLUMN note text;"),
+		}, nil, "")
+
+		assert.Contains(t, body, "Apply details (3 statements)")
+		assert.NotContains(t, body, "tables)")
+	})
+}
+
+// A step creates the order_kind type and the orders table in one transaction,
+// and the transaction fails. The apply's error names the step's table, so the
+// error stays on the orders row: it reads once, and the type's row shows only
+// the step's failed state.
+func TestFormatSummaryCommentKeepsAFailedSetsErrorOnItsTable(t *testing.T) {
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply-example-2",
+		Database:        "app",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		Engine:          "postgres",
+		Environment:     "staging",
+		State:           state.Apply.Failed,
+		ErrorMessage:    presentation.TableFailedReason("orders", "column kind is of a type that is not allowed here"),
+	}
+	body := formatSummaryComment(apply, []*storage.Task{{
+		DatabaseType: storage.DatabaseTypePostgres, Namespace: "app", TableName: "orders", DDLAction: "create", State: state.Task.Failed,
+		DDL:          "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL);",
+		ErrorMessage: "column kind is of a type that is not allowed here",
+	}}, nil, "")
+
+	assert.Contains(t, body, "**`order_kind`**")
+	assert.Contains(t, body, "**`orders`**")
+	assert.Equal(t, 1, strings.Count(body, "column kind is of a type that is not allowed here"), "the step's error reads once:\n%s", body)
+	assert.Contains(t, body, "table orders failed: column kind")
 }

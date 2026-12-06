@@ -36,7 +36,7 @@ func TestLocalClientPostgresApplyRunsARepeatedStatementWithItsOwnRecord(t *testi
 	_, storageDSN := setupMySQLContainer(t)
 	setupStorageSchema(t, storageDSN)
 	cleanupTasks(t, storageDSN)
-	targetDSN, targetDB := testutil.StartPostgres(t, database)
+	targetDSN, targetDB := testutil.StartSharedPostgres(t, database)
 	_, err := targetDB.ExecContext(t.Context(), `
 		CREATE TABLE public.accounts (id bigint PRIMARY KEY, display_name text);
 		INSERT INTO public.accounts VALUES (1, 'Ada'), (2, 'Grace');

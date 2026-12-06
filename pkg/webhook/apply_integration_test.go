@@ -79,7 +79,7 @@ func TestE2EApplyWithChanges(t *testing.T) {
 		assert.Contains(t, body, "CREATE TABLE")
 		assert.Contains(t, body, dbName)
 		assert.Contains(t, body, "Lock acquired by")
-		assert.Contains(t, body, "Applying automatically")
+		assert.Contains(t, body, "Applying now")
 	case <-time.After(30 * time.Second):
 		require.FailNow(t, "timed out waiting for apply plan comment")
 	}
@@ -144,7 +144,7 @@ func TestE2EApplyRejectedOnClosedPR(t *testing.T) {
 	case body := <-result.comments:
 		assert.Contains(t, body, "PR Is Closed")
 		assert.Contains(t, body, "open PRs")
-		assert.NotContains(t, body, "Applying automatically")
+		assert.NotContains(t, body, "Applying now")
 	case <-time.After(30 * time.Second):
 		require.FailNow(t, "timed out waiting for closed-PR rejection comment")
 	}
@@ -1464,7 +1464,7 @@ func TestE2EApplyStaleLockReacquire(t *testing.T) {
 	case body := <-result.comments:
 		assert.Contains(t, body, "## Schema Change Apply")
 		assert.Contains(t, body, "Lock acquired by")
-		assert.Contains(t, body, "Applying automatically")
+		assert.Contains(t, body, "Applying now")
 	case <-time.After(30 * time.Second):
 		require.FailNow(t, "timed out waiting for apply plan comment")
 	}
@@ -1558,8 +1558,8 @@ func TestE2EApplyUsesCustomServerEnvironmentOrder(t *testing.T) {
 	select {
 	case body := <-result.comments:
 		assert.Contains(t, body, "Apply Blocked")
-		assert.Contains(t, body, "Production")
-		assert.Contains(t, body, "Apply production first")
+		assert.Contains(t, body, "**Production database with pending schema changes**: `"+dbName+"`")
+		assert.Contains(t, body, "schemabot apply -e production -d "+dbName+"\n")
 	case <-time.After(30 * time.Second):
 		require.FailNow(t, "timed out waiting for custom-order blocked comment")
 	}
@@ -1809,11 +1809,11 @@ func TestE2EApplyExecutesAutomatically(t *testing.T) {
 	h.ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code)
 
-	// First comment: plan with "Applying automatically"
+	// First comment: plan with "Applying now"
 	select {
 	case body := <-result.comments:
 		assert.Contains(t, body, "## Schema Change Apply")
-		assert.Contains(t, body, "Applying automatically")
+		assert.Contains(t, body, "Applying now")
 	case <-time.After(30 * time.Second):
 		require.FailNow(t, "timed out waiting for auto-confirm plan comment")
 	}
@@ -1868,7 +1868,7 @@ func TestE2EApplyAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code)
 
 	// Drain all comments posted during the delivery: we expect at least one
-	// rejection comment and zero "Applying automatically" comments.
+	// rejection comment and zero "Applying now" comments.
 	deadline := time.After(30 * time.Second)
 	var rejection string
 	for {
@@ -1944,7 +1944,7 @@ func TestE2EApplyAutoConfirmRejectsStaleBaseSchema(t *testing.T) {
 		assert.Contains(t, body, "Apply rejected — base schema is newer")
 		assert.Contains(t, body, "`schema`")
 		assert.Contains(t, body, "Merge or rebase")
-		assert.NotContains(t, body, "Applying automatically")
+		assert.NotContains(t, body, "Applying now")
 	case <-time.After(30 * time.Second):
 		require.FailNow(t, "timed out waiting for base-schema rejection")
 	}

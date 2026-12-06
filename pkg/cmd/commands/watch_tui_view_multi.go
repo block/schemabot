@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/glyph"
@@ -289,4 +289,5 @@ func (m WatchModel) writeMultiDeploymentFooter(b *strings.Builder, model present
 		b.WriteString(dimStyle.Render("ESC to detach"))
 		b.WriteString("\n")
 	}
+	b.WriteString(m.cancelConfirmationFooter())
 }

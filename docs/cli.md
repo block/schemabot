@@ -43,8 +43,12 @@ $ schemabot init -d shop -e staging --type mysql --dsn env:APP_DSN --storage-dsn
 ```
 
 Keep the connection variable names stable on retries. Correct their values for
-credential or address mistakes. To use a different state database, choose a new
-`--runtime` and `--profile`; an existing runtime's durable state is never replaced.
+credential or address mistakes. A runtime keeps one state database and never
+replaces it. A second database on the server that holds the runtime's
+`--integrated` state joins that runtime: run `init --integrated` again with its
+own `--dsn`, naming the same host and port. Every database's connection
+variable then has to be set wherever the runtime starts. To keep a database's
+state somewhere else, choose a new `--runtime` and `--profile`.
 Use a local filesystem that supports exclusive directory rename for `--schema-dir`.
 
 ## Manage a local runtime
@@ -474,7 +478,8 @@ $ schemabot plan -s ./schema -e staging
 
 Staging
      ~ orders
-       ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
 
 📋 Plan: 1 table to alter
 ```
@@ -482,6 +487,11 @@ Staging
 Planning does not apply DDL, but it stores a proposed change and requires
 write access. Leaving out `-e` plans for all environments registered for the
 database. Specify it when you want to review one target.
+
+Planning time grows with the number of tables, so a schema with thousands of
+tables can take minutes to plan. A plan, apply, or rollback plan may take up to
+10 minutes. One that takes longer stops, and the server answers that it ran out
+of time rather than failing with a bare timeout.
 
 ![CLI plan and progress through a completed schema change](../assets/cli-plan-apply.gif)
 
@@ -645,7 +655,11 @@ attention refuses the apply first. So after you fix a target that needed
 attention and plan again, the plan can still list a target the apply refuses.
 
 A database lock can also block a new apply. Inspect the owner and ongoing
-work before releasing it. `apply` and `rollback` release a lock they took
+work before releasing it. `apply` and `rollback` send the lock they hold with
+the schema change. If that lock was released, or released and taken again,
+before the server records the apply, the server refuses it and queues nothing,
+rather than running it with no lock; run the command again, and it takes the
+lock again. `apply` and `rollback` release a lock they took
 themselves when the schema change was never submitted: the server refused it,
 or you pressed Ctrl-C before it was sent. A server error or a lost connection
 leaves it unknown whether the apply started, so the lock stays held. A lock
@@ -773,7 +787,8 @@ $ schemabot progress apply-example-73
   ── shop ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-       ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
        • Rows: 6,000,000 / 10,000,000 · ETA: 8m
        • ℹ️ Throttled: commit-latency 120ms >= 100ms · backing off while database writes commit slowly
 
@@ -877,7 +892,9 @@ and table files under `schema/commerce/` for the `commerce` keyspace.
 Use `--defer-deploy` to review the deploy request before starting deployment.
 The animation confirms the apply with `yes`, then uses **Enter** at the deploy
 prompt. During copying, **Esc** detaches and **c** cancels the deploy request
-permanently; PlanetScale cancellation cannot be resumed.
+permanently; PlanetScale cancellation cannot be resumed. Because of that, **c**
+asks first, and **y** cancels. Any other key keeps the deploy request running,
+and **Ctrl+C** detaches as usual.
 
 The CLI and PlanetScale console control the same deployment, with PlanetScale
 as the source of truth. You can run the cutover, revert, or close the revert window
@@ -895,7 +912,8 @@ $ schemabot progress apply-example-84
   ── commerce ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜ 72.50%
-       ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
        • Rows: 2,900,000 / 4,000,000 · ETA: 2m 45s
        • Shards: 4 (3 copying, 1 complete)
            ✓ -40: 1,000,000 rows
@@ -941,7 +959,15 @@ watches it end. That includes a rollout that ended `failed` while the cancel
 was still pending to end its other parts. A new apply is refused until then. When the engine declines
 the cancel, for example a PostgreSQL step that commits or fails on its own, it
 prints `Cancel did not take effect` with the engine's reason: the change keeps
-running and finishes on its own. When another part of a rollout had already
+running and finishes on its own, and the command exits 1. When the apply's
+progress already says the running step cannot be cancelled and no table is
+pending behind it, `cancel` prints `Cancel not sent` with the engine's reason
+before asking for confirmation, and sends nothing. That reads the progress the
+drive last saved, so the output also names `cancel -y`, which sends the cancel
+anyway for the engine to decide. With a table still pending, it asks as usual:
+the cancel waits for the running table and ends the change before the next one
+starts. It also exits 1 when
+the confirmation is not answered `yes`, since nothing is cancelled. When another part of a rollout had already
 failed, the cancel ends the parts still running and the apply ends `failed`; it
 prints `Cancel took effect` and the `progress` command that shows what failed.
 The counts are tables, not steps.
@@ -980,7 +1006,8 @@ $ schemabot status apply-example-73
   ── shop ──
 
      ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-       ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_status`(`status`);
 ```
 
 ### Review a rollback before running it
@@ -1009,7 +1036,8 @@ Rollback Plan
 The following changes will be applied to rollback:
 
   orders (alter):
-    ALTER TABLE `orders` DROP INDEX `idx_status`;
+    ALTER TABLE `orders`
+        DROP INDEX `idx_status`;
 ⛔ Apply blocked: 1 unsafe change(s) detected
   1. orders: Index "idx_status" should be made invisible before dropping to ensure it's not needed
 
@@ -1033,7 +1061,8 @@ Rollback Plan
 The following changes will be applied to rollback:
 
   orders (alter):
-    ALTER TABLE `orders` DROP INDEX `idx_status`;
+    ALTER TABLE `orders`
+        DROP INDEX `idx_status`;
 
 🚨 Unsafe Changes (--allow-unsafe enabled)
 
@@ -1065,7 +1094,8 @@ Rollback Plan
 The following changes will be applied to rollback:
 
   orders (alter):
-    ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+    ALTER TABLE `orders`
+        ADD INDEX `idx_status`(`status`);
 
 Do you want to apply this rollback? Only 'yes' will be accepted: yes
 🔒 Lock acquired for shop (mysql)
@@ -1512,13 +1542,15 @@ specific state. The bar is 20 squares wide; filled squares represent percent com
 **Copying rows** — blue bar with percent, row counts, and ETA while the estimate still holds:
 ```
   orders: 🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 32% (71,436/221,193 rows) ETA 5m 30s
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Copying rows after estimate exceeded** — full-width activity indicator with no percentage:
 ```
   orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 Finalizing copy
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
        • Rows copied: 145,000 so far
        • ℹ️ More rows than initially estimated, copying is still active and will continue
 ```
@@ -1526,7 +1558,8 @@ specific state. The bar is 20 squares wide; filled squares represent percent com
 **Catching up** — blue bar at 100% with the first-drain label:
 ```
   orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Catching up on accumulated changes...
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
        • Rows copied: 1,466,232
 ```
 
@@ -1534,64 +1567,74 @@ specific state. The bar is 20 squares wide; filled squares represent percent com
 (indeterminate "Checksumming to verify data..." before that):
 ```
   orders: 🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 🔍 Checksumming to verify data (21%)
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
        • Rows verified: 321,450 / 1,466,232
 ```
 
 **Post-checksum** — blue bar at 100% with the second-drain label:
 ```
   orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 ⏩ Data verified, applying final changes...
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
        • Rows copied: 1,466,232
 ```
 
 **Queued** (pending, not yet started) — empty bar:
 ```
   products: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ queued
-            ALTER TABLE `products` ADD COLUMN `weight` decimal(10,2)
+            ALTER TABLE `products`
+                ADD COLUMN `weight` decimal(10,2)
 ```
 
 **Starting** (running but no row data yet):
 ```
   users: ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ starting...
-         ALTER TABLE `users` ADD COLUMN `phone` varchar(20)
+         ALTER TABLE `users`
+             ADD COLUMN `phone` varchar(20)
 ```
 
 **Waiting for cutover** — yellow bar at 100%:
 ```
   orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Cutting over** — blue bar at 100% with spinner (the engine is working again, so the
 bar returns to blue):
 ```
   orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦 🔄 Cutting over...
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Complete** — green bar at 100%:
 ```
   orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Stopped** — orange bar at the progress when stop occurred:
 ```
   orders: 🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 32%
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Failed** — red bar at the progress when failure occurred:
 ```
   orders: 🟥🟥🟥🟥🟥⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ❌ Failed
-          ALTER TABLE `orders` ADD COLUMN `discount` int NOT NULL DEFAULT 0
+          ALTER TABLE `orders`
+              ADD COLUMN `discount` int NOT NULL DEFAULT 0
 ```
 
 **Cancelled** (sequential mode — earlier table failed, this one never ran):
 ```
   products: ⊘ Cancelled (not started)
-            ALTER TABLE `products` ADD COLUMN `weight` decimal(10,2)
+            ALTER TABLE `products`
+                ADD COLUMN `weight` decimal(10,2)
 ```
 
 #### Status line (above tables)
@@ -1661,8 +1704,8 @@ $ schemabot databases --json
 }
 ```
 
-A `--json` command that fails exits non-zero and writes the error to stdout
-as JSON, in place of the text error on stderr. That includes a failure to
+A command run with `--json` or `-o json` that fails exits non-zero and writes
+the error to stdout as JSON, in place of the text error on stderr. That includes a failure to
 resolve the server or its token before the command runs. A command whose
 response already carries the failure, such as a refused `storage apply`, a
 `checks backfill` that needs attention, or a `plan` that apply would refuse,
@@ -1685,7 +1728,10 @@ $ echo $?
 
 `apply -o json` and `rollback -o json` control their progress stream; it is not
 a single JSON response for the entire command, which also prints the plan and
-other messages.
+other messages. A refusal or failure ends the stream with the JSON error above,
+written on one line like the stream's other objects. An unsafe
+change without `--allow-unsafe` is refused with the code
+`unsafe_opt_in_required`, the same code the API gives it.
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 
@@ -1722,15 +1768,18 @@ A refused command prints no acknowledgement. It writes the refusal to stdout
 as the JSON error shown above and exits non-zero.
 
 `cancel --json` needs `--auto-approve`, since it cannot ask, and a cancel
-cannot be undone. It waits briefly for the cancel to settle, as it does
-without `--json`, and reports the state the apply ended in as `end_state`:
+cannot be undone. The step running now may decline a cancel. In that case,
+without `--auto-approve`, it sends nothing and reports `declined` with the
+step's `reason` rather than asking for the flag. Once it sends the cancel, it
+waits briefly for the cancel to settle, as it does without `--json`, and
+reports the state the apply ended in as `end_state`:
 
 | `outcome` | Meaning |
 |---|---|
 | `cancelled` | The apply ended cancelled |
 | `took_effect` | The cancel ended every part still running, and the apply ended `failed` because another part had already failed |
 | `overtaken` | The apply ended on its own before the cancel acted |
-| `declined` | The schema change declined the cancel and keeps running; `reason` says why |
+| `declined` | The schema change declined the cancel and keeps running; `reason` says why. The command exits 1 |
 | `requested` | The cancel is recorded and had not acted when the wait ran out. `end_state` is set when the apply already ended `failed` and the cancel has yet to end the parts still running |
 
 `unlock --json` names the database and type rather than an apply. Its

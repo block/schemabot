@@ -50,7 +50,7 @@ func TestMain(m *testing.M) {
 }
 
 // runWithSharedMySQL runs the package tests and then terminates the shared
-// MySQL server if any test started it. TerminateContainer is nil-safe, so the
+// MySQL and PostgreSQL servers if any test started them. TerminateContainer is nil-safe, so the
 // deferred call is a no-op when no test needed MySQL, and it also reaps a
 // container that startSharedMySQL handed back alongside an error.
 func runWithSharedMySQL(m *testing.M) int {
@@ -59,7 +59,7 @@ func runWithSharedMySQL(m *testing.M) int {
 			log.Printf("terminate shared mysql container: %v", err)
 		}
 	}()
-	return m.Run()
+	return testutil.RunWithSharedPostgres(m)
 }
 
 // sharedMySQLDSN returns the root DSN of the shared server, booting it on the

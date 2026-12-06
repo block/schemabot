@@ -141,7 +141,7 @@ func TestLogEmitter_EmitApplySummaryCountsCancelledAndReverted(t *testing.T) {
 	}
 
 	plain := stripANSI(captureOutput(t, func() {
-		e.emitApplySummary(state.Apply.Cancelled, tableStates, time.Now(), "")
+		e.emitApplySummary(state.Apply.Cancelled, tableStates, time.Now(), time.Time{}, time.Time{}, "")
 	}))
 
 	assert.Contains(t, plain, "Apply cancelled")
@@ -548,6 +548,37 @@ func TestProgressPoller_RetryLineNamesTheCappedRetryAfterHeader(t *testing.T) {
 			assert.Equal(t, tc.want+"HTTP 503: "+proxyUnavailable+"\n", stderr)
 		})
 	}
+}
+
+// The retry warning prints its cause as plain text on the warning's own line,
+// so a server message cannot add a line under it or act on the terminal.
+func TestPrintProgressRetry_CauseStaysOnOneLineAsPlainText(t *testing.T) {
+	stderr := captureStderr(t, func() {
+		printProgressRetry(progressRetry{err: errors.New(hostileRefusalText), attempt: 1, wait: 4 * time.Second})
+	})
+
+	for _, r := range hostileRefusalRunes {
+		assert.NotContains(t, stderr, r)
+	}
+	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: refused]8;;evil by the server today[2J\n", stderr)
+}
+
+// A proxy's error page that spans several lines reaches the retry warning
+// through the CLI's HTTP client, which has already removed its control runes
+// but kept its line breaks. The warning still prints it on its own line.
+func TestPrintProgressRetry_MultiLineServerPageStaysOnOneLine(t *testing.T) {
+	poller, _ := proxiedProgressPoller(t,
+		proxyResponse{status: http.StatusServiceUnavailable, body: "<html><body>\n<h1>503\x1b[2J Service Unavailable</h1>\n</body></html>"},
+		proxyResponse{status: http.StatusOK, body: runningProgressBody()},
+	)
+
+	var err error
+	stderr := captureStderr(t, func() {
+		_, err = poller.next(printProgressRetry)
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "Progress unavailable (attempt 1/10), retrying in 4s: HTTP 503: <html><body> <h1>503[2J Service Unavailable</h1> </body></html>\n", stderr)
 }
 
 // The log watch reports a capped Retry-After header as its own field, names a

@@ -43,6 +43,7 @@ import (
 	"github.com/block/schemabot/pkg/panicsafe"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/secrets"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
 	"github.com/block/schemabot/pkg/storage/postgresstore"
@@ -66,6 +67,18 @@ type options struct {
 	// this server, and the local one carries boundaries the normal one does
 	// not (AZ-6).
 	localHosted bool
+	// pollDeliveries reads GitHub's events from the App's delivery log
+	// instead of waiting for webhooks.
+	pollDeliveries bool
+}
+
+// WithDeliveryPolling makes the server read its GitHub App's events from the
+// App's webhook delivery log instead of waiting for GitHub to send them. It is
+// for a server GitHub cannot reach, such as one on a laptop: the server only
+// makes outbound requests to GitHub, with nothing in between. It refuses an
+// App whose webhook points at a server, which already acts on those events.
+func WithDeliveryPolling() Option {
+	return func(o *options) { o.pollDeliveries = true }
 }
 
 // withLocalHosting marks the server as hosted by the local runtime. It is
@@ -174,7 +187,14 @@ func versionFromBuildInfo(info *debug.BuildInfo) string {
 }
 
 type webhookRuntime struct {
-	handler                        http.Handler
+	handler http.Handler
+	// appName and appID name the App when the server runs as exactly one;
+	// appName is empty for a server configured with a single unnamed App.
+	appName string
+	appID   int64
+	// newDeliveryPoller builds a reader of an App's delivery log that hands
+	// each event to the webhook handler. It is nil when GitHub is off.
+	newDeliveryPoller              func(appName string, appID int64) (*webhook.DeliveryPoller, error)
 	startDurableWebhookDispatch    func(context.Context)
 	stopDurableWebhookDispatch     func()
 	drainInProcessWebhookWork      func(context.Context)
@@ -433,6 +453,31 @@ func listenForServe(ctx context.Context, name, port string) (net.Listener, error
 	return listener, nil
 }
 
+// listenOnLoopback binds a port on 127.0.0.1 only.
+func listenOnLoopback(ctx context.Context, name, port string) (net.Listener, error) {
+	var lc net.ListenConfig
+	listener, err := lc.Listen(ctx, "tcp", "127.0.0.1:"+port)
+	if err != nil {
+		return nil, fmt.Errorf("listen for %s server on 127.0.0.1 port %s: %w", name, port, err)
+	}
+	return listener, nil
+}
+
+// listener returns how Run binds its ports. A server that reads its GitHub
+// events from the App's delivery log runs where GitHub cannot reach it, such
+// as on a laptop, so its API and metrics listen on loopback only: nothing is
+// meant to reach it from outside the machine.
+func (s *Server) listener() func(ctx context.Context, name, port string) (net.Listener, error) {
+	switch {
+	case s.listen != nil:
+		return s.listen
+	case s.pollDeliveries:
+		return listenOnLoopback
+	default:
+		return listenForServe
+	}
+}
+
 // serveUntilShutdown serves a built server on Run's listeners until runCtx ends
 // or a listener fails, then shuts it down.
 //
@@ -467,18 +512,18 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	// RPC or claimed an apply, a webhook delivery or a lease. Until a server
 	// serves a listener, nothing else closes it, so a failed bind closes the
 	// ones already bound.
-	listen := srv.listen
-	if listen == nil {
-		listen = listenForServe
-	}
+	listen := srv.listener()
 	var bound []net.Listener
+	releaseBound := func(err error) error {
+		for _, earlier := range bound {
+			err = errors.Join(err, earlier.Close())
+		}
+		return err
+	}
 	bind := func(name, port string) (net.Listener, error) {
 		listener, err := listen(runCtx, name, port)
 		if err != nil {
-			for _, earlier := range bound {
-				err = errors.Join(err, earlier.Close())
-			}
-			return nil, err
+			return nil, releaseBound(err)
 		}
 		bound = append(bound, listener)
 		return listener, nil
@@ -501,6 +546,16 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	metricsListener, err := bind("metrics", metricsPort)
 	if err != nil {
 		return err
+	}
+	errCh := make(chan error, 4)
+	// The delivery log is checked here, before anything starts: an App that
+	// another server already acts on ends startup before any work is claimed.
+	var poller *webhook.DeliveryPoller
+	if srv.pollDeliveries {
+		poller, err = srv.openDeliveryPoller(runCtx)
+		if err != nil {
+			return releaseBound(err)
+		}
 	}
 
 	if grpcServer != nil {
@@ -535,7 +590,6 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		IdleTimeout:  60 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
 	go func() {
 		srv.logger.Info("starting http server", "port", port)
 		if err := server.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -549,27 +603,43 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		}
 	}()
 
+	if poller != nil {
+		poller.Start(backgroundCtx)
+	}
+
 	// Wait for the run context to end — a shutdown signal or the caller
-	// cancelling — or for a fatal server error.
+	// cancelling — or for a fatal server error. Both shut the server down the
+	// same way below, so a listener that fails still drains the work in
+	// flight, and the run returns the error that ended it.
+	var runErr error
 	select {
 	case <-runCtx.Done():
 		logShutdownCause(runCtx, srv.logger, signalled)
 	case err := <-errCh:
-		return err
+		runErr = err
+		srv.logger.Error("server listener failed; shutting the server down", "error", err)
 	}
 
 	// The drives keep running until Close, but new claims stop here: an idle
-	// driver that claimed during the listener drains below would start an
-	// engine only for Close to halt it and hand the apply to a peer.
+	// driver that claimed during the drains below would start an engine only
+	// for Close to halt it and hand the apply to a peer.
 	srv.svc.StopClaiming()
 
-	// Graceful shutdown of both HTTP servers; Server.Close (deferred) releases
-	// the rest.
+	// Graceful shutdown of the delivery poller and both HTTP servers, within
+	// one budget; Server.Close (deferred) releases the rest.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// No delivery is read from the log once shutdown begins; one in hand
+	// finishes first, as a webhook request in flight does.
+	if poller != nil {
+		deadline, _ := shutdownCtx.Deadline()
+		poller.Stop(time.Until(deadline))
+	}
+
 	srv.logger.Info("shutting down server")
-	return errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
+	shutdownErr := errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
+	return errors.Join(runErr, shutdownErr)
 }
 
 // Server is a built but not-yet-listening SchemaBot server. Build constructs it
@@ -620,6 +690,8 @@ type Server struct {
 	// localHosted marks a server the local runtime hosts, which carries
 	// boundaries a normally hosted one does not (AZ-6).
 	localHosted bool
+	// pollDeliveries is WithDeliveryPolling.
+	pollDeliveries bool
 	// version is the build's SchemaBot version as the logs carry it, which
 	// means it may be the unidentifiable-build sentinel. Storage schema
 	// reports attribute this binary's embedded files to it, and take it
@@ -871,6 +943,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		storageDSN:      storageDSN,
 		version:         version,
 		localHosted:     o.localHosted,
+		pollDeliveries:  o.pollDeliveries,
 	}
 
 	if err := srv.registerStorageSchema(svc); err != nil {
@@ -1632,6 +1705,8 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 		stopDurableWebhookDispatch:     handler.StopDurableWebhookDispatch,
 		drainInProcessWebhookWork:      handler.DrainInProcessWebhookWork,
 		handler:                        handler,
+		appID:                          creds.AppID,
+		newDeliveryPoller:              handler.NewDeliveryPoller,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    []*ghclient.QuotaProbe{newQuotaProbe(serverConfig, ghClient, "default", logger)},
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
@@ -1695,6 +1770,8 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		cfg  api.GitHubAppConfig
 	}
 	entries := make([]appEntry, 0, len(appsByID))
+	var soleAppName string
+	var soleAppID int64
 	for id, app := range appsByID {
 		entries = append(entries, appEntry{id: id, name: app.Name, cfg: app.Config})
 	}
@@ -1732,6 +1809,12 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 			ghclient.WithListenOnlyRepos(serverConfig),
 			ghclient.WithQuotaReserve(e.cfg.QuotaReserve))
 		clients[e.name] = appClient
+		if len(entries) == 1 {
+			// serve --poll reads one App's delivery log, which is
+			// unambiguous only when the config names one App.
+			soleAppName = e.name
+			soleAppID = e.id
+		}
 		quotaProbes = append(quotaProbes, newQuotaProbe(serverConfig, appClient, e.name, logger))
 		secretsByApp[e.name] = []byte(secret)
 		appByID[e.id] = e.name
@@ -1773,6 +1856,9 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 		handler:                        handler,
 		reconcileTerminalApplyOutcomes: handler.ReconcileTerminalApplyOutcomes,
 		quotaProbes:                    quotaProbes,
+		appName:                        soleAppName,
+		appID:                          soleAppID,
+		newDeliveryPoller:              handler.NewDeliveryPoller,
 		startMergeGateProcessor:        handler.StartMergeGateProcessor,
 		stopMergeGateProcessor:         handler.StopMergeGateProcessor,
 	}, nil
@@ -1988,6 +2074,14 @@ func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *s
 // admits its members to the write tier, with per-database enforcement in the
 // handlers.
 func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
+	// Embedders can pass a config that never went through the config
+	// loader's validation. Validate it here, before choosing an
+	// authenticator, so a rule the loader enforces, such as tokens listed
+	// under another auth type, also holds for them rather than leaving the
+	// API to a type that ignores the tokens.
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid auth config: %w", err)
+	}
 	switch cfg.Type {
 	case "", "none":
 		logger.Info("API authentication disabled — all requests allowed; write operations will be logged and counted so unauthenticated mutating traffic stays visible")
@@ -2047,7 +2141,36 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 		}
 		logger.Info("forward-auth authentication enabled")
 		return authz, nil
+	case "token":
+		return buildTokenAuthorizer(ctx, cfg.Tokens, logger)
 	default:
 		return nil, fmt.Errorf("auth type %q is not yet supported", cfg.Type)
 	}
+}
+
+// buildTokenAuthorizer resolves each named token's secret reference and builds
+// the token authenticator. A reference that fails to resolve stops startup, so
+// a missing secret never leaves the API open.
+func buildTokenAuthorizer(ctx context.Context, configs []api.APITokenConfig, logger *slog.Logger) (auth.Authorizer, error) {
+	tokens := make([]auth.NamedToken, 0, len(configs))
+	readOnly := 0
+	for _, cfg := range configs {
+		value, err := secrets.ResolveContext(ctx, cfg.Token, "")
+		if err != nil {
+			return nil, fmt.Errorf("resolve API token %q: %w", cfg.Name, err)
+		}
+		if value == "" {
+			return nil, fmt.Errorf("resolve API token %q: its secret reference resolved to an empty value", cfg.Name)
+		}
+		if cfg.ReadOnly() {
+			readOnly++
+		}
+		tokens = append(tokens, auth.NamedToken{Name: cfg.Name, Value: value, ReadOnly: cfg.ReadOnly()})
+	}
+	authz, err := auth.NewTokenAuthorizer(tokens, logger)
+	if err != nil {
+		return nil, fmt.Errorf("build API token authentication: %w", err)
+	}
+	logger.Info("API token authentication enabled", "tokens", len(tokens), "read_only_tokens", readOnly)
+	return authz, nil
 }

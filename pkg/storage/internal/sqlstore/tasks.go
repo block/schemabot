@@ -28,7 +28,7 @@ import (
 const taskColumns = `id, task_identifier, apply_id, apply_operation_id, plan_id, database_name, database_type,
 	namespace, table_name, shard, ddl, ddl_action,
 	engine, repository, pull_request, environment, state, error_message, options, attempt,
-	rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts,
+	rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts, constraints_removed,
 	is_instant, engine_migration_id, plan_change_ordinal,
 	started_at, completed_at, created_at, updated_at`
 
@@ -173,6 +173,7 @@ var taskUpdateAssignments = []JoinedUpdateAssignment{
 	{Column: "execution_mode", Expr: "?"},
 	{Column: "mode_reason", Expr: "?"},
 	{Column: "cutover_attempts", Expr: "?"},
+	{Column: "constraints_removed", Expr: "?"},
 	{Column: "is_instant", Expr: "?"},
 	{Column: "engine_migration_id", Expr: "?"},
 	{Column: "ddl", Expr: "?"},
@@ -259,7 +260,7 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 	boundEngineReportedFields(task)
 	args := []any{
 		task.State, nullString(storedMessage(ctx, "tasks.error_message", task.ErrorMessage, task.LogAttrs)), nullJSON(task.Options), task.Attempt,
-		task.RowsCopied, task.RowsTotal, task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts,
+		task.RowsCopied, task.RowsTotal, task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts, task.ConstraintsRemoved,
 		task.IsInstant, nullString(task.EngineMigrationID), task.DDL,
 		task.StartedAt, task.CompletedAt,
 		task.ID,
@@ -634,6 +635,7 @@ func (s *taskStore) GetByApplyID(ctx context.Context, applyID int64) ([]*storage
 					AND ao.operation_key = CONCAT(t.namespace, '/', t.shard, '/', COALESCE(t.table_name, ''))
 				)
 			)
+		-- Keep this order in sync with storage.CompareTasksInPlanOrder.
 		ORDER BY t.created_at, t.id
 	`, applyID, storage.ApplyOperationKindWork)
 	if err != nil {
@@ -874,10 +876,12 @@ func (s *taskStore) directTableOwners(ctx context.Context, ref storage.TableRef)
 }
 
 // newObjectSetCandidateFilter selects the tasks that may hold a set of new
-// objects creating the table in a ref. The leading columns are the prefix of
-// the tasks index. A set is stored under a table, creates a type and a table,
-// and mentions the table's name, so a task that lacks any of these, such as a
-// standalone CREATE TYPE, is left out before its DDL is read. The text matches
+// objects creating or adding columns to the table in a ref. The leading
+// columns are the prefix of the tasks index. A set is stored under a table,
+// either creates a type and then creates or alters a table, or creates two
+// tables, and mentions the table's name, so a task that lacks any of these,
+// such as a standalone CREATE TYPE or one table with its indexes, is left out
+// before its DDL is read. The text matches
 // are on the lowercased DDL, and the name's pattern spans a doubled quote, so
 // a name that has to be quoted in the DDL ("Refund""Items") still matches. A
 // match is only a candidate; parsing decides.
@@ -885,21 +889,21 @@ const newObjectSetCandidateFilter = `
 		database_name = ? AND database_type = ? AND environment = ?
 		  AND table_name != '' AND table_name != ?
 		  AND repository != '' AND pull_request > 0
-		  AND LOWER(ddl) LIKE ? ESCAPE '!'
-		  AND LOWER(ddl) LIKE ? ESCAPE '!'
+		  AND (LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!' OR LOWER(ddl) LIKE ? ESCAPE '!')
 		  AND LOWER(ddl) LIKE ? ESCAPE '!'`
 
 func newObjectSetCandidateArgs(ref storage.TableRef) []any {
 	return []any{ref.Database, ref.DatabaseType, ref.Environment, ref.TableName,
-		"%create type%", "%create table%", newObjectSetNamePattern(ref.TableName)}
+		"%create type%create table%", "%create type%alter table%", "%create table%create table%", newObjectSetNamePattern(ref.TableName)}
 }
 
 // newObjectSetOwners returns the pull requests whose stored set of new
-// objects creates the table in ref under another table's task.
+// objects creates the table in ref, or adds columns to it, under another
+// table's task.
 //
 // It reads the candidate tasks of the pull requests that stored one most
 // recently, within storage.NewObjectSetCandidateLimit, and parses each to
-// confirm it creates the table. A candidate that cannot be read as a set
+// confirm it creates or alters the table. A candidate that cannot be read as a set
 // counts as an owner, the direction that names a pull request rather than
 // missing the one that created the table.
 func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef) ([]storage.TableOwner, error) {
@@ -946,7 +950,7 @@ func (s *taskStore) newObjectSetOwners(ctx context.Context, ref storage.TableRef
 			owners = append(owners, owner)
 			continue
 		}
-		if slices.Contains(set.Tables, ref.TableName) {
+		if slices.Contains(set.Tables, ref.TableName) || slices.Contains(set.Alters, ref.TableName) {
 			owners = append(owners, owner)
 		}
 	}
@@ -1562,6 +1566,7 @@ func scanTaskInto(s scanner) (*storage.Task, error) {
 		&task.ExecutionMode,
 		&modeReason,
 		&task.CutoverAttempts,
+		&task.ConstraintsRemoved,
 		&task.IsInstant,
 		&engineMigrationID,
 		&task.PlanChangeOrdinal,

@@ -4,7 +4,7 @@
 
 <h1 align="center">SchemaBot</h1>
 
-<p align="center"><b>Ship schema changes as fast as your code, with the safety net your database deserves</b></p>
+<p align="center"><b>The agent-first schema platform</b><br>Database schema changes, safe for autonomous agents at any scale.</p>
 
 <p align="center">
   <a href="https://github.com/block/schemabot/actions/workflows/vulncheck.yaml?query=branch%3Amain"><img alt="Vulnerability Scan" src="https://github.com/block/schemabot/actions/workflows/vulncheck.yaml/badge.svg?branch=main" /></a>
@@ -23,7 +23,9 @@
 
 ---
 
-SchemaBot is declarative and GitOps-driven: SQL files in your repository provide a shared source of truth across environments. It compares those files with the live database, shows the exact change, and applies it through pull requests or a CLI.
+SchemaBot is declarative and GitOps-driven. Describe the schema you want in your repository, and SchemaBot works out how to get there. From a weekend project to a production fleet, agents and engineers change the schema from a terminal or a pull request, and SchemaBot enforces your policies and runs it safely. Destructive changes need an explicit opt-in, and guardrails live on the server, not in the agent's prompt.
+
+Block runs its production schema change traffic on SchemaBot, across more than 700 databases, from small internal tools to the systems that move money.
 
 ## The PR workflow
 
@@ -43,8 +45,6 @@ SchemaBot is declarative and GitOps-driven: SQL files in your repository provide
 
 [Get started with the CLI](./docs/cli.md) · [Explore your database fleet](./docs/schema-intelligence.md)
 
-Block runs SchemaBot for the majority of its production schema changes, including MySQL tables spanning terabytes and Vitess databases with hundreds of shards.
-
 ## Your policies, enforced
 
 Review the proposed SQL before it runs. Configure who can apply it and which environments it must pass through.
@@ -60,7 +60,7 @@ These are PR workflow gates. Direct CLI and API calls use [server permissions](.
 
 These boundaries matter just as much for a coding agent as for a person. Give agents [schema context and scoped access](./docs/ai-agents.md) while keeping policy on the server. The [SchemaBot agent skill](./skills/schemabot/SKILL.md) teaches an agent the whole workflow and ships the boundaries with it.
 
-## Quick Start
+## Quick start
 
 Install with [Homebrew](https://brew.sh/) on Apple Silicon macOS or Linux:
 
@@ -92,7 +92,7 @@ To run the PR workflow for your team, deploy the server from [Releases](#release
 
 Each sample is a disposable local database that needs nothing but Docker. The Vitess one brings up a sharded cluster, so you can watch a change land shard by shard without a PlanetScale account.
 
-Follow progress, choose cutover timing, and pause, resume, cancel, or roll back where the engine supports it. Execution methods, throttling, and recovery differ by engine; the [capability matrix](./docs/engines.md) explains the choices.
+Follow progress, choose cutover timing, and pause, resume, cancel, or roll back where the engine supports it. Execution methods, throttling, and recovery differ by engine; the [capability matrix](./docs/engines.md) explains the choices. Spirit and pg-sprite also work on their own: you can [preview and run a MySQL change with nothing but Spirit, or a PostgreSQL change with nothing but pg-sprite](./docs/building-blocks.md).
 
 ## Docs
 
@@ -107,6 +107,7 @@ Start here:
 - [AI agents](./docs/ai-agents.md): Give your agent the schema, the plan, and clear boundaries, or drop in the ready-made [agent skill](./skills/schemabot/SKILL.md)
 - [Engines](./docs/engines.md): See how changes run on [MySQL](./docs/mysql.md), [PostgreSQL](./docs/postgresql.md), and [Vitess](./docs/vitess.md)
 - [Deployments](./docs/deployments.md): Choose where SchemaBot runs, from one machine to separate planes per network
+- [Building blocks](./docs/building-blocks.md): Use Spirit and pg-sprite on their own, without SchemaBot
 - [Configuration](./docs/configuration.md): Set things up for your environment
 - [Authentication](./docs/auth.md): Choose who can read and change your databases
 

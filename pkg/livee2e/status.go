@@ -106,9 +106,19 @@ func latestApplyStatus(comments []Comment, applyID string) (ApplyStatus, bool) {
 	return latest, found
 }
 
-// firstApplyAfter returns the first apply status comment posted after the
-// comment with ID after: the apply a command started. comments must be
-// SchemaBot's alone.
+// applyComment reads the apply a status comment or a final summary comment is
+// about. An apply that finishes before SchemaBot posts its status comment
+// shows only its summary.
+func applyComment(body string) (ApplyStatus, bool) {
+	if s, ok := ParseApplyStatus(body); ok {
+		return s, true
+	}
+	return parseFinalSummary(body)
+}
+
+// firstApplyAfter returns the apply of the first status or final summary
+// comment posted after the comment with ID after: the apply a command
+// started. comments must be SchemaBot's alone.
 func firstApplyAfter(comments []Comment, after int64) (ApplyStatus, bool) {
 	var first ApplyStatus
 	var firstID int64
@@ -117,7 +127,7 @@ func firstApplyAfter(comments []Comment, after int64) (ApplyStatus, bool) {
 		if c.ID <= after {
 			continue
 		}
-		s, ok := ParseApplyStatus(c.Body)
+		s, ok := applyComment(c.Body)
 		if !ok {
 			continue
 		}
@@ -210,9 +220,15 @@ func finishedStatus(comments []Comment, applyID string) (string, bool) {
 	return "", false
 }
 
-// alreadyFinishedReply matches SchemaBot's refusal of a stop or cancel for an
-// apply that has already finished, and captures the state it finished in.
-var alreadyFinishedReply = regexp.MustCompile(`is already terminal \(current state: ([a-z_]+)\)`)
+// alreadyFinishedReplies match SchemaBot's refusal of a stop or cancel for an
+// apply that has already finished, and capture the state it finished in. The
+// first is the wording of a release that names how the apply finished; the
+// second, a release that names only its state, which a deployment can still
+// run while this check watches it.
+var alreadyFinishedReplies = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)schema change (?:was |is )?already (completed|failed|cancelled|reverted|stopped|finished as [a-z_]+), so there is nothing to`),
+	regexp.MustCompile(`is already terminal \(current state: ([a-z_]+)\)`),
+}
 
 // startRefusals maps SchemaBot's refusal of a start for a finished apply,
 // which words each state differently, to the state it names.
@@ -231,8 +247,10 @@ func refusedAsFinished(comments []Comment, after int64) (string, bool) {
 		if c.ID <= after {
 			continue
 		}
-		if m := alreadyFinishedReply.FindStringSubmatch(c.Body); m != nil {
-			return m[1], true
+		for _, reply := range alreadyFinishedReplies {
+			if m := reply.FindStringSubmatch(c.Body); m != nil {
+				return strings.TrimPrefix(m[1], "finished as "), true
+			}
 		}
 		for refusal, finished := range startRefusals {
 			if strings.Contains(c.Body, refusal) {

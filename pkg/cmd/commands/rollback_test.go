@@ -23,10 +23,10 @@ import (
 func TestRollbackPreviewUsesTargetDialect(t *testing.T) {
 	tests := []struct{ name, databaseType, sql, expected string }{
 		{"mysql multiline", "mysql", "alter table orders add column note varchar(32), add column item_count int", "ALTER TABLE `orders`\n    ADD COLUMN `note` varchar(32),\n    ADD COLUMN `item_count` int;"},
-		{"vitess", "vitess", "alter table orders add index idx_status(status)", "ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);"},
-		{"strata", "strata", "alter table orders add column note text", "ALTER TABLE `orders` ADD COLUMN `note` text;"},
+		{"vitess", "vitess", "alter table orders add index idx_status(status)", "ALTER TABLE `orders`\n    ADD INDEX `idx_status`(`status`);"},
+		{"strata", "strata", "alter table orders add column note text", "ALTER TABLE `orders`\n    ADD COLUMN `note` text;"},
 		{"postgres", "postgres", `alter table "OrderHistory" add column "Label" text, add column payload jsonb`, "ALTER TABLE \"OrderHistory\"\n    ADD COLUMN \"Label\" text,\n    ADD COLUMN payload jsonb;"},
-		{"mysql quoted values", "mysql", "\n  ALTER TABLE `INT`\n    ADD COLUMN `TEXT` varchar(64) DEFAULT 'KEEP INT, DEFAULT NULL';  \n", "ALTER TABLE `INT` ADD COLUMN `TEXT` varchar(64) DEFAULT 'KEEP INT, DEFAULT NULL';"},
+		{"mysql quoted values", "mysql", "\n  ALTER TABLE `INT`\n    ADD COLUMN `TEXT` varchar(64) DEFAULT 'KEEP INT, DEFAULT NULL';  \n", "ALTER TABLE `INT`\n    ADD COLUMN `TEXT` varchar(64) DEFAULT 'KEEP INT, DEFAULT NULL';"},
 		{"postgres literal comma", "postgres", "ALTER TABLE \"OrderHistory\"\n    ADD COLUMN \"Label\" text DEFAULT 'Keep INT, Case',\n    ADD COLUMN payload jsonb;", "ALTER TABLE \"OrderHistory\"\n    ADD COLUMN \"Label\" text DEFAULT 'Keep INT, Case',\n    ADD COLUMN payload jsonb;"},
 		{"unknown dialect", "custom", "ALTER TABLE \"OrderHistory\"\n    ADD COLUMN \"Label\" text DEFAULT 'Keep Case';", "ALTER TABLE \"OrderHistory\"\n    ADD COLUMN \"Label\" text DEFAULT 'Keep Case';"},
 	}
@@ -203,7 +203,9 @@ func TestRollbackCmd_ProceedsAndLogsWhenThePreflightFails(t *testing.T) {
 // refuses a rollout-wide rollback where members are planned on their own. So
 // the CLI states that it showed the plan every member runs, and the server's
 // rollout rendering gate does not turn away a rollback of a multi-member
-// environment from a current CLI.
+// environment from a current CLI. The rollback also names the lock row it
+// took, so the server refuses it if that lock is released before the apply
+// is recorded, rather than running it with no lock.
 func TestRollbackCmd_ApplySaysItShowedThePlanEveryMemberRuns(t *testing.T) {
 	t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
 	plan := apitypes.PlanResponse{PlanID: "plan-rollback-1", Database: "shop", DatabaseType: "mysql", Environment: "production", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` DROP COLUMN `note`"}}}}}
@@ -218,7 +220,7 @@ func TestRollbackCmd_ApplySaysItShowedThePlanEveryMemberRuns(t *testing.T) {
 		case "GET /api/locks/shop/mysql":
 			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
 		case "POST /api/locks/acquire":
-			_, err := w.Write([]byte(`{"lock":{}}`))
+			_, err := w.Write([]byte(`{"lock":{"id":57,"database":"shop","database_type":"mysql"},"created":true}`))
 			assert.NoError(t, err)
 		case "POST /api/apply":
 			var req apitypes.ApplyRequest
@@ -242,4 +244,6 @@ func TestRollbackCmd_ApplySaysItShowedThePlanEveryMemberRuns(t *testing.T) {
 	assert.Equal(t, "plan-rollback-1", req.PlanID)
 	assert.Empty(t, req.Target, "a rollback runs on every member the apply ran on")
 	assert.True(t, req.RendersRollout, "the rollback says it showed the plan every member runs")
+	require.NotNil(t, req.LockID, "the rollback names the lock it took")
+	assert.Equal(t, int64(57), *req.LockID)
 }

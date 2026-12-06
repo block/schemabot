@@ -14,7 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // captureOutput captures stdout during fn execution.
@@ -88,6 +90,8 @@ func TestLogfmtEscape(t *testing.T) {
 		{"carriage return", "line\rbreak", `line\rbreak`},
 		{"tab", "col\tcol", `col\tcol`},
 		{"mixed", "err: \"bad\"\ndetail\\end", `err: \"bad\"\ndetail\\end`},
+		{"terminal controls", hostileRefusalText, `refused]8;;evil by\r the\nserver today[2J`},
+		{"non-ASCII text", "tábla ✓", "tábla ✓"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -152,6 +156,7 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 		pct        int32
 		wantMsg    string
 		wantFields []string
+		skipFields []string
 	}{
 		{
 			name:       "completed",
@@ -191,6 +196,13 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 			wantFields: []string{"table=users"},
 		},
 		{
+			name:       "retrying",
+			status:     state.Apply.FailedRetryable,
+			wantMsg:    "Table retrying",
+			wantFields: []string{"table=users"},
+			skipFields: []string{"reason=", "status="},
+		},
+		{
 			name:       "stopped with progress",
 			status:     state.Apply.Stopped,
 			pct:        45,
@@ -221,13 +233,16 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 			}
 
 			output := captureOutput(t, func() {
-				e.emitTableStateChange(tbl, tt.status, ts)
+				e.emitTableStateChange(tbl, tt.status, ts, time.Time{})
 			})
 			plain := stripANSI(output)
 
 			assert.Contains(t, plain, tt.wantMsg)
 			for _, field := range tt.wantFields {
 				assert.Contains(t, plain, field)
+			}
+			for _, field := range tt.skipFields {
+				assert.NotContains(t, plain, field)
 			}
 			// task_id is filtered from output
 			assert.NotContains(t, plain, "task_id=")
@@ -351,7 +366,7 @@ func TestLogEmitter_EmitApplySummary(t *testing.T) {
 		}
 
 		output := captureOutput(t, func() {
-			e.emitApplySummary("completed", tableStates, time.Now().Add(-2*time.Minute), "")
+			e.emitApplySummary("completed", tableStates, time.Now().Add(-2*time.Minute), time.Time{}, time.Time{}, "")
 		})
 		plain := stripANSI(output)
 
@@ -370,7 +385,7 @@ func TestLogEmitter_EmitApplySummary(t *testing.T) {
 		}
 
 		output := captureOutput(t, func() {
-			e.emitApplySummary("failed", tableStates, time.Now().Add(-30*time.Second), "schema change failed: syntax error")
+			e.emitApplySummary("failed", tableStates, time.Now().Add(-30*time.Second), time.Time{}, time.Time{}, "schema change failed: syntax error")
 		})
 		plain := stripANSI(output)
 
@@ -389,7 +404,7 @@ func TestLogEmitter_EmitApplySummary(t *testing.T) {
 		}
 
 		output := captureOutput(t, func() {
-			e.emitApplySummary("stopped", tableStates, time.Now(), "")
+			e.emitApplySummary("stopped", tableStates, time.Now(), time.Time{}, time.Time{}, "")
 		})
 		plain := stripANSI(output)
 
@@ -469,6 +484,135 @@ func runLogProgress(t *testing.T, frames ...*apitypes.ProgressResponse) string {
 	require.NoError(t, watchErr)
 	require.Equal(t, len(frames), polls)
 	return stripANSI(output)
+}
+
+// The watch attaches while two PostgreSQL steps wait to retry, after one of
+// them waited out its lock budget. Each table says it is retrying from the
+// first poll, and the apply's reason prints once, as an apply line, since the
+// apply carries one error for the whole attempt rather than one per table.
+// The server records that error first behind the failed table's name and then
+// bare, and the two still print as one reason: the table's own error when one
+// table is retrying, and the reason with the table's name when several are,
+// since only it says which of them failed.
+// The next attempt then completes.
+func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
+	const reason = "the step did not run: another session held a conflicting lock"
+	retrying := func(name string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{TableName: name, Keyspace: "public", TaskID: "task-" + name, Status: state.Task.FailedRetryable}
+	}
+	completed := func(name string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{TableName: name, Keyspace: "public", TaskID: "task-" + name, Status: state.Task.Completed}
+	}
+	waiting := func(errorMessage string, tables ...*apitypes.TableProgressResponse) *apitypes.ProgressResponse {
+		return &apitypes.ProgressResponse{ApplyID: "apply-retry", State: state.Apply.FailedRetryable, ErrorMessage: errorMessage, Tables: tables}
+	}
+	done := func(tables ...*apitypes.TableProgressResponse) *apitypes.ProgressResponse {
+		return &apitypes.ProgressResponse{ApplyID: "apply-retry", State: state.Apply.Completed, Tables: tables}
+	}
+
+	t.Run("one table retrying", func(t *testing.T) {
+		output := runLogProgress(t,
+			waiting(presentation.TableFailedReason("orders", reason), retrying("orders"), completed("users")),
+			waiting(reason, retrying("orders"), completed("users")),
+			done(completed("orders"), completed("users")))
+		assert.Contains(t, output, "Table retrying table=orders")
+		assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
+		assert.Contains(t, output, `Retrying reason="`+reason+`"`, "the retrying table is named on its own line")
+		assert.NotContains(t, output, "failed:")
+		assert.NotRegexp(t, `Table retrying[^\n]*reason=`, output, "no table is given the apply's reason")
+	})
+
+	t.Run("several tables retrying", func(t *testing.T) {
+		output := runLogProgress(t,
+			waiting(presentation.TableFailedReason("orders", reason), retrying("orders"), retrying("users")),
+			waiting(reason, retrying("orders"), retrying("users")),
+			done(completed("orders"), completed("users")))
+		assert.Contains(t, output, "Table retrying table=orders")
+		assert.Contains(t, output, "Table retrying table=users")
+		assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
+		assert.Contains(t, output, `Retrying reason="table orders failed: `+reason+`"`, "only the reason says which of the retrying tables failed")
+		assert.Contains(t, output, "Table complete table=users")
+	})
+}
+
+// The log-line watcher prints what the server sends: the apply ID, the deploy
+// request URL, the table, keyspace, deployment and target names, the DDL and
+// the apply's error. Each reaches the line without its control runes, so the
+// only escapes in the output are the watcher's own colors, and an agent or CI
+// job reading the log sees the text without a terminal acting on it.
+func TestWatchApplyProgressLogDropsTerminalEscapesFromServerText(t *testing.T) {
+	table := func(status string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{
+			TableName:  "orders" + terminalAttack,
+			Keyspace:   "commerce" + terminalAttack,
+			Deployment: "eu" + terminalAttack,
+			Target:     "shop-001" + terminalAttack,
+			DDL:        "ALTER TABLE `orders` ADD COLUMN `note` text" + terminalAttack,
+			Status:     status,
+		}
+	}
+	frames := []*apitypes.ProgressResponse{
+		{
+			ApplyID:  "apply-7f3a" + terminalAttack,
+			State:    state.Apply.Running,
+			Metadata: map[string]string{"deploy_request_url": "https://example.test/dr/1" + terminalAttack},
+			Tables:   []*apitypes.TableProgressResponse{table(state.Apply.Running)},
+		},
+		{
+			ApplyID:      "apply-7f3a" + terminalAttack,
+			State:        state.Apply.Failed,
+			ErrorMessage: "copy failed" + terminalAttack,
+			Tables:       []*apitypes.TableProgressResponse{table(state.Apply.Failed)},
+		},
+	}
+	polls := 0
+	poller := &progressPoller{
+		ctx:         t.Context(),
+		applyID:     "apply-log-test",
+		environment: "staging",
+		fetch: func() (*apitypes.ProgressResponse, error) {
+			require.Less(t, polls, len(frames), "watcher must exit on the final frame")
+			frame := frames[polls]
+			polls++
+			return frame, nil
+		},
+		sleep: func(time.Duration) {},
+	}
+	var watchErr error
+	output := stripANSI(captureOutput(t, func() {
+		watchErr = watchApplyProgressLog(poller, logHeartbeatDefault)
+	}))
+
+	require.ErrorIs(t, watchErr, ErrSilent, "a failed apply ends the watch after printing its failure")
+	// A value holding control runes is quoted, so logfmtEscape drops the runes
+	// a terminal acts on and writes its carriage return as the text \r.
+	const quotedCleaned = `]0;owned[2J\r31m"`
+	for _, want := range []string{
+		`apply_id="apply-7f3a` + quotedCleaned,
+		"url=https://example.test/dr/1" + terminalAttackCleaned,
+		`table="orders` + quotedCleaned,
+		`keyspace="commerce` + quotedCleaned,
+		`deployment="eu` + quotedCleaned,
+		`target="shop-001` + quotedCleaned,
+		// The DDL is collapsed to one line first, so its carriage return
+		// becomes a space rather than disappearing.
+		"text]0;owned[2J 31m\"",
+		`error="copy failed` + quotedCleaned,
+	} {
+		assert.Contains(t, output, want)
+	}
+	for _, control := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
+		assert.NotContains(t, output, control)
+	}
+}
+
+// The msg value is the engine's summary and is written unquoted, so its line
+// breaks and tabs become single spaces: a summary cannot start a log line of
+// its own that a reader would take for a real event.
+func TestLogfmtLineKeepsAServerSummaryOnOneLine(t *testing.T) {
+	line := logfmtLine(time.Unix(0, 0).UTC(), false, "msg", "Preparing branch\n12:00:05 msg=Apply completed\tdone"+terminalAttack)
+
+	assert.Equal(t, "00:00:00 Preparing branch 12:00:05 msg=Apply completed done"+terminalAttackCleaned, line)
 }
 
 func TestWatchApplyProgressLog_SeparateTasks(t *testing.T) {
@@ -644,4 +788,86 @@ func TestMsgColor(t *testing.T) {
 	assert.Equal(t, ansiYellow, msgColor("Table started"))
 	assert.Equal(t, ansiYellow, msgColor("Cutting over"))
 	assert.Equal(t, "", msgColor("Copying rows"))
+}
+
+// An apply that created an enum type, a table that uses it and an index in
+// one transaction finished two seconds after it started. Replaying its log
+// prints one row per statement, as the terminal view and the PR comment do,
+// stamps each line with the time the apply recorded, and reports the two
+// seconds it ran rather than the time since it started.
+func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes(t *testing.T) {
+	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-set", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		StartedAt: started, CompletedAt: finished,
+		Tables: []*apitypes.TableProgressResponse{{
+			TaskID: "task-001", TableName: "orders", Status: state.Apply.Completed, ChangeType: "create",
+			StartedAt: started, CompletedAt: finished,
+			DDL: "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);",
+		}},
+	})
+
+	for _, object := range []string{"order_kind", "orders", "orders_kind_idx"} {
+		assert.Equal(t, 1, strings.Count(output, "Table started table="+object+" "), "one started line per statement: %s", output)
+		assert.Equal(t, 1, strings.Count(output, "Table complete table="+object+" "), "one complete line per statement: %s", output)
+	}
+	assert.Contains(t, output, `tables="3/3 succeeded"`)
+	assert.Contains(t, output, "10:00:00 Table started table=order_kind")
+	assert.Contains(t, output, "10:00:02 Table complete table=orders_kind_idx duration=2s")
+	assert.Regexp(t, `10:00:02 Apply completed duration=2s`, output, "the summary reports how long the apply ran")
+}
+
+// Replaying a finished PlanetScale apply keeps its deploy request URL, stamped
+// with the apply's recorded start rather than the time of the replay, so every
+// line of the replay carries a time from the apply itself.
+func TestWatchApplyProgressLog_ReplaysTheDeployRequestAtTheRecordedStart(t *testing.T) {
+	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:05:00Z"
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-ps", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypeVitess,
+		StartedAt: started, CompletedAt: finished,
+		Metadata: map[string]string{"deploy_request_url": "https://app.planetscale.com/org/db/deploy-requests/7"},
+		Tables: []*apitypes.TableProgressResponse{{
+			TaskID: "task-001", TableName: "orders", Status: state.Apply.Completed, ChangeType: "alter",
+			StartedAt: started, CompletedAt: finished, DDL: "ALTER TABLE orders ADD COLUMN note text",
+		}},
+	})
+
+	assert.Contains(t, output, "10:00:00 Deploy request url=https://app.planetscale.com/org/db/deploy-requests/7", output)
+	for line := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
+		assert.Regexp(t, `^10:0[05]:00 `, line, "every replayed line carries a time the apply recorded")
+	}
+}
+
+// A replayed apply that recorded when it and its step started, but not when
+// they ended, reports no duration for either, rather than one measured to the
+// time of the replay.
+func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedEnd(t *testing.T) {
+	const started = "2026-12-04T10:00:00Z"
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-no-end", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		StartedAt: started,
+		Tables: []*apitypes.TableProgressResponse{{
+			TaskID: "task-001", TableName: "orders", Status: state.Apply.Completed, ChangeType: "alter",
+			StartedAt: started, DDL: "ALTER TABLE app.orders ADD COLUMN note text",
+		}},
+	})
+
+	assert.Contains(t, output, "Table complete table=orders", output)
+	assert.Contains(t, output, "Apply completed", output)
+	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded an end")
+}
+
+// A replayed apply that recorded no start reports no apply duration.
+func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *testing.T) {
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-no-start", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		CompletedAt: "2026-12-04T10:00:02Z",
+		Tables: []*apitypes.TableProgressResponse{{
+			TaskID: "task-001", TableName: "orders", Status: state.Apply.Completed, ChangeType: "alter",
+			CompletedAt: "2026-12-04T10:00:02Z", DDL: "ALTER TABLE app.orders ADD COLUMN note text",
+		}},
+	})
+
+	assert.Contains(t, output, "Apply completed", output)
+	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded a start")
 }

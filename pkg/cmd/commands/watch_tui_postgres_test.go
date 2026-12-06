@@ -3,8 +3,7 @@ package commands
 import (
 	"testing"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/spinner"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -78,10 +77,14 @@ func TestTUIPostgresOffersOnlyTheCommandItsEngineAccepts(t *testing.T) {
 				assert.NotContains(t, detached+m.formatFooter(), unwanted)
 			}
 
-			afterStop, stopCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+			afterStop, stopCmd := m.Update(typed("s"))
 			assert.False(t, afterStop.(WatchModel).stopTriggered, "s asks for a pause, so it never cancels")
 			assert.Nil(t, stopCmd)
-			afterCancel, cancelCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+			asked, askCmd := m.Update(typed("c"))
+			assert.False(t, asked.(WatchModel).stopTriggered, "one c only asks, since a cancel cannot be resumed")
+			assert.Nil(t, askCmd)
+			assert.Equal(t, tt.cancelKey, asked.(WatchModel).cancelConfirming)
+			afterCancel, cancelCmd := asked.(WatchModel).Update(typed("y"))
 			assert.Equal(t, tt.cancelKey, afterCancel.(WatchModel).stopTriggered)
 			assert.Equal(t, tt.cancelKey, cancelCmd != nil)
 		})

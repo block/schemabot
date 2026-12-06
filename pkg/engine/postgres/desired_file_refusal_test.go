@@ -79,7 +79,7 @@ func TestPlanListsSyntaxErrorsAndFileRefusalsTogether(t *testing.T) {
 
 	assert.Equal(t, "public/broken.sql", refused.Problems[0].File)
 	assert.Equal(t, 1, refused.Problems[0].Line)
-	assert.Contains(t, refused.Problems[0].Message, "The statement has a syntax error at column")
+	assert.Contains(t, refused.Problems[0].Message, "The parser stopped at column")
 
 	assert.Equal(t, engine.PlanProblem{
 		File:    "public/indexes.sql",
@@ -116,22 +116,6 @@ func TestDesiredFileProblemsListAMissingTableBesideARefusedStatement(t *testing.
 			Statement: "CREATE INDEX CONCURRENTLY orders_note ON orders (note)",
 		},
 	}, desiredFileProblems("public/orders.sql", content, err))
-}
-
-// A file that turns on row security for a table it declares a foreign key
-// on is refused with the file named and both ways forward, rather than the
-// parser's own text, so the author knows which file to change and how.
-func TestDesiredFileRefusalNamesARowSecurityForeignKey(t *testing.T) {
-	refused := refusedSchemaFiles(t, schema.SchemaFiles{
-		"public": {Files: map[string]string{
-			"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY, owner_id bigint CONSTRAINT notes_owner_fk REFERENCES owners (id));\n" +
-				"ALTER TABLE notes ENABLE ROW LEVEL SECURITY;\n" +
-				"CREATE POLICY readers ON notes FOR SELECT USING (true);\n",
-		}},
-	})
-	require.Len(t, refused.Problems, 1)
-	assert.Equal(t, "public/notes.sql", refused.Problems[0].File)
-	assert.Equal(t, rowSecurityForeignKeyMessage, refused.Problems[0].Message)
 }
 
 // Every object a schema file can declare but may not hold gets wording of

@@ -21,11 +21,12 @@ CREATE TABLE webhook_events (
   completed_at timestamp DEFAULT NULL,
   created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  quota_wait_noted_at timestamp DEFAULT NULL,
   PRIMARY KEY (id)
 );
 CREATE UNIQUE INDEX idx_webhook_events_provider_delivery ON webhook_events (provider, delivery_id);
 CREATE INDEX idx_webhook_events_claimable ON webhook_events (state, retry_after, lease_expires_at, created_at);
-CREATE INDEX idx_webhook_events_provider_repo_pr ON webhook_events (provider, repository, pull_request);
+CREATE INDEX idx_webhook_events_provider_repo_pr_id ON webhook_events (provider, repository, pull_request, id);
 CREATE INDEX idx_webhook_events_head_sha ON webhook_events (head_sha);
 CREATE INDEX idx_webhook_events_received_at ON webhook_events (received_at);
 CREATE INDEX idx_webhook_events_created_id ON webhook_events (created_at, id);

@@ -139,6 +139,9 @@ func fenceOverhead(info, content string) int {
 type ddlBlockBudget struct {
 	remaining  int
 	blocksLeft int
+	// blockedUsed is how much of maxBlockedChangesBytes the comment's Cannot
+	// apply sections have listed so far.
+	blockedUsed int
 
 	// marker is what follows a block cut to fit, set by the section rendering
 	// the DDL through pointAt. Empty means ddlTruncatedMarker.
@@ -251,6 +254,20 @@ func (b *ddlBlockBudget) listsMembers() bool {
 
 // newDDLBlockBudget opens the per-comment DDL budget for a comment about to
 // render the given number of DDL blocks into at most limit bytes of DDL.
+// takeBlockedEntry reports whether a Cannot apply entry of size bytes still
+// fits the comment's allowance for them, and spends it when it does. A nil
+// budget bounds nothing.
+func (b *ddlBlockBudget) takeBlockedEntry(size int) bool {
+	if b == nil {
+		return true
+	}
+	if b.blockedUsed+size > maxBlockedChangesBytes {
+		return false
+	}
+	b.blockedUsed += size
+	return true
+}
+
 func newDDLBlockBudget(blocks, limit int) *ddlBlockBudget {
 	return &ddlBlockBudget{remaining: limit, blocksLeft: blocks}
 }
@@ -728,7 +745,7 @@ func isWordByte(c byte) bool {
 // the PR author's schema that the quoting does not recognise. Text already in a
 // code span is left as written, which a Markdown renderer shows literally.
 func markdownReason(reason string) string {
-	return mapOutsideCodeSpans(ui.CodeQuoteIdentifiers(flattenIdentifier(reason)), false, escapeProse)
+	return mapOutsideCodeSpans(ui.CodeQuoteIdentifiers(flattenIdentifier(reason)), escapeProse)
 }
 
 // escapeProse is escapeInlineMarkdown for text that may also name a mention: a
@@ -839,20 +856,23 @@ func startsHTML(r rune) bool {
 // span begins and ends a maximal backtick run, so the prose beside it never
 // does; when rewrite writes a code span of its own at that edge, a space keeps
 // its delimiter apart from the kept span's, since joined they would be one
-// longer run that closes neither.
+// longer run that closes neither. A backslash does not escape a backtick
+// here, which suits a rewrite that doubles a backslash in prose: after the
+// rewrite that backtick is no longer escaped, so the span the scanner finds is
+// the one rendered.
+func mapOutsideCodeSpans(text string, rewrite func(string) string) string {
+	return mapCodeSpans(text, false, rewrite, func(span string) string { return span })
+}
+
+// mapCodeSpans is mapOutsideCodeSpans with a second rewrite for each code
+// span, delimiters included, which is handed the span exactly as the text
+// holds it.
 //
 // With escapedBackticks, a backslash escapes the first backtick of a run, as
 // it does when the text is rendered as written, so that backtick is prose and
 // the rest of the run, if any, is what opens a span. A caller whose rewrite
 // doubles a backslash in prose leaves it off: after the rewrite that backtick
 // is no longer escaped, so the span the scanner finds is the one rendered.
-func mapOutsideCodeSpans(text string, escapedBackticks bool, rewrite func(string) string) string {
-	return mapCodeSpans(text, escapedBackticks, rewrite, func(span string) string { return span })
-}
-
-// mapCodeSpans is mapOutsideCodeSpans with a second rewrite for each code
-// span, delimiters included, which is handed the span exactly as the text
-// holds it.
 func mapCodeSpans(text string, escapedBackticks bool, rewrite, rewriteSpan func(string) string) string {
 	var b strings.Builder
 	proseStart := 0

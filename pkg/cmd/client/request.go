@@ -42,6 +42,12 @@ var httpClient = &http.Client{Timeout: 30 * time.Second, Transport: authTranspor
 // database. Matches the server's own budget for these routes.
 var operatorHTTPClient = &http.Client{Timeout: 15 * time.Minute, Transport: authTransport}
 
+// planHTTPClient serves the requests that plan schema files before
+// answering: plan, apply, and rollback plan. Planning grows with the number of
+// tables, so it waits as long as the server's plan budget allows rather than
+// the default client timeout, which a large schema outlasts.
+var planHTTPClient = clientForBudget(apitypes.PlanRequestBudget)
+
 // clientForBudget builds a client for one request whose server-side work is
 // bounded by a budget the caller named, rather than by a fixed one this package
 // can know in advance.
@@ -390,6 +396,35 @@ func (e *ResponseReadError) Unwrap() error {
 	return e.Err
 }
 
+// UnreadableAnswerError means the server answered a request with success and
+// a body the client could not decode. The server said it did what was asked,
+// so when the request changes something, such as taking a lock, the client
+// cannot tell what it did and the message carries the same warning a
+// ResponseReadError does.
+type UnreadableAnswerError struct {
+	Method string
+	Path   string
+	Err    error
+}
+
+func (e *UnreadableAnswerError) Error() string {
+	msg := "parse response: " + e.Err.Error()
+	if warning := e.effect().warning(); warning != "" {
+		msg += "\n" + warning
+	}
+	return msg
+}
+
+// effect returns what the request may have left behind on the server, which
+// answered that it succeeded.
+func (e *UnreadableAnswerError) effect() requestEffect {
+	return effectOf(e.Method, e.Path)
+}
+
+func (e *UnreadableAnswerError) Unwrap() error {
+	return e.Err
+}
+
 // doSendBody sends a request with a JSON body and checks for success.
 // Used for POST/DELETE operations that don't need to parse the response.
 func doSendBody(endpoint, method, path string, body any) error {
@@ -657,16 +692,20 @@ func (e *ConnectionError) effect() requestEffect {
 
 // ServerMayHaveActed reports whether err is the failure of a request that
 // changes something and that the server may have received: the connection
-// failed after some of the request could have been sent, or the answer was cut
-// off. These are the failures whose message says the server may already have
-// acted. It is false when the server answered, when the request never reached
-// it, and when the request only reads.
+// failed after some of the request could have been sent, the answer was cut
+// off, or the server answered with success in a body the client could not
+// decode. These are the failures whose message says the server may already
+// have acted. It is false when the server answered with an error or a readable
+// success, when the request never reached it, and when the request only reads.
 func ServerMayHaveActed(err error) bool {
 	if connErr, ok := errors.AsType[*ConnectionError](err); ok {
 		return connErr.effect().changes
 	}
 	if readErr, ok := errors.AsType[*ResponseReadError](err); ok {
 		return readErr.effect().changes
+	}
+	if answerErr, ok := errors.AsType[*UnreadableAnswerError](err); ok {
+		return answerErr.effect().changes
 	}
 	return false
 }
@@ -690,6 +729,8 @@ func (e checkedRequestError) Error() string {
 		warning = connErr.effect().warning()
 	} else if readErr, ok := errors.AsType[*ResponseReadError](e.err); ok {
 		warning = readErr.effect().warning()
+	} else if answerErr, ok := errors.AsType[*UnreadableAnswerError](e.err); ok {
+		warning = answerErr.effect().warning()
 	}
 	if warning == "" {
 		return msg

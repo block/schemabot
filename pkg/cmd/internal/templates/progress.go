@@ -25,7 +25,7 @@ const indentTable = "     " // 5 spaces — matches "  ── " in FormatKeyspac
 // progressSymbol returns a Terraform-style prefix for the change type.
 func progressSymbol(changeType string) string {
 	switch ddl.OpToStatementType(changeType) {
-	case ddl.StatementCreateTable:
+	case ddl.StatementCreateTable, ddl.StatementCreateType:
 		return "+ "
 	case ddl.StatementDropTable:
 		return "- "
@@ -36,11 +36,17 @@ func progressSymbol(changeType string) string {
 
 // formatProgressDDLForDialect renders a DDL statement under the dialect's own
 // grammar with syntax highlighting, indented under the table name.
+//
+// The DDL comes from the schema files, so control runes are removed from the
+// formatted statement: the formatter decodes a literal's escapes, such as
+// PostgreSQL's E'\x1b' or MySQL's '\b', into the characters themselves. They
+// are removed before the highlighting, so the CLI's own colors stay, and line
+// breaks are kept.
 func formatProgressDDLForDialect(dialect schema.Dialect, rawDDL string) string {
 	if rawDDL == "" {
 		return ""
 	}
-	return IndentSQL(ddl.FormatDDLForDialect(dialect, rawDDL), indentContent) + "\n"
+	return IndentSQL(ui.TerminalSafe(ddl.FormatDDLForDialect(dialect, rawDDL)), indentContent) + "\n"
 }
 
 // formatTableDDL renders a table's DDL under its name, headed by the targets
@@ -169,6 +175,10 @@ func WriteProgress(data ProgressData) {
 		fmt.Printf("\n%s", callout)
 	} else if (data.State == state.Apply.Failed || data.Sharded) && data.ErrorMessage != "" {
 		fmt.Printf("\n  %s%s%s\n", ANSIRed, data.ErrorMessage, ANSIReset)
+	} else if reason := progressRetryReason(data); reason != "" {
+		// The attempt that just failed says why, and SchemaBot retries it on
+		// its own, so the reason reads as a warning rather than a failure.
+		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow, reason, ANSIReset)
 	}
 	writeStoppedByFreeze(data)
 	writeLeftConstraints(data, false)
@@ -255,8 +265,11 @@ func shardFailureCallout(data ProgressData) string {
 	return ShardFailureCallout(data.State, data.Operations, data.Tables, data.Released)
 }
 
+// writeProgressStep prints the running statement's place in the engine's
+// step sequence, leaving out a sequence of one step as the PR comment does
+// (writeApplyStep).
 func writeProgressStep(data ProgressData) {
-	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 0 {
+	if !state.IsRunningApplyState(data.State) || data.Step <= 0 || data.StepsTotal <= 1 {
 		return
 	}
 	fmt.Printf("\nstep %d of %d", data.Step, data.StepsTotal)
@@ -367,14 +380,16 @@ func FormatNamespacedTablesWithActivity(tables []TableProgress, activityBar, act
 // keyspace surfaced on a progress response's display metadata that carries a
 // diff to show. Returns empty when no change does. A keyspace's diff is a
 // VSchema diff (not SQL), rendered with diff coloring via colorizeDiffLine.
+// The namespace, status and diff are decoded from JSON, whose escapes can carry
+// control runes, so those are removed before coloring.
 func FormatVSchemaStatus(changes []apitypes.VSchemaChange) string {
 	var b strings.Builder
 	for _, c := range changes {
 		if c.Diff == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "    ~ VSchema (%s): %s\n", c.Namespace, ui.VSchemaStatusLabel(c.Status))
-		b.WriteString(FormatVSchemaDiff(c.Diff, indentContent))
+		fmt.Fprintf(&b, "    ~ VSchema (%s): %s\n", ui.TerminalSafeLine(c.Namespace), ui.VSchemaStatusLabel(ui.TerminalSafeLine(c.Status)))
+		b.WriteString(FormatVSchemaDiff(ui.TerminalSafe(c.Diff), indentContent))
 	}
 	if b.Len() == 0 {
 		return ""
@@ -511,8 +526,15 @@ func isInstantAlter(t TableProgress) bool {
 // format renders it. A table rolled up across targets counts its targets in
 // the list under it, so the line carries only the table's own state.
 func writeTableLine(b *strings.Builder, t TableProgress, format string, args ...any) {
-	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", t.TableName)
+	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", ui.TerminalSafeLine(t.TableName))
 	fmt.Fprintf(b, format, args...)
+	if !t.ConstraintsRemoved {
+		// Whatever state the table is in, the targets that had its constraints
+		// removed are named, as on the PR comment.
+		if clause := presentation.ConstraintsRemovedClause(t.ConstraintsRemovedTargets, len(t.Shards)); clause != "" {
+			b.WriteString(" · " + clause)
+		}
+	}
 	b.WriteString("\n")
 }
 
@@ -556,15 +578,15 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	if t.AcrossTargets && t.BuildWork.IsConcurrentIndexBuild() {
 		return formatIndexBuildAcrossTargets(t)
 	}
-	if keepsAcrossTargetsBar(t) {
+	if t.AcrossTargets && presentation.KeepsBarAcrossTargets(shardTaskStatuses(t), t.RolloutSettled) {
 		if out, ok := formatAcrossTargetsProgress(t); ok {
 			return out
 		}
 	}
-	if isHaltedAcrossTargets(t) {
+	if t.AcrossTargets && presentation.HaltedAcrossTargets(t.Status) {
 		return formatHaltedAcrossTargets(t)
 	}
-	if isPartlyCompletedAcrossTargets(t) {
+	if _, _, partly := presentation.PartlyCompletedAcrossTargets(shardTaskStatuses(t)); t.AcrossTargets && partly {
 		return formatPartlyCompletedAcrossTargets(t)
 	}
 	if isNotStartedAcrossTargets(t) {
@@ -591,6 +613,22 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Apply.Completed:
 		bar := ui.ProgressBarComplete()
 		label := "✓ Complete"
+		if t.ConstraintsRemoved {
+			// The statement ran, but what it added is gone, so the row drops
+			// the full bar that would read as a change still on the table.
+			writeTableLine(&b, t, "↩ %s", presentation.ConstraintsRemovedLabel)
+			if t.DDL != "" {
+				b.WriteString(formatTableDDL(t))
+			}
+			b.WriteString("\n")
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
+		if t.ConstraintsRemovedTargets > 0 {
+			// Some targets kept what the step added and others had it
+			// removed, so the line is complete only on those that kept it.
+			label += " on " + presentation.CoveragePhrase(presentation.TargetNoun, len(t.Shards)-t.ConstraintsRemovedTargets, len(t.Shards))
+		}
 		if isInstantAlter(t) {
 			label = "⚡ Applied instantly"
 		}
@@ -666,8 +704,11 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 			// bar, as the PR comment's does.
 			writeTableLine(&b, t, glyph.Failed+" Failed%s", presentation.FailedReach(shardTaskStatuses(t), shardTotal(t)))
 		} else {
-			bar := ui.ProgressBarFailed(ui.RowCopyDisplayPercent(t.PercentComplete, t.RowsCopied))
-			writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+			if bar := ui.FailedRowCopyBar(t.PercentComplete, t.RowsCopied); bar != "" {
+				writeTableLine(&b, t, "%s "+glyph.Failed+" Failed", bar)
+			} else {
+				writeTableLine(&b, t, glyph.Failed+" Failed")
+			}
 		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
@@ -940,7 +981,7 @@ type StopData struct {
 func WriteStopSuccess(data StopData) {
 	fmt.Printf("%s%s⏹️  Schema change stopped%s\n", ANSIBold, ANSIYellow, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.StartWithdrawn {
 		fmt.Println()
@@ -974,7 +1015,7 @@ type CancelData struct {
 func WriteCancelSuccess(data CancelData) {
 	fmt.Printf("%s%s✖ Schema change cancelled%s\n", ANSIBold, ANSIOrange, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
 		fmt.Printf("Cancelled:   %d table(s)\n", data.CancelledCount)
@@ -1012,7 +1053,7 @@ type CancelPendingData struct {
 func WriteCancelPending(data CancelPendingData) {
 	fmt.Printf("%s%s⏳ Cancel requested%s\n", ANSIBold, ANSIYellow, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
 		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
@@ -1022,7 +1063,7 @@ func WriteCancelPending(data CancelPendingData) {
 	case data.LookupErr != nil:
 		fmt.Printf("The cancel is recorded, but its state could not be read: %v\n", data.LookupErr)
 	case data.EndState != "":
-		fmt.Printf("The cancel is recorded. The schema change ended %s, and the cancel ends any part still running when SchemaBot next picks it up.\n", data.EndState)
+		fmt.Printf("The cancel is recorded. The schema change ended %s, and the cancel ends any part still running when SchemaBot next picks it up.\n", ui.TerminalSafeLine(data.EndState))
 	case data.DatabaseType == storage.DatabaseTypePostgres:
 		fmt.Println("The cancel is recorded. The schema change is still running and ends when SchemaBot next picks it up, or after its running step if that step cannot be interrupted.")
 	default:
@@ -1049,13 +1090,44 @@ type CancelDeclinedData struct {
 func WriteCancelDeclined(data CancelDeclinedData) {
 	fmt.Printf("%s%s%s Cancel did not take effect%s\n", ANSIBold, ANSIYellow, glyph.Refused, ANSIReset)
 	fmt.Println()
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
+	fmt.Printf("Environment: %s\n", data.Environment)
+	fmt.Println()
+	if data.Reason != "" {
+		fmt.Println(ui.TerminalSafeInline(data.Reason))
+	}
+	fmt.Println("The schema change keeps running and finishes on its own.")
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To watch it finish", ControlCommand("progress", data.ApplyID, data.Environment)))
+}
+
+// CancelNotSentData contains data for rendering a cancel the CLI did not send
+// because the apply's last progress update says the running step would
+// decline it.
+type CancelNotSentData struct {
+	Database    string
+	Environment string
+	ApplyID     string
+	// Reason is the engine's reason it declines a cancel of the running step.
+	Reason string
+}
+
+// WriteCancelNotSent writes the output of a cancel the CLI refused before
+// asking for confirmation. Nothing was sent or recorded on the apply. The
+// refusal reads the progress the drive last saved, so the step may have moved
+// on since; the output names the command that sends the cancel anyway.
+func WriteCancelNotSent(data CancelNotSentData) {
+	fmt.Printf("%s%s%s Cancel not sent%s\n", ANSIBold, ANSIYellow, glyph.Refused, ANSIReset)
+	fmt.Println()
 	fmt.Printf("Database:    %s\n", data.Database)
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	if data.Reason != "" {
 		fmt.Println(data.Reason)
 	}
-	fmt.Println("The schema change keeps running and finishes on its own.")
+	fmt.Println("Nothing was sent. The schema change keeps running and finishes on its own.")
+	fmt.Println()
+	fmt.Print(FormatNextCommand("To send the cancel anyway, if the step has moved on since the last progress update", ControlCommand("cancel", data.ApplyID, data.Environment)+" -y"))
 	fmt.Println()
 	fmt.Print(FormatNextCommand("To watch it finish", ControlCommand("progress", data.ApplyID, data.Environment)))
 }
@@ -1072,9 +1144,9 @@ type CancelOvertakenData struct {
 // WriteCancelOvertaken writes the output of a cancel that arrived after the
 // schema change had already reached another terminal state.
 func WriteCancelOvertaken(data CancelOvertakenData) {
-	fmt.Printf("%sSchema change ended as %s before the cancel took effect%s\n", ANSIBold, data.State, ANSIReset)
+	fmt.Printf("%sSchema change ended as %s before the cancel took effect%s\n", ANSIBold, ui.TerminalSafeLine(data.State), ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	fmt.Print(FormatNextCommand("To see how it ended", ControlCommand("progress", data.ApplyID, data.Environment)))
@@ -1086,10 +1158,10 @@ func WriteCancelOvertaken(data CancelOvertakenData) {
 func WriteCancelTookEffect(data CancelOvertakenData) {
 	fmt.Printf("%s%s✖ Cancel took effect%s\n", ANSIBold, ANSIOrange, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
-	fmt.Printf("The parts still running were cancelled. The schema change ended %s because another part had already failed.\n", data.State)
+	fmt.Printf("The parts still running were cancelled. The schema change ended %s because another part had already failed.\n", ui.TerminalSafeLine(data.State))
 	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
 	fmt.Println()
 	fmt.Print(FormatNextCommand("To see what failed", ControlCommand("progress", data.ApplyID, data.Environment)))
@@ -1108,7 +1180,7 @@ type StartData struct {
 func WriteStartSuccess(data StartData) {
 	fmt.Printf("%s%s▶️  Schema change resumed%s\n", ANSIBold, ANSIGreen, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.StartedCount > 0 {
 		fmt.Printf("Resumed:     %d table(s)\n", data.StartedCount)
@@ -1123,8 +1195,11 @@ func WriteStartSuccess(data StartData) {
 // ProgressCommand is the command that watches an apply on the server and in
 // the environment this run addressed. A wrapper may route an omitted
 // environment to a default one, so the environment is named whenever this run
-// knew it, along with the routing flags the operator passed.
+// knew it, along with the routing flags the operator passed. Control runes
+// are dropped from the apply ID and environment, which can come from a server
+// response.
 func ProgressCommand(applyID, environment string) string {
+	applyID, environment = ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment)
 	if environment == "" {
 		return cliname.Command("progress", applyID)
 	}
@@ -1138,7 +1213,7 @@ func WriteStartNoWatch(applyID, database, environment string) {
 	if applyID != "" {
 		fmt.Printf("To watch and manage: %s\n", ProgressCommand(applyID, environment))
 	} else {
-		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", database, "-e", environment))
+		fmt.Printf("To watch and manage: %s\n", cliname.Command("status", "-d", ui.TerminalSafeLine(database), "-e", environment))
 	}
 }
 
@@ -1153,7 +1228,7 @@ type ReleaseData struct {
 func WriteReleaseSuccess(data ReleaseData) {
 	fmt.Printf("%s%s▶️  Paused rollout released%s\n", ANSIBold, ANSIGreen, ANSIReset)
 	fmt.Println()
-	fmt.Printf("Database:    %s\n", data.Database)
+	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	if data.ApplyID != "" {
@@ -1747,4 +1822,22 @@ func maxLen(a, b int) int {
 		return b
 	}
 	return a
+}
+
+// progressRetryReason is why a retrying apply failed its last attempt, as
+// presentation.RetryReason shows it so every watcher reads the same, or ""
+// when the apply is not waiting to retry or the server gave no reason.
+func progressRetryReason(data ProgressData) string {
+	if !state.IsState(data.State, state.Apply.FailedRetryable) {
+		return ""
+	}
+	names := make([]string, len(data.Tables))
+	retrying := 0
+	for i, table := range data.Tables {
+		names[i] = table.TableName
+		if state.IsState(table.Status, state.Task.FailedRetryable) {
+			retrying++
+		}
+	}
+	return presentation.RetryReason(data.ErrorMessage, names, retrying)
 }

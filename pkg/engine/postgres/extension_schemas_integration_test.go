@@ -79,7 +79,8 @@ func TestEngineResolvesExtensionNamesTheWayTheTargetDoes(t *testing.T) {
 
 // Only the target's own search_path widens what a name resolves to. An
 // extension installed in a schema that path does not reach is not found from
-// psql either, so the plan refuses the file as written, naming the type.
+// psql either, so the plan blocks the table its file declares, naming the
+// type.
 func TestEngineLeavesAnExtensionOffTheSearchPathUnresolved(t *testing.T) {
 	const database = "extension_off_path"
 	dsn, db := testutil.StartSharedPostgres(t, database)
@@ -90,10 +91,9 @@ func TestEngineLeavesAnExtensionOffTheSearchPathUnresolved(t *testing.T) {
 	require.NoError(t, err)
 
 	files := schema.SchemaFiles{"public": {Files: map[string]string{"docs.sql": "CREATE TABLE docs (id bigint PRIMARY KEY, extra hstore);"}}}
-	_, err = New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
-	refusal, ok := errors.AsType[*engine.PlanRefusedError](err)
-	require.True(t, ok, "want a refusal, got %v", err)
-	assert.Contains(t, refusal.Error(), `type "hstore" does not exist`)
+	plan, err := New().Plan(t.Context(), &engine.PlanRequest{Database: database, SchemaFiles: files, Credentials: &engine.Credentials{DSN: dsn}})
+	require.NoError(t, err)
+	assert.Contains(t, blockedReasons(t, plan)["docs"], `type "hstore" does not exist`)
 }
 
 // A new table's reviewed CREATE reads the same whatever its unqualified names

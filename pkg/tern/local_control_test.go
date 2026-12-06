@@ -1684,9 +1684,10 @@ func TestLocalClient_StopSurfacesErrorWhenEngineHasLiveWork(t *testing.T) {
 	assert.Equal(t, state.Apply.Running, apply.State)
 }
 
-// A stop refused because the engine has already failed is a settled-outcome
-// refusal. It bypasses the live-work probe so the durable request processor can
-// resolve it terminally while the drive continues and records the failure.
+// A stop refused because the engine has already failed for good is a
+// settled-outcome refusal. The probe reads the failure as one that stands, so
+// the durable request processor can resolve it terminally while the drive
+// continues and records the failure.
 func TestLocalClient_StopPreservesSettledEngineFailure(t *testing.T) {
 	apply := &storage.Apply{
 		ID:              42,
@@ -1715,9 +1716,44 @@ func TestLocalClient_StopPreservesSettledEngineFailure(t *testing.T) {
 
 	require.ErrorIs(t, err, stopErr)
 	assert.True(t, engine.IsSettledOutcome(err))
-	assert.Nil(t, eng.progressReq, "a settled-outcome refusal must not enter the live-work retry path")
+	require.NotNil(t, eng.progressReq, "the refusal is read against the engine's progress to tell a failure that stands from one the drive retries")
 	assert.Equal(t, state.Task.Running, task.State)
 	assert.Equal(t, state.Apply.Running, apply.State)
+}
+
+// A stop reaches a MySQL schema change whose engine failed retryably, so the
+// drive would run it again. The failure has not settled, so the stop takes
+// effect: the task is recorded stopped and a start resumes it.
+func TestLocalClient_StopTakesEffectWhenTheEngineFailedRetryably(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-mysql-stop-retryable",
+		State:           state.Apply.Running,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+	}
+	task := &storage.Task{
+		ID:             7,
+		ApplyID:        apply.ID,
+		TaskIdentifier: "task-mysql-stop-retryable",
+		Database:       "testdb",
+		Namespace:      "testdb",
+		State:          state.Task.FailedRetryable,
+	}
+	eng := &controlCaptureEngine{
+		stopErr:        engine.NewSettledOutcomeError("stop rejected: the schema change on database testdb failed before the stop arrived"),
+		progressResult: &engine.ProgressResult{State: engine.StateFailed, Retryable: true},
+	}
+	client := newMySQLControlTestClient(apply, []*storage.Task{task}, eng)
+
+	resp, err := client.stopOwnedApply(t.Context(), &ternv1.StopRequest{ApplyId: apply.ApplyIdentifier}, "")
+
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.True(t, resp.Accepted)
+	assert.Equal(t, state.Task.Stopped, task.State, "the failed step is not run again until a start")
+	assert.Equal(t, state.Apply.Stopped, apply.State)
 }
 
 // A durable stop or cancel that reaches a MySQL schema change whose engine has
@@ -1789,7 +1825,7 @@ func TestLocalClient_PendingControlResolvesSettledEngineFailure(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.False(t, standDown, "the drive must keep going and record the engine's failure, not an operator command")
-			assert.Nil(t, eng.progressReq, "a settled-outcome refusal must not enter the live-work retry path")
+			require.NotNil(t, eng.progressReq, "the refusal is read against the engine's progress to tell a failure that stands from one the drive retries")
 			assert.Equal(t, state.Task.Running, task.State, "the task must not be recorded stopped or cancelled over a failed change")
 			assert.Equal(t, state.Apply.Running, apply.State, "the apply must be left for the drive's poll to record the failure")
 			pending, err := controlRequests.GetPending(t.Context(), apply.ID, tc.operation)
@@ -2275,7 +2311,7 @@ func TestLocalClient_PendingCancelResolvesPostgresLastStepDecline(t *testing.T) 
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "operator",
 	}}}
-	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{task}, controlRequests, eng)
 
 	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
@@ -2343,6 +2379,83 @@ func TestLocalClient_PendingCancelKeepsAPostgresUnknownCommitOutcome(t *testing.
 	assert.Equal(t, reason, resolved.ErrorMessage, "the failed request names the unknown outcome and the catalog check")
 }
 
+// An operator cancels a PostgreSQL apply while its VALIDATE step runs, so the
+// cancel waits for that step. The step then loses its lock budget and fails
+// retryably, and the drive would run it again. A retryable failure is not a
+// settled outcome, so the engine's refusal does not resolve the request: the
+// cancel takes effect there, and neither the failed step nor the steps queued
+// behind it run again.
+func TestLocalClient_PendingCancelTakesEffectWhenTheRunningStepFailsRetryably(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-postgres-cancel-after-retryable-failure",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		State:           state.Apply.Running,
+	}
+	validate := &storage.Task{ID: 7, ApplyID: apply.ID, TaskIdentifier: "task-validate", State: state.Task.FailedRetryable}
+	setNotNull := &storage.Task{ID: 8, ApplyID: apply.ID, TaskIdentifier: "task-set-not-null", State: state.Task.Pending}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:alice",
+	}}}
+	eng := &controlCaptureEngine{
+		cancelErr:      engine.NewSettledOutcomeError(`cancel rejected: the PostgreSQL schema change for apply "task-validate" failed before the cancel took effect: execution exceeded its lock budget (3s)`),
+		progressResult: &engine.ProgressResult{State: engine.StateFailed, Retryable: true, ErrorMessage: "execution exceeded its lock budget (3s)"},
+	}
+	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{validate, setNotNull}, controlRequests, eng)
+
+	standDown, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.NoError(t, err)
+	assert.True(t, standDown, "the cancel ends the drive instead of letting it retry the failed step")
+	assert.Equal(t, state.Apply.Cancelled, apply.State)
+	assert.Equal(t, state.Task.Cancelled, validate.State, "the failed step is not run again")
+	assert.Equal(t, state.Task.Cancelled, setNotNull.State, "the queued step never starts")
+	resolved, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	assert.Equal(t, storage.ControlRequestCompleted, resolved.Status)
+}
+
+// The probe that tells whether a refused cancel's failure is retryable fails.
+// The cancel neither takes effect over a failure that may stand nor resolves
+// as refused over one the drive would retry: the request stays pending, and
+// the stored state is left as it was for a later claim to decide.
+func TestLocalClient_PendingCancelStaysPendingWhenTheFailureCannotBeRead(t *testing.T) {
+	apply := &storage.Apply{
+		ID:              42,
+		ApplyIdentifier: "apply-postgres-cancel-unreadable-failure",
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypePostgres,
+		State:           state.Apply.Running,
+	}
+	validate := &storage.Task{ID: 7, ApplyID: apply.ID, TaskIdentifier: "task-validate", State: state.Task.FailedRetryable}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID:     apply.ID,
+		Operation:   storage.ControlOperationCancel,
+		Status:      storage.ControlRequestPending,
+		RequestedBy: "cli:alice",
+	}}}
+	eng := &controlCaptureEngine{
+		cancelErr:   engine.NewSettledOutcomeError("cancel rejected: the PostgreSQL schema change failed before the cancel took effect"),
+		progressErr: errors.New("connection reset"),
+	}
+	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{validate}, controlRequests, eng)
+
+	_, err := client.processPendingCancelControlRequest(t.Context(), apply)
+
+	require.Error(t, err)
+	assert.False(t, engine.IsSettledOutcome(err), "an unread failure is not reported as settled")
+	assert.Equal(t, state.Apply.Running, apply.State)
+	assert.Equal(t, state.Task.FailedRetryable, validate.State)
+	pending, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
+	require.NoError(t, err)
+	assert.NotNil(t, pending, "the cancel stays pending for a later claim")
+}
+
 // An operator cancels a PostgreSQL apply while its first step runs a statement
 // that cannot be interrupted and a second step waits behind it. The cancel
 // stays pending rather than failing, and the wait is put on the apply's
@@ -2366,7 +2479,7 @@ func TestLocalClient_PendingCancelWaitsForTheRunningStepWhenAStepIsQueued(t *tes
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "operator",
 	}}}
-	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, queued}, controlRequests, eng)
 	logs := client.storage.ApplyLogs().(*controlTestApplyLogStore)
 
@@ -2459,7 +2572,7 @@ func TestLocalClient_OperationDriveLeavesASharedCancelPendingForItsSiblings(t *t
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "operator",
 	}}}
-	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
+	eng := &controlCaptureEngine{cancelErr: engine.NewRunningStepDeclineError("A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own")}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, siblingQueued}, controlRequests, eng)
 	ctx := storage.WithOperationLease(t.Context(), storage.OperationLease{
 		ApplyID:     apply.ID,

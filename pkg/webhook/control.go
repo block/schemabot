@@ -238,6 +238,9 @@ func runControlCommand[R any](
 		Environment: result.Environment,
 		Caller:      caller,
 		CommandID:   prControlCommandID(apply, result),
+		// GitHub stamps the comment when it is posted, so a start that waits
+		// to be delivered is ordered against a stop by when each was sent.
+		SentAt: result.RequestedAt,
 	}
 	if result.OverrideGiven {
 		request.Override = result.Override
@@ -315,6 +318,11 @@ func (h *Handler) answerControlExecuteError(repo string, pr int, installationID 
 			h.postChangeGateRefusal(repo, pr, installationID, actionName, result.Environment, requestedBy, err)
 		}
 		return true, wrapped
+	}
+	refusal, _ := api.AuthoredControlFailureMessage(err)
+	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment, h.deploymentTenant()); ok {
+		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, message)
+		return false, nil
 	}
 	if api.IsTerminalControlError(err) {
 		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
@@ -477,13 +485,25 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
+	// A command that already ran is answered with how that run ended, which
+	// may be a start that failed. Its own reply says so; the refusal comment
+	// would quote the failure, whose text is internal.
 	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Start,
 		h.service.ExecuteStart,
-		func(r *apitypes.StartResponse) bool { return r.Accepted },
+		func(r *apitypes.StartResponse) bool {
+			return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
+		},
 		func(r *apitypes.StartResponse) string { return r.ErrorMessage })
 	resp := outcome.resp
 	if resp == nil {
 		return outcome.retry, outcome.err
+	}
+	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		// No acknowledgement is recorded: it belongs to the command's first
+		// run, and this reply promises no resume a withdrawal notice would
+		// need to follow.
+		h.postStartCommandAlreadyHandled(ctx, repo, pr, installationID, requestedBy, result, resp)
+		return false, nil
 	}
 
 	h.logger.Info("start PR command accepted",
@@ -505,6 +525,56 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 	}))
 	h.recordStartAcknowledged(ctx, repo, pr, installationID, result.ApplyID, result.Environment, formatGitHubCaller(requestedBy, repo, pr))
 	return false, nil
+}
+
+// postStartCommandAlreadyHandled answers a start command that already ran with
+// how that run ended. The apply is read again after the start intake answered,
+// since it can finish or be superseded while the command is authorized, and
+// the reply offers a start only when the apply's state as read now admits one.
+// When that read fails, the reply names no state and offers no start.
+func (h *Handler) postStartCommandAlreadyHandled(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, resp *apitypes.StartResponse) {
+	data := templates.StartCommandAlreadyHandledData{
+		ApplyID:     result.ApplyID,
+		Environment: result.Environment,
+		RequestedBy: requestedBy,
+		Tenant:      h.deploymentTenant(),
+		Failed:      !resp.Accepted,
+	}
+	attrs := []any{"repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment}
+	apply, err := h.service.Storage().Applies().GetByApplyIdentifier(ctx, result.ApplyID)
+	switch {
+	case err != nil:
+		h.logger.Warn("failed to reload apply to answer a start command that already ran; the reply names no state and offers no start",
+			append(attrs, "error", err)...)
+	case apply == nil:
+		h.logger.Warn("apply not found when answering a start command that already ran; the reply names no state and offers no start", attrs...)
+	default:
+		attrs = apply.LogAttrs()
+		data.ApplyState = state.NormalizeState(apply.State)
+		data.Startable = applyStateAdmitsStart(apply, data.ApplyState)
+		data.Settled = state.IsState(data.ApplyState, state.SettledApplyStates...)
+	}
+	h.logger.Info("start PR command already ran; answering with its outcome instead of starting again",
+		append(attrs, "requested_by", requestedBy, "comment_id", result.CommentID,
+			"failed", !resp.Accepted, "error_message", resp.ErrorMessage)...)
+	h.postComment(repo, pr, installationID, templates.RenderStartCommandAlreadyHandled(data))
+}
+
+// applyStateAdmitsStart reports whether the apply's own state admits a new
+// start, by the rules the start intake applies to it: no other apply
+// superseded it, and it waits for its deploy, or is stopped and does not defer
+// its deploy. A running apply is left out, since only its task rows can say
+// whether anything is left to start. The intake's other refusals, such as a
+// stop still pending or no stopped tasks to resume, answer a start that
+// reaches them with their own reason.
+func applyStateAdmitsStart(apply *storage.Apply, applyState string) bool {
+	if apply.SupersededBy != "" {
+		return false
+	}
+	if state.IsState(applyState, state.Apply.WaitingForDeploy) {
+		return true
+	}
+	return state.IsState(applyState, state.Apply.Stopped) && !apply.GetOptions().DeferDeploy
 }
 
 // recordStartAcknowledged records on the start request that its

@@ -26,6 +26,9 @@ func previewCommentErrorsOutput() {
 		{"UNMANAGED SCHEMA CONFIGS NOTICE", webhooktemplates.PreviewCommentUnmanagedSchemaConfigsNotice},
 		{"GENERIC ERROR", webhooktemplates.PreviewCommentErrorGeneric},
 		{"AUTO-PLAN: GENERIC ERROR", webhooktemplates.PreviewCommentErrorGenericAutoPlan},
+		{"NOTHING TO CANCEL", webhooktemplates.PreviewCommentNothingToCancel},
+		{"NOTHING TO STOP", webhooktemplates.PreviewCommentNothingToStop},
+		{"START SENT BEFORE A LATER STOP", webhooktemplates.PreviewCommentStoppedAfterStart},
 		{"FREEZE: APPLY REFUSED", webhooktemplates.PreviewCommentFreezeRefused},
 		{"FREEZE: CUTOVER REFUSED BY TWO FREEZES", webhooktemplates.PreviewCommentFreezeRefusedSeveral},
 		{"FREEZE: OVERRIDE REQUESTED", webhooktemplates.PreviewCommentFreezeOverrideRequested},
@@ -70,6 +73,8 @@ func previewCommentAllOutput() {
 		{"PLAN COMMENT (RELATED GUIDANCE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRelatedGuidance()) }},
 		{"PLAN COMMENT (ENGINE-BLOCKED CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlocked()) }},
 		{"PLAN COMMENT (ENGINE-BLOCKED CHANGE, TWO CAUSES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedPostgres()) }},
+		{"PLAN COMMENT (ONE REFUSED STATEMENT AMONG OTHERS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedOneOfSeveral()) }},
+		{"PLAN COMMENT (REFUSED SCHEMA FILES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRefusedSchemaFiles()) }},
 		{"PLAN COMMENT (DIRECT-EXECUTION CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDirect()) }},
 		{"PLAN COMMENT (EXISTING COPY DISCARDED)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanCopyDiscarded()) }},
 		{"PLAN COMMENT (EXISTING COPY DISCARDED, APPLYING)", func() {
@@ -147,6 +152,9 @@ func previewCommentAllOutput() {
 		{"UNMANAGED SCHEMA CONFIGS NOTICE", func() { fmt.Print(webhooktemplates.PreviewCommentUnmanagedSchemaConfigsNotice()) }},
 		{"GENERIC ERROR", func() { fmt.Print(webhooktemplates.PreviewCommentErrorGeneric()) }},
 		{"AUTO-PLAN: GENERIC ERROR", func() { fmt.Print(webhooktemplates.PreviewCommentErrorGenericAutoPlan()) }},
+		{"NOTHING TO CANCEL", func() { fmt.Print(webhooktemplates.PreviewCommentNothingToCancel()) }},
+		{"NOTHING TO STOP", func() { fmt.Print(webhooktemplates.PreviewCommentNothingToStop()) }},
+		{"START SENT BEFORE A LATER STOP", func() { fmt.Print(webhooktemplates.PreviewCommentStoppedAfterStart()) }},
 		{"FREEZE: APPLY REFUSED", func() { fmt.Print(webhooktemplates.PreviewCommentFreezeRefused()) }},
 		{"FREEZE: CUTOVER REFUSED BY TWO FREEZES", func() { fmt.Print(webhooktemplates.PreviewCommentFreezeRefusedSeveral()) }},
 		{"FREEZE: OVERRIDE REQUESTED", func() { fmt.Print(webhooktemplates.PreviewCommentFreezeOverrideRequested()) }},
@@ -188,6 +196,7 @@ func previewCommentAllOutput() {
 		{"ROLLBACK PLAN (DIRECT EXECUTION)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanDirect()) }},
 		{"ROLLBACK PLAN (LEAVES TABLES ALONE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanLeavesTablesAlone()) }},
 		{"ROLLBACK REJECTED (ENGINE-BLOCKED CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejected()) }},
+		{"ROLLBACK REJECTED (KEPT ENUM LABEL)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejectedKeptLabel()) }},
 		{"ROLLBACK CONFIRM BLOCKED (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackUnsafeBlocked()) }},
 		{"ROLLBACK STATUS: RUNNING", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackStatus()) }},
 		{"SUMMARY: ROLLBACK COMPLETE", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackSummaryCompleted()) }},
@@ -197,6 +206,7 @@ func previewCommentAllOutput() {
 		{"ROLLBACK REFUSED: PR IS MERGED, LOCK HELD", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockHeld()) }},
 		{"ROLLBACK REFUSED: PR IS MERGED, LOCK UNKNOWN", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockUnknown()) }},
 		{"ROLLBACK: NOTHING ELSE TO ROLL BACK", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNothingElse()) }},
+		{"ROLLBACK REFUSED: NOT THE LATEST APPLY", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNotLatestApply()) }},
 	}
 
 	for i, s := range sections {
@@ -229,8 +239,10 @@ func previewCommentPlanAllOutput() {
 		{"MYSQL PLAN (WHO CAN APPLY)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanWhoCanApply()) }},
 		{"POSTGRES PLAN (EXEMPT TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables()) }},
 		{"POSTGRES PLAN (NO CHANGES, ENUM LABEL KEPT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesEnumLabelKept()) }},
+		{"POSTGRES PLAN (NO CHANGES, UNDECLARED INVALID INDEX)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanNoChangesInvalidIndexUndeclared()) }},
 		{"POSTGRES PLAN (NO ROLLBACK)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers()) }},
 		{"POSTGRES PLAN (CATALOG-ONLY CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanCatalogOnly()) }},
+		{"POSTGRES PLAN (SET NOT NULL)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanSetNotNull()) }},
 		{"POSTGRES PLAN (INVALID INDEX REBUILD)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanInvalidIndexRebuild()) }},
 		{"POSTGRES PLAN (ENUM LABELS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanEnumLabels()) }},
 		{"MYSQL PLAN (IGNORE TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables()) }},
@@ -243,6 +255,8 @@ func previewCommentPlanAllOutput() {
 		{"MYSQL PLAN (RELATED GUIDANCE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRelatedGuidance()) }},
 		{"MYSQL PLAN (ENGINE-BLOCKED CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlocked()) }},
 		{"POSTGRES PLAN (ENGINE-BLOCKED CHANGE, TWO CAUSES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedPostgres()) }},
+		{"POSTGRES PLAN (ONE REFUSED STATEMENT AMONG OTHERS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedOneOfSeveral()) }},
+		{"POSTGRES PLAN (REFUSED SCHEMA FILES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRefusedSchemaFiles()) }},
 		{"MYSQL PLAN (DIRECT-EXECUTION CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDirect()) }},
 		{"MYSQL PLAN (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanUnsafe()) }},
 		{"MYSQL PLAN (MANY UNSAFE CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanManyUnsafeChanges()) }},
@@ -322,6 +336,9 @@ func previewCommentPlanAllOutput() {
 		{"UNMANAGED SCHEMA CONFIGS NOTICE", func() { fmt.Print(webhooktemplates.PreviewCommentUnmanagedSchemaConfigsNotice()) }},
 		{"GENERIC ERROR", func() { fmt.Print(webhooktemplates.PreviewCommentErrorGeneric()) }},
 		{"AUTO-PLAN: GENERIC ERROR", func() { fmt.Print(webhooktemplates.PreviewCommentErrorGenericAutoPlan()) }},
+		{"NOTHING TO CANCEL", func() { fmt.Print(webhooktemplates.PreviewCommentNothingToCancel()) }},
+		{"NOTHING TO STOP", func() { fmt.Print(webhooktemplates.PreviewCommentNothingToStop()) }},
+		{"START SENT BEFORE A LATER STOP", func() { fmt.Print(webhooktemplates.PreviewCommentStoppedAfterStart()) }},
 		{"FREEZE: APPLY REFUSED", func() { fmt.Print(webhooktemplates.PreviewCommentFreezeRefused()) }},
 		{"FREEZE: CUTOVER REFUSED BY TWO FREEZES", func() { fmt.Print(webhooktemplates.PreviewCommentFreezeRefusedSeveral()) }},
 		{"FREEZE: OVERRIDE REQUESTED", func() { fmt.Print(webhooktemplates.PreviewCommentFreezeOverrideRequested()) }},
@@ -339,6 +356,8 @@ func previewCommentLockingAllOutput() {
 		fn   func()
 	}{
 		{"UNLOCK SUCCESS", func() { fmt.Print(webhooktemplates.PreviewCommentUnlockSuccess()) }},
+		{"UNLOCK SUCCESS (APPLIED CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentUnlockAppliedChange()) }},
+		{"UNLOCK SUCCESS (ROLLBACK KEPT A TYPE)", func() { fmt.Print(webhooktemplates.PreviewCommentUnlockRollbackKept()) }},
 		{"NO LOCK FOUND", func() { fmt.Print(webhooktemplates.PreviewCommentApplyConfirmNoLock()) }},
 	}
 	printSections(sections)
@@ -379,6 +398,8 @@ func previewCommentApplyFlowAllOutput() {
 			fmt.Print(webhook.PreviewConfirmationPrimaryTargetChanged())
 		}},
 		{"APPLY BLOCKED BY PRIOR ENV (PENDING)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnv()) }},
+		{"APPLY BLOCKED BY PRIOR ENV (ONE TENANT DATABASE)", func() { fmt.Print(webhooktemplates.PreviewCommentPendingPriorTenant()) }},
+		{"APPLY BLOCKED BY PRIOR ENV (CHECK LINK)", func() { fmt.Print(webhooktemplates.PreviewCommentBlockedByPriorCheck()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (FAILED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvFailed()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (IN PROGRESS)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByPriorEnvInProgress()) }},
 		{"APPLY BLOCKED BY PRIOR ENV (STOPPED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedByStoppedPriorEnvApply()) }},
@@ -475,6 +496,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"SUMMARY: STOPPED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryStopped()) }},
 		{"SUMMARY: CANCELLED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCancelled()) }},
 		{"SUMMARY: POSTGRESQL MULTI-STATEMENT TABLE FAILED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryPostgresMultiStatementFailed()) }},
+		{"SUMMARY: POSTGRESQL SET NOT NULL FAILED, HELPER REMOVED", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryPostgresSetNotNullFailed()) }},
 		{"SUMMARY: COMPLETED (LARGE)", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedLarge()) }},
 		{"SUMMARY: VITESS DDL + VSCHEMA", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessDDLWithVSchema()) }},
 		{"SUMMARY: VITESS VSCHEMA ONLY", func() { fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessVSchemaOnly()) }},
@@ -485,6 +507,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"ROLLBACK PLAN (DIRECT EXECUTION)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanDirect()) }},
 		{"ROLLBACK PLAN (LEAVES TABLES ALONE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackPlanLeavesTablesAlone()) }},
 		{"ROLLBACK REJECTED (ENGINE-BLOCKED CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejected()) }},
+		{"ROLLBACK REJECTED (KEPT ENUM LABEL)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedRejectedKeptLabel()) }},
 		{"ROLLBACK CONFIRM BLOCKED (UNSAFE CHANGE)", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackUnsafeBlocked()) }},
 		{"ROLLBACK STATUS: RUNNING", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackStatus()) }},
 		{"SUMMARY: ROLLBACK COMPLETE", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackSummaryCompleted()) }},
@@ -494,6 +517,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"ROLLBACK REFUSED: PR IS MERGED, LOCK HELD", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockHeld()) }},
 		{"ROLLBACK REFUSED: PR IS MERGED, LOCK UNKNOWN", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackBlockedMergedPRLockUnknown()) }},
 		{"ROLLBACK: NOTHING ELSE TO ROLL BACK", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNothingElse()) }},
+		{"ROLLBACK REFUSED: NOT THE LATEST APPLY", func() { fmt.Print(webhooktemplates.PreviewCommentRollbackNotLatestApply()) }},
 		{"ROLLBACK-CONFIRM REFUSED: ROLLBACK PLAN STORED WITHOUT ROUTING", func() { fmt.Print(webhook.PreviewRollbackConfirmPlanWithoutRouting()) }},
 	}
 	printSections(sections)
@@ -556,6 +580,7 @@ func previewCLIPlanAllOutput() {
 		{"PLAN (MYSQL, PARTITIONED TABLES)", previewPartitionedPlanOutput},
 		{"PLAN (POSTGRES)", previewPostgresPlanOutput},
 		{"PLAN (POSTGRES, BLOCKED)", previewPostgresBlockedPlanOutput},
+		{"PLAN (POSTGRES, BLOCKED BY A VIEW)", previewPostgresBlockedByViewPlanOutput},
 		{"PLAN (NO CHANGES)", previewPlanNoChangesOutput},
 		{"PLAN (VITESS)", previewVitessPlanOutput},
 		{"MULTI-ENV PLAN (IDENTICAL)", previewMultiEnvPlanOutput},

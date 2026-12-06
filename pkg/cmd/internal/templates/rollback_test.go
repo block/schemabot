@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Preview and progress retain the same SQL while leaving the supplied plan intact.
@@ -23,9 +24,18 @@ func TestRollbackAndProgressPreservePlanSQL(t *testing.T) {
 			plan := &apitypes.PlanResponse{Database: "shop", DatabaseType: databaseType, Environment: "staging", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{table}}}}
 			preview := captureStdout(t, func() { WriteRollbackPlan(plan, "apply-example-85") })
 			assert.Equal(t, raw, table.DDL)
-			assert.Contains(t, ansi.Strip(preview), raw)
 			progress := FormatTableProgress(TableProgress{TableName: "INT", ChangeType: "alter", DDL: raw, Dialect: schema.DialectForDatabaseType(databaseType), Status: state.Apply.Running})
-			assert.Contains(t, ansi.Strip(progress), raw)
+			if databaseType == "custom" {
+				assert.Contains(t, ansi.Strip(preview), raw)
+				assert.Contains(t, ansi.Strip(progress), raw)
+			} else {
+				// A known dialect lays the clause out beneath the table name,
+				// each surface at its own indent.
+				name, clause, found := strings.Cut(raw, " ADD COLUMN ")
+				require.True(t, found)
+				assert.Contains(t, ansi.Strip(preview), name+"\n        ADD COLUMN "+clause)
+				assert.Contains(t, ansi.Strip(progress), name+"\n           ADD COLUMN "+clause)
+			}
 			assert.Equal(t, raw, table.DDL)
 		})
 	}
@@ -117,9 +127,33 @@ func TestWriteRollbackKeeps(t *testing.T) {
 		},
 	}
 	output := ansi.Strip(captureStdout(t, func() { WriteRollbackKeeps(plan, "apply-xyz") }))
-	assert.Equal(t, "\n⚠️  Rollback keeps these changes from apply-xyz: it reverses only table changes, and PostgreSQL can't remove an enum label.\n\n"+
-		"  - the label 'happy' on app.mood\n"+
-		"  - the type app.status\n", output)
+	assert.Equal(t, "\n⚠️  Rolling back apply-xyz does not undo:\n\n"+
+		"  - the label 'happy' on app.mood: PostgreSQL can't remove an enum label\n"+
+		"  - the type app.status: rollback reverses only table changes\n", output)
 
 	assert.Empty(t, captureStdout(t, func() { WriteRollbackKeeps(&apitypes.PlanResponse{}, "apply-xyz") }))
+}
+
+// A rejected rollback's fix is a PR that undoes the apply, which cannot
+// remove an enum label, so the CLI names the label beneath the refusal and
+// leaves out a type the apply created.
+func TestWriteRejectedRollbackLabels(t *testing.T) {
+	plan := &apitypes.PlanResponse{
+		RollbackKeeps: []*apitypes.RollbackKeptChange{
+			{Namespace: "app", Name: "mood", Label: "'happy'"},
+			{Namespace: "app", Name: "status"},
+		},
+	}
+	output := ansi.Strip(captureStdout(t, func() { WriteRejectedRollbackLabels(plan) }))
+	assert.Equal(t, "⚠️  A PR that undoes this apply can't drop the label 'happy' from the existing type app.mood, since PostgreSQL can't remove an enum label.\n\n", output)
+
+	plan.RollbackKeeps = append(plan.RollbackKeeps, &apitypes.RollbackKeptChange{Namespace: "app", Name: "mood", Label: "'sad'"})
+	output = ansi.Strip(captureStdout(t, func() { WriteRejectedRollbackLabels(plan) }))
+	assert.Equal(t, "⚠️  A PR that undoes this apply can't drop these labels from their existing types, since PostgreSQL can't remove an enum label:\n\n"+
+		"  - the label 'happy' on app.mood\n"+
+		"  - the label 'sad' on app.mood\n\n", output)
+
+	assert.Empty(t, captureStdout(t, func() {
+		WriteRejectedRollbackLabels(&apitypes.PlanResponse{RollbackKeeps: []*apitypes.RollbackKeptChange{{Namespace: "app", Name: "status"}}})
+	}))
 }

@@ -73,6 +73,17 @@ func (c *ObjectChanges) Merge(other ObjectChanges) {
 	}
 }
 
+// Built lists every object the statement leaves in place and has a hand in:
+// each object it added, changed in place, built an index or constraint on, or
+// validated. Dropping or changing any of them reverses part of the statement.
+// Dropped is not here, since the statement leaves nothing of a dropped object
+// to reverse; putting one back reverses the drop instead. Every new role a
+// statement can give an object belongs here unless it is a removal, so a
+// reader matching against Built cannot miss it.
+func (c ObjectChanges) Built() []SchemaObject {
+	return slices.Concat(c.Added, c.Modified, c.Referenced, c.Validated)
+}
+
 func (c *ObjectChanges) add(kind SchemaObjectKind, name string) {
 	if name != "" {
 		c.Added = append(c.Added, SchemaObject{Kind: kind, Name: name})

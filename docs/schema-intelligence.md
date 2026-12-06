@@ -147,6 +147,40 @@ target with the same text, answered as `422` with `error_code`
 `schema_refused`; see
 [Refused at plan time](apply-lifecycle.md#refused-at-plan-time).
 
+A PostgreSQL pull that every retry would meet the same way answers `400` with
+`invalid_request` too, and the message says what to change:
+
+- A namespace that does not exist. The message names the schemas the pull can
+  read.
+- `catalog_detail: detailed`. PostgreSQL pulls support only `basic`, the
+  default.
+- A namespace holding a table schema files cannot describe, without
+  `skip_unrepresentable_tables`. The message names each table with its reason
+  and the flag that returns every other table; see
+  [Skip tables schema files cannot describe](#skip-tables-schema-files-cannot-describe).
+
+```json
+{
+  "error": "pull schema failed: 1 table cannot be described by a schema file, so the pull returns nothing rather than part of the database: public.audit_log (unlogged tables cannot be rendered as a desired schema). Pull again with skip_unrepresentable_tables to get every other table, with these listed in skipped_tables",
+  "error_code": "invalid_request"
+}
+```
+
+`schemabot pull` with `--json` or `-o json` writes such a refusal to stdout as
+one JSON error carrying the code, and exits non-zero:
+
+```console
+$ schemabot pull -d shop -e staging --namespace nosuch --json
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "pull schema for database shop environment staging: pull schema failed: schema \"nosuch\" does not exist. Pull one of billing, public, or pull without a namespace to get every schema"
+  }
+}
+$ echo $?
+1
+```
+
 Two pull answers carry no `error_code`, so match their HTTP status instead. A
 `500` means the pull failed inside SchemaBot; retry it, and if it keeps
 failing, the server logs name the cause. A `501` means the database's engine
@@ -233,6 +267,8 @@ pull puts each table's SQL in `namespaces.<name>.tables`. On MySQL,
 with types and nullability, indexes with their parts and uniqueness, foreign
 keys, and estimated row counts and sizes. It also adds a `namespace_catalog`
 summary. Your tool reads JSON fields instead of interpreting `CREATE TABLE`.
+PostgreSQL pulls support only `basic` catalog detail, so `detailed` answers
+`400` there.
 
 Request it from the CLI:
 
@@ -430,8 +466,8 @@ Content-Type: application/json
 
 A caller that writes the files must add every skipped table to
 `ignore_tables`. A table with no schema file and no entry plans as
-`DROP TABLE`. Without the flag, the pull refuses as before, and so does a data
-plane too old to know the flag.
+`DROP TABLE`. Without the flag, the pull answers `400` naming each such table
+and the flag. A data plane too old to know the flag refuses even with it.
 
 On a database with several targets, a table that any target the pull reads
 skips is skipped for all of them, because every target is planned from the
@@ -920,7 +956,8 @@ Output excerpt:
 
 ```text
 ~ orders: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete
-  ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32);
+  ALTER TABLE `orders`
+      ADD COLUMN `discount_code` varchar(32);
 ```
 
 <details>
@@ -950,6 +987,55 @@ GET /api/progress/apply/apply-example-42
 
 The completed task supplies the DDL evidence; the PR URL supplies the review
 context.
+
+A completed step is not always still on the table. When an apply fails or is
+cancelled, SchemaBot removes the constraints its completed steps added that
+would otherwise go on checking the application's writes. Such a step keeps
+`"status": "completed"`, since its statement ran, and adds
+`"constraints_removed": true`; read it as undone, not as part of the schema:
+
+```sh
+schemabot status apply-example-57
+```
+
+Output excerpt:
+
+```text
+~ users: ❌ Failed
+  ALTER TABLE public.users
+      VALIDATE CONSTRAINT users_name_not_null_check;
+
+~ users: ↩ Constraint added, then removed
+  ALTER TABLE public.users
+      ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID;
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+GET /api/progress/apply/apply-example-57
+```
+
+```json
+{
+  "apply_id": "apply-example-57",
+  "state": "failed",
+  "database": "accounts",
+  "tables": [{
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+    "status": "completed",
+    "constraints_removed": true
+  }, {
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users VALIDATE CONSTRAINT users_name_not_null_check",
+    "status": "failed"
+  }]
+}
+```
+
+</details>
 
 `options` lists the options the apply was submitted with, each set to
 `"true"`: `defer_cutover`, `defer_deploy`, `skip_revert`, `allow_unsafe`, and
@@ -1015,7 +1101,8 @@ live view:
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1029,7 +1116,12 @@ without choosing another dialect.
 
 While an apply runs, `GET /api/progress/apply/{apply_id}` is the live view.
 `schemabot progress <apply_id> --json` prints one snapshot of the same
-document and never opens the interactive watcher.
+document and never opens the interactive watcher. On PostgreSQL, a step that
+creates an enum type with the tables that use it runs as one transaction, and
+the API reports it as one entry on the step's table. The CLI's JSON splits it
+into one entry per statement, as the terminal view does: the type, each
+table, and each index. Every entry carries the step's `task_id`, `status` and
+times, and only the entry on the step's own table carries its progress.
 Table entries identify the DDL and task state. Available metrics depend on the
 engine and execution phase: copying can report rows and percent complete;
 `eta_seconds` is an estimate and may be omitted. Do not interpret an absent ETA
@@ -1150,6 +1242,22 @@ once the holder releases its lock or the wait ends:
 }
 ```
 
+While a PostgreSQL step runs that a cancel cannot interrupt, `metadata` carries
+`cancel_decline`: the reason the engine gives when it declines a cancel of that
+step. A statement other than an index build commits or fails on its own, and a
+constraint validation ends within its bound. The key is absent while an index
+build runs, and while a single-transaction step waits on a lock holder, since a
+cancel ends either one. It describes the running table only: with another
+table still pending, a cancel waits for the running table and ends the change
+before the next table starts. The CLI refuses a cancel before asking for
+confirmation only when the key is set and no table is pending:
+
+```json
+"metadata": {
+  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
+}
+```
+
 `engine` names the engine running the apply, in one of two forms depending on
 where the response comes from. While the data plane reports the apply's
 progress, it is the engine's display name: `Spirit`, `PlanetScale`, `Strata`, or
@@ -1186,7 +1294,7 @@ ever sent, and when the requests cannot be read.
     "operation": "cancel",
     "status": "failed",
     "revision": 0,
-    "error_message": "a running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
+    "error_message": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
     "requested_by": "cli:alice",
     "settled_at": "2026-03-04T17:22:41Z"
   }
@@ -1529,7 +1637,8 @@ change shows its diff:
   ── shop_001 ──
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (1 of 4 shards)
-       ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created_at`);
+       ALTER TABLE `orders`
+           ADD INDEX `idx_created_at`(`created_at`);
        • Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.00% · 620 / 1,000 rows · ETA: 3m 15s
@@ -1655,7 +1764,8 @@ Output excerpt:
 
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
-  ALTER TABLE `orders` ADD INDEX `idx_status`(`status`);
+  ALTER TABLE `orders`
+      ADD INDEX `idx_status`(`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -2019,7 +2129,8 @@ plan-example-42
        DROP TABLE `old_order_events`;
 
      ~ orders
-       ALTER TABLE `orders` ADD COLUMN `discount_code` varchar(32);
+       ALTER TABLE `orders`
+           ADD COLUMN `discount_code` varchar(32);
 
 ⚠️ Unsafe Changes Detected:
   1. old_orders: Dropping a table permanently deletes its data
@@ -2065,9 +2176,10 @@ schemabot apply -s ./schema -e staging --allow-unsafe --yield
 
 Staging
      ~ users
-       ALTER TABLE `users` DROP PRIMARY KEY;
+       ALTER TABLE `users`
+           DROP PRIMARY KEY;
 
-📋 Plan: 1 table to alter
+📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
   - users: dropping primary key is not supported; direct execution is enabled but SchemaBot lacks a grant it needs to end sessions blocking the statement: grant its database user SELECT on performance_schema, PROCESS, and CONNECTION_ADMIN (or SUPER), then plan again
@@ -2077,7 +2189,8 @@ An apply will fail on these statements. Each reason names its fix: make it and p
 Error: apply refused: 1 change the engine refuses to execute (listed above)
 ```
 
-A reason with several independent causes lists each on its own line. With
+A reason with several independent causes lists each on its own line, and a
+cause whose fix takes several steps numbers them beneath it. With
 `-o json` the plan is not rendered, so the error lists every refused table
 with its reason, one per line, under the same count.
 This also applies to a whole rollout, where it is reported before any member
@@ -2088,13 +2201,16 @@ acquired or released.
 A table change carries `"catalog_only": true` when the engine proved it
 touches only the catalog, so its cost does not grow with the table, such as a
 PostgreSQL `ADD COLUMN` with no default. `schemabot plan` and the PR comment
-both label it with the same line beneath the statement, and a table whose every change
+both label it with the same line beneath the statement. When one change to a
+table runs as several statements, both show them together, with the label
+only when every statement carries it, and a table whose every change
 carries it gets no size line. A change the engine refuses carries
 `"catalog_only": false` and no label, since it never runs:
 
 ```text
      ~ orders
-       ALTER TABLE public.orders ADD COLUMN note text;
+       ALTER TABLE public.orders
+           ADD COLUMN note text;
        ℹ️ Changes the catalog only; no table rewrite.
 ```
 
@@ -2102,11 +2218,14 @@ A table change can also carry `notes`: facts about running it that its DDL
 does not show. They are display-only. Each note is one callout beneath the
 statement: `schemabot plan` and the PR comment print its first line on an ℹ️
 line, and each later line, after a line feed, as a bullet beneath it.
-PostgreSQL adds one when a schema file declares an index whose live copy a
-failed concurrent build left invalid. The plan creates the index again, and
-the note names the index, says the create replaces the invalid copy once no
-build is running on it and, for a unique index, says that the build fails
-while rows repeat its key:
+PostgreSQL notes the step that does a change's work on the table's rows: a
+`VALIDATE CONSTRAINT`, which scans the table while reads and writes
+continue, and a `CREATE INDEX CONCURRENTLY`, which builds while they
+continue. It adds another when a schema file declares an index whose live
+copy a failed concurrent build left invalid. The plan creates the index
+again, and the note names the index, says the create replaces the invalid
+copy once no build is running on it and, for a unique index, says that the
+build fails while rows repeat its key:
 
 ```json
 {
@@ -2114,6 +2233,7 @@ while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
+    "Builds the index while reads and writes continue; the table is not rewritten.",
     "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
@@ -2122,6 +2242,7 @@ while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
+       ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
        ℹ️ Rebuilds invalid index `public.events_name_key`:
           - Once no build is running on it, the apply drops the invalid copy and builds it again.
           - The build fails while rows repeat its key (`name`).
@@ -2403,8 +2524,8 @@ and is omitted when every entry matched.
 
 An apply can be rolled back only if the plan saved the namespace's current
 schema as schema files. When a live table carries something a schema file
-cannot declare, such as a PostgreSQL table with both row-level security and a
-foreign key, the plan still applies but cannot save that schema. The change
+cannot declare, such as a PostgreSQL unlogged table, the plan still applies
+but cannot save that schema. The change
 lists each such table in `rollback_blockers` with the reason:
 
 ```json
@@ -2412,7 +2533,7 @@ lists each such table in `rollback_blockers` with the reason:
   "namespace": "public",
   "table_changes": [{"table_name": "users", "ddl": "ALTER TABLE users ADD COLUMN email text", "change_type": "alter"}],
   "rollback_blockers": [
-    {"table": "documents", "reason": "foreign keys are not supported in desired row security"}
+    {"table": "events", "reason": "unlogged tables cannot be rendered as a desired schema"}
   ]
 }
 ```
