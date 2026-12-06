@@ -11,6 +11,8 @@ writing them. SchemaBot adds the workflow around them: the plan, your policies, 
 a terminal or a pull request, across every database. It is the same shape as OkHttp and Retrofit:
 each works on its own, and they work better together.
 
+![SchemaBot runs on two engines that each work on their own: Spirit for MySQL and pg-sprite for PostgreSQL. Vitess changes run through PlanetScale deploy requests. The same shape as Retrofit on OkHttp on Okio.](../assets/building-blocks.svg)
+
 ## Spirit for MySQL
 
 [Spirit](https://github.com/block/spirit) changes tables on MySQL 8.0 and later. It tries an instant
@@ -67,11 +69,15 @@ pg-sprite migrate --desired schema/orders.sql
 
 ## PlanetScale for Vitess
 
-SchemaBot runs Vitess changes through PlanetScale
-[deploy requests](https://planetscale.com/docs/vitess/schema-changes/deploy-requests), and
-PlanetScale's own [`pscale` CLI](https://planetscale.com/docs/cli) drives them directly. Make the
-change on a branch, open a deploy request, review its diff, and deploy it. Vitess runs it online on
-every shard:
+PlanetScale is a hosted platform rather than an open source engine, though it is built on
+[Vitess](https://vitess.io), which is. SchemaBot talks to it through PlanetScale's open source
+[Go client](https://github.com/planetscale/planetscale-go) and runs Vitess changes as
+[deploy requests](https://planetscale.com/docs/vitess/schema-changes/deploy-requests).
+PlanetScale's own tooling is excellent, and SchemaBot is built to complement it, not replace it.
+
+For one change, PlanetScale's [`pscale` CLI](https://planetscale.com/docs/cli) drives a deploy
+request directly. Make the change on a branch, open a deploy request, review its diff, and deploy
+it. Vitess runs it online on every shard:
 
 ```bash
 brew install pscale

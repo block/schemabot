@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 288" role="img" aria-label="SchemaBot runs on two engines that each work on their own: Spirit for MySQL and pg-sprite for PostgreSQL. Vitess changes run through PlanetScale deploy requests. The same shape as Retrofit on OkHttp on Okio." font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <rect width="720" height="288" rx="16" fill="#0c1116"/>
+  <rect x="24" y="24" width="672" height="76" rx="12" fill="#3fb950" fill-opacity="0.08" stroke="#3fb950" stroke-opacity="0.45"/>
+  <text x="360" y="56" text-anchor="middle" font-size="18" font-weight="700" fill="#eef3f8">SchemaBot</text>
+  <text x="360" y="80" text-anchor="middle" font-size="13" fill="#aab4bf">safe, declarative schema changes from a terminal or a pull request, for every database</text>
+  <rect x="24" y="112" width="330" height="76" rx="12" fill="#39d2c0" fill-opacity="0.08" stroke="#39d2c0" stroke-opacity="0.45"/>
+  <text x="189" y="144" text-anchor="middle" font-size="18" font-weight="700" fill="#eef3f8">Spirit</text>
+  <text x="189" y="168" text-anchor="middle" font-size="13" fill="#aab4bf">MySQL</text>
+  <rect x="366" y="112" width="330" height="76" rx="12" fill="#58a6ff" fill-opacity="0.08" stroke="#58a6ff" stroke-opacity="0.5"/>
+  <text x="531" y="144" text-anchor="middle" font-size="18" font-weight="700" fill="#eef3f8">pg-sprite</text>
+  <text x="531" y="168" text-anchor="middle" font-size="13" fill="#aab4bf">PostgreSQL</text>
+  <rect x="24" y="200" width="672" height="36" rx="10" fill="none" stroke="#74808d" stroke-opacity="0.6" stroke-dasharray="5 5"/>
+  <text x="360" y="223" text-anchor="middle" font-size="13" fill="#aab4bf"><tspan font-weight="700" fill="#eef3f8">Vitess</tspan> runs through PlanetScale deploy requests</text>
+  <text x="360" y="266" text-anchor="middle" font-size="13" font-style="italic" fill="#74808d">the same shape as Retrofit → OkHttp → Okio</text>
+</svg>
