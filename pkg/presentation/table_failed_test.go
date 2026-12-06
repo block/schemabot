@@ -82,3 +82,13 @@ func TestTableTaskErrorDropsTheSchemaQualifiedPrefix(t *testing.T) {
 	assert.Equal(t, taskError, RetryReason(reason, append(public, bulk...), 1))
 	assert.Equal(t, reason, RetryReason(reason, append(public, bulk...), 2))
 }
+
+// Storage records the PostgreSQL engine as "postgres" and the progress API
+// reports it as "PostgreSQL". Both name the engine whose reasons qualify a
+// table by its schema; another engine's name does not.
+func TestIsPostgresEngineAcceptsBothNames(t *testing.T) {
+	assert.True(t, IsPostgresEngine(storage.EnginePostgres))
+	assert.True(t, IsPostgresEngine("PostgreSQL"))
+	assert.False(t, IsPostgresEngine("Spirit"))
+	assert.False(t, IsPostgresEngine(""))
+}

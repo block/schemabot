@@ -17,9 +17,10 @@ func QualifiedTableName(namespace, table string) string {
 	return namespace + "." + table
 }
 
-// IsPostgresEngine reports whether engine is the PostgreSQL engine's name.
+// IsPostgresEngine reports whether engine names the PostgreSQL engine, either
+// as storage records it or as the progress API reports it.
 func IsPostgresEngine(engine string) bool {
-	return strings.EqualFold(engine, storage.EnginePostgres)
+	return strings.EqualFold(engine, storage.EnginePostgres) || strings.EqualFold(engine, progressAPIPostgresEngine)
 }
 
 // TableReasonNames lists the names a failure reason can call a table: its bare

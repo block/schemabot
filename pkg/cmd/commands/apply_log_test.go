@@ -532,7 +532,7 @@ func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
 			done(inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.Completed)),
 		}
 		for _, frame := range frames {
-			frame.Engine = storage.EnginePostgres
+			frame.Engine = "PostgreSQL" // the name the progress API reports
 		}
 		output := runLogProgress(t, frames...)
 		assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
