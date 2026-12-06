@@ -188,9 +188,18 @@ func TestAWSStepsStoppedWithCtrlCIsNotAnError(t *testing.T) {
 	var out bytes.Buffer
 	printAWSStopped(&out, newAWSStyles(&bytes.Buffer{}), "schemabot aws create", "schemabot aws destroy", "/Users/alex/.schemabot/aws/schemabot/create.log")
 	assert.Equal(t, "\n  Stopped. Anything create made so far stays in your AWS account.\n"+
-		"  Run schemabot aws create again to finish, or schemabot aws destroy to remove it.\n"+
+		"  Run schemabot aws create again to finish from where it stopped, or schemabot aws destroy to remove it.\n"+
 		"  The full log is in /Users/alex/.schemabot/aws/schemabot/create.log\n", out.String())
 	assert.NotContains(t, out.String(), "Error")
+}
+
+// A failed step says how to finish from where it failed before the error
+// itself, which the command's caller prints.
+func TestAWSFailedCreateSaysHowToFinish(t *testing.T) {
+	var out bytes.Buffer
+	printAWSFailed(&out, newAWSStyles(&bytes.Buffer{}), "schemabot aws create", "schemabot aws destroy", "/Users/alex/.schemabot/aws/schemabot/create.log")
+	assert.Equal(t, "\n  Run schemabot aws create again to finish from where it stopped, or schemabot aws destroy to remove it.\n"+
+		"  The full log is in /Users/alex/.schemabot/aws/schemabot/create.log\n", out.String())
 }
 
 // With the output redirected there is no screen to read ctrl+c, so the

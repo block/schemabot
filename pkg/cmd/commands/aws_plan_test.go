@@ -93,6 +93,48 @@ func TestRenderAWSPlan_SaysItUpdatesAnExistingSetup(t *testing.T) {
 	assert.Contains(t, awsConsentQuestion(newAWSStyles(&bytes.Buffer{}), plan), "Update it in 1234-5678-9012 (acme-dev), us-west-2?")
 }
 
+// Running create again after one failed or was stopped says it finishes
+// that setup, rather than updating it.
+func TestRenderAWSPlan_SaysItFinishesAnUnfinishedSetup(t *testing.T) {
+	plan := testAWSPlan()
+	plan.Updating, plan.Resuming = true, true
+	text := renderAWSPlan(newAWSStyles(&bytes.Buffer{}), plan)
+	assert.Contains(t, text, "╭─ Finishes schemabot ─")
+	assert.Contains(t, text, "+ SchemaBot server")
+	assert.Contains(t, awsConsentQuestion(newAWSStyles(&bytes.Buffer{}), plan), "Finish it in 1234-5678-9012 (acme-dev), us-west-2?")
+}
+
+// A create finishes an unfinished one only when no flag asks for other
+// sources, and skips the apply only when that create applied exactly the
+// same settings.
+func TestAWSCreateFinishesAnUnfinishedCreate(t *testing.T) {
+	settings := awsdeploy.Settings{Name: "schemabot", Region: "us-west-2", Engine: "postgres",
+		Image: "ghcr.io/block/schemabot@sha256:dd3f507048e5cb9f08ecdc0bbc3dcd54c5128f23d32cc59b1f76e9171379b8c5"}
+	applied := &awsSetup{Settings: settings, Unfinished: &awsUnfinished{Applied: true}}
+	finished := &awsSetup{Settings: settings}
+
+	assert.True(t, (&AWSCreateCmd{}).resumes(applied))
+	assert.False(t, (&AWSCreateCmd{}).resumes(finished), "a finished setup is updated, not finished")
+	assert.False(t, (&AWSCreateCmd{}).resumes(nil))
+	assert.False(t, (&AWSCreateCmd{Image: "ghcr.io/acme/schemabot:test"}).resumes(applied), "another image is an update")
+	assert.False(t, (&AWSCreateCmd{ModuleSource: "../schemabot/terraform/aws"}).resumes(applied), "another module is an update")
+
+	assert.True(t, appliedBefore(applied, settings))
+	assert.False(t, appliedBefore(finished, settings), "a finished setup applies again, so create still repairs drift")
+	assert.False(t, appliedBefore(&awsSetup{Settings: settings, Unfinished: &awsUnfinished{}}, settings), "the apply had not finished")
+	changed := settings
+	changed.Image = "ghcr.io/block/schemabot:v0.1.92"
+	assert.False(t, appliedBefore(applied, changed), "other settings need the apply")
+}
+
+// The note for an image an earlier create picked reads the same as when it
+// was first picked.
+func TestImageNoteFor(t *testing.T) {
+	assert.Equal(t, "ghcr.io/block/schemabot:latest (main, sha256:dd3f507048e5)",
+		imageNoteFor("ghcr.io/block/schemabot@sha256:dd3f507048e5cb9f08ecdc0bbc3dcd54c5128f23d32cc59b1f76e9171379b8c5"))
+	assert.Equal(t, "ghcr.io/block/schemabot:v0.1.92", imageNoteFor("ghcr.io/block/schemabot:v0.1.92"))
+}
+
 // The yes is to one account and region, which the question names.
 func TestAWSConsentQuestion_NamesTheAccountAndRegion(t *testing.T) {
 	s := newAWSStyles(&bytes.Buffer{})

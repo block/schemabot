@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +81,29 @@ type awsSetup struct {
 	// Destroyed is true once a destroy deleted everything the setup had, so
 	// the name can be created again anywhere and with either database.
 	Destroyed bool `json:"destroyed,omitempty"`
+	// Unfinished is a create that failed or was stopped before its steps
+	// finished. The next create finishes it from the same sources and skips
+	// what already ran, instead of starting over.
+	Unfinished *awsUnfinished `json:"unfinished,omitempty"`
+}
+
+// awsUnfinished is what an unfinished create got done.
+type awsUnfinished struct {
+	// Applied is true once Terraform applied the setup's settings, so a
+	// create that finishes it reads the outputs instead of applying again.
+	Applied bool `json:"applied,omitempty"`
+}
+
+// resumes reports whether create finishes the unfinished create previous
+// recorded: one was recorded, and no flag asks for other sources.
+func (cmd *AWSCreateCmd) resumes(previous *awsSetup) bool {
+	return previous != nil && previous.Unfinished != nil && cmd.Image == "" && cmd.ModuleSource == ""
+}
+
+// appliedBefore reports whether an unfinished create already applied
+// exactly these settings, so finishing it does not need Terraform again.
+func appliedBefore(previous *awsSetup, settings awsdeploy.Settings) bool {
+	return previous != nil && previous.Unfinished != nil && previous.Unfinished.Applied && reflect.DeepEqual(previous.Settings, settings)
 }
 
 // refuseExported stops a command that would change a setup someone now runs
@@ -247,9 +271,11 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	var madeDefault bool
 	var steps []awsStep
 	applyTitle := "Create SchemaBot and its database"
-	if previous != nil {
+	if previous != nil && !plan.Resuming {
 		applyTitle = "Update SchemaBot and its database"
 	}
+	skipApply := appliedBefore(previous, setup.Settings)
+	setup.Unfinished = &awsUnfinished{Applied: skipApply}
 	steps = append(steps,
 		awsStep{
 			Title: "Prepare Terraform",
@@ -274,7 +300,10 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			Title: applyTitle,
 			Hint:  "the database takes about ten minutes",
 			Run: func(ctx context.Context, r awsStepReport) error {
-				if err := tf.ApplyJSON(ctx, newAWSApplyTracker(setup.Engine, r).on); err != nil {
+				if skipApply {
+					slog.Info("aws create skips the apply an unfinished create already ran", "name", setup.Name, "region", setup.Region, "account", plan.Identity.Account)
+					r.Note("done before")
+				} else if err := tf.ApplyJSON(ctx, newAWSApplyTracker(setup.Engine, r).on); err != nil {
 					return err
 				}
 				created, err := tf.Outputs(ctx)
@@ -282,7 +311,8 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 					return err
 				}
 				outputs = created
-				return nil
+				setup.Unfinished.Applied = true
+				return writeAWSSetup(dir, setup)
 			},
 		},
 		awsStep{
@@ -336,7 +366,11 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			printAWSStopped(out, style, cmd.rerunCommand(), plan.Undo, logPath)
 			return nil
 		}
-		_, _ = fmt.Fprintf(out, "\n  %s %s\n", style.faint.Render("The full log is in"), logPath)
+		printAWSFailed(out, style, cmd.rerunCommand(), plan.Undo, logPath)
+		return err
+	}
+	setup.Unfinished = nil
+	if err := writeAWSSetup(dir, setup); err != nil {
 		return err
 	}
 
@@ -400,7 +434,20 @@ func printAWSRunning(out io.Writer, style awsStyles, url, profile string, madeDe
 // remove what it made.
 func printAWSStopped(out io.Writer, style awsStyles, rerun, undo, logPath string) {
 	_, _ = fmt.Fprintf(out, "\n  %s %s\n", style.strong(style.amber).Render("Stopped."), "Anything create made so far stays in your AWS account.")
-	_, _ = fmt.Fprintf(out, "  %s %s %s %s\n", style.faint.Render("Run"), style.pink.Render(rerun), style.faint.Render("again to finish, or"), style.pink.Render(undo)+style.faint.Render(" to remove it."))
+	printAWSResume(out, style, rerun, undo, logPath)
+}
+
+// printAWSFailed says how to finish a create whose step failed: the error
+// itself follows, from the command's caller.
+func printAWSFailed(out io.Writer, style awsStyles, rerun, undo, logPath string) {
+	_, _ = fmt.Fprintln(out)
+	printAWSResume(out, style, rerun, undo, logPath)
+}
+
+// printAWSResume says that running create again finishes from where it
+// stopped, and how to remove what it made instead.
+func printAWSResume(out io.Writer, style awsStyles, rerun, undo, logPath string) {
+	_, _ = fmt.Fprintf(out, "  %s %s %s %s\n", style.faint.Render("Run"), style.pink.Render(rerun), style.faint.Render("again to finish from where it stopped, or"), style.pink.Render(undo)+style.faint.Render(" to remove it."))
 	_, _ = fmt.Fprintf(out, "  %s %s\n", style.faint.Render("The full log is in"), logPath)
 }
 
@@ -457,6 +504,15 @@ func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *aw
 	return newestMainNote(setup.Image), nil
 }
 
+// imageNoteFor describes an image an earlier create picked: a pinned build
+// of main as newestMainNote does, any other image by its name.
+func imageNoteFor(image string) string {
+	if strings.Contains(image, "@") {
+		return newestMainNote(image)
+	}
+	return image
+}
+
 // newestMainNote describes a pinned build of main for the plan: the tag it
 // was resolved from, and the start of its digest.
 func newestMainNote(image string) string {
@@ -484,9 +540,20 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 	if setup.Profile == "" {
 		setup.Profile = awsProfileName
 	}
-	imageNote, err := cmd.sources(ctx, g.Version, dir, &setup)
-	if err != nil {
-		return awsCreatePlan{}, err
+	resuming := cmd.resumes(previous)
+	var imageNote string
+	if resuming {
+		// Finishing an unfinished create keeps the module and image it
+		// started with: a newer build of main would turn the finish into an
+		// update, and the apply it already ran would run again.
+		setup.ModuleSource, setup.Image = previous.ModuleSource, previous.Image
+		imageNote = imageNoteFor(previous.Image)
+	} else {
+		note, err := cmd.sources(ctx, g.Version, dir, &setup)
+		if err != nil {
+			return awsCreatePlan{}, err
+		}
+		imageNote = note
 	}
 	if err := setup.Validate(); err != nil {
 		return awsCreatePlan{}, err
@@ -495,6 +562,7 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 		Identity:       identity,
 		Setup:          setup,
 		Updating:       previous != nil,
+		Resuming:       resuming,
 		Image:          imageNote,
 		ConnectsGitHub: cmd.connectsGitHub(setup),
 		Undo:           awsUndoCommand(cmd.awsSetupFlags),
@@ -712,6 +780,10 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 	// Deletion protection comes off the server in an apply of the server
 	// alone, so the destroy that follows can delete it.
 	setup.DeletionProtection = false
+	// A destroy that stops part way leaves some of the setup deleted, so a
+	// create after it has to apply again rather than finish from the
+	// unfinished create's record.
+	setup.Unfinished = nil
 	if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
 		return err
 	}

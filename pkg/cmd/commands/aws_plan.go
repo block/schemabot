@@ -81,6 +81,9 @@ type awsCreatePlan struct {
 	// Updating is true when the setup exists already, so the run changes
 	// what is there instead of creating it.
 	Updating bool
+	// Resuming is true when the run finishes a create that failed or was
+	// stopped, from the sources it started with.
+	Resuming bool
 	// Image says where the server's image comes from, for a person.
 	Image          string
 	ConnectsGitHub bool
@@ -124,7 +127,10 @@ func renderAWSPlan(s awsStyles, p awsCreatePlan) string {
 // renderAWSPlanBox draws the box of what create makes and what it costs.
 func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
 	sign, verb := s.green.Render("+"), "Creates"
-	if p.Updating {
+	switch {
+	case p.Resuming:
+		sign, verb = s.green.Render("+"), "Finishes "+p.Setup.Name
+	case p.Updating:
 		sign, verb = s.amber.Render("~"), "Updates "+p.Setup.Name
 	}
 	costs := awsdeploy.EstimateCost()
@@ -202,7 +208,10 @@ func padLeft(text string, width int) string {
 // account and not just to the plan.
 func awsConsentQuestion(s awsStyles, p awsCreatePlan) string {
 	verb := "Create it"
-	if p.Updating {
+	switch {
+	case p.Resuming:
+		verb = "Finish it"
+	case p.Updating:
 		verb = "Update it"
 	}
 	account := formatAWSAccount(p.Identity.Account)
