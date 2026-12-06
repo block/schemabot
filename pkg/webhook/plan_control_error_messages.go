@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // planControlRetryAdvice ends a failure line whose cause may clear on a later
@@ -53,7 +54,7 @@ func planReconciliationFailureMessage(err error, database string) string {
 	if database == "" {
 		return planNotStartedMessage("check the schema files in this pull request")
 	}
-	return planNotStartedMessage(fmt.Sprintf("check the schema files in this pull request for `%s`", database))
+	return planNotStartedMessage("check the schema files in this pull request for " + ui.CodeSpan(database))
 }
 
 // prFilesRetryCannotClearMessage is the PR comment line for a plan or apply
@@ -82,7 +83,7 @@ func planHeadVerificationFailedMessage(database string) string {
 	if database == "" {
 		return planNotStartedMessage("read the latest commit of this pull request")
 	}
-	return planNotStartedMessage(fmt.Sprintf("read the latest commit of this pull request for `%s`", database))
+	return planNotStartedMessage("read the latest commit of this pull request for " + ui.CodeSpan(database))
 }
 
 // controlOperationFailureMessage is the PR comment detail for a control command

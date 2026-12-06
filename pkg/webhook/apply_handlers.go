@@ -14,6 +14,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -1295,15 +1296,15 @@ func (h *Handler) rollbackAwaitsConfirmation(ctx context.Context, lock *storage.
 // first. The rollback's environment is named when its plan loaded.
 func pendingRollbackApplyRefusal(database string, rollbackPlan *storage.Plan) string {
 	if rollbackPlan == nil {
-		return fmt.Sprintf("The lock this PR holds on `%s` belongs to a rollback plan that is unavailable, and a new apply would discard it. "+
-			"Use `schemabot unlock` to cancel it, then retry the apply.", database)
+		return fmt.Sprintf("The lock this PR holds on %s belongs to a rollback plan that is unavailable, and a new apply would discard it. "+
+			"Use `schemabot unlock` to cancel it, then retry the apply.", ui.CodeSpan(database))
 	}
 	confirm := "schemabot rollback-confirm"
 	if rollbackPlan.Environment != "" {
 		confirm += " -e " + rollbackPlan.Environment
 	}
-	return fmt.Sprintf("The lock this PR holds on `%s` belongs to a rollback plan that has not been confirmed, and a new apply would discard it. "+
-		"Use `%s` to execute the rollback, or `schemabot unlock` to cancel it, then retry the apply.", database, confirm)
+	return fmt.Sprintf("The lock this PR holds on %s belongs to a rollback plan that has not been confirmed, and a new apply would discard it. "+
+		"Use `%s` to execute the rollback, or `schemabot unlock` to cancel it, then retry the apply.", ui.CodeSpan(database), confirm)
 }
 
 // applyLockIntentChangedRefusal tells the operator that another command pinned
@@ -1581,7 +1582,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 				"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType, "error", err)
 			if !result.SuppressRetryComments {
 				h.postCommandError(repo, pr, installationID, action.Unlock, "", requestedBy,
-					"Failed to verify active applies for database `"+lock.DatabaseName+"`. No locks were released; retry the command.")
+					"Failed to verify active applies for database "+ui.CodeSpan(lock.DatabaseName)+". No locks were released; retry the command.")
 			}
 			return true, fmt.Errorf("unlock command verify active applies %s#%d database %s: %w", repo, pr, lock.DatabaseName, err)
 		}

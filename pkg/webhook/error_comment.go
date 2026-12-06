@@ -7,6 +7,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/tern"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 	"google.golang.org/grpc/codes"
@@ -214,7 +215,7 @@ func userFacingConfigDiscoveryError(err error) (string, bool) {
 // parser wrote for the author, such as an unauthorized schema path or a file
 // that does not parse. Any other cause stays in the server logs.
 func sharedSchemaPeerUnreadableMessage(err *sharedSchemaPeerUnreadableError) string {
-	line := "SchemaBot could not read the schema files of `" + err.Peer + "`, which shares a target with `" + err.Database + "` in " + err.Environment +
+	line := "SchemaBot could not read the schema files of " + ui.CodeSpan(err.Peer) + ", which shares a target with " + ui.CodeSpan(err.Database) + " in " + err.Environment +
 		", so it could not compare their ignore_tables."
 	if text, _, ok := api.AuthoredTextOf(err.Cause); ok {
 		line += " " + text
@@ -232,16 +233,17 @@ func sharedSchemaPeerUnreadableMessage(err *sharedSchemaPeerUnreadableError) str
 // refuse every retry, so the line says so instead of suggesting one. Any other
 // failure is named only by its identifiers.
 func namespaceResolutionFailedMessage(err *api.NamespaceResolutionError) string {
-	where := "target `" + err.Target + "` of deployment `" + err.Deployment + "`"
+	where := "target " + ui.CodeSpan(err.Target) + " of deployment " + ui.CodeSpan(err.Deployment)
+	database := ui.CodeSpan(err.Database)
 	if err.DataPlaneTooOld() {
-		return "SchemaBot could not check which schemas `" + err.Database + "` shares with other databases on " + where +
+		return "SchemaBot could not check which schemas " + database + " shares with other databases on " + where +
 			", because that deployment's data plane cannot report which schema each namespace addresses. Upgrade that data plane, then run the command again."
 	}
 	if errors.Is(err, tern.ErrResolveNamespacesUnsupported) {
-		return "SchemaBot could not check which schemas `" + err.Database + "` shares with other databases on " + where +
+		return "SchemaBot could not check which schemas " + database + " shares with other databases on " + where +
 			", because that deployment's data plane cannot resolve namespaces for this database's engine. Running the command again will not help; the SchemaBot server logs have the cause."
 	}
-	return "SchemaBot could not check which schemas `" + err.Database + "` shares with other databases on " + where +
+	return "SchemaBot could not check which schemas " + database + " shares with other databases on " + where +
 		", so the command was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause."
 }
 
@@ -268,9 +270,9 @@ func userFacingRemoteUnavailableError(deployment, target string) string {
 func remoteServiceName(deployment, target string) (service, healthy string) {
 	switch {
 	case deployment != "" && target != "":
-		return "remote deployment `" + deployment + "` for target `" + target + "`", "that deployment"
+		return "remote deployment " + ui.CodeSpan(deployment) + " for target " + ui.CodeSpan(target), "that deployment"
 	case deployment != "":
-		return "remote deployment `" + deployment + "`", "that deployment"
+		return "remote deployment " + ui.CodeSpan(deployment), "that deployment"
 	default:
 		return "remote schema change service", "the service"
 	}
