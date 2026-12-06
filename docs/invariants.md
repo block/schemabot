@@ -1607,7 +1607,12 @@ before it hands a VSchema to the engine (`finalizerStandsDownForPendingControl`,
 `pkg/tern/local_control_resume.go`); cancel-before-stop consumption on both clients
 (`processPendingCancelOrStopControlRequest`, `pkg/tern/local_control.go`,
 `pkg/tern/grpc_client.go`); conflict rejection at request intake
-(`pkg/api/control_handlers.go`); a stop on a stopped apply withdrawing the start queued behind it
+(`pkg/api/control_handlers.go`), including a start sent before the apply's latest stop, ordered by
+the sent time every stop records on its request (`rejectStartSentBeforeLatestStop`,
+`recordStopInEffectSentAt`), checked again under the apply lock by the write that records the start
+and kept when a stop re-arms its request (`checkStartAfterLatestStop`, `keepLaterStopSentAt`,
+`recordStopInEffectTx`, `pkg/storage/internal/sqlstore/control_requests.go`); a stop on a stopped
+apply withdrawing the start queued behind it
 in the write that records the stop, under the locks the resuming claims take (`StopQueuedStart`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from `pkg/api/control_handlers.go`);
 and failing the cutover a stop superseded before the stop's
@@ -1906,9 +1911,9 @@ one rollout has got. The table's state across its targets is likewise derived on
 least finished state any target is in (`RollupTaskStatus`), so a table that failed on one target
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
-`AcrossTargetsPercent`, `TargetsTableSizeClause`, `RollupTaskStatus`, and `ThrottleAcrossTargets` in
-`pkg/presentation`), and tests that render the same rollouts through both surfaces and fail when they
-read differently (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
+`AcrossTargetsPercent`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
+`ThrottleAcrossTargets` in `pkg/presentation`), and tests that render the same rollouts through both
+surfaces and fail when they read differently (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
 `TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
 `TestThrottledTableReadsTheSameRolledUpAsOnOneTarget` in `pkg/cmd/internal/templates`).
 
@@ -1955,8 +1960,8 @@ The SQL a plan shows, in the CLI and the PR comment, holds only the statements t
 What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
 fact an engine reports about running it, renders as text beneath the statement, never as a comment
 inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
-*Enforced:* the one derivation of a change's callouts (`ChangeCallouts`, built on
-`StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
+*Enforced:* the one derivation of a section's callouts (`SectionCallouts`, built on
+`ChangeCallouts` and `StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
 the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
 `pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
 callout through both surfaces and fails when one lands inside the SQL
@@ -2626,8 +2631,11 @@ The strongest invariants are enforced by structure, so regressions fail CI inste
   one copy of a safety-critical condition cannot quietly diverge from another (OW-6).
 - **Cross-dialect schema parity.** The embedded per-dialect storage schemas are pinned against
   each other by tests: a table file present for one dialect and not the other, or an index that
-  differs in table, ordered columns, or uniqueness, fails CI. A guard whose correctness rests on
-  a unique index therefore cannot hold on one dialect and quietly not on the other (MG-5, AV-9).
+  differs in table, ordered columns, or uniqueness, fails CI. The one allowed difference is a
+  non-unique PostgreSQL index named in `postgresIndexesSpellingOutTheMySQLPrimaryKey`
+  (`pkg/schema/postgres_test.go`), which may end with the row id that InnoDB already stores at
+  the end of its MySQL counterpart. A guard whose correctness rests on a unique index therefore
+  cannot hold on one dialect and quietly not on the other (MG-5, AV-9).
 - **Severity vocabulary.** A custom analyzer blocks a commit that introduces a severity glyph as a
   literal outside the package that owns the vocabulary, so a new rendering site cannot introduce a
   sixth meaning or reuse an existing glyph for a new one (UX-5). This one is weaker than the rest

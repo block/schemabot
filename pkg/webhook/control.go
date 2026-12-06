@@ -238,6 +238,9 @@ func runControlCommand[R any](
 		Environment: result.Environment,
 		Caller:      caller,
 		CommandID:   prControlCommandID(apply, result),
+		// GitHub stamps the comment when it is posted, so a start that waits
+		// to be delivered is ordered against a stop by when each was sent.
+		SentAt: result.RequestedAt,
 	}
 	if result.OverrideGiven {
 		request.Override = result.Override
@@ -317,7 +320,7 @@ func (h *Handler) answerControlExecuteError(repo string, pr int, installationID 
 		return true, wrapped
 	}
 	refusal, _ := api.AuthoredControlFailureMessage(err)
-	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment); ok {
+	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment, h.deploymentTenant()); ok {
 		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, message)
 		return false, nil
 	}
