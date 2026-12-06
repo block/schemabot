@@ -29,6 +29,30 @@ const ApplyLeaseStaleAfter = time.Minute
 // locks.
 const MaxApplyLogPurgeBatch = 10000
 
+// ApplyLogPurgeCursor marks how far a run of
+// ApplyLogStore.DeleteForSettledAppliesOlderThan calls has walked through the
+// settled applies, in the order the purge takes them. It names the last apply
+// whose eligible log entries the walk has finished with, so the next call
+// starts after it instead of probing every apply it has already emptied.
+//
+// The zero value starts the walk at the apply that settled longest ago. A
+// caller passes back the cursor the previous call returned and otherwise treats
+// it as opaque. Applies whose entries only became eligible behind the cursor,
+// such as one a driver still leased when the walk passed it, are found by the
+// next walk that starts from the zero value, so a caller goes back to the zero
+// value once a walk reaches the end.
+type ApplyLogPurgeCursor struct {
+	CompletedAt time.Time
+	State       string
+	ApplyID     int64
+}
+
+// IsStart reports whether the cursor starts the walk at the apply that settled
+// longest ago.
+func (c ApplyLogPurgeCursor) IsStart() bool {
+	return c.ApplyID == 0
+}
+
 // ApplyDriveStallAfter bounds how long a drive may go without mirroring any
 // task progress to storage before its driver presumes the drive goroutine is
 // wedged and cancels the run. A healthy drive's poll loop writes every task row
@@ -2638,7 +2662,16 @@ type ApplyLogStore interface {
 	// the same age cuts at the same instant on every pod. A non-positive age or
 	// limit, or a limit above MaxApplyLogPurgeBatch, is an error and deletes
 	// nothing.
-	DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error)
+	//
+	// The call reads only applies after the cursor after, and returns the cursor
+	// to pass to the next call: the last apply it finished with, or after itself
+	// when it finished with none. Applies that settled in the same second are
+	// taken in a fixed order, so a run of calls takes each of them once. A call
+	// that deletes fewer than limit entries either found nothing more to take
+	// after the cursor or lost some entries to a driver that claimed their apply
+	// in the meantime. Either way a caller can start again from the zero value,
+	// and ApplyLogPurgeCursor says why it should.
+	DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int, after ApplyLogPurgeCursor) (int64, ApplyLogPurgeCursor, error)
 
 	// CountForSettledAppliesOlderThan returns how many log entries
 	// DeleteForSettledAppliesOlderThan would be free to delete for the same age,
