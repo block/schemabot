@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -34,7 +34,7 @@ func TestAWSStepList_View(t *testing.T) {
 	}})
 	now = now.Add(2*time.Minute + 40*time.Second)
 
-	view := m.View()
+	view := m.render()
 	assert.Contains(t, view, "✓ Prepare Terraform                      8s  created the state bucket")
 	assert.Contains(t, view, "8s")
 	assert.Contains(t, view, "Create SchemaBot and its database")
@@ -47,7 +47,7 @@ func TestAWSStepList_View(t *testing.T) {
 	assert.Contains(t, view, "ctrl+c stops safely")
 
 	m.Update(awsStepEndMsg{index: 1, err: errors.New("quota exceeded")})
-	assert.Contains(t, m.View(), "✗ Create SchemaBot and its database")
+	assert.Contains(t, m.render(), "✗ Create SchemaBot and its database")
 }
 
 // ctrl+c stops the steps by cancelling them, which interrupts Terraform
@@ -58,7 +58,7 @@ func TestAWSStepList_CtrlCStopsSafely(t *testing.T) {
 	m.Update(awsStepStartMsg{index: 0})
 	m.Update(ctrlCKey())
 	assert.True(t, cancelled)
-	assert.Contains(t, m.View(), "Stopping. Terraform finishes the calls it started, then stops.")
+	assert.Contains(t, m.render(), "Stopping. Terraform finishes the calls it started, then stops.")
 }
 
 // The tracker counts the resources the apply changes against the plan's
@@ -123,7 +123,7 @@ func TestFormatStepDuration(t *testing.T) {
 	assert.Equal(t, "12m00s", formatStepDuration(12*time.Minute))
 }
 
-func ctrlCKey() tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyCtrlC} }
+func ctrlCKey() tea.KeyPressMsg { return keyCtrlC }
 
 // fakeStepProgram stands in for the terminal: it fails to open, or it opens
 // and runs until the steps finish.

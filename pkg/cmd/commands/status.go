@@ -290,19 +290,6 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 	return nil
 }
 
-// NotFoundError is a command's answer that what it was asked about does not
-// exist. It is an error, so the command exits non-zero and a script never
-// reads an absence as success; ErrorCode names it for JSON output.
-type NotFoundError struct {
-	Message string
-}
-
-func (e *NotFoundError) Error() string { return e.Message }
-
-// ErrorCode is the API's code for an absence, so JSON output names a
-// not-found the same whether the server or the CLI decided it.
-func (e *NotFoundError) ErrorCode() string { return apitypes.ErrCodeNotFound }
-
 // applyNotFound is the answer for an apply ID this server has no record of.
 func applyNotFound(applyID string) error {
 	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies %s lists",

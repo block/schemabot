@@ -5,15 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
@@ -122,7 +121,7 @@ func (m *initProgress) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, m.tick()
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" || msg.String() == "esc" {
 			m.stopping = true
 			m.cancel()
@@ -134,7 +133,12 @@ func (m *initProgress) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // initBarWidth is how many columns the download bar under a step takes.
 const initBarWidth = 20
 
-func (m *initProgress) View() string {
+// View is the screen as Bubble Tea draws it.
+func (m *initProgress) View() tea.View {
+	return tea.NewView(m.render())
+}
+
+func (m *initProgress) render() string {
 	if m.finished != nil {
 		return m.settledView()
 	}
@@ -147,15 +151,11 @@ func (m *initProgress) View() string {
 			continue
 		}
 		running := m.now().Sub(step.started)
-		marker := termui.GlyphRunning
-		if s.Color {
-			marker = termui.Spinner(m.frame)
-		}
-		b.WriteString(m.stepLine(s.Accent.Render(marker), step.title, running, true) + "\n")
+		b.WriteString(m.stepLine(s.Running(m.frame), step.title, running, true) + "\n")
 		if m.detail.text != "" {
 			line := "  " + s.Muted.Render("└ ")
 			if m.detail.fraction >= 0 {
-				line += m.bar(m.shown) + " "
+				line += s.Bar(m.shown, initBarWidth) + " "
 			}
 			b.WriteString(line + s.Muted.Render(m.detail.text) + "\n")
 		}
@@ -165,7 +165,7 @@ func (m *initProgress) View() string {
 	} else {
 		b.WriteString("\n" + s.Muted.Render("Your application’s schema stays as it is.") + "\n" + s.Keys("esc", "cancel") + "\n")
 	}
-	return "\n" + s.Renderer.NewStyle().Width(m.width+2).PaddingLeft(2).Render(b.String())
+	return "\n" + lipgloss.NewStyle().Width(m.width+2).PaddingLeft(2).Render(b.String())
 }
 
 // settledView is what stays on the screen after the setup ends: every step
@@ -187,7 +187,7 @@ func (m *initProgress) settledView() string {
 		}
 		b.WriteString(m.stepLine(glyph, step.title, step.ended.Sub(step.started), false) + "\n")
 	}
-	return "\n" + s.Renderer.NewStyle().Width(m.width+2).PaddingLeft(2).Render(b.String()) + "\n"
+	return "\n" + lipgloss.NewStyle().Width(m.width+2).PaddingLeft(2).Render(b.String()) + "\n"
 }
 
 // stepLine is one step: its glyph, its title cut to fit, and its time against
@@ -218,13 +218,6 @@ func initStepTitle(message string) string {
 	return strings.TrimRight(strings.TrimSuffix(message, "…"), ".")
 }
 
-// bar draws how much of a step is done as a run of filled cells over a muted
-// track. Without color it is the same cells, so the bar still reads.
-func (m *initProgress) bar(fraction float64) string {
-	filled := int(math.Round(max(0, min(1, fraction)) * initBarWidth))
-	return m.styles.Accent.Render(strings.Repeat("━", filled)) + m.styles.Muted.Render(strings.Repeat("─", initBarWidth-filled))
-}
-
 func (cmd *InitCmd) initializeWithUI(ctx context.Context, g *Globals) (*initResult, error) {
 	if !cmd.interactive {
 		return cmd.initialize(ctx, g)
@@ -252,8 +245,9 @@ type initProgressProgram interface {
 func runInitProgress(ctx context.Context, heading string, initialize initProgressSetup, options ...tea.ProgramOption) (*initResult, error) {
 	options = append(options, tea.WithoutSignalHandler())
 	return runInitProgressProgram(ctx, initialize, func(model tea.Model) initProgressProgram {
-		model.(*initProgress).heading = heading
-		return tea.NewProgram(model, options...)
+		progress := model.(*initProgress)
+		progress.heading = heading
+		return tea.NewProgram(model, append(options, tea.WithColorProfile(progress.styles.Profile))...)
 	})
 }
 
@@ -313,25 +307,25 @@ func runInitProgressProgram(ctx context.Context, initialize initProgressSetup, n
 
 // initCompletion prints the next command with only the flags it needs: the
 // profile is named when the CLI would not resolve to it on its own.
-func initCompletion(result *initResult, environment, nextPlanProfile, invocation string) string {
+func initCompletion(styles termui.Styles, result *initResult, environment, nextPlanProfile, invocation string) string {
 	next := fmt.Sprintf("%s plan -s %s -e %s", invocation, initShellArg(result.SchemaDir), initShellArg(environment))
 	if result.Profile != nextPlanProfile {
 		next += " --profile " + initShellArg(result.Profile)
 	}
 	if initManagesNoTable(result) {
-		return initNoneManaged(result, next)
+		return initNoneManaged(styles, result, next)
 	}
 	noun := "tables"
 	if result.Tables == 1 {
 		noun = "table"
 	}
-	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#3FB950"}).Render("✓ Your schema is ready")
+	heading := styles.Success.Render("✓ Your schema is ready")
 	if skipped := len(result.SkippedTables); skipped > 0 {
 		// A partial import leads with the tables it left out, so success is
 		// never the first thing an operator reads about a table SchemaBot
 		// will not manage.
 		found := int(result.Tables) + skipped
-		heading = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render(
+		heading = styles.Warning.Render(
 			fmt.Sprintf("Schema ready for %d of %d %s", result.Tables, found, ui.PluralizeLabel("table", "tables", found)))
 	}
 	return fmt.Sprintf("\n  %s\n\n  %d %s · Baseline plan: no changes.\n\n%s\n%s%s%s  Make your first edit, then review the plan:\n\n    %s\n\n", heading, result.Tables, noun, initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes)+initUnmanagedSummary(result.UnmanagedObjects), initProfileNotice(result), next)
@@ -348,8 +342,8 @@ func initManagesNoTable(result *initResult) bool {
 // success, and names the step that does work: a new table in its own schema
 // file. The schema tree shows the namespace directories setup wrote, which
 // is where that file goes.
-func initNoneManaged(result *initResult, next string) string {
-	heading := lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9A6700", Dark: "#D29922"}).Render("No tables imported")
+func initNoneManaged(styles termui.Styles, result *initResult, next string) string {
+	heading := styles.Warning.Render("No tables imported")
 	found := len(result.SkippedTables)
 	return fmt.Sprintf("\n  %s\n\n  0 of %d %s · SchemaBot manages none of them yet.\n\n%s\n%s%s%s  SchemaBot leaves %s alone. To manage a new table, add its schema file to its namespace directory above, then review the plan:\n\n    %s\n\n",
 		heading, found, ui.PluralizeLabel("table", "tables", found), initSchemaTree(result.SchemaDir), initSkippedSummary(result.SkippedTables), initLeftOutSummary(result.LeftOutIndexes)+initUnmanagedSummary(result.UnmanagedObjects), initProfileNotice(result),

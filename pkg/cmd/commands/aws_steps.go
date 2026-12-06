@@ -10,12 +10,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/progress"
-	"github.com/charmbracelet/bubbles/spinner"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/muesli/termenv"
+	"charm.land/bubbles/v2/progress"
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -96,20 +97,17 @@ type awsStepList struct {
 }
 
 func newAWSStepList(s awsStyles, steps []awsStep, logPath string, cancel context.CancelFunc) *awsStepList {
-	spin := spinner.New()
-	spin.Spinner = spinner.MiniDot
-	spin.Style = s.blue
-	options := []progress.Option{progress.WithWidth(32), progress.WithoutPercentage(), progress.WithGradient("#79C0FF", "#3FB950")}
-	if !s.colors {
-		options = append(options, progress.WithColorProfile(termenv.Ascii))
-	}
+	spin := spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(s.blue))
+	// The program reduces the bar's colors to the terminal's profile, and
+	// drops them when the terminal takes none.
+	bar := progress.New(progress.WithWidth(32), progress.WithoutPercentage(), progress.WithColors(lipgloss.Color("#79C0FF"), lipgloss.Color("#3FB950")))
 	return &awsStepList{
 		styles:  s,
 		steps:   steps,
 		states:  make([]awsStepState, len(steps)),
 		current: -1,
 		spinner: spin,
-		bar:     progress.New(options...),
+		bar:     bar,
 		logPath: logPath,
 		cancel:  cancel,
 		now:     time.Now,
@@ -149,7 +147,7 @@ func (m *awsStepList) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case awsStepsFinishedMsg:
 		m.finished = true
 		return m, tea.Quit
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" && !m.stopping {
 			m.stopping = true
 			m.cancel()
@@ -164,7 +162,10 @@ func (m *awsStepList) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // longest title.
 const awsStepTitleWidth = 34
 
-func (m *awsStepList) View() string {
+func (m *awsStepList) View() tea.View { return tea.NewView(m.render()) }
+
+// render draws the steps, with the resource bar under the running one.
+func (m *awsStepList) render() string {
 	s := m.styles
 	var b strings.Builder
 	b.WriteString("\n")
@@ -268,7 +269,7 @@ func runAWSSteps(ctx context.Context, out *os.File, logPath string, steps []awsS
 	defer cancel()
 	model := newAWSStepList(newAWSStyles(out), steps, logPath, cancel)
 	model.started = make(chan struct{})
-	program := tea.NewProgram(model, tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithoutSignalHandler())
+	program := tea.NewProgram(model, tea.WithInput(os.Stdin), tea.WithOutput(out), tea.WithoutSignalHandler(), tea.WithColorProfile(termui.Profile(out, ui.SupportsColors(out))))
 	return runAWSStepProgram(runCtx, cancel, steps, model.started, program)
 }
 
