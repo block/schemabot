@@ -44,7 +44,12 @@ type retentionWebhookStore struct {
 
 	// batches is the number of rows each successive delete call reports. A call
 	// past the end of the script reports zero.
-	batches   []int64
+	batches []int64
+	// selected is the number of rows each successive call's page selected. A
+	// call it does not cover selected as many rows as it deleted. Like the real
+	// store, a call whose page selected fewer rows than the limit answers with
+	// the zero cursor.
+	selected  []int64
 	deleteErr error
 	// failAfter makes the delete call with this zero-based index fail.
 	failAfter int
@@ -58,6 +63,10 @@ type retentionWebhookStore struct {
 
 	deleteCalls []deleteCall
 	countCalls  []time.Duration
+	// cursors is the cursor each successive delete call was given. A call that
+	// succeeds answers with webhookCursorFromCall of its zero-based index, so a
+	// test can tell which call's cursor came back.
+	cursors []storage.WebhookEventPurgeCursor
 }
 
 type deleteCall struct {
@@ -65,19 +74,37 @@ type deleteCall struct {
 	limit int
 }
 
-func (s *retentionWebhookStore) DeleteTerminalOlderThan(_ context.Context, age time.Duration, limit int) (int64, error) {
+func (s *retentionWebhookStore) DeleteTerminalOlderThan(_ context.Context, age time.Duration, limit int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {
 	call := len(s.deleteCalls)
 	s.deleteCalls = append(s.deleteCalls, deleteCall{age: age, limit: limit})
+	s.cursors = append(s.cursors, after)
 	if s.onDelete != nil {
 		s.onDelete(call)
 	}
 	if s.deleteErr != nil && call == s.failAfter {
-		return 0, s.deleteErr
+		return 0, after, s.deleteErr
 	}
+	var deleted int64
 	if call < len(s.batches) {
-		return s.batches[call], nil
+		deleted = s.batches[call]
 	}
-	return 0, nil
+	picked := deleted
+	if call < len(s.selected) {
+		picked = s.selected[call]
+	}
+	if picked < int64(limit) {
+		return deleted, storage.WebhookEventPurgeCursor{}, nil
+	}
+	return deleted, webhookCursorFromCall(call), nil
+}
+
+// webhookCursorFromCall is the cursor retentionWebhookStore answers the delete
+// call with zero-based index call with.
+func webhookCursorFromCall(call int) storage.WebhookEventPurgeCursor {
+	return storage.WebhookEventPurgeCursor{
+		ReceivedAt: time.Date(2026, time.January, 1, 0, 0, call, 0, time.UTC),
+		ID:         int64(100 + call),
+	}
 }
 
 func (s *retentionWebhookStore) CountTerminalOlderThan(ctx context.Context, age time.Duration) (int64, error) {
@@ -226,6 +253,68 @@ func TestStorageRetentionPassStopsAtTheBatchCap(t *testing.T) {
 	assert.InDelta(t, 4, capped[0]["batches"], 0)
 	assert.Equal(t, true, capped[0]["stopped_at_batch_cap"])
 	assert.Empty(t, logEntries(t, logs, "storage retention pass failed"))
+}
+
+// The webhook inbox purge walks the inbox once across batches and passes: each
+// batch starts after the row the previous one finished with, a pass stopped at
+// its batch cap leaves the next pass to continue from there, and the batch whose
+// page comes back short sends the next pass back to the oldest row, so a row
+// that became deletable behind the cursor is still found.
+func TestStorageRetentionPassCarriesTheWebhookEventsCursorUntilAWalkEnds(t *testing.T) {
+	events := &retentionWebhookStore{batches: []int64{3, 3, 3, 1, 0}}
+	svc, _ := newRetentionService(t, StorageRetentionConfig{}, &retentionApplyStore{}, events)
+	settings := deletingSettings()
+	settings.maxBatches = 2
+
+	svc.runStorageRetentionPass(t.Context(), settings)
+	svc.runStorageRetentionPass(t.Context(), settings)
+	svc.runStorageRetentionPass(t.Context(), settings)
+
+	assert.Equal(t, []storage.WebhookEventPurgeCursor{
+		{},                       // the first pass starts at the oldest row
+		webhookCursorFromCall(0), // and its next batch continues after the first
+		webhookCursorFromCall(1), // the second pass continues where the capped first one stopped
+		webhookCursorFromCall(2), // until a short batch ends the walk
+		{},                       // so the third pass starts over
+	}, events.cursors)
+	assert.Equal(t, storage.WebhookEventPurgeCursor{}, svc.webhookEventPurgeCursor, "an empty batch also ends the walk")
+}
+
+// A batch whose page was full but whose delete came back short, because a
+// redelivery reopened one of its rows or another pod deleted one, ends the pass
+// without ending the walk: the next pass continues after that page instead of
+// reading the whole inbox again from the oldest row.
+func TestStorageRetentionPassKeepsTheWebhookEventsCursorAfterAShortDeleteOfAFullPage(t *testing.T) {
+	events := &retentionWebhookStore{batches: []int64{3, 2, 3}, selected: []int64{3, 3, 3}}
+	svc, _ := newRetentionService(t, StorageRetentionConfig{}, &retentionApplyStore{}, events)
+
+	svc.runStorageRetentionPass(t.Context(), deletingSettings())
+	assert.Equal(t, webhookCursorFromCall(1), svc.webhookEventPurgeCursor, "the short delete keeps the cursor at its page's last row")
+	svc.runStorageRetentionPass(t.Context(), deletingSettings())
+
+	assert.Equal(t, []storage.WebhookEventPurgeCursor{
+		{},
+		webhookCursorFromCall(0),
+		webhookCursorFromCall(1), // the second pass continues after the page the short delete read
+		webhookCursorFromCall(2),
+	}, events.cursors)
+}
+
+// A failed webhook inbox batch keeps the cursor where it was, so the next pass
+// retries from the same row rather than skipping ahead or starting over.
+func TestStorageRetentionPassKeepsTheWebhookEventsCursorOnAFailure(t *testing.T) {
+	events := &retentionWebhookStore{batches: []int64{3, 3, 1}, deleteErr: errors.New("connection reset"), failAfter: 1}
+	svc, _ := newRetentionService(t, StorageRetentionConfig{}, &retentionApplyStore{}, events)
+
+	svc.runStorageRetentionPass(t.Context(), deletingSettings())
+	assert.Equal(t, webhookCursorFromCall(0), svc.webhookEventPurgeCursor, "the failed batch leaves the cursor after the last good one")
+	svc.runStorageRetentionPass(t.Context(), deletingSettings())
+
+	assert.Equal(t, []storage.WebhookEventPurgeCursor{
+		{},
+		webhookCursorFromCall(0),
+		webhookCursorFromCall(0),
+	}, events.cursors)
 }
 
 // A dry run reports how many rows a real pass would delete and deletes none.

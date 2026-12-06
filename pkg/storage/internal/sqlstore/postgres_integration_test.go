@@ -1298,6 +1298,20 @@ func TestPostgresPurgeKeepsNewestCoveringRow(t *testing.T) {
 	assertPurgeKeepsNewestCoveringRow(t, NewPostgres(db), db, PostgresDialect{}, PostgresDialect{}.Rebind)
 }
 
+// A run of purge calls walks the inbox once on PostgreSQL too: the cursor test
+// binds a received_at read back from a microsecond timestamp column.
+func TestPostgresPurgeCursorWalksTheInboxOnce(t *testing.T) {
+	dsn, fixtureDB := testutil.StartSharedPostgres(t, "sqlstore_webhook_purge_cursor")
+	db, err := postgresconn.Open(dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, db.PingContext(t.Context()))
+	applyPostgresTestSchema(t, fixtureDB)
+	clearPostgresTables(t, db)
+
+	assertPurgeCursorWalksTheInboxOnce(t, NewPostgres(db), db, PostgresDialect{}, PostgresDialect{}.Rebind)
+}
+
 // A redelivery reopens an old finished row while a purge's DELETE is waiting
 // for that row's lock, and commits first. PostgreSQL then re-reads only the
 // reopened row itself against the DELETE's conditions, not the rows its
@@ -1332,7 +1346,7 @@ func TestPostgresPurgeKeepsARowReopenedWhileTheDeleteWaits(t *testing.T) {
 	}
 	purged := make(chan purgeResult, 1)
 	go func() {
-		deleted, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, 30*24*time.Hour, 100)
+		deleted, _, err := store.WebhookEvents().DeleteTerminalOlderThan(ctx, 30*24*time.Hour, 100, storage.WebhookEventPurgeCursor{})
 		purged <- purgeResult{deleted, err}
 	}()
 	require.Eventually(t, func() bool {

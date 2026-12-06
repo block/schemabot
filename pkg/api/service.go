@@ -264,6 +264,12 @@ type Service struct {
 	// operatorDrivers is the driver pool size StartOperator resolved, read by
 	// each driver to decide whether it is the reserved one.
 	operatorDrivers atomic.Int64
+	// webhookEventPurgeCursor is how far the storage retention pass has walked
+	// through the webhook inbox. Only that pass reads and writes it, under
+	// webhookEventPurgeMu; see purgeWebhookEventBatch for when it moves and
+	// when it starts over.
+	webhookEventPurgeMu     sync.Mutex
+	webhookEventPurgeCursor storage.WebhookEventPurgeCursor
 	// heldClaims tracks the apply leases this process's drivers are currently
 	// driving under, keyed by apply id. Shutdown hands them back explicitly so a
 	// peer driver picks the work up on its next poll, instead of waiting out the
