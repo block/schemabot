@@ -2607,19 +2607,6 @@ func (c *LocalClient) snapshotEngineProgress(ctx context.Context, eng engine.Eng
 	return none
 }
 
-// markTasksWithState settles all non-terminal targeted tasks into newState,
-// preserving engine progress. Returns the marked count, the skipped count, an
-// apply ID for logging, and an error joining every refused write.
-//
-// The counts are landed writes, not attempts: they become the control
-// response, and they gate the apply-level write that follows. The apply log
-// counts tables instead (storage.ControlTableCounts), as the operator reads
-// it. A refused task write is returned as an error rather than
-// counted, because the apply lease and the operation lease are separate — a
-// stop can hold the first while a peer has taken the second, and marking the
-// apply settled on top of task rows that never moved detaches the apply from
-// its own tasks. Every task is still attempted, so an operator retrying the
-// command has only the refused ones left to write.
 // tasksOfApply returns the tasks markTasksWithState moves for targetApplyID:
 // only that apply's tasks when the control targets one apply, and every task
 // otherwise. The database's task history holds other applies' tables, which
@@ -2637,6 +2624,19 @@ func tasksOfApply(tasks []*storage.Task, targetApplyID int64) []*storage.Task {
 	return own
 }
 
+// markTasksWithState settles all non-terminal targeted tasks into newState,
+// preserving engine progress. Returns the marked count, the skipped count, an
+// apply ID for logging, and an error joining every refused write.
+//
+// The counts are landed writes, not attempts: they become the control
+// response, and they gate the apply-level write that follows. The apply log
+// counts tables instead (storage.ControlTableCounts), as the operator reads
+// it. A refused task write is returned as an error rather than
+// counted, because the apply lease and the operation lease are separate — a
+// stop can hold the first while a peer has taken the second, and marking the
+// apply settled on top of task rows that never moved detaches the apply from
+// its own tasks. Every task is still attempted, so an operator retrying the
+// command has only the refused ones left to write.
 func (c *LocalClient) markTasksWithState(ctx context.Context, tasks []*storage.Task, targetApplyID int64, engineProgress StatementIndex[engine.TableProgress], newState string) (int64, int64, int64, error) {
 	var stoppedCount, skippedCount int64
 	var applyID int64

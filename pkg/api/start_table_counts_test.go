@@ -6,20 +6,21 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // A start counts tables, not tasks: a staged table with one completed step
 // and stopped steps behind it is one table resumed, never also skipped, and
 // a table whose every step finished is one table left alone.
 func TestStartTableCountsCountsTables(t *testing.T) {
-	started, skipped := startTableCounts([]startStep{
-		{namespace: "public", table: "orders", id: "1", terminal: true},
-		{namespace: "public", table: "orders", id: "2", resumable: true},
-		{namespace: "public", table: "orders", id: "3", resumable: true},
-		{namespace: "public", table: "orders", id: "4", resumable: true},
-		{namespace: "public", table: "users", id: "5", terminal: true},
-		{namespace: "public", table: "users", id: "6", terminal: true},
-		{namespace: "app", table: "orders", id: "7", resumable: true},
+	started, skipped := startTableCounts([]storage.TableStep{
+		{Namespace: "public", Table: "orders", ID: "1", Terminal: true},
+		{Namespace: "public", Table: "orders", ID: "2", Resumable: true},
+		{Namespace: "public", Table: "orders", ID: "3", Resumable: true},
+		{Namespace: "public", Table: "orders", ID: "4", Resumable: true},
+		{Namespace: "public", Table: "users", ID: "5", Terminal: true},
+		{Namespace: "public", Table: "users", ID: "6", Terminal: true},
+		{Namespace: "app", Table: "orders", ID: "7", Resumable: true},
 	})
 	assert.Equal(t, int64(2), started, "public.orders and app.orders resume")
 	assert.Equal(t, int64(1), skipped, "public.users already finished")
@@ -28,10 +29,10 @@ func TestStartTableCountsCountsTables(t *testing.T) {
 // A task that names no table covers several at once, so each such task is a
 // unit of its own rather than one shared table named "".
 func TestStartTableCountsCountsEachTablelessTask(t *testing.T) {
-	started, skipped := startTableCounts([]startStep{
-		{id: "1", resumable: true},
-		{id: "2", resumable: true},
-		{id: "3", terminal: true},
+	started, skipped := startTableCounts([]storage.TableStep{
+		{ID: "1", Resumable: true},
+		{ID: "2", Resumable: true},
+		{ID: "3", Terminal: true},
 	})
 	assert.Equal(t, int64(2), started)
 	assert.Equal(t, int64(1), skipped)
@@ -40,9 +41,9 @@ func TestStartTableCountsCountsEachTablelessTask(t *testing.T) {
 // A table with a step still running and none stopped is neither resumed nor
 // left alone as finished.
 func TestStartTableCountsLeavesOutATableStillRunning(t *testing.T) {
-	started, skipped := startTableCounts([]startStep{
-		{namespace: "public", table: "orders", id: "1", terminal: true},
-		{namespace: "public", table: "orders", id: "2"},
+	started, skipped := startTableCounts([]storage.TableStep{
+		{Namespace: "public", Table: "orders", ID: "1", Terminal: true},
+		{Namespace: "public", Table: "orders", ID: "2"},
 	})
 	assert.Zero(t, started)
 	assert.Zero(t, skipped)
