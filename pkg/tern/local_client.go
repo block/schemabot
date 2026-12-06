@@ -576,10 +576,14 @@ func (c *LocalClient) physicalNamespace(namespace string) (string, error) {
 	}
 	physical, ok := c.config.SchemaOverrides[namespace]
 	if !ok {
+		// The overrides are the namespaces the target serves, named as callers
+		// know them, so they are what a pull of an unserved name is told to use.
+		served := slices.Sorted(maps.Keys(c.config.SchemaOverrides))
+		missing := &engine.MissingNamespaceError{Namespace: namespace, Available: served}
 		if c.config.Type == storage.DatabaseTypeMySQL {
-			return "", fmt.Errorf("target does not authorize MySQL namespace %q; configured schema overrides map only %v", namespace, slices.Sorted(maps.Keys(c.config.SchemaOverrides)))
+			return "", fmt.Errorf("target does not authorize MySQL namespace %q; configured schema overrides map only %v: %w", namespace, served, missing)
 		}
-		return "", fmt.Errorf("target does not authorize namespace %q; configured schema overrides map only %v", namespace, slices.Sorted(maps.Keys(c.config.SchemaOverrides)))
+		return "", fmt.Errorf("target does not authorize namespace %q; configured schema overrides map only %v: %w", namespace, served, missing)
 	}
 	c.logger.Debug("resolved schema override for namespace",
 		"database", c.config.Database,
@@ -1022,7 +1026,7 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 func (c *LocalClient) missingMappedNamespaceRefusal(namespace string, missing *engine.MissingNamespaceError, cause error) error {
 	c.logger.Warn("PostgreSQL pull refused: the schema a schema override maps to does not exist on the target",
 		"database", c.config.Database, "namespace", namespace, "physical_schema", missing.Namespace, "error", cause)
-	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(&engine.ConfigurationRefusalError{Err: cause},
 		"namespace %q maps through the target's schema overrides to a schema that does not exist on the target. "+
 			"Create the mapped schema on the target, or correct the schema override for %q in the server config; the server log names the schema",
 		namespace, namespace)}
@@ -1041,6 +1045,51 @@ func (c *LocalClient) unmappedNamespaceRefusal(namespace string, cause error) er
 	}
 	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
 		"namespace %q is not one this target serves. Pull one of %s", namespace, strings.Join(served, ", "))}
+}
+
+// namespaceIsRequestedDatabase reports whether a MySQL pull connects to the
+// database its caller named, so a database the server confirms is absent is the
+// caller's to correct. A target whose DSN names its database, or whose schema
+// overrides map the namespace to a database of their own, chose the database
+// itself: its absence is a fault of the target, which keeps its authentication
+// classification so the operator is sent to the configuration.
+func (c *LocalClient) namespaceIsRequestedDatabase() bool {
+	if len(c.config.SchemaOverrides) > 0 {
+		return false
+	}
+	bound, err := mysqlDSNHasDatabase(c.config.TargetDSN)
+	if err != nil {
+		// The DSN already parsed to open this connection, so this is not
+		// reachable; treating the database as the target's keeps the refusal
+		// from blaming the caller for a fault in the configuration.
+		c.logger.Warn("inspect MySQL target DSN for the database a pull connects to", "database", c.config.Database, "error", err)
+		return false
+	}
+	return !bound
+}
+
+// missingMySQLNamespaceRefusal answers a pull of a namespace the MySQL server
+// confirmed does not exist. The answer names the schemas the target's own
+// session can see, so the caller picks one instead of retrying a name that is
+// refused every time. A target that refuses to list them still gets the
+// refusal, without the list.
+func (c *LocalClient) missingMySQLNamespaceRefusal(ctx context.Context, namespace string, cause error) error {
+	missing := &engine.MissingNamespaceError{Namespace: namespace}
+	listDSN, err := mysqlDSNWithDatabase(c.config.TargetDSN, "")
+	if err == nil {
+		var available []string
+		if available, err = c.listMySQLPullNamespaces(ctx, listDSN); err == nil {
+			missing.Available = available
+		}
+	}
+	if err != nil {
+		c.logger.Warn("MySQL pull could not list the schemas the target has; the refusal of the requested namespace will not name them",
+			"database", c.config.Database, "namespace", namespace, "error", err)
+	}
+	c.logger.Warn("MySQL pull refused: the requested namespace does not exist on the target",
+		"database", c.config.Database, "namespace", namespace, "available_count", len(missing.Available), "error", cause)
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(fmt.Errorf("%w: %w", missing, cause),
+		"namespace %q does not exist. Pull again without a namespace to get every namespace", namespace)}
 }
 
 // canonicalNameOf returns the namespace a caller knows a physical schema by,
@@ -1099,11 +1148,17 @@ func (c *LocalClient) discoverPullNamespaces(ctx context.Context) ([]string, err
 		return namespaces, nil
 	}
 
+	return c.listMySQLPullNamespaces(ctx, c.config.TargetDSN)
+}
+
+// listMySQLPullNamespaces lists the schemas the session of dsn can see, without
+// the reserved ones, in name order.
+func (c *LocalClient) listMySQLPullNamespaces(ctx context.Context, dsn string) ([]string, error) {
 	attrs := []any{"database", c.config.Database}
-	attrs = append(attrs, dsnLogAttrs(c.config.TargetDSN)...)
+	attrs = append(attrs, dsnLogAttrs(dsn)...)
 	c.logger.Info("LocalClient.PullSchema: discovering live namespaces", attrs...)
 
-	db, err := mysqlconn.Open(c.config.TargetDSN)
+	db, err := mysqlconn.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database target for namespace discovery: %w", err)
 	}
@@ -1193,6 +1248,9 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
 	if err := db.PingContext(ctx); err != nil {
+		if targetauth.Classify(err) == targetauth.AuthNoDatabase && c.namespaceIsRequestedDatabase() {
+			return nil, c.missingMySQLNamespaceRefusal(ctx, namespace, err)
+		}
 		return nil, fmt.Errorf("ping database %s namespace %s for schema pull: %w", c.config.Database, namespace, targetauth.Wrap(err))
 	}
 
@@ -1677,7 +1735,8 @@ func (c *LocalClient) credentialsForMySQLPullNamespace(namespace string) (*engin
 	}
 	if database != "" {
 		if database != namespace {
-			return nil, "", fmt.Errorf("target DSN database %q does not match requested namespace %q", database, namespace)
+			missing := &engine.MissingNamespaceError{Namespace: namespace, Available: []string{database}}
+			return nil, "", fmt.Errorf("target DSN database %q does not match requested namespace %q: %w", database, namespace, missing)
 		}
 		return c.credentials(), namespace, nil
 	}
