@@ -1558,9 +1558,11 @@ which answers them through the drive tail's own terminal sweep
 the once-per-command recording of a command its caller can send more than once, which answers a
 re-send of a command that already settled instead of re-arming it (`RequestPendingCommand`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from the cutover intake in
-`pkg/tern/local_control.go` and from the release, cutover, revert and skip-revert intakes in
-`pkg/api/control_handlers.go`, where a release, cutover, revert or skip-revert PR comment arrives
-named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`)),
+`pkg/tern/local_control.go` and from the start, release, cutover, revert and skip-revert intakes
+in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or skip-revert PR comment
+arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
+a start command that finds an earlier start pending is recorded on it without re-arming it, even
+when that start has settled since (`joinPendingStartCommand`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1904,10 +1906,11 @@ one rollout has got. The table's state across its targets is likewise derived on
 least finished state any target is in (`RollupTaskStatus`), so a table that failed on one target
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
-`AcrossTargetsPercent`, `TargetsTableSizeClause`, and `RollupTaskStatus` in `pkg/presentation`), and
-tests that render the same rollouts through both surfaces and fail when they read differently
-(`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment` and
-`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment` in `pkg/cmd/internal/templates`).
+`AcrossTargetsPercent`, `TargetsTableSizeClause`, `RollupTaskStatus`, and `ThrottleAcrossTargets` in
+`pkg/presentation`), and tests that render the same rollouts through both surfaces and fail when they
+read differently (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
+`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
+`TestThrottledTableReadsTheSameRolledUpAsOnOneTarget` in `pkg/cmd/internal/templates`).
 
 ### UX-8: A table in flight reads the same on every surface, whichever engine runs it
 
@@ -1952,8 +1955,8 @@ The SQL a plan shows, in the CLI and the PR comment, holds only the statements t
 What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
 fact an engine reports about running it, renders as text beneath the statement, never as a comment
 inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
-*Enforced:* the one derivation of a change's callouts (`ChangeCallouts`, built on
-`StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
+*Enforced:* the one derivation of a section's callouts (`SectionCallouts`, built on
+`ChangeCallouts` and `StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
 the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
 `pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
 callout through both surfaces and fails when one lands inside the SQL

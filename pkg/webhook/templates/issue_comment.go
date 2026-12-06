@@ -241,6 +241,64 @@ func RenderStartCommandAccepted(data StartCommandAcceptedData) string {
 	return body
 }
 
+// StartCommandAlreadyHandledData contains data for the answer to a start
+// command SchemaBot already handled.
+type StartCommandAlreadyHandledData struct {
+	ApplyID     string
+	Environment string
+	RequestedBy string
+	// Tenant is the deployment's tenant, which a retry command must carry.
+	Tenant string
+	// Failed is true when the command's start did not finish successfully.
+	// A failed start may still have resumed part of the schema change before
+	// it failed, and a start that did not fail may be one a stop withdrew
+	// before it took effect, so the answer reports the schema change as it is
+	// now rather than claiming what the start did.
+	Failed bool
+	// ApplyState is the apply's state when the command was answered, and
+	// Startable and Settled describe it. Startable is true when the apply's
+	// state admits a new start, and Settled when the schema change's outcome
+	// can no longer change (state.SettledApplyStates). ApplyState is empty
+	// when the apply could not be read, and the answer then names no state.
+	ApplyState string
+	Startable  bool
+	Settled    bool
+}
+
+// RenderStartCommandAlreadyHandled renders the answer to a start command
+// SchemaBot already handled, such as a comment GitHub delivered again. It says
+// what is true of the schema change now, and offers a start only when one
+// would be admitted.
+func RenderStartCommandAlreadyHandled(data StartCommandAlreadyHandledData) string {
+	body := "## Start Already Handled\n\n" +
+		fmt.Sprintf("**Apply**: `%s`\n", data.ApplyID) +
+		fmt.Sprintf("**Environment**: `%s`\n", data.Environment)
+	if data.RequestedBy != "" {
+		body += fmt.Sprintf("**Requested by**: @%s\n", data.RequestedBy)
+	}
+	return body + "\n" + startAlreadyHandledStatusLine(data) + "\n"
+}
+
+// startAlreadyHandledStatusLine is the one case of a handled start command
+// that applies to the schema change as it stands.
+func startAlreadyHandledStatusLine(data StartCommandAlreadyHandledData) string {
+	handled := "SchemaBot already handled this start command."
+	if data.Failed {
+		handled = "SchemaBot already handled this start command, and it did not finish successfully."
+	}
+	switch {
+	case data.ApplyState == "":
+		return handled + " The PR progress comment shows where the schema change is."
+	case data.Startable:
+		retry := TenantCommand("schemabot start "+data.ApplyID, data.Environment, data.Tenant)
+		return fmt.Sprintf("%s The schema change is `%s`. To start it, comment `%s`.", handled, data.ApplyState, retry)
+	case data.Settled:
+		return fmt.Sprintf("%s The schema change is now `%s`; the PR progress comment shows how it ended.", handled, data.ApplyState)
+	default:
+		return fmt.Sprintf("%s The schema change is now `%s`; the PR progress comment shows where it is.", handled, data.ApplyState)
+	}
+}
+
 // RenderReleaseCommandAccepted renders the acknowledgement posted when a PR
 // comment release command records a durable release latch for a paused rollout.
 func RenderReleaseCommandAccepted(data ReleaseCommandAcceptedData) string {
