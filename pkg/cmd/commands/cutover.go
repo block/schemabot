@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -30,11 +31,11 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	// Check current state first
-	result, readErr, err := readApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
-	if err != nil {
-		return err
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
+	if notFound, ok := errors.AsType[*NotFoundError](err); ok {
+		return notFound
 	}
-	if readErr == nil {
+	if err == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if state.IsState(result.State, state.Apply.Completed) {
 			if cmd.JSON {

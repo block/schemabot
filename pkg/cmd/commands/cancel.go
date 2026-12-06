@@ -385,7 +385,7 @@ func (cmd *CancelCmd) awaitEnd(ep string, matcher cancelRequestMatcher) (cancelS
 			if ctx.Err() != nil {
 				return last, nil
 			}
-			return last, progressReadFailure(cmd.ApplyID, err)
+			return last, applyNotFoundOr(cmd.ApplyID, err)
 		}
 		last = cancelSettlement{request: matcher.match(progress.ControlRequest(cancelOperation))}
 		if applyHasEnded(progress.State) {

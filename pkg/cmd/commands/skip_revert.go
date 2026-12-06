@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -26,18 +27,18 @@ func (cmd *SkipRevertCmd) Run(g *Globals) error {
 	}
 
 	// Check current state
-	result, readErr, err := readApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
-	if err != nil {
-		return err
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
+	if notFound, ok := errors.AsType[*NotFoundError](err); ok {
+		return notFound
 	}
-	if readErr == nil {
+	if err == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if !state.IsState(result.State, state.Apply.RevertWindow) {
 			return fmt.Errorf("cannot skip revert: apply is in state %q (expected revert_window)", result.State)
 		}
 	} else {
 		slog.Warn("could not verify apply state before skip-revert, proceeding anyway",
-			"apply_id", cmd.ApplyID, "environment", cmd.Environment, "error", readErr)
+			"apply_id", cmd.ApplyID, "environment", cmd.Environment, "error", err)
 	}
 
 	var resp *apitypes.ControlResponse

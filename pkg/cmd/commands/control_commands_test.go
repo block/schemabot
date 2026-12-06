@@ -452,7 +452,7 @@ func TestCancelCmdReportsACancelWhoseStateCannotBeRead(t *testing.T) {
 	require.NoError(t, err)
 	assertSentOnce(t, *requests)
 	assert.Contains(t, out, "⏳ Cancel requested\n")
-	assert.Contains(t, out, "The cancel is recorded, but its state could not be read: get progress for apply "+controlTestApplyID)
+	assert.Contains(t, out, "The cancel is recorded, but its state could not be read: apply not found: "+controlTestApplyID)
 	assert.Contains(t, out, "schemabot progress "+controlTestApplyID+" -e staging")
 	assert.NotContains(t, out, "Schema change cancelled")
 }
@@ -817,7 +817,6 @@ func TestControlCmdsStopWhenProgressCannotBeRead(t *testing.T) {
 
 			out, err := runControlCmd(server.URL, tc.run)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "get progress")
 			assert.Contains(t, err.Error(), "apply not found: "+controlTestApplyID)
 			assert.Equal(t, 1, ExitCodeFor(err))
 			assert.Empty(t, *requests, "a schema change the CLI cannot read must not be sent a control request")
