@@ -430,6 +430,7 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 				RowsTotal:       t.RowsTotal,
 				ETASeconds:      t.ETASeconds,
 				PercentComplete: t.PercentComplete,
+				Started:         t.Started,
 
 				ChecksumRowsChecked: t.ChecksumRowsChecked,
 				ChecksumRowsTotal:   t.ChecksumRowsTotal,
@@ -734,15 +735,12 @@ func stoppedBeforeAnyTargetStarted(t TableProgress) bool {
 	return presentation.EveryTargetStopped(statuses) && !anyTargetStarted(t.Shards)
 }
 
-// anyTargetStarted reports whether any target completed the change or copied
-// at least one row of it.
+// anyTargetStarted reports whether any target began the change
+// (presentation.TargetBegan), the way the PR comment decides it.
 func anyTargetStarted(targets []ShardProgress) bool {
-	for _, target := range targets {
-		if target.Status == state.Task.Completed || target.RowsCopied > 0 {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(targets, func(t ShardProgress) bool {
+		return presentation.TargetBegan(presentation.Part{Status: t.Status, PercentComplete: t.PercentComplete, RowsCopied: t.RowsCopied}, t.Started)
+	})
 }
 
 // countsTowardRolledRows reports whether a target's rows join the table's

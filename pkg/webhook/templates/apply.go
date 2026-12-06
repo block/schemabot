@@ -1242,14 +1242,14 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 	case state.Task.FailedRetryable:
 		bar := ui.ProgressBarStopped(ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied))
 		if state.IsState(applyState, state.Apply.FailedRetryable) {
-			fmt.Fprintf(sb, "**%s**: %s \U0001f504 Interrupted — retrying automatically (attempt %d/%d)\n",
-				inlineCode(table.TableName), bar, applyAttempt+1, storage.MaxRecoveryAttempts)
+			fmt.Fprintf(sb, "**%s**: %s %s (attempt %d/%d)\n",
+				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel, applyAttempt+1, storage.MaxRecoveryAttempts)
 		} else {
 			// The apply is paused by a data plane that retries on its own; its
 			// attempt count does not cross the wire, so announce the retry
 			// without inventing a number.
-			fmt.Fprintf(sb, "**%s**: %s \U0001f504 Interrupted — retrying automatically\n",
-				inlineCode(table.TableName), bar)
+			fmt.Fprintf(sb, "**%s**: %s %s\n",
+				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel)
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
 		if table.ErrorMessage != "" {

@@ -62,12 +62,31 @@ func HaltedAcrossTargets(status string) bool {
 	return state.IsState(status, state.HaltedTaskStates()...)
 }
 
+// InterruptedRetryingLabel is how a table whose engine was interrupted and
+// will retry on its own reads on the PR comment, on one target or rolled up
+// across several.
+const InterruptedRetryingLabel = "🔄 Interrupted — retrying automatically"
+
+// TargetBegan reports whether a target has begun a table rolled up across
+// targets: it reported a start or copied rows, is still working on the change,
+// or completed it (a target in its revert window has). A halt elsewhere then
+// leaves the change partly or wholly live, so the table's label never says
+// "not started". The CLI and the PR comment both decide it here (UX-7).
+func TargetBegan(part Part, started bool) bool {
+	if started || part.RowsCopied > 0 || part.PercentComplete > 0 {
+		return true
+	}
+	return state.IsState(part.Status, state.Task.Completed, state.Task.RevertWindow) || state.IsInFlightTaskState(part.Status)
+}
+
 // HaltedAcrossTargetsLabel names the halt a table rolled up across targets
-// reads as (HaltedAcrossTargets), in the words and glyphs a table of one
-// target reads with. began reports whether any target got as far as
-// completing the change or copying a row of it: a stop or cancel reads "not
-// started" only when none did, since once one has, the change is partly or
-// wholly live and "not started" would be false.
+// reads as, in the words and glyphs the PR comment reads a table of one target
+// with; the CLI's rollup reads the same, so the two surfaces agree on it.
+// began reports whether any target began the table (TargetBegan): a stop or
+// cancel reads "not started" only when none did, since once one has, the
+// change is partly or wholly live and "not started" would be false. status
+// must be one HaltedAcrossTargets accepts; every halted task state has a label
+// of its own.
 func HaltedAcrossTargetsLabel(status string, began bool) string {
 	notStarted := ""
 	if !began {
@@ -77,7 +96,7 @@ func HaltedAcrossTargetsLabel(status string, began bool) string {
 	case state.Task.Failed:
 		return glyph.Failed + " Failed"
 	case state.Task.FailedRetryable:
-		return "🔄 Interrupted — retrying automatically"
+		return InterruptedRetryingLabel
 	case state.Task.Stopped:
 		return "⏹️ Stopped" + notStarted
 	case state.Task.Cancelled:

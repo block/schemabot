@@ -487,11 +487,12 @@ func stoppedBeforeAnyTargetBegan(cells []TableProgressData) bool {
 	return presentation.EveryTargetStopped(statuses) && !anyTargetBegan(cells)
 }
 
-// anyTargetBegan reports whether any target completed a table or began
-// working on it, so a halt there leaves the change partly or wholly live.
+// anyTargetBegan reports whether any target began a table
+// (presentation.TargetBegan), so a halt there leaves the change partly or
+// wholly live.
 func anyTargetBegan(cells []TableProgressData) bool {
 	return slices.ContainsFunc(cells, func(c TableProgressData) bool {
-		return tableBegan(c) || state.IsState(c.Status, state.Task.Completed, state.Task.RevertWindow)
+		return presentation.TargetBegan(presentation.Part{Status: c.Status, PercentComplete: c.PercentComplete, RowsCopied: c.RowsCopied}, c.Started)
 	})
 }
 

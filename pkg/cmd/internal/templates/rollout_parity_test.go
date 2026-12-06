@@ -153,7 +153,7 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 				{opState: state.ApplyOperation.Running, status: state.Task.Running},
 				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped},
 			},
-			headline: "⏹️ Stopped (not started)",
+			headline: "⏹️ Stopped",
 		},
 		{
 			name: "running on one target and cancelled on another",
@@ -161,7 +161,48 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 				{opState: state.ApplyOperation.Running, status: state.Task.Running},
 				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
 			},
-			headline: "🚫 Cancelled (not started)",
+			headline: "🚫 Cancelled",
+		},
+		{
+			name: "in its revert window on one target with no rows copied and stopped on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Running, status: state.Task.RevertWindow},
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped},
+			},
+			headline: "⏹️ Stopped",
+		},
+		{
+			name: "complete on one target and cancelled before another started",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000},
+				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
+			},
+			headline:   "🚫 Cancelled · 1 complete",
+			prHeadline: "🚫 Cancelled · 1 complete, 1 not started",
+		},
+		{
+			name: "failed on one target and stopped on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Failed, status: state.Task.Failed},
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped},
+			},
+			headline: "❌ Failed",
+		},
+		{
+			name: "stopped on one target and cancelled on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped},
+				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
+			},
+			headline: "⏹️ Stopped (not started)",
+		},
+		{
+			name: "retrying on one target and complete on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Running, status: state.Task.FailedRetryable},
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000},
+			},
+			headline: "🔄 Interrupted — retrying automatically · 1 complete, 1 retrying",
 		},
 		{
 			name: "running on one target and retrying on another",

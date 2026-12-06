@@ -1913,7 +1913,7 @@ never reads as in flight on one surface and failed on the other, and a table nev
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
 `AcrossTargetsPercent`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
 `ThrottleAcrossTargets` in `pkg/presentation`, and whether the table keeps its bar or reads as its halt,
-and the halt's label, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
+the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
 (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
 `TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
