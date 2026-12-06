@@ -3,31 +3,18 @@ package presentation
 import (
 	"fmt"
 	"strings"
-	"unicode"
 
 	"github.com/block/schemabot/pkg/storage"
 )
 
 // QualifiedTableName is a table's name prefixed with its namespace, the form
 // an operator reads to tell apart same-named tables in different PostgreSQL
-// schemas. A table with no namespace is named by itself. A component that
-// holds a dot, a double quote or whitespace is double-quoted, with its own
-// double quotes doubled, so two different pairs never render the same:
-// a."b.t" and "a.b".t stay distinct. Ordinary names keep the plain dotted form.
+// schemas. A table with no namespace is named by itself.
 func QualifiedTableName(namespace, table string) string {
 	if namespace == "" || table == "" {
 		return table
 	}
-	return quoteNameComponent(namespace) + "." + quoteNameComponent(table)
-}
-
-// quoteNameComponent double-quotes name when leaving it plain would let it be
-// read as more than one name part or as a different one.
-func quoteNameComponent(name string) string {
-	if !strings.ContainsFunc(name, func(r rune) bool { return r == '.' || r == '"' || unicode.IsSpace(r) }) {
-		return name
-	}
-	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+	return namespace + "." + table
 }
 
 // IsPostgresEngine reports whether engine is the PostgreSQL engine's name.
