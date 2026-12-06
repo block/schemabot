@@ -253,8 +253,9 @@ type Service struct {
 	maintenanceWg sync.WaitGroup
 	// applyLogPurgeCursor is how far the storage retention pass has walked
 	// through the settled applies whose log entries it purges. Only that pass
-	// reads and writes it, and its loop runs one pass at a time; see
-	// purgeApplyLogBatch for when it moves and when it starts over.
+	// reads and writes it, under applyLogPurgeMu; see purgeApplyLogBatch for
+	// when it moves and when it starts over.
+	applyLogPurgeMu      sync.Mutex
 	applyLogPurgeCursor  storage.ApplyLogPurgeCursor
 	operatorPollInterval time.Duration
 	strandedReaperEvery  time.Duration

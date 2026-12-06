@@ -605,6 +605,7 @@ func TestStorageRetentionPassKeepsTheApplyLogsCursorOnAFailure(t *testing.T) {
 	svc, _ := newRetentionServiceWithApplyLogs(t, StorageRetentionConfig{}, &retentionApplyStore{}, &retentionWebhookStore{}, applyLogs)
 
 	svc.runStorageRetentionPass(t.Context(), deletingSettingsWithApplyLogs())
+	assert.Equal(t, retentionCursorFromCall(0), svc.applyLogPurgeCursor, "the failed batch leaves the cursor after the last good one")
 	svc.runStorageRetentionPass(t.Context(), deletingSettingsWithApplyLogs())
 
 	assert.Equal(t, []storage.ApplyLogPurgeCursor{

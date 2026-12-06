@@ -200,6 +200,28 @@ func assertDeleteForSettledAppliesOlderThan(t *testing.T, store storage.Storage,
 	assert.Equal(t, int64(logsPerApply), deleted, "a walk from the oldest settled apply finds the entries behind the old cursor")
 	assert.Equal(t, 0, logCountOf(walkedFirst))
 
+	// An apply that settled after the cursor's apply comes after the cursor on
+	// its later completed_at alone, even though its state sorts before the
+	// cursor's state. A full page that ends partway into the later apply leaves
+	// the cursor at the earlier apply, so the next call reads the later apply
+	// again and does not read the earlier one.
+	earlier := seed("logs_cursor_earlier", state.Apply.Failed, &older, logsPerApply)
+	later := seed("logs_cursor_later", state.Apply.Completed, &old, logsPerApply)
+	deleted, cursor, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, logsPerApply+1, storage.ApplyLogPurgeCursor{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(logsPerApply+1), deleted)
+	assert.Equal(t, earlier.ID, cursor.ApplyID, "a full page finishes with the apply before its last one")
+	appendLogs(earlier, logsPerApply)
+	deleted, next, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, cursor)
+	require.NoError(t, err)
+	assert.Equal(t, int64(logsPerApply-1), deleted, "the call takes the rest of the later apply and nothing else")
+	assert.Equal(t, later.ID, next.ApplyID)
+	assert.Equal(t, 0, logCountOf(later))
+	assert.Equal(t, logsPerApply, logCountOf(earlier), "the call does not read the apply the cursor names")
+	deleted, _, err = store.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, retention, 100, storage.ApplyLogPurgeCursor{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(logsPerApply), deleted, "a walk from the oldest settled apply takes the entries behind the cursor")
+
 	// Applies that settled in the same second come in one fixed order, so a walk
 	// in pages smaller than one apply's entries takes every entry once and skips
 	// no apply. The states are mixed so that order is not the order the applies

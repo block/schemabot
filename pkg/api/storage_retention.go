@@ -219,12 +219,29 @@ func (s *Service) purgeTables(ctx context.Context, settings storageRetentionSett
 // from the oldest settled apply, and an instance that wins the election again
 // resumes where its own last pass stopped; either way the walk reaches the end
 // and starts over. A failed batch keeps the cursor where it was.
+//
+// An apply that became eligible behind the cursor therefore waits until the
+// walk reaches the end. While the backlog is larger than one pass drains, that
+// takes about as many passes as the backlog is multiples of one pass's batch
+// cap times the batch size. The apply is purged then, and nothing is deleted
+// early in the meantime.
+//
+// The lock holds the cursor across the call, so two batches can never start
+// from the same apply.
 func (s *Service) purgeApplyLogBatch(ctx context.Context, age time.Duration, limit int) (int64, error) {
+	s.applyLogPurgeMu.Lock()
+	defer s.applyLogPurgeMu.Unlock()
+	if !s.applyLogPurgeCursor.IsStart() {
+		s.logger.Debug("storage retention: apply log batch resumes after the last settled apply the walk finished with",
+			"table", "apply_logs", "cursor_completed_at", s.applyLogPurgeCursor.CompletedAt, "cursor_state", s.applyLogPurgeCursor.State)
+	}
 	deleted, next, err := s.storage.ApplyLogs().DeleteForSettledAppliesOlderThan(ctx, age, limit, s.applyLogPurgeCursor)
 	if err != nil {
 		return deleted, err
 	}
 	if deleted < int64(limit) {
+		s.logger.Debug("storage retention: apply log walk ends on a short batch; the next pass starts from the oldest settled apply",
+			"table", "apply_logs", "rows_deleted", deleted, "batch_size", limit)
 		next = storage.ApplyLogPurgeCursor{}
 	}
 	s.applyLogPurgeCursor = next
