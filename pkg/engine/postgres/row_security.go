@@ -98,7 +98,10 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 // pg-sprite keeps the closed set of these refusals in its migrate package,
 // which also carries its schema change runner, so the sentinels are named here
 // until a lighter pg-sprite package exports a predicate over that set.
-func plannerRefusal(namespace, filename string, err error) error {
+//
+// object names the refused file's object with its kind, such as `table "users"`
+// or `enum type "status"`, for a refusal that has to say which it is.
+func plannerRefusal(namespace, filename, object string, err error) error {
 	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		slog.Info("PostgreSQL plan refused: the connected role lacks a grant planning needs",
 			"namespace", namespace, "file", filename,
@@ -139,7 +142,7 @@ func plannerRefusal(namespace, filename string, err error) error {
 		// it is listed as a problem of the file and the other files plan.
 		slog.Info("PostgreSQL plan refused: the schema a schema file's table would go in does not exist on the target",
 			"namespace", namespace, "file", filename, "error", wrapped)
-		problems := []engine.PlanProblem{{File: namespace + "/" + filename, Message: missingSchemaMessage(namespace)}}
+		problems := []engine.PlanProblem{{File: namespace + "/" + filename, Message: missingSchemaMessage(namespace, object)}}
 		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
 	}
 	if message, ok := rowSecurityFileMessage(err); ok {
@@ -179,10 +182,11 @@ func plannerRefusal(namespace, filename string, err error) error {
 	return wrapped
 }
 
-// missingSchemaMessage is the text of a refusal of a file whose table would
-// go in a schema the target does not have.
-func missingSchemaMessage(namespace string) string {
-	return fmt.Sprintf("the schema %s that would hold this table does not exist on the target; create the schema first.", quoteName(namespace))
+// missingSchemaMessage is the text of a refusal of a file whose object, named
+// with its kind as the blocked reasons name it, would go in a schema the target
+// does not have.
+func missingSchemaMessage(namespace, object string) string {
+	return fmt.Sprintf("the schema %s that would hold %s does not exist on the target; create the schema first.", quoteName(namespace), object)
 }
 
 // rowSecurityFileMessage is the text of a refusal of a file's row security

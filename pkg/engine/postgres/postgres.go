@@ -502,7 +502,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err != nil {
 				// A type file the planner refuses as written is listed with the
 				// table files it refuses, so one plan names every file to fix.
-				if refusal := plannerRefusal(namespace, filename, err); !problems.add(enumType.Name(), refusal) {
+				if refusal := plannerRefusal(namespace, filename, "enum type "+quotedTable(enumType.Name()), err); !problems.add(enumType.Name(), refusal) {
 					return nil, refusal
 				}
 				slog.Info("PostgreSQL plan lists an enum type file it cannot plan as written and plans the other files",
@@ -559,7 +559,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 				if err := fkReach.refuseUnreachable(namespace, rowSecurity.TableDefinition()); err != nil {
 					unreachable := fmt.Errorf("plan PostgreSQL table %q: %w%s", rowSecurity.Table(), err, referencedTableRemedy(err))
-					if refusal := plannerRefusal(namespace, filename, unreachable); !problems.add(file.Table(), refusal) {
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), unreachable); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -583,7 +583,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 						desiredTables[file.Table()] = true
 						continue
 					}
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -594,7 +594,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					if errors.As(err, new(*rowSecurityShapeError)) {
 						slog.Info("PostgreSQL plan blocks a table whose row security shape the path cannot manage; planning the other files",
 							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
 						desiredTables[file.Table()] = true
@@ -612,7 +612,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 							desiredTables[file.Table()] = true
 							continue
 						}
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
 						desiredTables[file.Table()] = true
@@ -648,7 +648,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -706,7 +706,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 							typeRefusals = append(typeRefusals, refusal)
 							continue
 						}
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
 						desiredTables[file.Table()] = true
