@@ -56,12 +56,13 @@ while your application keeps reading and writing them. SchemaBot adds the workfl
 the plan, your policies, and the apply from a terminal or a pull request, across every database.
 It is the same shape as OkHttp and Retrofit: each works on its own, and they work better together.
 
-| Engine | Database | On its own |
-|---|---|---|
-| [Spirit](https://github.com/block/spirit) | MySQL 8.0+ | Tries an instant change first. Otherwise it copies rows and replays changes in parallel, checks every row by checksum before cutover, and resumes from a checkpoint after a crash. `spirit diff` works out the `ALTER` from a directory of `CREATE TABLE` files. |
-| [pg-sprite](https://github.com/block/pg-sprite) | PostgreSQL 14 to 18 | Takes an `ALTER` or a desired `CREATE TABLE` file, works out what it would lock and rewrite, runs the safest sequence that reaches the same end state, and refuses when it cannot prove one. Everyday changes run with short locks; rewriting a whole table is in preview. |
+### Spirit for MySQL
 
-To try a MySQL change with nothing but Spirit, preview it first, then run it online:
+[Spirit](https://github.com/block/spirit) changes tables on MySQL 8.0 and later. It tries an instant
+change first. Otherwise it copies rows and replays changes in parallel, checks every row by checksum
+before cutover, and resumes from a checkpoint after a crash.
+
+Preview a change, then run it online:
 
 ```bash
 brew install block/tap/spirit
@@ -76,8 +77,14 @@ a directory of `CREATE TABLE` files to work out the change from the schema you w
 runs it without blocking reads or writes. Spirit's [usage guide](https://github.com/block/spirit/blob/main/docs/README.md)
 covers the rest.
 
-To preview a PostgreSQL change with nothing but pg-sprite, lint a file offline, then plan the
-change against your real table without running it:
+### pg-sprite for PostgreSQL
+
+[pg-sprite](https://github.com/block/pg-sprite) changes tables on PostgreSQL 14 through 18. Give it
+an `ALTER` or a desired `CREATE TABLE` file, and it works out what the change would lock and
+rewrite, runs the safest sequence that reaches the same end state, and refuses when it cannot prove
+one. Everyday changes run with short locks; rewriting a whole table is in preview.
+
+Lint a file offline, then plan the change against your real table without running it:
 
 ```bash
 brew install block/tap/pg-sprite
@@ -89,6 +96,8 @@ pg-sprite migrate --dry-run --alter 'ALTER TABLE orders ADD COLUMN note text'
 `lint` needs no database, and `--dry-run` shows the locks and steps the change would take while
 executing nothing. pg-sprite's [quick start](https://github.com/block/pg-sprite#quick-start) goes
 from there to running it.
+
+### When to use SchemaBot
 
 Use an engine directly when you have a change to run by hand. Use SchemaBot when you want
 everything around the change:
