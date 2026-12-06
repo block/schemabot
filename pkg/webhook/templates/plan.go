@@ -5604,7 +5604,7 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 			continue
 		}
 		fmt.Fprintf(sb, "%s **%s** applies only after %s, and %s is waiting on a running apply (see above).\n",
-			glyph.Waiting, capitalizeFirst(env), held, held)
+			glyph.Attention, capitalizeFirst(env), held, held)
 	}
 	for _, env := range envsFailOnRefusedChange {
 		sb.WriteString("\n")

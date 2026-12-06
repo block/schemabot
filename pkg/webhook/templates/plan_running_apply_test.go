@@ -174,7 +174,7 @@ func TestRenderMultiEnvPlanCommentEnvironmentsBehindTheRunningApplyWaitToo(t *te
 		footer := out[strings.LastIndex(out, "\n---\n"):]
 		assert.Equal(t, "\n---\n\n"+
 			"🚧 **Waiting on** `"+runningApplyID+"`, which is still running on this database in staging.\nOnce it finishes, comment:\n```\nschemabot plan -e staging\n```\n"+
-			"\n🚧 **Production** applies only after staging, and staging is waiting on a running apply (see above).\n", footer)
+			"\n⚠️ **Production** applies only after staging, and staging is waiting on a running apply (see above).\n", footer)
 		assert.NotContains(t, out, "🔐")
 		assert.NotContains(t, out, "as the command below does")
 		assert.NotContains(t, out, "is frozen")
