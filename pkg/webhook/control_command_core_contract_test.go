@@ -326,7 +326,7 @@ func TestControlCommandChangeGateErrorDispositions(t *testing.T) {
 			comments := recordComments(t, mux)
 			h := unlockTestHandler(t, &planControlStorage{applies: &planControlApplyStore{}}, ghclient.NewInstallationClient(client, testLogger()))
 
-			retry, err := h.answerControlExecuteError("octocat/hello-world", 1, 12345, "testuser", tc.result, action.Start, tc.err)
+			retry, err := h.answerControlExecuteError(t.Context(), "octocat/hello-world", 1, 12345, "testuser", tc.result, action.Start, tc.err)
 
 			assert.Equal(t, tc.wantRetry, retry)
 			if tc.wantRetry {
