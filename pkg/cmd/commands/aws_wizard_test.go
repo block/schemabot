@@ -139,7 +139,7 @@ func TestAWSWizardDatabaseChoice(t *testing.T) {
 func TestAWSWizardOffersToSignIn(t *testing.T) {
 	var prepared string
 	m := newTestAWSWizard(false, &prepared)
-	m.run(awsWizardSignedInMsg{err: &awsSignInNeeded{err: errors.New("no credentials")}})
+	m.run(awsWizardSignedInMsg{err: &awsSignInNeeded{err: errors.New("no credentials")}, signInCommand: []string{"aws", "sso", "login"}})
 	view := trimLineEnds(stripANSI(m.render()))
 	assert.Contains(t, view, "! You are not signed in to AWS  no credentials, or the session ended")
 	assert.Contains(t, view, "Profile default. Signing in runs aws sso login, then setup continues.")
@@ -262,4 +262,51 @@ func TestAWSWizardAnimatesTheCheck(t *testing.T) {
 	}
 	assert.NotEqual(t, first, m.render())
 	assert.True(t, strings.Contains(stripANSI(m.render()), "Checking your AWS sign-in"))
+}
+
+// With several AWS profiles and none named, the wizard asks which one to
+// use before it checks the sign-in, starting on the default profile, and
+// shows the account and role each one's config names.
+func TestAWSWizardAsksForTheProfile(t *testing.T) {
+	var prepared, used string
+	m := newTestAWSWizard(false, &prepared)
+	m.whoAmI = func() (awsIdentity, error) { return wizardIdentity, nil }
+	m.useProfile = func(profile string) error { used = profile; return nil }
+	m.profiles = []awsProfileChoice{
+		{Name: "default", Detail: "1111-2222-3333 · ReadOnly"},
+		{Name: "sandbox", Detail: "1234-5678-9012 · Admin"},
+		{Name: "keys", Detail: "access keys"},
+	}
+	m.stage = awsWizardChoosingProfile
+	m.profileChoice = awsDefaultProfileChoice(m.profiles)
+
+	view := trimLineEnds(stripANSI(m.render()))
+	assert.Contains(t, view, "Which AWS profile should SchemaBot use?\n")
+	assert.Contains(t, view, "--aws-profile or AWS_PROFILE skips this.")
+	assert.Contains(t, view, "  › default  1111-2222-3333 · ReadOnly\n")
+	assert.Contains(t, view, "    sandbox  1234-5678-9012 · Admin\n")
+	assert.Contains(t, view, "    keys     access keys\n")
+	assert.Contains(t, view, "↑/↓ choose · enter continue · esc cancel")
+
+	m.run(awsKey("down"))
+	m.run(awsKey("enter"))
+	assert.Equal(t, "sandbox", used)
+	assert.Equal(t, "sandbox", m.profile)
+	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
+	assert.Contains(t, stripANSI(m.render()), "AWS profile sandbox")
+}
+
+// Credentials that need a sign-in the AWS CLI cannot run end the wizard
+// with both problems and both ways out, instead of offering a command that
+// is not there.
+func TestAWSWizardSaysWhenTheAWSCLICannotSignIn(t *testing.T) {
+	var prepared string
+	m := newTestAWSWizard(false, &prepared)
+	m.run(awsWizardSignedInMsg{
+		err:    &awsSignInNeeded{err: errors.New("no credentials")},
+		cliErr: &awsCLIUnusable{problem: "is not installed", fix: "Install it with `brew install awscli`"},
+	})
+	assert.Equal(t, awsWizardFailed, m.outcome)
+	require.EqualError(t, m.err, "you are not signed in to AWS (no credentials, or the session ended), and the AWS CLI that signs you in is not installed. Install it with `brew install awscli`, then run this again. Or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")
+	assert.Contains(t, stripANSI(m.render()), "✗ Checking your AWS sign-in")
 }
