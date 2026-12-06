@@ -490,6 +490,15 @@ type Check struct {
 	// Empty on per-database rows.
 	AggregateRender []byte `json:"-"`
 
+	// OutcomePublishToken is set by every write that records an apply's
+	// terminal outcome on the row, in the same statement, and names that
+	// write. It stays set until an aggregate fold that started after the
+	// write publishes the GitHub Check Run, which clears it with
+	// ClearOutcomePublishToken. A row that still carries one has a stored
+	// outcome no Check Run is known to show, and terminal check
+	// reconciliation publishes it again. Empty when nothing is owed.
+	OutcomePublishToken string `json:"-"`
+
 	// CreatedAt is when the check was created.
 	CreatedAt time.Time
 

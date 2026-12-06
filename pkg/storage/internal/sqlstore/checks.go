@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/spirit/pkg/utils"
+	"github.com/google/uuid"
 )
 
 // checkColumns lists all columns for SELECT queries.
@@ -21,7 +22,7 @@ const checkColumns = `id, repository, pull_request, head_sha,
 	environment, database_type, database_name,
 	check_run_id, apply_id, has_changes, status, conclusion,
 	blocking_reason, error_message, change_summary, rollout_targets, rollout_targets_with_work,
-	plan_refused, planned_through_request_id, created_at, updated_at`
+	plan_refused, planned_through_request_id, created_at, updated_at, outcome_publish_token`
 
 // removableCheckColumns is checkColumns with the aggregate render, for the
 // close cleanup listing and its delete. The render is compared with the rest,
@@ -716,7 +717,7 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 	leasePredicate := ""
 	args := []any{
 		removed, check.HeadSHA,
-		checkRunID, apply.ID,
+		checkRunID, apply.ID, newOutcomePublishToken(),
 		removed, check.HasChanges,
 		check.Status,
 		removed, removedConclusion, check.Conclusion,
@@ -745,6 +746,7 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 		SET head_sha        = CASE WHEN COALESCE(blocking_reason, '') = ? THEN head_sha ELSE ? END,
 		    check_run_id = ?,
 		    apply_id = ?,
+		    outcome_publish_token = ?,
 		    has_changes     = CASE WHEN COALESCE(blocking_reason, '') = ? THEN TRUE ELSE ? END,
 		    status = ?,
 		    conclusion      = CASE WHEN COALESCE(blocking_reason, '') = ? THEN ? ELSE ? END,
@@ -843,7 +845,7 @@ func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *stor
 	}
 	leasePredicate := ""
 	completedTaskPredicate := ""
-	args := []any{check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
+	args := []any{check.HeadSHA, checkRunID, newOutcomePublishToken(), check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		apply.ID, apply.ID}
 	if state.IsState(apply.State, state.Apply.Cancelled) && !apply.IsRollback() {
@@ -867,6 +869,7 @@ func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *stor
 		SET head_sha = ?,
 		    check_run_id = ?,
 		    apply_id = NULL,
+		    outcome_publish_token = ?,
 		    has_changes = ?,
 		    status = ?,
 		    conclusion = ?,
@@ -921,7 +924,7 @@ func (s *checkStore) MarkCancelledApplyFailed(ctx context.Context, check *storag
 		checkRunID = check.CheckRunID
 	}
 	leasePredicate := ""
-	args := []any{check.HeadSHA, checkRunID, apply.ID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
+	args := []any{check.HeadSHA, checkRunID, apply.ID, newOutcomePublishToken(), check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		apply.ID, apply.ID, apply.ID, state.Task.Completed}
 	lease := apply.Lease()
@@ -935,6 +938,7 @@ func (s *checkStore) MarkCancelledApplyFailed(ctx context.Context, check *storag
 		SET head_sha = ?,
 		    check_run_id = ?,
 		    apply_id = ?,
+		    outcome_publish_token = ?,
 		    has_changes = ?,
 		    status = ?,
 		    conclusion = ?,
@@ -968,6 +972,37 @@ func (s *checkStore) MarkCancelledApplyFailed(ctx context.Context, check *storag
 		if err := ensureApplyLeaseStillOwned(ctx, s.db, lease); err != nil {
 			return false, err
 		}
+	}
+	return rows > 0, nil
+}
+
+// newOutcomePublishToken names one write of an apply's terminal outcome, so
+// clearing the token after a publish never clears one a later write set.
+func newOutcomePublishToken() string {
+	return uuid.NewString()
+}
+
+// ClearOutcomePublishToken clears the row's outcome publish token while it is
+// still the one the caller read. The token is bookkeeping for the GitHub Check
+// Run, not stored check state, so updated_at keeps its value: the merge gate
+// orders rows by it, and the close cleanup compares it.
+func (s *checkStore) ClearOutcomePublishToken(ctx context.Context, check *storage.Check, token string) (bool, error) {
+	if token == "" {
+		return false, nil
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE checks
+		SET outcome_publish_token = NULL,
+		    updated_at = updated_at
+		WHERE id = ? AND outcome_publish_token = ?
+	`, check.ID, token)
+	if err != nil {
+		return false, fmt.Errorf("clear outcome publish token on check %d for %s#%d %s/%s/%s: %w",
+			check.ID, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read rows affected clearing outcome publish token on check %d: %w", check.ID, err)
 	}
 	return rows > 0, nil
 }
@@ -1544,6 +1579,7 @@ func checkRowUnchanged(listed, current *storage.Check) bool {
 		listed.PlanRefused == current.PlanRefused &&
 		listed.PlannedThroughRequestID == current.PlannedThroughRequestID &&
 		bytes.Equal(listed.AggregateRender, current.AggregateRender) &&
+		listed.OutcomePublishToken == current.OutcomePublishToken &&
 		listed.CreatedAt.Equal(current.CreatedAt) &&
 		listed.UpdatedAt.Equal(current.UpdatedAt)
 }
@@ -1601,14 +1637,14 @@ func scanRemovableCheck(s scanner) (*storage.Check, error) {
 func scanCheckInto(s scanner, extra ...any) (*storage.Check, error) {
 	var check storage.Check
 	var checkRunID, applyID sql.NullInt64
-	var conclusion, blockingReason, errorMessage, changeSummary sql.NullString
+	var conclusion, blockingReason, errorMessage, changeSummary, outcomePublishToken sql.NullString
 
 	dest := []any{
 		&check.ID, &check.Repository, &check.PullRequest, &check.HeadSHA,
 		&check.Environment, &check.DatabaseType, &check.DatabaseName,
 		&checkRunID, &applyID, &check.HasChanges, &check.Status, &conclusion,
 		&blockingReason, &errorMessage, &changeSummary, &check.RolloutTargets, &check.RolloutTargetsWithWork,
-		&check.PlanRefused, &check.PlannedThroughRequestID, &check.CreatedAt, &check.UpdatedAt,
+		&check.PlanRefused, &check.PlannedThroughRequestID, &check.CreatedAt, &check.UpdatedAt, &outcomePublishToken,
 	}
 	err := s.Scan(append(dest, extra...)...)
 	if err != nil {
@@ -1632,6 +1668,9 @@ func scanCheckInto(s scanner, extra ...any) (*storage.Check, error) {
 	}
 	if changeSummary.Valid {
 		check.ChangeSummary = changeSummary.String
+	}
+	if outcomePublishToken.Valid {
+		check.OutcomePublishToken = outcomePublishToken.String
 	}
 
 	return &check, nil
