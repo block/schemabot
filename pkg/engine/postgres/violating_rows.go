@@ -135,13 +135,13 @@ func findViolatingRows(err error, step failedStep) (violatingRows, bool) {
 
 // stepRowCheck reads the rule the step checks existing rows against. A
 // VALIDATE CONSTRAINT carries no definition of its own, so the plan's record
-// of the constraint stands in for it, along with the schema the record says
-// a foreign key's parent lives in, since the recorded definition names a
-// parent unqualified whenever the plan's search_path resolves it. A record
-// of another constraint gives
-// no rule, since its parent and finder belong to a different constraint. A step that
-// is not one statement checks no rule: a duplicate or a missing parent is
-// still named, without a query that lists the rows.
+// of the constraint stands in for it, along with the schema the record says a
+// foreign key's parent lives in, since the recorded definition names a parent
+// unqualified whenever the plan's search_path resolves it. A record of
+// another constraint gives no rule, since its parent and finder belong to a
+// different constraint. A step that is not one statement checks no rule: a
+// duplicate or a missing parent is still named, without a query that lists
+// the rows.
 func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 	table := statement.RowTable{Schema: step.schema, Table: step.table, Partitioned: step.partitioned}
 	validatedDef := ""
