@@ -32,7 +32,9 @@ type declaredPolicies struct {
 	// the planner names a policy's table ("schema"."table").
 	tables map[string]bool
 	// droppable are the live tables of the planned namespaces that the plan
-	// drops when no schema file declares them, keyed as tables are.
+	// drops when no schema file declares them, keyed as tables are. A table
+	// whose drop the plan blocks is not among them: the change cannot apply
+	// that drop first.
 	droppable map[string]bool
 	// declaredTables are the tables the plan's schema files declare, keyed
 	// as tables are.
@@ -45,9 +47,10 @@ func newDeclaredPolicies() *declaredPolicies {
 
 // liveTable records a live table of a planned namespace, which the plan
 // drops when no schema file declares it unless the drop planner leaves it in
-// place.
-func (p *declaredPolicies) liveTable(namespace, table string, ignored engine.IgnoredTables) {
-	if undeclaredTableKept(table, ignored) == undeclaredTableDropped {
+// place or blocks the drop. dropBlocked is whether undeclaredTableDrops would
+// block that drop.
+func (p *declaredPolicies) liveTable(namespace, table string, ignored engine.IgnoredTables, dropBlocked bool) {
+	if undeclaredTableKept(table, ignored) == undeclaredTableDropped && !dropBlocked {
 		p.droppable[pgx.Identifier{namespace, table}.Sanitize()] = true
 	}
 }
@@ -91,11 +94,10 @@ func (p *declaredPolicies) place(policy string) policyPlace {
 	if p.policies[policy] {
 		return policyDeclared
 	}
-	i := strings.LastIndex(policy, " ON ")
-	if i < 0 {
+	table, ok := policyTable(policy)
+	if !ok {
 		return policyOutside
 	}
-	table := policy[i+len(" ON "):]
 	if p.tables[table] {
 		return policyLeftOut
 	}
@@ -106,11 +108,22 @@ func (p *declaredPolicies) place(policy string) policyPlace {
 }
 
 // dropsTable reports whether the plan drops table, keyed as the planner names
-// a policy's table: the drop planner would drop it, and no schema file
-// declares it. The wording follows the files rather than the plan, as for a
+// a policy's table: the drop planner would drop it, nothing blocks that drop,
+// and no schema file declares it. The wording follows the files rather than the plan, as for a
 // policy a row security file leaves out.
 func (p *declaredPolicies) dropsTable(table string) bool {
 	return p.droppable[table] && !p.declaredTables[table]
+}
+
+// policyTable returns the table a policy is on, keyed as the planner names it
+// in a policy "policy" ON "schema"."table". ok is false when the policy names
+// no table.
+func policyTable(policy string) (table string, ok bool) {
+	i := strings.LastIndex(policy, " ON ")
+	if i < 0 {
+		return "", false
+	}
+	return policy[i+len(" ON "):], true
 }
 
 // tablesOf lists the distinct tables that hold policies, keyed as the planner
@@ -118,11 +131,7 @@ func (p *declaredPolicies) dropsTable(table string) bool {
 func tablesOf(policies []string) []string {
 	var tables []string
 	for _, policy := range policies {
-		i := strings.LastIndex(policy, " ON ")
-		if i < 0 {
-			continue
-		}
-		if table := policy[i+len(" ON "):]; !slices.Contains(tables, table) {
+		if table, ok := policyTable(policy); ok && !slices.Contains(tables, table) {
 			tables = append(tables, table)
 		}
 	}

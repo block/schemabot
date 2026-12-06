@@ -395,6 +395,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 		}
 	}
+	// referrersByNamespace names, per namespace and table, the declared
+	// tables whose schema file has a foreign key referencing it. Such a table
+	// stays referenced after the plan, whatever the live keys look like, so
+	// the plan never drops it.
+	referrersByNamespace := make(map[string]map[string][]string, len(namespaces))
+	for _, namespace := range namespaces {
+		referrersByNamespace[namespace] = declaredReferrersOf(parsedFiles[namespace])
+	}
 	for _, namespace := range namespaces {
 		if err := refuseTableDeclaredTwice(namespace, parsedFiles[namespace]); err != nil {
 			return nil, err
@@ -418,7 +426,15 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		}
 		liveTables[namespace] = names
 		for _, name := range names {
-			policies.liveTable(namespace, name, ignored)
+			dropBlocked := false
+			if undeclaredTableKept(name, ignored) == undeclaredTableDropped && !policies.declaredTables[pgx.Identifier{namespace, name}.Sanitize()] {
+				blockers, err := tableDropBlockers(ctx, pool, namespace, name, referrersByNamespace[namespace][name])
+				if err != nil {
+					return nil, fmt.Errorf("check whether the plan can drop live table %q in namespace %q: %w", name, namespace, err)
+				}
+				dropBlocked = len(blockers) > 0
+			}
+			policies.liveTable(namespace, name, ignored, dropBlocked)
 		}
 	}
 	result := &engine.PlanResult{}
@@ -429,11 +445,8 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		invalidIndexes := &namespaceInvalidIndexes{pool: pool, namespace: namespace}
 		files := sortedKeys(ns.Files)
 		desiredTables := make(map[string]bool, len(files))
-		// declaredReferrers names, per table, the declared tables whose
-		// schema file has a foreign key referencing it. Such a table stays
-		// referenced after the plan, whatever the live keys look like, so
-		// the plan never drops it.
-		declaredReferrers := map[string][]string{}
+		// declaredReferrers is this namespace's entry of referrersByNamespace.
+		declaredReferrers := referrersByNamespace[namespace]
 		// rowSecurityTables are the tables whose file declares row security,
 		// so the rollback baseline declares their live row security too, even
 		// when the live table has none.
@@ -547,9 +560,6 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			var usedTypes []string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
-				for _, referenced := range rowSecurity.TableDefinition().ReferencedTables() {
-					declaredReferrers[referenced] = append(declaredReferrers[referenced], rowSecurity.Table())
-				}
 				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
@@ -653,9 +663,6 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				desired, ok := file.Schema()
 				if !ok {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: the parse admitted no planner input", namespace, filename)
-				}
-				for _, referenced := range desired.ReferencedTables() {
-					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
 				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
 					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
@@ -1776,6 +1783,43 @@ func undeclaredTableKept(name string, ignored engine.IgnoredTables) undeclaredTa
 	return undeclaredTableDropped
 }
 
+// tableDropBlockers reads the reasons the plan cannot drop a live table that no
+// schema file declares: the target already refuses the drop, or a foreign key a
+// schema file declares references the table after the plan, whether the key is
+// live, replaced in the plan, or new, so PostgreSQL would refuse the drop once
+// the plan's other changes ran. referrers are the declared tables whose files
+// hold that key. A refusal that sends an operator to the table's drop asks it
+// too, so the refusal never promises a drop the plan blocks.
+func tableDropBlockers(ctx context.Context, pool *pgxpool.Pool, namespace, table string, referrers []string) ([]string, error) {
+	reasons, err := tableDropRefusals(ctx, pool, namespace, table)
+	if err != nil {
+		return nil, err
+	}
+	if len(referrers) > 0 {
+		reasons = append(reasons, declaredReferenceDropReason(referrers))
+	}
+	return reasons, nil
+}
+
+// declaredReferrersOf names, per table, the declared tables whose schema file
+// in files has a foreign key referencing it.
+func declaredReferrersOf(files map[string]pgstatement.DesiredFile) map[string][]string {
+	referrers := map[string][]string{}
+	for _, filename := range sortedKeys(files) {
+		file := files[filename]
+		if rowSecurity, ok := file.RowSecurity(); ok {
+			for _, referenced := range rowSecurity.TableDefinition().ReferencedTables() {
+				referrers[referenced] = append(referrers[referenced], rowSecurity.Table())
+			}
+		} else if desired, ok := file.Schema(); ok {
+			for _, referenced := range desired.ReferencedTables() {
+				referrers[referenced] = append(referrers[referenced], desired.Table())
+			}
+		}
+	}
+	return referrers
+}
+
 // undeclaredTableDrops surfaces every live table in the namespace that no
 // schema file declares, whether its file was deleted or it was never declared
 // at all. Desired state is declarative: an undeclared table converges only by
@@ -1834,14 +1878,8 @@ func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, nam
 		}
 		m.IncomingForeignKeys = withoutPlannedDrops(namespace, m.IncomingForeignKeys, droppedConstraints)
 		models[name] = m
-		if refused[name], err = tableDropRefusals(ctx, pool, namespace, name); err != nil {
+		if refused[name], err = tableDropBlockers(ctx, pool, namespace, name, declaredReferrers[name]); err != nil {
 			return nil, nil, nil, err
-		}
-		// A foreign key a schema file declares references the table after
-		// the plan, whether the key is live, replaced in the plan, or new, so
-		// PostgreSQL would refuse the drop once the plan's other changes ran.
-		if referrers := declaredReferrers[name]; len(referrers) > 0 {
-			refused[name] = append(refused[name], declaredReferenceDropReason(referrers))
 		}
 	}
 	plan := planTableDrops(namespace, models, refused)

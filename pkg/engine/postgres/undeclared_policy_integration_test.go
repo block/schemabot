@@ -23,6 +23,9 @@ import (
 // made outside SchemaBot would be dropped. When no schema file declares the
 // policy's table, the same plan drops that table and the policy with it, so
 // the refusal says to apply that drop first in a pull request of its own.
+// When the plan blocks that drop, here because a declared foreign key
+// references the table, no drop can be applied first, so the refusal says to
+// change the policy outside SchemaBot.
 func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 	for _, tt := range []struct {
 		name, live string
@@ -116,6 +119,20 @@ func TestEnginePlanSaysWhereToChangeAPolicyThatBlocksAColumnDrop(t *testing.T) {
 			}}},
 			table: "accounts",
 			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; no schema file declares "public"."invoices", which holds the policy, so this change drops it too; move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+		},
+		{
+			name: "a policy on a table no file declares whose drop the plan blocks",
+			live: `CREATE TABLE public.accounts (id bigint PRIMARY KEY, region text);
+				CREATE TABLE public.invoices (id bigint PRIMARY KEY, account_id bigint);
+				CREATE TABLE public.payments (id bigint PRIMARY KEY, invoice_id bigint);
+				ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
+				CREATE POLICY eu_only ON public.invoices FOR SELECT USING (account_id IN (SELECT id FROM public.accounts WHERE region = 'eu'))`,
+			files: schema.SchemaFiles{"public": {Files: map[string]string{
+				"accounts.sql": "CREATE TABLE accounts (id bigint PRIMARY KEY);",
+				"payments.sql": "CREATE TABLE payments (id bigint PRIMARY KEY, invoice_id bigint REFERENCES invoices (id));",
+			}}},
+			table: "accounts",
+			want:  `statement for table "accounts" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
