@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"cmp"
 	"fmt"
 	"html"
 	"log/slog"
@@ -145,6 +146,10 @@ type BlockedChangeData struct {
 	// (apitypes.BlockedChange.Statements).
 	Statements []string
 	Unrefused  int
+	// WithoutStatement is how many of Steps carry no statement
+	// (apitypes.BlockedChange.WithoutStatement), which the plan summary counts
+	// as refused changes.
+	WithoutStatement int
 }
 
 // DirectChangeData is a planned change the database's direct execution policy
@@ -173,10 +178,12 @@ type DirectChangeData struct {
 	// TotalTargets is how many targets the group holds, so a subset too wide
 	// to name reads as coverage ("3 of 12 targets").
 	TotalTargets int
-	// Statements and Unrefused mirror BlockedChangeData's, so the two
-	// disclosures keep one shape. A direct change leaves them empty.
-	Statements []string
-	Unrefused  int
+	// Statements, Unrefused, and WithoutStatement mirror BlockedChangeData's,
+	// so the two disclosures keep one shape. A direct change leaves them
+	// empty.
+	Statements       []string
+	Unrefused        int
+	WithoutStatement int
 }
 
 // AttributedChangeData is a table carrying a planned destructive change that
@@ -1646,7 +1653,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 		return
 	}
 
-	text := planSummaryText(data.Changes, data.DatabaseType, data.IsMySQL, totalStatements)
+	text := planSummaryText(data, totalStatements)
 	if data.summaryRollout != nil {
 		text += " · " + rolloutScope(data.summaryRollout)
 		changing := changingTargetCount(data.summaryRollout)
@@ -1706,12 +1713,97 @@ func writeRollbackBlockers(sb *strings.Builder, groups []RollbackBlockersData, a
 }
 
 // summarizeRollout makes s the summary of data's rollout: the union of every
-// target's changes, the rollout it covers, and how many operations its apply
-// would run (plannedRolloutOperations).
+// target's changes and refusals, the rollout it covers, and how many
+// operations its apply would run (plannedRolloutOperations).
 func (s *PlanCommentData) summarizeRollout(data PlanCommentData) {
 	s.Changes = combinedTargetPlanChanges(data)
+	s.BlockedChanges = rolloutBlockedChanges(data)
 	s.summaryRollout = data.DeploymentDrift
 	s.summaryRolloutOperations = plannedRolloutOperations(data)
+}
+
+// rolloutBlockedChanges is the primary plan's refusals plus the refusals with
+// no statement, such as a schema file a target could not plan, that another
+// target's group carries beyond the primary's. A refused statement is already
+// counted from the combined changes, so only the refusals with no statement
+// are added, each table counted at the most any one target refuses in total,
+// as the CLI counts them. A table the primary refuses only for a statement
+// still gains another target's refused file. A reason not yet named takes the
+// added count first, so each reason a target gives reaches Cannot apply.
+func rolloutBlockedChanges(data PlanCommentData) []BlockedChangeData {
+	out := slices.Clone(data.BlockedChanges)
+	counted := make(map[[2]string]int, len(out))
+	named := make(map[blockedReasonKey]bool, len(out))
+	for _, bc := range out {
+		counted[blockedTableKey(bc)] += bc.WithoutStatement
+		named[reasonKey(bc)] = true
+	}
+	for _, g := range data.DeploymentDrift.Plans {
+		var tables [][2]string
+		refusals := make(map[[2]string][]BlockedChangeData)
+		refused := make(map[[2]string]int)
+		for _, bc := range g.BlockedChanges {
+			if bc.WithoutStatement == 0 {
+				continue
+			}
+			key := blockedTableKey(bc)
+			if _, seen := refusals[key]; !seen {
+				tables = append(tables, key)
+			}
+			refusals[key] = append(refusals[key], bc)
+			refused[key] += bc.WithoutStatement
+		}
+		for _, key := range tables {
+			extra := refused[key] - counted[key]
+			if extra <= 0 {
+				continue
+			}
+			counted[key] = refused[key]
+			entries := refusals[key]
+			slices.SortStableFunc(entries, func(a, b BlockedChangeData) int {
+				return cmp.Compare(boolRank(named[reasonKey(a)]), boolRank(named[reasonKey(b)]))
+			})
+			for _, bc := range entries {
+				if extra == 0 {
+					break
+				}
+				bc.WithoutStatement = min(bc.WithoutStatement, extra)
+				extra -= bc.WithoutStatement
+				named[reasonKey(bc)] = true
+				out = append(out, bc)
+			}
+		}
+	}
+	return out
+}
+
+// blockedReasonKey is a refusal's table, keyed as blockedTableKey keys it,
+// and its reason.
+type blockedReasonKey struct {
+	table  [2]string
+	reason string
+}
+
+func reasonKey(bc BlockedChangeData) blockedReasonKey {
+	return blockedReasonKey{table: blockedTableKey(bc), reason: bc.Reason}
+}
+
+// boolRank orders false before true.
+func boolRank(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// blockedTableKey keys a refusal by its namespace and its table's own name,
+// without the namespace qualifier its target's list may have added, so one
+// table reads as one whichever target's list names it.
+func blockedTableKey(bc BlockedChangeData) [2]string {
+	if bc.Namespace == "" {
+		return [2]string{"", bc.Table}
+	}
+	return [2]string{bc.Namespace, strings.TrimPrefix(bc.Table, bc.Namespace+".")}
 }
 
 // plannedRolloutOperations counts the operations an apply of data's rollout
@@ -1793,10 +1885,10 @@ func shardTableCount(parser ddl.StatementParser, keyspace string, sh KeyspaceSha
 // planSummaryText renders what a plan would do as the plan summary counts it,
 // e.g. "**2** alters, **1** vschema update", from the plan's changes and its
 // counted statements.
-func planSummaryText(changes []KeyspaceChangeData, databaseType string, isMySQL bool, totalStatements int) string {
-	parts := ui.PlanSummaryParts(countStatementTypes(changes, databaseType), totalStatements, true)
-	vschemaUpdates, finalizes := countKeyspaceUpdates(changes)
-	if vschemaUpdates > 0 && !isMySQL {
+func planSummaryText(data PlanCommentData, totalStatements int) string {
+	parts := ui.PlanSummaryParts(planCounts(data), totalStatements, true)
+	vschemaUpdates, finalizes := countKeyspaceUpdates(data.Changes)
+	if vschemaUpdates > 0 && !data.IsMySQL {
 		parts = append(parts, fmt.Sprintf("**%d** vschema %s", vschemaUpdates, pluralize("update", vschemaUpdates)))
 	}
 	if finalizes > 0 {
@@ -2298,7 +2390,7 @@ func writeNoChangesDetected(sb *strings.Builder, data PlanCommentData) {
 // create/alter/drop and vschema counting is identical to the plan comment's
 // summary (countStatementTypes / countChanges) so the two always agree.
 func SummarizeChanges(data PlanCommentData) string {
-	counts := countStatementTypes(data.Changes, data.DatabaseType)
+	counts := planCounts(data)
 	totalStatements, keyspaceUpdates := countChanges(data.Changes)
 
 	parts := ui.AssemblePlanSummary(counts, totalStatements,
@@ -2349,6 +2441,18 @@ func createdTableWithRowSecurity(parser ddl.StatementParser, keyspace, stmt stri
 		return "", false
 	}
 	return table, ok
+}
+
+// planCounts is the plan summary's counts: the statements the comment
+// renders, as countStatementTypes counts them, and the refused changes that
+// carry no statement, such as a schema file the engine could not plan as
+// written, so the refused clause agrees with Cannot apply.
+func planCounts(data PlanCommentData) ui.PlanCounts {
+	counts := countStatementTypes(data.Changes, data.DatabaseType)
+	for _, c := range data.BlockedChanges {
+		counts.RefusedWithoutStatement += c.WithoutStatement
+	}
+	return counts
 }
 
 // countStatementTypes counts CREATE, ALTER, DROP, and other statements across all
@@ -2779,18 +2883,22 @@ func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema
 }
 
 // writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
-// each change's callouts (presentation.ChangeCallouts) as text beneath its
+// each change's callouts (presentation.SectionCallouts) as text beneath its
 // block. They stay outside the SQL, so the block holds only what the apply
 // runs (UX-10).
 func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables map[string]string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
 	changes := planChangeStatements(statements, tables, dialect)
-	callouts := make([]string, len(changes))
+	sectionSteps := make([][]presentation.ChangeStep, len(changes))
 	for i, change := range changes {
 		steps := make([]presentation.ChangeStep, len(change))
 		for j, stmt := range change {
 			steps[j] = presentation.ChangeStep{CatalogOnly: catalogOnly[stmt], Notes: notes[stmt]}
 		}
-		if lines := presentation.ChangeCallouts(steps); len(lines) > 0 {
+		sectionSteps[i] = steps
+	}
+	callouts := make([]string, len(changes))
+	for i, lines := range presentation.SectionCallouts(sectionSteps) {
+		if len(lines) > 0 {
 			callouts[i] = "\n" + strings.Join(lines, "\n") + "\n"
 		}
 	}
@@ -3833,6 +3941,8 @@ func BlockedChangesData(plan *apitypes.PlanResponse) []BlockedChangeData {
 			TotalShards: bc.TotalShards,
 			Statements:  bc.Statements,
 			Unrefused:   bc.Unrefused,
+
+			WithoutStatement: bc.WithoutStatement,
 		})
 	}
 	return out

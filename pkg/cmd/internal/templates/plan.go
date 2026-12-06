@@ -263,7 +263,7 @@ func colorizeDiffLine(line string) string {
 // table name on its own line with change symbol, DDL indented below. The
 // consecutive statements that change one table print under one name, in the
 // order the apply runs them, with the change's callouts once beneath them
-// (presentation.ChangeCallouts), as the PR comment shows them in one block.
+// (presentation.SectionCallouts), as the PR comment shows them in one block.
 //
 // The table name and the DDL come from the schema files, which are written by
 // whoever opened the PR rather than the operator reading the plan, so their
@@ -274,17 +274,25 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	if dialect == schema.DialectMySQL {
 		combined = combineAlterStatements(changes)
 	}
-	for _, change := range groupTableChanges(combined) {
+	grouped := groupTableChanges(combined)
+	sectionSteps := make([][]presentation.ChangeStep, len(grouped))
+	for i, change := range grouped {
+		steps := make([]presentation.ChangeStep, len(change))
+		for j, statement := range change {
+			steps[j] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
+		}
+		sectionSteps[i] = steps
+	}
+	callouts := presentation.SectionCallouts(sectionSteps)
+	for i, change := range grouped {
 		// Table name line: "     ~ tablename:"
 		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change[0].ChangeType), ui.TerminalSafeLine(change[0].TableName))
-		steps := make([]presentation.ChangeStep, len(change))
-		for i, statement := range change {
+		for _, statement := range change {
 			// DDL uses the target dialect; only MySQL statements are combined.
 			fmt.Print(formatProgressDDLForDialect(dialect, statement.DDL))
-			steps[i] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
 		}
 		// Callouts follow the statements as text, outside their SQL (UX-10).
-		for _, line := range presentation.ChangeCallouts(steps) {
+		for _, line := range callouts[i] {
 			fmt.Println(indentContent + calloutIndent(line) + line)
 		}
 		fmt.Println()
@@ -417,7 +425,15 @@ func extractAlterClause(ddl string) string {
 
 // WritePlanSummary writes the Terraform-style summary line.
 func WritePlanSummary(changes []DDLChange) {
-	parts := ddlSummaryParts(changes)
+	WritePlanSummaryRefusing(changes, 0)
+}
+
+// WritePlanSummaryRefusing writes the summary line of a plan that also
+// refuses withoutStatement changes carrying no statement, such as a schema
+// file the engine could not plan as written. The refused clause counts them
+// with the refused statements, so it agrees with Cannot apply.
+func WritePlanSummaryRefusing(changes []DDLChange, withoutStatement int) {
+	parts := ddlSummaryParts(changes, withoutStatement)
 	if len(parts) > 0 {
 		fmt.Printf("📋 Plan: %s\n", strings.Join(parts, ", "))
 	}
@@ -432,13 +448,15 @@ type VSchemaChange struct {
 
 // WritePlanSummaryWithVSchema writes a single plan summary line including VSchema changes.
 func WritePlanSummaryWithVSchema(ddlChanges []DDLChange, vschemaChanges []VSchemaChange) {
-	WritePlanSummaryWithKeyspaceUpdates(ddlChanges, vschemaChanges, 0)
+	WritePlanSummaryWithKeyspaceUpdates(ddlChanges, vschemaChanges, 0, 0)
 }
 
 // WritePlanSummaryWithKeyspaceUpdates writes a single plan summary line
 // including VSchema changes and the keyspaces whose only work is a finalize.
-func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes int) {
-	if parts := planSummaryParts(ddlChanges, vschemaChanges, finalizes); len(parts) > 0 {
+// withoutStatement counts refused changes that carry no statement, as
+// WritePlanSummaryRefusing does.
+func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes, withoutStatement int) {
+	if parts := planSummaryParts(ddlChanges, vschemaChanges, finalizes, withoutStatement); len(parts) > 0 {
 		fmt.Printf("📋 Plan: %s\n", strings.Join(parts, ", "))
 		fmt.Println()
 	}
@@ -447,8 +465,8 @@ func WritePlanSummaryWithKeyspaceUpdates(ddlChanges []DDLChange, vschemaChanges 
 // planSummaryParts builds the clauses of the plan summary: the table and
 // index clauses, then VSchema changes and keyspaces whose only work is a
 // finalize.
-func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes int) []string {
-	parts := ddlSummaryParts(ddlChanges)
+func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, finalizes, withoutStatement int) []string {
+	parts := ddlSummaryParts(ddlChanges, withoutStatement)
 	if len(vschemaChanges) > 0 {
 		word := "VSchema change"
 		if len(vschemaChanges) > 1 {
@@ -471,8 +489,10 @@ func planSummaryParts(ddlChanges []DDLChange, vschemaChanges []VSchemaChange, fi
 // Statements outside every bucket (types, extensions, comments) still run, so
 // a mixed plan names them alongside the counted clauses, and a plan made only
 // of them reports its raw statement total so it never reads as "no changes".
-func ddlSummaryParts(changes []DDLChange) []string {
-	var counts ui.PlanCounts
+// withoutStatement counts refused changes that carry no statement, which the
+// refused clause names with the refused statements.
+func ddlSummaryParts(changes []DDLChange, withoutStatement int) []string {
+	counts := ui.PlanCounts{RefusedWithoutStatement: withoutStatement}
 	for _, c := range changes {
 		if c.Refused {
 			counts.AddRefused()

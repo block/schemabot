@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -327,7 +328,9 @@ func TestBlockUnsafeApplyJSONNamesTheFreezes(t *testing.T) {
 	}
 
 	err := blockUnsafeApply(plan, "orders", "production", "schema", "", "", OutputFormatJSON)
-	require.Error(t, err)
+	blocked, ok := errors.AsType[*UnsafeChangesBlockedError](err)
+	require.True(t, ok, "the refusal carries the API's code for JSON output: %v", err)
+	assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, blocked.ErrorCode())
 	assert.Equal(t, "apply blocked: 1 unsafe change(s) detected (legacy: drops a table); to proceed with these destructive changes, re-run with: "+
 		cliname.Command("apply", "-s", "schema", "-e", "production", "--allow-unsafe", "--override", overrideReasonPlaceholder)+
 		"; production is frozen by freeze-abc (SEV-1234 payments latency), so replace the --override placeholder with why this change can't wait",

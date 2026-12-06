@@ -35,7 +35,7 @@ make lint                 # golangci-lint via Docker
 Four test layers, each with its own make target:
 
 - **Unit** (`make test-unit`, `./...` plus the Python tests under `scripts/`) — No containers, no network. Fast. Tests individual functions and packages with `-race`, and the shell scripts the test targets run.
-- **Consumer module** (`make test-consumer-module`, `e2e/consumermodule/`) — No containers, no network, no build tags. A nested Go module that embeds schemabot the way a host binary does, pinning newer dependency versions than this repo to prove the public startup surface tolerates version skew. Runs in the Unit Tests CI job. Module-boundary tests belong here.
+- **Consumer module** (`make test-consumer-module`, `e2e/consumermodule/`) — No containers, no network, no build tags. A nested Go module that embeds schemabot the way a host binary does, pinning its own OpenTelemetry SDK, whose semconv schema is newer than the one schemabot compiles against, to prove the public startup surface tolerates version skew. Runs in the Unit Tests CI job. Module-boundary tests belong here.
 - **Integration** (`make test-integration`, `-tags=integration ./...`) — A mix of Docker containers (MySQL via testcontainers) and in-process server/gRPC components. Tests cross-package interactions without requiring a full deployment. Lives in `pkg/` and `integration/`.
 - **E2E** (`make test-e2e`, `-tags=e2e ./e2e/...`) — Full docker-compose stack. All components (SchemaBot server, MySQL instances) are real containers — nothing is in-process or mocked. Tests the CLI against a running system. Lives in `e2e/local/` and `e2e/grpc/`.
 
@@ -141,6 +141,8 @@ The hook uses `--new-from-rev` to only flag issues introduced by the current bra
 ## Guidelines
 
 **Keep CLI GIFs in sync.** When changing CLI output, formatting, prompts, keybindings, defaults, or workflows shown in a CLI GIF, update the affected fixtures and regenerate the affected GIFs in the same PR. Use production command handlers and templates with fictional fixture data, keep the accompanying documentation consistent, and visually check SQL formatting, headers, controls, timing, clipping, and completion. Regenerate only the GIFs affected by the change.
+
+**Every CLI GIF draws the same terminal.** Render it through a page that loads `assets/src/terminal-theme.js`, the shared terminal colors, and style the page with that file's colors rather than hex values of its own, so a new GIF matches the rest. To change the look, change that file and render every CLI GIF again.
 
 **User-facing messages do the work so the reader doesn't have to.** Every PR comment, check summary, and CLI message should cost the reader as little thought as possible and end in something they can do now. When the next step depends on state SchemaBot can read (whether an apply is running, who holds a lock, whether the PR merged), look it up and render only the case that applies. Don't list every case and leave the reader to work out which is theirs, and don't send them to go find something SchemaBot already knows. Name the action directly: the command to run, the PR to look at, or what to wait for and what to do once it happens. If the lookup fails, log it and render wording that is still true and still actionable without it. Then use as few words as possible: one short sentence per fact, no hedging, nothing the heading already says.
 
