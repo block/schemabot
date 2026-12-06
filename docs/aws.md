@@ -1,12 +1,12 @@
 # Run SchemaBot on AWS
 
-`schemabot aws create` runs SchemaBot on your own AWS account, with a sample database named `shop` to try it on. You need the `schemabot` CLI, [Terraform](https://developer.hashicorp.com/terraform/install) 1.10 or newer, and AWS credentials. Nothing to clone.
+`schemabot aws create` runs SchemaBot on your own AWS account, with a sample database named `shop` to try it on. You need the `schemabot` CLI, [Terraform](https://developer.hashicorp.com/terraform/install) 1.10 or newer, and AWS credentials or the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) to sign in with. Nothing to clone.
 
 ```bash
 schemabot aws create
 ```
 
-It signs you in to AWS if you are not (with `aws sso login`, or `aws login` for a profile without SSO), asks which database to use, MySQL or PostgreSQL, and shows the account, the region and everything it is about to create with what it costs. Nothing happens until you say yes. It takes about fifteen minutes. Then it connects GitHub: your browser opens to create a GitHub App, and SchemaBot plans a demo pull request.
+With more than one AWS profile, it asks which one to use unless `--aws-profile` or `AWS_PROFILE` names one, and `status` and `destroy` use the same one later. It signs you in to AWS if you are not (with `aws sso login`, or `aws login` for a profile without SSO, which needs AWS CLI 2.32 or newer), asks which database to use, MySQL or PostgreSQL, and shows the account, the region and everything it is about to create with what it costs. Nothing happens until you say yes. It takes about fifteen minutes. Then it connects GitHub: your browser opens to create a GitHub App, and SchemaBot plans a demo pull request.
 
 ![The plan with its cost, the yes, then each step with its time until SchemaBot is running](../assets/aws-create-demo.gif)
 
