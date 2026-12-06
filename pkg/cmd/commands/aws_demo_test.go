@@ -40,7 +40,7 @@ func TestAWSCreateDemo(t *testing.T) {
 			RegionSource: "from AWS profile default",
 		}, nil
 	}
-	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, error) {
 		time.Sleep(600 * time.Millisecond)
 		return awsCreatePlan{
 			Identity: identity,
@@ -50,9 +50,9 @@ func TestAWSCreateDemo(t *testing.T) {
 			// A fresh run at a terminal connects a GitHub App, so the plan
 			// lists it.
 			ConnectsGitHub: true,
-		}, nil, nil
+		}, nil
 	}
-	if _, _, err := runAWSCreateWizard(ctx, awsWizardInput{whoAmI: whoAmI, prepare: prepare}); err != nil {
+	if _, err := runAWSCreateWizard(ctx, awsWizardInput{whoAmI: whoAmI, prepare: prepare}); err != nil {
 		t.Fatalf("run the wizard: %v", err)
 	}
 

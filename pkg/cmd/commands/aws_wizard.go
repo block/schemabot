@@ -31,7 +31,7 @@ type awsCreateWizard struct {
 	// whoAmI checks the AWS sign-in, and prepare works out the plan once the
 	// account and database are known. Both run off the screen's loop.
 	whoAmI  func() (awsIdentity, error)
-	prepare func(awsIdentity, string) (awsCreatePlan, *awsCheckout, error)
+	prepare func(awsIdentity, string) (awsCreatePlan, error)
 	// findSignIn finds the AWS CLI command that signs in again, and fails
 	// when the AWS CLI cannot; signInCommand is the one it found.
 	findSignIn    func() ([]string, error)
@@ -58,7 +58,6 @@ type awsCreateWizard struct {
 	identity awsIdentity
 	signIn   *awsSignInNeeded
 	plan     awsCreatePlan
-	checkout *awsCheckout
 
 	outcome awsWizardOutcome
 	err     error
@@ -104,9 +103,8 @@ type (
 		err      error
 	}
 	awsWizardPreparedMsg struct {
-		plan     awsCreatePlan
-		checkout *awsCheckout
-		err      error
+		plan awsCreatePlan
+		err  error
 	}
 )
 
@@ -254,8 +252,8 @@ func (m *awsCreateWizard) preparePlan() tea.Cmd {
 	m.stage = awsWizardPreparing
 	identity, engine := m.identity, m.engine
 	return func() tea.Msg {
-		plan, checkout, err := m.prepare(identity, engine)
-		return awsWizardPreparedMsg{plan: plan, checkout: checkout, err: err}
+		plan, err := m.prepare(identity, engine)
+		return awsWizardPreparedMsg{plan: plan, err: err}
 	}
 }
 
@@ -282,7 +280,7 @@ func (m *awsCreateWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.end(awsWizardFailed, msg.err)
 		}
-		m.plan, m.checkout = msg.plan, msg.checkout
+		m.plan = msg.plan
 		m.stage = awsWizardConfirming
 		return m, nil
 	case tea.KeyPressMsg:
@@ -626,7 +624,7 @@ func (m *awsCreateWizard) running(label string) string {
 // awsWizardInput is what the wizard needs from create.
 type awsWizardInput struct {
 	whoAmI       func() (awsIdentity, error)
-	prepare      func(awsIdentity, string) (awsCreatePlan, *awsCheckout, error)
+	prepare      func(awsIdentity, string) (awsCreatePlan, error)
 	engine       string
 	engineSource string
 	// chooseProfile says to find the AWS profiles and ask which one to use;
@@ -638,7 +636,7 @@ type awsWizardInput struct {
 // plan. It offers to sign in to AWS when the credentials need it, runs the
 // AWS CLI's sign-in on the terminal, and opens the wizard again with the
 // profile already chosen.
-func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePlan, *awsCheckout, error) {
+func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePlan, error) {
 	for {
 		model := &awsCreateWizard{
 			styles:       termui.ForOutput(os.Stdout),
@@ -656,21 +654,21 @@ func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePla
 		}
 		program := tea.NewProgram(model, tea.WithContext(ctx), tea.WithInput(os.Stdin), tea.WithOutput(os.Stdout), tea.WithColorProfile(model.styles.Profile))
 		if _, err := program.Run(); err != nil {
-			return awsCreatePlan{}, nil, fmt.Errorf("draw the create wizard: %w", err)
+			return awsCreatePlan{}, fmt.Errorf("draw the create wizard: %w", err)
 		}
 		switch model.outcome {
 		case awsWizardConfirmed:
-			return model.plan, model.checkout, nil
+			return model.plan, nil
 		case awsWizardFailed:
-			return awsCreatePlan{}, nil, model.err
+			return awsCreatePlan{}, model.err
 		case awsWizardSignIn:
 			if err := runAWSSignIn(ctx, model.signInCommand); err != nil {
-				return awsCreatePlan{}, nil, err
+				return awsCreatePlan{}, err
 			}
 			// The profile chosen before the sign-in is in AWS_PROFILE now.
 			input.chooseProfile = false
 		default:
-			return awsCreatePlan{}, nil, errAWSCreateCancelled
+			return awsCreatePlan{}, errAWSCreateCancelled
 		}
 	}
 }

@@ -82,12 +82,9 @@ type awsCreatePlan struct {
 	// what is there instead of creating it.
 	Updating bool
 	// Image says where the server's image comes from, for a person.
-	Image string
-	// BuildRepository is the ECR repository a build from this checkout is
-	// pushed to, when create builds one.
-	BuildRepository string
-	ConnectsGitHub  bool
-	Undo            string
+	Image          string
+	ConnectsGitHub bool
+	Undo           string
 }
 
 // awsPlanWidth is the plan box's width inside its border, which fits an
@@ -142,9 +139,6 @@ func renderAWSPlanBox(s awsStyles, p awsCreatePlan) string {
 		{sign, engineTitle(p.Setup.Engine) + " database", "RDS db.t4g.micro, 20 GB", monthly(cost["database"])},
 		{sign, "Secrets, IAM roles", "config, database password, API token", monthly(cost["secrets"])},
 		{sign, "Logs and state", "CloudWatch logs, an S3 state bucket", monthly(cost["logs and state"])},
-	}
-	if p.BuildRepository != "" {
-		rows = append(rows, row{s.green.Render("+"), "Image repository", "ECR " + p.BuildRepository + ", kept on destroy", "<$1"})
 	}
 	if p.ConnectsGitHub {
 		rows = append(rows, row{s.blue.Render("→"), "GitHub App", "you create it in your browser next", "free"})

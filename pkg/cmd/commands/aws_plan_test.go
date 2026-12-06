@@ -32,7 +32,6 @@ func testAWSPlan() awsCreatePlan {
 func TestRenderAWSPlan_ShowsTheAccountEveryResourceAndTheCost(t *testing.T) {
 	plan := testAWSPlan()
 	plan.ConnectsGitHub = true
-	plan.BuildRepository = "schemabot-dev"
 	text := renderAWSPlan(newAWSStyles(&bytes.Buffer{}), plan)
 
 	for _, want := range []string{
@@ -44,7 +43,6 @@ func TestRenderAWSPlan_ShowsTheAccountEveryResourceAndTheCost(t *testing.T) {
 		"+ SchemaBot server     ECS Express, 0.25 vCPU, 512 MiB",
 		"+ Load balancer        the server's public HTTPS URL",
 		"+ PostgreSQL database  RDS db.t4g.micro, 20 GB",
-		"+ Image repository     ECR schemabot-dev, kept on destroy",
 		"→ GitHub App           you create it in your browser next",
 		"$7/mo", "$14/mo", "free",
 		"Cost    ≈ $0.07 an hour · ≈ $50 a month",
@@ -63,9 +61,9 @@ func TestRenderAWSPlan_DrawsAStraightBox(t *testing.T) {
 		"create": testAWSPlan(),
 		"update with everything": func() awsCreatePlan {
 			p := testAWSPlan()
-			p.Updating, p.ConnectsGitHub, p.BuildRepository = true, true, "schemabot-dev"
+			p.Updating, p.ConnectsGitHub = true, true
 			p.Setup.Engine = "mysql"
-			p.Image = "built from this checkout at 0fc3593fd"
+			p.Image = "ghcr.io/block/schemabot:latest (newest build of main)"
 			return p
 		}(),
 	} {
@@ -112,8 +110,6 @@ func TestAWSIdentityFormatting(t *testing.T) {
 	assert.Equal(t, "not-an-arn", shortARN("not-an-arn"))
 	assert.Equal(t, "$7/mo", monthly(7.2))
 	assert.Equal(t, "<$1", monthly(0.5))
-	assert.Equal(t, "0fc3593fd-dirty-1733300000", imageTag("123456789012.dkr.ecr.us-west-2.amazonaws.com/schemabot-dev:0fc3593fd-dirty-1733300000"))
-	assert.Equal(t, "localhost:5000/schemabot", imageTag("localhost:5000/schemabot"))
 }
 
 // The region line says where the region came from, in the order the AWS

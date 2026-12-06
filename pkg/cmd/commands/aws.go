@@ -162,20 +162,19 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		}
 	}
 	previous := liveAWSSetup(recorded)
-	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+	prepare := func(identity awsIdentity, engine string) (awsCreatePlan, error) {
 		if previous != nil {
 			if err := previous.refuseMove(identity.Account, identity.Config.Region); err != nil {
-				return awsCreatePlan{}, nil, err
+				return awsCreatePlan{}, err
 			}
 		}
 		if _, err := findTerraform(); err != nil {
-			return awsCreatePlan{}, nil, err
+			return awsCreatePlan{}, err
 		}
 		return cmd.plan(ctx, g, dir, previous, identity, engine)
 	}
 
 	var plan awsCreatePlan
-	var checkout *awsCheckout
 	asks := awsCanAsk(os.Stdin, out) && !cmd.Yes
 	var recordedProfile string
 	if recorded != nil {
@@ -190,7 +189,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return err
 		}
-		plan, checkout, err = runAWSCreateWizard(ctx, awsWizardInput{
+		plan, err = runAWSCreateWizard(ctx, awsWizardInput{
 			whoAmI:        func() (awsIdentity, error) { return awsWhoAmI(ctx, cmd.Region) },
 			prepare:       prepare,
 			engine:        engine,
@@ -213,7 +212,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return err
 		}
-		plan, checkout, err = prepare(identity, engine)
+		plan, err = prepare(identity, engine)
 		if err != nil {
 			return err
 		}
@@ -247,21 +246,6 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	var outputs awsdeploy.Outputs
 	var madeDefault bool
 	var steps []awsStep
-	if checkout != nil {
-		steps = append(steps, awsStep{
-			Title: "Build SchemaBot from this checkout",
-			Hint:  "the first build takes a few minutes",
-			Run: func(ctx context.Context, r awsStepReport) error {
-				image, err := checkout.buildImage(ctx, setup.Region, logFile)
-				if err != nil {
-					return err
-				}
-				setup.Image = image
-				r.Note(imageTag(image))
-				return nil
-			},
-		})
-	}
 	applyTitle := "Create SchemaBot and its database"
 	if previous != nil {
 		applyTitle = "Update SchemaBot and its database"
@@ -347,6 +331,11 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	)
 	_, _ = fmt.Fprintln(out)
 	if err := runAWSSteps(ctx, out, logPath, steps); err != nil {
+		if errors.Is(err, errAWSStepsStopped) {
+			slog.Info("aws create stopped with ctrl+c", "name", setup.Name, "region", setup.Region, "account", plan.Identity.Account, "error", err)
+			printAWSStopped(out, style, cmd.rerunCommand(), plan.Undo, logPath)
+			return nil
+		}
 		_, _ = fmt.Fprintf(out, "\n  %s %s\n", style.faint.Render("The full log is in"), logPath)
 		return err
 	}
@@ -406,77 +395,64 @@ func printAWSRunning(out io.Writer, style awsStyles, url, profile string, madeDe
 	_, _ = fmt.Fprintf(out, "    %s\n\n  Try it\n    %s\n", style.faint.Render(profileNote+"."), style.pink.Render(cliname.Name()+" databases"+profileFlag))
 }
 
-// sources picks the module and image the setup runs. A release uses its own
-// tag for both. Any other build run inside a SchemaBot checkout builds the
-// server from that checkout and uses the module beside it, so trying a
-// change is one command; outside a checkout it uses the newest build of
-// main. --module-source and --image each replace their own default and
-// leave the other as it is. It returns the checkout to build the image
-// from, if any, and the image as the plan describes it.
-func (cmd *AWSCreateCmd) sources(ctx context.Context, version, dir string, setup *awsSetup) (*awsCheckout, string, error) {
+// printAWSStopped tells the operator who stopped create with ctrl+c what
+// is left and the two ways on: run create again to finish, or destroy to
+// remove what it made.
+func printAWSStopped(out io.Writer, style awsStyles, rerun, undo, logPath string) {
+	_, _ = fmt.Fprintf(out, "\n  %s %s\n", style.strong(style.amber).Render("Stopped."), "Anything create made so far stays in your AWS account.")
+	_, _ = fmt.Fprintf(out, "  %s %s %s %s\n", style.faint.Render("Run"), style.pink.Render(rerun), style.faint.Render("again to finish, or"), style.pink.Render(undo)+style.faint.Render(" to remove it."))
+	_, _ = fmt.Fprintf(out, "  %s %s\n", style.faint.Render("The full log is in"), logPath)
+}
+
+// sources picks the module and image the setup runs, and never builds
+// either. A release uses its own tag for both, and any other build runs the
+// newest image of main. Run inside a SchemaBot checkout, a build that is not
+// a release uses the module beside it, which Terraform reads from disk, so
+// trying a change to the module is one command. --module-source and --image
+// each replace their own default. It returns the image as the plan
+// describes it.
+func (cmd *AWSCreateCmd) sources(ctx context.Context, version, dir string, setup *awsSetup) (string, error) {
 	var release bool
 	setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(version)
 	var checkout *awsCheckout
-	if !release && (cmd.Image == "" || cmd.ModuleSource == "") {
+	if !release && cmd.ModuleSource == "" {
 		found, err := findSchemaBotCheckout(ctx)
 		if err != nil {
-			return nil, "", err
+			return "", err
 		}
 		checkout = found
 	}
-	build, imageNote, err := cmd.pickSources(setup, release, checkout, dir)
-	if err != nil {
-		return nil, "", err
-	}
-	if build != nil {
-		if err := checkBuildTools(exec.LookPath); err != nil {
-			return nil, "", err
-		}
-	}
-	return build, imageNote, nil
+	return cmd.pickSources(setup, release, checkout, dir)
 }
 
 // pickSources settles the module and the image from the release defaults
-// already in setup, the checkout create runs in, if any, and the flags. The
-// checkout supplies whichever of the two no flag names. It returns the
-// checkout when the image is built from it.
-func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *awsCheckout, dir string) (*awsCheckout, string, error) {
-	imageNote := setup.Image
-	if !release {
-		imageNote = setup.Image + " (newest build of main)"
-	}
+// already in setup, the checkout create runs in, if any, and the flags. It
+// returns the image as the plan describes it.
+func (cmd *AWSCreateCmd) pickSources(setup *awsSetup, release bool, checkout *awsCheckout, dir string) (string, error) {
 	switch {
 	case cmd.ModuleSource != "":
 		setup.ModuleSource = cmd.ModuleSource
 	case checkout != nil:
 		moduleSource, err := checkout.moduleSource(dir)
 		if err != nil {
-			return nil, "", err
+			return "", err
 		}
 		setup.ModuleSource = moduleSource
 	}
 	switch {
 	case cmd.Image != "":
 		setup.Image = cmd.Image
-		return nil, cmd.Image, nil
-	case checkout != nil:
-		return checkout, "built from this checkout at " + checkout.Commit, nil
+		return cmd.Image, nil
+	case release:
+		return setup.Image, nil
 	}
-	return nil, imageNote, nil
-}
-
-// imageTag is the tag of an image reference.
-func imageTag(image string) string {
-	if i := strings.LastIndex(image, ":"); i >= 0 && !strings.Contains(image[i:], "/") {
-		return image[i+1:]
-	}
-	return image
+	return setup.Image + " (newest build of main)", nil
 }
 
 // plan works out what create will do in the account it signed in to, with
 // the database chosen: the setup's settings, where the server's image comes
 // from, and what the plan box shows.
-func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, *awsCheckout, error) {
+func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, error) {
 	cfg := identity.Config
 	setup := awsSetup{Settings: awsdeploy.Settings{
 		Name: cmd.Name, Region: cfg.Region, Engine: engine,
@@ -490,12 +466,12 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 	if setup.Profile == "" {
 		setup.Profile = awsProfileName
 	}
-	checkout, imageNote, err := cmd.sources(ctx, g.Version, dir, &setup)
+	imageNote, err := cmd.sources(ctx, g.Version, dir, &setup)
 	if err != nil {
-		return awsCreatePlan{}, nil, err
+		return awsCreatePlan{}, err
 	}
 	if err := setup.Validate(); err != nil {
-		return awsCreatePlan{}, nil, err
+		return awsCreatePlan{}, err
 	}
 	plan := awsCreatePlan{
 		Identity:       identity,
@@ -505,10 +481,7 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir string, previ
 		ConnectsGitHub: cmd.connectsGitHub(setup),
 		Undo:           awsUndoCommand(cmd.awsSetupFlags),
 	}
-	if checkout != nil {
-		plan.BuildRepository = awsDevRepository()
-	}
-	return plan, checkout, nil
+	return plan, nil
 }
 
 // settleProfile picks the AWS profile create signs in with when nobody
