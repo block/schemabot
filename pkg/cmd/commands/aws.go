@@ -143,7 +143,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	previous := liveAWSSetup(recorded)
 	if previous != nil {
-		if err := previous.refuseMove(account, cfg.Region); err != nil {
+		if err := previous.refuseMove(identity.Account, cfg.Region); err != nil {
 			return err
 		}
 	}
