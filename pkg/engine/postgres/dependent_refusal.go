@@ -561,8 +561,8 @@ func recreatableDependentsCause(d planner.Decision, policies *declaredPolicies) 
 	reads, them, noun, where := plural(n, "reads", "read"), plural(n, "it", "them"), recreatableDependentsNoun(d), recreatableDependentsWhere(d, policies)
 	switch d.DependentFix {
 	case planner.DependentFixRewriteDependents:
-		if leftOut := policies.in(d.DependentPolicies, policyLeftOut); len(leftOut) > 0 {
-			return leftOutPolicyDropCause(d, policies, leftOut), nil
+		if leftOut, dropped := policies.in(d.DependentPolicies, policyLeftOut), policies.in(d.DependentPolicies, policyTableDropped); len(leftOut) > 0 || len(dropped) > 0 {
+			return plannedPolicyDropCause(d, policies, leftOut, dropped), nil
 		}
 		return refusalCause{blocks: fmt.Sprintf("it drops a column that %s %s; first change %s so %s no longer %s the column",
 			named, reads, where, plural(n, "it", "they"), reads)}, nil
@@ -584,29 +584,60 @@ func recreatableDependentsCause(d planner.Decision, policies *declaredPolicies) 
 	return refusalCause{}, &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: string(d.DependentFix)}
 }
 
-// leftOutPolicyDropCause gives the path past a dropped column that a policy
-// reads when the policy's table's row security file already leaves the
-// policy out. The same plan drops that policy, so changing the file again
-// cannot clear the refusal: the policy's drop lands first, in a pull request
-// of its own that keeps the column, and the column's drop follows. Any other
-// dependent is changed where it is declared, as for any dropped column.
-func leftOutPolicyDropCause(d planner.Decision, policies *declaredPolicies, leftOut []string) refusalCause {
+// plannedPolicyDropCause gives the path past a dropped column that a policy
+// reads when the files already drop that policy: its table's row security
+// file leaves it out, or no schema file declares its table, so the plan drops
+// the table and the policy with it. Changing a file again cannot clear the
+// refusal, since PostgreSQL refuses the column's drop while the policy
+// stands: the policy's drop lands first, in a pull request of its own that
+// keeps the column, and the column's drop follows. Any other dependent is
+// changed where it is declared, as for any dropped column.
+func plannedPolicyDropCause(d planner.Decision, policies *declaredPolicies, leftOut, dropped []string) refusalCause {
 	named, n := recreatableDependents(d)
 	rest := d
 	rest.DependentPolicies = slices.DeleteFunc(slices.Clone(d.DependentPolicies), func(policy string) bool {
-		return policies.place(policy) == policyLeftOut
+		place := policies.place(policy)
+		return place == policyLeftOut || place == policyTableDropped
 	})
 	_, k := recreatableDependents(rest)
-	policy := plural(len(leftOut), "the policy", "the policies")
-	if k > 0 {
-		policy = plural(len(leftOut), "the policy ", "the policies ") + listing(leftOut)
+	// A policy is named whenever another dependent is in the way too, so the
+	// operator can tell which drop clears which policy.
+	both := len(leftOut) > 0 && len(dropped) > 0
+	noun := func(names []string) string {
+		if k > 0 || both {
+			return plural(len(names), "the policy ", "the policies ") + listing(names)
+		}
+		return plural(len(names), "the policy", "the policies")
 	}
-	// The wording follows the file rather than the plan: when the policy's
-	// own file is refused, the plan does not carry the drop, but the file
-	// still asks for it.
-	drop := fmt.Sprintf("%s also %s %s by leaving %s out, so move that drop to a pull request of its own that keeps the column and apply it first",
-		plural(len(leftOut), "its table's schema file", "their tables' schema files"),
-		plural(len(leftOut), "asks to drop", "ask to drop"), policy, plural(len(leftOut), "it", "them"))
+	var drops []string
+	if len(leftOut) > 0 {
+		// The wording follows the file rather than the plan: when the
+		// policy's own file is refused, the plan does not carry the drop,
+		// but the file still asks for it.
+		// Beside other dependents, the file is named by its table, since
+		// "its table" could read as the table being changed.
+		files := plural(len(leftOut), "its table's schema file", "their tables' schema files")
+		if k > 0 || both {
+			tables := tablesOf(leftOut)
+			files = plural(len(tables), "the schema file for ", "the schema files for ") + listing(tables)
+		}
+		drops = append(drops, fmt.Sprintf("%s also %s %s by leaving %s out",
+			files, plural(len(tablesOf(leftOut)), "asks to drop", "ask to drop"), noun(leftOut), plural(len(leftOut), "it", "them")))
+	}
+	if len(dropped) > 0 {
+		tables := tablesOf(dropped)
+		drops = append(drops, fmt.Sprintf("no schema file declares %s, which %s %s, so this change drops %s too",
+			listing(tables), plural(len(tables), "holds", "hold"), noun(dropped), plural(len(tables), "it", "them")))
+	}
+	var drop string
+	switch {
+	case both:
+		drop = drops[0] + ", and " + drops[1] + "; move both drops to a pull request of its own that keeps the column and apply it first"
+	case len(leftOut) > 0:
+		drop = drops[0] + ", so move that drop to a pull request of its own that keeps the column and apply it first"
+	default:
+		drop = drops[0] + "; move that drop to a pull request of its own that keeps the column and apply it first"
+	}
 	blocks := fmt.Sprintf("it drops a column that %s %s; ", named, plural(n, "reads", "read"))
 	if k > 0 {
 		blocks += fmt.Sprintf("first change %s so %s no longer %s the column; ",
