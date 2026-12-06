@@ -11,7 +11,7 @@ writing them. SchemaBot adds the workflow around them: the plan, your policies, 
 a terminal or a pull request, across every database. It is the same shape as OkHttp and Retrofit:
 each works on its own, and they work better together.
 
-![SchemaBot runs on two engines that each work on their own: Spirit for MySQL and pg-sprite for PostgreSQL. Vitess changes run through PlanetScale deploy requests. The same shape as Retrofit on OkHttp on Okio.](../assets/building-blocks.svg)
+![SchemaBot runs on two engines that each work on their own: Spirit for MySQL and pg-sprite for PostgreSQL. Vitess changes run through PlanetScale deploy requests, using planetscale-go. The same shape as Retrofit on OkHttp on Okio.](../assets/building-blocks.svg)
 
 ## Spirit for MySQL
 
