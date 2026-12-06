@@ -1211,8 +1211,6 @@ ALTER TABLE `orders`
 - `users`: dropping primary key is not supported
 - `orders`: adding foreign key constraints is not supported
 
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
-
 📋 **Plan**: **1** table to alter, **2** changes refused
 
 
@@ -1246,14 +1244,12 @@ ALTER TABLE orders
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `users`: the statement is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
+- `users`: changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
   1. Drop the view.
   2. Change the column.
   3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
   4. Commit, then plan again.
   - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 📋 **Plan**: **1** table to alter, **1** change refused
 
@@ -1291,8 +1287,6 @@ CREATE INDEX CONCURRENTLY posts_title_trgm
 - `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
   - The other 2 statements on `posts` are not refused.
 
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
-
 📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused
 
 
@@ -1324,8 +1318,6 @@ ALTER TABLE public.posts
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
 - `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target, then plan again.
 - `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target, then plan again.
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 📋 **Plan**: **1** table to alter, **2** changes refused
 
@@ -1781,8 +1773,6 @@ ALTER TABLE orders
 **⛔ Apply rejected**: 1 planned change the engine refuses to execute
 - `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
   - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
-
-Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 </details>
 
@@ -4703,7 +4693,6 @@ Options: ⏸️ Defer Cutover
 │                                             │
 │  Database: testapp                          │
 │  Environment: staging                       │
-│  Schema name: testapp                       │
 ╰─────────────────────────────────────────────╯
 
      + sessions
@@ -4756,8 +4745,6 @@ Options: ⏸️ Defer Cutover
 ⛔ Cannot apply: 4 changes the engine refuses to execute
   - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
-
 
 ```
 </details>
@@ -4781,13 +4768,11 @@ An apply will fail on these statements. Each reason names its fix: make it and p
 📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
-  - orders: the statement is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
+  - orders: changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
       1. Drop the view.
       2. Change the column.
       3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
       4. Commit, then plan again. The table's reads and writes wait until the commit, through the table's rewrite.
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 
 ```

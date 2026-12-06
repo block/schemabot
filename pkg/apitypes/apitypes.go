@@ -1882,10 +1882,13 @@ func (g *blockedChangeGroups) carriedByShards(namespace string, t *TableChangeRe
 // withoutTableSubject drops the engine's "statement for table "t"" lead-in
 // from each cause of a blocked reason. Every surface that lists blocked
 // changes names the table beside its reason, so the lead-in would say it
-// twice. A cause whose sentence continues from the lead-in, rather than after
-// a colon, keeps "the statement" as its subject.
+// twice, and the list's heading already says the changes are refused, so a
+// refusal reads from its verb: "adds NOT NULL column ...". A cause whose
+// sentence continues from the lead-in, rather than after a colon, keeps "the
+// statement" as its subject.
 func withoutTableSubject(table, reason string) string {
 	subject := fmt.Sprintf("statement for table %q", table)
+	reason = strings.ReplaceAll(reason, subject+" is refused: it ", "")
 	reason = strings.ReplaceAll(reason, subject+": ", "")
 	return strings.ReplaceAll(reason, subject+" ", "the statement ")
 }

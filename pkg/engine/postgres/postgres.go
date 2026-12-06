@@ -2185,7 +2185,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			refusal.encoded = true
 			return refusal
 		}
-		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written", quoteName(table)))
+		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why", quoteName(table)))
 		// An absent cause is a refusal from outside the create path and an
 		// absent refused decision leaves nothing to name, so the generic
 		// sentence is the right one; only a cause, a refusal reason, or a

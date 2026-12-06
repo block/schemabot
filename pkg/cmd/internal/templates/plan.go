@@ -52,7 +52,8 @@ func WritePlanHeader(data PlanHeaderData) {
 		dbType = data.EngineLabel
 	}
 
-	if strings.EqualFold(data.Engine, "postgres") || strings.EqualFold(data.Engine, "PostgreSQL") {
+	postgres := strings.EqualFold(data.Engine, "postgres") || strings.EqualFold(data.Engine, "PostgreSQL")
+	if postgres {
 		dbType = "PostgreSQL"
 	}
 
@@ -70,8 +71,11 @@ func WritePlanHeader(data PlanHeaderData) {
 	if data.Environment != "" {
 		lines = append(lines, fmt.Sprintf("Environment: %s", data.Environment))
 	}
-	// Show schema name (directory) for MySQL. Vitess uses keyspace headers instead.
-	showSchemaName := data.SchemaName != "" && (data.IsMySQL || data.EngineLabel != "")
+	// Show schema name (directory) for MySQL, where it names the database the
+	// files describe. Vitess uses keyspace headers instead. PostgreSQL leaves
+	// it out: there "schema" means a namespace, which the plan's namespace
+	// headers already name, so a row naming the directory would read as one.
+	showSchemaName := data.SchemaName != "" && (data.EngineLabel != "" || (data.IsMySQL && !postgres))
 	schemaLabel := "Schema name"
 	if data.SchemaLabel != "" {
 		schemaLabel = data.SchemaLabel
@@ -861,8 +865,9 @@ func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 // heading the PR comment uses. Each cause after a change's first is its own
 // line, since each needs its own fix. An apply refuses these whatever its
 // flags, so the section names the refusal rather than asking for consent.
-// heading names what the refused command cannot do, and remedy closes the
-// list with that command's next step.
+// heading names what the refused command cannot do. remedy, when set, closes
+// the list with a next step the reasons do not already give; a plan's reasons
+// each end in their fix, so a plan passes none.
 func WriteBlockedChanges(changes []BlockedChange, heading, remedy string) {
 	if len(changes) == 0 {
 		return
@@ -872,8 +877,10 @@ func WriteBlockedChanges(changes []BlockedChange, heading, remedy string) {
 		fmt.Printf("  %s\n", line)
 	}
 	fmt.Println()
-	fmt.Println(remedy)
-	fmt.Println()
+	if remedy != "" {
+		fmt.Println(remedy)
+		fmt.Println()
+	}
 }
 
 // BlockedChangeCount counts the statements changes refuse, as "1 change" or

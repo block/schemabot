@@ -10,7 +10,6 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/engine"
-	"github.com/block/schemabot/pkg/presentation"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -38,9 +37,9 @@ func eventsNotNullPlan() *apitypes.PlanResponse {
 
 // A plan the engine refuses reads the same on both surfaces: the CLI plan and
 // the PR plan comment name the same table, the same count of refused
-// statements, the same reason, and the same next step. The CLI plan closes on
-// that verdict, after its summary line, so a refused plan never ends reading
-// as one that applies.
+// statements, and the same reason, which ends in its fix. The CLI plan closes
+// on that verdict, after its summary line, so a refused plan never ends
+// reading as one that applies.
 func TestBlockedPlanReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 	plan := eventsNotNullPlan()
 
@@ -56,15 +55,13 @@ func TestBlockedPlanReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 	assert.Contains(t, strings.ReplaceAll(comment, "**", ""), "⛔ "+heading+"\n", comment)
 	assert.Contains(t, comment, "`events` (4 steps)", comment)
 	assert.Contains(t, comment, "raise postgres.native_safe_table_size_limit_bytes", comment)
-	assert.Contains(t, cli, presentation.BlockedChangesRemedy, cli)
-	assert.Contains(t, comment, presentation.BlockedChangesRemedy, comment)
 
 	assert.Contains(t, comment, "📋 **Plan**: **4** changes refused\n", "a refused statement is never counted as a table to alter:\n%s", comment)
 	summaryAt := strings.Index(cli, "📋 Plan: 4 changes refused\n")
 	verdictAt := strings.Index(cli, "⛔ "+heading)
 	require.NotEqual(t, -1, summaryAt, cli)
 	assert.Greater(t, verdictAt, summaryAt, "the verdict follows the summary:\n%s", cli)
-	assert.Equal(t, presentation.BlockedChangesRemedy, lastLine(cli), "the plan ends on what to do next:\n%s", cli)
+	assert.Equal(t, `    - ALTER TABLE "public"."events" DROP CONSTRAINT "events_kind_not_null_check";`, lastLine(cli), "the plan ends on the refused statements:\n%s", cli)
 }
 
 // apply's preview of a refused plan ends on the same verdict, so the refusal
@@ -72,7 +69,7 @@ func TestBlockedPlanReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 func TestApplyPreviewOfABlockedPlanEndsOnTheVerdict(t *testing.T) {
 	cli := stripAnsi(captureStdout(func() { writePlanBody(eventsNotNullPlan(), "", true) }))
 	assert.Contains(t, cli, "⛔ Cannot apply: 4 changes the engine refuses to execute\n  - events (4 steps): ", cli)
-	assert.Equal(t, presentation.BlockedChangesRemedy, lastLine(cli), cli)
+	assert.Equal(t, `    - ALTER TABLE "public"."events" DROP CONSTRAINT "events_kind_not_null_check";`, lastLine(cli), cli)
 }
 
 // A change refused on one shard of a sharded plan names that shard on both

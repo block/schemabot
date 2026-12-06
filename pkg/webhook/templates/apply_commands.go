@@ -8,7 +8,6 @@ import (
 
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/glyph"
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -314,7 +313,9 @@ func RenderBlockedChangesRollbackRejected(data PlanCommentData) string {
 type blockedRejection struct {
 	title   string
 	heading string
-	fix     string
+	// fix closes the list when the reasons' own fixes do not cover the next
+	// step. An apply's reasons each end in theirs, so it has none.
+	fix string
 	// rollback marks a rejected rollback. Its fix is a PR that undoes the
 	// apply, so it names the enum labels the apply added, which no PR can
 	// remove.
@@ -325,7 +326,6 @@ var (
 	blockedApplyRejection = blockedRejection{
 		title:   "Schema Change Plan",
 		heading: "Apply rejected",
-		fix:     presentation.BlockedChangesFix,
 	}
 	blockedRollbackRejection = blockedRejection{
 		title:    "Schema Rollback Plan",
@@ -367,7 +367,9 @@ func renderBlockedChangesRejectedBody(data PlanCommentData, words blockedRejecti
 	for _, c := range data.BlockedChanges {
 		writeBlockedChangeItem(&sb, c, blockedChangeLabel(c))
 	}
-	sb.WriteString("\n" + words.fix + "\n")
+	if words.fix != "" {
+		sb.WriteString("\n" + words.fix + "\n")
+	}
 	if words.rollback {
 		writeRejectedRollbackLabels(&sb, data.RollbackKeeps.Changes)
 	}

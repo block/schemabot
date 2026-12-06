@@ -374,7 +374,7 @@ func TestEngine_Plan_ExecutionVerdictBlocked(t *testing.T) {
 	require.True(t, ok, "plan carries the accounts change")
 	assert.Contains(t, accounts.DDL, "DROP PRIMARY KEY")
 	assert.Equal(t, "blocked", accounts.ExecutionMode, "the refused statement carries the blocked verdict")
-	assert.Equal(t, "dropping primary key is not supported", accounts.ModeReason)
+	assert.Equal(t, "dropping primary key is not supported"+blockedPolicyDisabledReason, accounts.ModeReason)
 
 	notes, ok := verdicts["notes"]
 	require.True(t, ok, "plan carries the notes change")
@@ -386,7 +386,7 @@ func TestEngine_Plan_ExecutionVerdictBlocked(t *testing.T) {
 	assert.Contains(t, orders.DDL, "FOREIGN KEY")
 	assert.Contains(t, orders.DDL, "fk_orders_note")
 	assert.Equal(t, "blocked", orders.ExecutionMode, "adding a foreign key carries the blocked verdict")
-	assert.Equal(t, "adding foreign key constraints is not supported", orders.ModeReason)
+	assert.Equal(t, "adding foreign key constraints is not supported"+blockedPolicyDisabledReason, orders.ModeReason)
 
 	shipments, ok := verdicts["shipments"]
 	require.True(t, ok, "plan carries the shipments change")
