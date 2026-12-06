@@ -381,13 +381,21 @@ func confirmAction(prompt, cancelMsg string) (bool, error) {
 // response to the other. The renderers print through fmt.Print, which resolves
 // os.Stdout per call, so pointing it at stderr for the duration is what moves
 // them; nothing writes the response until after it is restored.
+//
+// Whether the renderers color is a fact about the stream they write to, so
+// while stderr stands in for stdout the color decision is stderr's, and both
+// are restored together.
 func writeToTerminal(divert bool, fn func() error) error {
 	if !divert {
 		return fn()
 	}
-	restore := os.Stdout
+	restoreStdout, restoreColors := os.Stdout, ui.Colors
 	os.Stdout = os.Stderr
-	defer func() { os.Stdout = restore }()
+	ui.Colors = ui.SupportsColors(os.Stderr)
+	defer func() {
+		os.Stdout = restoreStdout
+		ui.Colors = restoreColors
+	}()
 	return fn()
 }
 
@@ -457,6 +465,15 @@ var (
 	loadingSpinnerTerminal           = func() bool { return ui.IsTerminal(os.Stderr) }
 )
 
+// spinnerStyle returns the escapes that dim the spinner line, both empty when
+// the spinner's stream takes no color.
+func spinnerStyle() (dim, reset string) {
+	if ui.WriterSupportsColors(loadingSpinnerWriter) {
+		return templates.SGRDim, templates.SGRReset
+	}
+	return "", ""
+}
+
 func withLoading(message string, show bool, fn func() error) error {
 	if !show || !loadingSpinnerTerminal() {
 		return fn()
@@ -474,12 +491,13 @@ func withLoading(message string, show bool, fn func() error) error {
 			return
 		}
 
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
 
 		for {
-			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, templates.ANSIReset); err != nil {
+			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, reset); err != nil {
 				return
 			}
 			frame++
@@ -538,6 +556,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
@@ -546,7 +565,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 			current := message
 			mu.Unlock()
 			if current != "" {
-				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, templates.ANSIReset); err != nil {
+				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, reset); err != nil {
 					return
 				}
 			}

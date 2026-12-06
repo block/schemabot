@@ -102,7 +102,7 @@ func showDeploymentLogs(ctx context.Context, endpoint, applyID, deployment strin
 	}
 	for i, source := range result.Sources {
 		if len(result.Sources) > 1 {
-			fmt.Printf("%s%s%s\n", templates.ANSIDim, deploymentLogSourceLabel("", source.Operations, source.ExternalID), templates.ANSIReset)
+			fmt.Printf("%s%s%s\n", templates.ANSIDim(), deploymentLogSourceLabel("", source.Operations, source.ExternalID), templates.ANSIReset())
 		}
 		printLogTruncationNotice(source.Truncated, len(source.Logs))
 		printLogs(source.Logs)
@@ -176,14 +176,14 @@ func printLogTruncationNotice(truncated bool, shown int) {
 	if !truncated {
 		return
 	}
-	fmt.Printf("%sShowing the newest %d entries; older entries exist. Raise -n for a wider window.%s\n", templates.ANSIDim, shown, templates.ANSIReset)
+	fmt.Printf("%sShowing the newest %d entries; older entries exist. Raise -n for a wider window.%s\n", templates.ANSIDim(), shown, templates.ANSIReset())
 }
 
 // printFollowGapNotice reports a tail that fell behind: a poll's window filled
 // entirely with entries newer than the last one printed, so entries arriving
 // between polls may have been pushed past the window without being shown.
 func printFollowGapNotice() {
-	fmt.Printf("%sPossible gap: the poll window filled with new entries; entries between polls may have been skipped.%s\n", templates.ANSIDim, templates.ANSIReset)
+	fmt.Printf("%sPossible gap: the poll window filled with new entries; entries between polls may have been skipped.%s\n", templates.ANSIDim(), templates.ANSIReset())
 }
 
 // followLogs prints the newest initialLimit entries, then polls for new ones
@@ -257,7 +257,7 @@ func newDeploymentFollowEmit() func(result *apitypes.DeploymentLogsResponse, ini
 		}
 		for _, batch := range batches {
 			if batch.label != "" {
-				fmt.Printf("%s%s%s\n", templates.ANSIDim, batch.label, templates.ANSIReset)
+				fmt.Printf("%s%s%s\n", templates.ANSIDim(), batch.label, templates.ANSIReset())
 			}
 			switch {
 			case batch.firstRender:
@@ -620,7 +620,7 @@ func printLogs(logs []*client.LogEntry) {
 		}
 
 		// Print formatted log line
-		fmt.Printf("%s%s%s %s %s\n", templates.ANSIDim, ts, templates.ANSIReset, level, ui.TerminalSafe(msg))
+		fmt.Printf("%s%s%s %s %s\n", templates.ANSIDim(), ts, templates.ANSIReset(), level, ui.TerminalSafe(msg))
 	}
 }
 
@@ -631,13 +631,13 @@ func formatLogLevel(level string) string {
 	tag := webhooktemplates.LogLevelTag(level)
 	switch strings.ToLower(level) {
 	case "error":
-		return "\033[31m" + tag + templates.ANSIReset // Red
+		return templates.ANSIRed() + tag + templates.ANSIReset()
 	case "warn":
-		return templates.ANSIYellow + tag + templates.ANSIReset
+		return templates.ANSIYellow() + tag + templates.ANSIReset()
 	case "info":
-		return templates.ANSIGreen + tag + templates.ANSIReset
+		return templates.ANSIGreen() + tag + templates.ANSIReset()
 	case "debug":
-		return templates.ANSIDim + tag + templates.ANSIReset
+		return templates.ANSIDim() + tag + templates.ANSIReset()
 	default:
 		return tag
 	}

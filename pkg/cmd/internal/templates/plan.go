@@ -182,7 +182,7 @@ func WriteNamespaceChanges(namespaces []NamespaceChange, isMySQL bool, database 
 			for i, ns := range g.namespaces {
 				if i >= maxShown {
 					fmt.Printf("\n  %s... and %d more keyspaces with identical changes%s\n",
-						ANSIDim, len(g.namespaces)-maxShown, ANSIReset)
+						ANSIDim(), len(g.namespaces)-maxShown, ANSIReset())
 					break
 				}
 				fmt.Print(FormatKeyspaceHeader(ns.Namespace))
@@ -245,16 +245,16 @@ func ddlChangesEqual(a, b []DDLChange) bool {
 // red for removals, cyan for hunk headers, dim for file headers.
 func colorizeDiffLine(line string) string {
 	if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-		return "\033[32m" + line + "\033[0m" // green
+		return ANSIGreen() + line + ANSIReset()
 	}
 	if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
-		return "\033[31m" + line + "\033[0m" // red
+		return ANSIRed() + line + ANSIReset()
 	}
 	if strings.HasPrefix(line, "@@") {
-		return "\033[36m" + line + "\033[0m" // cyan
+		return ANSICyan() + line + ANSIReset()
 	}
 	if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") {
-		return "\033[2m" + line + "\033[0m" // dim
+		return ANSIDim() + line + ANSIReset()
 	}
 	return line
 }
@@ -658,8 +658,7 @@ func lintMembers(members []string, noun presentation.Noun, total int) string {
 
 // WriteEnvironmentHeader writes an environment section header.
 func WriteEnvironmentHeader(env string) {
-	// Use ANSI bold: \033[1m = bold on, \033[0m = reset
-	fmt.Printf("\033[1m%s\033[0m\n", cases.Title(language.English).String(env))
+	fmt.Printf("%s%s%s\n", ANSIBold(), cases.Title(language.English).String(env), ANSIReset())
 }
 
 // WriteNoChanges writes the no changes message.
