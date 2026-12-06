@@ -811,11 +811,11 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, ok := errors.AsType[*SourcePolicyError](err); ok {
-			s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeSourcePolicyDenied, "plan failed: "+err.Error())
+			s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeSourcePolicyDenied, rejectionMessage("plan", apitypes.ErrCodeSourcePolicyDenied, err))
 			return
 		}
 		if _, ok := errors.AsType[*DropTablesInUseError](err); ok {
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, "plan rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, rejectionMessage("plan", apitypes.ErrCodeActiveApplyExists, err))
 			return
 		}
 		if s.refusedSchema(w, req, err) {
@@ -1699,7 +1699,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, storage.ErrPlanNotFound) {
 			s.logger.Warn("apply rejected because the stored plan does not exist", "plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, storedPlanNotFoundMessage("apply", req.PlanID))
+			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, storedPlanNotFoundMessage(req.PlanID))
 			return
 		}
 		if _, ok := errors.AsType[*PlanEnvironmentMismatchError](err); ok {
@@ -1719,17 +1719,17 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, ok := errors.AsType[*DropTablesInUseError](err); ok {
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, rejectionMessage("apply", apitypes.ErrCodeActiveApplyExists, err))
 			return
 		}
 		if released, ok := errors.AsType[*applyLockReleasedError](err); ok {
 			s.logger.Warn("apply rejected: the database lock it would record was released or acquired again while it was being queued; no apply was created",
 				"plan_id", req.PlanID, "database", released.Database, "environment", req.Environment, "error", released.Err)
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, rejectionMessage("apply", apitypes.ErrCodeLockChanged, err))
 			return
 		}
 		if _, ok := errors.AsType[*SourcePolicyError](err); ok {
-			s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeSourcePolicyDenied, "apply failed: "+err.Error())
+			s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeSourcePolicyDenied, rejectionMessage("apply", apitypes.ErrCodeSourcePolicyDenied, err))
 			return
 		}
 		if _, ok := errors.AsType[*UnsupportedFeatureError](err); ok {
@@ -1744,19 +1744,19 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			status, code := memberPlanRefusalResponse(refused.Refusal)
 			s.logger.Warn("apply rejected: a rollout member's own plan cannot run in an apply created from the primary's plan",
 				"plan_id", req.PlanID, "environment", req.Environment, "member", refused.MemberID, "refusal", refused.Refusal.String(), "error", err)
-			s.writeErrorCode(w, status, code, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, status, code, rejectionMessage("apply", code, err))
 			return
 		}
 		if _, ok := errors.AsType[*unsafeOptInRequiredError](err); ok {
 			s.logger.Warn("apply rejected because the plan carries an unsafe change without allow_unsafe",
 				"plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeUnsafeOptInRequired, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeUnsafeOptInRequired, rejectionMessage("apply", apitypes.ErrCodeUnsafeOptInRequired, err))
 			return
 		}
 		if _, ok := errors.AsType[*blockedPlanError](err); ok {
 			s.logger.Warn("apply rejected because the plan carries a change the engine refuses",
 				"plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusUnprocessableEntity, apitypes.ErrCodePlanBlocked, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusUnprocessableEntity, apitypes.ErrCodePlanBlocked, rejectionMessage("apply", apitypes.ErrCodePlanBlocked, err))
 			return
 		}
 		if _, ok := errors.AsType[*RolloutMemberSelectionError](err); ok {
@@ -1785,7 +1785,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if refused, ok := errors.AsType[*DeferredCutoverCapacityError](err); ok {
-			s.writeErrorCode(w, deferredCutoverRefusalStatus(refused), apitypes.ErrCodeDeferredCutoverCapacity, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, deferredCutoverRefusalStatus(refused), apitypes.ErrCodeDeferredCutoverCapacity, rejectionMessage("apply", apitypes.ErrCodeDeferredCutoverCapacity, err))
 			return
 		}
 		if storageErr, ok := errors.AsType[*applyStorageError](err); ok {
@@ -1884,8 +1884,8 @@ func storedPlanLookupFailedMessage(operation, planID string) string {
 
 // storedPlanNotFoundMessage is the response for an operation that names a
 // plan SchemaBot has no record of.
-func storedPlanNotFoundMessage(operation, planID string) string {
-	return fmt.Sprintf("%s rejected: plan not found: %s; check the plan_id or create a new plan", operation, planID)
+func storedPlanNotFoundMessage(planID string) string {
+	return fmt.Sprintf("no plan found with ID %q on this server. Check the plan_id or create a new plan.", planID)
 }
 
 // applyStorageError marks a storage read or write that failed while queueing
@@ -2207,32 +2207,32 @@ func applyFailureMessage(planID string, err error) string {
 func activeApplyConflictMessage(err error) string {
 	conflict, ok := errors.AsType[*storage.ActiveApplyError](err)
 	if !ok {
-		return "apply blocked: another apply is still in progress on this database. Wait for it to finish, then apply again."
+		return "another apply is still in progress on this database. Wait for it to finish, then apply again."
 	}
 	id := conflict.HolderApplyID
 	where := fmt.Sprintf("on %s in %s", conflict.Database, conflict.Environment)
 	switch {
 	case state.IsState(conflict.HolderState, state.Apply.Stopped):
-		return fmt.Sprintf("apply blocked: %s is stopped %s. Start or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is stopped %s. Start or cancel it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.Paused):
-		return fmt.Sprintf("apply blocked: %s is paused %s. Release or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is paused %s. Release or cancel it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.WaitingForDeploy):
-		return fmt.Sprintf("apply blocked: %s is waiting for its deploy %s. Start or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is waiting for its deploy %s. Start or cancel it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.WaitingForCutover):
-		return fmt.Sprintf("apply blocked: %s is waiting for its cutover %s. Run its cutover or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is waiting for its cutover %s. Run its cutover or cancel it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.RevertWindow):
 		// The cutover already ran, so stop and cancel are rejected here.
-		return fmt.Sprintf("apply blocked: %s is in its revert window %s. Skip-revert or revert it, then apply again.", id, where)
+		return fmt.Sprintf("%s is in its revert window %s. Skip-revert or revert it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.FailedRetryable):
 		// The driver retries it without an operator, so waiting is enough,
 		// and cancel abandons it instead.
-		return fmt.Sprintf("apply blocked: %s is retrying after an error %s. Wait for it to finish or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is retrying after an error %s. Wait for it to finish or cancel it, then apply again.", id, where)
 	case state.IsTerminalApplyState(conflict.HolderState):
 		// An ended apply accepts no control, so the only step is to wait for
 		// its operation still in progress.
-		return fmt.Sprintf("apply blocked: %s has ended, but part of its work is still in progress %s. Wait for that to finish, then apply again.", id, where)
+		return fmt.Sprintf("%s has ended, but part of its work is still in progress %s. Wait for that to finish, then apply again.", id, where)
 	default:
-		return fmt.Sprintf("apply blocked: %s is still in progress %s. Wait for it to finish, then apply again.", id, where)
+		return fmt.Sprintf("%s is still in progress %s. Wait for it to finish, then apply again.", id, where)
 	}
 }
 

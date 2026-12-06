@@ -7129,7 +7129,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-		assert.Equal(t, "apply rejected: plan not found: plan-missing; check the plan_id or create a new plan", resp.Error)
+		assert.Equal(t, `no plan found with ID "plan-missing" on this server. Check the plan_id or create a new plan.`, resp.Error)
 		assert.Nil(t, applies.apply, "an unknown plan must not store an apply")
 		assert.Empty(t, tasks.tasks)
 	})
@@ -7148,7 +7148,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-		assert.Equal(t, "apply rejected: plan not found: plan-missing; check the plan_id or create a new plan", resp.Error)
+		assert.Equal(t, `no plan found with ID "plan-missing" on this server. Check the plan_id or create a new plan.`, resp.Error)
 	})
 
 	// A plan reviewed for staging is refused when the caller asks to apply it
@@ -7255,7 +7255,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeActiveApplyExists, resp.ErrorCode)
-		assert.Equal(t, "apply blocked: another apply is still in progress on this database. Wait for it to finish, then apply again.", resp.Error)
+		assert.Equal(t, "another apply is still in progress on this database. Wait for it to finish, then apply again.", resp.Error)
 	})
 
 	t.Run("allows direct stored plans without source metadata", func(t *testing.T) {
@@ -7521,7 +7521,7 @@ func TestRollbackPlanAnswersAnUnknownApplyAsNotFound(t *testing.T) {
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-	assert.Equal(t, `no schema change found for apply "apply_missing" on this server; check the ID against the applies schemabot status lists`, resp.Error)
+	assert.Equal(t, `no schema change found for apply "apply_missing" on this server. Check the ID against the applies the status command lists.`, resp.Error)
 }
 
 func TestRollbackPlanCanonicalizesEnvironment(t *testing.T) {

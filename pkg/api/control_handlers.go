@@ -257,6 +257,46 @@ func ControlOperationHTTPStatus(err error) int {
 	return controlOperationHTTPStatus(err)
 }
 
+// applyNotFoundMessage is the answer for an apply ID this server has no record
+// of. It names no binary, since the server cannot know what the host's CLI is
+// called; the CLI answers the same absence with its own wording.
+func applyNotFoundMessage(applyID string) string {
+	return fmt.Sprintf("no schema change found for apply %q on this server. Check the ID against the applies the status command lists.", applyID)
+}
+
+// endSentence returns s with trailing white space removed and a full stop
+// added when it does not already end a sentence, so a message built from a
+// clause reads as one.
+func endSentence(s string) string {
+	s = strings.TrimRight(s, " \t\r\n")
+	if s == "" {
+		return ""
+	}
+	switch s[len(s)-1] {
+	case '.', '!', '?':
+		return s
+	}
+	return s + "."
+}
+
+// rejectionMessage is the text of a rejection that blames the request. A
+// rejection sent under an authored error code (apitypes.IsAuthoredErrorCode)
+// is SchemaBot's own sentences, which the CLI prints alone, so it carries no
+// "<operation> rejected:" prefix that would read as a chain before the first
+// sentence ends. Any other rejection keeps the prefix that names the operation.
+func rejectionMessage(operation, code string, err error) string {
+	if apitypes.IsAuthoredErrorCode(code) {
+		return endSentence(err.Error())
+	}
+	return operation + " rejected: " + err.Error()
+}
+
+// errStartSupersededByStop refuses a start that a stop sent after it keeps
+// from resuming the schema change.
+func errStartSupersededByStop() error {
+	return controlConflictCodef(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped")
+}
+
 func controlHTTPErrorf(status int, format string, args ...any) error {
 	return &controlOperationHTTPError{
 		status: status,
@@ -321,7 +361,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return nil, nil, fmt.Errorf("load apply %s for rollback: %w", req.ApplyIdentifier, err)
 	}
 	if apply == nil {
-		return nil, nil, controlHTTPCodeErrorf(http.StatusNotFound, apitypes.ErrCodeNotFound, "no schema change found for apply %q on this server; check the ID against the applies schemabot status lists", req.ApplyIdentifier)
+		return nil, nil, controlHTTPCodeErrorf(http.StatusNotFound, apitypes.ErrCodeNotFound, "%s", applyNotFoundMessage(req.ApplyIdentifier))
 	}
 
 	if err := validateRollbackSourceScope(req, apply); err != nil {
@@ -678,12 +718,7 @@ func (s *Service) writeControlError(w http.ResponseWriter, opName string, apply 
 	} else {
 		s.logger.Warn(opName+" rejected", attrs...)
 		code := ControlOperationErrorCode(err)
-		message := opName + " rejected: " + err.Error()
-		if code == apitypes.ErrCodeNotFound {
-			// An absence is a sentence of its own, as status words it.
-			message = err.Error()
-		}
-		s.writeErrorCode(w, status, code, message)
+		s.writeErrorCode(w, status, code, rejectionMessage(opName, code, err))
 	}
 }
 
@@ -753,7 +788,7 @@ func (s *Service) rejectStartSentBeforeLatestStop(ctx context.Context, apply *st
 	}
 	s.logger.Info("start rejected: the apply's latest stop was sent after it",
 		append(apply.LogAttrs(), "requested_by", caller, "start_sent_at", sentAt, "stop_sent_at", stopSentAt, "stopped_by", stop.RequestedBy)...)
-	return controlConflictCodef(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped")
+	return errStartSupersededByStop()
 }
 
 // decodeControlRequest decodes a control request (stop/start/cutover),
@@ -800,7 +835,7 @@ func (s *Service) decodeControlRequest(w http.ResponseWriter, r *http.Request, o
 		return nil, nil, "", false
 	}
 	if apply == nil {
-		s.writeError(w, http.StatusNotFound, "apply not found: "+applyIdentifier)
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, applyNotFoundMessage(applyIdentifier))
 		return nil, nil, "", false
 	}
 	resolvedApplyID := ternApplyIDForStoredApply(apply)
@@ -861,7 +896,7 @@ func (s *Service) controlTarget(ctx context.Context, operation, applyIdentifier,
 		return nil, nil, "", fmt.Errorf("failed to look up apply %q: %w", applyIdentifier, err)
 	}
 	if apply == nil {
-		return nil, nil, "", controlHTTPErrorf(http.StatusNotFound, "apply not found: %s", applyIdentifier)
+		return nil, nil, "", controlHTTPCodeErrorf(http.StatusNotFound, apitypes.ErrCodeNotFound, "%s", applyNotFoundMessage(applyIdentifier))
 	}
 	if apply.Environment != environment {
 		return nil, apply, "", controlHTTPErrorf(http.StatusBadRequest,
@@ -2826,7 +2861,7 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 	if errors.Is(err, storage.ErrStartSentBeforeLatestStop) {
 		s.logger.Info("start rejected: a stop sent after it was recorded while the start was being written",
 			append(apply.LogAttrs(), "requested_by", caller, "start_sent_at", sentAt)...)
-		err = controlConflictCodef(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped")
+		err = errStartSupersededByStop()
 	}
 	if err != nil {
 		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))

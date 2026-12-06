@@ -7,7 +7,6 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
-	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
@@ -28,7 +27,7 @@ type ProgressCmd struct {
 // Run executes the progress command.
 func (cmd *ProgressCmd) Run(ctx context.Context, g *Globals) error {
 	if cmd.ApplyID == "" {
-		return fmt.Errorf("apply_id is required (use '%s' to find active applies)", cliname.Command("status", "-d", "<database>"))
+		return applyIDRequired()
 	}
 
 	ep, err := g.Resolve()

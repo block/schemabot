@@ -251,7 +251,7 @@ func TestHandlersAnswer409ForADropOfAnUnsettledApplysWorkingTable(t *testing.T) 
 
 		assert.Equal(t, http.StatusConflict, rec.Code)
 		assert.Contains(t, rec.Body.String(), apitypes.ErrCodeActiveApplyExists)
-		assert.Contains(t, rec.Body.String(), "plan rejected: drop_tables entry \\\"_users_new\\\" is a working table of apply apply-7f3a")
+		assert.Contains(t, rec.Body.String(), "drop_tables entry \\\"_users_new\\\" is a working table of apply apply-7f3a")
 		assert.Nil(t, client.planReq)
 	})
 	t.Run("apply", func(t *testing.T) {
@@ -260,7 +260,7 @@ func TestHandlersAnswer409ForADropOfAnUnsettledApplysWorkingTable(t *testing.T) 
 
 		assert.Equal(t, http.StatusConflict, rec.Code)
 		assert.Contains(t, rec.Body.String(), apitypes.ErrCodeActiveApplyExists)
-		assert.Contains(t, rec.Body.String(), "apply rejected: drop_tables entry \\\"_users_new\\\" is a working table of apply apply-7f3a")
+		assert.Contains(t, rec.Body.String(), "drop_tables entry \\\"_users_new\\\" is a working table of apply apply-7f3a")
 		assert.Nil(t, created.apply)
 	})
 }

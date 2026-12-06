@@ -295,7 +295,7 @@ func TestRollbackJSONOutput(t *testing.T) {
 		require.True(t, ok, "the refusal carries the API's code for JSON output: %v", runErr)
 		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, blocked.ErrorCode())
 		assert.NotErrorIs(t, runErr, ErrSilent)
-		assert.Contains(t, runErr.Error(), "1 unsafe change(s) detected")
+		assert.Contains(t, runErr.Error(), "1 unsafe change(s)")
 		assert.Contains(t, runErr.Error(), "refunds: DROP TABLE removes all data")
 		assert.Contains(t, runErr.Error(), "rollback apply-example-90 -e production --allow-unsafe")
 		assert.Empty(t, strings.TrimSpace(output), "a refused rollback prints no plan before its JSON error")
