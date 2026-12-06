@@ -1839,7 +1839,10 @@ SchemaBot wrote is shown by that message alone, and the wrapping context stays i
 line and the JSON error alike) shows the message of the outermost error that implements
 `usermsg.Messager` (`pkg/cmd/internal/usermsg/usermsg.go`), and `userMessageRegistry` in
 `pkg/cmd/commands/user_message_test.go` holds every implementer's message to that shape and fails
-for an implementer it does not list.
+for an implementer it does not list. An error that joins several failures is shown whole. The
+server's messages under the error codes the CLI prints as they stand (`apitypes.AuthoredErrorCodes`)
+are held to the same shape by `TestAuthoredErrorCodeMessagesAreSentences` in
+`pkg/api/authored_error_messages_test.go`, which fails for a code it has no sample for.
 
 ### UX-5: One vocabulary, one meaning, every surface
 

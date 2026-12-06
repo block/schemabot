@@ -255,7 +255,7 @@ type APIError struct {
 
 	// Authored is set when the answer was SchemaBot's own JSON error with a
 	// code whose message the server writes as a standalone sentence for the
-	// operator (authoredErrorCodes), so Message is not the start of whatever
+	// operator (apitypes.IsAuthoredErrorCode), so Message is not the start of whatever
 	// else answered, such as a proxy's error page or a gateway's JSON.
 	Authored bool
 
@@ -580,35 +580,6 @@ func stripHTMLTags(s string) string {
 	}
 }
 
-// authoredErrorCodes are the error codes whose message SchemaBot writes as a
-// refusal the operator can act on as it stands. The code is what identifies the
-// answer as SchemaBot's: a gateway or identity provider in front of the server
-// can answer with a JSON "error" field too, but never with one of these codes.
-// The general codes stay out, since their messages can carry the step that
-// failed and its cause, so they print with the CLI's own context. A new code
-// joins only once its messages read as sentences that end in the next action.
-var authoredErrorCodes = map[string]bool{
-	apitypes.ErrCodeNotFound:                true,
-	apitypes.ErrCodeActiveApplyExists:       true,
-	apitypes.ErrCodeSourcePolicyDenied:      true,
-	apitypes.ErrCodeLockNotOwned:            true,
-	apitypes.ErrCodeLockInUse:               true,
-	apitypes.ErrCodeLockReplaced:            true,
-	apitypes.ErrCodeLockChanged:             true,
-	apitypes.ErrCodeRateLimited:             true,
-	apitypes.ErrCodeUnsafeOptInRequired:     true,
-	apitypes.ErrCodePlanBlocked:             true,
-	apitypes.ErrCodeSchemaRefused:           true,
-	apitypes.ErrCodeAlreadyFinished:         true,
-	apitypes.ErrCodeStoppedAfterStart:       true,
-	apitypes.ErrCodeStopUnsupportedCancel:   true,
-	apitypes.ErrCodeStopUnsupportedFinishes: true,
-	apitypes.ErrCodeStopUnsupported:         true,
-	apitypes.ErrCodeDeferredCutoverCapacity: true,
-	apitypes.ErrCodeChangeGateRefused:       true,
-	apitypes.ErrCodeChangeGateUnavailable:   true,
-}
-
 // parseAPIError builds an APIError from a non-200 HTTP response, extracting
 // the error_code and any advertised retry delay from the JSON body, and the
 // Retry-After header, which a proxy or rate limiter in front of SchemaBot may
@@ -623,7 +594,7 @@ func parseAPIError(resp *http.Response, body []byte) *APIError {
 	}
 	var errResp apitypes.ErrorResponse
 	if json.Unmarshal(body, &errResp) == nil {
-		apiErr.Authored = errResp.Error != "" && authoredErrorCodes[errResp.ErrorCode]
+		apiErr.Authored = errResp.Error != "" && apitypes.IsAuthoredErrorCode(errResp.ErrorCode)
 		apiErr.ErrorCode = errResp.ErrorCode
 		apiErr.RetryAfterSeconds = errResp.RetryAfterSeconds
 		apiErr.Blockers = errResp.Blockers

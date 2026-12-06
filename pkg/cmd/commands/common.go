@@ -123,7 +123,7 @@ func (e *usageError) UserMessage() string { return usermsg.EndSentence(e.message
 // applyIDRequired is the refusal of a command that acts on an apply and was
 // not told which one.
 func applyIDRequired() error {
-	return &usageError{message: fmt.Sprintf("an apply ID is required. Find it with '%s'.",
+	return &usageError{message: fmt.Sprintf("an apply ID is required. Find it with `%s`.",
 		cliname.Command("status", "-d", "<database>"))}
 }
 
@@ -657,7 +657,7 @@ func controlEnvironmentRequired(endpoint, applyID string) error {
 	case err != nil:
 		slog.Debug("could not read the apply to name its environment", "apply_id", applyID, "error", err)
 	}
-	return &environmentRequiredError{message: fmt.Sprintf("pass -e <environment>. Run %s to see which environment apply %s ran in.",
+	return &environmentRequiredError{message: fmt.Sprintf("pass -e <environment>. Run `%s` to see which environment apply %s ran in.",
 		cliname.Command("status", safeID), safeID)}
 }
 

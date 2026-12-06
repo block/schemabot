@@ -267,3 +267,23 @@ func TestForcedApplyWithNoAnswerKeepsTheLockItAlreadyHeld(t *testing.T) {
 	assert.NotContains(t, out, "Force released")
 	assert.Equal(t, int32(0), releases.Load(), out)
 }
+
+// The acquire gets no answer and the lock lookup that follows is answered with
+// a SchemaBot refusal of its own, a rate limit. The error joins the acquire
+// failure with the lookup failure, so the CLI prints both rather than only the
+// rate limit's sentence, which would hide that the lock may have been taken.
+func TestUnansweredAcquireWithARefusedLookupIsPrintedWhole(t *testing.T) {
+	t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
+	server, _ := unsubmittedLockServer{
+		dropAcquire:     true,
+		lockAfterStatus: http.StatusTooManyRequests,
+		lockAfterBody:   `{"error":"too many requests. Wait a moment, then run the command again.","error_code":"rate_limited"}`,
+	}.start(t)
+
+	_, err := runUnsubmittedApply(t.Context(), writeTestSchemaDir(t), server)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "acquire lock: ")
+	assert.Contains(t, err.Error(), "look up lock for testdb after the acquire failed")
+	assertPrintedWhole(t, err)
+}

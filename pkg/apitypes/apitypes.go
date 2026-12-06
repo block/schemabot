@@ -151,6 +151,54 @@ func IsRetryableErrorCode(code string) bool {
 	return retryableErrorCodes[code]
 }
 
+// authoredErrorCodes are the error codes whose message the server writes as a
+// refusal the operator can act on as it stands: complete sentences that end in
+// the next action, with no "step: cause" prefix chain before the first sentence
+// ends. The CLI prints such a message alone, since the code is what identifies
+// the answer as SchemaBot's own: a gateway or identity provider in front of the
+// server can answer with a JSON "error" field too, but never with one of these
+// codes. The general codes stay out, since their messages can carry the step
+// that failed and its cause, and so do the codes of a refusal built from a
+// stored plan's findings or an engine's refusal text (unsafe_opt_in_required,
+// plan_blocked, schema_refused). A new code joins only once every message sent
+// under it reads as sentences that end in the next action.
+var authoredErrorCodes = map[string]bool{
+	ErrCodeNotFound:                true,
+	ErrCodeActiveApplyExists:       true,
+	ErrCodeSourcePolicyDenied:      true,
+	ErrCodeLockNotOwned:            true,
+	ErrCodeLockInUse:               true,
+	ErrCodeLockReplaced:            true,
+	ErrCodeLockChanged:             true,
+	ErrCodeRateLimited:             true,
+	ErrCodeAlreadyFinished:         true,
+	ErrCodeStoppedAfterStart:       true,
+	ErrCodeStopUnsupportedCancel:   true,
+	ErrCodeStopUnsupportedFinishes: true,
+	ErrCodeStopUnsupported:         true,
+	ErrCodeDeferredCutoverCapacity: true,
+	ErrCodeChangeGateRefused:       true,
+	ErrCodeChangeGateUnavailable:   true,
+}
+
+// IsAuthoredErrorCode reports whether the server writes the message sent under
+// code as sentences for the operator, which the CLI prints without the prefix
+// it would add to any other error.
+func IsAuthoredErrorCode(code string) bool {
+	return authoredErrorCodes[code]
+}
+
+// AuthoredErrorCodes returns every code IsAuthoredErrorCode reports true for,
+// in sorted order.
+func AuthoredErrorCodes() []string {
+	codes := make([]string, 0, len(authoredErrorCodes))
+	for code := range authoredErrorCodes {
+		codes = append(codes, code)
+	}
+	slices.Sort(codes)
+	return codes
+}
+
 // ErrorResponse is the standard error response body for non-200 HTTP responses.
 // All error endpoints return this shape.
 type ErrorResponse struct {

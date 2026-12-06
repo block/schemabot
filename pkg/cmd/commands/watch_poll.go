@@ -116,6 +116,9 @@ func (p *progressPoller) next(onRetry func(progressRetry)) (*apitypes.ProgressRe
 		if p.ctx.Err() != nil {
 			return nil, p.watchStopped()
 		}
+		if serverHasNoSuchApply(err) {
+			return nil, applyNotFound(p.applyID)
+		}
 		if !isRetryableFetchError(err) {
 			return nil, fmt.Errorf("fetch progress for apply %s: %w", ui.TerminalSafeLine(p.applyID), err)
 		}

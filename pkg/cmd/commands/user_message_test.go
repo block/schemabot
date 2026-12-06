@@ -14,7 +14,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 )
 
@@ -27,16 +29,28 @@ import (
 // here fails TestEveryUserMessagerIsRegistered.
 func userMessageRegistry() []usermsg.Messager {
 	return []usermsg.Messager{
-		&client.APIError{Status: 409, ErrorCode: "active_apply_exists", Message: "apply apply-other is still running on orders. Wait for it to finish", Authored: true},
+		&client.APIError{Status: 409, ErrorCode: "active_apply_exists", Message: "apply-7 is stopped on orders in production. Start or cancel it, then apply again.", Authored: true},
 		&NotFoundError{Message: `no schema change found for apply "apply-1" on this server; check the ID against the applies schemabot status lists`},
-		&UnsafeChangesBlockedError{Summary: "apply blocked by 1 unsafe change(s) (legacy: drops a table). To proceed with these destructive changes, rerun with 'schemabot apply -s schema -e staging --allow-unsafe'."},
-		&refusalError{text: "SchemaBot could not check the freezes, so nothing started. Try again in a moment."},
+		&UnsafeChangesBlockedError{Summary: "apply blocked by 1 unsafe change(s) (legacy: drops a table). To proceed with these destructive changes, rerun with `schemabot apply -s schema -e staging --allow-unsafe`."},
+		&refusalError{text: strings.Join(templates.ChangeGateRefusedText(templates.ChangeGateRefusedData{
+			Environment: "production", Operation: "apply",
+			Blockers: []apitypes.ChangeGateBlocker{{Gate: "freeze", ID: "frz-1", Reason: "SEV-1234"}},
+		}), " ")},
+		&refusalError{text: stopRefusalText(apitypes.ErrCodeStopUnsupportedFinishes)},
+		&refusalError{text: "the lock on orders (mysql) is held by cli:alice@laptop, so it was not released; only its owner can release it, or use --force"},
 		&authoredError{text: "stopped following logs after 10 consecutive failed polls; following logs does not affect the apply; run the same logs command again to keep following", cause: assert.AnError},
-		&usageError{message: "an apply ID is required. Find it with 'schemabot status -d <database>'."},
+		&usageError{message: "an apply ID is required. Find it with `schemabot status -d <database>`."},
 		&usageError{message: "an environment is required. Rerun with -e <environment>."},
 		&environmentRequiredError{message: "apply apply-1 ran in staging. Rerun with -e staging."},
-		&environmentRequiredError{message: "pass -e <environment>. Run 'schemabot status apply-1' to see which environment apply apply-1 ran in."},
+		&environmentRequiredError{message: "pass -e <environment>. Run `schemabot status apply-1` to see which environment apply apply-1 ran in."},
 	}
+}
+
+// stopRefusalText is the refusal a stop of an apply that cannot be paused
+// prints, as the stop command words it.
+func stopRefusalText(code string) string {
+	text, _ := stopUnsupportedRefusal(&client.APIError{ErrorCode: code}, "apply-1", "staging")
+	return text
 }
 
 var (

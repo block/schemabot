@@ -166,7 +166,7 @@ func TestControlEnvironmentRequiredWhenTheApplyCannotBeRead(t *testing.T) {
 		_, err := resolveControlFlags(server.URL, "", controlTestApplyID, "")
 
 		require.Error(t, err)
-		assert.Equal(t, "pass -e <environment>. Run schemabot status "+controlTestApplyID+" to see which environment apply "+controlTestApplyID+" ran in.", err.Error())
+		assert.Equal(t, "pass -e <environment>. Run `schemabot status "+controlTestApplyID+"` to see which environment apply "+controlTestApplyID+" ran in.", err.Error())
 	})
 
 	t.Run("no such apply", func(t *testing.T) {
@@ -184,7 +184,7 @@ func TestControlEnvironmentRequiredWhenTheApplyCannotBeRead(t *testing.T) {
 		_, err := resolveControlFlags(server.URL, "", controlTestApplyID, "")
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "pass -e <environment>. Run schemabot status")
+		assert.Contains(t, err.Error(), "pass -e <environment>. Run `schemabot status")
 	})
 }
 

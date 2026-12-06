@@ -193,7 +193,7 @@ func TestWatchModel_FirstPollPermanentError_QuitsWithError(t *testing.T) {
 	model := updated.(WatchModel)
 
 	assert.True(t, model.initialized, "permanent error should mark initialized for view rendering")
-	assert.Contains(t, model.errorMsg, "apply not found")
+	assert.Contains(t, model.errorMsg, "no schema change found for apply")
 	assert.NotNil(t, retCmd, "permanent error should return tea.Quit")
 }
 

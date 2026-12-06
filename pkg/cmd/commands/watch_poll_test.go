@@ -21,6 +21,8 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -388,8 +390,9 @@ func TestProgressPoller_FailsImmediatelyOnPermanentError(t *testing.T) {
 
 	_, err := poller.next(func(progressRetry) { t.Fatal("a permanent error must not be retried") })
 
-	require.ErrorIs(t, err, notFound)
-	assert.EqualError(t, err, "fetch progress for apply "+scriptedApplyID+": apply not found")
+	var missing *NotFoundError
+	require.ErrorAs(t, err, &missing, "an apply the server does not know is the CLI's own not-found answer")
+	assert.Contains(t, missing.Message, `no schema change found for apply "`+scriptedApplyID+`" on this server`)
 	assert.Empty(t, *waits)
 }
 
@@ -664,4 +667,27 @@ func TestProgressRetryWait_LargerOfBodyAndHeaderDelayWins(t *testing.T) {
 			assert.Equal(t, tc.want, progressRetryWait(limited, 1))
 		})
 	}
+}
+
+// A watch of an apply the server has no record of ends at once, with no retry,
+// on the CLI's own not-found sentence. The sentence names the status command
+// under the name this run was invoked as, here a host binary that wraps the
+// CLI, whatever command the server's own wording points at.
+func TestWatchOfAnUnknownApplyNamesTheRenamedStatusCommand(t *testing.T) {
+	previous := cliname.Name()
+	cliname.Set("acme schemabot")
+	t.Cleanup(func() { cliname.Set(previous) })
+	poller, waits := proxiedProgressPoller(t, proxyResponse{
+		status: http.StatusNotFound,
+		body:   `{"error":"no schema change found for apply \"` + scriptedApplyID + `\" on this server; check the ID against the applies schemabot status lists","error_code":"not_found"}`,
+	})
+
+	var err error
+	captureOutput(t, func() { err = watchApplyProgressLog(poller, time.Hour) })
+
+	require.Error(t, err)
+	message, spoken := usermsg.Of(err)
+	require.True(t, spoken, "the not-found answer is SchemaBot's own sentence: %v", err)
+	assert.Equal(t, `no schema change found for apply "`+scriptedApplyID+`" on this server; check the ID against the applies acme schemabot status lists.`, message)
+	assert.Empty(t, *waits, "an apply the server does not know is not retried")
 }

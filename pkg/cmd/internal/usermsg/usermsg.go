@@ -4,10 +4,7 @@
 // added above it on the way up the call stack never reach the terminal.
 package usermsg
 
-import (
-	"errors"
-	"strings"
-)
+import "strings"
 
 // Messager is implemented by an error whose message SchemaBot wrote for the
 // operator: complete sentences that end in the next action (UX-4). An error
@@ -24,14 +21,35 @@ type Messager interface {
 
 // Of returns the message of the outermost error in err's chain that
 // implements Messager. The second result is false when no error in the chain
-// does, or the one that does declines, and the caller prints err as it is.
+// does, when the one that does declines, or when a joined error with more than
+// one member sits above it. A join is several failures reported together, such
+// as a refusal and the failure of the clean-up that followed it, and one
+// member's message would hide the others, so the caller prints err as it is.
 func Of(err error) (string, bool) {
-	var messager Messager
-	if err == nil || !errors.As(err, &messager) {
-		return "", false
+	for err != nil {
+		if messager, ok := err.(Messager); ok {
+			message := messager.UserMessage()
+			return message, message != ""
+		}
+		inner := wrappedErrors(err)
+		if len(inner) != 1 {
+			return "", false
+		}
+		err = inner[0]
 	}
-	message := messager.UserMessage()
-	return message, message != ""
+	return "", false
+}
+
+// wrappedErrors returns the errors err wraps: none for an error that wraps
+// nothing, one for a plain wrap, and every member of a join.
+func wrappedErrors(err error) []error {
+	switch wrapper := any(err).(type) {
+	case interface{ Unwrap() error }:
+		return []error{wrapper.Unwrap()}
+	case interface{ Unwrap() []error }:
+		return wrapper.Unwrap()
+	}
+	return nil
 }
 
 // EndSentence returns s with trailing white space removed and a full stop
