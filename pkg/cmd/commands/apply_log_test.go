@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -792,12 +793,12 @@ func TestCollapseDDL(t *testing.T) {
 }
 
 func TestMsgColor(t *testing.T) {
-	assert.Equal(t, ansiGreen, msgColor("Table complete"))
-	assert.Equal(t, ansiGreen, msgColor("Apply completed"))
-	assert.Equal(t, ansiRed, msgColor("Table failed"))
-	assert.Equal(t, ansiRed, msgColor("Table stopped"))
-	assert.Equal(t, ansiYellow, msgColor("Table started"))
-	assert.Equal(t, ansiYellow, msgColor("Cutting over"))
+	assert.Equal(t, templates.SGRGreen, msgColor("Table complete"))
+	assert.Equal(t, templates.SGRGreen, msgColor("Apply completed"))
+	assert.Equal(t, templates.SGRRed, msgColor("Table failed"))
+	assert.Equal(t, templates.SGRRed, msgColor("Table stopped"))
+	assert.Equal(t, templates.SGRYellow, msgColor("Table started"))
+	assert.Equal(t, templates.SGRYellow, msgColor("Cutting over"))
 	assert.Equal(t, "", msgColor("Copying rows"))
 }
 

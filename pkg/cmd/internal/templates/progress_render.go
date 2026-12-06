@@ -50,26 +50,13 @@ func ANSIYellow() string  { return sgr(SGRYellow) }
 // StopKeyHint is the label shown to users for the stop keybinding.
 const StopKeyHint = "s stop"
 
-// sqlKeywords are the DDL keywords to highlight. The list covers MySQL and
-// PostgreSQL alike, so a statement reads the same on a terminal whichever
-// dialect it is in.
+// SQL keywords to highlight
 var sqlKeywords = []string{
-	// Shared
 	"CREATE", "TABLE", "ALTER", "DROP", "INDEX", "ADD", "KEY",
 	"PRIMARY", "UNIQUE", "FOREIGN", "REFERENCES", "NOT", "NULL",
-	"DEFAULT", "COLLATE",
+	"DEFAULT", "AUTO_INCREMENT", "ENGINE", "CHARSET", "COLLATE",
 	"VARCHAR", "BIGINT", "INT", "TEXT", "TIMESTAMP", "BOOLEAN",
 	"ON", "UPDATE", "CURRENT_TIMESTAMP", "IF", "EXISTS",
-	// MySQL
-	"AUTO_INCREMENT", "ENGINE", "CHARSET",
-	// PostgreSQL
-	"COLUMN", "CONSTRAINT", "CHECK", "VALIDATE", "VALID", "SET", "TYPE",
-	"ENUM", "SCHEMA", "SEQUENCE", "VIEW", "FUNCTION", "TRIGGER", "EXTENSION",
-	"RENAME", "TO", "USING", "WITH", "WITHOUT", "ONLY", "TIME", "ZONE",
-	"TIMESTAMPTZ", "SERIAL", "BIGSERIAL", "UUID", "JSON", "JSONB", "NUMERIC",
-	"INTEGER", "SMALLINT", "CASCADE", "RESTRICT", "CONCURRENTLY", "INCLUDE",
-	"WHERE", "GENERATED", "ALWAYS", "AS", "IDENTITY", "STORED",
-	"DEFERRABLE", "INITIALLY", "DEFERRED", "IMMEDIATE",
 }
 
 // FormatSQL applies syntax highlighting to a SQL statement.
@@ -91,9 +78,6 @@ func IndentSQL(sql, indent string) string {
 }
 
 func FormatSQL(sql string) string {
-	if !ui.Colors {
-		return sql
-	}
 	result := sql
 
 	// First, highlight the table name (comes after "TABLE ") in cyan
@@ -138,9 +122,9 @@ func highlightTableName(s string) string {
 		tableEnd = tableStart + 1 + closeBacktick + 1
 		tableName = s[tableStart:tableEnd] // Include backticks
 	} else {
-		// Unquoted: find end (whitespace or paren)
+		// Unquoted: find end (space or paren)
 		tableEnd = tableStart
-		for tableEnd < len(s) && s[tableEnd] != ' ' && s[tableEnd] != '\n' && s[tableEnd] != '\t' && s[tableEnd] != '\r' && s[tableEnd] != '(' {
+		for tableEnd < len(s) && s[tableEnd] != ' ' && s[tableEnd] != '(' {
 			tableEnd++
 		}
 		tableName = s[tableStart:tableEnd]

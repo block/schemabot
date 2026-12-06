@@ -865,17 +865,6 @@ type tableLogState struct {
 	heartbeatCount int       // number of progress heartbeats emitted
 }
 
-// ANSI color codes for log output.
-const (
-	ansiReset  = "\033[0m"
-	ansiBold   = "\033[1m"
-	ansiDim    = "\033[2m"
-	ansiRed    = "\033[31m"
-	ansiGreen  = "\033[32m"
-	ansiYellow = "\033[33m"
-	ansiCyan   = "\033[36m"
-)
-
 // logEmitter writes structured logfmt lines with an apply_id prefix.
 type logEmitter struct {
 	applyID          string
@@ -893,11 +882,11 @@ type logEmitter struct {
 func msgColor(msg string) string {
 	switch {
 	case strings.Contains(msg, "complete"), strings.Contains(msg, "completed"):
-		return ansiGreen
+		return templates.SGRGreen
 	case strings.Contains(msg, "failed"), strings.Contains(msg, "stopped"):
-		return ansiRed
+		return templates.SGRRed
 	case strings.Contains(msg, "started"), strings.Contains(msg, "Cutting"):
-		return ansiYellow
+		return templates.SGRYellow
 	default:
 		return ""
 	}
@@ -907,15 +896,15 @@ func msgColor(msg string) string {
 func kvColor(key string) string {
 	switch key {
 	case "table", "keyspace":
-		return ansiCyan
+		return templates.SGRCyan
 	case "progress", "rows", "rows_copied", "eta", "duration":
-		return ansiBold
+		return templates.SGRBold
 	case "status":
-		return ansiYellow
+		return templates.SGRYellow
 	case "error":
-		return ansiRed
+		return templates.SGRRed
 	default:
-		return ansiDim
+		return templates.SGRDim
 	}
 }
 
@@ -968,9 +957,9 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 		return append(line, code...)
 	}
 	var line []byte
-	line = paint(line, ansiDim)
+	line = paint(line, templates.SGRDim)
 	line = append(line, now.Format("15:04:05")...)
-	line = paint(line, ansiReset)
+	line = paint(line, templates.SGRReset)
 
 	for i := 0; i+1 < len(kvs); i += 2 {
 		key, val := kvs[i], kvs[i+1]
@@ -983,7 +972,7 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 			line = paint(line, c)
 			line = append(line, val...)
 			if c != "" {
-				line = paint(line, ansiReset)
+				line = paint(line, templates.SGRReset)
 			}
 			continue
 		}
@@ -997,7 +986,7 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 		} else {
 			line = append(line, val...)
 		}
-		line = paint(line, ansiReset)
+		line = paint(line, templates.SGRReset)
 	}
 	return string(line)
 }

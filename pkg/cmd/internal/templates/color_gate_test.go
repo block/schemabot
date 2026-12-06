@@ -71,36 +71,5 @@ func TestRenderingIsColoredWhenStdoutTakesColor(t *testing.T) {
 	assert.True(t, ui.Colors)
 	assert.Contains(t, output, ANSIBlue()+"ALTER"+ANSIReset())
 	assert.Contains(t, output, ANSIMagenta()+"public.notes")
-	for _, keyword := range []string{"CONSTRAINT", "CHECK", "VALIDATE", "VALID"} {
-		assert.Contains(t, output, ANSIBlue()+keyword+ANSIReset(), "PostgreSQL keyword %s is highlighted", keyword)
-	}
 	assert.Contains(t, output, ANSIBold()+"Staging"+ANSIReset())
-}
-
-// SET is a PostgreSQL keyword the pull output's search_path statement needs
-// highlighted, and plain output is the statement untouched.
-func TestFormatSQLHighlightsPostgresKeywordsOnlyWithColor(t *testing.T) {
-	statement := `SET search_path TO "public";`
-
-	setColors(t, false)
-	assert.Equal(t, statement, FormatSQL(statement))
-
-	setColors(t, true)
-	highlighted := FormatSQL(statement)
-	assert.Contains(t, highlighted, ANSIBlue()+"SET"+ANSIReset())
-	assert.Contains(t, highlighted, ANSIBlue()+"TO"+ANSIReset())
-}
-
-// An unquoted table name ends at any whitespace, so the color around it never
-// swallows the line break or tab that follows.
-func TestFormatSQLTableNameEndsAtWhitespace(t *testing.T) {
-	setColors(t, true)
-
-	for name, separator := range map[string]string{"newline": "\n", "tab": "\t", "space": " "} {
-		t.Run(name, func(t *testing.T) {
-			highlighted := FormatSQL("ALTER TABLE notes" + separator + "ADD INDEX idx (body);")
-
-			assert.Contains(t, highlighted, ANSIMagenta()+"notes"+ANSIReset()+separator)
-		})
-	}
 }

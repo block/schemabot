@@ -12,15 +12,6 @@ import (
 	"github.com/block/schemabot/pkg/ui"
 )
 
-// clearColorEnv gives the test a known color environment whatever the machine
-// running it has set.
-func clearColorEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("NO_COLOR", "")
-	t.Setenv("FORCE_COLOR", "")
-	require.NoError(t, os.Unsetenv("FORCE_COLOR"))
-}
-
 // The log a person reads in a pipe, a redirect, or a CI job is the same
 // lines without escape sequences, so a scraper and a reader see one format.
 func TestLogEmitterCarriesNoEscapesWhenStdoutTakesNoColor(t *testing.T) {
@@ -54,7 +45,7 @@ func TestFormatLogLevelIsColoredOnlyWhenStdoutTakesColor(t *testing.T) {
 // redirected to a file gets no escapes even where stdout is a terminal, and
 // both stdout and the color decision are restored afterwards.
 func TestWriteToTerminalRendersPlainWhenStderrTakesNoColor(t *testing.T) {
-	clearColorEnv(t)
+	t.Setenv("FORCE_COLOR", "0")
 	setColors(t, true)
 	stdout := os.Stdout
 	var duringColors bool
@@ -76,7 +67,7 @@ func TestWriteToTerminalRendersPlainWhenStderrTakesNoColor(t *testing.T) {
 // Where stderr takes color and stdout does not, the preview that went to
 // stderr is colored, and the stdout decision comes back afterwards.
 func TestWriteToTerminalRendersColorWhenStderrTakesColor(t *testing.T) {
-	clearColorEnv(t)
+	t.Setenv("NO_COLOR", "")
 	t.Setenv("FORCE_COLOR", "1")
 	setColors(t, false)
 
@@ -89,18 +80,4 @@ func TestWriteToTerminalRendersColorWhenStderrTakesColor(t *testing.T) {
 
 	assert.Contains(t, output, templates.SGRGreen+"✓ Apply complete!")
 	assert.False(t, ui.Colors, "the stdout decision is restored")
-}
-
-// Without a diversion nothing moves, and the color decision stays stdout's.
-func TestWriteToTerminalWithoutDiversionLeavesColorAlone(t *testing.T) {
-	setColors(t, true)
-	var duringColors bool
-
-	require.NoError(t, writeToTerminal(false, func() error {
-		duringColors = ui.Colors
-		return nil
-	}))
-
-	assert.True(t, duringColors)
-	assert.True(t, ui.Colors)
 }

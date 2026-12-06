@@ -465,6 +465,15 @@ var (
 	loadingSpinnerTerminal           = func() bool { return ui.IsTerminal(os.Stderr) }
 )
 
+// spinnerStyle returns the escapes that dim the spinner line, both empty when
+// the spinner's stream takes no color.
+func spinnerStyle() (dim, reset string) {
+	if ui.WriterSupportsColors(loadingSpinnerWriter) {
+		return templates.SGRDim, templates.SGRReset
+	}
+	return "", ""
+}
+
 func withLoading(message string, show bool, fn func() error) error {
 	if !show || !loadingSpinnerTerminal() {
 		return fn()
@@ -482,10 +491,7 @@ func withLoading(message string, show bool, fn func() error) error {
 			return
 		}
 
-		dim, reset := "", ""
-		if ui.WriterSupportsColors(loadingSpinnerWriter) {
-			dim, reset = templates.SGRDim, templates.SGRReset
-		}
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
@@ -550,10 +556,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		dim, reset := "", ""
-		if ui.WriterSupportsColors(loadingSpinnerWriter) {
-			dim, reset = templates.SGRDim, templates.SGRReset
-		}
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
