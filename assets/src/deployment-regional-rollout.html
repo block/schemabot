@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>One apply across regional data planes</title>
+<style>html,body{margin:0;background:#fff}svg{display:block;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}text{font-variant-numeric:tabular-nums}.mono{font-family:SFMono-Regular,Menlo,Consolas,monospace}</style>
+<svg id="art" width="1100" height="690" viewBox="0 0 1100 690" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A production control plane sends one apply to data planes in three regions. Under rolling, each region copies and finishes its cutover before the next starts; under barrier, the next region copies once the one before it is ready for cutover; under parallel, every region copies at once. Cutovers run in order under every policy."></svg>
+<script>
+const C={ink:'#1f2328',muted:'#59636e',line:'#d1d9e0',soft:'#f6f8fa',blue:'#0969da',blueBg:'#ddf4ff',green:'#1a7f37',greenBg:'#dafbe1',amber:'#9a6700',amberBg:'#fff8c5',purple:'#8250df',purpleBg:'#fbefff'};
+const clamp=x=>Math.max(0,Math.min(1,x));
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const rect=(x,y,w,h,fill=C.soft,stroke='none',r=8,dash='')=>`<rect x="${x}" y="${y}" width="${Math.max(0,w)}" height="${h}" rx="${r}" fill="${fill}" stroke="${stroke}"${dash?` stroke-dasharray="${dash}"`:''}/>`;
+const txt=(x,y,s,size=16,color=C.ink,weight=400,cls='',anchor='start')=>`<text x="${x}" y="${y}" font-size="${size}" fill="${color}" font-weight="${weight}" class="${cls}" text-anchor="${anchor}">${esc(s)}</text>`;
+const path=(d,color=C.line,w=2)=>`<path d="${d}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+const dot=(x,y,c=C.blue)=>`<circle cx="${x}" cy="${y}" r="5" fill="${c}"/>`;
+const regions=['us-east','eu-west','ap-southeast'];
+// Copy lengths differ by region; a cutover takes the same short time everywhere.
+const copyLen=[2.0,2.6,2.2],swapLen=.6;
+// Each policy's schedule: when each region copies and when its cutover runs. Cutovers run in
+// deployment_order under every policy; the policies differ in when a later copy may start.
+function schedule(policy){
+ const out=[];let prevDone=0,prevParked=0;
+ for(let i=0;i<3;i++){
+  const start=policy==='rolling'?prevDone:policy==='barrier'?prevParked:0;
+  const parked=start+copyLen[i];
+  const swap=Math.max(parked,prevDone);
+  out.push({start,parked,swap,done:swap+swapLen});
+  prevDone=swap+swapLen;prevParked=parked;
+ }
+ return out;
+}
+const policies=[['rolling','One region at a time. A region starts only once the one before it has finished.'],
+ ['barrier','The next region copies once the one before it is ready for cutover. Cutovers stay in order.'],
+ ['parallel','Every region copies at once. Cutovers still run in order, each after the one before it.']];
+const span=9,phaseLen=11;
+function state(r,u){
+ if(u<r.start)return ['waiting',C.muted];
+ if(u<r.parked)return ['copying',C.blue];
+ if(u<r.swap)return ['ready, waiting its turn',C.amber];
+ if(u<r.done)return ['cutover running',C.purple];
+ return ['done',C.green];
+}
+function renderFrame(t){
+ t=Math.max(0,Math.min(t,phaseLen*3-.1));
+ const phase=Math.floor(t/phaseLen),u=Math.min(span,(t-phase*phaseLen)*1.0);
+ const [policy,caption]=policies[phase],sch=schedule(policy);
+ let s=rect(0,0,1100,690,'#fff','none',0)+txt(36,37,'SCHEMABOT / DEPLOYMENT TOPOLOGIES',13,C.muted,650)+txt(36,92,'One apply, a data plane in every region.',30,C.ink,650);
+ for(let i=0;i<3;i++){const x=36+i*347;s+=rect(x,116,334,3,i<phase?C.green:i===phase?C.blue:C.line)+txt(x,144,'cutover_policy: '+policies[i][0],15,i===phase?C.blue:C.muted,i===phase?650:500,'mono');}
+
+ // The production control plane holds the apply and one operation per region.
+ s+=rect(36,172,262,224,'#fff',C.blue,12)+txt(54,202,'Production control plane',17,C.ink,650)+txt(54,223,'App: schemabot-production',12,C.purple,600,'mono');
+ s+=rect(52,238,230,28,C.soft)+txt(64,257,'apply-7f3c · production',12,C.ink,500,'mono');
+ const doneCount=sch.filter(r=>u>=r.done).length;
+ s+=txt(54,292,'One operation per region',13,C.ink,600)+txt(54,314,'deployment_order: us-east →',12,C.muted,400,'mono')+txt(54,332,'eu-west → ap-southeast',12,C.muted,400,'mono');
+ s+=rect(52,346,230,34,doneCount===3?C.greenBg:C.blueBg)+txt(64,368,doneCount===3?'Apply completed':doneCount+' of 3 regions done',13,doneCount===3?C.green:C.blue,600);
+
+ // One card per regional data plane.
+ for(let i=0;i<3;i++){
+  const x=330+i*246,r=sch[i],[st,c]=state(r,u),copy=clamp((u-r.start)/copyLen[i]);
+  const active=u>=r.start&&u<r.done;
+  s+=rect(x,172,232,224,'#fff',C.muted,12,'6 5')+txt(x+16,196,regions[i],14,C.ink,650,'mono');
+  s+=rect(x+14,208,204,72,'#fff',active?C.blue:C.line,10)+txt(x+28,234,'Data plane',15,C.ink,650)+txt(x+28,256,'holds '+regions[i]+' credentials',12,C.green,600);
+  s+=rect(x+14,296,204,86,'#fff',u>=r.done?C.green:C.line,10)+txt(x+28,320,'shop',14,C.ink,650)+txt(x+204,320,Math.floor(copy*100)+'%',12,C.muted,500,'mono','end');
+  s+=rect(x+28,330,176,8,C.soft,'none',4)+rect(x+28,330,176*copy,8,u>=r.done?C.green:C.blue,'none',4);
+  s+=txt(x+28,364,st,13,c,600);
+ }
+ // The control plane reaches each regional data plane over gRPC, along one bus under the cards.
+ s+=path('M167 396 V412 H938',C.line)+txt(176,428,'gRPC',11,C.blue,600);
+ for(let i=0;i<3;i++){const x=330+i*246+116,r=sch[i],on=u>=r.start&&u<r.done;
+  s+=path(`M${x} 412 V398`,on?C.blue:C.line)+path(`M${x-5} 404 L${x} 398 L${x+5} 404`,on?C.blue:C.line);
+  if(on){const v=((u*.9)+i*.3)%1;s+=dot(167+(x-167)*v,412,C.blue);}}
+ // Timeline: copy bars, waits, and cutovers for each region under this policy.
+ const x0=200,w=840,px=v=>x0+v/span*w;
+ s+=txt(36,436,'Timeline',13,C.muted,650);
+ for(let i=0;i<3;i++){
+  const y=452+i*34,r=sch[i];
+  s+=txt(36,y+16,regions[i],13,C.ink,500,'mono')+rect(x0,y,w,22,C.soft,'none',5);
+  const cEnd=Math.min(u,r.parked),wEnd=Math.min(u,r.swap),sEnd=Math.min(u,r.done);
+  if(u>r.start)s+=rect(px(r.start),y,px(cEnd)-px(r.start),22,C.blueBg,'none',5)+(cEnd-r.start>.9?txt(px(r.start)+8,y+16,'copy',12,C.blue,600):'');
+  if(u>r.parked&&r.swap>r.parked)s+=rect(px(r.parked),y,px(wEnd)-px(r.parked),22,C.amberBg,'none',5);
+  if(u>r.swap)s+=rect(px(r.swap),y,px(sEnd)-px(r.swap),22,C.purple,'none',5);
+ }
+ s+=path(`M${px(u)} 446 V556`,C.ink,1.5);
+ s+=rect(x0,566,12,10,C.blueBg,'none',2)+txt(x0+18,575,'copy',11,C.muted)+rect(x0+70,566,12,10,C.amberBg,'none',2)+txt(x0+88,575,'ready, waiting its turn',11,C.muted)+rect(x0+232,566,12,10,C.purple,'none',2)+txt(x0+250,575,'cutover',11,C.muted);
+
+ s+=rect(36,590,1028,46,C.soft)+txt(55,619,caption,16,C.ink,500);
+ s+=txt(36,662,'Illustrative timing. rolling is the default. Under the default on_failure: halt, a failed region holds every region after it.',12,C.muted);
+ s+=txt(36,680,'Each region is planned at review time, and a region whose plan differs from the first region’s blocks the merge.',12,C.muted);
+ document.getElementById('art').innerHTML=s;return {phase,u};
+}
+window.renderFrame=renderFrame;renderFrame(0);
+</script></html>
