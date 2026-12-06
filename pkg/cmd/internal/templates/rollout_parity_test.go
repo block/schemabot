@@ -25,6 +25,10 @@ type parityTarget struct {
 	eta           int64
 	estimatedRows *int64
 	throttled     bool
+	// removed marks a completed target whose constraints SchemaBot removed.
+	removed bool
+	// throttleReason names the signal of a throttled target.
+	throttleReason string
 }
 
 // The CLI and the PR comment read a table rolled up across targets the same
@@ -189,13 +193,31 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 			},
 			headline: "🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 50%",
 		},
+		{
+			name: "complete on one target and its constraint removed on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000},
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000, removed: true},
+			},
+			headline:   "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✓ Complete on 1 of 2 targets · ↩ Constraint added, then removed on 1 of 2 targets",
+			prHeadline: "✅ Complete on 1 of 2 targets · ↩ Constraint added, then removed on 1 of 2 targets",
+		},
+		{
+			name: "constraint removed on one target and cancelled before another started",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000, removed: true},
+				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
+			},
+			headline:   "🚫 Cancelled · ↩ Constraint added, then removed on 1 of 2 targets",
+			prHeadline: "⊘ Cancelled · 1 not started · ↩ Constraint added, then removed on 1 of 2 targets",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rollout := make([]rolloutTarget, len(tc.targets))
 			for i, target := range tc.targets {
 				rollout[i] = rolloutTarget{
-					opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total,
+					opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total, constraintsRemoved: target.removed,
 				}
 			}
 			cli := tableHeadline(t, renderRollout(t, targetRolloutData(rollout)), cliTableHeadline)
@@ -234,14 +256,21 @@ var (
 // beside the table's bar and its rows line.
 func cliTableReading(t *testing.T, targets []parityTarget) (percent, rows string) {
 	t.Helper()
+	return tableReading(t, renderCLIRollout(t, targets), cliTableLine)
+}
+
+// renderCLIRollout renders the targets as the CLI's progress of one rollout.
+func renderCLIRollout(t *testing.T, targets []parityTarget) string {
+	t.Helper()
 	rollout := make([]rolloutTarget, len(targets))
 	for i, target := range targets {
 		rollout[i] = rolloutTarget{
 			opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total,
-			eta: target.eta, estimatedRows: target.estimatedRows, throttled: target.throttled,
+			eta: target.eta, estimatedRows: target.estimatedRows, throttled: target.throttled, throttleReason: target.throttleReason,
+			constraintsRemoved: target.removed,
 		}
 	}
-	return tableReading(t, renderRollout(t, targetRolloutData(rollout)), cliTableLine)
+	return renderRollout(t, targetRolloutData(rollout))
 }
 
 // prTableReading renders the targets through the PR comment and returns the
@@ -258,23 +287,100 @@ func renderPRRollout(targets []parityTarget) string {
 	for i, target := range targets {
 		name := fmt.Sprintf("payments-%03d", i+1)
 		ops[i] = presentation.Operation{Deployment: "prod", Target: name, State: target.opState, Parallel: true, ContinueOnFailure: true}
-		applyState := state.Apply.Running
-		if target.status == state.Task.Pending {
-			applyState = state.Apply.Pending
-		}
-		details[i] = &webhooktemplates.ApplyStatusCommentData{
-			Database: strings.ReplaceAll(name, "-", "_"), State: applyState, ApplyID: "apply-7f3c", Environment: "production",
-			Engine: storage.EngineSpirit,
-			Tables: []webhooktemplates.TableProgressData{{
-				TableName: "orders", DDL: addRegion, Status: target.status,
-				RowsCopied: target.copied, RowsTotal: target.total, ETASeconds: target.eta, EstimatedRows: target.estimatedRows,
-				Throttled: target.throttled,
-			}},
-		}
+		details[i] = prTargetDetail(name, target)
 	}
 	return webhooktemplates.RenderMultiDeploymentApplyComment(webhooktemplates.MultiDeploymentApplyData{
 		Model: presentation.Derive(ops), ApplyID: "apply-7f3c", Environment: "production", Details: details,
 	})
+}
+
+// prTargetDetail is one target's progress as the PR comment reads it.
+func prTargetDetail(name string, target parityTarget) *webhooktemplates.ApplyStatusCommentData {
+	applyState := state.Apply.Running
+	if target.status == state.Task.Pending {
+		applyState = state.Apply.Pending
+	}
+	return &webhooktemplates.ApplyStatusCommentData{
+		Database: strings.ReplaceAll(name, "-", "_"), State: applyState, ApplyID: "apply-7f3c", Environment: "production",
+		Engine: storage.EngineSpirit,
+		Tables: []webhooktemplates.TableProgressData{{
+			TableName: "orders", DDL: addRegion, Status: target.status,
+			RowsCopied: target.copied, RowsTotal: target.total, ETASeconds: target.eta, EstimatedRows: target.estimatedRows,
+			Throttled: target.throttled, ThrottleReason: target.throttleReason, ConstraintsRemoved: target.removed,
+		}},
+	}
+}
+
+// A table the throttler holds back on one of several targets reads the same
+// rolled up as it does on that target alone. The CLI and the PR comment both
+// mark the rolled-up line throttled and give the throttle's reason under it,
+// and that reason is the one the target's own progress gives (UX-7).
+func TestThrottledTableReadsTheSameRolledUpAsOnOneTarget(t *testing.T) {
+	const reason = "commit-latency 112.4ms >= 100ms"
+	held := parityTarget{
+		opState: state.ApplyOperation.Running, status: state.Task.Running, copied: 420, total: 1000, eta: 120,
+		throttled: true, throttleReason: reason,
+	}
+	targets := []parityTarget{
+		{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000},
+		held,
+		{opState: state.ApplyOperation.Running, status: state.Task.Running, copied: 600, total: 1000, eta: 60},
+	}
+	cli := renderCLIRollout(t, targets)
+	pr := renderPRRollout(targets)
+	assert.True(t, strings.HasSuffix(tableHeadline(t, cli, cliTableHeadline), ui.ThrottledSuffix(true)), "CLI table line:\n%s", cli)
+	assert.True(t, strings.HasSuffix(tableHeadline(t, pr, prTableHeadline), ui.ThrottledSuffix(true)), "PR comment table line:\n%s", pr)
+
+	want := reason + " · " + ui.ThrottleTip(reason)
+	assert.Equal(t, want, throttleReasonShown(t, cli), "CLI rolled-up reason")
+	assert.Equal(t, want, throttleReasonShown(t, pr), "PR comment rolled-up reason")
+
+	// The held target alone, as each surface renders a single target.
+	cliOne := renderRollout(t, ProgressData{
+		ApplyID: "apply-7f3c", Database: "orders", Environment: "production", Engine: "Spirit", State: state.Apply.Running,
+		Tables: []TableProgress{{
+			Namespace: "orders", TableName: "orders", ChangeType: "alter", DDL: addRegion, Status: held.status,
+			RowsCopied: held.copied, RowsTotal: held.total, ETASeconds: held.eta, PercentComplete: 42,
+			Throttled: true, ThrottleReason: reason,
+		}},
+	})
+	prOne := webhooktemplates.RenderApplyStatusComment(*prTargetDetail("payments-002", held))
+	assert.Equal(t, throttleReasonShown(t, cliOne), throttleReasonShown(t, cli), "CLI rolled-up reason against one target")
+	assert.Equal(t, throttleReasonShown(t, prOne), throttleReasonShown(t, pr), "PR comment rolled-up reason against one target")
+
+	// Two targets held back on different signals give one note naming both,
+	// with both tips, on both surfaces.
+	const threads = "threads-running 41 >= 32"
+	both := []parityTarget{
+		held,
+		{opState: state.ApplyOperation.Running, status: state.Task.Running, copied: 600, total: 1000, eta: 60, throttled: true, throttleReason: threads},
+	}
+	joined := reason + "; " + threads
+	wantJoined := joined + " · " + ui.ThrottleTip(joined)
+	assert.Equal(t, wantJoined, throttleReasonShown(t, renderCLIRollout(t, both)), "CLI reason for two signals")
+	assert.Equal(t, wantJoined, throttleReasonShown(t, renderPRRollout(both)), "PR comment reason for two signals")
+
+	// A finished target whose last report was throttled, beside a running
+	// target that is not, leaves the line unmarked on both surfaces.
+	stale := []parityTarget{
+		{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000, throttled: true, throttleReason: reason},
+		{opState: state.ApplyOperation.Running, status: state.Task.Running, copied: 600, total: 1000, eta: 60},
+	}
+	for name, out := range map[string]string{"CLI": renderCLIRollout(t, stale), "PR comment": renderPRRollout(stale)} {
+		assert.NotContains(t, out, ui.ThrottledSuffix(true), name)
+		assert.NotContains(t, out, "Throttled:", name)
+	}
+}
+
+var throttleNoteReason = regexp.MustCompile(`(?m)Throttled: (.+?)(?: \(\[docs\]\(\S+\)\))?_?$`)
+
+// throttleReasonShown is the reason and tip a surface's one throttle note
+// gives, read as the reader sees it, without the PR comment's escapes.
+func throttleReasonShown(t *testing.T, out string) string {
+	t.Helper()
+	notes := throttleNoteReason.FindAllStringSubmatch(out, -1)
+	require.Len(t, notes, 1, "want one throttle note:\n%s", out)
+	return strings.ReplaceAll(notes[0][1], `\`, "")
 }
 
 // The CLI and the PR comment draw the same checksum bar for one table: the bar

@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/bubbles/v2/spinner"
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
-	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -166,7 +166,7 @@ func TestTUIBranchApplyProgress(t *testing.T) {
 				engine:      "PlanetScale",
 			}
 
-			view := m.View()
+			view := m.View().Content
 			for _, expected := range tt.contains {
 				assert.Contains(t, view, expected, "expected %q in TUI output", expected)
 			}
@@ -191,6 +191,6 @@ func TestTUIShowsDeployRequestURLWhileRunning(t *testing.T) {
 		engine:      "PlanetScale",
 	}
 
-	view := m.View()
+	view := m.View().Content
 	assert.Contains(t, view, "Deploy Request:  "+url)
 }

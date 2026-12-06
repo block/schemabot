@@ -2602,6 +2602,7 @@ func admittingFreezeOverride(ctx context.Context) string {
 const (
 	startResponseStatusQueued           = "queued"
 	startResponseStatusAlreadyRequested = apitypes.ControlStatusAlreadyRequested
+	startResponseStatusAlreadyHandled   = apitypes.ControlStatusAlreadyHandled
 )
 
 // handleStart handles POST /api/start requests.
@@ -2615,7 +2616,7 @@ func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	resp, httpStatus, err := s.executeStartForApply(r.Context(), client, apply, req.Caller, override)
+	resp, httpStatus, err := s.executeStartForApply(r.Context(), client, apply, req.Caller, "", override)
 	if err != nil {
 		s.writeControlError(w, "start", apply, err)
 		return
@@ -2625,22 +2626,39 @@ func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 
 // ExecuteStart records durable start intent for a stopped apply or deferred
 // deploy. The apply owner is responsible for consuming the request from the
-// per-apply processing loop.
+// per-apply processing loop. A request that names its command
+// (apitypes.ControlRequest.CommandID) records it once: a re-send of a command
+// whose start already settled is answered with that outcome
+// (apitypes.ControlStatusAlreadyHandled) instead of starting the schema change
+// again.
 func (s *Service) ExecuteStart(ctx context.Context, req apitypes.ControlRequest) (*apitypes.StartResponse, error) {
 	client, apply, _, err := s.controlTarget(ctx, "start", req.ApplyID, req.Environment)
 	if err != nil {
 		return nil, err
 	}
-	resp, _, err := s.executeStartForApply(ctx, client, apply, req.Caller, strings.TrimSpace(req.Override))
+	resp, _, err := s.executeStartForApply(ctx, client, apply, req.Caller, req.CommandID, strings.TrimSpace(req.Override))
 	return resp, err
 }
 
 // executeStartForApply records durable start intent for an apply. The returned
 // HTTP status is meaningful only when err == nil; every error path returns a
 // zero status, and callers must derive the response status from the error (e.g.
-// via writeControlError).
-func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, apply *storage.Apply, caller, override string) (*apitypes.StartResponse, int, error) {
+// via writeControlError). A non-empty commandID names the operator command the
+// start carries, which is recorded once (see ExecuteStart).
+func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, apply *storage.Apply, caller, commandID, override string) (*apitypes.StartResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
+	// A re-send is answered before the state checks: the apply's state may be
+	// the start's own effect, such as running again or finished.
+	if commandID != "" {
+		resp, httpStatus, err := s.repeatedStartCommandResponse(ctx, apply, caller, commandID)
+		if err != nil {
+			metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, "error")
+			return nil, 0, err
+		}
+		if resp != nil {
+			return resp, httpStatus, nil
+		}
+	}
 	if err := validateStartRequestState(apply); err != nil {
 		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, "rejected")
 		return nil, 0, err
@@ -2674,15 +2692,15 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 	switch {
 	case state.IsState(apply.State, state.Apply.WaitingForDeploy):
 		var foundPendingStart bool
-		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply)
+		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply, commandID)
 		if err == nil && !foundPendingStart {
 			if err = resumeGate(); err == nil {
-				resp, responseStatus, err = s.persistStartRequestForOperator(admitCtx, apply, caller, 1, 0)
+				resp, responseStatus, err = s.persistStartRequestForOperator(admitCtx, apply, caller, commandID, 1, 0)
 			}
 		}
 		queuedForOperator = err == nil && resp.Accepted
 	case state.IsState(apply.State, state.Apply.Pending):
-		resp, responseStatus, err = s.startResponseForPendingStartRequest(ctx, apply)
+		resp, responseStatus, err = s.startResponseForPendingStartRequest(ctx, apply, commandID)
 		queuedForOperator = err == nil && resp.Accepted
 	case storedApplyMayHaveStoppedTasksForStart(apply.State):
 		// A queued or operator-claimed start can leave the durable request
@@ -2690,15 +2708,15 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		// either state as idempotent duplicates instead of revalidating remote
 		// state or recording another request.
 		var foundPendingStart bool
-		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply)
+		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply, commandID)
 		queuedForOperator = err == nil && foundPendingStart && resp.Accepted
 		if err == nil && !foundPendingStart {
 			err = resumeGate()
 		}
 		if err == nil && !foundPendingStart && client.IsRemote() && apply.ExternalID != "" {
-			resp, responseStatus, err = s.queueRemoteStoppedApplyForOperator(admitCtx, client, apply, caller)
+			resp, responseStatus, err = s.queueRemoteStoppedApplyForOperator(admitCtx, client, apply, caller, commandID)
 		} else if err == nil && !foundPendingStart {
-			resp, responseStatus, err = s.queueStoppedApplyForOperator(admitCtx, apply, caller)
+			resp, responseStatus, err = s.queueStoppedApplyForOperator(admitCtx, apply, caller, commandID)
 		}
 		queuedForOperator = queuedForOperator || (err == nil && resp.Accepted)
 	default:
@@ -2708,6 +2726,11 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 	if err != nil {
 		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
+	}
+	// The command settled its start between the read at the top and the
+	// write: that start already ran, so nothing is logged or woken for it.
+	if responseStatus == startResponseStatusAlreadyHandled {
+		return s.settledStartResponse(apply, resp, commandID), http.StatusAccepted, nil
 	}
 
 	metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlStatus(resp.Accepted))
@@ -2845,7 +2868,7 @@ func (s *Service) reloadApplyAfterRefusedStopSync(ctx context.Context, apply *st
 // operator driver. Resuming stopped table work can outlive the HTTP request,
 // so the handler records intent, normalizes a lagging stored apply row to
 // stopped, and wakes the operator.
-func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *storage.Apply, caller string) (*ternv1.StartResponse, string, error) {
+func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *storage.Apply, caller, commandID string) (*ternv1.StartResponse, string, error) {
 	if !storedApplyMayHaveStoppedTasksForStart(apply.State) {
 		return nil, "", startNotAllowedForState(apply)
 	}
@@ -2896,7 +2919,7 @@ func (s *Service) queueStoppedApplyForOperator(ctx context.Context, apply *stora
 			return nil, "", err
 		}
 	}
-	return s.persistStartRequestForOperator(ctx, apply, caller, startedCount, skippedCount)
+	return s.persistStartRequestForOperator(ctx, apply, caller, commandID, startedCount, skippedCount)
 }
 
 // neverStartedStoppedOperationIDs returns the operations a stop caught before
@@ -2926,7 +2949,7 @@ func taskQueuedUnderNeverStartedStop(task *storage.Task, neverStarted map[int64]
 // recording operator work. In gRPC mode, progress can show the data plane as
 // stopped before the control-plane task rows have synced to stopped, so the
 // remote apply state is the start gate.
-func (s *Service) queueRemoteStoppedApplyForOperator(ctx context.Context, client tern.Client, apply *storage.Apply, caller string) (*ternv1.StartResponse, string, error) {
+func (s *Service) queueRemoteStoppedApplyForOperator(ctx context.Context, client tern.Client, apply *storage.Apply, caller, commandID string) (*ternv1.StartResponse, string, error) {
 	if !storedApplyMayHaveStoppedTasksForStart(apply.State) {
 		return nil, "", startNotAllowedForState(apply)
 	}
@@ -2956,7 +2979,7 @@ func (s *Service) queueRemoteStoppedApplyForOperator(ctx context.Context, client
 			return nil, "", err
 		}
 	}
-	return s.persistStartRequestForOperator(ctx, apply, caller, startedCount, skippedCount)
+	return s.persistStartRequestForOperator(ctx, apply, caller, commandID, startedCount, skippedCount)
 }
 
 func (s *Service) ensureStoredApplyStoppedForStartClaim(ctx context.Context, apply *storage.Apply) error {
@@ -2995,17 +3018,24 @@ func remoteStoppedApplyStartCounts(tables []*ternv1.TableProgress) (int64, int64
 	return startedCount, skippedCount
 }
 
-func (s *Service) persistStartRequestForOperator(ctx context.Context, apply *storage.Apply, caller string, startedCount, skippedCount int64) (*ternv1.StartResponse, string, error) {
-	controlReq, outcome, err := s.createStartControlRequest(ctx, apply, caller, startedCount, skippedCount)
+func (s *Service) persistStartRequestForOperator(ctx context.Context, apply *storage.Apply, caller, commandID string, startedCount, skippedCount int64) (*ternv1.StartResponse, string, error) {
+	controlReq, outcome, err := s.createStartControlRequest(ctx, apply, caller, commandID, startedCount, skippedCount)
 	if err != nil {
 		return nil, "", err
 	}
-	if outcome == controlRequestAlreadyPending {
+	switch outcome {
+	case controlRequestAlreadyPending:
 		resp, err := startResponseFromControlRequest(controlReq)
 		if err != nil {
 			return nil, "", err
 		}
 		return resp, startResponseStatusAlreadyRequested, nil
+	case controlRequestSettledByCommand:
+		resp, err := startResponseFromControlRequest(controlReq)
+		if err != nil {
+			return nil, "", err
+		}
+		return resp, startResponseStatusAlreadyHandled, nil
 	}
 
 	return &ternv1.StartResponse{
@@ -3015,16 +3045,16 @@ func (s *Service) persistStartRequestForOperator(ctx context.Context, apply *sto
 	}, startResponseStatusQueued, nil
 }
 
-func (s *Service) createStartControlRequest(ctx context.Context, apply *storage.Apply, caller string, startedCount, skippedCount int64) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
-	return s.createControlRequest(ctx, apply, storage.ControlOperationStart, caller, "", startControlRequestMetadata{
+func (s *Service) createStartControlRequest(ctx context.Context, apply *storage.Apply, caller, commandID string, startedCount, skippedCount int64) (*storage.ApplyControlRequest, controlRequestOutcome, error) {
+	return s.createControlRequest(ctx, apply, storage.ControlOperationStart, caller, commandID, startControlRequestMetadata{
 		StartedCount:   startedCount,
 		SkippedCount:   skippedCount,
 		FreezeOverride: admittingFreezeOverride(ctx),
 	})
 }
 
-func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply *storage.Apply) (*ternv1.StartResponse, string, error) {
-	resp, responseStatus, found, err := s.pendingStartResponseIfPresent(ctx, apply)
+func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply *storage.Apply, commandID string) (*ternv1.StartResponse, string, error) {
+	resp, responseStatus, found, err := s.pendingStartResponseIfPresent(ctx, apply, commandID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -3034,8 +3064,173 @@ func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply
 	return resp, responseStatus, nil
 }
 
-func (s *Service) pendingStartResponseIfPresent(ctx context.Context, apply *storage.Apply) (*ternv1.StartResponse, string, bool, error) {
-	return pendingControlResponseIfPresent(ctx, s, apply, storage.ControlOperationStart, startResponseStatusAlreadyRequested, startResponseFromControlRequest)
+// pendingStartResponseIfPresent answers a start that finds an earlier start
+// still pending as already requested. A non-empty commandID joins that pending
+// start (joinPendingStartCommand), so a re-send of this command after the start
+// settles is answered as already handled rather than starting the schema
+// change again. When the start settled between the read and the join, the
+// command is answered with that outcome as already handled.
+func (s *Service) pendingStartResponseIfPresent(ctx context.Context, apply *storage.Apply, commandID string) (*ternv1.StartResponse, string, bool, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, "", false, fmt.Errorf("control request store is not available")
+	}
+	pending, err := controlStore.GetPending(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("load pending %s control request for apply %s: %w", storage.ControlOperationStart, apply.ApplyIdentifier, err)
+	}
+	if pending == nil {
+		return nil, "", false, nil
+	}
+	resp, err := startResponseFromControlRequest(pending)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if commandID == "" {
+		return resp, startResponseStatusAlreadyRequested, true, nil
+	}
+	settled, err := s.joinPendingStartCommand(ctx, apply, pending.Revision, commandID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if settled != nil {
+		resp, err := startResponseFromControlRequest(settled)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return resp, startResponseStatusAlreadyHandled, true, nil
+	}
+	return resp, startResponseStatusAlreadyRequested, true, nil
+}
+
+// joinPendingStartCommand records commandID on the start request it read as
+// pending at revision observed, when it is the latest command to reach it
+// (storage.ApplyControlRequest.TakesControlCommand). The write is made under
+// the request's row lock and changes only its metadata, so it never re-arms a
+// start: re-arming one would start the schema change again without running
+// the change gates or the state checks a new start gets.
+//
+// A start that settled after the read, such as one a stop withdrew, still
+// records the command and is returned, so the caller answers this command
+// with that outcome and a re-send of it finds the start settled
+// (SettledByControlCommand) instead of starting the schema change again. A
+// request re-armed since the read is a later start and is left alone.
+func (s *Service) joinPendingStartCommand(ctx context.Context, apply *storage.Apply, observed int64, commandID string) (*storage.ApplyControlRequest, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, fmt.Errorf("control request store is not available")
+	}
+	var current *storage.ApplyControlRequest
+	recorded := false
+	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationStart, func(req *storage.ApplyControlRequest) ([]byte, error) {
+		current, recorded = req, false
+		if req.Revision != observed {
+			return nil, nil
+		}
+		take, err := req.TakesControlCommand(commandID)
+		if err != nil {
+			return nil, err
+		}
+		if !take {
+			return nil, nil
+		}
+		metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
+		if err != nil {
+			return nil, err
+		}
+		recorded = true
+		return metadata, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("record command %s on the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	attrs := append(apply.LogAttrs(), "command_id", commandID, "observed_revision", observed)
+	switch {
+	case !found:
+		s.logger.Warn("start request disappeared before this command could join it; a re-send of the command is handled as a new start", attrs...)
+		return nil, nil
+	case current.Revision != observed:
+		s.logger.Info("start request was re-armed by a later start since this command read it; the command is not recorded on it",
+			append(attrs, "revision", current.Revision)...)
+		return nil, nil
+	case current.Status != storage.ControlRequestPending:
+		s.logger.Warn("start request settled between this command's read and its join; answering the command with that outcome as already handled",
+			append(attrs, "status", current.Status, "recorded", recorded)...)
+		return current, nil
+	case recorded:
+		s.logger.Info("start command joined the pending start request", attrs...)
+	default:
+		s.logger.Info("start command not recorded on the pending start request: it carries the same, an earlier, or an unordered command", attrs...)
+	}
+	return nil, nil
+}
+
+// repeatedStartCommandResponse answers a re-send of the start command
+// commandID, or returns a nil response when the command has not been recorded.
+// A command that settled its start is answered with that outcome, and one whose
+// start is still pending is answered as already requested.
+func (s *Service) repeatedStartCommandResponse(ctx context.Context, apply *storage.Apply, caller, commandID string) (*apitypes.StartResponse, int, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, 0, fmt.Errorf("control request store is not available")
+	}
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load start control request for apply %s to check command %s: %w", apply.ApplyIdentifier, commandID, err)
+	}
+	settled, err := existing.SettledByControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s settled the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if settled {
+		resp, err := startResponseFromControlRequest(existing)
+		if err != nil {
+			return nil, 0, err
+		}
+		return s.settledStartResponse(apply, resp, commandID), http.StatusAccepted, nil
+	}
+	pending, err := existing.PendingForControlCommand(commandID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("check whether command %s holds the pending start for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if !pending {
+		s.logger.Debug("start command has not been recorded; handling it as a new command",
+			append(apply.LogAttrs(), "command_id", commandID)...)
+		return nil, 0, nil
+	}
+	resp, err := startResponseFromControlRequest(existing)
+	if err != nil {
+		return nil, 0, err
+	}
+	metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, "success")
+	s.logger.Info("start command re-sent while its start request is pending; answering as already requested",
+		append(apply.LogAttrs(), "command_id", commandID, "requested_by", caller, "original_requested_by", existing.RequestedBy)...)
+	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
+	return &apitypes.StartResponse{
+		Accepted:     true,
+		StartedCount: resp.StartedCount,
+		SkippedCount: resp.SkippedCount,
+		Status:       startResponseStatusAlreadyRequested,
+	}, http.StatusAccepted, nil
+}
+
+// settledStartResponse answers a re-send of a start command that already
+// settled its request with that outcome. It records no control event and wakes
+// no driver, since the operator asked once and that start already ran. A start
+// that failed is answered as not accepted. A completed start may also be one a
+// stop withdrew before it took effect, which the request does not tell apart,
+// so the answer claims only that the command was handled, not that the schema
+// change resumed.
+func (s *Service) settledStartResponse(apply *storage.Apply, settled *ternv1.StartResponse, commandID string) *apitypes.StartResponse {
+	s.logger.Info("start command already settled; answering with its outcome instead of starting again",
+		append(apply.LogAttrs(), "command_id", commandID, "accepted", settled.Accepted)...)
+	return &apitypes.StartResponse{
+		Accepted:     settled.Accepted,
+		ErrorMessage: apply.OperatorFacingMessage(settled.ErrorMessage),
+		StartedCount: settled.StartedCount,
+		SkippedCount: settled.SkippedCount,
+		Status:       startResponseStatusAlreadyHandled,
+	}
 }
 
 func startResponseFromControlRequest(controlReq *storage.ApplyControlRequest) (*ternv1.StartResponse, error) {

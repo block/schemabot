@@ -1670,8 +1670,12 @@ type BlockedChange struct {
 	// Table is the table's name, qualified with its namespace when the plan's
 	// blocked changes span more than one namespace, so two tables that share a
 	// name read apart.
-	Table  string
-	Reason string
+	Table string
+	// TableName is the table's own name, never qualified, so a caller that
+	// combines several plans keys a table the same way whichever form Table
+	// takes in each.
+	TableName string
+	Reason    string
 	// Steps is how many of the table's planned statements the reason refuses,
 	// counted once per shard.
 	Steps int
@@ -1690,6 +1694,12 @@ type BlockedChange struct {
 	// on the last of the table's changes when the table's statements are
 	// named.
 	Unrefused int
+	// WithoutStatement is how many of Steps carry no statement, such as a
+	// schema file the engine could not plan as written. Each still counts as
+	// one refused change, so a plan summary adds them to the refused
+	// statements it counts. A change with no statement is planned once for
+	// its namespace, so shard rows never carry one.
+	WithoutStatement int
 }
 
 // BlockedChanges returns the plan's changes that carry the blocked verdict, in
@@ -1739,6 +1749,9 @@ func (r *PlanResponse) BlockedChanges() []BlockedChange {
 			}
 			bc := grouped.add(namespace, t)
 			bc.Steps++
+			if !t.HasStatement() {
+				bc.WithoutStatement++
+			}
 			grouped.statements[bc] = appendStatement(grouped.statements[bc], t.DDL)
 		}
 	}
@@ -1869,6 +1882,7 @@ func (g *blockedChangeGroups) list() []BlockedChange {
 				change.Unrefused = unrefused
 			}
 		}
+		change.TableName = change.Table
 		if len(namespaces) > 1 && change.Namespace != "" {
 			change.Table = change.Namespace + "." + change.Table
 		}
@@ -2687,14 +2701,18 @@ type TableProgressResponse struct {
 	// The engine's throttler is pausing this table's active phase (row copy or
 	// checksum verification). ThrottleReason names the signal for display and is
 	// empty when Throttled is false.
-	Throttled      bool                     `json:"throttled,omitempty"`
-	ThrottleReason string                   `json:"throttle_reason,omitempty"`
-	IsInstant      bool                     `json:"is_instant,omitempty"`
-	ProgressDetail string                   `json:"progress_detail,omitempty"`
-	TaskID         string                   `json:"task_id,omitempty"`
-	StartedAt      string                   `json:"started_at,omitempty"`
-	CompletedAt    string                   `json:"completed_at,omitempty"`
-	Shards         []*ShardProgressResponse `json:"shards,omitempty"`
+	Throttled      bool   `json:"throttled,omitempty"`
+	ThrottleReason string `json:"throttle_reason,omitempty"`
+	IsInstant      bool   `json:"is_instant,omitempty"`
+	// ConstraintsRemoved marks a completed table whose constraints SchemaBot
+	// removed after the apply failed or was cancelled: the statement ran, but
+	// what it added is no longer on the table.
+	ConstraintsRemoved bool                     `json:"constraints_removed,omitempty"`
+	ProgressDetail     string                   `json:"progress_detail,omitempty"`
+	TaskID             string                   `json:"task_id,omitempty"`
+	StartedAt          string                   `json:"started_at,omitempty"`
+	CompletedAt        string                   `json:"completed_at,omitempty"`
+	Shards             []*ShardProgressResponse `json:"shards,omitempty"`
 }
 
 // ShardProgressResponse contains per-shard progress for Vitess schema changes.

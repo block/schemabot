@@ -527,6 +527,13 @@ all.
 | `CREATE SCHEMA` | Create the schema on the database outside SchemaBot, and remove the statement |
 | A function, trigger, view, materialized view, domain, sequence, statistics object, rule, a type other than an enum, or a comment on anything but a policy | Remove it, and manage the object outside SchemaBot. A policy comment stays, as in [Row-level security](#row-level-security) |
 
+A schema holds one table, index or sequence of a name, so each name a plan
+creates in it belongs to one file. That covers the names PostgreSQL gives a
+key's index or a serial column's sequence, and the new name of an index the
+plan renames. When two files would create the same
+name, the plan lists both tables under Cannot apply, along with any table whose
+key references one of them that is new. Rename it in all but one of the files.
+
 To drop a table, delete its file. See
 [Tables with no schema file](#tables-with-no-schema-file).
 
@@ -852,8 +859,9 @@ an alter fails or its lock wait runs out, the whole transaction rolls back:
 the type, the new tables, and every column added before it. A lock wait that
 runs out is retried.
 
-Some tables that use the new type cannot join it, and the plan refuses
-each one and names the type to apply first:
+Some tables that use the new type cannot join it. The plan lists each one
+under Cannot apply with its file and names the type to apply first, while the
+type's create and the other files still plan:
 
 - an existing table whose change does more than add columns, such as an
   index or a retyped column, or adds one that is not a metadata-only change,
@@ -861,8 +869,8 @@ each one and names the type to apply first:
 - a new table with row-level security;
 - a new table whose create the plan blocks or flags as unsafe.
 
-The same refusal names every table that uses a type whose create the plan
-blocks. Once the type is applied, the table plans in the next change. A table
+A table that uses a type whose create the plan blocks is listed the same way.
+Once the type is applied, the table plans in the next change. A table
 in another schema that uses the new type is not refused this way: its plan
 fails because the type does not exist yet. Apply the type first there too.
 
@@ -872,9 +880,20 @@ only the type, never a table that uses it. The connected role must be a member
 of the role that owns the type. Otherwise the plan blocks the steps and names
 the grant, and the apply checks again before each label.
 
-**Add a label before you use it.** Tables are planned against the live type,
-so a column default that names a new label fails the plan, even when the same
-plan adds the label. Apply the label first, then the table change.
+**A table can use a label the same plan adds.** A column default, a partial
+index predicate, or a `CHECK` can name the new label, and a new table can
+default to it. The table is planned against the type with the label added,
+and the label's step commits before the table changes run, since PostgreSQL
+refuses a label in the transaction that adds it. If a table change then
+fails, the label stays on the type, and the file still lists it.
+
+Two kinds of table are still planned against the live type, and a change
+that names the new label is blocked, naming the file: a table with
+row-level security, and a table in another schema than the type. A table
+that names the new label is blocked too when it also has a foreign key to a
+column of the type, or calls a function or cast declared on the type,
+because SchemaBot can't plan both in one change. Apply the label first, then
+the table change.
 
 **If the type changed after the plan,** the step is refused, names the labels
 involved, and asks you to plan again. Nothing is added. This covers another
@@ -940,7 +959,7 @@ they would break the table. The plan comment names the fix:
 | Drops the index, key, or column the table's replica identity uses | Point `REPLICA IDENTITY` at another index outside SchemaBot. |
 | Drops with `CASCADE` | Drop each dependent object as its own change, and remove `CASCADE`. |
 | Retypes or drops a column that a view reads | Drop or redefine the view outside SchemaBot, then plan again. |
-| Drops a column that a policy or trigger reads | Change those objects so they no longer read the column, then plan the drop again: a policy in the schema file that declares it, which for a policy reading the column through a subquery is its own table's file; and a policy no schema file manages, or a trigger, outside SchemaBot. A policy its table's row security file leaves out is one that file asks to drop, even when the file is itself refused: move that drop to a pull request of its own that keeps the column, apply it, then plan the column's drop again. |
+| Drops a column that a policy or trigger reads | Change those objects so they no longer read the column, then plan the drop again: a policy in the schema file that declares it, which for a policy reading the column through a subquery is its own table's file; and a policy no schema file manages, or a trigger, outside SchemaBot. A policy its table's row security file leaves out is one that file asks to drop, even when the file is itself refused: move that drop to a pull request of its own that keeps the column, apply it, then plan the column's drop again. A policy on a table no schema file declares goes when this change drops that table, so the same holds: move the table's drop, beside any left-out policy's drop, to a pull request of its own that keeps the column and apply it first. A table the plan keeps, such as an archive or one `ignore_tables` withholds, keeps its policy, which is changed outside SchemaBot. |
 | Retypes a column that a policy or trigger reads | A retype that rewrites nothing: outside SchemaBot, drop the objects, retype the column, and recreate them in one transaction. In the same transaction, set each recreated trigger back to the firing mode it had (disabled, replica or always) with `ALTER TABLE`, since a recreated trigger fires in the default mode. A retype that rewrites the table: add a column of the new type, have the application write to both and backfill it, change the objects to read it (a policy in its table's schema file, and a policy no schema file manages or a trigger outside SchemaBot) and switch reads to it, then drop the old column once nothing uses it. Never drop a policy in one change and recreate it in a later one: in between, the table runs without it, and with no other permissive policy every row is denied. |
 | Retypes or drops a column that a rule on the table reads | Outside SchemaBot, drop the rule, change the column, and recreate the rule in one transaction, then set it back to the firing mode it had with `ALTER TABLE`. For a drop, recreate the rule without the column. |
 | Retypes a column that a generated column reads | Outside SchemaBot, drop the generated column, retype the column, and add the generated column back in one transaction. If a policy or trigger reads the column too, drop and recreate it in the same transaction. The transaction blocks reads and writes until it commits. Adding a stored generated column back rewrites the table, which SchemaBot does not run, so dropping it in a change of its own loses it; adding a virtual one back changes only the catalog. |
@@ -1256,11 +1275,19 @@ do. An existing table can gain a key to a new table in the same plan, because
 the new table is created first. Two exceptions:
 
 - New tables whose keys form a cycle, such as `teams` and `users` that each
-  reference the other, have no order to be created in. The plan refuses them
-  and names every table of the cycle. Leave one of the keys out, apply, then
+  reference the other, have no order to be created in. The plan lists each
+  table of the cycle under Cannot apply and names the whole cycle, along with
+  any table whose key reaches the cycle. Leave one of the keys out, apply, then
   add that key in a later change.
 - A new table with row-level security is created in a change of its own, so a
-  key to it from another table is refused, naming the table to apply first.
+  table with a key to it is listed under Cannot apply, naming the table to
+  apply first.
+
+A table with a key to a new table the plan lists under Cannot apply, for any
+reason, is listed there too: the change does not create that table, so the
+key would have nothing to reference. Its entry names the table whose own
+refusal holds it back, even along a chain of keys. Do what that table's entry
+says, then plan again.
 
 **How an added key runs.** Each step commits on its own:
 
@@ -1558,10 +1585,12 @@ carries no such reason.
 SchemaBot does not manage RLS yet on some tables: one that another table's
 foreign key references, one whose own foreign key references its columns
 through a standalone unique index, an unlogged table, and a few other
-shapes. A table with RLS can declare its own foreign keys to other tables in
-its file. The plan lists each such table under Cannot apply with its file
-and reason, every such table in the schema at once, and the keys when a
-foreign key on an existing table is the reason. The other files plan as
+shapes. The plan lists each of these tables under Cannot apply with its file
+and reason, every one in the schema at once, and the keys when a foreign key
+on an existing table is the reason. A table with RLS can declare its own
+foreign keys to tables the target already has; a key to a table the same pull
+request creates is listed under Cannot apply too, naming that table to apply
+first. The other files plan as
 usual, and the PR can't merge until the table is fixed. To plan the table's
 other changes, remove the RLS statements from its file. If the table already
 has RLS, make the file's RLS statements match its current settings and

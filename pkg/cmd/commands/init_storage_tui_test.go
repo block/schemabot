@@ -4,7 +4,6 @@ import (
 	"io"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,20 +17,20 @@ func TestInitStorageChoices(t *testing.T) {
 			require.True(t, m.integrated)
 			require.Contains(t, m.contentView(), "└── schemabot (new database)")
 			require.Contains(t, m.contentView(), "single database project")
-			wizardKey(m, tea.KeyDown)
+			wizardKey(m, keyDown)
 			require.False(t, m.integrated)
 			require.Contains(t, m.contentView(), "Separate server")
-			wizardKey(m, tea.KeyEnter)
+			wizardKey(m, keyEnter)
 			require.False(t, m.choosingStorage)
 			require.Contains(t, m.contentView(), "Paste a connection string")
 			m.loadField()
-			wizardKey(m, tea.KeyUp)
-			wizardKey(m, tea.KeyEnter)
+			wizardKey(m, keyUp)
+			wizardKey(m, keyEnter)
 			require.Equal(t, len(m.fields), m.step)
 			require.False(t, m.confirmed)
 			require.ErrorIs(t, m.copyToCommand(&cmd, &Globals{}), ErrSilent)
 			require.False(t, cmd.Integrated)
-			wizardKey(m, tea.KeyEnter)
+			wizardKey(m, keyEnter)
 			require.NoError(t, m.copyToCommand(&cmd, &Globals{}))
 			require.True(t, cmd.Integrated)
 			require.Empty(t, cmd.StorageDSN)
