@@ -25,7 +25,9 @@ engine is what touches your tables.
 | PlanetScale | Vitess | [PlanetScale deploy requests](https://planetscale.com/docs/vitess/schema-changes/deploy-requests) |
 | pg-sprite | PostgreSQL | [pg-sprite](https://github.com/block/pg-sprite) |
 
-For primary key choices and online copy progress, see the [MySQL guide](mysql.md).
+For primary key choices and online copy progress, see the [MySQL guide](mysql.md). Spirit and
+pg-sprite also work without SchemaBot; [Building blocks](building-blocks.md) shows how to run each
+one directly.
 
 Engines are adapters rather than implementations. None of them reimplements online schema change;
 each one drives existing machinery and translates between it and the rest of SchemaBot. In every

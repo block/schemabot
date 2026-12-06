@@ -92,7 +92,7 @@ To run the PR workflow for your team, deploy the server from [Releases](#release
 
 Each sample is a disposable local database that needs nothing but Docker. The Vitess one brings up a sharded cluster, so you can watch a change land shard by shard without a PlanetScale account.
 
-Follow progress, choose cutover timing, and pause, resume, cancel, or roll back where the engine supports it. Execution methods, throttling, and recovery differ by engine; the [capability matrix](./docs/engines.md) explains the choices.
+Follow progress, choose cutover timing, and pause, resume, cancel, or roll back where the engine supports it. Execution methods, throttling, and recovery differ by engine; the [capability matrix](./docs/engines.md) explains the choices. Spirit and pg-sprite also work on their own: you can [preview and run a MySQL change with nothing but Spirit, or a PostgreSQL change with nothing but pg-sprite](./docs/building-blocks.md).
 
 ## Docs
 
@@ -106,6 +106,7 @@ Start here:
 - [Roll back a schema change](./docs/rollback.md): Undo an apply on an open PR, or reverse a merged one
 - [AI agents](./docs/ai-agents.md): Give your agent the schema, the plan, and clear boundaries, or drop in the ready-made [agent skill](./skills/schemabot/SKILL.md)
 - [Engines](./docs/engines.md): See how changes run on [MySQL](./docs/mysql.md), [PostgreSQL](./docs/postgresql.md), and [Vitess](./docs/vitess.md)
+- [Building blocks](./docs/building-blocks.md): Use Spirit and pg-sprite on their own, without SchemaBot
 - [Configuration](./docs/configuration.md): Set things up for your environment
 - [Authentication](./docs/auth.md): Choose who can read and change your databases
 
