@@ -887,7 +887,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			sb.WriteString("\n🔓 **Lock released**\n")
 		}
 	case data.IsLocked && data.LockOwner != "":
-		fmt.Fprintf(&sb, "\n🔒 **Lock acquired by** `%s`", caller.Short(data.LockOwner))
+		fmt.Fprintf(&sb, "\n🔒 **Lock acquired by** %s", CallerMarkdown(data.LockOwner))
 		if data.LockAcquired != "" {
 			fmt.Fprintf(&sb, " at %s", data.LockAcquired)
 		}

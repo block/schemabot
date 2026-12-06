@@ -5945,7 +5945,7 @@ The lock is released when that PR is merged or closed, or when `schemabot unlock
 
 A CLI session currently holds the lock for this database.
 
-**Locked by**: `cli:jackjackbits`
+**Locked by**: `jackjackbits` from the CLI
 **Since**: 2026-03-15 14:00:00 UTC
 
 Ask the lock holder to run `schemabot unlock -d testapp -t mysql` from their CLI, or force-unlock with:
