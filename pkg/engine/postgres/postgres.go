@@ -2115,7 +2115,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized plan contract", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized plan contract"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(formatVersion)},
 		}
 	}
@@ -2153,7 +2153,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		if statement.Backend == router.BackendCopyAndSwap {
 			return blocked(copyAndSwapRefusalReason(schema, table, statement))
 		}
-		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet", quoteName(table)))
+		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet"+refusalFixNoPath, quoteName(table)))
 	case router.DispositionRewriteRequired:
 		if reason, ok := rewriteRequiredReason(statement.Guidance, table); ok {
 			return blocked(reason)
@@ -2210,14 +2210,14 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		// route or backend this build does not run, or a plan with nothing
 		// to run; the disposition itself is known, so the shape is what the
 		// triager needs to see.
-		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)))
+		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)))
 		verdict.unrecognized = &unrecognizedPlannerVocabulary{
 			kind:  "execute_shape",
 			value: fmt.Sprintf("route=%s backend=%s steps=%d", statement.Route, statement.Backend, len(statement.ExecSQL)),
 		}
 		return verdict
 	default:
-		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)))
+		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)))
 		verdict.unrecognized = &unrecognizedPlannerVocabulary{kind: "disposition", value: string(statement.Disposition)}
 		return verdict
 	}
@@ -2270,7 +2270,7 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 	default:
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: string(execution)},
 		}, false
 	}
@@ -2352,7 +2352,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 	if len(execSQL) != 1 {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: strconv.Itoa(len(execSQL))},
 		}, false
 	}
@@ -2365,7 +2365,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 	}
 	return stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: fmt.Sprintf("statement for table %s builds an index on a partitioned table in a shape SchemaBot's PostgreSQL support does not run", quoteName(table)),
+		reason: fmt.Sprintf("statement for table %s builds an index on a partitioned table in a shape SchemaBot's PostgreSQL support does not run"+refusalFixNoPath, quoteName(table)),
 	}, false
 }
 
@@ -2541,6 +2541,15 @@ func droppedForeignKey(statement pgplan.Statement) string {
 // that bounds its values fails on any live value the type cannot hold, by
 // whatever path it runs, so those values come first, with a query that lists
 // them when the query fits the PR comment intact and a pointer to the column
+
+// refusalFixUpgrade ends a refusal whose planner output this build does not
+// recognize: the planner is newer than the server, so the fix is an upgrade.
+const refusalFixUpgrade = "; ask your SchemaBot operators to upgrade SchemaBot"
+
+// refusalFixNoPath ends a refusal for a change SchemaBot's PostgreSQL support
+// has no execution path for, where no rewrite of the statement is known to help.
+const refusalFixNoPath = "; ask your SchemaBot operators how to make this change"
+
 // otherwise.
 func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) string {
 	if slices.ContainsFunc(statement.Decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
