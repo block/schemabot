@@ -89,6 +89,16 @@ func serveHeadSHA(t *testing.T, mux *http.ServeMux, sha string) {
 	})
 }
 
+// servePRWithoutSchemaFiles registers the changed-files lookup an unscoped
+// fold makes before it publishes a pass, reporting a PR that changes no
+// files, so the fold expects no local result beyond the stored ones.
+func servePRWithoutSchemaFiles(t *testing.T, mux *http.ServeMux) {
+	t.Helper()
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode([]map[string]string{}))
+	})
+}
+
 // serveLeaderPRFiles registers the changed-files lookup the aggregate leader
 // performs to resolve which participants a PR requires, reporting the given path
 // as modified so the participant covering it becomes expected. The file exists
@@ -225,6 +235,7 @@ func TestUpdateAggregateCheckOnceFollowUpContract(t *testing.T) {
 	t.Run("no checks and no participants yields no follow-up and no error", func(t *testing.T) {
 		h, mux, client := newFoldHandler(t, nonAggregateConfig(), &foldCheckStore{})
 		serveHeadSHA(t, mux, "abc123")
+		servePRWithoutSchemaFiles(t, mux)
 
 		followUp, err := h.updateAggregateCheckOnce(t.Context(), client, "octocat/hello-world", 1, "abc123")
 
@@ -321,6 +332,7 @@ func TestUpdateAggregateCheckOnceFollowUpContract(t *testing.T) {
 		}}}
 		h, mux, client := newFoldHandler(t, nonAggregateConfig(), store)
 		serveHeadSHA(t, mux, "abc123")
+		servePRWithoutSchemaFiles(t, mux)
 		serveCheckRunCreate(t, mux)
 
 		followUp, err := h.updateAggregateCheckOnce(t.Context(), client, "octocat/hello-world", 1, "abc123")

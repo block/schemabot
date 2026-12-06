@@ -204,7 +204,10 @@ func (h *Handler) applyAggregateFoldFollowUp(ctx context.Context, client *ghclie
 // a repository.
 //
 // When allowed_environments is NOT configured, a single aggregate is created
-// that rolls up all per-database checks.
+// that rolls up all per-database checks. Before it publishes a pass, or when
+// nothing is stored at all, the fold verifies which local databases the PR's
+// head expects a result from and folds a pending result for each one with no
+// stored check state, so a missing result blocks.
 //
 // Aggregate logic (first match wins):
 //   - ANY check "in_progress"     → aggregate status "in_progress"
@@ -266,14 +269,12 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 	// The aggregate-check leader gates its per-environment aggregate on the
 	// Check Runs published by participant deployments, so it must fold those in
 	// even when it has no per-database checks of its own. Non-leaders (and repos
-	// with no aggregate config) never fetch files or fold — their behavior is
-	// unchanged.
+	// with no aggregate config) fold no participants.
 	var expectedParticipants []api.ExpectedTenant
-	// proposedFiles is what the PR proposes against the default branch. Only
-	// the unscoped leader reads it, and leaderReadProposedFiles records that it
-	// did.
-	var proposedFiles []ghclient.PRFile
-	leaderReadProposedFiles := false
+	// leaderFiles is the PR's files the unscoped leader read to select its
+	// participants; nil when the leader did not read them. Proving a passing
+	// unscoped aggregate reuses them rather than listing them again.
+	var leaderFiles *aggregatePRFiles
 	if config.IsAggregateLeaderForRepo(repo) && len(config.AllowedEnvironments) == 0 {
 		files, err := client.FetchPRFiles(ctx, repo, pr)
 		if err != nil {
@@ -325,8 +326,7 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 				"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
 			return aggregateFoldScheduleParticipantRefold, fmt.Errorf("resolve participants for aggregate leader %s#%d: %w", repo, pr, err)
 		}
-		proposedFiles = files
-		leaderReadProposedFiles = true
+		leaderFiles = &aggregatePRFiles{listed: listed, proposed: files}
 	}
 
 	var scope *aggregatePRScope
@@ -334,18 +334,10 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 	// of expectedParticipants.
 	var expectedByEnvironment map[string][]api.ExpectedTenant
 	if len(config.AllowedEnvironments) > 0 {
-		var scopeErr error
-		scope, scopeErr = h.discoverAggregatePRScope(ctx, client, repo, pr, headSHA)
-		if errors.Is(scopeErr, errAggregateHeadMoved) {
-			// The same disposition as a head that was already superseded when
-			// the fold began: a failing aggregate on the old head would gate
-			// nothing, and a leader's bounded re-fold reads the new head.
-			h.logger.Info("aggregate fold stopped because the PR head moved during discovery; the new head's own fold publishes its aggregate",
-				"repo", repo, "pr", pr, "head_sha", headSHA)
-			return aggregateFoldScheduleRefold, nil
-		}
-		if scopeErr != nil {
-			return h.failAggregatesForUnverifiedScope(ctx, client, repo, pr, headSHA, scopeErr)
+		var followUp aggregateFoldFollowUp
+		scope, followUp, err = h.verifiedAggregateScope(ctx, client, repo, pr, headSHA, nil)
+		if scope == nil {
+			return followUp, err
 		}
 		// Each environment's aggregate folds the participants it expects for
 		// that environment. A participant only the listed files select keeps
@@ -388,11 +380,36 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 			return aggregateFoldScheduleRefold, nil
 		}
 	} else if len(dbChecks) == 0 && len(expectedParticipants) == 0 {
-		if leaderReadProposedFiles {
-			return h.settleLeaderAggregateWithNoProposedWork(ctx, client, repo, pr, headSHA, checks, proposedFiles)
+		if leaderFiles != nil {
+			return h.settleLeaderAggregateWithNoProposedWork(ctx, client, repo, pr, headSHA, checks, leaderFiles.proposed)
 		}
-		h.logger.Debug("no per-database checks or expected participants for unscoped aggregate", "repo", repo, "pr", pr)
-		return aggregateFoldNoFollowUp, nil
+		// With nothing stored, this fold would publish nothing and leave the
+		// head's existing Check Run standing, which may be a pass from before
+		// the PR's rows were removed. A database the head expects a result
+		// from therefore blocks as pending; only a verified empty scope stays
+		// silent. A guard block keeps the fold from publishing at all, so it
+		// needs no proof.
+		held, err := h.storedGuardBlockHoldsAggregate(ctx, repo, pr, aggregateSentinel)
+		if err != nil {
+			h.logger.Error("cannot read the stored unscoped aggregate, not publishing aggregate",
+				"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
+			return aggregateFoldScheduleParticipantRefold, err
+		}
+		if held {
+			h.logger.Debug("no per-database checks for unscoped aggregate and a guard block holds it; staying silent", "repo", repo, "pr", pr, "head_sha", headSHA)
+			return aggregateFoldNoFollowUp, nil
+		}
+		scope, followUp, err := h.verifiedAggregateScope(ctx, client, repo, pr, headSHA, nil)
+		if scope == nil {
+			return followUp, err
+		}
+		dbChecks = scope.withPendingChecks(nil, repo, pr, headSHA)
+		if len(dbChecks) == 0 {
+			h.logger.Debug("no per-database checks, expected participants, or expected local results for unscoped aggregate", "repo", repo, "pr", pr, "head_sha", headSHA)
+			return aggregateFoldNoFollowUp, nil
+		}
+		h.logger.Info("unscoped aggregate blocks on databases the PR's head changes with no stored result",
+			"repo", repo, "pr", pr, "head_sha", headSHA, "pending_results", len(dbChecks))
 	}
 
 	checkNameBase := h.aggregateCheckNameForRepo(repo)
@@ -474,6 +491,29 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 		aggChecks := make([]*storage.Check, 0, len(dbChecks)+len(participantChecks))
 		aggChecks = append(aggChecks, dbChecks...)
 		aggChecks = append(aggChecks, participantChecks...)
+		wouldPass, err := h.aggregateWouldPass(ctx, repo, pr, headSHA, aggregateSentinel, aggChecks)
+		if err != nil {
+			h.logger.Error("cannot tell whether the unscoped aggregate would pass, not publishing aggregate",
+				"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
+			return aggregateFoldScheduleParticipantRefold, err
+		}
+		if wouldPass {
+			// Stored rows only say what was planned. Before they pass the
+			// aggregate, verify which local databases the head expects a
+			// result from and fold a pending result for each one with no row
+			// (MG-2). A blocking fold needs no such proof.
+			scope, followUp, err := h.verifiedAggregateScope(ctx, client, repo, pr, headSHA, leaderFiles)
+			if scope == nil {
+				return followUp, err
+			}
+			stored := len(dbChecks)
+			dbChecks = scope.withPendingChecks(dbChecks, repo, pr, headSHA)
+			if len(dbChecks) > stored {
+				h.logger.Info("unscoped aggregate blocks on databases the PR's head changes with no stored result",
+					"repo", repo, "pr", pr, "head_sha", headSHA, "pending_results", len(dbChecks)-stored)
+			}
+			aggChecks = append(slices.Clone(dbChecks), participantChecks...)
+		}
 		if err := h.upsertAggregateCheckRunOnce(ctx, client, repo, pr, headSHA, aggChecks, checkNameBase, aggregateSentinel); err != nil {
 			upsertErrs = append(upsertErrs, err)
 		}
@@ -789,6 +829,49 @@ type aggregateFold struct {
 	progress      rolloutProgress
 }
 
+// aggregateOutcome folds dbChecks into the conclusion and status the
+// aggregate Check Run publishes for headSHA. Rows recorded for another commit
+// are first replaced by blocking placeholders (staleCount counts them), and
+// rows held by a stopped apply fold as waiting on an operator.
+func (h *Handler) aggregateOutcome(ctx context.Context, repo string, pr int, headSHA string, dbChecks []*storage.Check) (contributions []*storage.Check, staleCount int, stopped stoppedApplyIDs, conclusion, status string) {
+	contributions, staleCount = normalizeStaleContributions(dbChecks, headSHA)
+	stopped = h.stoppedAppliesForPR(ctx, repo, pr, contributions)
+	conclusion, status = computeAggregate(contributions, stopped)
+	return contributions, staleCount, stopped, conclusion, status
+}
+
+// guardBlockHoldsAggregate reports whether stored aggregate state carries a
+// PR-level guard block, which keeps a recompute from publishing over it.
+func guardBlockHoldsAggregate(existing *storage.Check) bool {
+	return existing != nil && existing.BlockingReason != ""
+}
+
+// storedGuardBlockHoldsAggregate reads the stored aggregate state for
+// environment and reports whether a guard block keeps a recompute from
+// publishing over it.
+func (h *Handler) storedGuardBlockHoldsAggregate(ctx context.Context, repo string, pr int, environment string) (bool, error) {
+	existing, err := h.service.Storage().Checks().Get(ctx, repo, pr, environment, aggregateSentinel, aggregateSentinel)
+	if err != nil {
+		return false, fmt.Errorf("look up aggregate check for %s#%d (env %s): %w", repo, pr, environment, err)
+	}
+	return guardBlockHoldsAggregate(existing), nil
+}
+
+// aggregateWouldPass reports whether folding checks into the aggregate for
+// environment on headSHA would publish a passing Check Run: no guard block
+// holds the aggregate, and the outcome the fold publishes is a success.
+func (h *Handler) aggregateWouldPass(ctx context.Context, repo string, pr int, headSHA, environment string, checks []*storage.Check) (bool, error) {
+	held, err := h.storedGuardBlockHoldsAggregate(ctx, repo, pr, environment)
+	if err != nil {
+		return false, err
+	}
+	if held {
+		return false, nil
+	}
+	_, _, _, conclusion, status := h.aggregateOutcome(ctx, repo, pr, headSHA, checks)
+	return status == checkStatusCompleted && conclusion == checkConclusionSuccess, nil
+}
+
 // foldAggregateCheckRun folds the given checks into one aggregate and publishes
 // it as a GitHub check run with the specified name.
 //
@@ -836,7 +919,7 @@ func (h *Handler) foldAggregateCheckRun(
 	// closed. Recompute paths (apply completion, participant Check Run events,
 	// manual plans, stale cleanup) do not re-verify the guard condition, so
 	// they must leave both the stored state and the failing Check Run in place.
-	if existing != nil && existing.BlockingReason != "" {
+	if guardBlockHoldsAggregate(existing) {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:   "aggregate_check_sync",
 			Repository:  repo,
@@ -852,9 +935,7 @@ func (h *Handler) foldAggregateCheckRun(
 		return aggregateFold{}, nil
 	}
 
-	contributions, staleCount := normalizeStaleContributions(dbChecks, headSHA)
-	stopped := h.stoppedAppliesForPR(ctx, repo, pr, contributions)
-	conclusion, status := computeAggregate(contributions, stopped)
+	contributions, staleCount, stopped, conclusion, status := h.aggregateOutcome(ctx, repo, pr, headSHA, dbChecks)
 	var ownContributions []*storage.Check
 	for _, contribution := range contributions {
 		if contribution.BlockingReason != prerequisiteContribution {
