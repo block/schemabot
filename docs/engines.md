@@ -61,6 +61,21 @@ It is the same shape as OkHttp and Retrofit: each works on its own, and they wor
 | [Spirit](https://github.com/block/spirit) | MySQL 8.0+ | Tries an instant change first. Otherwise it copies rows and replays changes in parallel, checks every row by checksum before cutover, and resumes from a checkpoint after a crash. `spirit diff` works out the `ALTER` from a directory of `CREATE TABLE` files. |
 | [pg-sprite](https://github.com/block/pg-sprite) | PostgreSQL 14 to 18 | Takes an `ALTER` or a desired `CREATE TABLE` file, works out what it would lock and rewrite, runs the safest sequence that reaches the same end state, and refuses when it cannot prove one. Everyday changes run with short locks; rewriting a whole table is in preview. |
 
+To try a MySQL change with nothing but Spirit, preview it first, then run it online:
+
+```bash
+brew install block/tap/spirit
+spirit diff --source-dsn 'user:pass@tcp(localhost:3306)/app' \
+            --target-alter 'ALTER TABLE orders ADD COLUMN note TEXT'
+spirit migrate --host localhost:3306 --username user --password pass \
+               --database app --statement 'ALTER TABLE orders ADD COLUMN note TEXT'
+```
+
+`diff` lints the change and prints the DDL without running anything; give it `--target-dir` with
+a directory of `CREATE TABLE` files to work out the change from the schema you want. `migrate`
+runs it without blocking reads or writes. Spirit's [usage guide](https://github.com/block/spirit/blob/main/docs/README.md)
+covers the rest.
+
 To preview a PostgreSQL change with nothing but pg-sprite, lint a file offline, then plan the
 change against your real table without running it:
 
