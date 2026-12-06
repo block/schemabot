@@ -220,9 +220,9 @@ func PreviewCommentPlanInvalidIndexRebuild() string {
 }
 
 // PreviewCommentPlanEnumLabels renders a PostgreSQL plan that adds two labels
-// to an enum type. The note beneath each step says a rollback keeps the label,
-// since PostgreSQL cannot remove one, so nobody applies it expecting a
-// rollback to undo it.
+// to an enum type. The note beneath the steps says, once, that a rollback
+// keeps the labels, since PostgreSQL cannot remove one, so nobody applies it
+// expecting a rollback to undo it.
 func PreviewCommentPlanEnumLabels() string {
 	meh := "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';"
 	happy := "ALTER TYPE app.mood ADD VALUE 'happy';"
@@ -234,8 +234,8 @@ func PreviewCommentPlanEnumLabels() string {
 			Keyspace:   "app",
 			Statements: []string{meh, happy},
 			Notes: map[string][]string{
-				meh:   {presentation.RollbackKeepsLabelNote("`'meh'`", "`mood`")},
-				happy: {presentation.RollbackKeepsLabelNote("`'happy'`", "`mood`")},
+				meh:   {presentation.RollbackKeepsLabelNote},
+				happy: {presentation.RollbackKeepsLabelNote},
 			},
 		}},
 	})
