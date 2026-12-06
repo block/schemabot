@@ -1026,6 +1026,55 @@ GET /api/progress/apply/apply-example-42
 The completed task supplies the DDL evidence; the PR URL supplies the review
 context.
 
+A completed step is not always still on the table. When an apply fails or is
+cancelled, SchemaBot removes the constraints its completed steps added that
+would otherwise go on checking the application's writes. Such a step keeps
+`"status": "completed"`, since its statement ran, and adds
+`"constraints_removed": true`; read it as undone, not as part of the schema:
+
+```sh
+schemabot status apply-example-57
+```
+
+Output excerpt:
+
+```text
+~ users: ❌ Failed
+  ALTER TABLE public.users
+      VALIDATE CONSTRAINT users_name_not_null_check;
+
+~ users: ↩ Constraint added, then removed
+  ALTER TABLE public.users
+      ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID;
+```
+
+<details>
+<summary>API equivalent</summary>
+
+```http
+GET /api/progress/apply/apply-example-57
+```
+
+```json
+{
+  "apply_id": "apply-example-57",
+  "state": "failed",
+  "database": "accounts",
+  "tables": [{
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users ADD CONSTRAINT users_name_not_null_check CHECK (name IS NOT NULL) NOT VALID",
+    "status": "completed",
+    "constraints_removed": true
+  }, {
+    "table_name": "users",
+    "ddl": "ALTER TABLE public.users VALIDATE CONSTRAINT users_name_not_null_check",
+    "status": "failed"
+  }]
+}
+```
+
+</details>
+
 `options` lists the options the apply was submitted with, each set to
 `"true"`: `defer_cutover`, `defer_deploy`, `skip_revert`, `allow_unsafe`, and
 `rollback`, which marks an apply that rolls back an earlier one. It is
@@ -1243,7 +1292,7 @@ confirmation only when the key is set and no table is pending:
 
 ```json
 "metadata": {
-  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own"
+  "cancel_decline": "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own"
 }
 ```
 
@@ -1283,19 +1332,21 @@ ever sent, and when the requests cannot be read.
     "operation": "cancel",
     "status": "failed",
     "revision": 0,
-    "error_message": "A running PostgreSQL statement other than an index build cannot be cancelled: it commits or fails on its own",
+    "error_message": "A running PostgreSQL statement other than an index build cannot be interrupted: it commits or fails on its own",
     "requested_by": "cli:alice",
     "settled_at": "2026-03-04T17:22:41Z"
   }
 ]
 ```
 
-`left_constraints` names the constraints a cancelled schema change added and
-could not remove, which still check writes on the target. On PostgreSQL that is
-the helper `CHECK` a cancelled `SET NOT NULL` adds, when a transaction holding
-the table kept the cancel from dropping it. Each entry carries the `deployment`
-whose target holds it, the `table`, the constraint's `name`, its `effect` on
-writes, and the `removal` statement that drops it. `retrying` is `true` while
+`left_constraints` names the constraints a cancelled or failed schema change
+added and could not remove, which still check writes on the target. On
+PostgreSQL that is the helper `CHECK` a `SET NOT NULL` adds, or a constraint
+added `NOT VALID` whose validation failed, when a transaction holding the table
+kept SchemaBot from dropping it. Each entry carries the `deployment` whose
+target holds it, the `table`, the constraint's `name`, its `effect` on writes,
+the `removal` statement that drops it, and the `outcome` of the schema change
+that added it: `cancelled` or `failed`. `retrying` is `true` while
 SchemaBot retries the drop on that deployment, and `next_attempt_at` says when
 the next retry runs. It is `false` once SchemaBot stopped retrying, and
 `stopped_because` says why, such as another apply created on the same
@@ -1317,6 +1368,7 @@ cannot be read; the apply log names the same constraints either way.
     "name": "users_name_not_null_check",
     "effect": "rejects writes that break CHECK (name IS NOT NULL)",
     "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "outcome": "cancelled",
     "retrying": true,
     "next_attempt_at": "2026-03-04T17:31:00Z"
   }
@@ -1341,6 +1393,7 @@ Once a later apply on the deployment stops the retries, the entry names it:
     "name": "users_name_not_null_check",
     "effect": "rejects writes that break CHECK (name IS NOT NULL)",
     "removal": "ALTER TABLE \"public\".\"users\" DROP CONSTRAINT \"users_name_not_null_check\"",
+    "outcome": "cancelled",
     "retrying": false,
     "stopped_because": "apply-7f3c9e2a was created on the same target, and it was planned against the table with the constraint on it",
     "later_apply": "apply-7f3c9e2a"

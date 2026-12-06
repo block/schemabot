@@ -17,6 +17,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/testutil"
 )
@@ -772,7 +773,7 @@ func TestEngineApplyEnumTypeFileCreatesAMissingType(t *testing.T) {
 		Table:     "order_status",
 		Operation: ddl.StatementCreateType,
 		DDL:       "CREATE TYPE public.order_status AS ENUM ('new', 'paid', 'shipped')",
-		Notes:     []string{"Rollback keeps the type `order_status`: a rollback reverses only table changes."},
+		Notes:     []string{presentation.RollbackKeepsTypeNote},
 	}}, plan.Changes[0].TableChanges)
 
 	outcomes := applyPlannedSteps(t, eng, dsn, plan)

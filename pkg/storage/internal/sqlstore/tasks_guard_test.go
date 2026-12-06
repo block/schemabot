@@ -14,8 +14,8 @@ import (
 // on PostgreSQL locks the lease row, and the absence rendering reads the
 // operation's lease through the same gate the reapers use.
 func TestTaskUpdateStatement(t *testing.T) {
-	const sets = "state = ?, error_message = ?, options = ?, attempt = ?, rows_copied = ?, rows_total = ?, progress_percent = ?, eta_seconds = ?, checksum_rows_checked = ?, checksum_rows_total = ?, throttled = ?, throttle_reason = ?, execution_mode = ?, mode_reason = ?, cutover_attempts = ?, is_instant = ?, engine_migration_id = ?, ddl = ?, started_at = ?, completed_at = ?, updated_at = NOW()"
-	const mysqlSets = "t.state = ?, t.error_message = ?, t.options = ?, t.attempt = ?, t.rows_copied = ?, t.rows_total = ?, t.progress_percent = ?, t.eta_seconds = ?, t.checksum_rows_checked = ?, t.checksum_rows_total = ?, t.throttled = ?, t.throttle_reason = ?, t.execution_mode = ?, t.mode_reason = ?, t.cutover_attempts = ?, t.is_instant = ?, t.engine_migration_id = ?, t.ddl = ?, t.started_at = ?, t.completed_at = ?, t.updated_at = NOW()"
+	const sets = "state = ?, error_message = ?, options = ?, attempt = ?, rows_copied = ?, rows_total = ?, progress_percent = ?, eta_seconds = ?, checksum_rows_checked = ?, checksum_rows_total = ?, throttled = ?, throttle_reason = ?, execution_mode = ?, mode_reason = ?, cutover_attempts = ?, constraints_removed = ?, is_instant = ?, engine_migration_id = ?, ddl = ?, started_at = ?, completed_at = ?, updated_at = NOW()"
+	const mysqlSets = "t.state = ?, t.error_message = ?, t.options = ?, t.attempt = ?, t.rows_copied = ?, t.rows_total = ?, t.progress_percent = ?, t.eta_seconds = ?, t.checksum_rows_checked = ?, t.checksum_rows_total = ?, t.throttled = ?, t.throttle_reason = ?, t.execution_mode = ?, t.mode_reason = ?, t.cutover_attempts = ?, t.constraints_removed = ?, t.is_instant = ?, t.engine_migration_id = ?, t.ddl = ?, t.started_at = ?, t.completed_at = ?, t.updated_at = NOW()"
 
 	tests := []struct {
 		name    string

@@ -5324,6 +5324,12 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 		if remoteTask.ErrorMessage != "" {
 			storedTask.ErrorMessage = remoteTask.ErrorMessage
 		}
+		// A release removes a constraint once, before the remote apply settles,
+		// so the mark only ever turns on. A data plane running an older proto
+		// omits the field, which must not clear a mark already mirrored.
+		if remoteTask.ConstraintsRemoved {
+			storedTask.ConstraintsRemoved = true
+		}
 		if state.IsState(storedTask.State, state.Task.Completed) && storedTask.ProgressPercent != 100 {
 			storedTask.ProgressPercent = 100
 		}

@@ -61,8 +61,8 @@ type WatchModel struct {
 	// stoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	stoppedByFreeze *apitypes.FreezeStopRef
-	// leftConstraints are the constraints a cancelled schema change added and
-	// could not remove, empty when it left none.
+	// leftConstraints are the constraints a cancelled or failed schema change
+	// added and could not remove, empty when it left none.
 	leftConstraints []apitypes.LeftConstraint
 	// errorMsg is the error the view shows. It is display text only: a failed
 	// poll the watch is still retrying or a refused control request leaves it
@@ -122,7 +122,7 @@ type progressMsg struct {
 	deferCutover bool                      // the apply waits for an operator at each cutover
 	rollback     bool                      // the apply is a rollback of an earlier one
 	stoppedBy    *apitypes.FreezeStopRef   // the freeze that stopped the apply, nil when none did
-	left         []apitypes.LeftConstraint // constraints a cancelled schema change could not remove
+	left         []apitypes.LeftConstraint // constraints a cancelled or failed schema change could not remove
 	errorMsg     string                    // Human-readable error message
 	failed       bool                      // true when the API call didn't return usable progress data
 	retryable    bool                      // when failed, whether the TUI should keep polling

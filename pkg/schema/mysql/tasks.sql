@@ -32,6 +32,7 @@ CREATE TABLE `tasks` (
   `execution_mode` varchar(50) NOT NULL DEFAULT '',
   `mode_reason` text,
   `cutover_attempts` int NOT NULL DEFAULT '0',
+  `constraints_removed` tinyint(1) NOT NULL DEFAULT '0',
   `is_instant` tinyint(1) DEFAULT '0',
   `engine_migration_id` varchar(255) DEFAULT NULL,
   `plan_change_ordinal` int NOT NULL DEFAULT '0',

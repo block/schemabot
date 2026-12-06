@@ -4319,8 +4319,12 @@ func (c *LocalClient) TableOwner() string {
 // recordedStateOverride returns the recorded state a progress answer reports
 // in place of the state its tasks derive: a setup phase, which task states
 // cannot express, and a retryable pause or terminal verdict, which the drive
-// records before every task row reflects it. Any other recorded state leaves
-// the task-derived state standing.
+// records before every task row reflects it. A drive also settles every task
+// before it records the apply's outcome, and does work in between, such as
+// removing the constraints a failed apply added, so tasks that read as
+// finished under a record still running answer running: a reader that took
+// them as the outcome would stop following the apply before that work lands.
+// Any other recorded state leaves the task-derived state standing.
 func recordedStateOverride(taskDerived, recorded string) string {
 	switch {
 	case state.IsSetupPhase(recorded):
@@ -4329,8 +4333,16 @@ func recordedStateOverride(taskDerived, recorded string) string {
 		return recorded
 	case state.IsTerminalApplyState(recorded):
 		return recorded
+	case outcomeNotYetRecorded(taskDerived, recorded):
+		return recorded
 	}
 	return taskDerived
+}
+
+// outcomeNotYetRecorded reports whether the tasks read as finished while the
+// drive has not recorded the apply's outcome yet.
+func outcomeNotYetRecorded(taskDerived, recorded string) bool {
+	return state.IsTerminalApplyState(taskDerived) && state.IsState(recorded, state.Apply.Running)
 }
 
 // notAnOperationOfApplyError is applyOperationOfApply's answer that the id a
@@ -4574,6 +4586,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		tp.ChecksumRowsTotal = t.ChecksumRowsTotal
 		tp.Throttled = t.Throttled
 		tp.ThrottleReason = t.ThrottleReason
+		tp.ConstraintsRemoved = t.ConstraintsRemoved
 		// For Spirit the stored figure is the runner-wide remaining-copy
 		// estimate stamped on every still-copying table (see
 		// buildSpiritTableProgress), so in a multi-table apply each table

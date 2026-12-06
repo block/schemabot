@@ -93,15 +93,16 @@ func controlRejectionSection(ctx context.Context, stor storage.Storage, logger c
 }
 
 // namesDeployments reports whether a summary names the deployment of each
-// constraint a cancelled schema change left: when the apply ran on more than
-// one, and when its operations could not be read, so the summary cannot tell.
+// constraint a cancelled or failed schema change left: when the apply ran on
+// more than one, and when its operations could not be read, so the summary
+// cannot tell.
 func namesDeployments(ops []*storage.ApplyOperation, opsErr error) bool {
 	return opsErr != nil || len(ops) > 1
 }
 
 // leftConstraintsSection returns the rendered section naming the constraints
-// a cancelled schema change left, or nothing when the comment has no room for
-// it under the GitHub comment size limit. The apply log names the same
+// a cancelled or failed schema change left, or nothing when the comment has no
+// room for it under the GitHub comment size limit. The apply log names the same
 // constraints and their drops, so a comment posted without the section still
 // leaves the operator a way to find them.
 func leftConstraintsSection(section string, logger controlRejectionLogger, apply *storage.Apply, baseBody string) string {
@@ -109,7 +110,7 @@ func leftConstraintsSection(section string, logger controlRejectionLogger, apply
 		return ""
 	}
 	if len(baseBody)+len(section) > templates.GitHubIssueCommentMaxChars-templates.CommentChromeHeadroom {
-		logger.Error("comment body leaves no room for the constraints a cancelled schema change left under the GitHub comment size limit; posting without them",
+		logger.Error("comment body leaves no room for the constraints a cancelled or failed schema change left under the GitHub comment size limit; posting without them",
 			append(apply.LogAttrs(), "comment_chars", len(baseBody))...)
 		return ""
 	}
