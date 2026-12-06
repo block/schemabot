@@ -172,3 +172,42 @@ func TestAWSSetupNameFlag(t *testing.T) {
 	assert.Empty(t, awsSetupFlags{Name: defaultAWSSetupName}.nameFlag())
 	assert.Equal(t, " --name team", awsSetupFlags{Name: "team"}.nameFlag())
 }
+
+// A destroyed setup no longer holds its name: the next create may use the
+// other database, and status and destroy say it is gone.
+func TestAWSDestroyedSetupFreesItsName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	destroyed := &awsSetup{Settings: awsdeploy.Settings{Name: "schemabot", Engine: "postgres", Region: "us-west-2"}, Destroyed: true}
+	assert.Nil(t, liveAWSSetup(destroyed))
+
+	cmd := &AWSCreateCmd{awsSetupFlags: awsSetupFlags{Name: "schemabot"}, Type: "mysql"}
+	engine, err := cmd.engine(liveAWSSetup(destroyed))
+	require.NoError(t, err)
+	assert.Equal(t, "mysql", engine)
+
+	dir, err := awsSetupDir("schemabot")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, writeAWSSetup(dir, *destroyed))
+	_, _, err = loadAWSSetup("schemabot")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schemabot was destroyed; `schemabot aws create --name schemabot` makes it again")
+}
+
+// An existing setup stays in the account and region that hold its state:
+// other credentials or another region are refused before anything is
+// created or written.
+func TestAWSCreateRefusesToMoveASetup(t *testing.T) {
+	setup := awsSetup{Settings: awsdeploy.Settings{
+		Name: "schemabot", Region: "us-west-2", Bucket: awsdeploy.StateBucketName("123456789012", "us-west-2"),
+	}}
+	require.NoError(t, setup.refuseMove("123456789012", "us-west-2"))
+
+	err := setup.refuseMove("123456789012", "eu-west-1")
+	require.Error(t, err)
+	assert.Equal(t, "schemabot is in us-west-2, not eu-west-1; pass --region us-west-2, or use another --name", err.Error())
+
+	err = setup.refuseMove("210987654321", "us-west-2")
+	require.Error(t, err)
+	assert.Equal(t, "schemabot keeps its state in schemabot-tfstate-123456789012-us-west-2, in another AWS account than 210987654321; sign in to the account that created it, or use another --name", err.Error())
+}
