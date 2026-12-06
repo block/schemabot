@@ -18,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 // An operation lease scopes a task update to the task's own operation and is
@@ -1035,7 +1034,7 @@ func TestMySQLUpsertShardProgressKeepsOneRowPerShard(t *testing.T) {
 }
 
 func TestPostgresUpsertShardProgressKeepsOneRowPerShard(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "shard_row_unique")
+	db, _, _ := startStoragePostgres(t, "shard_row_unique")
 	applyPostgresTestSchema(t, db)
 	testUpsertShardProgressKeepsOneRowPerShard(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)

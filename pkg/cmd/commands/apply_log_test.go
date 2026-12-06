@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -155,6 +156,7 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 		pct        int32
 		wantMsg    string
 		wantFields []string
+		skipFields []string
 	}{
 		{
 			name:       "completed",
@@ -194,6 +196,13 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 			wantFields: []string{"table=users"},
 		},
 		{
+			name:       "retrying",
+			status:     state.Apply.FailedRetryable,
+			wantMsg:    "Table retrying",
+			wantFields: []string{"table=users"},
+			skipFields: []string{"reason=", "status="},
+		},
+		{
 			name:       "stopped with progress",
 			status:     state.Apply.Stopped,
 			pct:        45,
@@ -231,6 +240,9 @@ func TestLogEmitter_EmitTableStateChange(t *testing.T) {
 			assert.Contains(t, plain, tt.wantMsg)
 			for _, field := range tt.wantFields {
 				assert.Contains(t, plain, field)
+			}
+			for _, field := range tt.skipFields {
+				assert.NotContains(t, plain, field)
 			}
 			// task_id is filtered from output
 			assert.NotContains(t, plain, "task_id=")
@@ -472,6 +484,55 @@ func runLogProgress(t *testing.T, frames ...*apitypes.ProgressResponse) string {
 	require.NoError(t, watchErr)
 	require.Equal(t, len(frames), polls)
 	return stripANSI(output)
+}
+
+// The watch attaches while two PostgreSQL steps wait to retry, after one of
+// them waited out its lock budget. Each table says it is retrying from the
+// first poll, and the apply's reason prints once, as an apply line, since the
+// apply carries one error for the whole attempt rather than one per table.
+// The server records that error first behind the failed table's name and then
+// bare, and the two still print as one reason: the table's own error when one
+// table is retrying, and the reason with the table's name when several are,
+// since only it says which of them failed.
+// The next attempt then completes.
+func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
+	const reason = "the step did not run: another session held a conflicting lock"
+	retrying := func(name string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{TableName: name, Keyspace: "public", TaskID: "task-" + name, Status: state.Task.FailedRetryable}
+	}
+	completed := func(name string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{TableName: name, Keyspace: "public", TaskID: "task-" + name, Status: state.Task.Completed}
+	}
+	waiting := func(errorMessage string, tables ...*apitypes.TableProgressResponse) *apitypes.ProgressResponse {
+		return &apitypes.ProgressResponse{ApplyID: "apply-retry", State: state.Apply.FailedRetryable, ErrorMessage: errorMessage, Tables: tables}
+	}
+	done := func(tables ...*apitypes.TableProgressResponse) *apitypes.ProgressResponse {
+		return &apitypes.ProgressResponse{ApplyID: "apply-retry", State: state.Apply.Completed, Tables: tables}
+	}
+
+	t.Run("one table retrying", func(t *testing.T) {
+		output := runLogProgress(t,
+			waiting(presentation.TableFailedReason("orders", reason), retrying("orders"), completed("users")),
+			waiting(reason, retrying("orders"), completed("users")),
+			done(completed("orders"), completed("users")))
+		assert.Contains(t, output, "Table retrying table=orders")
+		assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
+		assert.Contains(t, output, `Retrying reason="`+reason+`"`, "the retrying table is named on its own line")
+		assert.NotContains(t, output, "failed:")
+		assert.NotRegexp(t, `Table retrying[^\n]*reason=`, output, "no table is given the apply's reason")
+	})
+
+	t.Run("several tables retrying", func(t *testing.T) {
+		output := runLogProgress(t,
+			waiting(presentation.TableFailedReason("orders", reason), retrying("orders"), retrying("users")),
+			waiting(reason, retrying("orders"), retrying("users")),
+			done(completed("orders"), completed("users")))
+		assert.Contains(t, output, "Table retrying table=orders")
+		assert.Contains(t, output, "Table retrying table=users")
+		assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
+		assert.Contains(t, output, `Retrying reason="table orders failed: `+reason+`"`, "only the reason says which of the retrying tables failed")
+		assert.Contains(t, output, "Table complete table=users")
+	})
 }
 
 // The log-line watcher prints what the server sends: the apply ID, the deploy

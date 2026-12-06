@@ -257,8 +257,8 @@ func (s *recordingWebhookEventStore) InboxStats(context.Context) (*storage.Webho
 	return nil, errors.New("InboxStats not implemented by recordingWebhookEventStore")
 }
 
-func (s *recordingWebhookEventStore) DeleteTerminalOlderThan(context.Context, time.Duration, int) (int64, error) {
-	return 0, errors.New("DeleteTerminalOlderThan not implemented by recordingWebhookEventStore")
+func (s *recordingWebhookEventStore) DeleteTerminalOlderThan(_ context.Context, _ time.Duration, _ int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {
+	return 0, after, errors.New("DeleteTerminalOlderThan not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) CountTerminalOlderThan(context.Context, time.Duration) (int64, error) {
@@ -1720,6 +1720,33 @@ func TestDurableWebhookDriverNamesTheUnreachableDeploymentAtAttemptCap(t *testin
 		"Comment the command again once that deployment is healthy; the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "10.0.4.17")
 	assert.NotContains(t, body, "connection refused")
+}
+
+// An apply that kept failing because its pull request is past GitHub's
+// changed-file cap is answered, once its retries run out, with the split the
+// author needs, since running the command again returns the same list.
+func TestDurableWebhookDriverNamesThePRFileCapAtAttemptCap(t *testing.T) {
+	event := durableIssueCommentEvent("schemabot apply -e staging")
+	event.Attempts = maxDurableWebhookAttempts - 1
+	store := newScriptedWebhookEventStore(event)
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 1)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
+	installClient := ghclient.NewInstallationClient(client, testLogger())
+	h := newDurableDriverHandler(t, store, nil, &fakeClientFactory{client: installClient})
+	h.durableWebhookProcessOverride = func(context.Context, *storage.WebhookEvent) (bool, error) {
+		return true, fmt.Errorf("apply command managed-schema check octocat/hello-world#7: list PR files for octocat/hello-world#7 reached GitHub API limit: %w", ghclient.ErrPRFilesIncomplete)
+	}
+
+	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+	<-store.failed
+	body := requireComment(t, comments, "terminal command answer")
+	assert.Contains(t, body, "Apply Failed")
+	assert.Contains(t, body, "SchemaBot could not complete this command. "+prFileCapExceededSentence+
+		" Running the command again returns the same list. "+prFileCapSplitAdvice)
+	assert.NotContains(t, body, rerunAdvice)
+	assert.NotContains(t, body, "GitHub API limit")
 }
 
 // Retry exhaustion for non-command deliveries remains operator-facing only

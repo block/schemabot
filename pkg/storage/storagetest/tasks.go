@@ -484,6 +484,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		got.Throttled = true
 		got.ThrottleReason = "replica lag"
 		got.CutoverAttempts = 3
+		got.ConstraintsRemoved = true
 		got.IsInstant = true
 		got.EngineMigrationID = "engine-task-1"
 		got.DDL = "ALTER TABLE `app_b`.`users` ADD COLUMN `email` varchar(255)"
@@ -505,6 +506,7 @@ CREATE TABLE app.refunds (id bigint PRIMARY KEY, kind app.refund_kind);`)
 		assert.True(t, updated.Throttled)
 		assert.Equal(t, "replica lag", updated.ThrottleReason)
 		assert.Equal(t, 3, updated.CutoverAttempts)
+		assert.True(t, updated.ConstraintsRemoved)
 		assert.True(t, updated.IsInstant)
 		assert.Equal(t, "engine-task-1", updated.EngineMigrationID)
 		assert.Equal(t, "ALTER TABLE `app_b`.`users` ADD COLUMN `email` varchar(255)", updated.DDL,
