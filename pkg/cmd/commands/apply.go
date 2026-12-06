@@ -786,11 +786,23 @@ func blockedPlanError(command string, plan *apitypes.PlanResponse, listed bool) 
 	if len(changes) == 0 {
 		return nil
 	}
-	refused := fmt.Sprintf("%s refused: %s the engine refuses to execute", command, templates.BlockedChangeCount(changes))
+	count := templates.BlockedChangeCount(changes)
+	where := ""
 	if listed {
-		return fmt.Errorf("%s (listed above)", refused)
+		where = " (listed above)"
 	}
-	return fmt.Errorf("%s:\n%s", refused, strings.Join(templates.BlockedChangeLines(changes), "\n"))
+	reason := "each reason names"
+	if count == "1 change" {
+		reason = "its reason names"
+	}
+	summary := fmt.Sprintf("nothing was applied, because the engine refuses to execute %s%s. Make the fix %s, then plan again.", count, where, reason)
+	if command == "rollback" {
+		summary = fmt.Sprintf("nothing was rolled back, because the engine refuses to execute %s%s. Make the fix %s, then run the rollback again.", count, where, reason)
+	}
+	if !listed {
+		summary += "\n" + strings.Join(templates.BlockedChangeLines(changes), "\n")
+	}
+	return &PlanBlockedError{Summary: summary}
 }
 
 // rolloutAttentionSummary names each rollout member that needs attention with

@@ -98,6 +98,22 @@ func authoredMessageSamples(t *testing.T) []authoredMessageSample {
 	add("freeze get, unknown freeze", apitypes.ErrCodeNotFound, decodeErrorMessage(t, rec, http.StatusNotFound, apitypes.ErrCodeNotFound))
 	add("override request, unknown request", apitypes.ErrCodeNotFound, overrideRequestNotFoundMessage("override-missing"))
 
+	// route_not_configured: a pull or plan naming a database or environment
+	// this server does not configure.
+	for name, body := range map[string]string{
+		"pull, unknown database":    `{"database":"nonexistent","environment":"production","type":"cockroach"}`,
+		"pull, unknown environment": `{"database":"orders","environment":"sandbox","type":"cockroach"}`,
+	} {
+		routeSvc := newTypeVocabularyService(t, &mockStorage{}, &mockTernClient{}, "orders", "cockroach", "primary")
+		routeMux := http.NewServeMux()
+		routeSvc.ConfigureRoutes(routeMux)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pull", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		routeMux.ServeHTTP(rec, req)
+		add(name, apitypes.ErrCodeRouteNotConfigured, decodeErrorMessage(t, rec, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured))
+	}
+
 	// active_apply_exists: the apply holding the target, in each state that
 	// has its own remedy, and a drop of an apply's working table.
 	add("active apply, holder unknown", apitypes.ErrCodeActiveApplyExists, activeApplyConflictMessage(errors.New("store refused the apply")))

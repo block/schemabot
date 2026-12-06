@@ -128,6 +128,7 @@ const (
 	ErrCodeDeferredCutoverCapacity = "deferred_cutover_capacity" // --defer-cutover refused: the apply would hold more drivers at its cutover than are left for deferred work; apply without the flag
 	ErrCodeChangeGateRefused       = "change_gate_refused"       // Apply, start or cutover refused by a change gate, such as a freeze; the blockers say why
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
+	ErrCodeRouteNotConfigured      = "route_not_configured"      // Plan or pull names a database or environment this server does not configure; the message says where the configured ones are
 	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
 )
 
@@ -179,6 +180,7 @@ var authoredErrorCodes = map[string]bool{
 	ErrCodeDeferredCutoverCapacity: true,
 	ErrCodeChangeGateRefused:       true,
 	ErrCodeChangeGateUnavailable:   true,
+	ErrCodeRouteNotConfigured:      true,
 }
 
 // IsAuthoredErrorCode reports whether the server writes the message sent under
