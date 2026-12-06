@@ -2435,6 +2435,9 @@ const (
 type StopResponse struct {
 	Accepted     bool   `json:"accepted"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// StoppedCount is the number of tables the stop acts on, and SkippedCount
+	// the tables that had already finished. A table is one table on one
+	// rollout member, however many tasks it carries.
 	StoppedCount int64  `json:"stopped_count"`
 	SkippedCount int64  `json:"skipped_count"`
 	Status       string `json:"status,omitempty"`
@@ -2442,8 +2445,11 @@ type StopResponse struct {
 
 // CancelResponse is the HTTP response for POST /api/cancel.
 type CancelResponse struct {
-	Accepted       bool   `json:"accepted"`
-	ErrorMessage   string `json:"error_message,omitempty"`
+	Accepted     bool   `json:"accepted"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	// CancelledCount is the number of tables the cancel acts on, and
+	// SkippedCount the tables that had already finished. A table is one table
+	// on one rollout member, however many tasks it carries.
 	CancelledCount int64  `json:"cancelled_count"`
 	SkippedCount   int64  `json:"skipped_count"`
 	Status         string `json:"status,omitempty"`
@@ -2460,6 +2466,9 @@ type StartResponse struct {
 	Accepted     bool   `json:"accepted"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
+	// SkippedCount is the number of tables that had already finished, and
+	// StartedCount the tables the start resumes. A table is one table on one
+	// rollout member, however many tasks it carries.
 	SkippedCount int64  `json:"skipped_count"`
 	Status       string `json:"status,omitempty"`
 	StartedCount int64  `json:"started_count"`
@@ -2519,13 +2528,13 @@ type ProgressResponse struct {
 	// against this apply, so a caller that issued one can tell whether it took
 	// effect. Set only on apply-id lookups.
 	ControlRequests []ControlRequestOutcome `json:"control_requests,omitempty"`
-	// LeftConstraints names the constraints a cancelled schema change added
+	// LeftConstraints names the constraints a cancelled or failed schema change added
 	// and could not remove, which still check writes on the target. Empty
 	// when nothing it added is left.
 	LeftConstraints []LeftConstraint `json:"left_constraints,omitempty"`
 }
 
-// LeftConstraint is one constraint a cancelled schema change left on a live
+// LeftConstraint is one constraint a cancelled or failed schema change left on a live
 // table, and what SchemaBot is doing about it.
 type LeftConstraint struct {
 	// Deployment is the deployment whose target holds the constraint.
@@ -2538,6 +2547,9 @@ type LeftConstraint struct {
 	Effect string `json:"effect"`
 	// Removal is the statement that drops it.
 	Removal string `json:"removal"`
+	// Outcome is how the schema change that added it ended: "cancelled" or
+	// "failed".
+	Outcome string `json:"outcome"`
 	// Retrying reports that SchemaBot still retries dropping it. It is false
 	// once SchemaBot stopped retrying, which leaves the drop to the operator.
 	Retrying bool `json:"retrying"`

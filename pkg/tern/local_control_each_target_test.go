@@ -429,7 +429,7 @@ func TestLocalClient_StopRecordsEachTargetsOwnProgress(t *testing.T) {
 	resp, err := client.stopOwnedApply(t.Context(), &ternv1.StopRequest{ApplyId: apply.ApplyIdentifier}, "")
 
 	require.NoError(t, err)
-	assert.Equal(t, int64(2), resp.StoppedCount)
+	assert.Equal(t, int64(1), resp.StoppedCount, "the two shards of orders are one table")
 	assert.Equal(t, int64(100), tasks[0].RowsCopied, "shard -40")
 	assert.Equal(t, 10, int(tasks[0].ProgressPercent), "shard -40")
 	assert.Equal(t, int64(700), tasks[1].RowsCopied, "shard 40-80")
