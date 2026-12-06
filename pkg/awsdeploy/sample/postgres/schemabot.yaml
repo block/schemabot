@@ -1,0 +1,2 @@
+database: shop
+type: postgres

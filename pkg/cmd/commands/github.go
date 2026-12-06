@@ -37,6 +37,10 @@ type GitHubCreateAppCmd struct {
 	NoBrowser  bool   `name:"no-browser" help:"Print the setup URL instead of opening a browser"`
 	SchemaDir  string `name:"schema-dir" short:"s" default:"schema" help:"Schema files a test repository starts with, if you ask the setup page for one"`
 
+	// schemaFiles, when set, are the files a test repository starts with,
+	// keyed by their path under schema/, instead of SchemaDir's.
+	schemaFiles map[string]string
+
 	// Test seams: zero in production, where they default to the real
 	// implementations.
 	run            func(context.Context, githubmanifest.Config) (githubmanifest.Saved, error)
@@ -50,17 +54,34 @@ type GitHubCreateAppCmd struct {
 // Run creates the App, saves its credentials under
 // ~/.schemabot/credentials, and prints the server config that uses them.
 func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
-	out := cmd.out
-	if out == nil {
-		out = os.Stdout
-	}
-	name, err := cmd.appName()
+	saved, err := cmd.create(ctx)
 	if err != nil {
 		return err
 	}
 	dir, err := cmd.resolveCredentialsDir()
 	if err != nil {
 		return err
+	}
+	return writeCreatedApp(cmd.output(), saved, cmd.WebhookURL, configIntro(dir, saved))
+}
+
+func (cmd *GitHubCreateAppCmd) output() io.Writer {
+	if cmd.out == nil {
+		return os.Stdout
+	}
+	return cmd.out
+}
+
+// create runs the manifest flow and returns the App it saved.
+func (cmd *GitHubCreateAppCmd) create(ctx context.Context) (githubmanifest.Saved, error) {
+	out := cmd.output()
+	name, err := cmd.appName()
+	if err != nil {
+		return githubmanifest.Saved{}, err
+	}
+	dir, err := cmd.resolveCredentialsDir()
+	if err != nil {
+		return githubmanifest.Saved{}, err
 	}
 	open := func(url string) error {
 		if err := printSetupURL(out, url); err != nil {
@@ -85,13 +106,18 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 
 	opts := githubmanifest.Options{Name: name, Org: cmd.Org, WebhookURL: cmd.WebhookURL}
 	if err := opts.Validate(); err != nil {
-		return err
+		return githubmanifest.Saved{}, err
 	}
 	if _, err := fmt.Fprintf(out, "Creating GitHub App %s. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.\n\n", name); err != nil {
-		return fmt.Errorf("print the setup steps: %w", err)
+		return githubmanifest.Saved{}, fmt.Errorf("print the setup steps: %w", err)
 	}
 
-	offer := testRepoOffer(ctx, cmd.SchemaDir, gh, lookPath, out)
+	var offer *githubmanifest.TestRepoOffer
+	if cmd.schemaFiles != nil {
+		offer = testRepoOfferFor(ctx, cmd.schemaFiles, gh, lookPath, out)
+	} else {
+		offer = testRepoOffer(ctx, cmd.SchemaDir, gh, lookPath, out)
+	}
 	ctx, cancel := context.WithTimeout(ctx, createAppTimeout)
 	defer cancel()
 	saved, err := run(ctx, githubmanifest.Config{
@@ -109,9 +135,9 @@ func (cmd *GitHubCreateAppCmd) Run(ctx context.Context) error {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("create GitHub App %s: %w", name, err)
+		return githubmanifest.Saved{}, fmt.Errorf("create GitHub App %s: %w", name, err)
 	}
-	return writeCreatedApp(out, saved, cmd.WebhookURL, configIntro(dir, saved))
+	return saved, nil
 }
 
 // configIntro introduces the github: config block. schemabot serve uses a
