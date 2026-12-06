@@ -263,7 +263,7 @@ func colorizeDiffLine(line string) string {
 // table name on its own line with change symbol, DDL indented below. The
 // consecutive statements that change one table print under one name, in the
 // order the apply runs them, with the change's callouts once beneath them
-// (presentation.ChangeCallouts), as the PR comment shows them in one block.
+// (presentation.SectionCallouts), as the PR comment shows them in one block.
 //
 // The table name and the DDL come from the schema files, which are written by
 // whoever opened the PR rather than the operator reading the plan, so their
@@ -274,17 +274,25 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	if dialect == schema.DialectMySQL {
 		combined = combineAlterStatements(changes)
 	}
-	for _, change := range groupTableChanges(combined) {
+	grouped := groupTableChanges(combined)
+	sectionSteps := make([][]presentation.ChangeStep, len(grouped))
+	for i, change := range grouped {
+		steps := make([]presentation.ChangeStep, len(change))
+		for j, statement := range change {
+			steps[j] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
+		}
+		sectionSteps[i] = steps
+	}
+	callouts := presentation.SectionCallouts(sectionSteps)
+	for i, change := range grouped {
 		// Table name line: "     ~ tablename:"
 		fmt.Printf(indentTable+"%s%s\n", progressSymbol(change[0].ChangeType), ui.TerminalSafeLine(change[0].TableName))
-		steps := make([]presentation.ChangeStep, len(change))
-		for i, statement := range change {
+		for _, statement := range change {
 			// DDL uses the target dialect; only MySQL statements are combined.
 			fmt.Print(formatProgressDDLForDialect(dialect, statement.DDL))
-			steps[i] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
 		}
 		// Callouts follow the statements as text, outside their SQL (UX-10).
-		for _, line := range presentation.ChangeCallouts(steps) {
+		for _, line := range callouts[i] {
 			fmt.Println(indentContent + calloutIndent(line) + line)
 		}
 		fmt.Println()

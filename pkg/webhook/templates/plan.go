@@ -2885,18 +2885,22 @@ func writePlanDDLBlocks(sb *strings.Builder, statements []string, dialect schema
 }
 
 // writeLabeledPlanDDLBlocks writes the blocks writePlanDDLBlocks does, with
-// each change's callouts (presentation.ChangeCallouts) as text beneath its
+// each change's callouts (presentation.SectionCallouts) as text beneath its
 // block. They stay outside the SQL, so the block holds only what the apply
 // runs (UX-10).
 func writeLabeledPlanDDLBlocks(sb *strings.Builder, statements []string, tables map[string]string, catalogOnly map[string]bool, notes map[string][]string, dialect schema.Dialect, budget *ddlBlockBudget) {
 	changes := planChangeStatements(statements, tables, dialect)
-	callouts := make([]string, len(changes))
+	sectionSteps := make([][]presentation.ChangeStep, len(changes))
 	for i, change := range changes {
 		steps := make([]presentation.ChangeStep, len(change))
 		for j, stmt := range change {
 			steps[j] = presentation.ChangeStep{CatalogOnly: catalogOnly[stmt], Notes: notes[stmt]}
 		}
-		if lines := presentation.ChangeCallouts(steps); len(lines) > 0 {
+		sectionSteps[i] = steps
+	}
+	callouts := make([]string, len(changes))
+	for i, lines := range presentation.SectionCallouts(sectionSteps) {
+		if len(lines) > 0 {
 			callouts[i] = "\n" + strings.Join(lines, "\n") + "\n"
 		}
 	}
