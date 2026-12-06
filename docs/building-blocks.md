@@ -29,7 +29,8 @@ spirit migrate --host localhost:3306 --username user --password pass \
 
 Or describe the schema you want and let Spirit work out the statement. Keep a directory of
 `CREATE TABLE` files, edit one, and `diff` prints the DDL that moves the live database there,
-linted, without running anything. Pass that DDL to `migrate --statement` to run it:
+linted, without running anything. Pass that DDL to `migrate --statement` to run it, one
+statement at a time or several `ALTER TABLE`s together:
 
 ```bash
 spirit diff --source-dsn 'user:pass@tcp(localhost:3306)/app' --target-dir schema/
