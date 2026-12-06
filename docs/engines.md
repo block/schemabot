@@ -58,8 +58,8 @@ It is the same shape as OkHttp and Retrofit: each works on its own, and they wor
 
 | Engine | Database | On its own |
 |---|---|---|
-| [Spirit](https://github.com/block/spirit) | MySQL 8.0+ | Tries an instant change first. Otherwise it copies rows and replays changes in parallel, checks every row by checksum before cutover, and resumes from a checkpoint after a crash. |
-| [pg-sprite](https://github.com/block/pg-sprite) | PostgreSQL 14 to 18 | Works out what a change would lock and rewrite, runs the safest sequence that reaches the same end state, and refuses when it cannot prove one. Everyday changes run with short locks; rewriting a whole table is in preview. |
+| [Spirit](https://github.com/block/spirit) | MySQL 8.0+ | Tries an instant change first. Otherwise it copies rows and replays changes in parallel, checks every row by checksum before cutover, and resumes from a checkpoint after a crash. `spirit diff` works out the `ALTER` from a directory of `CREATE TABLE` files. |
+| [pg-sprite](https://github.com/block/pg-sprite) | PostgreSQL 14 to 18 | Takes an `ALTER` or a desired `CREATE TABLE` file, works out what it would lock and rewrite, runs the safest sequence that reaches the same end state, and refuses when it cannot prove one. Everyday changes run with short locks; rewriting a whole table is in preview. |
 
 To preview a PostgreSQL change with nothing but pg-sprite, lint a file offline, then plan the
 change against your real table without running it:
@@ -78,7 +78,7 @@ from there to running it.
 Use an engine directly when you have a change to run by hand. Use SchemaBot when you want
 everything around the change:
 
-- **Declarative, GitOps-driven changes:** your repository is the source of truth, and SchemaBot works out each change from it.
+- **GitOps:** your repository is the source of truth for every environment, and each change follows from a commit.
 - **Guardrails:** lint, review gates, and policies, enforced by the server.
 - **Environments:** promotion through them in order, staging before production.
 - **Control:** follow progress, then stop, time the cutover, cancel, or roll back where the engine supports it.
