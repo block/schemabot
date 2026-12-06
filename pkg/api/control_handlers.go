@@ -742,19 +742,12 @@ func (s *Service) rejectStartSentBeforeLatestStop(ctx context.Context, apply *st
 			append(apply.LogAttrs(), "requested_by", caller)...)
 		return nil
 	}
-	if !startSentBeforeStop(sentAt, stopSentAt) {
+	if !storage.StartSentNoLaterThanStop(sentAt, stopSentAt) {
 		return nil
 	}
 	s.logger.Info("start rejected: the apply's latest stop was sent after it",
 		append(apply.LogAttrs(), "requested_by", caller, "start_sent_at", sentAt, "stop_sent_at", stopSentAt, "stopped_by", stop.RequestedBy)...)
 	return controlConflictCodef(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped")
-}
-
-// startSentBeforeStop reports whether a start sent at startSentAt was sent no
-// later than a stop sent at stopSentAt. A tie goes to the stop, as stop wins
-// (CO-4).
-func startSentBeforeStop(startSentAt, stopSentAt time.Time) bool {
-	return !startSentAt.After(stopSentAt)
 }
 
 // decodeControlRequest decodes a control request (stop/start/cutover),
@@ -2335,7 +2328,9 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 // an operator's start may be queued behind it that no driver has acted on yet,
 // and the stop must win over that start (CO-4): it withdraws the start in the
 // same write that records the stop, so no claim can resume the apply. With no
-// start queued there is nothing to stop and the stop is refused (CO-6).
+// start queued there is nothing to stop and the stop is refused (CO-6), but
+// the same write records when it was sent, so a start sent before it is still
+// refused.
 //
 // A claim may resume the apply between the caller's read and the write, which
 // leaves the start to the drive it resumed. resumed is then the reloaded apply,
@@ -2382,12 +2377,10 @@ func (s *Service) stopQueuedStart(ctx context.Context, apply *storage.Apply, cal
 		s.logger.Info("stop withdrew the queued start of a stopped apply and is pending for the drive that already claimed an operation", attrs...)
 		return &ternv1.StopResponse{Accepted: true, StoppedCount: stoppedCount, SkippedCount: skippedCount}, stopResponseStatusLeftToClaimedDrive, nil, nil
 	case storage.QueuedStartNone:
-		s.logger.Info("stop rejected: the apply is already stopped and no start is queued", attrs...)
-		// The stop still counts as the latest one sent, so a start sent
-		// before it that arrives later leaves the apply stopped.
-		if err := s.recordStopInEffectSentAt(ctx, apply, caller, sentAt); err != nil {
-			return nil, "", nil, err
-		}
+		// StopQueuedStart recorded this stop's sent time under the apply
+		// lock: it is still the latest stop sent, so a start sent before it
+		// that arrives later leaves the apply stopped.
+		s.logger.Info("stop rejected: the apply is already stopped and no start is queued; its sent time is recorded", attrs...)
 		return nil, "", nil, controlConflictCodef(apitypes.ErrCodeAlreadyStopped, "schema change is already stopped")
 	case storage.QueuedStartApplyNotStopped:
 		resumed, err := s.storage.Applies().Get(ctx, apply.ID)
@@ -2577,9 +2570,9 @@ func stopRequestMetadata(apply *storage.Apply, stoppedCount, skippedCount int64,
 }
 
 // recordStopInEffectSentAt records sentAt on the apply's stop request for a
-// stop that wrote no request of its own because one was already in effect:
-// a stop already pending, or an apply already stopped with no start queued.
-// It is still the latest stop the operator sent, so a start sent before it
+// stop that wrote no request of its own because a stop was already pending.
+// (A stop of an apply already stopped with no start queued is recorded by
+// StopQueuedStart, under the apply lock.) It is still the latest stop the operator sent, so a start sent before it
 // is refused (rejectStartSentBeforeLatestStop). A freeze's stop is not recorded:
 // its sweep stops nothing on such an apply, and the freeze itself holds a
 // start, except one an approved override admits, which a sweep time recorded
@@ -2800,6 +2793,10 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
 	}
+	// The check above is repeated by the write that records the start, under
+	// the apply lock a stop of the stopped apply records its sent time under,
+	// so a stop that commits between the two still refuses this start.
+	ctx = storage.WithStartSentAt(ctx, sentAt)
 
 	var resp *ternv1.StartResponse
 	var err error
@@ -2852,6 +2849,11 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		err = startNotAllowedForState(apply)
 	}
 	err = s.changeGateAdmissionError(ctx, changeGateCheckpointResume, apply.Environment, err)
+	if errors.Is(err, storage.ErrStartSentBeforeLatestStop) {
+		s.logger.Info("start rejected: a stop sent after it was recorded while the start was being written",
+			append(apply.LogAttrs(), "requested_by", caller, "start_sent_at", sentAt)...)
+		err = controlConflictCodef(apitypes.ErrCodeStoppedAfterStart, "a stop sent after this start keeps the schema change stopped")
+	}
 	if err != nil {
 		metrics.RecordControlOperation(ctx, "start", apply.Database, apply.Deployment, apply.Environment, controlMetricStatus(err))
 		return nil, 0, err
@@ -3197,61 +3199,101 @@ func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply
 // still pending as already requested. A non-empty commandID joins that pending
 // start (joinPendingStartCommand), so a re-send of this command after the start
 // settles is answered as already handled rather than starting the schema
-// change again.
+// change again. When the start settled between the read and the join, the
+// command is answered with that outcome as already handled.
 func (s *Service) pendingStartResponseIfPresent(ctx context.Context, apply *storage.Apply, commandID string) (*ternv1.StartResponse, string, bool, error) {
-	resp, status, found, err := pendingControlResponseIfPresent(ctx, s, apply, storage.ControlOperationStart, startResponseStatusAlreadyRequested, startResponseFromControlRequest)
-	if err != nil || !found || commandID == "" {
-		return resp, status, found, err
-	}
-	if err := s.joinPendingStartCommand(ctx, apply, commandID); err != nil {
-		return nil, "", false, err
-	}
-	return resp, status, found, nil
-}
-
-// joinPendingStartCommand records commandID on the apply's pending start when
-// it is the latest command to reach it (storage.ApplyControlRequest.
-// JoinedByControlCommand). The write is made under the request's row lock and
-// only while the request is still pending, so it never re-arms a start that
-// settled after the pending read: re-arming one would start the schema change
-// again without running the change gates or the state checks a new start gets.
-func (s *Service) joinPendingStartCommand(ctx context.Context, apply *storage.Apply, commandID string) error {
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
-		return fmt.Errorf("control request store is not available")
+		return nil, "", false, fmt.Errorf("control request store is not available")
 	}
-	joined := false
+	pending, err := controlStore.GetPending(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("load pending %s control request for apply %s: %w", storage.ControlOperationStart, apply.ApplyIdentifier, err)
+	}
+	if pending == nil {
+		return nil, "", false, nil
+	}
+	resp, err := startResponseFromControlRequest(pending)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if commandID == "" {
+		return resp, startResponseStatusAlreadyRequested, true, nil
+	}
+	settled, err := s.joinPendingStartCommand(ctx, apply, pending.Revision, commandID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if settled != nil {
+		resp, err := startResponseFromControlRequest(settled)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return resp, startResponseStatusAlreadyHandled, true, nil
+	}
+	return resp, startResponseStatusAlreadyRequested, true, nil
+}
+
+// joinPendingStartCommand records commandID on the start request it read as
+// pending at revision observed, when it is the latest command to reach it
+// (storage.ApplyControlRequest.TakesControlCommand). The write is made under
+// the request's row lock and changes only its metadata, so it never re-arms a
+// start: re-arming one would start the schema change again without running
+// the change gates or the state checks a new start gets.
+//
+// A start that settled after the read, such as one a stop withdrew, still
+// records the command and is returned, so the caller answers this command
+// with that outcome and a re-send of it finds the start settled
+// (SettledByControlCommand) instead of starting the schema change again. A
+// request re-armed since the read is a later start and is left alone.
+func (s *Service) joinPendingStartCommand(ctx context.Context, apply *storage.Apply, observed int64, commandID string) (*storage.ApplyControlRequest, error) {
+	controlStore := s.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, fmt.Errorf("control request store is not available")
+	}
+	var current *storage.ApplyControlRequest
+	recorded := false
 	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationStart, func(req *storage.ApplyControlRequest) ([]byte, error) {
-		joined = false
-		join, err := req.JoinedByControlCommand(commandID)
+		current, recorded = req, false
+		if req.Revision != observed {
+			return nil, nil
+		}
+		take, err := req.TakesControlCommand(commandID)
 		if err != nil {
 			return nil, err
 		}
-		if !join {
+		if !take {
 			return nil, nil
 		}
 		metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
 		if err != nil {
 			return nil, err
 		}
-		joined = true
+		recorded = true
 		return metadata, nil
 	})
 	if err != nil {
-		return fmt.Errorf("record command %s on the pending start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+		return nil, fmt.Errorf("record command %s on the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
 	}
+	attrs := append(apply.LogAttrs(), "command_id", commandID, "observed_revision", observed)
 	switch {
 	case !found:
-		s.logger.Warn("start request disappeared before this command could join it; a re-send of the command is handled as a new start",
-			append(apply.LogAttrs(), "command_id", commandID)...)
-	case joined:
-		s.logger.Info("start command joined the pending start request",
-			append(apply.LogAttrs(), "command_id", commandID)...)
+		s.logger.Warn("start request disappeared before this command could join it; a re-send of the command is handled as a new start", attrs...)
+		return nil, nil
+	case current.Revision != observed:
+		s.logger.Info("start request was re-armed by a later start since this command read it; the command is not recorded on it",
+			append(attrs, "revision", current.Revision)...)
+		return nil, nil
+	case current.Status != storage.ControlRequestPending:
+		s.logger.Warn("start request settled between this command's read and its join; answering the command with that outcome as already handled",
+			append(attrs, "status", current.Status, "recorded", recorded)...)
+		return current, nil
+	case recorded:
+		s.logger.Info("start command joined the pending start request", attrs...)
 	default:
-		s.logger.Info("start command not recorded on the start request: it has settled since it was read, or it carries a later or unordered command",
-			append(apply.LogAttrs(), "command_id", commandID)...)
+		s.logger.Info("start command not recorded on the pending start request: it carries the same, an earlier, or an unordered command", attrs...)
 	}
-	return nil
+	return nil, nil
 }
 
 // repeatedStartCommandResponse answers a re-send of the start command

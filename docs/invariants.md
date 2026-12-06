@@ -302,8 +302,16 @@ operator's typo rather than a peer on a different release, and ignoring it would
 ([release.md](release.md)); strict decoding of the request body of every route `ConfigureRoutes` registers through
 `decodeStrictJSONBody` (`pkg/api/health_handlers.go`), whose strictness
 `TestDecodeStrictJSONBodyRefusesWhatItCannotActOnExactly` pins and which
-`TestEveryRequestBodyIsDecodedStrictly` holds every handler in `pkg/api` to; and on config load
-(`pkg/api/config.go`).
+`TestEveryRequestBodyIsDecodedStrictly` holds every handler in `pkg/api` to; on config load
+(`pkg/api/config.go`); and in the durable webhook inbox, where a queued PR comment command this
+release does not drive is put back for a release that does rather than completed unrun
+(`processDurableIssueComment` in `pkg/webhook/issue_comment.go`, `commandNotDrivenIsDeferred` in
+`pkg/webhook/durable_dispatch.go`), which
+`TestDurableIssueCommentDriverLeavesCommandsItDoesNotDriveForANewerRelease` pins.
+
+That inbox path is a deliberate, bounded weakening of the rule: a queued command that no running
+release drives within a bounded time after receipt ends `failed` and is logged for redelivery,
+so that a command no release will ever drive does not stay in the inbox forever.
 
 ### AV-7: An acknowledged delivery is a promise
 
@@ -1553,8 +1561,8 @@ re-send of a command that already settled instead of re-arming it (`RequestPendi
 `pkg/tern/local_control.go` and from the start, release, cutover, revert and skip-revert intakes
 in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or skip-revert PR comment
 arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
-a start command that finds an earlier start pending is recorded on it only while it is still
-pending (`joinPendingStartCommand`)),
+a start command that finds an earlier start pending is recorded on it without re-arming it, even
+when that start has settled since (`joinPendingStartCommand`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1601,7 +1609,10 @@ before it hands a VSchema to the engine (`finalizerStandsDownForPendingControl`,
 `pkg/tern/grpc_client.go`); conflict rejection at request intake
 (`pkg/api/control_handlers.go`), including a start sent before the apply's latest stop, ordered by
 the sent time every stop records on its request (`rejectStartSentBeforeLatestStop`,
-`recordStopInEffectSentAt`); a stop on a stopped apply withdrawing the start queued behind it
+`recordStopInEffectSentAt`), checked again under the apply lock by the write that records the start
+and kept when a stop re-arms its request (`checkStartAfterLatestStop`, `keepLaterStopSentAt`,
+`recordStopInEffectTx`, `pkg/storage/internal/sqlstore/control_requests.go`); a stop on a stopped
+apply withdrawing the start queued behind it
 in the write that records the stop, under the locks the resuming claims take (`StopQueuedStart`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from `pkg/api/control_handlers.go`);
 and failing the cutover a stop superseded before the stop's
@@ -1883,9 +1894,11 @@ Every plan summary derives its create, alter, drop, and other DDL totals through
 counter, fed from the statements that surface renders — for a sharded namespace, the distinct
 per-shard statements rather than the namespace-level collapse. The CLI and PR comment may style
 those totals differently, but they report the same table-level operations and unclassified
-statement count. *Enforced:* the shared plan counter and summary renderer
+statement count. When a summary counts a statement, its refused count is the number of changes
+its Cannot apply section counts, including a refusal that carries no statement. *Enforced:* the shared plan counter and summary renderer
 (`pkg/ui/plan_summary.go`); each surface's statement selection (`RenderedTables` in
-`pkg/apitypes/apitypes.go`, `keyspaceStatements` in `pkg/webhook/templates/plan.go`), and the
+`pkg/apitypes/apitypes.go`, `keyspaceStatements` in `pkg/webhook/templates/plan.go`), the count
+of refusals without a statement (`BlockedChange.WithoutStatement` in `pkg/apitypes/apitypes.go`), and the
 multi-environment CLI deduplication fingerprint (`planFingerprint` in `pkg/cmd/commands/plan.go`).
 
 ### UX-7: A table's copy progress across targets reads the same on every surface
@@ -1898,10 +1911,11 @@ one rollout has got. The table's state across its targets is likewise derived on
 least finished state any target is in (`RollupTaskStatus`), so a table that failed on one target
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
-`AcrossTargetsPercent`, `TargetsTableSizeClause`, and `RollupTaskStatus` in `pkg/presentation`), and
-tests that render the same rollouts through both surfaces and fail when they read differently
-(`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment` and
-`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment` in `pkg/cmd/internal/templates`).
+`AcrossTargetsPercent`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
+`ThrottleAcrossTargets` in `pkg/presentation`), and tests that render the same rollouts through both
+surfaces and fail when they read differently (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
+`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
+`TestThrottledTableReadsTheSameRolledUpAsOnOneTarget` in `pkg/cmd/internal/templates`).
 
 ### UX-8: A table in flight reads the same on every surface, whichever engine runs it
 
@@ -1946,8 +1960,8 @@ The SQL a plan shows, in the CLI and the PR comment, holds only the statements t
 What SchemaBot tells a reviewer about a statement, such as that it touches only the catalog or a
 fact an engine reports about running it, renders as text beneath the statement, never as a comment
 inside its SQL. Every engine's plan reads the same way, and the SQL can be copied as it stands.
-*Enforced:* the one derivation of a change's callouts (`ChangeCallouts`, built on
-`StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
+*Enforced:* the one derivation of a section's callouts (`SectionCallouts`, built on
+`ChangeCallouts` and `StatementCallouts`, in `pkg/presentation/change_notes.go`), each surface printing them after
 the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/plan.go` and `WriteSQLChanges` in
 `pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
 callout through both surfaces and fails when one lands inside the SQL
@@ -2204,7 +2218,9 @@ blocked enum type steps in `pkg/engine/postgres/enum_type.go` that abort plan cr
 plan blocked, the refusals of tables that cannot be created with a new enum type they use or the
 new tables their foreign keys connect them to in `pkg/engine/postgres/new_enum_type_use.go` and
 `pkg/engine/postgres/new_object_set.go`, the refusal of new tables in a foreign key cycle in
-`pkg/engine/postgres/new_table_references.go`, and the
+`pkg/engine/postgres/new_table_references.go`, the refusal of tables keyed to a refused new table in
+`pkg/engine/postgres/refused_referrers.go`, the refusal of tables whose changes create the same
+relation name in `pkg/engine/postgres/relation_name_claims.go`, and the
 apply-time gates in `pkg/engine/postgres/row_security_apply.go`,
 `pkg/engine/postgres/enum_type_apply.go` and `pkg/engine/postgres/new_object_set_apply.go`); the whole-plan
 blocked verdict (`storage.Plan.BlockedApplyError`, `pkg/storage`) checked at every apply admission
@@ -2615,8 +2631,11 @@ The strongest invariants are enforced by structure, so regressions fail CI inste
   one copy of a safety-critical condition cannot quietly diverge from another (OW-6).
 - **Cross-dialect schema parity.** The embedded per-dialect storage schemas are pinned against
   each other by tests: a table file present for one dialect and not the other, or an index that
-  differs in table, ordered columns, or uniqueness, fails CI. A guard whose correctness rests on
-  a unique index therefore cannot hold on one dialect and quietly not on the other (MG-5, AV-9).
+  differs in table, ordered columns, or uniqueness, fails CI. The one allowed difference is a
+  non-unique PostgreSQL index named in `postgresIndexesSpellingOutTheMySQLPrimaryKey`
+  (`pkg/schema/postgres_test.go`), which may end with the row id that InnoDB already stores at
+  the end of its MySQL counterpart. A guard whose correctness rests on a unique index therefore
+  cannot hold on one dialect and quietly not on the other (MG-5, AV-9).
 - **Severity vocabulary.** A custom analyzer blocks a commit that introduces a severity glyph as a
   literal outside the package that owns the vocabulary, so a new rendering site cannot introduce a
   sixth meaning or reuse an existing glyph for a new one (UX-5). This one is weaker than the rest

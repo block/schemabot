@@ -17,7 +17,6 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 // endedOperationStopTypes is the database type list retry expiry is passed in
@@ -33,7 +32,7 @@ func TestMySQLRetryableExpiryOperationFence(t *testing.T) {
 }
 
 func TestPostgresRetryableExpiryOperationFence(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "expiry_fence")
+	db, _, _ := startStoragePostgres(t, "expiry_fence")
 	applyPostgresTestSchema(t, db)
 	testRetryableExpiryOperationFence(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -49,7 +48,7 @@ func TestMySQLRetryableExpiryLeaseMeanings(t *testing.T) {
 }
 
 func TestPostgresRetryableExpiryLeaseMeanings(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "expiry_lease_meanings")
+	db, _, _ := startStoragePostgres(t, "expiry_lease_meanings")
 	applyPostgresTestSchema(t, db)
 	testRetryableExpiryLeaseMeanings(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -389,6 +388,15 @@ func backdateOperationLease(t *testing.T, ctx context.Context, store *Storage, o
 	require.NoError(t, err)
 }
 
+// backdateApplyHeartbeat ages the apply's heartbeat on either dialect, against
+// the database's own clock, which is what the claim path compares it with.
+func backdateApplyHeartbeat(t *testing.T, ctx context.Context, store *Storage, applyID int64, age time.Duration) {
+	t.Helper()
+	_, err := store.db.ExecContext(ctx,
+		"UPDATE applies SET updated_at = "+agedHeartbeatExpr(store, age)+" WHERE id = ?", applyID)
+	require.NoError(t, err)
+}
+
 // Exercise both orderings at the candidate-scan boundary using actual row locks
 // and the public operation claim. Parent claims alone cannot protect fan-out.
 func testRetryableExpiryOperationFence(t *testing.T, newStore func(*testing.T) *Storage) {
@@ -501,7 +509,7 @@ func TestMySQLRetryableExpiryDecidesEachCandidateAlone(t *testing.T) {
 }
 
 func TestPostgresRetryableExpiryDecidesEachCandidateAlone(t *testing.T) {
-	_, db := testutil.StartSharedPostgres(t, "expiry_candidate_isolation")
+	db, _, _ := startStoragePostgres(t, "expiry_candidate_isolation")
 	applyPostgresTestSchema(t, db)
 	testRetryableExpiryDecidesEachCandidateAlone(t, func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
@@ -665,7 +673,7 @@ func TestPostgresBatchedLeaseRecheckStaysIndexed(t *testing.T) {
 	// database rather than letting it hang on the test binary's own deadline.
 	ctx, cancel := context.WithTimeout(t.Context(), planGuardDeadline)
 	defer cancel()
-	_, db := testutil.StartSharedPostgres(t, "expiry_gate_plan")
+	db, _, _ := startStoragePostgres(t, "expiry_gate_plan")
 	applyPostgresTestSchema(t, db)
 	clearPostgresTables(t, db)
 

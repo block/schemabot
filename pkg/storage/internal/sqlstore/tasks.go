@@ -28,7 +28,7 @@ import (
 const taskColumns = `id, task_identifier, apply_id, apply_operation_id, plan_id, database_name, database_type,
 	namespace, table_name, shard, ddl, ddl_action,
 	engine, repository, pull_request, environment, state, error_message, options, attempt,
-	rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts,
+	rows_copied, rows_total, estimated_bytes, estimated_rows, progress_percent, eta_seconds, checksum_rows_checked, checksum_rows_total, throttled, throttle_reason, execution_mode, mode_reason, cutover_attempts, constraints_removed,
 	is_instant, engine_migration_id, plan_change_ordinal,
 	started_at, completed_at, created_at, updated_at`
 
@@ -173,6 +173,7 @@ var taskUpdateAssignments = []JoinedUpdateAssignment{
 	{Column: "execution_mode", Expr: "?"},
 	{Column: "mode_reason", Expr: "?"},
 	{Column: "cutover_attempts", Expr: "?"},
+	{Column: "constraints_removed", Expr: "?"},
 	{Column: "is_instant", Expr: "?"},
 	{Column: "engine_migration_id", Expr: "?"},
 	{Column: "ddl", Expr: "?"},
@@ -259,7 +260,7 @@ func (s *taskStore) Update(ctx context.Context, task *storage.Task) error {
 	boundEngineReportedFields(task)
 	args := []any{
 		task.State, nullString(storedMessage(ctx, "tasks.error_message", task.ErrorMessage, task.LogAttrs)), nullJSON(task.Options), task.Attempt,
-		task.RowsCopied, task.RowsTotal, task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts,
+		task.RowsCopied, task.RowsTotal, task.ProgressPercent, task.ETASeconds, task.ChecksumRowsChecked, task.ChecksumRowsTotal, task.Throttled, task.ThrottleReason, task.ExecutionMode, nullString(task.ModeReason), task.CutoverAttempts, task.ConstraintsRemoved,
 		task.IsInstant, nullString(task.EngineMigrationID), task.DDL,
 		task.StartedAt, task.CompletedAt,
 		task.ID,
@@ -1565,6 +1566,7 @@ func scanTaskInto(s scanner) (*storage.Task, error) {
 		&task.ExecutionMode,
 		&modeReason,
 		&task.CutoverAttempts,
+		&task.ConstraintsRemoved,
 		&task.IsInstant,
 		&engineMigrationID,
 		&task.PlanChangeOrdinal,

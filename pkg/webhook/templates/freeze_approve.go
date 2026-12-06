@@ -41,3 +41,10 @@ func RenderFreezeOverrideApprovalRefused(reason string) string {
 func RenderFreezeOverrideApprovalFailed(problem string) string {
 	return glyph.Attention + " Nothing was approved. " + problem + " Try again; if it persists, the SchemaBot server logs have the cause."
 }
+
+// RenderFreezeOverrideApprovalUnavailable renders an approval that no retry
+// of the same comment can complete. The problem says what is wrong and what
+// to do about it. Nothing was approved.
+func RenderFreezeOverrideApprovalUnavailable(problem string) string {
+	return glyph.Attention + " Nothing was approved. " + problem
+}

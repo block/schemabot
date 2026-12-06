@@ -162,12 +162,20 @@ A `stop` on a `stopped` apply with no `start` waiting is refused with
 finished is refused with `409 already_finished`. Neither is a failure: the
 command has nothing to act on, so the PR reply is headed "Nothing to Stop" or
 "Nothing to Cancel".
+
 Commands are ordered by when they were sent, not when they arrived. A `start`
 comment that SchemaBot receives after a `stop` sent later than it is refused
 with `409 stopped_after_start`, so the apply stays `stopped`. The PR reply is
 headed "Nothing to Start" and names the `start` to comment to resume it. Every
 `stop` records when it was sent, including one refused as `already_stopped`,
-because it is still the operator's latest word.
+because it is still the operator's latest word, and a `stop` delivered late
+never moves that record back. GitHub stamps a comment to the second, and a
+`start` sent in the same second as a `stop` counts as sent before it, because
+stop wins. If a `start` comment is refused although you sent it after the
+`stop`, for example because the server's clock runs ahead, run
+`schemabot start <apply-id> -e <environment>` from the CLI: a CLI `start` is
+not ordered against stops.
+
 A `stop` on an apply whose engine has no paused phase, such as PostgreSQL, is
 refused with `400` before anything is recorded. The error code names the next
 step: `stop_unsupported_cancel` when `cancel` ends it, `stop_unsupported_finishes`
