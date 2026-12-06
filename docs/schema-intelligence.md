@@ -2128,6 +2128,55 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 </details>
 
+### Plan while a change is running
+
+A plan made while an apply holds the database says so, so nobody applies a change that is already in flight. The plan names the running apply and the pull request it came from, and says to plan again once it finishes.
+
+```sh
+schemabot plan -e staging
+```
+
+Output excerpt:
+
+```text
+📋 Plan: 1 table to alter
+
+🚧 Waiting on apply-example-73 from block/example#482, which is still running on this database. Once it finishes, plan again. Watch it: schemabot progress apply-example-73 -e staging
+```
+
+The PR plan comment ends in the same notice, in place of its apply instruction, with the pull request as a link, or "from this PR" when the apply came from the pull request the comment is on, and the command to plan again once it finishes. An apply started from the CLI has no pull request, so the notice leaves out the "from" part. In a comment for several environments, the environment whose database the apply holds gets the notice, naming the environment, and each environment after it says it applies only after that one. The CLI names the environment the same way when it shows several. A comment that waits on a running apply shows no freeze notice or line about who can run `schemabot apply`, since it offers no apply command, and keeps the steps that make a destructive drop safe beside the unsafe warning. While a running apply holds the database, the plan carries no invalid-index rebuild note, since the apply may be the one building the index; plan again once it ends to see the notes.
+
+<details>
+<summary>API equivalent</summary>
+
+`POST /api/plan` carries the holder in `running_apply`, omitted when no apply holds the database. A plan for the whole database asks about every deployment of the environment; a plan narrowed to one rollout member asks about that member's deployment. An apply that has ended no longer holds the database, so it is never named. `state` is the running apply's own state, such as `running` or `waiting_for_cutover`. `repository` and `pull_request` are the pull request the apply came from, each omitted for an apply started from the CLI.
+
+```json
+{
+  "plan_id": "plan-example-80",
+  "database": "shop",
+  "environment": "staging",
+  "running_apply": {
+    "apply_id": "apply-example-73",
+    "state": "running",
+    "repository": "block/example",
+    "pull_request": 482
+  }
+}
+```
+
+`apply` run while a change is running is refused before it plans. With `-o json` the refusal is one JSON error on stdout, and the command exits non-zero:
+
+```sh
+schemabot apply -e staging -o json
+```
+
+```json
+{"error":{"code":"active_apply_exists","message":"schema change already in progress: apply-example-73 (running) holds shop in staging; apply is refused until it finishes. Watch it: schemabot progress apply-example-73 -e staging"}}
+```
+
+</details>
+
 ## Inspect a stored plan
 
 The CLI uses the plan’s `database_type` when it displays SQL. PostgreSQL plans

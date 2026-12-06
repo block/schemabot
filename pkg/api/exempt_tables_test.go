@@ -256,6 +256,12 @@ func (s *unsettledApplyStore) GetUnsettled(context.Context) ([]*storage.Apply, e
 	return s.unsettled, s.err
 }
 
+// GetRecent reports no apply running on the database, so a plan through this
+// store names none.
+func (s *unsettledApplyStore) GetRecent(context.Context, storage.RecentAppliesFilter) ([]*storage.Apply, error) {
+	return nil, nil
+}
+
 // A data plane built before pattern entries reads "/^relay_\d+_feed$/" as the
 // name of a table, withholds nothing, and plans every live member of the
 // family as a drop. The server matches those drops against the config with the

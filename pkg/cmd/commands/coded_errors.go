@@ -35,3 +35,19 @@ func (e *UnsafeChangesBlockedError) Error() string { return e.Summary }
 func (e *UnsafeChangesBlockedError) ErrorCode() string {
 	return apitypes.ErrCodeUnsafeOptInRequired
 }
+
+// ActiveSchemaChangeError is the refusal of an apply or rollback while a schema
+// change already holds its database, for output with nowhere to print the
+// guidance. ErrorCode names it for JSON output with the API's code for the
+// same refusal.
+type ActiveSchemaChangeError struct {
+	// Summary is the sentence that names the holder and the command that
+	// watches it.
+	Summary string
+}
+
+func (e *ActiveSchemaChangeError) Error() string { return e.Summary }
+
+// ErrorCode is the API's code for a request refused because another apply
+// already holds the target.
+func (e *ActiveSchemaChangeError) ErrorCode() string { return apitypes.ErrCodeActiveApplyExists }

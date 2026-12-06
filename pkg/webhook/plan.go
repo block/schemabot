@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
@@ -227,6 +228,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		return
 	}
 
+	h.annotatePlanRunningApply(ctx, planReq, planResp)
 	if planResp.NarrowedTo != "" {
 		h.postNarrowedPlan(ctx, client, w, repo, pr, installationID, schemaResult, planResp, environment, databaseName, target, tenant, requestedBy)
 		return
@@ -949,6 +951,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			continue
 		}
 
+		h.annotatePlanRunningApply(ctx, planReq, planResp)
 		// Roll up every deployment's diff against the primary plan so drift on a
 		// non-primary deployment fails the check closed at review time.
 		drift, driftPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
@@ -1847,6 +1850,21 @@ func markRefused(ks *templates.KeyspaceChangeData, statement string, refused boo
 	ks.Refused[statement] = true
 }
 
+// runningApplyNotice is the plan comment's notice for the apply the plan
+// response names, nil when it names none. repo and pr are the comment's PR.
+func runningApplyNotice(running *apitypes.RunningApplyResponse, repo string, pr int) *templates.RunningApplyNotice {
+	if running == nil || running.ApplyID == "" {
+		return nil
+	}
+	return &templates.RunningApplyNotice{
+		ApplyID:     running.ApplyID,
+		State:       running.State,
+		Repository:  running.Repository,
+		PullRequest: running.PullRequest,
+		FromThisPR:  running.PullRequest > 0 && running.PullRequest == pr && strings.EqualFold(running.Repository, repo),
+	}
+}
+
 // addChangeNotes records the engine's notes about statement on ks, for the
 // plan to show above the statement's SQL.
 func addChangeNotes(ks *templates.KeyspaceChangeData, statement string, notes []string) {
@@ -1976,6 +1994,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		IgnoredNamespaces:   schema.IgnoredNamespaces,
 		PlanID:              planResp.PlanID,
 		UnmatchedDropTables: planResp.UnmatchedDropTables,
+		RunningApply:        runningApplyNotice(planResp.RunningApply, schema.Repository, schema.PullRequest),
 	}
 	for _, change := range planResp.Changes {
 		if change == nil || len(change.RollbackBlockers) == 0 {

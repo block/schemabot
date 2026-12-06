@@ -3239,6 +3239,34 @@ ALTER TABLE `refunds`
 </details>
 
 <details>
+<summary><a name="plan-while-an-apply-is-running"></a><strong>Plan While An Apply Is Running</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_status`(`status`);
+```
+
+📋 **Plan**: **1** table to alter
+
+
+---
+
+🚧 **Waiting on** `apply-9f2c41d7a3b8e605` from [#482](https://github.com/block/schemabot/pull/482), which is still running on this database.
+Once it finishes, comment:
+```
+schemabot plan -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-converging"></a><strong>Rollout Plans (Converging)</strong></summary>
 
 

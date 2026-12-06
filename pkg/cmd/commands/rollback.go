@@ -52,7 +52,7 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 
 	// Refuse while a schema change is already active on the target, exactly as
 	// apply does.
-	if err := refuseActiveSchemaChange(database, environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
+	if err := refuseActiveSchemaChange(database, environment, cmd.Output, func() (*client.ActiveSchemaChange, error) {
 		return client.CheckActiveSchemaChange(ep, database, environment)
 	}); err != nil {
 		return err

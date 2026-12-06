@@ -1161,6 +1161,13 @@ type PlanResponse struct {
 	// request only. Empty when no freeze covers the change, or when SchemaBot
 	// could not read the freezes.
 	Freezes []Freeze `json:"freezes,omitempty"`
+	// RunningApply names the apply that already holds the database this plan
+	// was made for, so a reader knows an apply of the plan is refused until
+	// that apply finishes. Like Freezes it describes the target at planning
+	// time and is carried on the response to the plan request only. Nil when
+	// no apply holds the database, or when SchemaBot could not read the
+	// applies.
+	RunningApply *RunningApplyResponse `json:"running_apply,omitempty"`
 	// RollbackKeeps lists, on a rollback plan only, the changes the apply
 	// being rolled back made that the rollback leaves in place, in the order
 	// the apply ran them. A rollback restores the namespace's tables, so a
@@ -2211,6 +2218,20 @@ type SchemaChangeResponse struct {
 	// this namespace's original schema. An apply of the plan still runs, but
 	// it cannot be rolled back.
 	RollbackBlockers []SkippedTable `json:"rollback_blockers,omitempty"`
+}
+
+// RunningApplyResponse is the apply that holds a database while a plan is made
+// for it: the one an apply of the plan is refused for.
+type RunningApplyResponse struct {
+	// ApplyID is the running apply's identifier, the one `status` takes.
+	ApplyID string `json:"apply_id"`
+	// State is the running apply's state, such as "running" or
+	// "waiting_for_cutover".
+	State string `json:"state"`
+	// Repository and PullRequest are the pull request the apply came from,
+	// as stored with it. Both are empty for an apply started from the CLI.
+	Repository  string `json:"repository,omitempty"`
+	PullRequest int    `json:"pull_request,omitempty"`
 }
 
 // TableChangeResponse represents a DDL change in the HTTP response.

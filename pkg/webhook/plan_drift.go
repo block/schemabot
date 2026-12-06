@@ -103,6 +103,9 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 			summary: "drift check failed; see logs",
 		}, &templates.DeploymentDriftData{Computed: false}
 	}
+	if planResp.RunningApply != nil {
+		rollup = rollup.WithoutInvalidIndexRebuildNotes()
+	}
 	preview := reviewDriftPreview(rollup,
 		"repo", repo, "pr", pr, "database", planReq.Database, "environment", planReq.Environment)
 	if rollup.Clean {

@@ -856,6 +856,9 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	// cannot hold the finished plan past the write deadline. A lookup the
 	// budget ends leaves the freezes off, which the apply checks again.
 	resp.Freezes = s.planResponseFreezes(ctx, req.Database, req.Environment, req.Repository, resp)
+	// The running-apply lookup shares the plan's budget; one that fails
+	// leaves the notice off.
+	s.AnnotatePlanRunningApply(ctx, req, resp)
 
 	s.writeJSON(w, http.StatusOK, resp)
 }

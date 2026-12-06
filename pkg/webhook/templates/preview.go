@@ -1190,6 +1190,23 @@ func PreviewCommentPlanFrozenApproval() string {
 	return RenderPlanComment(data)
 }
 
+// PreviewCommentPlanRunningApply renders a plan made while an apply from
+// another pull request is already running on the database: the footer links
+// that pull request and replaces the apply instruction with the command to plan
+// again once it finishes.
+func PreviewCommentPlanRunningApply() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "testapp", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		IsMySQL: true, DatabaseType: "mysql",
+		RunningApply: &RunningApplyNotice{ApplyID: "apply-9f2c41d7a3b8e605", State: "running", Repository: previewRepository, PullRequest: 482},
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"},
+		}},
+	})
+}
+
 // PreviewCommentPlanDriftClean renders a plan comment whose review-time drift
 // rollup confirmed the primary plan on every deployment (uniform clean line).
 func PreviewCommentPlanDriftClean() string {
