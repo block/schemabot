@@ -716,6 +716,27 @@ func (s *memoryControlRequestStore) latestByOperation(applyID int64, pending boo
 	return out
 }
 
+// UpdateMetadata rewrites the latest request's metadata under the store's lock,
+// leaving its status, revision, and timestamps as they are.
+func (s *memoryControlRequestStore) UpdateMetadata(_ context.Context, applyID int64, operation storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, req := range slices.Backward(s.requests) {
+		if req.ApplyID != applyID || req.Operation != operation {
+			continue
+		}
+		metadata, err := update(cloneControlRequest(req))
+		if err != nil {
+			return true, err
+		}
+		if metadata != nil {
+			req.Metadata = append([]byte(nil), metadata...)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (s *memoryControlRequestStore) ListStrandedPending(context.Context, int) ([]*storage.StrandedControlRequest, error) {
 	return nil, nil
 }
