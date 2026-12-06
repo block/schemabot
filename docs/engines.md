@@ -68,13 +68,14 @@ Preview a change, then run it online:
 brew install block/tap/spirit
 spirit diff --source-dsn 'user:pass@tcp(localhost:3306)/app' \
             --target-alter 'ALTER TABLE orders ADD COLUMN note TEXT'
+spirit diff --source-dsn 'user:pass@tcp(localhost:3306)/app' --target-dir schema/
 spirit migrate --host localhost:3306 --username user --password pass \
                --database app --statement 'ALTER TABLE orders ADD COLUMN note TEXT'
 ```
 
-`diff` lints the change and prints the DDL without running anything; give it `--target-dir` with
-a directory of `CREATE TABLE` files to work out the change from the schema you want. `migrate`
-runs it without blocking reads or writes. Spirit's [usage guide](https://github.com/block/spirit/blob/main/docs/README.md)
+`diff` lints the change and prints the DDL without running anything. Given `--target-dir`, a
+directory of `CREATE TABLE` files, it works out the change from the schema you want. `migrate` runs
+it without blocking reads or writes. Spirit's [usage guide](https://github.com/block/spirit/blob/main/docs/README.md)
 covers the rest.
 
 ### pg-sprite for PostgreSQL
@@ -84,18 +85,20 @@ an `ALTER` or a desired `CREATE TABLE` file, and it works out what the change wo
 rewrite, runs the safest sequence that reaches the same end state, and refuses when it cannot prove
 one. Everyday changes run with short locks; rewriting a whole table is in preview.
 
-Lint a file offline, then plan the change against your real table without running it:
+Preview a change, then run it online:
 
 ```bash
 brew install block/tap/pg-sprite
-pg-sprite lint changes.sql
-export PGSPRITE_URL='postgres://user:pass@primary:5432/app'
-pg-sprite migrate --dry-run --alter 'ALTER TABLE orders ADD COLUMN note text'
+export PGSPRITE_URL='postgres://user:pass@localhost:5432/app'
+pg-sprite migrate --dry-run --alter 'ALTER TABLE orders ADD COLUMN note TEXT'
+pg-sprite diff --desired schema/orders.sql
+pg-sprite migrate --alter 'ALTER TABLE orders ADD COLUMN note TEXT'
 ```
 
-`lint` needs no database, and `--dry-run` shows the locks and steps the change would take while
-executing nothing. pg-sprite's [quick start](https://github.com/block/pg-sprite#quick-start) goes
-from there to running it.
+`--dry-run` shows the locks and steps the change would take while executing nothing. `diff` does
+the same from a `CREATE TABLE` file of the schema you want, which `pg-sprite pull` writes from the
+live tables. `migrate` runs it, and `pg-sprite lint` checks a file with no database at all.
+pg-sprite's [quick start](https://github.com/block/pg-sprite#quick-start) covers the rest.
 
 ### When to use SchemaBot
 
