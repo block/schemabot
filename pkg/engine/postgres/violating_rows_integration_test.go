@@ -75,7 +75,7 @@ func TestEngineApplyMatchFullForeignKeyOutsidePublic(t *testing.T) {
 	require.Len(t, outcomes, 2, "the add completes and the validation fails")
 	require.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
 	require.Equal(t, engine.StateFailed, outcomes[1].State)
-	assert.Equal(t, `existing rows in "lines" break MATCH FULL foreign key "lines_order_fkey"; `+
+	assert.Equal(t, `existing rows in "shop"."lines" break MATCH FULL foreign key "lines_order_fkey"; `+
 		"list them with `SELECT c.shop_id, c.order_id FROM ONLY shop.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM shop.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; "+
 		"add the missing rows to shop.orders, or set every key column or none, then apply again", outcomes[1].ErrorMessage)
 	assert.Equal(t, []string{"1"}, finderQueryRows(t, db, outcomes[1].ErrorMessage), "the query lists the partly NULL row")

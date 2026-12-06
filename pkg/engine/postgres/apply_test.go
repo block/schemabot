@@ -4959,7 +4959,7 @@ func TestFindViolatingRowsNamesEachFaultAndItsRows(t *testing.T) {
 			err:  &pgconn.PgError{Code: sqlstateForeignKeyViolation, ConstraintName: "lines_order_fkey", Detail: "MATCH FULL does not allow mixing of null and nonnull key values."},
 			step: failedStep{schema: "shop", table: "lines", sql: "ALTER TABLE shop.lines VALIDATE CONSTRAINT lines_order_fkey",
 				validates: &schemadiff.ConstraintValidation{Constraint: "lines_order_fkey", Def: "FOREIGN KEY (shop_id, order_id) REFERENCES orders(shop_id, id) MATCH FULL NOT VALID", ParentSchema: "shop"}},
-			detail: `existing rows in "lines" break MATCH FULL foreign key "lines_order_fkey"; ` +
+			detail: `existing rows in "shop"."lines" break MATCH FULL foreign key "lines_order_fkey"; ` +
 				"list them with `SELECT c.shop_id, c.order_id FROM ONLY shop.lines c WHERE num_nulls(c.shop_id, c.order_id) BETWEEN 1 AND 1 OR (c.shop_id IS NOT NULL AND c.order_id IS NOT NULL AND NOT EXISTS (SELECT FROM shop.orders p WHERE p.shop_id = c.shop_id AND p.id = c.order_id)) LIMIT 20`; " +
 				"add the missing rows to shop.orders, or set every key column or none, then apply again",
 		},
