@@ -75,8 +75,15 @@ pg-sprite migrate --dry-run --alter 'ALTER TABLE orders ADD COLUMN note text'
 executing nothing. pg-sprite's [quick start](https://github.com/block/pg-sprite#quick-start) goes
 from there to running it.
 
-Reach for an engine when you want one change on one table. Reach for SchemaBot when you want
-plans, policies, and history across every database.
+Use an engine directly when you have a change to run by hand. Use SchemaBot when you want
+everything around the change:
+
+- **Declarative changes:** it works out each change from the schema in your repository.
+- **Guardrails:** lint, review gates, and policies, enforced by the server.
+- **Environments:** promotion through them in order, staging before production.
+- **Control:** follow progress, then stop, time the cutover, cancel, or roll back where the engine supports it.
+- **One workflow** for MySQL, Vitess, and PostgreSQL, from a terminal or a pull request.
+- **History:** a queryable record of every schema and change, for you, your team, or an agent.
 
 ## Capability matrix
 
