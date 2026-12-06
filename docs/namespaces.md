@@ -564,7 +564,10 @@ The same rule holds across the targets of an environment that rolls out to
 several. Every target is planned with the same list, so an entry is listed
 only when no target has the table. While one target still has it and plans
 its drop, the entry is not listed. If a target could not be planned, no entry
-is listed, since what that target holds is unknown.
+is listed, since what that target holds is unknown. The line on such a plan
+says no target has the table:
+
+> ⚠️ `drop_tables` entry `_events_olds` names no table on any target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.
 
 ### Rules
 

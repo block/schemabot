@@ -32,7 +32,21 @@ func TestUnmatchedDropTablesInEveryPlan(t *testing.T) {
 // The count line agrees in number with how many entries it counts.
 func TestUnmatchedDropTablesMore(t *testing.T) {
 	assert.Equal(t, "1 more drop_tables entry names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.",
-		UnmatchedDropTablesMore("drop_tables", 1))
+		UnmatchedDropTablesMore("drop_tables", 1, false))
 	assert.Equal(t, "2 more drop_tables entries name no table on the target, so this plan drops nothing for them. Fix the names, or remove the entries whose tables are already gone.",
-		UnmatchedDropTablesMore("drop_tables", 2))
+		UnmatchedDropTablesMore("drop_tables", 2, false))
+}
+
+// A rollout plan's lines say no target has the table, so beside one target's
+// DROP they do not read as describing the primary target alone. A plan for one
+// target keeps "the target".
+func TestUnmatchedDropTablesRolloutSaysAnyTarget(t *testing.T) {
+	assert.Equal(t, "drop_tables entry _a names no table on the target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.",
+		UnmatchedDropTablesEntry("drop_tables", "_a", false))
+	assert.Equal(t, "drop_tables entry _a names no table on any target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.",
+		UnmatchedDropTablesEntry("drop_tables", "_a", true))
+	assert.Equal(t, "1 more drop_tables entry names no table on any target, so this plan drops nothing for it. Fix the name, or remove the entry if the table is already gone.",
+		UnmatchedDropTablesMore("drop_tables", 1, true))
+	assert.Equal(t, "2 more drop_tables entries name no table on any target, so this plan drops nothing for them. Fix the names, or remove the entries whose tables are already gone.",
+		UnmatchedDropTablesMore("drop_tables", 2, true))
 }
