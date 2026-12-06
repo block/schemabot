@@ -70,13 +70,14 @@ func TestLocalClientPostgresPlanDisclosesNamespaceWhoseDirectoryIsGone(t *testin
 	planSelecting := func(files map[string]*ternv1.SchemaFiles, ignored, unselected, selected []string) *ternv1.PlanResponse {
 		t.Helper()
 		resp, err := client.Plan(t.Context(), &ternv1.PlanRequest{
-			Database:             database,
-			Type:                 storage.DatabaseTypePostgres,
-			Environment:          localClientTestEnvironment,
-			SchemaFiles:          files,
-			IgnoreNamespaces:     ignored,
-			UnselectedNamespaces: unselected,
-			SelectedNamespaces:   selected,
+			Database:                  database,
+			Type:                      storage.DatabaseTypePostgres,
+			Environment:               localClientTestEnvironment,
+			SchemaFiles:               files,
+			IgnoreNamespaces:          ignored,
+			UnselectedNamespaces:      unselected,
+			SelectedNamespaces:        selected,
+			ReportUnmanagedNamespaces: true,
 		})
 		require.NoError(t, err)
 		return resp
