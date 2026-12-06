@@ -1043,17 +1043,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 	rebuilds := invalidIndexRebuilds(report)
 	for i, statement := range report.Statements {
 		mode, reason, encoded := verdicts[i].mode, verdicts[i].reason, verdicts[i].encoded
-		rendered := statement.ExecSQL
-		switch {
-		case len(rendered) > 0:
-		case statement.DropAndAdd != "":
-			// A server without SET EXPRESSION cannot run the statement the
-			// planner refused, so the step shows the drop and re-add that
-			// replaces the expression there. The step is blocked either way.
-			rendered = []string{statement.DropAndAdd}
-		default:
-			rendered = []string{statement.SQL}
-		}
+		rendered := renderedSteps(statement)
 		for _, sql := range rendered {
 			operation, table, err := parser.Classify(sql)
 			if err != nil {
@@ -1610,6 +1600,20 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 	return nil
 }
 
+// renderedSteps returns the statements a planned step shows: what the planner
+// executes, else the drop and re-add it shows in place of a SET EXPRESSION the
+// server cannot run, else the statement itself. The step is blocked either way.
+func renderedSteps(statement pgplan.Statement) []string {
+	switch {
+	case len(statement.ExecSQL) > 0:
+		return statement.ExecSQL
+	case statement.DropAndAdd != "":
+		return []string{statement.DropAndAdd}
+	default:
+		return []string{statement.SQL}
+	}
+}
+
 // fullCopyKeepsItsVerdict reports whether a step is one the planner routed to
 // a full copy and already carries a blocked verdict, which is the only case
 // the size cause skips. A full-copy step that reaches the size check without
@@ -1628,17 +1632,7 @@ func fullCopySteps(report pgplan.Report) map[string]bool {
 		if statement.Backend != router.BackendCopyAndSwap {
 			continue
 		}
-		rendered := statement.ExecSQL
-		switch {
-		case len(rendered) > 0:
-		case statement.DropAndAdd != "":
-			// A server without SET EXPRESSION cannot run the statement the
-			// planner refused, so the step shows the drop and re-add that
-			// replaces the expression there. The step is blocked either way.
-			rendered = []string{statement.DropAndAdd}
-		default:
-			rendered = []string{statement.SQL}
-		}
+		rendered := renderedSteps(statement)
 		for _, sql := range rendered {
 			steps[sql] = true
 		}
