@@ -136,7 +136,7 @@ func Main(build Build) {
 	// before any of that resolves, so the runtime, the token, and the
 	// endpoint all belong to the same profile.
 	if err := selectProfileAndRoute(ctx.Command(), &cli); err != nil {
-		reportFailure(os.Stdout, jsonErrorFormatFor(ctx), templates.ANSIRed, err)
+		reportFailure(os.Stdout, jsonErrorFormatFor(ctx), templates.SGRRed, err)
 		os.Exit(1)
 	}
 	// Hosting a local runtime does not use a remote profile or its credentials.
@@ -151,7 +151,7 @@ func Main(build Build) {
 				os.Exit(1)
 			}
 			if connection != nil && connection.OtherBuild {
-				fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning",
+				fmt.Fprint(os.Stderr, errorLine(templates.SGRYellow, "Warning",
 					errors.New(localruntime.OtherBuildWarning(cliname.Name(), *connection, build.Version))))
 			}
 			if connection != nil {
@@ -174,10 +174,10 @@ func Main(build Build) {
 			// failure; a non-empty token with an error is a non-fatal warning (the
 			// returned token is still usable and re-login can fix it).
 			if token == "" {
-				reportFailure(os.Stdout, jsonErrorFormatFor(ctx), templates.ANSIRed, err)
+				reportFailure(os.Stdout, jsonErrorFormatFor(ctx), templates.SGRRed, err)
 				os.Exit(1)
 			}
-			fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning", err))
+			fmt.Fprint(os.Stderr, errorLine(templates.SGRYellow, "Warning", err))
 		}
 		client.SetAuthToken(token)
 		if localEndpoint != "" {
@@ -245,7 +245,7 @@ func reportCommandFailure(stdout io.Writer, ctx *kong.Context, err error) int {
 	if err == nil {
 		return 0
 	}
-	reportFailure(stdout, jsonErrorFormatFor(ctx), templates.ANSIRed, err)
+	reportFailure(stdout, jsonErrorFormatFor(ctx), templates.SGRRed, err)
 	return commands.ExitCodeFor(err)
 }
 
@@ -276,12 +276,13 @@ func reportFailure(stdout io.Writer, format jsonErrorFormat, color string, err e
 // when one is given. An error a command returns can quote the server, or a
 // proxy that answered in its place, so control runes are removed here, where
 // every such error is printed, rather than by each command that builds one.
-// The color is main's own and is added around the cleaned text. main writes to
-// stderr only through this function.
+// The color is main's own and is added around the cleaned text, only when
+// stderr takes color: it is the stream this line is written to, whatever
+// stdout is. main writes to stderr only through this function.
 func errorLine(color, label string, err error) string {
 	line := label + ": " + ui.TerminalSafe(err.Error())
-	if color != "" {
-		line = color + line + templates.ANSIReset
+	if color != "" && stderrColors() {
+		line = color + line + templates.SGRReset
 	}
 	return line + "\n"
 }
@@ -351,7 +352,7 @@ func writeJSONError(w io.Writer, format jsonErrorFormat, err error) {
 		enc.SetIndent("", "  ")
 	}
 	if encodeErr := enc.Encode(jsonError{Error: body}); encodeErr != nil {
-		fmt.Fprint(os.Stderr, errorLine(templates.ANSIRed, "Error", err))
+		fmt.Fprint(os.Stderr, errorLine(templates.SGRRed, "Error", err))
 	}
 }
 

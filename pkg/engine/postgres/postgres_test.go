@@ -471,33 +471,54 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 
 // A changed stored generated expression is refused with its own remedy:
 // declaring the live expression plans no change, and changing it is a
-// rewrite the operator runs outside SchemaBot. The way to run it depends on
-// the server: SET EXPRESSION exists from PostgreSQL 17, so an older server is
-// told to drop the column and add it back, and an unread version keeps the
-// wording true on both.
+// rewrite the operator runs outside SchemaBot. SET EXPRESSION exists from
+// PostgreSQL 17; on an older server the planner shows the drop and re-add
+// instead, and the remedy says what that statement drops and that the next
+// plan adds back what the file declares.
 func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 	const prefix = `statement for table "events" changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then `
-	const suffix = ` and put the new expression back in the file`
+	const setExpression = "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file"
+	const dropAndAdd = `ALTER TABLE public.events DROP COLUMN search, ADD COLUMN search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED`
 	for _, tt := range []struct {
+		name          string
 		serverVersion string
+		dropAndAdd    string
 		change        string
 	}{
-		{serverVersion: "", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", change: "drop the column and add it back with the new expression (PostgreSQL 16 has no SET EXPRESSION) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "not a version", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
+		{name: "unread version", serverVersion: "", change: setExpression},
+		{name: "PostgreSQL 17", serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: setExpression},
+		{name: "PostgreSQL 16", serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares"},
+		{name: "drop and re-add on an unread version", serverVersion: "not a version", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; this server has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares"},
 	} {
-		t.Run(tt.serverVersion, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, stepVerdict{
 				mode:   engine.ExecutionModeBlocked,
-				reason: prefix + tt.change + suffix,
+				reason: prefix + tt.change,
 			}, executionVerdict(pgplan.FormatVersion, tt.serverVersion, pgplan.Statement{
 				Kind:        schemadiff.ChangeSetGeneratedExpression,
 				Disposition: router.DispositionRefuse,
 				Reason:      verdict.ReasonUnsupportedStatement,
+				DropAndAdd:  tt.dropAndAdd,
 			}, "public", "events", nil))
 		})
 	}
+}
+
+// A step that shows a drop and re-add is blocked even when the planner routes
+// it to run natively: the statement drops the column and its data, so it is
+// only ever shown for the operator to run by hand.
+func TestExecutionVerdictBlocksADropAndAddWhateverItsDisposition(t *testing.T) {
+	const dropAndAdd = `ALTER TABLE public.events DROP COLUMN search, ADD COLUMN search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED`
+	got := executionVerdict(pgplan.FormatVersion, "16.14", pgplan.Statement{
+		Kind:        schemadiff.ChangeSetGeneratedExpression,
+		Disposition: router.DispositionExecute,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		ExecSQL:     []string{dropAndAdd},
+		DropAndAdd:  dropAndAdd,
+	}, "public", "events", nil)
+	assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
+	assert.Contains(t, got.reason, "PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table")
 }
 
 // A foreign key that references a table the target does not have fails the
@@ -1950,7 +1971,7 @@ func TestRefuseTableDeclaredTwice(t *testing.T) {
 			files: map[string]string{
 				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY",
 			},
-			wantErr: `public/users.sql, line 1: The statement has a syntax error`,
+			wantErr: `public/users.sql, line 1: The parser stopped at column`,
 		},
 	}
 	for _, tc := range tests {
@@ -2378,7 +2399,7 @@ func TestExecutionVerdictSendsAnUndeclaredPolicyOutsideSchemaBot(t *testing.T) {
 			decision: planner.Decision{Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
 				DependentPolicies: []string{`"owner_only" ON "public"."orders"`, `"eu_only" ON "public"."accounts"`, `"tenant_only" ON "public"."orders"`}},
 			want: []string{
-				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."accounts", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column; its table's schema file also asks to drop the policy "eu_only" ON "public"."accounts" by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+				`statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."accounts", "tenant_only" ON "public"."orders" read; first change the policy "owner_only" ON "public"."orders" in the schema file that declares it and the policy "tenant_only" ON "public"."orders" outside SchemaBot so they no longer read the column; the schema file for "public"."accounts" also asks to drop the policy "eu_only" ON "public"."accounts" by leaving it out, so move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
 			},
 		},
 		{
@@ -2854,4 +2875,87 @@ func TestUnlabelBlockedChangesClearsOnlyBlockedSteps(t *testing.T) {
 	assert.True(t, changes[0].TableChanges[0].CatalogOnly)
 	assert.False(t, changes[0].TableChanges[1].CatalogOnly)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].TableChanges[1].ExecutionMode)
+}
+
+// A policy on a table of a planned namespace that no schema file declares
+// goes with that table, which the same plan drops. The refusal says to apply
+// that drop first in a pull request of its own, never to change the policy
+// outside SchemaBot, and names it beside a policy its row security file
+// leaves out, whose drop goes in the same pull request. A policy on a table
+// the plan does not drop, because no planned namespace holds it, the config
+// withholds it, it is an archive, or it is not a live table the drop planner
+// manages, such as a partition, or the plan blocks its drop, is still changed
+// outside SchemaBot.
+func TestExecutionVerdictSendsAPolicyOnADroppedTableToThatDrop(t *testing.T) {
+	ignored, err := engine.NewIgnoredTables([]string{"kept_regions"})
+	require.NoError(t, err)
+	policies := newDeclaredPolicies()
+	for _, table := range []string{"orders", "regions", "kept_regions", "invoices_archive_2025"} {
+		policies.liveTable("public", table, ignored, false)
+	}
+	policies.liveTable("public", "invoices", ignored, true)
+	policies.declareTable("public", "orders")
+	policies.add("public", "orders", []string{"owner_only"})
+	policies.declareTable("public", "accounts")
+	policies.add("public", "accounts", nil)
+	dropColumn := func(dependents ...string) pgplan.Statement {
+		return pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{{
+			Reason: planner.ReasonDependentPolicy, Kind: pgstatement.OpDropColumn, DependentFix: planner.DependentFixRewriteDependents,
+			DependentPolicies: dependents,
+		}}}
+	}
+	cases := []struct {
+		name      string
+		statement pgplan.Statement
+		want      string
+	}{
+		{
+			name:      "a policy on a table no file declares",
+			statement: dropColumn(`"eu_only" ON "public"."regions"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."regions" reads; no schema file declares "public"."regions", which holds the policy, so this change drops it too; move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+		},
+		{
+			name:      "beside a declared policy",
+			statement: dropColumn(`"owner_only" ON "public"."orders"`, `"eu_only" ON "public"."regions"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policies "owner_only" ON "public"."orders", "eu_only" ON "public"."regions" read; first change the policy in the schema file that declares it so it no longer reads the column; no schema file declares "public"."regions", which holds the policy "eu_only" ON "public"."regions", so this change drops it too; move that drop to a pull request of its own that keeps the column and apply it first, then plan again`,
+		},
+		{
+			name:      "beside a policy its table's row security file leaves out",
+			statement: dropColumn(`"tenant_only" ON "public"."accounts"`, `"eu_only" ON "public"."regions"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policies "tenant_only" ON "public"."accounts", "eu_only" ON "public"."regions" read; the schema file for "public"."accounts" also asks to drop the policy "tenant_only" ON "public"."accounts" by leaving it out, and no schema file declares "public"."regions", which holds the policy "eu_only" ON "public"."regions", so this change drops it too; move both drops to a pull request of its own that keeps the column and apply it first, then plan again`,
+		},
+		{
+			name:      "a policy on an archive table no file declares",
+			statement: dropColumn(`"eu_only" ON "public"."invoices_archive_2025"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices_archive_2025" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+		{
+			name:      "a policy on a table that is not a live table the plan manages",
+			statement: dropColumn(`"eu_only" ON "public"."regions_2026_q1"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."regions_2026_q1" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+		{
+			name:      "a policy on a table in a namespace the plan does not cover",
+			statement: dropColumn(`"eu_only" ON "audit"."regions"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "audit"."regions" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+		{
+			name:      "a policy on a table no file declares whose drop the plan blocks",
+			statement: dropColumn(`"eu_only" ON "public"."invoices"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."invoices" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+		{
+			name:      "a policy on a table the config withholds",
+			statement: dropColumn(`"eu_only" ON "public"."kept_regions"`),
+			want:      `statement for table "orders" is refused: it drops a column that row security policy "eu_only" ON "public"."kept_regions" reads; first change the policy outside SchemaBot so it no longer reads the column, then plan again`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := executionVerdict(pgplan.FormatVersion, "", tc.statement, "public", "orders", policies)
+			assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
+			assert.Equal(t, tc.want, readableReason(got.reason))
+			assert.Nil(t, got.unrecognized)
+		})
+	}
 }

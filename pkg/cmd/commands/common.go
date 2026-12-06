@@ -381,13 +381,21 @@ func confirmAction(prompt, cancelMsg string) (bool, error) {
 // response to the other. The renderers print through fmt.Print, which resolves
 // os.Stdout per call, so pointing it at stderr for the duration is what moves
 // them; nothing writes the response until after it is restored.
+//
+// Whether the renderers color is a fact about the stream they write to, so
+// while stderr stands in for stdout the color decision is stderr's, and both
+// are restored together.
 func writeToTerminal(divert bool, fn func() error) error {
 	if !divert {
 		return fn()
 	}
-	restore := os.Stdout
+	restoreStdout, restoreColors := os.Stdout, ui.Colors
 	os.Stdout = os.Stderr
-	defer func() { os.Stdout = restore }()
+	ui.Colors = ui.SupportsColors(os.Stderr)
+	defer func() {
+		os.Stdout = restoreStdout
+		ui.Colors = restoreColors
+	}()
 	return fn()
 }
 
@@ -457,6 +465,15 @@ var (
 	loadingSpinnerTerminal           = func() bool { return ui.IsTerminal(os.Stderr) }
 )
 
+// spinnerStyle returns the escapes that dim the spinner line, both empty when
+// the spinner's stream takes no color.
+func spinnerStyle() (dim, reset string) {
+	if ui.WriterSupportsColors(loadingSpinnerWriter) {
+		return templates.SGRDim, templates.SGRReset
+	}
+	return "", ""
+}
+
 func withLoading(message string, show bool, fn func() error) error {
 	if !show || !loadingSpinnerTerminal() {
 		return fn()
@@ -474,12 +491,13 @@ func withLoading(message string, show bool, fn func() error) error {
 			return
 		}
 
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
 
 		for {
-			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, templates.ANSIReset); err != nil {
+			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, reset); err != nil {
 				return
 			}
 			frame++
@@ -538,6 +556,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
@@ -546,7 +565,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 			current := message
 			mu.Unlock()
 			if current != "" {
-				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, templates.ANSIReset); err != nil {
+				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, reset); err != nil {
 					return
 				}
 			}
@@ -986,12 +1005,12 @@ func printWatchInstructions(applyID, database, environment string) {
 }
 
 // applyChangeCounts tallies the apply's tasks by change type for the
-// completion summary. Index builds and drops are counted in their own buckets,
-// matching the plan summary, so an apply made only of index tasks does not
-// complete with an empty summary and an index task is never reported as a
-// table alteration. Every task lands in some bucket: a change type outside the
-// named ones — including an empty one — counts as other DDL, so the summary
-// never omits work the apply ran.
+// completion summary. Index builds and drops, and type creates and alters,
+// are counted in their own buckets, matching the plan summary, so an apply
+// made only of index tasks does not complete with an empty summary and an
+// index task is never reported as a table alteration. Every task lands in
+// some bucket: a change type outside the named ones — including an empty
+// one — counts as other DDL, so the summary never omits work the apply ran.
 type applyChangeCounts struct {
 	created        int
 	altered        int
@@ -1000,12 +1019,15 @@ type applyChangeCounts struct {
 	indexesDropped int
 	other          int
 	vschemaUpdates int
+	// types counts type creates and alters through the plan summary's own
+	// counter, so a type that gains two labels, one task each, counts once.
+	types ui.PlanCounts
 }
 
 func countTableProgressChanges(tables []templates.TableProgress) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
-		counts.add(table.ChangeType)
+		counts.add(table.Namespace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
@@ -1022,7 +1044,7 @@ func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCount
 			continue
 		}
 		seen[key] = true
-		counts.add(table.ChangeType)
+		counts.add(table.Namespace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
@@ -1030,13 +1052,17 @@ func countRolloutTableChanges(tables []templates.TableProgress) applyChangeCount
 func countProgressResponseChanges(tables []*apitypes.TableProgressResponse) applyChangeCounts {
 	var counts applyChangeCounts
 	for _, table := range tables {
-		counts.add(table.ChangeType)
+		counts.add(table.Keyspace, table.TableName, table.ChangeType)
 	}
 	return counts
 }
 
-func (c *applyChangeCounts) add(changeType string) {
-	switch strings.ToUpper(changeType) {
+// add counts one task. A type create or alter is counted once per namespace,
+// operation, and type, since each label a type gains is a task of its own;
+// every other task counts as it comes.
+func (c *applyChangeCounts) add(namespace, name, changeType string) {
+	op := strings.ToUpper(changeType)
+	switch op {
 	case "CREATE", "CHANGE_TYPE_CREATE":
 		c.created++
 	case "ALTER", "CHANGE_TYPE_ALTER":
@@ -1047,6 +1073,10 @@ func (c *applyChangeCounts) add(changeType string) {
 		c.indexesCreated++
 	case "DROP_INDEX", "CHANGE_TYPE_DROP_INDEX":
 		c.indexesDropped++
+	case "CREATE_TYPE", "CHANGE_TYPE_CREATE_TYPE":
+		c.types.AddTable(namespace, "create_type", name)
+	case "ALTER_TYPE", "CHANGE_TYPE_ALTER_TYPE":
+		c.types.AddTable(namespace, "alter_type", name)
 	case "VSCHEMA", "VSCHEMA_UPDATE", "CHANGE_TYPE_VSCHEMA":
 		c.vschemaUpdates++
 	default:
@@ -1070,6 +1100,12 @@ func (c applyChangeCounts) summary() string {
 	}
 	if c.indexesDropped > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s dropped", c.indexesDropped, ui.PluralizeNoun("index", c.indexesDropped)))
+	}
+	if c.types.TypesCreated > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s created", c.types.TypesCreated, ui.PluralizeNoun("type", c.types.TypesCreated)))
+	}
+	if c.types.TypesAltered > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s altered", c.types.TypesAltered, ui.PluralizeNoun("type", c.types.TypesAltered)))
 	}
 	if c.other > 0 {
 		parts = append(parts, fmt.Sprintf("%d other DDL %s", c.other, ui.PluralizeNoun("statement", c.other)))

@@ -18,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/changeevents"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/testutil"
 )
 
 const changeEventTestDeadline = 5 * time.Second
@@ -36,7 +35,7 @@ func TestChangeEventLifecycle(t *testing.T) {
 		testChangeEventLifecycle(t, db, NewMySQL)
 	})
 	t.Run("PostgreSQL", func(t *testing.T) {
-		_, db := testutil.StartSharedPostgres(t, "change_events")
+		db, _, _ := startStoragePostgres(t, "change_events")
 		applyPostgresTestSchema(t, db)
 		testChangeEventLifecycle(t, db, NewPostgres)
 	})
@@ -92,9 +91,7 @@ func testChangeEventLifecycle(t *testing.T, db *sql.DB, newStore func(*sql.DB, .
 	require.Empty(t, audit, "dispatch and operation.started require no audit records")
 
 	restartedStore := newStore(db, option)
-	_, err = store.db.ExecContext(ctx, `UPDATE apply_operations SET updated_at = ? WHERE id = ?`,
-		time.Now().Add(-2*storage.ApplyLeaseStaleAfter), opID)
-	require.NoError(t, err)
+	backdateOperationLease(t, ctx, store, opID, 2*storage.ApplyLeaseStaleAfter)
 	recovered, err := restartedStore.ApplyOperations().FindNextApplyOperation(ctx, "recovered")
 	require.NoError(t, err)
 	require.NotNil(t, recovered)
@@ -209,9 +206,7 @@ func testChangeEventLifecycle(t *testing.T, db *sql.DB, newStore func(*sql.DB, .
 	require.NoError(t, err)
 	require.NotNil(t, remoteClaim)
 	require.Equal(t, remoteOpID, remoteClaim.ID)
-	_, err = store.db.ExecContext(ctx, `UPDATE apply_operations SET updated_at = ? WHERE id = ?`,
-		time.Now().Add(-2*storage.ApplyLeaseStaleAfter), remoteOpID)
-	require.NoError(t, err)
+	backdateOperationLease(t, ctx, store, remoteOpID, 2*storage.ApplyLeaseStaleAfter)
 	remoteRecovered, err := restartedStore.ApplyOperations().FindNextApplyOperation(ctx, "remote-recovered")
 	require.NoError(t, err)
 	require.NotNil(t, remoteRecovered)
@@ -285,12 +280,11 @@ func testRetryAndRolloutFinishEvents(t *testing.T, store *Storage, delivered <-c
 	}
 	require.NoError(t, store.ApplyOperations().MarkFailedRetryable(drive, opID, "repeat after outcome"))
 
-	_, err = store.db.ExecContext(ctx, `UPDATE apply_operations SET updated_at = ? WHERE id = ?`,
-		now.Add(-2*storage.ApplyLeaseStaleAfter), opID)
-	require.NoError(t, err)
-	_, err = store.db.ExecContext(ctx, `UPDATE applies SET updated_at = ? WHERE id = ?`,
-		now.Add(-2*storage.ApplyLeaseStaleAfter), apply.ID)
-	require.NoError(t, err)
+	// Age both heartbeats against the database's own clock, which is what the
+	// claim compares them with; a time from the test process's clock is read
+	// in the process's time zone and can land in the future.
+	backdateOperationLease(t, ctx, store, opID, 2*storage.ApplyLeaseStaleAfter)
+	backdateApplyHeartbeat(t, ctx, store, apply.ID, 2*storage.ApplyLeaseStaleAfter)
 	recovered, err := store.ApplyOperations().FindNextApplyOperation(ctx, "recover-same-state")
 	require.NoError(t, err)
 	require.NotNil(t, recovered)
