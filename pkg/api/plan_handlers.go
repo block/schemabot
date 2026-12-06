@@ -168,8 +168,9 @@ func requestedRouteNotConfigured(err error) bool {
 }
 
 // unconfiguredRouteMessage is the 400 body of a request that names a database
-// or environment this server has no configuration for. It is the answer
-// itself, without the step that found the miss, and it names where the right
+// or environment this server has no configuration for, sent under
+// route_not_configured so the CLI prints it as the whole answer. It is the
+// answer itself, without the step that found the miss, and it names where the right
 // value is: the databases command for an unknown database, and the database's
 // own environments for an unknown environment, so the caller picks one rather
 // than guessing again.
@@ -311,7 +312,7 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("pull schema rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, s.unconfiguredRouteMessage(err))
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured, s.unconfiguredRouteMessage(err))
 			return
 		}
 		if unselectedErr, ok := errors.AsType[*UnselectedPullNamespaceError](err); ok {
@@ -777,7 +778,7 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("plan rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeError(w, http.StatusBadRequest, s.unconfiguredRouteMessage(err))
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured, s.unconfiguredRouteMessage(err))
 			return
 		}
 		s.logger.Error("plan failed: the environment's rollout members did not resolve, so the rollout rendering check refuses the plan",
@@ -805,7 +806,7 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("plan rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeError(w, http.StatusBadRequest, s.unconfiguredRouteMessage(err))
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured, s.unconfiguredRouteMessage(err))
 			return
 		}
 		if NamespacePlacementRefused(err) {

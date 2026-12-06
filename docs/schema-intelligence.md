@@ -113,17 +113,28 @@ concrete, unreserved name, or that repeats, answers `400` and says what to
 change. When the deployment that serves the database cannot be reached, pull
 answers `503` with `error_code` `engine_unavailable`; retry after a short wait.
 
-Every `400` from `POST /api/pull` carries `error_code` `invalid_request`,
-whatever the request got wrong: a missing or conflicting `database`, `app`, or
-`environment`, a route the server does not configure, a namespace no target
-selects, or a lint request the server cannot audit. Match the code rather than
-the message, and correct the request before sending it again. A request with no
-`environment` answers:
+A `400` from `POST /api/pull` carries `error_code` `invalid_request` when the
+request itself is wrong: a missing or conflicting `database`, `app`, or
+`environment`, a namespace no target selects, or a lint request the server
+cannot audit. Match the code rather than the message, and correct the request
+before sending it again. A request with no `environment` answers:
 
 ```json
 {
   "error": "environment is required",
   "error_code": "invalid_request"
+}
+```
+
+A database or environment the server does not configure answers `400` with
+`error_code` `route_not_configured`. `POST /api/plan` answers the same way. The
+message lists the database's environments, or, for an unknown database, points
+at the databases command:
+
+```json
+{
+  "error": "database \"shop\" has no environment \"nosuchenv\" on this server. Use one of its environments: staging, production.",
+  "error_code": "route_not_configured"
 }
 ```
 

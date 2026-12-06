@@ -87,12 +87,6 @@ func TestPullSchemaHandlerAnswersEveryRefusalAsInvalidRequest(t *testing.T) {
 			wantError: `database "orders" type "mysql" does not match server config type "cockroach"`,
 		},
 		{
-			name:      "environment not configured",
-			service:   typed(storage.DatabaseTypeMySQL, &mockTernClient{}),
-			body:      `{"database":"orders","environment":"sandbox"}`,
-			wantError: `database "orders" has no environment "sandbox" on this server. Use one of its environments: production.`,
-		},
-		{
 			name: "namespace no targets entry selects",
 			service: func(t *testing.T) *Service {
 				return namespaceSelectionService(t, &mockTernClient{isRemote: true}, &capturingPlanStore{})
