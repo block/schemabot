@@ -38,14 +38,21 @@ func userMessageRegistry() []usermsg.Messager {
 }
 
 var (
-	// chainPrefix matches a message that opens with a "prefix: detail" chain,
-	// the shape callers produce with fmt.Errorf("%s: %w"). A colon inside
-	// parentheses, quotes, or backticks is part of a sentence, not a prefix.
-	chainPrefix = regexp.MustCompile("^[^.;(`\"']{1,60}: ")
+	// quotedSpan matches text inside quotes, parentheses, or backticks, where a
+	// colon belongs to a value or a finding and is not a wrap-prefix separator.
+	quotedSpan = regexp.MustCompile("\"[^\"]*\"|'[^']*'|\\([^)]*\\)|`[^`]*`")
 	// internalOpening matches messages that open with the verb of the step that
 	// failed, which is how a wrap prefix reads, or with a flag name.
 	internalOpening = regexp.MustCompile(`^(--?[a-z]|(get|fetch|resolve|parse|read|load|decode|build|create|list|rollback plan rejected)\b)`)
 )
+
+// firstSentence returns message up to the end of its first sentence, with
+// quoted values, parenthesized findings, and code spans removed.
+func firstSentence(message string) string {
+	message = quotedSpan.ReplaceAllString(message, "")
+	sentence, _, _ := strings.Cut(message, ". ")
+	return sentence
+}
 
 func TestEveryUserMessageIsASentenceThatEndsInTheNextAction(t *testing.T) {
 	for _, registered := range userMessageRegistry() {
@@ -53,7 +60,7 @@ func TestEveryUserMessageIsASentenceThatEndsInTheNextAction(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			message := registered.UserMessage()
 			require.NotEmpty(t, message, "%s declines to say anything for its sample", name)
-			assert.NotRegexp(t, chainPrefix, message, "%s opens with a wrap-prefix chain", name)
+			assert.NotContains(t, firstSentence(message), ": ", "%s has a colon before its first sentence ends, which reads as a wrap-prefix chain", name)
 			assert.NotRegexp(t, internalOpening, message, "%s opens with a flag or an internal verb", name)
 			assert.Contains(t, ".!?", message[len(message)-1:], "%s does not end in punctuation", name)
 		})

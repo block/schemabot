@@ -257,6 +257,12 @@ func ControlOperationHTTPStatus(err error) int {
 	return controlOperationHTTPStatus(err)
 }
 
+// applyNotFoundMessage is the answer for an apply ID this server has no record
+// of, worded as the CLI's own status command words the same absence.
+func applyNotFoundMessage(applyID string) string {
+	return fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies schemabot status lists", applyID)
+}
+
 func controlHTTPErrorf(status int, format string, args ...any) error {
 	return &controlOperationHTTPError{
 		status: status,
@@ -321,7 +327,7 @@ func (s *Service) ValidateRollbackSourceApply(ctx context.Context, req RollbackS
 		return nil, nil, fmt.Errorf("load apply %s for rollback: %w", req.ApplyIdentifier, err)
 	}
 	if apply == nil {
-		return nil, nil, controlHTTPErrorf(http.StatusNotFound, "apply not found: %s. Check the apply ID.", req.ApplyIdentifier)
+		return nil, nil, controlHTTPErrorf(http.StatusNotFound, "%s", applyNotFoundMessage(req.ApplyIdentifier))
 	}
 
 	if err := validateRollbackSourceScope(req, apply); err != nil {
@@ -749,7 +755,7 @@ func (s *Service) decodeControlRequest(w http.ResponseWriter, r *http.Request, o
 		return nil, nil, "", false
 	}
 	if apply == nil {
-		s.writeError(w, http.StatusNotFound, "apply not found: "+applyIdentifier)
+		s.writeError(w, http.StatusNotFound, applyNotFoundMessage(applyIdentifier))
 		return nil, nil, "", false
 	}
 	resolvedApplyID := ternApplyIDForStoredApply(apply)
@@ -810,7 +816,7 @@ func (s *Service) controlTarget(ctx context.Context, operation, applyIdentifier,
 		return nil, nil, "", fmt.Errorf("failed to look up apply %q: %w", applyIdentifier, err)
 	}
 	if apply == nil {
-		return nil, nil, "", controlHTTPErrorf(http.StatusNotFound, "apply not found: %s", applyIdentifier)
+		return nil, nil, "", controlHTTPErrorf(http.StatusNotFound, "%s", applyNotFoundMessage(applyIdentifier))
 	}
 	if apply.Environment != environment {
 		return nil, apply, "", controlHTTPErrorf(http.StatusBadRequest,
