@@ -22,6 +22,12 @@ CREATE TABLE webhook_events (
   created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   quota_wait_noted_at timestamp DEFAULT NULL,
+  command_plan_id varchar(255) DEFAULT NULL,
+  command_prior_pending_plan_id varchar(255) DEFAULT NULL,
+  command_lock_owner varchar(255) DEFAULT NULL,
+  command_comment_posting_at timestamp DEFAULT NULL,
+  command_comment_posted_at timestamp DEFAULT NULL,
+  command_comment_id bigint DEFAULT NULL,
   PRIMARY KEY (id)
 );
 CREATE UNIQUE INDEX idx_webhook_events_provider_delivery ON webhook_events (provider, delivery_id);

@@ -237,6 +237,18 @@ func (s *recordingWebhookEventStore) RecordQuotaWaitNote(context.Context, int64,
 	return false, errors.New("RecordQuotaWaitNote not implemented by recordingWebhookEventStore")
 }
 
+func (s *recordingWebhookEventStore) RecordCommandPlan(context.Context, int64, string, storage.WebhookCommandPlan) error {
+	return errors.New("RecordCommandPlan not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string) error {
+	return errors.New("MarkCommandCommentPosting not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) MarkCommandCommentPosted(context.Context, int64, string, int64) error {
+	return errors.New("MarkCommandCommentPosted not implemented by recordingWebhookEventStore")
+}
+
 func (s *recordingWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
 	return errors.New("MarkFailedPermanent not implemented by recordingWebhookEventStore")
 }

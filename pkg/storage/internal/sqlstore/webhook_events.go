@@ -17,7 +17,9 @@ import (
 
 const webhookEventColumns = `id, provider, delivery_id, event, action, repository, pull_request, head_sha, tenant_id,
 	payload, state, attempts, lease_owner, lease_token, lease_expires_at, retry_after, last_error,
-	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at`
+	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at,
+	command_plan_id, command_prior_pending_plan_id, command_lock_owner,
+	command_comment_posting_at, command_comment_posted_at, command_comment_id`
 
 type webhookEventStore struct {
 	db         *rebindDB
@@ -167,13 +169,15 @@ func (s *webhookEventStore) Create(ctx context.Context, event *storage.WebhookEv
 // retry_after: Redeliver is an operator recovery lever, so the reopened row is
 // claimable immediately rather than re-deferred. It also clears
 // quota_wait_noted_at, so a reopened delivery that waits for the GitHub quota
-// tells the pull request again.
+// tells the pull request again, and the command progress, so the reopened
+// delivery plans afresh rather than resuming the earlier attempt's plan.
 func (s *webhookEventStore) reopenTerminalWebhookEvent(ctx context.Context, provider, deliveryID, payload string, receivedAt time.Time) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events
 		SET state = ?, attempts = 0, payload = ?, received_at = ?,
 			lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
-			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL, updated_at = NOW()
+			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL,
+			`+clearWebhookCommandProgress+`, updated_at = NOW()
 		WHERE provider = ? AND delivery_id = ?
 			AND (state IN (`+placeholders(len(storage.WebhookEventStatesTerminal))+`) OR (state = ? AND lease_expires_at <= `+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond)+`))
 	`, append(append([]any{storage.WebhookEventPending, payload, receivedAt, provider, deliveryID},
@@ -681,6 +685,70 @@ func (s *webhookEventStore) RecordQuotaWaitNote(ctx context.Context, id int64, l
 	return false, s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
 }
 
+// clearWebhookCommandComment is the SET list that clears a delivery's plan
+// comment progress.
+const clearWebhookCommandComment = `command_comment_posting_at = NULL, command_comment_posted_at = NULL, command_comment_id = NULL`
+
+// clearWebhookCommandProgress is the SET list that clears everything a
+// delivery's command recorded: its plan and the plan comment's progress.
+const clearWebhookCommandProgress = `command_plan_id = NULL, command_prior_pending_plan_id = NULL, command_lock_owner = NULL, ` +
+	clearWebhookCommandComment
+
+// RecordCommandPlan writes the command's plan and clears the comment progress
+// in one statement guarded by the lease token, so a displaced attempt changes
+// nothing. Like MarkCompleted, a repeat with the same token that changes no
+// value is told apart from a lost lease by checkWebhookEventLeaseResult.
+func (s *webhookEventStore) RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan storage.WebhookCommandPlan) error {
+	if plan.PlanID == "" {
+		return fmt.Errorf("record command plan for webhook event %d: plan ID is required", id)
+	}
+	if plan.LockOwner == "" {
+		return fmt.Errorf("record command plan %s for webhook event %d: lock owner is required", plan.PlanID, id)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE webhook_events
+		SET command_plan_id = ?, command_prior_pending_plan_id = ?, command_lock_owner = ?,
+			`+clearWebhookCommandComment+`, updated_at = NOW()
+		WHERE id = ? AND lease_token = ?
+	`, plan.PlanID, plan.PriorPendingPlanID, plan.LockOwner, id, leaseToken)
+	if err != nil {
+		return fmt.Errorf("record command plan %s for webhook event %d: %w", plan.PlanID, id, err)
+	}
+	return s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
+}
+
+// MarkCommandCommentPosting sets command_comment_posting_at while the lease
+// token still matches. Each attempt overwrites it, so it dates the latest
+// attempt to post.
+func (s *webhookEventStore) MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE webhook_events
+		SET command_comment_posting_at = NOW(), updated_at = NOW()
+		WHERE id = ? AND lease_token = ?
+	`, id, leaseToken)
+	if err != nil {
+		return fmt.Errorf("mark command comment posting for webhook event %d: %w", id, err)
+	}
+	return s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
+}
+
+// MarkCommandCommentPosted sets command_comment_posted_at and
+// command_comment_id while the lease token still matches.
+func (s *webhookEventStore) MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error {
+	if commentID <= 0 {
+		return fmt.Errorf("mark command comment posted for webhook event %d: comment ID must be positive, got %d", id, commentID)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE webhook_events
+		SET command_comment_posted_at = NOW(), command_comment_id = ?, updated_at = NOW()
+		WHERE id = ? AND lease_token = ?
+	`, commentID, id, leaseToken)
+	if err != nil {
+		return fmt.Errorf("mark command comment %d posted for webhook event %d: %w", commentID, id, err)
+	}
+	return s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
+}
+
 // MarkFailedPermanent dead-letters a claimed event whose failure the driver
 // proved deterministic for its head: the row leaves every retry and
 // reconciler-synthesis path (HasEventForHead reports the head covered) and is
@@ -1000,11 +1068,16 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 	var event storage.WebhookEvent
 	var leaseOwner, leaseToken, lastError sql.NullString
 	var leaseExpiresAt, retryAfter, startedAt, completedAt, quotaWaitNotedAt sql.NullTime
+	var commandPlanID, commandPriorPendingPlanID, commandLockOwner sql.NullString
+	var commandCommentPostingAt, commandCommentPostedAt sql.NullTime
+	var commandCommentID sql.NullInt64
 	err := row.Scan(
 		&event.ID, &event.Provider, &event.DeliveryID, &event.Event, &event.Action, &event.Repository, &event.PullRequest,
 		&event.HeadSHA, &event.TenantID, &event.Payload, &event.State, &event.Attempts,
 		&leaseOwner, &leaseToken, &leaseExpiresAt, &retryAfter, &lastError,
 		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt,
+		&commandPlanID, &commandPriorPendingPlanID, &commandLockOwner,
+		&commandCommentPostingAt, &commandCommentPostedAt, &commandCommentID,
 	)
 	if err != nil {
 		return nil, err
@@ -1026,6 +1099,23 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 	}
 	if quotaWaitNotedAt.Valid {
 		event.QuotaWaitNotedAt = &quotaWaitNotedAt.Time
+	}
+	if commandPlanID.Valid {
+		progress := &storage.WebhookCommandProgress{
+			WebhookCommandPlan: storage.WebhookCommandPlan{
+				PlanID:             commandPlanID.String,
+				PriorPendingPlanID: commandPriorPendingPlanID.String,
+				LockOwner:          commandLockOwner.String,
+			},
+			CommentID: commandCommentID.Int64,
+		}
+		if commandCommentPostingAt.Valid {
+			progress.CommentPostingAt = &commandCommentPostingAt.Time
+		}
+		if commandCommentPostedAt.Valid {
+			progress.CommentPostedAt = &commandCommentPostedAt.Time
+		}
+		event.CommandProgress = progress
 	}
 	return &event, nil
 }
