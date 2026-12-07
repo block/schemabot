@@ -460,7 +460,7 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 		writeChangeDetail(plans[i], work[i], isApply)
 		// Under its group's heading, a blocked change names the members it
 		// is refused on.
-		templates.WriteBlockedChanges(templates.BlockedChangeNotices(plans[i]), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+		templates.WriteBlockedChanges(templates.BlockedChangeNotices(plans[i]), presentation.BlockedChangesHeading, "")
 		rolloutWork = append(rolloutWork, work[i])
 	}
 	if lint := rolloutLint(result); len(lint) > 0 {
@@ -807,7 +807,7 @@ func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply
 	// The plan closes on its verdict: a blocked change is refused whatever
 	// the apply's flags, so the last thing read is that it cannot apply and
 	// why, in plan and in apply's preview before its refusal.
-	templates.WriteBlockedChanges(blocked, presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+	templates.WriteBlockedChanges(blocked, presentation.BlockedChangesHeading, "")
 }
 
 // writePlanGuidance links the guides for the lint findings the output shows.

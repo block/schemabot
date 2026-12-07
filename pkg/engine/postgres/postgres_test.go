@@ -82,7 +82,7 @@ func TestExecutionVerdict(t *testing.T) {
 			version:          pgplan.FormatVersion + 1,
 			statement:        pgplan.Statement{Disposition: router.DispositionExecute},
 			wantMode:         engine.ExecutionModeBlocked,
-			wantReason:       `statement for table "users" has an unrecognized plan contract`,
+			wantReason:       `statement for table "users" has an unrecognized plan contract` + refusalFixUpgrade,
 			wantUnrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(pgplan.FormatVersion + 1)},
 		},
 		{
@@ -148,7 +148,7 @@ func TestExecutionVerdict(t *testing.T) {
 			statement: pgplan.Statement{Route: planner.RouteNative, Backend: router.BackendNative,
 				Disposition: router.DispositionUnavailable},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users" requires an execution path SchemaBot's PostgreSQL support does not provide yet`,
+			wantReason: `statement for table "users" requires an execution path SchemaBot's PostgreSQL support does not provide yet` + refusalFixNoPath,
 		},
 		{
 			name:       "rewrite required",
@@ -160,13 +160,13 @@ func TestExecutionVerdict(t *testing.T) {
 			name:       "refuse",
 			statement:  pgplan.Statement{Route: planner.RouteRefuse, Disposition: router.DispositionRefuse},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users" is refused: it cannot be executed safely as written`,
+			wantReason: `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
 		},
 		{
 			name:             "unrecognized disposition",
 			statement:        pgplan.Statement{Disposition: router.Disposition("future")},
 			wantMode:         engine.ExecutionModeBlocked,
-			wantReason:       `statement for table "users" has an unrecognized planner verdict`,
+			wantReason:       `statement for table "users" has an unrecognized planner verdict` + refusalFixUpgrade,
 			wantUnrecognized: &unrecognizedPlannerVocabulary{kind: "disposition", value: "future"},
 		},
 		{
@@ -174,7 +174,7 @@ func TestExecutionVerdict(t *testing.T) {
 			statement: pgplan.Statement{Route: planner.RouteNative, Backend: router.BackendNative,
 				Disposition: router.DispositionExecute},
 			wantMode:         engine.ExecutionModeBlocked,
-			wantReason:       `statement for table "users" has an unrecognized planner verdict`,
+			wantReason:       `statement for table "users" has an unrecognized planner verdict` + refusalFixUpgrade,
 			wantUnrecognized: &unrecognizedPlannerVocabulary{kind: "execute_shape", value: "route=native backend=native steps=0"},
 		},
 	}
@@ -262,7 +262,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "users" is refused: it cannot be executed safely as written`,
+		reason:       `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "create_shape_cause", value: "unknown"},
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
@@ -275,7 +275,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: `statement for table "users" is refused: it cannot be executed safely as written`,
+		reason: `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 	}, "public", "users", nil))
@@ -314,7 +314,7 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	statement.ExecSQL = []string{"CREATE INDEX a_idx ON public.events (a)", "CREATE INDEX b_idx ON public.events (b)"}
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "events" has an unrecognized planner verdict`,
+		reason:       `statement for table "events" has an unrecognized planner verdict` + refusalFixUpgrade,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: "2"},
 	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events", nil))
 }
@@ -368,7 +368,7 @@ func TestExecutionContractVerdictCoversEveryExecution(t *testing.T) {
 	assert.False(t, runs)
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "users" has an unrecognized planner verdict`,
+		reason:       `statement for table "users" has an unrecognized planner verdict` + refusalFixUpgrade,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: "unknown"},
 	}, verdict)
 }
@@ -898,7 +898,7 @@ func TestTableChangesDerivesTiersForBlockedSteps(t *testing.T) {
 	assert.Equal(t, []preflight.Tier{preflight.TierAlterInPlace, preflight.TierIndexBuild, tierUnderived}, tiers)
 	// The planner's own reason is the specific one, so a step it already
 	// blocked keeps it even when the shape has no tier of its own.
-	assert.Equal(t, `statement for table "users" requires an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[2].ModeReason)
+	assert.Equal(t, `statement for table "users" requires an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[2].ModeReason)
 }
 
 // TestTableChangesCarriesGuidancePerStatement proves each blocked step on a
@@ -2800,7 +2800,7 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 			st := pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}
 			assert.Equal(t, stepVerdict{
 				mode:         engine.ExecutionModeBlocked,
-				reason:       `statement for table "orders" is refused: it cannot be executed safely as written`,
+				reason:       `statement for table "orders" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
 			}, executionVerdict(pgplan.FormatVersion, "", st, "public", "orders", nil))
 		})

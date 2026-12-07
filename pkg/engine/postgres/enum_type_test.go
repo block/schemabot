@@ -145,7 +145,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `creating enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `creating enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 
 	t.Run("a label addition routed elsewhere is blocked", func(t *testing.T) {
@@ -156,7 +156,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 
 	t.Run("a label that does not print on one line reads as an escape string", func(t *testing.T) {
@@ -167,7 +167,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `adding label E'paid\nlate\tback\\slash' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `adding label E'paid\nlate\tback\\slash' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 }
 
