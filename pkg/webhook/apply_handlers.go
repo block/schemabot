@@ -1305,7 +1305,7 @@ func pendingRollbackApplyRefusal(database string, rollbackPlan *storage.Plan) st
 		confirm += " -e " + rollbackPlan.Environment
 	}
 	return fmt.Sprintf("The lock this PR holds on %s belongs to a rollback plan that has not been confirmed, and a new apply would discard it. "+
-		"Use `%s` to execute the rollback, or `schemabot unlock` to cancel it, then retry the apply.", ui.CodeSpan(database), confirm)
+		"Use %s to execute the rollback, or `schemabot unlock` to cancel it, then retry the apply.", ui.CodeSpan(database), ui.CodeSpan(confirm))
 }
 
 // applyLockIntentChangedRefusal tells the operator that another command pinned
@@ -1999,7 +1999,7 @@ func (h *Handler) inferUnlockDatabase(ctx context.Context, repo string, pr int, 
 			if multiple, ok := errors.AsType[*ghclient.MultipleConfigsError](err); ok {
 				described := make([]string, 0, len(multiple.Candidates))
 				for _, candidate := range multiple.Candidates {
-					described = append(described, fmt.Sprintf("`%s` (%s)", candidate.Database, candidate.SchemaDir))
+					described = append(described, fmt.Sprintf("%s (%s)", ui.CodeSpan(candidate.Database), candidate.SchemaDir))
 				}
 				message += ": " + strings.Join(described, ", ")
 			}

@@ -23,7 +23,7 @@ const rollbackTerminalAdvice = "Running the command again fails the same way unt
 // a code span, the second the command that confirms the current plan; it
 // carries no --allow-unsafe, because consent given for an earlier plan does
 // not carry over to this one.
-const msgRollbackConfirmPredatesPlan = "This rollback-confirm was written before the rollback plan now pending in %s was created, so it did not confirm that plan and nothing ran. The pending rollback is kept. Review its rollback plan comment, then comment `%s` to run it."
+const msgRollbackConfirmPredatesPlan = "This rollback-confirm was written before the rollback plan now pending in %s was created, so it did not confirm that plan and nothing ran. The pending rollback is kept. Review its rollback plan comment, then comment %s to run it."
 
 // rollbackNotStartedMessage is the PR comment line for an internal failure that
 // stopped a rollback before it started. failedStep finishes the sentence

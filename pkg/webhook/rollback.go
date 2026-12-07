@@ -900,7 +900,7 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 			"delivery_id", result.DeliveryID)
 		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
 			fmt.Sprintf(msgRollbackConfirmPredatesPlan, ui.CodeSpan(environment),
-				templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())))
+				ui.CodeSpan(templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant()))))
 		return false, nil
 	}
 
@@ -1445,9 +1445,9 @@ func rollbackExecutionErrorMessage(environment, tenant string, err error) string
 		tenant:            tenant,
 		lockIntentChanged: msgRollbackLockIntentChanged,
 		afterRefusal:      "The pending rollback stays pinned for it.",
-		replan: fmt.Sprintf("Run `%s` followed by the apply ID from the rollback plan comment to create a new rollback plan, then confirm it with `%s`.",
-			templates.TenantCommand("schemabot "+action.Rollback, environment, tenant),
-			templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, tenant)),
+		replan: fmt.Sprintf("Run %s followed by the apply ID from the rollback plan comment to create a new rollback plan, then confirm it with %s.",
+			ui.CodeSpan(templates.TenantCommand("schemabot "+action.Rollback, environment, tenant)),
+			ui.CodeSpan(templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, tenant))),
 		internal: "Failed to execute rollback. See SchemaBot server logs for details.",
 	})
 }
