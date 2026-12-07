@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -135,16 +136,78 @@ func TestConfigureFromNullDeviceRefusesAndSavesNothing(t *testing.T) {
 	cmd := ConfigureSetupCmd{input: devNull}
 	err = cmd.Run(&Globals{Profile: "staging"})
 
-	require.ErrorContains(t, err, `profile "staging" was not saved: the input closed before an endpoint was given`)
-	assert.ErrorContains(t, err, "echo http://localhost:13370 | schemabot configure --profile staging")
+	require.EqualError(t, err, "profile \"staging\" was not saved because the input closed before an endpoint was given. "+
+		"Run `schemabot configure --profile staging` and type the endpoint at the prompt, "+
+		"or pipe it in with `echo http://localhost:13370 | schemabot configure --profile staging`")
 	saved, err := client.LoadConfig()
 	require.NoError(t, err)
 	assert.Empty(t, saved.Profiles)
 	assert.Empty(t, saved.DefaultProfile)
 }
 
+// The commands the refusal suggests paste as they are, so a profile name or
+// endpoint the shell would split or interpret is quoted.
+func TestConfigureRefusalQuotesItsCommands(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	require.NoError(t, client.SaveConfig(&client.Config{
+		Profiles: map[string]client.Profile{"my staging": {Endpoint: "https://example.com/schemabot?region=eu&tier=2"}},
+	}))
+	devNull, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(devNull) })
+
+	cmd := ConfigureSetupCmd{input: devNull}
+	err = cmd.Run(&Globals{Profile: "my staging"})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Run `schemabot configure --profile 'my staging'` and type the endpoint")
+	assert.Contains(t, err.Error(), "`echo 'https://example.com/schemabot?region=eu&tier=2' | schemabot configure --profile 'my staging'`")
+}
+
+// A closed input leaves an existing profile, with its login, exactly as it
+// was.
+func TestConfigureFromNullDeviceKeepsTheExistingProfile(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	existing := &client.Config{
+		DefaultProfile: "staging",
+		Profiles:       map[string]client.Profile{"staging": {Endpoint: "https://old.example", Token: "old-token"}},
+	}
+	require.NoError(t, client.SaveConfig(existing))
+	devNull, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(devNull) })
+
+	cmd := ConfigureSetupCmd{input: devNull}
+	require.Error(t, cmd.Run(&Globals{Profile: "staging"}))
+
+	saved, err := client.LoadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, existing.Profiles, saved.Profiles)
+	assert.Equal(t, "staging", saved.DefaultProfile)
+}
+
+// failingConfigureInput fails every read, as a terminal that goes away does.
+type failingConfigureInput struct{}
+
+func (failingConfigureInput) Read([]byte) (int, error) { return 0, errors.New("device unplugged") }
+
+// A read that fails for a reason other than the input closing is returned,
+// and the default endpoint is not saved in its place.
+func TestConfigureReadErrorSavesNothing(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	cmd := ConfigureSetupCmd{input: failingConfigureInput{}}
+	err := cmd.Run(&Globals{Profile: "staging"})
+
+	require.ErrorContains(t, err, `read the endpoint for profile "staging": device unplugged`)
+	saved, err := client.LoadConfig()
+	require.NoError(t, err)
+	assert.Empty(t, saved.Profiles)
+}
+
 // Answers piped in are answers, including a last one with no trailing
-// newline, so a script can still configure a profile.
+// newline, so a script can still configure a profile. This guards against
+// refusing every closed input, not only one that closed before an answer.
 func TestConfigureFromPipeSavesTheAnswer(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	r, w, err := os.Pipe()

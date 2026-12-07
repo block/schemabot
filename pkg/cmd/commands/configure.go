@@ -66,9 +66,9 @@ func (cmd *ConfigureSetupCmd) Run(g *Globals) error {
 		fmt.Println()
 		command := cliname.Name() + " configure"
 		if g.Profile != "" {
-			command += " --profile " + g.Profile
+			command += " --profile " + shellQuoteArg(g.Profile)
 		}
-		return fmt.Errorf("profile %q was not saved: the input closed before an endpoint was given. Run `%s` in a terminal, or pipe the endpoint in: `echo %s | %s`", profileName, command, defaultEndpoint, command)
+		return fmt.Errorf("profile %q was not saved because the input closed before an endpoint was given. Run `%s` and type the endpoint at the prompt, or pipe it in with `echo %s | %s`", profileName, command, shellQuoteArg(defaultEndpoint), command)
 	}
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
