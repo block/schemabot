@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 func testAWSPlan() awsCreatePlan {
@@ -287,7 +288,7 @@ func TestPrintAWSWaysOn(t *testing.T) {
 	assert.Equal(t, "\n"+
 		"  Keep it?         schemabot aws export --name demo   hands you its Terraform to run for real\n"+
 		"  Done trying it?  schemabot aws destroy --name demo  removes what create made, so nothing keeps billing\n"+
-		"  Guide            "+awsDeployGuide+"\n",
+		"  Guide            "+ui.AWSRunForRealDocURL+"\n",
 		out.String())
 	assert.Equal(t, "schemabot aws export --name demo", awsExportCommand(awsSetupFlags{Name: "demo"}))
 }
