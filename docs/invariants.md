@@ -811,6 +811,10 @@ retry would spend the GitHub requests the bound exists to cap.
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
+terminal check reconciliation, which retries the aggregate fold for a stored apply outcome until
+the fold writes the Check Run or finds that SchemaBot gates nothing on the PR, for at most 24 hours
+after the outcome was stored (`ReconcileTerminalApplyChecks` in `pkg/webhook/handler.go`,
+`UnpublishedOutcomeLookback` in `pkg/storage/storage.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
 `pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
@@ -2086,8 +2090,9 @@ invariant does rule out. *Enforced:* the atomic summary claim and its stale-clai
 recovery paths (`pkg/webhook/comment_observer.go`, `pkg/webhook/handler.go`), the retryable
 expiry pass, which publishes for each apply it moves to failed (`runRetryableExpiryPass` in
 `pkg/api/reaper.go`), and terminal outcome reconciliation, which at startup and on every webhook
-reconcile pass posts missing summaries and completes stored check state a terminal apply left in
-progress (`ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, run from
+reconcile pass posts missing summaries, completes stored check state a terminal apply left in
+progress, and publishes a stored outcome whose Check Run write was lost
+(`ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, run from
 `pkg/webhook/durable_reconcile.go`).
 
 ## Review integrity and data safety (RV)
