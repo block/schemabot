@@ -233,7 +233,7 @@ func (r memberRefusal) refuses() bool { return r.reason != "" }
 
 // String is the refusal as one clause, for command errors and logs.
 func (r memberRefusal) String() string {
-	return fmt.Sprintf("target `%s`: %s", r.target, r.reason)
+	return fmt.Sprintf("target %s: %s", ui.CodeSpan(r.target), r.reason)
 }
 
 // reviewRoundPlans loads the primary target's plan stored as planID and the
@@ -423,13 +423,13 @@ func pendingRolloutMessage(outcome reviewDriftOutcome, primaryTargetConverged bo
 	const rerun = "Run apply again for this environment to review and confirm each target's own plan."
 	switch {
 	case outcome.blocks() && primaryTargetConverged:
-		return fmt.Sprintf("Target `%s` already has this schema, but SchemaBot could not confirm that the other targets do (%s), so nothing was applied. The schema check stays failing until every target is confirmed.", primary, outcome.summary)
+		return fmt.Sprintf("Target %s already has this schema, but SchemaBot could not confirm that the other targets do (%s), so nothing was applied. The schema check stays failing until every target is confirmed.", ui.CodeSpan(primary), outcome.summary)
 	case outcome.blocks():
 		return fmt.Sprintf("SchemaBot could not confirm the plan of every target (%s), so nothing was applied. The schema check stays failing until every target is confirmed.", outcome.summary)
 	case primaryTargetConverged:
-		return fmt.Sprintf("Target `%s` already has this schema, but %s. The comment this apply acts on did not show those plans, so nothing was applied. %s", primary, outcome.work.pendingTargets(), rerun)
+		return fmt.Sprintf("Target %s already has this schema, but %s. The comment this apply acts on did not show those plans, so nothing was applied. %s", ui.CodeSpan(primary), outcome.work.pendingTargets(), rerun)
 	default:
-		return fmt.Sprintf("%s. The comment this apply acts on showed only the plan of target `%s`, so nothing was applied. %s", ui.CapitalizeFirst(outcome.work.pendingTargets()), primary, rerun)
+		return fmt.Sprintf("%s. The comment this apply acts on showed only the plan of target %s, so nothing was applied. %s", ui.CapitalizeFirst(outcome.work.pendingTargets()), ui.CodeSpan(primary), rerun)
 	}
 }
 
@@ -530,10 +530,10 @@ func roundCoversWork(primary func() string, pinned, current *storage.Plan, confi
 		}
 		was, ok := confirmed[member]
 		if !ok {
-			return false, fmt.Sprintf("target `%s` has work the confirmed round did not plan", member)
+			return false, fmt.Sprintf("target %s has work the confirmed round did not plan", ui.CodeSpan(member))
 		}
 		if difference := memberWorkDifference(was, plan); difference != workUnchanged {
-			return false, fmt.Sprintf("the plan of target `%s` differs from what the confirmed round planned, in %s", member, difference)
+			return false, fmt.Sprintf("the plan of target %s differs from what the confirmed round planned, in %s", ui.CodeSpan(member), difference)
 		}
 	}
 	return true, ""
@@ -545,9 +545,9 @@ func roundCoversWork(primary func() string, pinned, current *storage.Plan, confi
 // differs, or saying that the confirmed plan reviewed another target.
 func primaryTargetDifferenceReason(primary string, difference workDifference) string {
 	if difference == workTarget {
-		return fmt.Sprintf("target `%s` is not the target the confirmed plan reviewed", primary)
+		return fmt.Sprintf("target %s is not the target the confirmed plan reviewed", ui.CodeSpan(primary))
 	}
-	return fmt.Sprintf("the re-plan of target `%s` differs from the confirmed plan in %s", primary, difference)
+	return fmt.Sprintf("the re-plan of target %s differs from the confirmed plan in %s", ui.CodeSpan(primary), difference)
 }
 
 // objectsDifferenceReason is primaryTargetDifferenceReason for a re-plan whose
