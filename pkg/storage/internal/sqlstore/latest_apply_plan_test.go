@@ -21,7 +21,9 @@ import (
 // long history, so reading every apply of it and sorting them is expensive.
 // "quiet" holds a few applies older than every other apply in its environment,
 // so walking the environment's applies newest first until one of it turns up
-// is expensive.
+// is expensive. The history has to be this long: with a tenth of it, MySQL
+// prices walking idx_created_id backwards below the new index for the lookup
+// that names the type, and the guard stops guarding.
 type latestApplyPlanSeed struct {
 	spread, busy, quiet string
 }

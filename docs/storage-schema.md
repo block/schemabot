@@ -727,11 +727,13 @@ similar in the logs and are not:
 An index declared after a database was bootstrapped converges on the next
 startup, inside the boot's five-minute budget: on MySQL as a startup `ALTER`
 that copies the table, on PostgreSQL as a plain `CREATE INDEX` that holds a
-`SHARE` lock and blocks writes for the whole build. Where the storage tables
-carry a long history, create the index by hand before rolling out, and the
-startup diff finds it present and skips the build. Use `CREATE INDEX
-CONCURRENTLY` on PostgreSQL, and finish the build before rolling, since a pod
-that starts while it is still running fails closed until it completes.
+`SHARE` lock and blocks writes for the whole build. On `applies` those writes
+include the heartbeat each running apply's driver writes to keep its claim, so
+every apply in flight goes without a heartbeat until the build ends. Where the
+storage tables carry a long history, create the index by hand before rolling
+out, and the startup diff finds it present and skips the build. Use `CREATE
+INDEX CONCURRENTLY` on PostgreSQL, and finish the build before rolling, since a
+pod that starts while it is still running fails closed until it completes.
 
 `storage plan` names whichever indexes this database actually needs; the five
 below are the ones a long-lived database is most likely to be missing. Each is
