@@ -405,11 +405,18 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		err = requestCutover(t, applyID)
+		apply := getApply(t, ctx, stor, applyID)
+		_, _, err = svc.executeCutoverForApply(ctx, nil, apply, apply.ApplyIdentifier, "github:alice@octocat/hello-world#7", "", storage.NewControlCommandID(applyID, 1002))
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
 		assert.Equal(t, "a cutover sent earlier is still pending and does not include commerce/c0-/widgets; run cutover again once it settles", err.Error())
 		assert.ElementsMatch(t, opIDs, pendingBinding(t, applyID), "the pending command keeps its binding")
+		pending, err := stor.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationCutover)
+		require.NoError(t, err)
+		require.NotNil(t, pending)
+		recorded, err := pending.ControlCommandID()
+		require.NoError(t, err)
+		assert.Empty(t, recorded, "a refused command is not recorded on the pending cutover")
 	})
 
 	// The same comment is delivered again after a third shard reached its

@@ -1046,10 +1046,11 @@ func (s *Service) ExecuteCutover(ctx context.Context, req apitypes.ControlReques
 // so a failed cutover is never retried without the operator asking again. A
 // later command that finds an earlier one's cutover pending is answered as
 // already requested and joins it, so its own re-send is answered the same way
-// (joinPendingCutoverCommand). That holds while the request still names the
-// command: a cutover recorded without
-// a command, such as one sent over the HTTP route, replaces the name, and a
-// later re-send of the command then reads as a new one.
+// (joinPendingCutoverCommand); when that cutover settled before the join, the
+// command is answered with its outcome as already handled. That holds while
+// the request still names the command: a cutover recorded without a command,
+// such as one sent over the HTTP route, replaces the name, and a later re-send
+// of the command then reads as a new one.
 func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, override, commandID string) (*apitypes.ControlResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
 	controlStore := s.storage.ControlRequests()
@@ -1082,9 +1083,14 @@ func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client
 		if err := s.rejectPendingCutoverMissingMembers(ctx, apply, controlReq, caller); err != nil {
 			return nil, 0, err
 		}
-		if err := s.joinPendingCutoverCommand(ctx, controlStore, apply, commandID); err != nil {
+		settled, err := s.joinPendingCutoverCommand(ctx, controlStore, apply, controlReq.Revision, commandID)
+		if err != nil {
 			metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "error")
 			return nil, 0, err
+		}
+		if settled != nil {
+			resp, httpStatus := s.settledCutoverResponse(apply, settled, commandID)
+			return resp, httpStatus, nil
 		}
 		metrics.RecordControlOperation(ctx, "cutover", apply.Database, apply.Deployment, apply.Environment, "success")
 		s.logControlOperationForApply(ctx, apply, caller, storage.LogEventCutoverTriggered,
@@ -1297,52 +1303,68 @@ func (s *Service) recordCutoverRequest(ctx context.Context, controlStore storage
 	return recorded, alreadyPending, nil
 }
 
-// joinPendingCutoverCommand records commandID on the apply's pending cutover
-// request when the command is answered by it as already requested and is the
-// latest command to reach it (storage.ApplyControlRequest.JoinedByControlCommand).
-// Once that cutover settles, a re-send of the command then finds it settled by
-// the command and is answered with its outcome, rather than reading as a new
-// command that re-arms a failed cutover the operator did not ask to retry. The
-// write path records a joining command the same way
-// (storage.ControlRequestStore.RequestPendingCommand). A request that names no
-// command, such as one sent over the HTTP route, has nothing to record.
-func (s *Service) joinPendingCutoverCommand(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, commandID string) error {
+// joinPendingCutoverCommand records commandID on the cutover request it read
+// as pending at revision observed, when it is the latest command to reach it
+// (storage.ApplyControlRequest.TakesControlCommand). Once that cutover
+// settles, a re-send of the command finds it settled by the command and is
+// answered with its outcome, rather than reading as a new command that re-arms
+// a failed cutover the operator did not ask to retry. The write is made under
+// the request's row lock and changes only its metadata, so it never re-arms a
+// cutover. A request that names no command, such as one sent over the HTTP
+// route, has nothing to record.
+//
+// A cutover that settled after the read still records the command and is
+// returned, so the caller answers this command with that outcome. A request
+// re-armed since the read is a later cutover, bound to members this command
+// was never checked against, and is left alone.
+func (s *Service) joinPendingCutoverCommand(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, observed int64, commandID string) (*storage.ApplyControlRequest, error) {
 	if commandID == "" {
-		return nil
+		return nil, nil
 	}
-	joined := false
+	var current *storage.ApplyControlRequest
+	recorded := false
 	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationCutover, func(req *storage.ApplyControlRequest) ([]byte, error) {
 		// UpdateMetadata reruns this on a lock retry, so decide afresh each run.
-		joined = false
-		join, err := req.JoinedByControlCommand(commandID)
+		current, recorded = req, false
+		if req.Revision != observed {
+			return nil, nil
+		}
+		take, err := req.TakesControlCommand(commandID)
 		if err != nil {
 			return nil, err
 		}
-		if !join {
+		if !take {
 			return nil, nil
 		}
 		metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
 		if err != nil {
 			return nil, err
 		}
-		joined = true
+		recorded = true
 		return metadata, nil
 	})
 	if err != nil {
-		return fmt.Errorf("record command %s on the pending cutover control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+		return nil, fmt.Errorf("record command %s on the pending cutover control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
 	}
+	attrs := append(apply.LogAttrs(), "command_id", commandID, "observed_revision", observed)
 	switch {
 	case !found:
-		s.logger.Warn("pending cutover control request disappeared before this command could join it; answering as already requested without recording the command",
-			append(apply.LogAttrs(), "command_id", commandID)...)
-	case joined:
-		s.logger.Info("recorded the command on the pending cutover control request it joins",
-			append(apply.LogAttrs(), "command_id", commandID)...)
+		s.logger.Warn("pending cutover control request disappeared before this command could join it; answering as already requested without recording the command", attrs...)
+		return nil, nil
+	case current.Revision != observed:
+		s.logger.Info("cutover control request was re-armed by a later cutover since this command read it; the command is not recorded on it",
+			append(attrs, "revision", current.Revision)...)
+		return nil, nil
+	case current.Status != storage.ControlRequestPending:
+		s.logger.Warn("cutover control request settled between this command's read and its join; answering the command with that outcome as already handled",
+			append(attrs, "status", current.Status, "recorded", recorded)...)
+		return current, nil
+	case recorded:
+		s.logger.Info("cutover command joined the pending cutover control request", attrs...)
 	default:
-		s.logger.Info("pending cutover control request keeps its recorded command; it settled since it was read, or carries a later or unordered command",
-			append(apply.LogAttrs(), "command_id", commandID)...)
+		s.logger.Info("cutover command not recorded on the pending cutover control request: it carries the same, an earlier, or an unordered command", attrs...)
 	}
-	return nil
+	return nil, nil
 }
 
 // settledCutoverResponse answers a re-send of a cutover command that already
