@@ -479,7 +479,7 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 		templates.WriteNoChanges()
 	}
 	templates.WriteExemptTables(result.ExemptTables, environment)
-	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	writeUnmatchedDropTables(result)
 	// A rollout reports no rollback blockers: rollback is refused for an
 	// environment with more than one target whatever each member saved, so
 	// naming tables as the reason would point the reader at the wrong cause.
@@ -513,6 +513,13 @@ func shownUnmatchedDropTables(result *apitypes.PlanResponse) []string {
 		return rollout.UnmatchedDropTables
 	}
 	return result.UnmatchedDropTables
+}
+
+// writeUnmatchedDropTables writes the plan's unmatched drop_tables lines. A
+// rollout plan's lines say no target has the table, since its entries are the
+// ones no member matched.
+func writeUnmatchedDropTables(result *apitypes.PlanResponse) {
+	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result), result.WholeRollout() != nil)
 }
 
 // rendersNamespaceChanges reports whether the plan has DDL, a VSchema change,
@@ -780,7 +787,7 @@ func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply
 			templates.WriteLintViolations(lint)
 		}
 		templates.WriteExemptTables(result.ExemptTables, environment)
-		templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+		writeUnmatchedDropTables(result)
 		return
 	}
 	writeChangeDetail(result, w, isApply)
@@ -801,7 +808,7 @@ func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply
 		templates.WritePlanSummaryRefusing(w.allChanges, w.refusedWithoutStatement())
 	}
 	templates.WriteExemptTables(result.ExemptTables, environment)
-	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	writeUnmatchedDropTables(result)
 	blocked := templates.BlockedChangeNotices(result)
 	templates.WriteRollbackBlockers(result.Changes, len(blocked) == 0)
 	// The plan closes on its verdict: a blocked change is refused whatever

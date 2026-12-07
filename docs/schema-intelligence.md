@@ -2629,7 +2629,9 @@ first 20 and count the rest in one more line. On a plan with a `rollout`, the
 field describes the primary target only, and `rollout.unmatched_drop_tables`
 lists the entries that name no table on any target. The PR comment and CLI
 print that list instead, so an entry another target still drops a table for
-is not reported. It is empty when a target could not be planned. Like
+is not reported, and their line says `names no table on any target` in place
+of `names no table on the target`. `rollout.unmatched_drop_tables` is empty
+when a target could not be planned. Like
 `exempt_tables`, the field is carried on the response to the plan request only
 and is omitted when every entry matched.
 

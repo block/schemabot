@@ -743,14 +743,16 @@ func exemptCauseText(cause presentation.ExemptCause) string {
 // no live table on the target, so the plan says the entry drops nothing
 // instead of reading as if the table were seen and kept. No-op when every
 // entry matched, which is the ordinary case. A long list names the first
-// entries and counts the rest, as the PR comment does.
-func WriteUnmatchedDropTables(entries []string) {
+// entries and counts the rest, as the PR comment does. rollout is set for a
+// plan across several targets, whose entries are the ones no target matched,
+// so the lines say no target has the table.
+func WriteUnmatchedDropTables(entries []string, rollout bool) {
 	shown, more := presentation.UnmatchedDropTableEntries(entries)
 	for _, entry := range shown {
-		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesEntry("drop_tables", fmt.Sprintf("%q", entry)))
+		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesEntry("drop_tables", fmt.Sprintf("%q", entry), rollout))
 	}
 	if more > 0 {
-		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesMore("drop_tables", more))
+		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesMore("drop_tables", more, rollout))
 	}
 	if len(entries) > 0 {
 		fmt.Println()
