@@ -606,6 +606,16 @@ type Credentials struct {
 // history, so an engine asks only for a namespace it needs.
 type AppliedSchemaFiles func(ctx context.Context, namespace string) (*schema.Namespace, error)
 
+// NamespacesManaged returns, among the namespaces named, those SchemaBot
+// managed on a plan's target in the plan's environment: a completed apply
+// addressed them. A namespace the plan's
+// configuration withholds is never returned. An error means the history could
+// not be read, and the engine must not plan as if the namespaces had never been
+// managed. Answering reads the history once for the whole list, so an engine
+// asks once, and only about namespaces that hold live tables no schema file
+// declares.
+type NamespacesManaged func(ctx context.Context, namespaces []string) ([]string, error)
+
 // PlanRequest contains the input for computing a schema change plan.
 type PlanRequest struct {
 	Database     string             // Target database name
@@ -620,6 +630,15 @@ type PlanRequest struct {
 	// removed from one it never made. It is nil when the plan has no history
 	// to read.
 	AppliedSchemaFiles AppliedSchemaFiles
+
+	// NamespacesManaged lets an engine tell a namespace SchemaBot stopped
+	// managing from one it never managed. A namespace the schema files leave
+	// out is never planned as a drop, whatever the target holds, so an engine
+	// that finds live tables in some asks here, once, and discloses them
+	// through ExemptTables under ExemptReasonUnmanagedNamespace when they were
+	// managed. It is nil when the plan has no history to read, and no namespace
+	// is then disclosed.
+	NamespacesManaged NamespacesManaged
 
 	// GroupedExecution reports whether an apply of this plan will hand the
 	// engine every ALTER at once or one table at a time.
@@ -709,6 +728,13 @@ type ExemptTables struct {
 // diffs, drops or creates one, and a no-change plan is where a reviewer learns
 // that such a table is still on the target.
 const ExemptReasonLeadingUnderscore = "leading underscore"
+
+// ExemptReasonUnmanagedNamespace is the exemption reason a plan carries for the
+// live tables of a namespace that SchemaBot managed before and that the plan's
+// schema files no longer include. The plan leaves the tables alone rather than
+// dropping them, because a directory that vanished is as likely renamed or
+// moved as retired.
+const ExemptReasonUnmanagedNamespace = "unmanaged namespace"
 
 // HasErrors returns true if any lint warning has error severity.
 // Error-severity violations block apply unless overridden with --allow-unsafe.

@@ -131,6 +131,23 @@ func PreviewCommentPlanExemptTables() string {
 	})
 }
 
+// PreviewCommentPlanUnmanagedNamespace renders a PostgreSQL plan with nothing to
+// run for a namespace whose schema directory was deleted after SchemaBot
+// managed it. The comment names the tables left unmanaged and the two ways
+// forward.
+func PreviewCommentPlanUnmanagedNamespace() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		ExemptTables: []ExemptTablesData{{
+			Namespace: "orders",
+			Tables:    []string{"line_items", "orders"},
+			Reason:    engine.ExemptReasonUnmanagedNamespace,
+		}},
+	})
+}
+
 // PreviewCommentPlanRollbackBlockers renders a PostgreSQL plan whose namespace
 // holds a table no schema file can describe, so the plan could not save the
 // namespace's current schema and an apply of it cannot be rolled back. The
@@ -220,9 +237,9 @@ func PreviewCommentPlanInvalidIndexRebuild() string {
 }
 
 // PreviewCommentPlanEnumLabels renders a PostgreSQL plan that adds two labels
-// to an enum type. The note beneath each step says a rollback keeps the label,
-// since PostgreSQL cannot remove one, so nobody applies it expecting a
-// rollback to undo it.
+// to an enum type. The note beneath the steps says, once, that a rollback
+// keeps the labels, since PostgreSQL cannot remove one, so nobody applies it
+// expecting a rollback to undo it.
 func PreviewCommentPlanEnumLabels() string {
 	meh := "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';"
 	happy := "ALTER TYPE app.mood ADD VALUE 'happy';"
@@ -234,8 +251,8 @@ func PreviewCommentPlanEnumLabels() string {
 			Keyspace:   "app",
 			Statements: []string{meh, happy},
 			Notes: map[string][]string{
-				meh:   {presentation.RollbackKeepsLabelNote("`'meh'`", "`mood`")},
-				happy: {presentation.RollbackKeepsLabelNote("`'happy'`", "`mood`")},
+				meh:   {presentation.RollbackKeepsLabelNote},
+				happy: {presentation.RollbackKeepsLabelNote},
 			},
 		}},
 	})
@@ -566,8 +583,8 @@ func PreviewCommentPlanRefusedSchemaFiles() string {
 			Statements: []string{"ALTER TABLE public.posts ADD COLUMN title text"},
 		}},
 		BlockedChanges: previewBlockedChanges(
-			previewBlockedChange("accounts", `public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.`),
-			previewBlockedChange("ledgers", `public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first, and the next plan retypes the column.`),
+			previewBlockedChange("accounts", `public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target, then plan again.`),
+			previewBlockedChange("ledgers", `public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target, then plan again.`),
 		),
 	})
 }
@@ -1171,6 +1188,23 @@ func PreviewCommentPlanFrozenApproval() string {
 		Approvers: []string{"acme/freeze-approvers"},
 	}
 	return RenderPlanComment(data)
+}
+
+// PreviewCommentPlanRunningApply renders a plan made while an apply from
+// another pull request is already running on the database: the footer links
+// that pull request and replaces the apply instruction with the command to plan
+// again once it finishes.
+func PreviewCommentPlanRunningApply() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "testapp", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		IsMySQL: true, DatabaseType: "mysql",
+		RunningApply: &RunningApplyNotice{ApplyID: "apply-9f2c41d7a3b8e605", State: "running", Repository: previewRepository, PullRequest: 482},
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"},
+		}},
+	})
 }
 
 // PreviewCommentPlanDriftClean renders a plan comment whose review-time drift
@@ -1868,6 +1902,19 @@ func PreviewCommentNothingToStop() string {
 		Environment: "staging",
 		CommandName: action.Stop,
 		ErrorDetail: "Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging`.",
+	})
+}
+
+// PreviewCommentStoppedAfterStart renders the reply to a start that reached
+// SchemaBot after a stop sent later than it: the stop wins, and the reply
+// names the new start that resumes the schema change.
+func PreviewCommentStoppedAfterStart() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Start,
+		ErrorDetail: "A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging` again.",
 	})
 }
 

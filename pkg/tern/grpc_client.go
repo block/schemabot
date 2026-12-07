@@ -526,6 +526,11 @@ func (c *GRPCClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaReque
 	if err != nil && remotePullSchemaUnsupported(err) {
 		return nil, fmt.Errorf("remote data plane does not support pull schema for database %s: %w: %w", req.GetDatabase(), ErrPullSchemaUnsupportedType, err)
 	}
+	if err != nil {
+		if missing, ok := missingNamespaceFromStatus(err); ok {
+			return nil, fmt.Errorf("remote data plane has no namespace %q for database %s: %w: %w", req.GetNamespace(), req.GetDatabase(), missing, err)
+		}
+	}
 	return resp, err
 }
 
@@ -5318,6 +5323,12 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 		// the stored message may have been stamped from the apply-level error.
 		if remoteTask.ErrorMessage != "" {
 			storedTask.ErrorMessage = remoteTask.ErrorMessage
+		}
+		// A release removes a constraint once, before the remote apply settles,
+		// so the mark only ever turns on. A data plane running an older proto
+		// omits the field, which must not clear a mark already mirrored.
+		if remoteTask.ConstraintsRemoved {
+			storedTask.ConstraintsRemoved = true
 		}
 		if state.IsState(storedTask.State, state.Task.Completed) && storedTask.ProgressPercent != 100 {
 			storedTask.ProgressPercent = 100

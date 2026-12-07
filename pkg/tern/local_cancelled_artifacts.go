@@ -62,6 +62,16 @@ type namespaceArtifacts struct {
 	// constraint the apply's completed tasks added: the table's plan drops a
 	// rule the table had, or has a statement the release could not read.
 	heldConstraints map[string]map[string]string
+	// adders are the completed tasks that added constraints, in plan order,
+	// so the release can mark each task whose constraints it removed.
+	adders []constraintAdder
+}
+
+// constraintAdder is a completed task and the constraints its statement added
+// to its table.
+type constraintAdder struct {
+	task  *storage.Task
+	names []string
 }
 
 // releaseCancelledArtifacts reclaims the artifacts the cancelled apply left on
@@ -168,7 +178,10 @@ var (
 // application's writes. Only the failed task's table is in scope, since a
 // sequential drive starts a table's statements only after the ones before
 // them finished. A release that does not complete is logged to the server log
-// and the apply log and does not change the apply's outcome.
+// and the apply log and does not change the apply's outcome. A constraint it
+// added and could not drop, such as one a reader of the table kept it from
+// dropping, is recorded as the operation's pending release, which the
+// operator retries until the constraint is gone, as it does after a cancel.
 func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, failedTask *storage.Task) {
 	if failedTask == nil || !state.IsState(failedTask.State, state.Task.Failed) {
 		return
@@ -196,7 +209,11 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 			sameTable = append(sameTable, task)
 		}
 	}
-	if _, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease); err != nil {
+	remaining, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease)
+	if len(remaining) > 0 {
+		c.recordPendingRelease(ctx, apply, taskOperationID(failedTask), failedRelease, remaining, err)
+	}
+	if err != nil {
 		c.logSkippedArtifactRelease(ctx, apply, failedRelease, err)
 	}
 }
@@ -372,6 +389,14 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 	// that fails part-way has still moved the copy, and the entry naming where
 	// it went is what an operator follows to recover it.
 	reclaimed := c.recordReleaseResult(ctx, apply, namespace, kind.outcome, withoutReported(result, kind.reported), heldByQualifiedTable(physical, artifacts.heldConstraints))
+	// Only the first release, which runs before the apply's outcome is
+	// recorded, marks the steps it undid: the summary posted with the outcome
+	// and the control plane's last read of the apply both carry the mark. A
+	// retry runs after both, so a mark it set would reach neither, and the
+	// apply would read differently on each surface.
+	if kind.left == nil {
+		c.markRemovedConstraintTasks(ctx, physical, artifacts.adders, result)
+	}
 	if err != nil {
 		return reclaimed, remaining, err
 	}
@@ -538,6 +563,55 @@ func (c *LocalClient) recordReleaseResult(ctx context.Context, apply *storage.Ap
 	return reclaimed
 }
 
+// markRemovedConstraintTasks marks each completed task whose constraints the
+// release removed, all of them, so the PR comment, the CLI and status stop
+// reading the step as a change still on the table. A task with a constraint
+// the release kept or could not drop stays unmarked, since part of what it
+// added is still there.
+//
+// The mark is display state only: the release has already happened and the
+// apply log names every constraint it removed. A mark that cannot be stored is
+// logged and does not fail the release, which would tell the operator the
+// constraints are still on the table when they are gone.
+func (c *LocalClient) markRemovedConstraintTasks(ctx context.Context, physical string, adders []constraintAdder, result *engine.ReleaseArtifactsResult) {
+	if result == nil || len(result.RemovedConstraints) == 0 {
+		return
+	}
+	removed := make(map[string]bool, len(result.RemovedConstraints))
+	for _, constraint := range result.RemovedConstraints {
+		removed[constraintKey(constraint.Table, constraint.Name)] = true
+	}
+	for _, adder := range adders {
+		if adder.task.ConstraintsRemoved {
+			continue
+		}
+		if !allConstraintsRemoved(removed, physical+"."+adder.task.TableName, adder.names) {
+			c.logger.Debug("task keeps its completed reading: the release did not remove every constraint it added",
+				append(adder.task.LogAttrs(), "constraints", adder.names)...)
+			continue
+		}
+		adder.task.ConstraintsRemoved = true
+		if err := c.storage.Tasks().Update(ctx, adder.task); err != nil {
+			c.logger.Warn("the PR comment and status will read this step as a change still on the table: the release removed the constraints it added, but the task could not record it",
+				append(adder.task.LogAttrs(), "constraints", adder.names, "error", err)...)
+			continue
+		}
+		c.logger.Info("marked a completed task whose constraints the release removed",
+			append(adder.task.LogAttrs(), "constraints", adder.names)...)
+	}
+}
+
+// allConstraintsRemoved reports whether removed holds every one of names on
+// the schema-qualified table.
+func allConstraintsRemoved(removed map[string]bool, table string, names []string) bool {
+	for _, name := range names {
+		if !removed[constraintKey(table, name)] {
+			return false
+		}
+	}
+	return true
+}
+
 // removedConstraintMessage describes, for the apply log, a constraint the
 // release dropped from a live table.
 func removedConstraintMessage(constraint engine.EngineConstraint, outcome string) string {
@@ -640,6 +714,9 @@ func (c *LocalClient) cancelledArtifactTables(apply *storage.Apply, tasks []*sto
 		}
 		constraints := c.taskConstraintChanges(apply, task)
 		entry.addedConstraints = appendTableNames(entry.addedConstraints, task.TableName, constraints.added)
+		if len(constraints.added) > 0 {
+			entry.adders = append(entry.adders, constraintAdder{task: task, names: constraints.added})
+		}
 		entry.validatedConstraints = appendTableNames(entry.validatedConstraints, task.TableName, constraints.validated)
 		entry.droppedConstraints = appendTableNames(entry.droppedConstraints, task.TableName,
 			withoutNames(constraints.dropped, entry.plannedConstraints[task.TableName]))

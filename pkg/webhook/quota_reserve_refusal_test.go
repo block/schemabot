@@ -23,9 +23,10 @@ import (
 )
 
 // A discovery the quota reserve refused fails the aggregate closed with its
-// own block reason. The check names the reset time in UTC and what happens
-// then: SchemaBot retries when the delivery that ran the discovery is retried
-// at the reset, and otherwise the author re-runs the check. The installation's
+// own block reason. The check is titled as a wait for the quota rather than a
+// failed plan, and names the reset time in UTC and what happens then:
+// SchemaBot retries when the delivery that ran the discovery is retried at the
+// reset, and otherwise the author re-runs the check. The installation's
 // remaining quota and reserve stay out of the check.
 func TestConfigDiscoveryRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 	resetAt := time.Date(2026, 11, 22, 15, 4, 30, 0, time.FixedZone("AEDT", 11*60*60))
@@ -52,6 +53,7 @@ func TestConfigDiscoveryRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 			type checkRun struct {
 				Conclusion string `json:"conclusion"`
 				Output     struct {
+					Title   string `json:"title"`
 					Summary string `json:"summary"`
 				} `json:"output"`
 			}
@@ -69,12 +71,81 @@ func TestConfigDiscoveryRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 			require.Len(t, checkRuns, 1)
 			posted := <-checkRuns
 			assert.Equal(t, checkConclusionFailure, posted.Conclusion)
+			assert.Equal(t, "Waiting for the GitHub quota to reset", posted.Output.Title)
 			assert.Equal(t, tc.summary, posted.Output.Summary)
 			assert.NotContains(t, posted.Output.Summary, "requests remain")
 			assert.NotContains(t, posted.Output.Summary, "reserve of")
 			require.Len(t, store.upserted, 1)
 			assert.Equal(t, githubQuotaReservedBlock.blockingReason, store.upserted[0].BlockingReason)
+			assert.Equal(t, checkConclusionFailure, store.upserted[0].Conclusion)
 			assert.Equal(t, tc.summary, store.upserted[0].ErrorMessage)
+		})
+	}
+}
+
+// Only the quota wait names its own title. A discovery that failed for any
+// other reason is titled "Plan failed", and so is a plan failure posted while
+// the aggregate still carries a stored quota wait: the failure is what the
+// author has to act on, so it names the Check Run even though the stored wait
+// is carried forward to keep gating.
+func TestFailingAggregateTitleIsPlanFailedUnlessItIsAQuotaWait(t *testing.T) {
+	resetAt := time.Date(2026, 11, 22, 4, 4, 30, 0, time.UTC)
+	quotaWait := &storage.Check{
+		Repository: "octocat/hello-world", PullRequest: 1, HeadSHA: "abc123",
+		Environment: aggregateSentinel, DatabaseType: aggregateSentinel, DatabaseName: aggregateSentinel,
+		Status: checkStatusCompleted, Conclusion: checkConclusionFailure,
+		BlockingReason: githubQuotaReservedBlock.blockingReason,
+		ErrorMessage:   githubQuotaReservedBlockFor(resetAt, true).message,
+	}
+	for _, tc := range []struct {
+		name   string
+		stored *storage.Check
+		post   func(h *Handler, client *ghclient.InstallationClient)
+		reason string
+	}{
+		{
+			name: "config discovery failure",
+			post: func(h *Handler, client *ghclient.InstallationClient) {
+				h.postConfigDiscoveryFailure(t.Context(), client, "octocat/hello-world", 1, "abc123", fmt.Errorf("parse schemabot.yaml: unexpected key"), true)
+			},
+			reason: configDiscoveryFailedBlock.blockingReason,
+		},
+		{
+			name:   "plan failure over a stored quota wait",
+			stored: quotaWait,
+			post: func(h *Handler, client *ghclient.InstallationClient) {
+				h.postFailingAggregates(t.Context(), client, "octocat/hello-world", 1, "abc123", map[string]string{aggregateSentinel: "plan failed; see the plan comment"})
+			},
+			reason: githubQuotaReservedBlock.blockingReason,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &foldCheckStore{get: tc.stored}
+			h, mux, client := newFoldHandler(t, nonAggregateConfig(), store)
+			serveHeadSHA(t, mux, "abc123")
+			type checkRun struct {
+				Conclusion string `json:"conclusion"`
+				Output     struct {
+					Title string `json:"title"`
+				} `json:"output"`
+			}
+			checkRuns := make(chan checkRun, 1)
+			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
+				var posted checkRun
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted))
+				checkRuns <- posted
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprint(w, `{"id":39}`)
+			})
+
+			tc.post(h, client)
+
+			require.Len(t, checkRuns, 1)
+			posted := <-checkRuns
+			assert.Equal(t, checkConclusionFailure, posted.Conclusion)
+			assert.Equal(t, planFailedCheckText, posted.Output.Title)
+			require.Len(t, store.upserted, 1)
+			assert.Equal(t, tc.reason, store.upserted[0].BlockingReason)
 		})
 	}
 }

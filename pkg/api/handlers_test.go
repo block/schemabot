@@ -7129,7 +7129,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-		assert.Equal(t, "apply rejected: plan not found: plan-missing; check the plan_id or create a new plan", resp.Error)
+		assert.Equal(t, `no plan found with ID "plan-missing" on this server. Check the plan_id or create a new plan.`, resp.Error)
 		assert.Nil(t, applies.apply, "an unknown plan must not store an apply")
 		assert.Empty(t, tasks.tasks)
 	})
@@ -7148,7 +7148,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-		assert.Equal(t, "apply rejected: plan not found: plan-missing; check the plan_id or create a new plan", resp.Error)
+		assert.Equal(t, `no plan found with ID "plan-missing" on this server. Check the plan_id or create a new plan.`, resp.Error)
 	})
 
 	// A plan reviewed for staging is refused when the caller asks to apply it
@@ -7255,7 +7255,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeActiveApplyExists, resp.ErrorCode)
-		assert.Equal(t, "apply blocked: another apply is still in progress on this database. Wait for it to finish, then apply again.", resp.Error)
+		assert.Equal(t, "another apply is still in progress on this database. Wait for it to finish, then apply again.", resp.Error)
 	})
 
 	t.Run("allows direct stored plans without source metadata", func(t *testing.T) {
@@ -7498,6 +7498,30 @@ func TestApplyHandler_RefusesNonPositiveLockID(t *testing.T) {
 			assert.Contains(t, w.Body.String(), "lock_id must be the positive lock ID a lock acquire reported")
 		})
 	}
+}
+
+// A rollback plan for an apply ID the server has no record of is answered 404
+// with the not_found code, so a client can tell a missing apply from the other
+// refusals, which keep their own codes.
+func TestRollbackPlanAnswersAnUnknownApplyAsNotFound(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
+	svc := newRollbackGuardrailService(apply, rollbackGuardrailPlan(10, true), []*storage.Task{
+		rollbackGuardrailTask(1, 10, now),
+	})
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/rollback/plan",
+		strings.NewReader(`{"apply_id":"apply_missing","environment":"staging"}`))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Equal(t, `no schema change found for apply "apply_missing" on this server. Check the ID against the applies the status command lists.`, resp.Error)
 }
 
 func TestRollbackPlanCanonicalizesEnvironment(t *testing.T) {

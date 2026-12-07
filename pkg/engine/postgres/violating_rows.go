@@ -27,6 +27,16 @@ type failedStep struct {
 	validates   *schemadiff.ConstraintValidation
 }
 
+// relation names the step's table for a failure reason, by its schema so that
+// same-named tables in two schemas read differently. A step with no schema
+// names the table alone.
+func (s failedStep) relation() string {
+	if s.schema == "" {
+		return quoteName(s.table)
+	}
+	return quoteName(s.schema, s.table)
+}
+
 // rowFault is how existing rows broke the constraint or index a step adds or
 // validates. Each one has its own fix, so the failure names it rather than
 // leaving the owner to work out which rule the rows break.

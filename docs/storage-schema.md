@@ -761,6 +761,20 @@ for one remote identifier. On MySQL, `apply_operations` and `webhook_events`
 both grow without bound, and `webhook_events` has no retention sweep, so that is
 where to start.
 
+PostgreSQL has one more index to build on a long-lived database:
+`idx_webhook_events_provider_repo_pr_id`, which replaces
+`idx_webhook_events_provider_repo_pr` (see [Retired indexes](#retired-indexes)).
+The first boot of the release that declares it builds it with a plain `CREATE
+INDEX`, which blocks writes to `webhook_events`, and so new webhook deliveries,
+for the whole build. Build it by hand before rolling out:
+
+```sql
+CREATE INDEX CONCURRENTLY idx_webhook_events_provider_repo_pr_id ON webhook_events (provider, repository, pull_request, id);
+```
+
+MySQL needs nothing for it. Its `idx_provider_repo_pr` already holds the id,
+because InnoDB ends every secondary index with the primary key.
+
 ## Retiring a column
 
 A storage column SchemaBot no longer needs is retired in three steps. A
@@ -811,8 +825,9 @@ documented in that release's notes.
 ## Retired indexes
 
 A storage index SchemaBot no longer needs is removed from the schema files of
-both dialects. What happens to an existing install differs by dialect, and
-neither needs a flag.
+both dialects, or from one dialect's file when only that dialect's index was
+replaced. What happens to an existing install differs by dialect, and neither
+needs a flag.
 
 **`apply_logs.idx_level` and `apply_logs.idx_event_type`** are retired. Every
 read of `apply_logs` is bounded by `apply_id`, so no query uses an index on
@@ -863,4 +878,40 @@ ALTER TABLE apply_logs ADD INDEX idx_level (level) INVISIBLE, ADD INDEX idx_even
 -- PostgreSQL: one statement at a time, outside a transaction block
 CREATE INDEX CONCURRENTLY idx_apply_logs_level ON apply_logs (level);
 CREATE INDEX CONCURRENTLY idx_apply_logs_event_type ON apply_logs (event_type);
+```
+
+**`webhook_events.idx_webhook_events_provider_repo_pr` is retired on
+PostgreSQL only.** `idx_webhook_events_provider_repo_pr_id` replaces it: the
+same columns with `id` after them, so it answers every read the old index did.
+With the id in the index, the retention pass's check for a newer covering row
+of the same pull request reads only that pull request's newer rows instead of
+every row it has. MySQL keeps `idx_provider_repo_pr` as it is, because InnoDB
+already ends it with the id.
+
+- **PostgreSQL** builds the new index on the first boot of this release (build
+  it by hand first on a long-lived database, as in
+  [Pre-creating indexes on a long-lived database](#pre-creating-indexes-on-a-long-lived-database))
+  and keeps the old one until you drop it. Convergence there is additive-only,
+  so the old index stays and keeps costing a little on every write, though
+  every read it served is served by the new one. Drop it once every pod runs
+  this release: a pod on an earlier release still declares it, and its next
+  restart recreates a missing one with a plain `CREATE INDEX` that blocks
+  writes to `webhook_events` for the whole build.
+
+  ```sql
+  DROP INDEX CONCURRENTLY idx_webhook_events_provider_repo_pr;
+  ```
+
+  Run it on its own, outside a transaction block, and qualify the index name
+  with its schema if the storage schema is not on your `search_path`.
+- **MySQL** changes nothing.
+
+**Rolling back past this release rebuilds the old index on PostgreSQL** if you
+dropped it, with a plain `CREATE INDEX` that blocks writes to `webhook_events`.
+Create it by hand before rolling back, and the rolled-back boot finds it
+present. The new index stays: the earlier release does not declare it, and
+PostgreSQL convergence leaves it in place.
+
+```sql
+CREATE INDEX CONCURRENTLY idx_webhook_events_provider_repo_pr ON webhook_events (provider, repository, pull_request);
 ```

@@ -640,6 +640,25 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-unmanaged-namespace"></a><strong>Postgres Plan (Unmanaged Namespace)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+ℹ️ Tables in `orders` are no longer managed by SchemaBot (no schema directory): `line_items`, `orders`
+
+Restore `orders/` to keep managing them, or keep it with only a `schema.sql` holding `-- This namespace is empty. Add CREATE TABLE declarations here.` to plan their drop.
+
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-no-changes-enum-label-kept"></a><strong>Postgres Plan (No Changes, Enum Label Kept)</strong></summary>
 
 
@@ -828,8 +847,7 @@ ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';
 ALTER TYPE app.mood ADD VALUE 'happy';
 ```
 
-ℹ️ Rollback keeps the label `'meh'` on `mood`: PostgreSQL can't remove an enum label.
-ℹ️ Rollback keeps the label `'happy'` on `mood`: PostgreSQL can't remove an enum label.
+ℹ️ Rollback keeps the enum labels an apply adds: PostgreSQL can't remove an enum label.
 
 📋 **Plan**: **1** type to alter
 
@@ -1304,8 +1322,8 @@ ALTER TABLE public.posts
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.
-- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first, and the next plan retypes the column.
+- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target, then plan again.
+- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target, then plan again.
 
 An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
@@ -3221,6 +3239,34 @@ ALTER TABLE `refunds`
 </details>
 
 <details>
+<summary><a name="plan-while-an-apply-is-running"></a><strong>Plan While An Apply Is Running</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_status`(`status`);
+```
+
+📋 **Plan**: **1** table to alter
+
+
+---
+
+🚧 **Waiting on** `apply-9f2c41d7a3b8e605` from [#482](https://github.com/block/schemabot/pull/482), which is still running on this database.
+Once it finishes, comment:
+```
+schemabot plan -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-converging"></a><strong>Rollout Plans (Converging)</strong></summary>
 
 
@@ -4364,6 +4410,19 @@ Apply `apply-a1b2c3d4e5f6` is already stopped. To resume it, comment `schemabot 
 </details>
 
 <details>
+<summary><a name="start-sent-before-a-later-stop"></a><strong>Start Sent Before A Later Stop</strong></summary>
+
+
+## ℹ️ Nothing to Start
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging` again.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 
@@ -4978,13 +5037,13 @@ SchemaBot cannot determine whether this PR contains managed schema changes. This
 
 **When SchemaBot retries at the reset**
 
-Plan failed
+Waiting for the GitHub quota to reset
 
 SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 15:05 UTC.
 
 **When the check has to be re-run**
 
-Plan failed
+Waiting for the GitHub quota to reset
 
 SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. Re-run this check after the quota resets at 15:05 UTC.
 </details>
@@ -5933,7 +5992,7 @@ The lock is released when that PR is merged or closed, or when `schemabot unlock
 
 A CLI session currently holds the lock for this database.
 
-**Locked by**: `cli:jackjackbits`
+**Locked by**: `jackjackbits` from the CLI
 **Since**: 2026-03-15 14:00:00 UTC
 
 Ask the lock holder to run `schemabot unlock -d testapp -t mysql` from their CLI, or force-unlock with:
@@ -8457,7 +8516,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 Start request accepted. SchemaBot will resume this schema change; status remains available from the PR progress comment or CLI.
 
-**Tasks selected for start**: 1 started, 0 skipped.
+**Tables selected for start**: 1 started, 0 skipped.
 
 </details>
 
@@ -8473,7 +8532,7 @@ Start request accepted. SchemaBot will resume this schema change; status remains
 
 Start was already requested. SchemaBot will keep the existing start request pending until the operator owner finishes it.
 
-**Tasks selected for start**: 1 started, 0 skipped.
+**Tables selected for start**: 1 started, 0 skipped.
 
 </details>
 
@@ -8984,7 +9043,7 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 
 *Applied by @jackjackbits at 2026-03-15 14:27:00 UTC*
 
-> ❌ **Error:** table users failed: schema change failed: canceling statement due to lock timeout
+> ❌ **Error:** table public.users failed: schema change failed: canceling statement due to lock timeout
 
 1 of 3 statements completed before failure.
 
@@ -9003,6 +9062,62 @@ CREATE INDEX CONCURRENTLY idx_users_last_seen_at
 ```
 
 **`sessions`** — Not run
+```sql
+ALTER TABLE sessions
+    ADD COLUMN payload jsonb;
+```
+
+
+---
+
+To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="summary-postgresql-set-not-null-failed-helper-removed"></a><strong>Summary: PostgreSQL Set Not Null Failed, Helper Removed</strong></summary>
+
+
+## ❌ Schema Change Failed — Staging
+
+<!-- schemabot:offer-support-channel -->
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6` | **Duration**: 1m
+
+*Applied by @jackjackbits at 2026-03-15 14:29:00 UTC*
+
+> ❌ **Error:** existing rows in &#34;orders&#34; hold NULL in column &#34;coupon_code&#34;, which NOT NULL does not allow; list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again
+
+1 of 5 statements completed before failure.
+
+### ❌ public
+
+**`orders`** — Constraint added, then removed
+```sql
+ALTER TABLE orders
+    ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID;
+```
+
+**`orders`** — Failed
+```sql
+ALTER TABLE orders
+    VALIDATE CONSTRAINT orders_coupon_code_not_null_check;
+```
+
+**`orders`** — Not run
+```sql
+ALTER TABLE orders
+    ALTER COLUMN coupon_code SET NOT NULL;
+```
+
+```sql
+ALTER TABLE orders
+    DROP CONSTRAINT orders_coupon_code_not_null_check;
+```
+
+**`sessions`** — Completed
 ```sql
 ALTER TABLE sessions
     ADD COLUMN payload jsonb;
@@ -11302,8 +11417,8 @@ Stop command: User runs 'schemabot stop <apply_id> -e staging'
 
 Database:    myapp
 Environment: staging
-Stopped:     2 table(s)
-Skipped:     1 table(s) (already complete)
+Stopped:     2 tables
+Skipped:     1 table (already complete)
 
 Checkpoint saved.
 To resume from where it stopped:
@@ -11355,8 +11470,8 @@ Start command: User runs 'schemabot start <apply_id> -e staging'
 
 Database:    myapp
 Environment: staging
-Resumed:     2 table(s)
-Skipped:     1 table(s) (already complete)
+Resumed:     2 tables
+Skipped:     1 table (already complete)
 
 Resuming from checkpoint...
 

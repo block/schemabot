@@ -27,10 +27,12 @@ type appliedHistoryStorage struct {
 	plans   map[int64]*storage.Plan
 	// planReads counts the plans read, which is what the walk pays for.
 	planReads int
+	// applyLoads counts the loads of the database's applies.
+	applyLoads int
 }
 
 func (s *appliedHistoryStorage) Applies() storage.ApplyStore {
-	return appliedHistoryApplies{applies: s.applies}
+	return appliedHistoryApplies{storage: s}
 }
 
 func (s *appliedHistoryStorage) ApplyOperations() storage.ApplyOperationStore {
@@ -43,11 +45,12 @@ func (s *appliedHistoryStorage) Plans() storage.PlanStore {
 
 type appliedHistoryApplies struct {
 	storage.ApplyStore
-	applies []*storage.Apply
+	storage *appliedHistoryStorage
 }
 
 func (a appliedHistoryApplies) GetByDatabase(context.Context, string, string, string) ([]*storage.Apply, error) {
-	return a.applies, nil
+	a.storage.applyLoads++
+	return a.storage.applies, nil
 }
 
 type appliedHistoryOps struct {
@@ -244,4 +247,172 @@ func TestPlanWithEngineReadsAppliedHistoryOnlyForPostgres(t *testing.T) {
 	require.NotNil(t, seen.AppliedSchemaFiles)
 	_, err = seen.AppliedSchemaFiles(t.Context(), "commerce")
 	require.ErrorContains(t, err, "apply history unavailable", "a lookup fails closed without its history")
+}
+
+func managedAmong(t *testing.T, history *appliedHistory, namespaces, ignored, unselected, selected []string) []string {
+	t.Helper()
+	got, err := history.Managed(t.Context(), namespaces, ignored, unselected, selected)
+	require.NoError(t, err)
+	return got
+}
+
+// A namespace was managed when a completed apply addressed it. A failed apply
+// does not count, and a namespace the plan's configuration withholds is never
+// reported, whatever the history holds.
+func TestAppliedHistoryManagedCountsCompletedAppliesOnly(t *testing.T) {
+	completed := time.Now()
+	history := &appliedHistoryStorage{
+		applies: []*storage.Apply{
+			{ID: 1, ApplyIdentifier: "apply-applied", PlanID: 10, State: state.Apply.Completed, CompletedAt: &completed},
+			{ID: 2, ApplyIdentifier: "apply-failed", PlanID: 20, State: state.Apply.Failed},
+		},
+		plans: map[int64]*storage.Plan{
+			10: {SchemaFiles: schema.SchemaFiles{"applied": appliedNamespace("a.sql", "CREATE TABLE a (id bigint)")}},
+			20: {SchemaFiles: schema.SchemaFiles{"failed": appliedNamespace("f.sql", "CREATE TABLE f (id bigint)")}},
+		},
+	}
+	applied := historyClient(history).newAppliedHistory("staging")
+	require.NotNil(t, applied)
+
+	assert.Equal(t, []string{"applied"}, managedAmong(t, applied, []string{"applied", "failed", "never_seen"}, nil, nil, nil))
+	assert.Empty(t, managedAmong(t, applied, []string{"applied"}, []string{"applied"}, nil, nil), "an ignored namespace is left alone")
+	assert.Empty(t, managedAmong(t, applied, []string{"applied"}, nil, []string{"applied"}, nil), "an unselected namespace is left alone")
+}
+
+// A namespace the engine names under its physical schema is looked up under the
+// canonical name the stored plans carry, and a schema no override maps is not
+// one SchemaBot managed.
+func TestAppliedHistoryManagedReadsARemappedNamespaceUnderItsCanonicalName(t *testing.T) {
+	completed := time.Now()
+	history := &appliedHistoryStorage{
+		applies: []*storage.Apply{{ID: 1, ApplyIdentifier: "apply-1", PlanID: 10, State: state.Apply.Completed, CompletedAt: &completed}},
+		plans:   map[int64]*storage.Plan{10: {SchemaFiles: schema.SchemaFiles{"orders": appliedNamespace("o.sql", "CREATE TABLE o (id bigint)")}}},
+	}
+	client := historyClient(history)
+	client.config.SchemaOverrides = map[string]string{"orders": "orders_tenant_7"}
+	applied := client.newAppliedHistory("staging")
+	require.NotNil(t, applied)
+
+	assert.Equal(t, []string{"orders_tenant_7"}, managedAmong(t, applied, []string{"orders_tenant_7", "orders", "public"}, nil, nil, nil))
+	assert.Empty(t, managedAmong(t, applied, []string{"orders_tenant_7"}, []string{"orders"}, nil, nil), "the config names the canonical namespace, not the physical schema")
+}
+
+// The target's selection is part of the policy: a namespace the entry does not
+// select belongs to another target and is never disclosed, however it is
+// written (an unselected list or a selected one).
+func TestAppliedHistoryManagedHonoursTheTargetsSelection(t *testing.T) {
+	completed := time.Now()
+	history := &appliedHistoryStorage{
+		applies: []*storage.Apply{{ID: 1, ApplyIdentifier: "apply-1", PlanID: 10, State: state.Apply.Completed, CompletedAt: &completed}},
+		plans: map[int64]*storage.Plan{10: {SchemaFiles: schema.SchemaFiles{
+			"ns1": appliedNamespace("a.sql", "CREATE TABLE a (id bigint)"),
+			"ns2": appliedNamespace("b.sql", "CREATE TABLE b (id bigint)"),
+		}}},
+	}
+	applied := historyClient(history).newAppliedHistory("staging")
+	require.NotNil(t, applied)
+
+	assert.Equal(t, []string{"ns1"}, managedAmong(t, applied, []string{"ns1", "ns2", "ns3"}, nil, nil, []string{"ns1"}))
+	assert.Equal(t, []string{"ns2"}, managedAmong(t, applied, []string{"ns1", "ns2"}, nil, []string{"ns1"}, nil))
+}
+
+// The policy handed to the engine is the whole one the request states, not the
+// namespaces the current files hold: a namespace whose directory is gone is
+// withheld by the ignore list or the selection exactly as before.
+func TestPlanWithEnginePassesTheWholePolicyToTheManagedLookup(t *testing.T) {
+	completed := time.Now()
+	var got []string
+	eng := fakePlanEngine{planFn: func(ctx context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
+		var err error
+		got, err = req.NamespacesManaged(ctx, []string{"removed", "ignored", "configured", "other_target", "elsewhere"})
+		return &engine.PlanResult{NoChanges: true}, err
+	}}
+	names := []string{"removed", "ignored", "other_target", "configured"}
+	files := make(schema.SchemaFiles, len(names))
+	for _, name := range names {
+		files[name] = appliedNamespace(name+".sql", "CREATE TABLE "+name+" (id bigint)")
+	}
+	client := &LocalClient{
+		config:         LocalConfig{Database: "testapp", Type: storage.DatabaseTypePostgres},
+		postgresEngine: eng,
+		storage: &appliedHistoryStorage{
+			applies: []*storage.Apply{{ID: 1, ApplyIdentifier: "apply-1", PlanID: 10, State: state.Apply.Completed, CompletedAt: &completed}},
+			plans:   map[int64]*storage.Plan{10: {SchemaFiles: files}},
+		},
+		logger: slog.Default(),
+	}
+	req := &ternv1.PlanRequest{
+		Environment:               "staging",
+		IgnoredNamespaces:         []string{"ignored"},
+		IgnoreNamespaces:          []string{"configured"},
+		UnselectedNamespaces:      []string{"other_target"},
+		SelectedNamespaces:        []string{"removed", "ignored", "configured"},
+		ReportUnmanagedNamespaces: true,
+	}
+	_, err := client.planWithEngine(t.Context(), req, "testapp", schema.SchemaFiles{"live": appliedNamespace("users.sql", "CREATE TABLE users (id bigint)")})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"removed"}, got)
+}
+
+// An internal re-plan, such as a rollback that plans only the namespaces its
+// source apply changed, does not ask which namespaces SchemaBot managed: every
+// namespace it leaves out would read as unmanaged. Its history still serves the
+// engine's removed-declaration lookups.
+func TestPlanWithEngineLooksUpManagedNamespacesOnlyForAReviewPlan(t *testing.T) {
+	var seen *engine.PlanRequest
+	eng := fakePlanEngine{planFn: func(_ context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
+		seen = req
+		return &engine.PlanResult{NoChanges: true}, nil
+	}}
+	client := &LocalClient{
+		config:         LocalConfig{Database: "testapp", Type: storage.DatabaseTypePostgres},
+		postgresEngine: eng,
+		storage:        historyUnavailableStorage{},
+		logger:         slog.Default(),
+	}
+	files := schema.SchemaFiles{"orders": appliedNamespace("orders.sql", "CREATE TABLE orders (id bigint)")}
+
+	_, err := client.planWithEngine(t.Context(), &ternv1.PlanRequest{Environment: "staging"}, "testapp", files)
+	require.NoError(t, err)
+	require.NotNil(t, seen)
+	assert.NotNil(t, seen.AppliedSchemaFiles, "the re-plan still reads what was last applied")
+	assert.Nil(t, seen.NamespacesManaged, "an internal re-plan reports no namespace as unmanaged")
+
+	_, err = client.planWithEngine(t.Context(), &ternv1.PlanRequest{Environment: "staging", ReportUnmanagedNamespaces: true}, "testapp", files)
+	require.NoError(t, err)
+	assert.NotNil(t, seen.NamespacesManaged, "a review plan looks the managed namespaces up")
+}
+
+// The history loads the database's applies once for a plan, including when no
+// apply has completed, however many namespaces the engine asks about.
+func TestAppliedHistoryLoadsAppliesOncePerPlan(t *testing.T) {
+	history := &appliedHistoryStorage{}
+	applied := historyClient(history).newAppliedHistory("staging")
+	require.NotNil(t, applied)
+
+	assert.Nil(t, lastApplied(t, applied, "a"))
+	assert.Nil(t, lastApplied(t, applied, "b"))
+	assert.Empty(t, managedAmong(t, applied, []string{"c", "d"}, nil, nil, nil))
+	assert.Equal(t, 1, history.applyLoads, "a history with no completed apply is still loaded once")
+}
+
+// A completed apply that ran on another deployment adds nothing to this
+// one's history.
+func TestAppliedHistoryIgnoresAppliesOfAnotherDeployment(t *testing.T) {
+	completed := time.Now()
+	history := &appliedHistoryStorage{
+		applies: []*storage.Apply{
+			{ID: 1, ApplyIdentifier: "apply-elsewhere", PlanID: 10, Deployment: "other", State: state.Apply.Completed, CompletedAt: &completed},
+			{ID: 2, ApplyIdentifier: "apply-here", PlanID: 20, Deployment: "testapp", State: state.Apply.Completed, CompletedAt: &completed},
+		},
+		plans: map[int64]*storage.Plan{
+			10: {SchemaFiles: schema.SchemaFiles{"elsewhere": appliedNamespace("e.sql", "CREATE TABLE e (id bigint)")}},
+			20: {SchemaFiles: schema.SchemaFiles{"here": appliedNamespace("h.sql", "CREATE TABLE h (id bigint)")}},
+		},
+	}
+	applied := historyClient(history).newAppliedHistory("staging")
+	require.NotNil(t, applied)
+
+	assert.Equal(t, []string{"here"}, managedAmong(t, applied, []string{"here", "elsewhere"}, nil, nil, nil))
 }

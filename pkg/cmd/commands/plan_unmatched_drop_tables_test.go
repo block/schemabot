@@ -97,6 +97,10 @@ type noUnsettledApplyStore struct {
 
 func (noUnsettledApplyStore) GetUnsettled(context.Context) ([]*storage.Apply, error) { return nil, nil }
 
+func (noUnsettledApplyStore) GetRecent(context.Context, storage.RecentAppliesFilter) ([]*storage.Apply, error) {
+	return nil, nil
+}
+
 // A repository lists two leftovers under drop_tables, one spelled right and
 // one with a typo. `schemabot plan` shows the drop of the first and says the
 // second names no table and drops nothing, the same sentence the PR plan
@@ -230,12 +234,12 @@ func TestWritePlanBody_UnmatchedDropTablesReported(t *testing.T) {
 
 	for name, isApply := range map[string]bool{"plan": false, "apply": true} {
 		t.Run(name, func(t *testing.T) {
-			out := stripAnsi(captureStdout(func() { writePlanBody(withChanges, isApply) }))
+			out := stripAnsi(captureStdout(func() { writePlanBody(withChanges, "", isApply) }))
 			summaryAt := strings.Index(out, "📋 Plan: 1 table to drop")
 			lineAt := strings.Index(out, cliUnmatchedDropLine)
 			assert.Greater(t, lineAt, summaryAt, "the line follows the summary:\n%s", out)
 
-			out = stripAnsi(captureStdout(func() { writePlanBody(noChanges, isApply) }))
+			out = stripAnsi(captureStdout(func() { writePlanBody(noChanges, "", isApply) }))
 			noChangesAt := strings.Index(out, "No schema changes detected")
 			lineAt = strings.Index(out, cliUnmatchedDropLine)
 			assert.Greater(t, lineAt, noChangesAt, "the line follows the no-changes message:\n%s", out)
@@ -332,7 +336,7 @@ func unmatchedDropTablesRollout() *apitypes.PlanResponse {
 func TestWritePlanBody_RolloutReportsOnlyEntriesNoTargetMatched(t *testing.T) {
 	for name, isApply := range map[string]bool{"plan": false, "apply": true} {
 		t.Run(name, func(t *testing.T) {
-			out := stripAnsi(captureStdout(func() { writePlanBody(unmatchedDropTablesRollout(), isApply) }))
+			out := stripAnsi(captureStdout(func() { writePlanBody(unmatchedDropTablesRollout(), "", isApply) }))
 			assert.Contains(t, out, "DROP TABLE `_jobs_old`", out)
 			assert.NotContains(t, out, `entry "_jobs_old" names no table`, out)
 			assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropRolloutLine+"\n"), out)
@@ -350,6 +354,19 @@ func TestWritePlanBody_RolloutReportsOnlyEntriesNoTargetMatched(t *testing.T) {
 		assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropLine+"\n"), "the single-target staging section reports the entry on its target:\n%s", out)
 		assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropRolloutLine+"\n"), "the production rollout section reports the entry no target matched:\n%s", out)
 	})
+}
+
+// A plan narrowed with --target describes that one target, so its unmatched
+// entry names no table "on the target", though the environment is a rollout.
+func TestWritePlanBody_NarrowedRolloutPlanKeepsTheTarget(t *testing.T) {
+	result := unmatchedDropTablesRollout()
+	result.NarrowedTo = "orders-002"
+	result.UnmatchedDropTables = []string{"_jobs_olds"}
+
+	out := stripAnsi(captureStdout(func() { writePlanBody(result, "", false) }))
+
+	assert.Equal(t, 1, strings.Count(out, cliUnmatchedDropLine+"\n"), out)
+	assert.NotContains(t, out, "on any target", out)
 }
 
 // Staging still has _jobs_old, so its plan reports only the typo _jobs_olds,
@@ -415,7 +432,7 @@ func TestWritePlanBody_ManyUnmatchedDropTablesAreCounted(t *testing.T) {
 		plan.UnmatchedDropTables = append(plan.UnmatchedDropTables, fmt.Sprintf("_jobs_old_%04d", i))
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 	assert.Equal(t, presentation.UnmatchedDropTablesListLimit, strings.Count(out, "names no table on the target, so this plan drops nothing for it."), out)
 	assert.Contains(t, out, `drop_tables entry "_jobs_old_0019" names no table`)
 	assert.NotContains(t, out, "_jobs_old_0020")
