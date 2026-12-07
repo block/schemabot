@@ -3929,7 +3929,7 @@ func writeBlockedChanges(sb *strings.Builder, changes []BlockedChangeData, budge
 	if hidden := len(changes) - listed; hidden > 0 {
 		fmt.Fprintf(sb, "- …and %d more %s, listed by `plan` on the command line\n", hidden, pluralize("refusal", hidden))
 	}
-	sb.WriteString("\n" + presentation.BlockedChangesRemedy + "\n\n")
+	sb.WriteString("\n")
 }
 
 // maxRenderedBlockedChanges bounds how many refusals one Cannot apply section

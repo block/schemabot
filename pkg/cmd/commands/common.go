@@ -254,14 +254,21 @@ func projectProfile(flag string, cfg *CLIConfig) (name string, fromConfig bool) 
 // writeProjectProfile names the profile a command picked up from
 // schemabot.yaml when it is not the one the CLI would otherwise select, so an
 // operator sees that the command reached a different server than a bare
-// invocation elsewhere would. When the CLI configuration cannot be read the
-// line is written anyway, since it is true either way.
+// invocation elsewhere would. A local runtime's profile is left out: its name
+// is a generated identifier, and the server it reaches runs on this machine
+// for this project, so naming it tells the operator nothing. When the CLI
+// configuration cannot be read the line is written anyway, since it is true
+// either way.
 func writeProjectProfile(w io.Writer, profile string) {
 	cfg, err := client.LoadConfig()
-	if err != nil {
+	switch {
+	case err != nil:
 		slog.Warn("could not read the CLI configuration to compare the schemabot.yaml profile with the default; naming the profile", "profile", profile, "error", err)
-	} else if client.ResolveProfileName(cfg, "") == profile {
+	case client.ResolveProfileName(cfg, "") == profile:
 		slog.Debug("schemabot.yaml names the default profile; not naming it", "profile", profile)
+		return
+	case cfg.Profiles[profile].LocalRuntime != "":
+		slog.Debug("schemabot.yaml names a local runtime profile; not naming it", "profile", profile)
 		return
 	}
 	_, _ = fmt.Fprintf(w, "Profile: %s (from schemabot.yaml)\n\n", profile)
