@@ -718,7 +718,7 @@ func writeShardedTableLine(sb *strings.Builder, t ShardedTableStatus, budget *dd
 			if status == state.Task.Cancelled {
 				// The pure-cancelled parenthetical ("not started") would be false
 				// here: the change is live on the landed shards.
-				phrase = "⊘ Cancelled"
+				phrase = presentation.CancelledLabel
 			}
 			phrase += fmt.Sprintf(" — applied on %d of %d shards", landed, total)
 		}
@@ -852,7 +852,7 @@ func shardedTableStatusPhrase(status string) string {
 	case state.Task.Stopped:
 		return "⏹️ Stopped"
 	case state.Task.Cancelled:
-		return "⊘ Cancelled (not started)"
+		return presentation.HaltedAcrossTargetsLabel(status, false)
 	case state.Task.RevertWindow:
 		// Deliberately no checkmark: the change is applied but not final while
 		// the revert window is open, and a checkmark reads as "done, walk away".

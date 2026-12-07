@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
@@ -300,6 +301,64 @@ func TestShardedInFlightTableReadsTheSameOnEverySurface(t *testing.T) {
 			if tc.rowsLine != "" {
 				assert.Equal(t, tc.rowsLine, withoutShardList(cliDetails)[0], "rows line")
 			}
+		})
+	}
+}
+
+// A sharded table the operator cancels reads as cancelled with the same glyph
+// and words in the terminal and in the PR comment, whether no shard had started
+// or some had already landed (UX-5). The PR comment adds how many shards the
+// change landed on; the terminal's line carries no coverage.
+func TestShardedCancelledTableReadsTheSameOnEverySurface(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// shardStates is each shard's status when the cancel landed.
+		shardStates []string
+		// started is whether the engine had started the table's change.
+		started bool
+		// headline is what the terminal shows beside the table name.
+		headline string
+		// coverage is what the PR comment adds after the shared phrase.
+		coverage string
+	}{
+		{
+			name:        "no shard had started",
+			shardStates: []string{state.Task.Cancelled, state.Task.Cancelled, state.Task.Cancelled, state.Task.Cancelled},
+			headline:    "🚫 Cancelled (not started)",
+		},
+		{
+			name:        "the change had landed on two of four shards",
+			shardStates: []string{state.Task.Completed, state.Task.Completed, state.Task.Cancelled, state.Task.Cancelled},
+			started:     true,
+			headline:    "🚫 Cancelled",
+			coverage:    " — applied on 2 of 4 shards",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cliShards := make([]ShardProgress, len(tc.shardStates))
+			prShards := make([]webhooktemplates.ShardProgressData, len(tc.shardStates))
+			for i, status := range tc.shardStates {
+				name := fmt.Sprintf("shard-%d", i)
+				cliShards[i] = ShardProgress{Shard: name, Status: status}
+				prShards[i] = webhooktemplates.ShardProgressData{Shard: name, Status: status}
+			}
+			cli := FormatTableProgress(TableProgress{
+				TableName: "orders", Status: state.Task.Cancelled, ChangeType: "alter", Started: tc.started,
+				PlannedShards: len(tc.shardStates), Shards: cliShards,
+			})
+			pr := webhooktemplates.RenderShardedApplyComment(webhooktemplates.ShardedApplyData{
+				State: state.Apply.Cancelled, Environment: "staging", Database: "shop", ApplyID: "apply-5e6f7a8b",
+				Keyspaces: []webhooktemplates.ShardedKeyspace{{Keyspace: "shop_sharded", Tables: []webhooktemplates.ShardedTableStatus{{
+					Table: "orders", Status: state.Task.Cancelled, Shards: prShards,
+				}}}},
+			})
+
+			cliHeadline, _ := cliInFlightReading(t, cli)
+			prHeadline, _ := shardedPRInFlightReading(t, pr)
+			assert.Equal(t, tc.headline, withoutBar(cliHeadline), "CLI headline")
+			assert.Equal(t, withoutBar(cliHeadline)+tc.coverage, prHeadline, "the sharded PR comment's headline reads as the CLI's")
+			assert.Contains(t, cliHeadline, presentation.CancelledLabel, "CLI carries the shared cancelled phrase")
+			assert.Contains(t, prHeadline, presentation.CancelledLabel, "PR comment carries the shared cancelled phrase")
 		})
 	}
 }

@@ -476,7 +476,7 @@ func FormatProgressState(s string) string {
 	case state.Apply.Stopped:
 		return ANSIOrange() + "⏹️  Stopped" + ANSIReset()
 	case state.Apply.Cancelled:
-		return ANSIOrange() + "🚫 Cancelled" + ANSIReset()
+		return ANSIOrange() + presentation.CancelledLabel + ANSIReset()
 	case state.Apply.RevertWindow:
 		return ANSIYellow() + "🟨 Revert window open" + ANSIReset()
 	case state.Apply.SkippingRevert:

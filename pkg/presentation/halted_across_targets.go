@@ -67,6 +67,11 @@ func HaltedAcrossTargets(status string) bool {
 // across several.
 const InterruptedRetryingLabel = "🔄 Interrupted — retrying automatically"
 
+// CancelledLabel is how a cancelled schema change or table reads, on the PR
+// comment and in the CLI, whether it is one target, several, or a sharded
+// table. A surface appends what it knows about how far the work had come.
+const CancelledLabel = "🚫 Cancelled"
+
 // TargetBegan reports whether a target has begun a table rolled up across
 // targets: it reported a start or copied rows, is still working on the change,
 // or completed it (a target in its revert window has). A halt elsewhere then
@@ -100,7 +105,7 @@ func HaltedAcrossTargetsLabel(status string, began bool) string {
 	case state.Task.Stopped:
 		return "⏹️ Stopped" + notStarted
 	case state.Task.Cancelled:
-		return "🚫 Cancelled" + notStarted
+		return CancelledLabel + notStarted
 	default:
 		return status
 	}
