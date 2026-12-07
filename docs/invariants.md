@@ -732,9 +732,9 @@ of the plan rather than a guard, and it is the reason this path is reached only 
 explicit plan command and is skipped outright when review-time deployment drift blocks the check.
 
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
-single transaction with the row held, because a row count cannot answer the question: a plan
-rewriting a row with the values it already holds changes nothing, and so reports nothing changed,
-which is indistinguishable from being refused. Reading ownership after the write is no better,
+single transaction with the row held, because a row count cannot answer the question: the writes
+carry no ownership guard, so a write's row count says only that the row exists, not whether the
+write was entitled to land. Reading ownership after the write is no better,
 since it answers about a later moment than the one the write was authorized under. Either shortcut
 would report a refusal that never happened, or hide one that did. *Enforced:* `apply_id` ownership
 markers on `checks` rows, with the ownership read and the conditional write in one transaction

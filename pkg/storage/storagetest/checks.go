@@ -2240,7 +2240,9 @@ func TestChecks(t *testing.T, h Harness) {
 			current, err := store.Checks().Get(ctx, "org/repo", 123, "staging", storage.DatabaseTypeMySQL, row.DatabaseName)
 			require.NoError(t, err)
 			require.NotNil(t, current)
-			// Every rewrite landed in the listed write's second.
+			// Force the listed timestamp to the rewrite's, as a rewrite in the
+			// listed write's second leaves it on a whole-second clock, so only
+			// the write revision can tell the two writes apart.
 			row.UpdatedAt = current.UpdatedAt
 		}
 
