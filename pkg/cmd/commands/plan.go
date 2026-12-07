@@ -136,14 +136,13 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 	// {env} or $ENV, so several environments usually share one notice.
 	disclosed := make(map[string]bool)
 	for _, env := range environments {
-		ignored := ignoredByEnv[env]
-		unmatched := schema.UnmatchedIgnoreEntries(cfg.IgnoreNamespaces, env, ignored)
-		key := strings.Join(ignored, ",") + "|" + strings.Join(unmatched, ",")
+		excluded, unmatched := ignoreNamespacesDisclosure(cfg.IgnoreNamespaces, env, ignoredByEnv[env], allResults[env])
+		key := strings.Join(excluded, ",") + "|" + strings.Join(unmatched, ",")
 		if disclosed[key] {
 			continue
 		}
 		disclosed[key] = true
-		templates.WriteIgnoredNamespaces(ignored, unmatched)
+		templates.WriteIgnoredNamespaces(excluded, unmatched)
 	}
 
 	// Human-readable output for all environments
@@ -238,6 +237,19 @@ func outputPlanRequestError(database, environment string, err error) bool {
 	}
 	fmt.Printf("  Error: %s\n", err.Error())
 	return true
+}
+
+// ignoreNamespacesDisclosure returns, in name order, the namespaces
+// ignore_namespaces kept out of env's plan, and the configured entries that
+// excluded nothing. A namespace is excluded when the entry removed its schema
+// directory, or when the plan names it as managed on a target and still
+// holding a table there. An entry for a retired namespace whose directory is
+// gone removes no directory, yet it is what keeps that namespace's live tables
+// out of the unmanaged namespace notice, so the namespace is listed as
+// excluded and the entry is not reported as excluding nothing.
+func ignoreNamespacesDisclosure(configured []string, env string, ignored []string, plan *apitypes.PlanResponse) (excluded, unmatched []string) {
+	excluded = presentation.ExcludedNamespaces(ignored, plan.ExcludedManagedNamespaces())
+	return excluded, schema.UnmatchedIgnoreEntries(configured, env, excluded)
 }
 
 // outputMultiEnvPlanResult prints plan results for multiple environments.
@@ -479,7 +491,7 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 		templates.WriteNoChanges()
 	}
 	templates.WriteExemptTables(result.ExemptTables, environment)
-	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	writeUnmatchedDropTables(result)
 	// A rollout reports no rollback blockers: rollback is refused for an
 	// environment with more than one target whatever each member saved, so
 	// naming tables as the reason would point the reader at the wrong cause.
@@ -513,6 +525,13 @@ func shownUnmatchedDropTables(result *apitypes.PlanResponse) []string {
 		return rollout.UnmatchedDropTables
 	}
 	return result.UnmatchedDropTables
+}
+
+// writeUnmatchedDropTables writes the plan's unmatched drop_tables lines. A
+// rollout plan's lines say no target has the table, since its entries are the
+// ones no member matched.
+func writeUnmatchedDropTables(result *apitypes.PlanResponse) {
+	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result), result.WholeRollout() != nil)
 }
 
 // rendersNamespaceChanges reports whether the plan has DDL, a VSchema change,
@@ -780,7 +799,7 @@ func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply
 			templates.WriteLintViolations(lint)
 		}
 		templates.WriteExemptTables(result.ExemptTables, environment)
-		templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+		writeUnmatchedDropTables(result)
 		return
 	}
 	writeChangeDetail(result, w, isApply)
@@ -801,7 +820,7 @@ func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply
 		templates.WritePlanSummaryRefusing(w.allChanges, w.refusedWithoutStatement())
 	}
 	templates.WriteExemptTables(result.ExemptTables, environment)
-	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	writeUnmatchedDropTables(result)
 	blocked := templates.BlockedChangeNotices(result)
 	templates.WriteRollbackBlockers(result.Changes, len(blocked) == 0)
 	// The plan closes on its verdict: a blocked change is refused whatever

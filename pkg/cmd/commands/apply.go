@@ -17,7 +17,6 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
-	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
@@ -110,8 +109,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 	if cmd.Output != OutputFormatJSON {
-		templates.WriteIgnoredNamespaces(ignoredNamespaces,
-			schema.UnmatchedIgnoreEntries(cfg.IgnoreNamespaces, cmd.Environment, ignoredNamespaces))
+		templates.WriteIgnoredNamespaces(ignoreNamespacesDisclosure(cfg.IgnoreNamespaces, cmd.Environment, ignoredNamespaces, planResult))
 	}
 
 	// Validate engine-specific options
@@ -155,7 +153,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		// body, which discloses them on both of its own branches.
 		if cmd.Output != OutputFormatJSON {
 			templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
-			templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(planResult))
+			writeUnmatchedDropTables(planResult)
 		}
 		return nil
 	}

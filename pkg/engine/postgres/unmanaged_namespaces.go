@@ -100,13 +100,17 @@ func (c poolNamespaceCatalog) DeclarableTables(ctx context.Context, namespace st
 // and is not disclosed. So is a schema with no table a plan could have dropped:
 // tables the ignore_tables config withholds and archive tables are left alone
 // whichever way a namespace is declared.
-func unmanagedNamespaceExemptions(ctx context.Context, catalog namespaceCatalog, req *engine.PlanRequest, ignored engine.IgnoredTables) ([]*engine.ExemptTables, error) {
+//
+// It also returns, in name order, the managed namespaces ignore_namespaces
+// withholds that would otherwise have been disclosed, so the plan can say
+// which ignore_namespaces entries kept something out.
+func unmanagedNamespaceExemptions(ctx context.Context, catalog namespaceCatalog, req *engine.PlanRequest, ignored engine.IgnoredTables) ([]*engine.ExemptTables, []string, error) {
 	if req.NamespacesManaged == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	populated, err := catalog.PopulatedNamespaces(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list the schemas of PostgreSQL database %q that hold tables: %w", req.Database, err)
+		return nil, nil, fmt.Errorf("list the schemas of PostgreSQL database %q that hold tables: %w", req.Database, err)
 	}
 	var undeclared []string
 	for _, namespace := range populated {
@@ -119,25 +123,32 @@ func unmanagedNamespaceExemptions(ctx context.Context, catalog namespaceCatalog,
 		undeclared = append(undeclared, namespace)
 	}
 	if len(undeclared) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	managed, err := req.NamespacesManaged(ctx, undeclared)
+	answer, err := req.NamespacesManaged(ctx, undeclared)
 	if err != nil {
-		return nil, fmt.Errorf("check which of %d undeclared schemas SchemaBot managed: %w", len(undeclared), err)
+		return nil, nil, fmt.Errorf("check which of %d undeclared schemas SchemaBot managed: %w", len(undeclared), err)
 	}
 	var exemptions []*engine.ExemptTables
+	var ignoredManaged []string
 	for _, namespace := range undeclared {
-		if !slices.Contains(managed, namespace) {
+		disclosed := slices.Contains(answer.Managed, namespace)
+		if !disclosed && !slices.Contains(answer.Ignored, namespace) {
 			continue
 		}
-		live, err := catalog.DeclarableTables(ctx, namespace)
+		live, err := disclosableTables(ctx, catalog, namespace, ignored)
 		if err != nil {
-			return nil, fmt.Errorf("list the live tables of namespace %q that no schema file declares: %w", namespace, err)
+			return nil, nil, err
 		}
-		live = slices.DeleteFunc(live, func(table string) bool {
-			return ignored.Withholds(table) || engine.IsArchiveTable(table)
-		})
 		if len(live) == 0 {
+			slog.Debug("managed namespace holds no table a plan could drop; nothing to disclose",
+				"database", req.Database, "namespace", namespace)
+			continue
+		}
+		if !disclosed {
+			slog.Debug("managed namespace is withheld by ignore_namespaces; its live tables are not disclosed",
+				"database", req.Database, "namespace", namespace, "tables", len(live))
+			ignoredManaged = append(ignoredManaged, namespace)
 			continue
 		}
 		slog.Info("namespace SchemaBot managed has no schema files in this plan; its live tables are left in place rather than dropped",
@@ -148,5 +159,19 @@ func unmanagedNamespaceExemptions(ctx context.Context, catalog namespaceCatalog,
 			Reason:    engine.ExemptReasonUnmanagedNamespace,
 		})
 	}
-	return exemptions, nil
+	slices.Sort(ignoredManaged)
+	return exemptions, ignoredManaged, nil
+}
+
+// disclosableTables lists the live tables of namespace that the unmanaged
+// namespace disclosure names: every declarable table except those the
+// ignore_tables config withholds and archive tables.
+func disclosableTables(ctx context.Context, catalog namespaceCatalog, namespace string, ignored engine.IgnoredTables) ([]string, error) {
+	live, err := catalog.DeclarableTables(ctx, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("list the live tables of namespace %q that no schema file declares: %w", namespace, err)
+	}
+	return slices.DeleteFunc(live, func(table string) bool {
+		return ignored.Withholds(table) || engine.IsArchiveTable(table)
+	}), nil
 }
