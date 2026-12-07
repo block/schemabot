@@ -58,10 +58,7 @@ func notNullWithoutDefaultCause(d planner.Decision) refusalCause {
 	if d.NotNullFromType != "" {
 		return refusalCause{blocks: cause + "; " + planner.NotNullFromTypeHelp(d.NotNullFromType)}
 	}
-	return refusalCause{blocks: cause + ". Either:", steps: []string{
-		"Give the column a default.",
-		"Add it nullable, fill every row, then set NOT NULL in a later change.",
-	}}
+	return refusalCause{blocks: cause + "; give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change"}
 }
 
 // columnLimitNoneFree is the state pg-sprite's column-limit help ends with

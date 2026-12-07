@@ -231,7 +231,7 @@ const blockedSizeUnknownReason = "; direct execution is enabled but the table's 
 // blockedPolicyDisabledReason is the mode-reason suffix when the policy turns
 // direct execution off, which leaves the engine's refusal standing. It names
 // the setting that would run the statement as native MySQL DDL.
-const blockedPolicyDisabledReason = "; turn on direct_execution in the server config to run it as native MySQL DDL, then plan again"
+const blockedPolicyDisabledReason = "; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again"
 
 // blockedSizeLimitFix ends the mode reason of a statement on a table above the
 // policy's bound with the setting that admits a table that size, the way the

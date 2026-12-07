@@ -2533,6 +2533,14 @@ func droppedForeignKey(statement pgplan.Statement) string {
 	return "a foreign key"
 }
 
+// refusalFixUpgrade ends a refusal whose planner output this build does not
+// recognize: the planner is newer than the server, so the fix is an upgrade.
+const refusalFixUpgrade = "; ask your SchemaBot operators to upgrade SchemaBot"
+
+// refusalFixNoPath ends a refusal for a change SchemaBot's PostgreSQL support
+// has no execution path for, where no rewrite of the statement is known to help.
+const refusalFixNoPath = "; ask your SchemaBot operators how to make this change"
+
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
 // can run. Whether the planning library has that route open or not, SchemaBot
 // does not drive it, so both read the same and name the two ways forward. A
@@ -2541,14 +2549,6 @@ func droppedForeignKey(statement pgplan.Statement) string {
 // that bounds its values fails on any live value the type cannot hold, by
 // whatever path it runs, so those values come first, with a query that lists
 // them when the query fits the PR comment intact and a pointer to the column
-
-// refusalFixUpgrade ends a refusal whose planner output this build does not
-// recognize: the planner is newer than the server, so the fix is an upgrade.
-const refusalFixUpgrade = "; ask your SchemaBot operators to upgrade SchemaBot"
-
-// refusalFixNoPath ends a refusal for a change SchemaBot's PostgreSQL support
-// has no execution path for, where no rewrite of the statement is known to help.
-const refusalFixNoPath = "; ask your SchemaBot operators how to make this change"
 
 // otherwise.
 func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) string {
