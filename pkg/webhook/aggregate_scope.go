@@ -147,6 +147,13 @@ func (h *Handler) verifiedAggregateScope(ctx context.Context, client *ghclient.I
 			"repo", repo, "pr", pr, "head_sha", headSHA)
 		return nil, aggregateFoldScheduleRefold, nil
 	}
+	if errors.Is(err, errPRTargetExcluded) {
+		// The same disposition as a target that was already excluded when the
+		// fold began: SchemaBot does not gate this PR, so it publishes nothing.
+		h.logger.Info("aggregate fold stopped because the PR's target is excluded from SchemaBot",
+			"repo", repo, "pr", pr, "head_sha", headSHA)
+		return nil, aggregateFoldNoFollowUp, nil
+	}
 	if err != nil {
 		followUp, err := h.failAggregatesForUnverifiedScope(ctx, client, repo, pr, headSHA, err)
 		return nil, followUp, err

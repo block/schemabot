@@ -380,30 +380,32 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 			return aggregateFoldScheduleRefold, nil
 		}
 	} else if len(dbChecks) == 0 && len(expectedParticipants) == 0 {
-		if leaderFiles != nil {
-			return h.settleLeaderAggregateWithNoProposedWork(ctx, client, repo, pr, headSHA, checks, leaderFiles.proposed)
-		}
 		// With nothing stored, this fold would publish nothing and leave the
 		// head's existing Check Run standing, which may be a pass from before
 		// the PR's rows were removed. A database the head expects a result
 		// from therefore blocks as pending; only a verified empty scope stays
-		// silent. A guard block keeps the fold from publishing at all, so it
-		// needs no proof.
-		held, err := h.storedGuardBlockHoldsAggregate(ctx, repo, pr, aggregateSentinel)
-		if err != nil {
-			h.logger.Error("cannot read the stored unscoped aggregate, not publishing aggregate",
-				"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
-			return aggregateFoldScheduleParticipantRefold, err
+		// silent, or lets a leader settle its aggregate. A guard block keeps a
+		// non-leader's fold from publishing at all, so it needs no proof.
+		if leaderFiles == nil {
+			held, err := h.storedGuardBlockHoldsAggregate(ctx, repo, pr, aggregateSentinel)
+			if err != nil {
+				h.logger.Error("cannot read the stored unscoped aggregate, not publishing aggregate",
+					"repo", repo, "pr", pr, "head_sha", headSHA, "error", err)
+				return aggregateFoldScheduleParticipantRefold, err
+			}
+			if held {
+				h.logger.Debug("no per-database checks for unscoped aggregate and a guard block holds it; staying silent", "repo", repo, "pr", pr, "head_sha", headSHA)
+				return aggregateFoldNoFollowUp, nil
+			}
 		}
-		if held {
-			h.logger.Debug("no per-database checks for unscoped aggregate and a guard block holds it; staying silent", "repo", repo, "pr", pr, "head_sha", headSHA)
-			return aggregateFoldNoFollowUp, nil
-		}
-		scope, followUp, err := h.verifiedAggregateScope(ctx, client, repo, pr, headSHA, nil)
+		scope, followUp, err := h.verifiedAggregateScope(ctx, client, repo, pr, headSHA, leaderFiles)
 		if scope == nil {
 			return followUp, err
 		}
 		dbChecks = scope.withPendingChecks(nil, repo, pr, headSHA)
+		if len(dbChecks) == 0 && leaderFiles != nil {
+			return h.settleLeaderAggregateWithNoProposedWork(ctx, client, repo, pr, headSHA, checks, leaderFiles.proposed)
+		}
 		if len(dbChecks) == 0 {
 			h.logger.Debug("no per-database checks, expected participants, or expected local results for unscoped aggregate", "repo", repo, "pr", pr, "head_sha", headSHA)
 			return aggregateFoldNoFollowUp, nil
@@ -501,18 +503,23 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 			// Stored rows only say what was planned. Before they pass the
 			// aggregate, verify which local databases the head expects a
 			// result from and fold a pending result for each one with no row
-			// (MG-2). A blocking fold needs no such proof.
+			// (MG-2). A blocking fold needs no such proof. Discovery takes
+			// several GitHub round trips, so the rows are read again after it,
+			// as the environment-scoped fold does: a result stored meanwhile
+			// is folded instead of the snapshot that would pass.
 			scope, followUp, err := h.verifiedAggregateScope(ctx, client, repo, pr, headSHA, leaderFiles)
 			if scope == nil {
 				return followUp, err
 			}
-			stored := len(dbChecks)
-			dbChecks = scope.withPendingChecks(dbChecks, repo, pr, headSHA)
-			if len(dbChecks) > stored {
-				h.logger.Info("unscoped aggregate blocks on databases the PR's head changes with no stored result",
-					"repo", repo, "pr", pr, "head_sha", headSHA, "pending_results", len(dbChecks)-stored)
+			current, err := h.currentContributions(ctx, repo, pr, headSHA, aggregateSentinel, participantChecks)
+			if err != nil {
+				return aggregateFoldScheduleParticipantRefold, fmt.Errorf("reload unscoped aggregate contributions for %s#%d after scope discovery: %w", repo, pr, err)
 			}
-			aggChecks = append(slices.Clone(dbChecks), participantChecks...)
+			aggChecks = scope.withPendingChecks(current, repo, pr, headSHA)
+			if pending := len(aggChecks) - len(current); pending > 0 {
+				h.logger.Info("unscoped aggregate blocks on databases the PR's head changes with no stored result",
+					"repo", repo, "pr", pr, "head_sha", headSHA, "pending_results", pending)
+			}
 		}
 		if err := h.upsertAggregateCheckRunOnce(ctx, client, repo, pr, headSHA, aggChecks, checkNameBase, aggregateSentinel); err != nil {
 			upsertErrs = append(upsertErrs, err)
@@ -774,8 +781,45 @@ func (h *Handler) refoldAggregateFromCurrentState(
 	if err != nil {
 		return fmt.Errorf("re-read stored check state to re-fold aggregate %s on %s#%d: %w", checkName, repo, pr, err)
 	}
+	if environment == aggregateSentinel {
+		// The fold that published may have blocked and so skipped the proof
+		// that no expected result is missing. A re-fold whose current rows
+		// would pass runs that proof first (MG-2).
+		current, err = h.withProvenUnscopedScope(ctx, client, repo, pr, headSHA, current)
+		if err != nil {
+			return fmt.Errorf("verify scope to re-fold aggregate %s on %s#%d: %w", checkName, repo, pr, err)
+		}
+		if current == nil {
+			return nil
+		}
+	}
 	_, err = h.foldAggregateCheckRun(ctx, client, repo, pr, headSHA, current, checkName, environment)
 	return err
+}
+
+// withProvenUnscopedScope returns the unscoped aggregate's contributions with
+// a pending result for each database the head expects one from and has none,
+// when the contributions would otherwise pass. Contributions that already
+// block are returned as they are. A nil result with a nil error means the head
+// moved or the target was excluded during discovery, so nothing is published;
+// a discovery failure has already failed the aggregate and is returned.
+func (h *Handler) withProvenUnscopedScope(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, contributions []*storage.Check) ([]*storage.Check, error) {
+	wouldPass, err := h.aggregateWouldPass(ctx, repo, pr, headSHA, aggregateSentinel, contributions)
+	if err != nil {
+		return nil, err
+	}
+	if !wouldPass {
+		return contributions, nil
+	}
+	scope, _, err := h.verifiedAggregateScope(ctx, client, repo, pr, headSHA, nil)
+	if scope == nil {
+		if err == nil {
+			h.logger.Info("unscoped aggregate re-fold publishes nothing: discovery found the head moved or the target excluded",
+				"repo", repo, "pr", pr, "head_sha", headSHA)
+		}
+		return nil, err
+	}
+	return scope.withPendingChecks(contributions, repo, pr, headSHA), nil
 }
 
 // currentContributions rebuilds a fold's inputs for one environment from the

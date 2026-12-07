@@ -23,8 +23,11 @@ import (
 // are still attempted after an earlier write fails.
 type foldCheckStore struct {
 	storage.CheckStore
-	byPR        []*storage.Check
-	byPRErr     error
+	byPR    []*storage.Check
+	byPRErr error
+	// rows, when set, is read in place of byPR on every GetByPR, so a test
+	// can change the stored rows between two reads of one fold.
+	rows        func() []*storage.Check
 	get         *storage.Check
 	getErr      error
 	upsertErr   error
@@ -33,6 +36,9 @@ type foldCheckStore struct {
 }
 
 func (s *foldCheckStore) GetByPR(_ context.Context, _ string, _ int) ([]*storage.Check, error) {
+	if s.rows != nil {
+		return s.rows(), s.byPRErr
+	}
 	return s.byPR, s.byPRErr
 }
 

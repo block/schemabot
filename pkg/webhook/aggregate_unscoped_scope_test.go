@@ -3,6 +3,7 @@ package webhook
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"strings"
@@ -274,4 +275,184 @@ func TestUnscopedLeaderProvesPassWithTheFilesItAlreadyRead(t *testing.T) {
 	require.Len(t, store.upserted, 1)
 	assert.Equal(t, checkStatusInProgress, store.upserted[0].Status, "payments has no stored result, so the aggregate keeps blocking")
 	assert.Empty(t, store.upserted[0].Conclusion)
+}
+
+// passingUnscopedAggregateRow is the stored passing aggregate for head abc123,
+// as a fold that passed before the PR's per-database rows were removed left it.
+func passingUnscopedAggregateRow() *storage.Check {
+	return &storage.Check{
+		Repository: "octocat/hello-world", PullRequest: 1, HeadSHA: "abc123",
+		Environment: aggregateSentinel, DatabaseType: aggregateSentinel, DatabaseName: aggregateSentinel,
+		Status: checkStatusCompleted, Conclusion: checkConclusionSuccess,
+	}
+}
+
+// requireBlockingUnscopedAggregate asserts the fold published one unscoped
+// aggregate that blocks as pending.
+func requireBlockingUnscopedAggregate(t *testing.T, store *foldCheckStore, msg string) {
+	t.Helper()
+	require.Len(t, store.upserted, 1)
+	assert.Equal(t, aggregateSentinel, store.upserted[0].Environment)
+	assert.Equal(t, checkStatusInProgress, store.upserted[0].Status, msg)
+	assert.Empty(t, store.upserted[0].Conclusion)
+}
+
+// An unscoped leader whose PR has no stored per-database rows, such as after
+// they were removed on close, would settle its earlier passing aggregate as
+// having no proposed work. The head still changes orders and payments, so the
+// leader publishes the aggregate as blocking on both instead.
+func TestUnscopedLeaderWithNoStoredRowsBlocksOnExpectedResults(t *testing.T) {
+	cfg := unscopedTwoDatabaseConfig()
+	cfg.Repos["octocat/hello-world"] = api.RepoConfig{Aggregate: &api.AggregateConfig{
+		Role:            api.AggregateRoleLeader,
+		ExpectedTenants: []api.ExpectedTenant{{Tenant: "tenant-b", Paths: []string{"tenant-b/schema"}, CheckName: "SchemaBot Tenant B"}},
+	}}
+	store := &foldCheckStore{byPR: []*storage.Check{passingUnscopedAggregateRow()}}
+	h, mux, client := newFoldHandler(t, cfg, store)
+	serveHeadSHA(t, mux, "abc123")
+	serveUnscopedPRInputs(t, mux, twoDatabasePRPaths, twoDatabasePRConfigs)
+	serveCheckRunCreate(t, mux)
+
+	_, err := h.updateAggregateCheckOnce(t.Context(), client, "octocat/hello-world", 1, "abc123")
+	require.NoError(t, err)
+
+	requireBlockingUnscopedAggregate(t, store, "orders and payments have no stored result, so the earlier pass is replaced by a block")
+}
+
+// A re-fold after an earlier fold blocked reads the rows as they are now.
+// Only orders has a passing result, so a re-fold that published from the rows
+// alone would pass; it proves which databases the head expects a result from
+// first and keeps blocking on payments.
+func TestUnscopedAggregateRefoldProvesScopeBeforePassing(t *testing.T) {
+	store := &foldCheckStore{byPR: []*storage.Check{passingProductionRow("orders")}}
+	h, mux, client := newFoldHandler(t, unscopedTwoDatabaseConfig(), store)
+	serveHeadSHA(t, mux, "abc123")
+	serveUnscopedPRInputs(t, mux, twoDatabasePRPaths, twoDatabasePRConfigs)
+	serveCheckRunCreate(t, mux)
+
+	repo := "octocat/hello-world"
+	err := h.refoldAggregateFromCurrentState(t.Context(), client, repo, 1, "abc123", nil, h.aggregateCheckNameForRepo(repo), aggregateSentinel)
+	require.NoError(t, err)
+
+	requireBlockingUnscopedAggregate(t, store, "payments has no stored result, so the re-fold keeps blocking")
+}
+
+// Scope discovery takes several GitHub reads. When the payments plan stores a
+// result that needs review while discovery runs, the fold publishes that
+// result rather than the earlier snapshot in which both databases passed.
+func TestUnscopedAggregateFoldsAResultStoredDuringDiscovery(t *testing.T) {
+	needsReview := passingProductionRow("payments")
+	needsReview.Conclusion = checkConclusionActionRequired
+	needsReview.HasChanges = true
+	var listings *atomic.Int64
+	store := &foldCheckStore{rows: func() []*storage.Check {
+		if listings != nil && listings.Load() > 0 {
+			return []*storage.Check{passingProductionRow("orders"), needsReview}
+		}
+		return []*storage.Check{passingProductionRow("orders"), passingProductionRow("payments")}
+	}}
+	h, mux, client := newFoldHandler(t, unscopedTwoDatabaseConfig(), store)
+	serveHeadSHA(t, mux, "abc123")
+	listings = serveUnscopedPRInputs(t, mux, twoDatabasePRPaths, twoDatabasePRConfigs)
+	serveCheckRunCreate(t, mux)
+
+	_, err := h.updateAggregateCheckOnce(t.Context(), client, "octocat/hello-world", 1, "abc123")
+	require.NoError(t, err)
+
+	require.Len(t, store.upserted, 1)
+	assert.Equal(t, checkStatusCompleted, store.upserted[0].Status)
+	assert.Equal(t, checkConclusionActionRequired, store.upserted[0].Conclusion, "the payments result stored during discovery blocks the aggregate")
+}
+
+// With no stored per-database rows and a guard block holding the aggregate,
+// the fold could not publish over the block, so it stays silent without
+// reading which files the PR changes.
+func TestUnscopedAggregateHeldByGuardBlockSkipsScopeDiscovery(t *testing.T) {
+	held := passingUnscopedAggregateRow()
+	held.Status, held.Conclusion = checkStatusCompleted, checkConclusionFailure
+	held.BlockingReason = "config discovery failed"
+	store := &foldCheckStore{get: held}
+	h, mux, client := newFoldHandler(t, unscopedTwoDatabaseConfig(), store)
+	serveHeadSHA(t, mux, "abc123")
+	listings := serveUnscopedPRInputs(t, mux, twoDatabasePRPaths, twoDatabasePRConfigs)
+
+	followUp, err := h.updateAggregateCheckOnce(t.Context(), client, "octocat/hello-world", 1, "abc123")
+	require.NoError(t, err)
+
+	assert.Equal(t, aggregateFoldNoFollowUp, followUp)
+	assert.Zero(t, listings.Load(), "a held aggregate does not read the PR's files")
+	assert.Empty(t, store.upserted)
+}
+
+// When the stored aggregate cannot be read, the fold cannot tell whether a
+// guard block holds it, so it publishes nothing and schedules a re-fold.
+func TestUnscopedAggregateWithUnreadableGuardPublishesNothing(t *testing.T) {
+	store := &foldCheckStore{getErr: errors.New("storage unavailable")}
+	h, mux, client := newFoldHandler(t, unscopedTwoDatabaseConfig(), store)
+	serveHeadSHA(t, mux, "abc123")
+	listings := serveUnscopedPRInputs(t, mux, twoDatabasePRPaths, twoDatabasePRConfigs)
+
+	followUp, err := h.updateAggregateCheckOnce(t.Context(), client, "octocat/hello-world", 1, "abc123")
+	require.ErrorContains(t, err, "storage unavailable")
+
+	assert.Equal(t, aggregateFoldScheduleParticipantRefold, followUp)
+	assert.Zero(t, listings.Load())
+	assert.Empty(t, store.upserted)
+}
+
+// An unscoped leader about to pass finds that the PR also changes billing,
+// which neither this deployment nor a declared participant manages. Nobody is
+// known to plan billing, so the leader cannot prove its result is not missing
+// and fails the aggregate instead of passing on orders and payments.
+func TestUnscopedLeaderFailsOnADatabaseNoDeploymentOwns(t *testing.T) {
+	cfg := unscopedTwoDatabaseConfig()
+	cfg.Repos["octocat/hello-world"] = api.RepoConfig{Aggregate: &api.AggregateConfig{
+		Role:            api.AggregateRoleLeader,
+		ExpectedTenants: []api.ExpectedTenant{{Tenant: "tenant-b", Paths: []string{"tenant-b/schema"}, CheckName: "SchemaBot Tenant B"}},
+	}}
+	paths := append([]string{"billing/schemabot.yaml", "billing/invoices.sql"}, twoDatabasePRPaths...)
+	configs := map[string]string{"billing/schemabot.yaml": "database: billing\ntype: mysql\n"}
+	maps.Copy(configs, twoDatabasePRConfigs)
+	store := &foldCheckStore{byPR: []*storage.Check{passingProductionRow("orders"), passingProductionRow("payments")}}
+	h, mux, client := newFoldHandler(t, cfg, store)
+	serveHeadSHA(t, mux, "abc123")
+	serveUnscopedPRInputs(t, mux, paths, configs)
+	serveCheckRunCreate(t, mux)
+
+	_, err := h.updateAggregateCheckOnce(t.Context(), client, "octocat/hello-world", 1, "abc123")
+	require.ErrorContains(t, err, `cannot resolve ownership for database "billing"`)
+
+	require.NotEmpty(t, store.upserted)
+	for _, check := range store.upserted {
+		assert.Equal(t, checkConclusionFailure, check.Conclusion, "an unowned database fails the aggregate")
+	}
+}
+
+// A push that lands while the fold proves its scope makes the proof stale.
+// The fold publishes nothing for the old head and schedules a re-fold, which
+// reads the new head.
+func TestUnscopedAggregateStopsWhenHeadMovesDuringDiscovery(t *testing.T) {
+	store := &foldCheckStore{byPR: []*storage.Check{passingProductionRow("orders"), passingProductionRow("payments")}}
+	h, mux, client := newFoldHandler(t, unscopedTwoDatabaseConfig(), store)
+	var listings *atomic.Int64
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		head := "abc123"
+		if listings != nil && listings.Load() > 0 {
+			head = "def999"
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"head": map[string]any{"sha": head, "ref": "feature-branch"},
+			"base": map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user": map[string]any{"login": "testuser"},
+		}))
+	})
+	listings = serveUnscopedPRInputs(t, mux, twoDatabasePRPaths, twoDatabasePRConfigs)
+	serveCheckRunCreate(t, mux)
+
+	followUp, err := h.updateAggregateCheckOnce(t.Context(), client, "octocat/hello-world", 1, "abc123")
+	require.NoError(t, err)
+
+	assert.Equal(t, aggregateFoldScheduleRefold, followUp)
+	assert.Positive(t, listings.Load(), "the fold reached scope discovery")
+	assert.Empty(t, store.upserted, "nothing is published for the superseded head")
 }
