@@ -195,11 +195,12 @@ func deploymentDriftPreview(rollup api.PlanRollup) *templates.DeploymentDriftDat
 	}
 	independent := rollup.Planning == api.PlanIndependent
 	data := &templates.DeploymentDriftData{
-		Deployments:         entries,
-		Clean:               rollup.Clean,
-		Computed:            true,
-		Independent:         independent,
-		UnmatchedDropTables: rollup.UnmatchedDropTables(),
+		Deployments:              entries,
+		Clean:                    rollup.Clean,
+		Computed:                 true,
+		Independent:              independent,
+		UnmatchedDropTables:      rollup.UnmatchedDropTables(),
+		IgnoredManagedNamespaces: rollup.IgnoredManagedNamespaces(),
 	}
 	// Grouping describes the targets that were planned, so it is only meaningful
 	// once every one of them was. A blocked rollup lists each member on its own
