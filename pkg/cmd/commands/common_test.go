@@ -352,16 +352,19 @@ func TestLoadCLIConfigReadsProfile(t *testing.T) {
 }
 
 // The plan names a schemabot.yaml profile only when it is not the one a bare
-// invocation would select anyway.
+// invocation would select anyway, and never a local runtime's, whose name is
+// generated.
 func TestWriteProjectProfileNamesOnlyANonDefaultProfile(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SCHEMABOT_PROFILE", "")
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".schemabot"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(home, ".schemabot", "config.yaml"), []byte("default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n  local:\n    endpoint: http://localhost:13371\n"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".schemabot", "config.yaml"), []byte("default_profile: petstore\nprofiles:\n  petstore:\n    endpoint: http://localhost:13370\n  local:\n    endpoint: http://localhost:13371\n  shop-1a2b3c:\n    local_runtime: shop-1a2b3c\n"), 0600))
 
 	var out strings.Builder
 	writeProjectProfile(&out, "petstore")
+	assert.Empty(t, out.String())
+	writeProjectProfile(&out, "shop-1a2b3c")
 	assert.Empty(t, out.String())
 	writeProjectProfile(&out, "local")
 	assert.Equal(t, "Profile: local (from schemabot.yaml)\n\n", out.String())

@@ -105,6 +105,7 @@ func (h *Handler) executeApply(
 		HeadSHA:           &schemaResult.HeadSHA,
 		SchemaPath:        schemaResult.SchemaPath,
 		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
+		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
 		IgnoreTables:      schemaResult.IgnoreTables,
 		DropTables:        schemaResult.DropTables,
 		SourceTrusted:     true,
@@ -283,7 +284,7 @@ func (h *Handler) executeApply(
 		// confirmation, so an automatic apply rejects it here rather than
 		// pausing on a confirmation that would only be rejected in turn.
 		if storedPlan != nil && planResp.HasBlockedChanges() {
-			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, result, expectedPendingPlanID)
+			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, expectedPendingPlanID)
 			return
 		}
 		if !covered && storedPlan != nil {
@@ -404,7 +405,7 @@ func (h *Handler) executeApply(
 	// statement newly resolved to blocked above instead, since how each
 	// statement runs is part of the confirmed plan it is held to.
 	if planResp.HasBlockedChanges() {
-		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, result, expectedPendingPlanID)
+		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, expectedPendingPlanID)
 		return
 	}
 
@@ -904,10 +905,10 @@ func (h *Handler) rejectUnverifiedMemberWork(
 // would only force a manual unlock after the schema is rewritten.
 func (h *Handler) rejectBlockedChanges(
 	ctx context.Context, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
-	planResp *apitypes.PlanResponse, environment, requestedBy, actionName string, result CommandResult, expectedPendingPlanID string,
+	planResp *apitypes.PlanResponse, rolloutPreview *templates.DeploymentDriftData, environment, requestedBy, actionName string, result CommandResult, expectedPendingPlanID string,
 ) {
 	database, dbType := schemaResult.Database, schemaResult.Type
-	commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
 	commentData.Target = narrowedTarget(planResp, result.Target)
 	h.logger.Info("apply rejected: re-plan contains engine-blocked changes",
@@ -1167,7 +1168,7 @@ func (h *Handler) postAutoConfirmDowngrade(
 	planResp *apitypes.PlanResponse, environment string, result CommandResult, requestedBy string,
 	cause *templates.PausedApplyCauseData, rolloutPreview *templates.DeploymentDriftData, runsMemberWork bool,
 ) error {
-	commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
 	commentData.Target = narrowedTarget(planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)

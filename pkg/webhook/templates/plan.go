@@ -331,6 +331,11 @@ type PlanCommentData struct {
 	// comment offers no apply.
 	Freezes *PlanFreezeNotice
 
+	// RunningApply is the apply that held this environment's database when it
+	// was planned, nil when none did or when the lookup failed. A comment with
+	// work to run ends in it, in place of the apply instruction.
+	RunningApply *RunningApplyNotice
+
 	// ScopedDatabase is the database this comment's copy-paste commands name,
 	// so the follow-up an operator is being asked for is one they can paste in
 	// a repository that configures several databases rather than one rejected
@@ -383,11 +388,12 @@ type PlanCommentData struct {
 	LintRuleNames []string
 	Errors        []string
 
-	// IgnoredNamespaces lists the namespaces whose schema files were excluded
-	// from this plan by the repository's ignore_namespaces config — only entries
-	// that actually removed a namespace, resolved and sorted. Disclosed on the
-	// comment so a reviewer can tell "this namespace has no changes" apart from
-	// "this namespace was withheld by config", which is what makes a PR that
+	// IgnoredNamespaces lists the namespaces the repository's ignore_namespaces
+	// config kept out of this plan, sorted: those whose schema directory an
+	// entry removed, and retired ones whose directory is gone but whose live
+	// tables on a target the entry withholds. Disclosed on the comment so a
+	// reviewer can tell "this namespace has no changes" apart from "this
+	// namespace was withheld by config", which is what makes a PR that
 	// introduces an ignore_namespaces entry visible in review.
 	IgnoredNamespaces []string
 
@@ -618,6 +624,11 @@ type DeploymentDriftData struct {
 	// when a target could not be planned or the rollup was not computed,
 	// since what that target holds is unknown.
 	UnmatchedDropTables []string
+	// IgnoredManagedNamespaces are the namespaces ignore_namespaces kept out
+	// of the plan that SchemaBot managed on any target, primary included, and
+	// that still hold a table there, in name order. The plan comment lists
+	// them with the namespaces whose directory the entries removed.
+	IgnoredManagedNamespaces []string
 }
 
 // TargetExistingCopy is an unfinished copy on one rollout target.
@@ -887,7 +898,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			sb.WriteString("\n🔓 **Lock released**\n")
 		}
 	case data.IsLocked && data.LockOwner != "":
-		fmt.Fprintf(&sb, "\n🔒 **Lock acquired by** `%s`", caller.Short(data.LockOwner))
+		fmt.Fprintf(&sb, "\n🔒 **Lock acquired by** %s", CallerMarkdown(data.LockOwner))
 		if data.LockAcquired != "" {
 			fmt.Fprintf(&sb, " at %s", data.LockAcquired)
 		}
@@ -945,8 +956,8 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		if len(data.IgnoredNamespaces) > 0 || hasExemptTables(data.ExemptTables) || len(data.shownUnmatchedDropTables()) > 0 {
 			sb.WriteString("\n")
 			writeIgnoredNamespaces(&sb, data.IgnoredNamespaces)
-			writeExemptTables(&sb, data.ExemptTables)
-			writeUnmatchedDropTables(&sb, data.shownUnmatchedDropTables())
+			writeExemptTables(&sb, data.ExemptTables, data.Environment)
+			writeUnmatchedDropTables(&sb, data)
 		}
 		return appendAgentHint(sb.String(), data.AgentHint)
 	}
@@ -1089,6 +1100,8 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		writeMemberApplyRefusal(&sb, data.MemberApplyRefusalTarget, data.MemberApplyRefusal)
 	case data.applyFailsOnRefusedChange():
 		writeRefusedChangeReplan(&sb, "this plan", AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant))
+	case data.waitingOnRunningApply():
+		writeWaitingOnRunningApply(&sb, data, false)
 	default:
 		applyCmd := appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target)
 		if data.Tenant != "" {
@@ -1103,11 +1116,11 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 // OffersApply reports whether the comment offers `schemabot apply`: the plan
 // has work to run (a change on the primary target, or on another target of a
 // rollout), and nothing withholds the apply instruction (a locked apply, a
-// member apply refusal, or a change the engine refuses). Only a comment that
-// offers an apply shows who can run it, so the handler checks the reader's
-// authorization only then.
+// change the engine refuses, or a running apply that holds the database). Only
+// a comment that offers an apply shows who can run it, so the handler checks
+// the reader's authorization only then.
 func (d PlanCommentData) OffersApply() bool {
-	return environmentHasWork(&d) && !d.IsLocked && !d.applyFailsOnRefusedChange()
+	return environmentHasWork(&d) && !d.IsLocked && !d.applyFailsOnRefusedChange() && !d.waitingOnRunningApply()
 }
 
 // OffersApply reports whether the comment offers `schemabot apply` for any
@@ -1328,10 +1341,10 @@ func retryUnsafeConsent(data PlanCommentData) (unsafeConsent, bool) {
 // the apply with its --allow-unsafe consent, and so numbers the steps that
 // make a destructive drop safe ahead of it. The unsafe warning then leaves
 // the steps to the footer. A comment whose footer offers no such apply — one
-// paused for confirmation, refused, or queued behind a refused environment —
-// keeps them as tips beneath the warning.
+// paused for confirmation, refused, queued behind a refused environment, or
+// waiting on a running apply — keeps them as tips beneath the warning.
 func (d PlanCommentData) applyInstructionCarriesDropSteps() bool {
-	if d.IsLocked || d.MemberApplyRefusal != "" || d.applyWithheld {
+	if d.IsLocked || d.MemberApplyRefusal != "" || d.applyWithheld || d.waitingOnRunningApply() {
 		return false
 	}
 	_, ok := planUnsafeConsent(d)
@@ -1648,8 +1661,8 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 			sb.WriteString("\n")
 		}
 		writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
-		writeExemptTables(sb, data.ExemptTables)
-		writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
+		writeExemptTables(sb, data.ExemptTables, data.Environment)
+		writeUnmatchedDropTables(sb, data)
 		return
 	}
 
@@ -1672,8 +1685,8 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 	// part of the plan result: what was counted, then what was withheld,
 	// then which drop_tables entries planned nothing.
 	writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
-	writeExemptTables(sb, data.ExemptTables)
-	writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
+	writeExemptTables(sb, data.ExemptTables, data.Environment)
+	writeUnmatchedDropTables(sb, data)
 	writeRollbackBlockers(sb, data.shownRollbackBlockers(), len(data.BlockedChanges) == 0)
 }
 
@@ -1927,18 +1940,19 @@ const exemptTablesInlineLimit = 5
 // tables no schema file declares that the plan leaves in place rather than
 // dropping, so a reviewer can tell an exempted table from a declared one.
 // No-op when nothing was exempted, which is the ordinary case.
-func writeExemptTables(sb *strings.Builder, groups []ExemptTablesData) {
+func writeExemptTables(sb *strings.Builder, groups []ExemptTablesData, environment string) {
 	for _, group := range groups {
-		writeExemptTablesGroup(sb, group, "")
+		writeExemptTablesGroup(sb, group, "", environment)
 	}
 }
 
 // writeExemptTablesGroup renders one namespace's exempt-table disclosure,
 // naming the environment when the caller breaks the disclosure down per
-// environment. The namespace and table names come from the target's catalog
+// environment (heading), and passing the plan's environment to the wording
+// that depends on it. The namespace and table names come from the target's catalog
 // and the reason is engine prose, so each is escaped for the surface it lands
 // on: markdown inline, HTML inside the <summary> of the collapsed form.
-func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env string) {
+func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env, environment string) {
 	if len(group.Tables) == 0 {
 		return
 	}
@@ -1956,6 +1970,9 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 		}
 		fmt.Fprintf(sb, glyph.Info+" %s%s in %s %s: %s\n\n",
 			prefix, noun, inlineCode(group.Namespace), exemptCauseMarkdown(cause), names)
+		if cause.UnmanagedNamespace {
+			fmt.Fprintf(sb, "%s\n\n", presentation.UnmanagedNamespaceAction(group.Namespace, environment, inlineCode))
+		}
 		return
 	}
 
@@ -1965,9 +1982,13 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env str
 	if env != "" {
 		prefix = fmt.Sprintf("<b>%s</b>: ", html.EscapeString(capitalizeFirst(env)))
 	}
+	body := names
+	if cause.UnmanagedNamespace {
+		body += "\n\n" + presentation.UnmanagedNamespaceAction(group.Namespace, environment, inlineCode)
+	}
 	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in <code>%s</code> %s</summary>\n\n%s\n\n</details>\n\n",
 		prefix, len(group.Tables), html.EscapeString(flattenIdentifier(group.Namespace)),
-		exemptCauseHTML(cause), names)
+		exemptCauseHTML(cause), body)
 }
 
 // exemptCauseMarkdown renders why tables were exempted as markdown, with the
@@ -1985,14 +2006,16 @@ func exemptCauseMarkdown(cause presentation.ExemptCause) string {
 }
 
 // exemptCauseHTML renders why tables were exempted for a <summary>, which
-// GitHub renders as HTML rather than markdown.
+// GitHub renders as HTML rather than markdown. An engine reason SchemaBot has
+// no wording for is escaped as HTML with its mentions written as code, as the
+// markdown form writes them.
 func exemptCauseHTML(cause presentation.ExemptCause) string {
 	text := html.EscapeString(cause.Text)
 	if cause.Setting != "" {
 		text += " <code>" + html.EscapeString(cause.Setting) + "</code>"
 	}
 	if cause.Unrecognized != "" {
-		text += " (" + html.EscapeString(presentation.InlineError(cause.Unrecognized)) + ")"
+		text += " (" + codeMentionTags(html.EscapeString(presentation.InlineError(cause.Unrecognized))) + ")"
 	}
 	return text
 }
@@ -2031,12 +2054,12 @@ func writeMultiEnvExemptTables(sb *strings.Builder, data MultiEnvPlanCommentData
 		}
 	}
 	if identical {
-		writeExemptTables(sb, first)
+		writeExemptTables(sb, first, "")
 		return
 	}
 	for _, env := range data.Environments {
 		for _, group := range planExemptTables(data, env) {
-			writeExemptTablesGroup(sb, group, env)
+			writeExemptTablesGroup(sb, group, env, env)
 		}
 	}
 }
@@ -2130,18 +2153,26 @@ func exemptTablesEqual(a, b ExemptTablesData) bool {
 	return a.Namespace == b.Namespace && a.Reason == b.Reason && slices.Equal(a.Tables, b.Tables)
 }
 
-// writeUnmatchedDropTables renders one line per drop_tables entry that names
-// no live table on the target, naming the first entries of a long list and
-// counting the rest. The entry comes from the repository's config, so it
-// renders as inline code whatever characters it holds. No-op when every entry
-// matched, which is the ordinary case.
-func writeUnmatchedDropTables(sb *strings.Builder, entries []string) {
+// writeUnmatchedDropTables renders one line per drop_tables entry the plan
+// reports as naming no live table, naming the first entries of a long list
+// and counting the rest. A rollout plan, one with a deployment rollup, says
+// no target has the table, since its entries are the ones no target matched.
+// The entry comes from the repository's config, so it renders as inline code
+// whatever characters it holds. No-op when every entry matched, which is the
+// ordinary case.
+func writeUnmatchedDropTables(sb *strings.Builder, data PlanCommentData) {
+	writeUnmatchedDropTableLines(sb, data.shownUnmatchedDropTables(), data.DeploymentDrift != nil)
+}
+
+// writeUnmatchedDropTableLines renders the unmatched entries, saying no
+// target has the table when rollout is set.
+func writeUnmatchedDropTableLines(sb *strings.Builder, entries []string, rollout bool) {
 	shown, more := presentation.UnmatchedDropTableEntries(entries)
 	for _, entry := range shown {
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesEntry("`drop_tables`", inlineCode(entry)))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesEntry("`drop_tables`", inlineCode(entry), rollout))
 	}
 	if more > 0 {
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesMore("`drop_tables`", more))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesMore("`drop_tables`", more, rollout))
 	}
 }
 
@@ -2162,14 +2193,24 @@ func (d PlanCommentData) shownUnmatchedDropTables() []string {
 // the all-environments-clean path, where no per-environment sections exist to
 // carry them. RenderMultiEnvPlanComment has already narrowed every plan to the
 // entries no environment matched, so the environments agree and the lines
-// render once.
+// render once. When any environment is a rollout, the lines say no target
+// has the table: an entry no environment matched is unmatched on every
+// target of every environment, so the sentence holds whichever environment
+// is listed first.
 func writeMultiEnvUnmatchedDropTables(sb *strings.Builder, data MultiEnvPlanCommentData) {
+	var entries []string
+	rollout := false
 	for _, env := range data.Environments {
-		if plan := data.Plans[env]; plan != nil {
-			writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
-			return
+		plan := data.Plans[env]
+		if plan == nil {
+			continue
 		}
+		if entries == nil {
+			entries = plan.shownUnmatchedDropTables()
+		}
+		rollout = rollout || plan.DeploymentDrift != nil
 	}
+	writeUnmatchedDropTableLines(sb, entries, rollout)
 }
 
 // multiEnvHasUnmatchedDropTables reports whether any environment's plan has a
@@ -3914,7 +3955,7 @@ func writeBlockedChanges(sb *strings.Builder, changes []BlockedChangeData, budge
 	if hidden := len(changes) - listed; hidden > 0 {
 		fmt.Fprintf(sb, "- …and %d more %s, listed by `plan` on the command line\n", hidden, pluralize("refusal", hidden))
 	}
-	sb.WriteString("\n" + presentation.BlockedChangesRemedy + "\n\n")
+	sb.WriteString("\n")
 }
 
 // maxRenderedBlockedChanges bounds how many refusals one Cannot apply section
@@ -5234,7 +5275,8 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 	} else {
 		// Separate sections per environment. One the footer offers no apply
 		// for keeps its drop steps beside its unsafe warning.
-		behindRefused := sortMultiEnvApplies(data).behindRefused
+		applies := sortMultiEnvApplies(data)
+		withheld := slices.Concat(applies.behindRefused, applies.behindWaiting)
 		for _, env := range data.Environments {
 			fmt.Fprintf(&sb, "### %s\n\n", capitalizeFirst(env))
 
@@ -5255,10 +5297,10 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 				sb.WriteString("No plan result.\n\n")
 				continue
 			}
-			if slices.Contains(behindRefused, env) {
-				withheld := *plan
-				withheld.applyWithheld = true
-				plan = &withheld
+			if slices.Contains(withheld, env) {
+				withheldPlan := *plan
+				withheldPlan.applyWithheld = true
+				plan = &withheldPlan
 			}
 
 			writeEnvironmentPlanSection(&sb, plan, budget)
@@ -5399,8 +5441,8 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 		// enum label the file dropped that stays on the type.
 		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
-		writeExemptTables(sb, plan.ExemptTables)
-		writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
+		writeExemptTables(sb, plan.ExemptTables, plan.Environment)
+		writeUnmatchedDropTables(sb, *plan)
 		return
 	}
 
@@ -5499,6 +5541,11 @@ type multiEnvApplies struct {
 	// An environment whose plan carries a change the engine refuses is refused
 	// too, and is offered a re-plan in place of its apply.
 	failOnRefusedChange []string
+	// An environment whose database a running apply holds is offered the
+	// notice in place of its apply. The environments with work after it wait
+	// on it too, since their applies are refused until it has been applied.
+	waiting       []string
+	behindWaiting []string
 }
 
 func sortMultiEnvApplies(data MultiEnvPlanCommentData) multiEnvApplies {
@@ -5513,6 +5560,10 @@ func sortMultiEnvApplies(data MultiEnvPlanCommentData) multiEnvApplies {
 			case environmentHasWork(plan) && plan.applyFailsOnRefusedChange():
 				a.refused = append(a.refused, env)
 				a.failOnRefusedChange = append(a.failOnRefusedChange, env)
+			case plan.waitingOnRunningApply():
+				a.waiting = append(a.waiting, env)
+			case environmentHasWork(plan) && len(a.waiting) > 0:
+				a.behindWaiting = append(a.behindWaiting, env)
 			case environmentHasWork(plan):
 				a.withChanges = append(a.withChanges, env)
 			case plan.MemberApplyRefusal != "":
@@ -5531,6 +5582,8 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 	envsRefused := applies.refused
 	envsBehindRefused := applies.behindRefused
 	envsFailOnRefusedChange := applies.failOnRefusedChange
+	envsWaiting := applies.waiting
+	envsBehindWaiting := applies.behindWaiting
 
 	command := func(baseCommand, environment string) string {
 		return scopedCommand(baseCommand, environment, data.ScopedDatabase, data.Tenant)
@@ -5555,8 +5608,29 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 			sb.WriteString("▶️ **To apply** these changes, comment:\n")
 			fmt.Fprintf(sb, "```\n%s\n```\n", applyCommand(envsWithChanges[0]))
 		}
-	case len(envsWithErrors) == 0 && len(envsRefused) == 0:
+	case len(envsWaiting) == 0 && len(envsBehindWaiting) == 0 && len(envsWithErrors) == 0 && len(envsRefused) == 0:
 		sb.WriteString("No changes to apply.\n")
+	}
+	// Each environment held by a running apply, or behind one, in promotion
+	// order, so a later environment's line follows the notice it waits on.
+	wroteBefore := len(envsWithChanges) > 0
+	held := ""
+	for _, env := range data.Environments {
+		isWaiting := slices.Contains(envsWaiting, env)
+		if !isWaiting && !slices.Contains(envsBehindWaiting, env) {
+			continue
+		}
+		if wroteBefore {
+			sb.WriteString("\n")
+		}
+		wroteBefore = true
+		if isWaiting {
+			held = env
+			writeWaitingOnRunningApply(sb, *data.Plans[env], true)
+			continue
+		}
+		fmt.Fprintf(sb, "%s **%s** applies only after %s, and %s is waiting on a running apply (see above).\n",
+			glyph.Attention, capitalizeFirst(env), held, held)
 	}
 	for _, env := range envsFailOnRefusedChange {
 		sb.WriteString("\n")

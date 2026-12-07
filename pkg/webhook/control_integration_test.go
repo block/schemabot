@@ -302,6 +302,122 @@ func TestE2EStopCommandQueuesDeferredCutoverLocalApplyWithoutRunner(t *testing.T
 	assertReactionEventually(t, reactions)
 }
 
+// A start comment waits in the durable inbox while the operator stops the
+// schema change from the CLI. The driver runs the start after the stop arrived,
+// but the comment was posted before it, so the stop wins: the start is refused,
+// no start request is recorded, and the apply stays stopped. A start comment
+// posted after that stop is accepted and records the start. Both run through
+// the durable driver against real storage.
+func TestE2EQueuedStartIsOrderedAgainstACLIStop(t *testing.T) {
+	ctx := t.Context()
+	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
+	require.NoError(t, err)
+	require.NoError(t, schemabotDB.PingContext(ctx))
+
+	store := mysqlstore.New(schemabotDB)
+	applyIdentifier := "apply_cdef3456"
+	database := "queued_start_order_db"
+	cleanupStopCommandTestRows(t, schemabotDB, applyIdentifier, database)
+	t.Cleanup(func() {
+		cleanupStopCommandTestRows(t, schemabotDB, applyIdentifier, database)
+		utils.CloseAndLog(schemabotDB)
+	})
+	// The inbox is shared across this package's tests, so leftover rows would
+	// otherwise be claimed ahead of this test's deliveries.
+	_, err = schemabotDB.ExecContext(ctx, "DELETE FROM webhook_events")
+	require.NoError(t, err)
+
+	applyID := createStopCommandApply(t, store, applyIdentifier, database)
+	storedApply, err := store.Applies().GetByApplyIdentifier(ctx, applyIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, storedApply)
+	storedApply.State = state.Apply.Stopped
+	storedApply.UpdatedAt = time.Now().UTC()
+	require.NoError(t, store.Applies().Update(ctx, storedApply))
+	storedTasks, err := store.Tasks().GetByApplyID(ctx, applyID)
+	require.NoError(t, err)
+	require.Len(t, storedTasks, 1)
+	storedTasks[0].State = state.Task.Stopped
+	storedTasks[0].UpdatedAt = time.Now().UTC()
+	require.NoError(t, store.Tasks().Update(ctx, storedTasks[0]))
+
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 10)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Body string `json:"body"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		comments <- body.Body
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+	})
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/{id}/reactions", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+	})
+
+	service := apiServiceForStopCommandTest(t, store, database)
+	service.RegisterTernClient(database, "staging", &stopCommandTernClient{})
+	h := NewHandler(service, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}, nil, testLogger(),
+		WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
+
+	queueStart := func(deliveryID string, commentID int64, posted time.Time) {
+		t.Helper()
+		req := buildWebhookRequest(t, webhookPayloadOpts{
+			comment:   "schemabot start " + applyIdentifier + " -e staging",
+			userLogin: "alice",
+			isPR:      true,
+			commentID: commentID,
+			createdAt: posted,
+		}, nil)
+		req.Header.Set(headerDeliveryID, deliveryID)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		require.Equal(t, http.StatusOK, rr.Code)
+		require.JSONEq(t, `{"message":"start queued"}`, rr.Body.String())
+	}
+	driveStart := func(deliveryID string) {
+		t.Helper()
+		require.True(t, h.driveNextDurableWebhook(ctx, 0, "test-host/1/webhook-driver-0"), "expected the queued start to be claimed")
+		row, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		assert.Equal(t, storage.WebhookEventCompleted, row.State, "the start delivery completes rather than retrying")
+	}
+
+	queueStart("queued-start-before-stop", 42, time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
+
+	_, err = service.ExecuteStop(ctx, apitypes.ControlRequest{ApplyID: applyIdentifier, Environment: "staging", Caller: "cli:bob"})
+	require.Error(t, err, "a stop on a stopped apply is refused as already stopped")
+	assert.Equal(t, apitypes.ErrCodeAlreadyStopped, api.ControlOperationErrorCode(err))
+	stopRow, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	require.NotNil(t, stopRow, "the refused stop still records when it was sent")
+	stopSentAt, found, err := stopRow.StopSentAt()
+	require.NoError(t, err)
+	require.True(t, found)
+
+	driveStart("queued-start-before-stop")
+	refusal := readComment(t, comments)
+	assert.Contains(t, refusal, "A stop sent after this start keeps apply `"+applyIdentifier+"` stopped.")
+	pending, err := store.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.Nil(t, pending, "the refused start records no start request")
+	reloaded, err := store.Applies().GetByApplyIdentifier(ctx, applyIdentifier)
+	require.NoError(t, err)
+	assert.Equal(t, state.Apply.Stopped, reloaded.State)
+
+	queueStart("queued-start-after-stop", 43, stopSentAt.Add(2*time.Second).Truncate(time.Second))
+	driveStart("queued-start-after-stop")
+	accepted := readComment(t, comments)
+	assert.Contains(t, accepted, "Start Request Accepted")
+	pending, err = store.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	require.NotNil(t, pending, "the start posted after the stop is recorded")
+	assert.Equal(t, "github:alice@octocat/hello-world#1", pending.RequestedBy)
+}
+
 // TestE2EStartCommandRecordsDurableRequest verifies that a PR comment start
 // command records durable operator intent for a stopped apply without directly
 // claiming execution from the webhook process.
