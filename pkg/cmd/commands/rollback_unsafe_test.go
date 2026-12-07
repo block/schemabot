@@ -318,7 +318,7 @@ func TestRollbackJSONOutput(t *testing.T) {
 		}))
 		require.Error(t, runErr)
 		assert.NotErrorIs(t, runErr, ErrSilent)
-		assert.Equal(t, "nothing was rolled back, because the engine refuses to execute 1 change. Make the fix its reason names, then run the rollback again.\n- orders: direct execution is enabled but the table's size is unavailable", runErr.Error(),
+		assert.Equal(t, "nothing was rolled back, because the engine refuses to execute 1 change. The refused change and its reason:\n- orders: direct execution is enabled but the table's size is unavailable\nMake the fix its reason names, then run the rollback again.", runErr.Error(),
 			"the error lists each refused table itself, since no plan is printed above it")
 		assert.Empty(t, strings.TrimSpace(output), "a refused rollback prints no plan before its JSON error")
 		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())

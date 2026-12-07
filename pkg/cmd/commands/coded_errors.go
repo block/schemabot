@@ -58,9 +58,9 @@ type PlanBlockedError struct {
 func (e *PlanBlockedError) Error() string { return e.Summary }
 
 // UserMessage is the summary, which says nothing ran and what to fix. It is
-// printed as written: its sentences end in their own punctuation, and the
-// refused changes listed after them, when the output has not shown them, end
-// in the engine's reasons.
+// printed as written: its sentences end in their own punctuation, and when the
+// output has not shown the refused changes, they are listed between its
+// sentences, so it still ends in the next action.
 func (e *PlanBlockedError) UserMessage() string { return e.Summary }
 
 // ErrorCode is the API's code for a plan carrying a change the engine refuses.

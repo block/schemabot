@@ -787,22 +787,28 @@ func blockedPlanError(command string, plan *apitypes.PlanResponse, listed bool) 
 		return nil
 	}
 	count := templates.BlockedChangeCount(changes)
-	where := ""
-	if listed {
-		where = " (listed above)"
-	}
+	// One notice has one reason, however many statements its change takes.
 	reason := "each reason names"
-	if count == "1 change" {
+	if len(changes) == 1 {
 		reason = "its reason names"
 	}
-	summary := fmt.Sprintf("nothing was applied, because the engine refuses to execute %s%s. Make the fix %s, then plan again.", count, where, reason)
+	outcome := "nothing was applied"
+	next := "then plan again."
 	if command == "rollback" {
-		summary = fmt.Sprintf("nothing was rolled back, because the engine refuses to execute %s%s. Make the fix %s, then run the rollback again.", count, where, reason)
+		outcome = "nothing was rolled back"
+		next = "then run the rollback again."
 	}
-	if !listed {
-		summary += "\n" + strings.Join(templates.BlockedChangeLines(changes), "\n")
+	if listed {
+		return &PlanBlockedError{Summary: fmt.Sprintf("%s, because the engine refuses to execute %s (listed above). Make the fix %s, %s", outcome, count, reason, next)}
 	}
-	return &PlanBlockedError{Summary: summary}
+	// The refused changes sit between the two sentences, so the message still
+	// ends in the next action rather than in an engine's reason.
+	listing := "The refused changes and their reasons:"
+	if len(changes) == 1 {
+		listing = "The refused change and its reason:"
+	}
+	return &PlanBlockedError{Summary: fmt.Sprintf("%s, because the engine refuses to execute %s. %s\n%s\nMake the fix %s, %s",
+		outcome, count, listing, strings.Join(templates.BlockedChangeLines(changes), "\n"), reason, next)}
 }
 
 // rolloutAttentionSummary names each rollout member that needs attention with

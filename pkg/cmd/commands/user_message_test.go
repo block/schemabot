@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -18,6 +19,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
+	"github.com/block/schemabot/pkg/engine"
 )
 
 // userMessageRegistry lists every error type under pkg/cmd that implements
@@ -32,6 +34,7 @@ func userMessageRegistry() []usermsg.Messager {
 		&client.APIError{Status: 409, ErrorCode: "active_apply_exists", Message: "apply-7 is stopped on orders in production. Start or cancel it, then apply again.", Authored: true},
 		&NotFoundError{Message: `no schema change found for apply "apply-1" on this server; check the ID against the applies schemabot status lists`},
 		&PlanBlockedError{Summary: "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again."},
+		unlistedBlockedPlanSample(),
 		&UnsafeChangesBlockedError{Summary: "apply blocked by 1 unsafe change(s) (legacy: drops a table). To proceed with these destructive changes, rerun with `schemabot apply -s schema -e staging --allow-unsafe`."},
 		&refusalError{text: strings.Join(templates.ChangeGateRefusedText(templates.ChangeGateRefusedData{
 			Environment: "production", Operation: "apply",
@@ -126,4 +129,19 @@ func TestEveryUserMessagerIsRegistered(t *testing.T) {
 	}))
 
 	assert.Equal(t, declared, registered, "list every type with a UserMessage method in userMessageRegistry, and only those")
+}
+
+// unlistedBlockedPlanSample is the refusal JSON output gets for a blocked
+// plan, which carries the refused change and its engine's reason because the
+// plan itself is not printed.
+func unlistedBlockedPlanSample() usermsg.Messager {
+	plan := planWithTablesAndEngine("mysql", &apitypes.TableChangeResponse{
+		TableName: "orders", DDL: "ALTER TABLE `orders` DROP PRIMARY KEY", ChangeType: "alter",
+		ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "direct execution is enabled but the table's size is unavailable",
+	})
+	return func() *PlanBlockedError {
+		target := &PlanBlockedError{}
+		_ = errors.As(blockedPlanError("apply", plan, false), &target)
+		return target
+	}()
 }

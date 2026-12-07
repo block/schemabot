@@ -205,7 +205,7 @@ func TestApplyCmd_BlockedPrimaryRefusesBeforeLockOrPrompt(t *testing.T) {
 							label = "users (shard -80)"
 						}
 						if output == OutputFormatJSON {
-							assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change. Make the fix its reason names, then plan again.\n- "+label+": direct execution is disabled")
+							assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change. The refused change and its reason:\n- "+label+": direct execution is disabled\nMake the fix its reason names, then plan again.")
 							var blocked *PlanBlockedError
 							require.ErrorAs(t, runErr, &blocked)
 							assert.Equal(t, apitypes.ErrCodePlanBlocked, blocked.ErrorCode(), "JSON output carries the API's code for a blocked plan")
@@ -297,7 +297,7 @@ func TestApplyCmd_BlockedPrimaryRefusalListsEachCause(t *testing.T) {
 			out := stripAnsi(captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint}) }))
 
 			if output == OutputFormatJSON {
-				assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change. Make the fix its reason names, then plan again.\n"+causes)
+				assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change. The refused change and its reason:\n"+causes+"\nMake the fix its reason names, then plan again.")
 				assert.Empty(t, out)
 			} else {
 				assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.")

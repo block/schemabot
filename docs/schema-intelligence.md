@@ -2295,11 +2295,12 @@ Error: nothing was applied, because the engine refuses to execute 1 change (list
 A reason with several independent causes lists each on its own line, and a
 cause whose fix takes several steps numbers them beneath it. With
 `-o json` the plan is not rendered, so the error lists every refused table
-with its reason, one per line, under the same count.
+with its reason, one per line, between the count and the fix, and carries
+`"code": "plan_blocked"`, the API's code for the same refusal.
 This also applies to a whole rollout, where it is reported before any member
 the rollout refuses, to an apply narrowed with `--target`, and to `rollback`,
-whose refusal starts `rollback refused:`. No apply is submitted and no lock is
-acquired or released.
+whose refusal starts `nothing was rolled back` and ends `then run the rollback
+again.` No apply is submitted and no lock is acquired or released.
 
 A table change carries `"catalog_only": true` when the engine proved it
 touches only the catalog, so its cost does not grow with the table, such as a

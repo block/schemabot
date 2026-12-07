@@ -185,7 +185,7 @@ func (s *Service) unconfiguredRouteMessage(err error) string {
 		return fmt.Sprintf("database %q has no environment %q on this server. Use one of its environments: %s.", envErr.Database, envErr.Environment, strings.Join(environments, ", "))
 	}
 	if dbErr, ok := errors.AsType[*DatabaseNotConfiguredError](err); ok {
-		return fmt.Sprintf("database %q is not configured on this server. Check the name against the databases command's list.", dbErr.Database)
+		return fmt.Sprintf("database %q is not configured on this server. Run `schemabot databases` to list the configured ones.", dbErr.Database)
 	}
 	return err.Error()
 }
