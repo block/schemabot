@@ -57,7 +57,7 @@ func (m WatchModel) fetchProgress() tea.Cmd {
 		result, err := client.GetProgress(m.endpoint, m.applyID)
 		if err != nil {
 			return progressMsg{
-				errorMsg:   err.Error(),
+				errorMsg:   applyNotFoundOr(m.applyID, err).Error(),
 				failed:     true,
 				retryable:  isRetryableFetchError(err),
 				retryAfter: requestedRetryDelay(err),

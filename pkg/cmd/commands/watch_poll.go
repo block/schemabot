@@ -116,11 +116,14 @@ func (p *progressPoller) next(onRetry func(progressRetry)) (*apitypes.ProgressRe
 		if p.ctx.Err() != nil {
 			return nil, p.watchStopped()
 		}
+		if serverHasNoSuchApply(err) {
+			return nil, applyNotFound(p.applyID)
+		}
 		if !isRetryableFetchError(err) {
 			return nil, fmt.Errorf("fetch progress for apply %s: %w", ui.TerminalSafeLine(p.applyID), err)
 		}
 		if failures >= maxConsecutiveProgressFailures {
-			return nil, fmt.Errorf("%s: %w", progressGiveUpMessage(p.applyID, p.environment, failures), err)
+			return nil, authored(progressGiveUpMessage(p.applyID, p.environment, failures), err)
 		}
 		wait := progressRetryWait(err, failures)
 		onRetry(progressRetry{err: err, attempt: failures, wait: wait, cappedFrom: cappedRetryDelay(err, wait)})
@@ -135,7 +138,7 @@ func (p *progressPoller) next(onRetry func(progressRetry)) (*apitypes.ProgressRe
 // apply at that point, so the message claims nothing about its state and
 // points at the commands that will show it.
 func progressGiveUpMessage(applyID, environment string, failures int) string {
-	return fmt.Sprintf("fetch progress for apply %s: %d consecutive attempts failed; this watch does not affect the apply; %s",
+	return fmt.Sprintf("could not fetch progress for apply %s after %d consecutive attempts; this watch does not affect the apply; %s",
 		ui.TerminalSafeLine(applyID), failures, resumeWatchHint(applyID, environment))
 }
 

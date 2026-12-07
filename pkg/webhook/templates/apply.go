@@ -1235,21 +1235,21 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 			fmt.Fprintf(sb, "**%s**: "+glyph.Failed+" Failed\n", inlineCode(table.TableName))
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
-		if taskErrorAddsDetail(table.TableName, table.ErrorMessage, applyError) {
+		if taskErrorAddsDetail(dialect == schema.DialectPostgres, table.Namespace, table.TableName, table.ErrorMessage, applyError) {
 			writeTableErrorLine(sb, glyph.Failed, table.ErrorMessage)
 		}
 
 	case state.Task.FailedRetryable:
 		bar := ui.ProgressBarStopped(ui.RowCopyDisplayPercent(table.PercentComplete, table.RowsCopied))
 		if state.IsState(applyState, state.Apply.FailedRetryable) {
-			fmt.Fprintf(sb, "**%s**: %s \U0001f504 Interrupted — retrying automatically (attempt %d/%d)\n",
-				inlineCode(table.TableName), bar, applyAttempt+1, storage.MaxRecoveryAttempts)
+			fmt.Fprintf(sb, "**%s**: %s %s (attempt %d/%d)\n",
+				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel, applyAttempt+1, storage.MaxRecoveryAttempts)
 		} else {
 			// The apply is paused by a data plane that retries on its own; its
 			// attempt count does not cross the wire, so announce the retry
 			// without inventing a number.
-			fmt.Fprintf(sb, "**%s**: %s \U0001f504 Interrupted — retrying automatically\n",
-				inlineCode(table.TableName), bar)
+			fmt.Fprintf(sb, "**%s**: %s %s\n",
+				inlineCode(table.TableName), bar, presentation.InterruptedRetryingLabel)
 		}
 		writeDDLLine(sb, dialect, table.DDL, budget)
 		if table.ErrorMessage != "" {
@@ -1408,15 +1408,17 @@ func tableFacts(table TableProgressData, work apitypes.BuildWork) presentation.T
 
 // writeTableDetails writes a table's detail lines as list items. A note is
 // set apart in italics after the info glyph, with its docs link inside the
-// span. Engine prose in a note is escaped like any other, so a delimiter in it
-// cannot end the italic span and a mention in it notifies nobody.
+// span. A note renders like an engine reason: the engine's code spans stay
+// code, and the prose around them is escaped, so a delimiter in it cannot end
+// the italic span and a mention in it notifies nobody. The note is folded onto
+// one line first, so no span can reach a second line and open a block.
 func writeTableDetails(sb *strings.Builder, details []presentation.TableDetail) {
 	for _, d := range details {
 		if !d.Note {
 			fmt.Fprintf(sb, "- %s\n", d.Text)
 			continue
 		}
-		text := escapeProse(d.Text)
+		text := engineReasonMarkdown(strings.Join(strings.Fields(d.Text), " "))
 		if d.DocsURL != "" {
 			text += fmt.Sprintf(" ([docs](%s))", d.DocsURL)
 		}

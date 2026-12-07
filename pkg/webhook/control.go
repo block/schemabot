@@ -238,6 +238,9 @@ func runControlCommand[R any](
 		Environment: result.Environment,
 		Caller:      caller,
 		CommandID:   prControlCommandID(apply, result),
+		// GitHub stamps the comment when it is posted, so a start that waits
+		// to be delivered is ordered against a stop by when each was sent.
+		SentAt: result.RequestedAt,
 	}
 	if result.OverrideGiven {
 		request.Override = result.Override
@@ -317,7 +320,7 @@ func (h *Handler) answerControlExecuteError(repo string, pr int, installationID 
 		return true, wrapped
 	}
 	refusal, _ := api.AuthoredControlFailureMessage(err)
-	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment); ok {
+	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment, h.deploymentTenant()); ok {
 		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, message)
 		return false, nil
 	}
@@ -474,6 +477,16 @@ func (h *Handler) handleStartCommand(repo string, pr int, installationID int64, 
 	_, _ = h.startCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
 }
 
+// queuedStartWithoutSentTime reports whether a start command the durable
+// driver runs carries no time its comment was posted. A queued start runs
+// after it was sent, so it is ordered against stops by that time (CO-4); with
+// none it would read as sent now and could resume a schema change that a
+// later stop keeps stopped. A start handled as it arrives is sent now, so it
+// needs no posted time.
+func queuedStartWithoutSentTime(result CommandResult) bool {
+	return result.SuppressRetryComments && result.RequestedAt.IsZero()
+}
+
 // startCommandCore runs a start command and returns its disposition for a
 // durable driver, as stopCommandCore describes. Recording the start's
 // acknowledgement is best-effort and logs its own failures, so it never
@@ -481,6 +494,16 @@ func (h *Handler) handleStartCommand(repo string, pr int, installationID int64, 
 func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
+
+	if queuedStartWithoutSentTime(result) {
+		h.logger.Warn("durable start command refused because its comment carries no posted time to order it against a stop",
+			"repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment,
+			"requested_by", requestedBy, "delivery_id", result.DeliveryID, "comment_id", result.CommentID)
+		start := "`" + templates.TenantCommand("schemabot start "+result.ApplyID, result.Environment, h.deploymentTenant()) + "`"
+		h.postCommandError(repo, pr, installationID, action.Start, result.Environment, requestedBy,
+			fmt.Sprintf("SchemaBot could not tell when this start was sent, so it cannot tell whether a later stop keeps apply `%s` stopped. To resume it, comment %s again.", result.ApplyID, start))
+		return false, nil
+	}
 
 	// A command that already ran is answered with how that run ended, which
 	// may be a start that failed. Its own reply says so; the refusal comment

@@ -2694,6 +2694,11 @@ type ControlRequestStore interface {
 	// returned with alreadyPending=true. Re-arming a settled request keeps the
 	// operator command it carries (ApplyControlRequest.ControlCommandID), so a
 	// later re-send of that command still finds the request settled by it.
+	// Re-arming a stop request keeps the later of the two stops' sent times
+	// (WithStopSentAt). A start it would record is refused with
+	// ErrStartSentBeforeLatestStop when ctx carries the start's sent time
+	// (WithStartSentAt) and the apply's stop request refuses it
+	// (ApplyControlRequest.RefusesStartSentAt).
 	RequestPending(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingCommand records req as RequestPending does, for the
@@ -2723,7 +2728,13 @@ type ControlRequestStore interface {
 	// pending when operationLease is set and an operation was already claimed,
 	// so the drive that claimed it stands down. operationLease reports whether
 	// the apply's operations are driven under their own leases (see
-	// tern.ApplyDrivesUnderOperationLease).
+	// tern.ApplyDrivesUnderOperationLease). With no start queued, the outcome
+	// is QueuedStartNone and, under the same lock, the stop's sent time is
+	// recorded on the apply's stop request, so a start sent before it is
+	// refused: a stop request that failed, or none at all, is recorded
+	// completed, and one already in effect takes only the later sent time. A
+	// stop that carries no sent time, or a freeze's stop, records nothing then.
+	// Re-arming the stop request keeps the later of the two sent times.
 	StopQueuedStart(ctx context.Context, stop *ApplyControlRequest, operationLease bool) (*ApplyControlRequest, QueuedStartStop, error)
 
 	// UpdateMetadata rewrites the metadata of the apply's request for operation

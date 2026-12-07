@@ -2328,7 +2328,7 @@ func TestRenderMultiDeploymentApplyComment_StoppedRolloutTableWithACancelledTarg
 	}
 	out := renderTargets(model, detail("testapp_001", state.Task.Pending), detail("testapp_002", state.Task.Cancelled))
 
-	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped\n", "%s", out)
+	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped (not started)\n", "%s", out)
 	assert.Contains(t, out, "- Targets: 2 (1 stopped, 1 cancelled)\n  - ○ `testapp-001`: stopped\n  - ○ `testapp-002`: cancelled\n", "%s", out)
 }
 
@@ -2518,7 +2518,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_003", queued),
 			trips("testapp_004", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 2 of 4 targets · 2 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 2 of 4 targets · 2 not started\n", "%s", out)
 		assert.NotContains(t, out, "(not started)", "%s", out)
 	})
 	t.Run("a target that began without reporting rows", func(t *testing.T) {
@@ -2526,7 +2526,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_001", TableProgressData{Status: state.Task.Cancelled, Started: true}),
 			trips("testapp_002", TableProgressData{Status: state.Task.Cancelled}),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 1 of 2 targets · 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 1 of 2 targets · 1 not started\n", "%s", out)
 	})
 	t.Run("some targets completed first", func(t *testing.T) {
 		out := renderTargets(cancelledTargets(3),
@@ -2534,14 +2534,14 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_002", midCopy),
 			trips("testapp_003", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 1 of 3 targets · 1 complete, 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 1 of 3 targets · 1 complete, 1 not started\n", "%s", out)
 	})
 	t.Run("no target began it", func(t *testing.T) {
 		out := renderTargets(cancelledTargets(2),
 			trips("testapp_001", TableProgressData{Status: state.Task.Cancelled}),
 			trips("testapp_002", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled (not started)\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled (not started)\n", "%s", out)
 	})
 	// A failure cancels only the tasks queued behind it on its own target, so
 	// while the rollout runs on, a target that was not cancelled is still
@@ -2558,7 +2558,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_002", TableProgressData{Status: state.Task.Cancelled}),
 			trips("testapp_003", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled · 1 complete, 1 queued, 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled · 1 complete, 1 queued, 1 not started\n", "%s", out)
 	})
 }
 

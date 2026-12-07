@@ -209,7 +209,7 @@ func enumStepBlockedReason(typeName string, operation ddl.StatementType, parsed 
 		if len(parsed.CreatedEnumLabels()) == 0 {
 			return "", fmt.Errorf("planned statement for enum type %q creates it with no labels", typeName)
 		}
-		return fmt.Sprintf("creating enum type %s needs an execution path SchemaBot's PostgreSQL support does not provide yet", quoteName(typeName)), nil
+		return fmt.Sprintf("creating enum type %s needs an execution path SchemaBot's PostgreSQL support does not provide yet"+refusalFixNoPath, quoteName(typeName)), nil
 	}
 	label := parsed.AddedEnumValue()
 	if label == "" {
@@ -222,7 +222,7 @@ func enumStepBlockedReason(typeName string, operation ddl.StatementType, parsed 
 // planner did not route to a path SchemaBot runs. It names the label, so a
 // type gaining several labels lists one distinct line per statement.
 func enumLabelBlockedReason(typeName, label string) string {
-	return fmt.Sprintf("adding label %s to enum type %s needs an execution path SchemaBot's PostgreSQL support does not provide yet", enumLabelLiteral(label), quoteName(typeName))
+	return fmt.Sprintf("adding label %s to enum type %s needs an execution path SchemaBot's PostgreSQL support does not provide yet"+refusalFixNoPath, enumLabelLiteral(label), quoteName(typeName))
 }
 
 // blockEnumTypeWithoutAccess proves, at plan time, that the connected role

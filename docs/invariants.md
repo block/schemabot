@@ -351,8 +351,9 @@ delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exe
 its rendering surfaces by `pkg/webhook/templates/hostile_identifier_test.go`), and the prose
 escaper that writes a mention as code and a character reference as text (`escapeProse` in
 `pkg/webhook/templates/fence.go`), applied to a lint or unsafe change reason that quotes such
-names outside any code span (`markdownReason`, also there) and to engine reasons, exempt-table
-reasons, per-deployment apply refusals, and throttle reasons
+names outside any code span (`markdownReason`, also there), to engine reasons outside the code
+spans the engine wrote (`engineReasonMarkdown`), and to exempt-table reasons, per-deployment apply
+refusals, and throttle reasons
 (`pkg/webhook/templates/plan.go`, `pkg/webhook/templates/apply.go`); the command error line
 (`userFacingError` in `pkg/webhook/error_comment.go`); the Check Run
 summary sanitizer and its markup escaper (`pkg/webhook/check_publisher.go`); the drift summary
@@ -1561,8 +1562,8 @@ re-send of a command that already settled instead of re-arming it (`RequestPendi
 `pkg/tern/local_control.go` and from the start, release, cutover, revert and skip-revert intakes
 in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or skip-revert PR comment
 arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
-a start command that finds an earlier start pending is recorded on it without re-arming it, even
-when that start has settled since (`joinPendingStartCommand`)),
+a start or cutover command that finds an earlier one pending is recorded on it without re-arming
+it, even when it has settled since (`joinPendingStartCommand`, `joinPendingCutoverCommand`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1607,7 +1608,12 @@ before it hands a VSchema to the engine (`finalizerStandsDownForPendingControl`,
 `pkg/tern/local_control_resume.go`); cancel-before-stop consumption on both clients
 (`processPendingCancelOrStopControlRequest`, `pkg/tern/local_control.go`,
 `pkg/tern/grpc_client.go`); conflict rejection at request intake
-(`pkg/api/control_handlers.go`); a stop on a stopped apply withdrawing the start queued behind it
+(`pkg/api/control_handlers.go`), including a start sent before the apply's latest stop, ordered by
+the sent time every stop records on its request (`rejectStartSentBeforeLatestStop`,
+`recordStopInEffectSentAt`), checked again under the apply lock by the write that records the start
+and kept when a stop re-arms its request (`checkStartAfterLatestStop`, `keepLaterStopSentAt`,
+`recordStopInEffectTx`, `pkg/storage/internal/sqlstore/control_requests.go`); a stop on a stopped
+apply withdrawing the start queued behind it
 in the write that records the stop, under the locks the resuming claims take (`StopQueuedStart`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from `pkg/api/control_handlers.go`);
 and failing the cutover a stop superseded before the stop's
@@ -1826,6 +1832,18 @@ make, and saying so plainly is the actionable answer. What it rules out is a dea
 condition and leaves the operator to infer the remedy from the code. This has a hard boundary in
 AV-8: guidance is written by SchemaBot, never assembled out of an untrusted error string.
 
+An error a surface shows reads as one prefix and then SchemaBot's own sentences, never a chain of
+the internal prefixes callers wrapped around it on the way up. An error that carries a message
+SchemaBot wrote is shown by that message alone, and the wrapping context stays in the logs.
+*Enforced:* the CLI's top-level printer (`displayText` in `pkg/cmd/cli/cli.go`, for the terminal
+line and the JSON error alike) shows the message of the outermost error that implements
+`usermsg.Messager` (`pkg/cmd/internal/usermsg/usermsg.go`), and `userMessageRegistry` in
+`pkg/cmd/commands/user_message_test.go` holds every implementer's message to that shape and fails
+for an implementer it does not list. An error that joins several failures is shown whole. The
+server's messages under the error codes the CLI prints as they stand (`apitypes.AuthoredErrorCodes`)
+are held to the same shape by `TestAuthoredErrorCodeMessagesAreSentences` in
+`pkg/api/authored_error_messages_test.go`, which fails for a code it has no sample for.
+
 ### UX-5: One vocabulary, one meaning, every surface
 
 The severity glyphs are a closed set with fixed meanings, and they mean the same thing wherever
@@ -1907,8 +1925,10 @@ least finished state any target is in (`RollupTaskStatus`), so a table that fail
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
 `AcrossTargetsPercent`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
-`ThrottleAcrossTargets` in `pkg/presentation`), and tests that render the same rollouts through both
-surfaces and fail when they read differently (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
+`ThrottleAcrossTargets` in `pkg/presentation`, and whether the table keeps its bar or reads as its halt,
+the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
+rollouts through both surfaces and fail when they read differently
+(`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
 `TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
 `TestThrottledTableReadsTheSameRolledUpAsOnOneTarget` in `pkg/cmd/internal/templates`).
 
