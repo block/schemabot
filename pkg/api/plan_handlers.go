@@ -294,7 +294,7 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	resp, err := s.ExecutePullSchema(ctx, req)
 	if err != nil {
-		if callerAbandonedPull(r.Context(), err) {
+		if callerAbandonedRequest(r.Context(), err) {
 			s.logger.Warn("pull schema abandoned: the caller closed the request before the pull finished",
 				"database", req.Database, "environment", req.Environment, "error", err)
 			return
@@ -791,6 +791,11 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	primaryPlan, resp, err := s.ExecutePlanProto(ctx, req)
 	if err != nil {
+		if callerAbandonedRequest(r.Context(), err) {
+			s.logger.Warn("plan abandoned: the caller closed the request before the plan finished",
+				"database", req.Database, "environment", req.Environment, "repository", req.Repository, "error", err)
+			return
+		}
 		if planBudgetExceeded(ctx) {
 			s.writePlanBudgetExceeded(w, req, err)
 			return
@@ -856,6 +861,11 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	// error says which step failed.
 	rollout, err := s.planRollout(ctx, req, primaryPlan, resp)
 	if err != nil {
+		if callerAbandonedRequest(r.Context(), err) {
+			s.logger.Warn("plan abandoned: the caller closed the request before the rollout's members were planned",
+				"database", req.Database, "environment", req.Environment, "repository", req.Repository, "plan_id", resp.PlanID, "error", err)
+			return
+		}
 		if planBudgetExceeded(ctx) {
 			s.writePlanBudgetExceeded(w, req, err)
 			return
@@ -2148,11 +2158,12 @@ func isPlainPullIdentifier(name string) bool {
 	return !strings.ContainsFunc(name, func(r rune) bool { return r == '`' || !strconv.IsPrint(r) })
 }
 
-// callerAbandonedPull reports whether a failed pull ended because the caller
-// closed the request. The request context is the signal: an error that merely
-// wraps context.Canceled can come from a sibling read the pull cancelled itself
-// after a genuine failure, which must still be logged as that failure.
-func callerAbandonedPull(requestCtx context.Context, err error) bool {
+// callerAbandonedRequest reports whether a failed pull or plan ended because
+// the caller closed the request. The request context is the signal: an error
+// that merely wraps context.Canceled can come from a sibling read the request
+// cancelled itself after a genuine failure, which must still be logged as that
+// failure. There is no one left to answer, so the handler writes nothing.
+func callerAbandonedRequest(requestCtx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) && errors.Is(requestCtx.Err(), context.Canceled)
 }
 
