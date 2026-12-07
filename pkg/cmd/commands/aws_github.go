@@ -222,12 +222,8 @@ func demoSteps(gh ghCLI, setup *awsSetup, dir string, result *demoResult) []awsS
 	}
 }
 
-// prWorkflowGuide is the guide to the pull request workflow: applying a
-// planned change, making one of your own, and what SchemaBot's check means.
-const prWorkflowGuide = "https://github.com/block/schemabot/blob/main/docs/pre-merge-workflow.md"
-
 // printDemoResult ends create with the demo pull request: how SchemaBot
-// answered it, the comment that applies it, and the guide for the rest.
+// answered it, and the comment that applies it.
 func printDemoResult(out io.Writer, style awsStyles, result demoResult, logGroup string) {
 	var mark, headline, next string
 	applies := false
@@ -255,7 +251,6 @@ func printDemoResult(out io.Writer, style awsStyles, result demoResult, logGroup
 	if result.Unenforced && result.Repo != "" {
 		printUnenforcedCheck(out, style, result.Repo)
 	}
-	_, _ = fmt.Fprintf(out, "\n    %s %s\n", style.faint.Render("Guide:"), style.blue.Render(prWorkflowGuide))
 }
 
 // printUnenforcedCheck says that merging in the test repository does not

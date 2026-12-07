@@ -65,9 +65,9 @@ Finish in the browser: create the App, then install it on the repositories it sh
     To apply it, comment on the pull request:
       schemabot apply -e staging
 
-    Guide: https://github.com/block/schemabot/blob/main/docs/pre-merge-workflow.md
-
-  Done trying it? schemabot aws destroy removes what create made, so nothing keeps billing.
+  Keep it?         schemabot aws export   hands you its Terraform to run for real
+  Done trying it?  schemabot aws destroy  removes what create made, so nothing keeps billing
+  Guide            https://github.com/block/schemabot/blob/main/docs/deploy-aws.md
 ```
 
 ![The step list while the database is created: each step with its time, and how many of the resources Terraform has made](../assets/aws-create-steps.png)

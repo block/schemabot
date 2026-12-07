@@ -438,11 +438,29 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	default:
 		_, _ = fmt.Fprintf(out, "\n  %s\n    %s\n", "Webhook URL for a GitHub App", style.blue.Render(outputs.WebhookURL))
 	}
-	_, _ = fmt.Fprintf(out, "\n  %s %s %s\n", style.faint.Render("Done trying it?"), style.pink.Render(plan.Undo), style.faint.Render("removes what create made, so nothing keeps billing."))
+	printAWSWaysOn(out, style, awsExportCommand(cmd.awsSetupFlags), plan.Undo)
 	if !showsDemo {
 		_, _ = fmt.Fprintf(out, "  %s\n", style.faint.Render("Terraform folder: "+dir))
 	}
 	return nil
+}
+
+// awsDeployGuide is the guide to running SchemaBot on AWS for real: your
+// own network, storage, databases, GitHub App and production.
+const awsDeployGuide = "https://github.com/block/schemabot/blob/main/docs/deploy-aws.md"
+
+// printAWSWaysOn ends create with the two ways on from a setup someone
+// tried: export it to run for real, or destroy it so nothing keeps billing,
+// and the guide to running it for real.
+func printAWSWaysOn(out io.Writer, style awsStyles, export, destroy string) {
+	width := max(len(export), len(destroy))
+	line := func(label, command, does string) {
+		_, _ = fmt.Fprintf(out, "  %s  %s  %s\n", style.faint.Render(fmt.Sprintf("%-15s", label)), style.pink.Render(fmt.Sprintf("%-*s", width, command)), style.faint.Render(does))
+	}
+	_, _ = fmt.Fprintln(out)
+	line("Keep it?", export, "hands you its Terraform to run for real")
+	line("Done trying it?", destroy, "removes what create made, so nothing keeps billing")
+	_, _ = fmt.Fprintf(out, "  %s  %s\n", style.faint.Render(fmt.Sprintf("%-15s", "Guide")), style.blue.Render(awsDeployGuide))
 }
 
 // printAWSConnectGitHubNext says what connecting GitHub does before the

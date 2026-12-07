@@ -438,3 +438,8 @@ func withSpinner[T any](out io.Writer, label string, fn func() (T, error)) (T, e
 func awsUndoCommand(f awsSetupFlags) string {
 	return cliname.Name() + " aws destroy" + f.nameFlag()
 }
+
+// awsExportCommand is the command that hands over the setup's Terraform.
+func awsExportCommand(f awsSetupFlags) string {
+	return cliname.Name() + " aws export" + f.nameFlag()
+}

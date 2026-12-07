@@ -277,3 +277,17 @@ func TestRenderAWSPlan_MarksAnotherGitHubApp(t *testing.T) {
 	text, _ := renderPlainAWSPlan(plan)
 	assert.Regexp(t, `~ GitHub App +schemabot-other takes over`, text)
 }
+
+// create ends with the two ways on from a setup someone tried: export it to
+// run for real, or destroy it. The commands line up so each reads as an
+// option.
+func TestPrintAWSWaysOn(t *testing.T) {
+	var out bytes.Buffer
+	printAWSWaysOn(&out, newAWSStyles(&out), "schemabot aws export --name demo", "schemabot aws destroy --name demo")
+	assert.Equal(t, "\n"+
+		"  Keep it?         schemabot aws export --name demo   hands you its Terraform to run for real\n"+
+		"  Done trying it?  schemabot aws destroy --name demo  removes what create made, so nothing keeps billing\n"+
+		"  Guide            "+awsDeployGuide+"\n",
+		out.String())
+	assert.Equal(t, "schemabot aws export --name demo", awsExportCommand(awsSetupFlags{Name: "demo"}))
+}

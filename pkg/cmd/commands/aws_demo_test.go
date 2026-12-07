@@ -115,7 +115,8 @@ func TestAWSCreateDemo(t *testing.T) {
 		t.Fatalf("run the steps: %v", err)
 	}
 	printDemoResult(out, style, demoResult{URL: "https://github.com/alex/schemabot-test/pull/1", Conclusion: checkConclusionActionRequired, Repo: "alex/schemabot-test"}, "/ecs/schemabot")
-	_, _ = fmt.Fprintf(out, "\n  %s %s %s\n\n", style.faint.Render("Done trying it?"), style.pink.Render("schemabot aws destroy"), style.faint.Render("removes what create made, so nothing keeps billing."))
+	printAWSWaysOn(out, style, "schemabot aws export", "schemabot aws destroy")
+	_, _ = fmt.Fprintln(out)
 	os.Exit(0)
 }
 
