@@ -171,6 +171,15 @@ type Storage interface {
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
 
+	// WriteCutoff returns a time on the database's clock that splits row
+	// writes by their updated_at: a row whose updated_at is before the
+	// returned time was last written before WriteCutoff returned, and a write
+	// that starts after it returns stamps updated_at at or after it. Where
+	// writes stamp updated_at more coarsely than the clock, it waits for the
+	// clock to reach the next stamp value, so it can take up to one stamp
+	// interval.
+	WriteCutoff(ctx context.Context) (time.Time, error)
+
 	// Ping verifies the database connection is alive.
 	Ping(ctx context.Context) error
 
