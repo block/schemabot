@@ -194,6 +194,35 @@ func TestRenderPlanComment_RolloutReportsOnlyEntriesNoTargetMatched(t *testing.T
 	assert.Equal(t, 1, strings.Count(out, unmatchedDropRolloutLine+"\n"), "the production rollout section reports the entry no target matched:\n%s", out)
 }
 
+// When no environment has work, the comment reports an entry every
+// environment left unmatched once, under the no-changes line. Production is
+// a rollout, so the entry names no table on any target, whichever
+// environment is listed first.
+func TestRenderMultiEnvPlanComment_AllCleanRolloutSaysAnyTarget(t *testing.T) {
+	staging := unmatchedDropPlanData()
+	staging.Changes = nil
+	production := PlanCommentData{
+		Database: "testapp", Environment: "production", IsMySQL: true, DatabaseType: "mysql",
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true,
+			Deployments: []DeploymentDriftEntry{
+				{Deployment: "primary", Target: "app_1", Primary: true, Class: "match"},
+				{Deployment: "primary", Target: "app_2", Class: "match"},
+			},
+			UnmatchedDropTables: []string{"_jobs_olds"},
+		},
+	}
+	for _, order := range [][]string{{"staging", "production"}, {"production", "staging"}} {
+		out := RenderMultiEnvPlanComment(MultiEnvPlanCommentData{
+			Database: "testapp", Environments: order,
+			Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
+		})
+		assert.Contains(t, out, "No schema changes detected", out)
+		assert.Equal(t, 1, strings.Count(out, unmatchedDropRolloutLine+"\n"), "order %v:\n%s", order, out)
+		assert.NotContains(t, out, "names no table on the target", "order %v:\n%s", order, out)
+	}
+}
+
 // Staging still has _jobs_old, so its plan reports only the typo _jobs_olds,
 // while no target of the production rollout has either table. The production
 // section reports _jobs_olds and not _jobs_old: telling the reader to remove

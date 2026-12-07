@@ -81,6 +81,32 @@ func TestManyUnmatchedDropTablesSurfacesCountTheSameRest(t *testing.T) {
 	assert.NotContains(t, comment, entries[presentation.UnmatchedDropTablesListLimit])
 }
 
+// On a rollout plan the count of the rest also says no target has the
+// tables, in the same sentence on both surfaces.
+func TestManyUnmatchedDropTablesRolloutSurfacesCountTheSameRest(t *testing.T) {
+	var entries []string
+	for i := range presentation.UnmatchedDropTablesListLimit + 2 {
+		entries = append(entries, fmt.Sprintf("_events_old_%02d", i))
+	}
+
+	cli := captureStdout(t, func() { WriteUnmatchedDropTables(entries, true) })
+	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Database: "testapp", Environment: "production", IsMySQL: true, DatabaseType: "mysql",
+		DeploymentDrift: &webhooktemplates.DeploymentDriftData{
+			Computed: true, Clean: true,
+			Deployments: []webhooktemplates.DeploymentDriftEntry{
+				{Deployment: "primary", Target: "app_1", Primary: true, Class: "match"},
+				{Deployment: "primary", Target: "app_2", Class: "match"},
+			},
+			UnmatchedDropTables: entries,
+		},
+	})
+
+	more := "2 more drop_tables entries name no table on any target, so this plan drops nothing for them. Fix the names, or remove the entries whose tables are already gone."
+	assert.Contains(t, cli, "⚠️  "+more+"\n")
+	assert.Contains(t, strings.ReplaceAll(comment, "`", ""), "⚠️ "+more+"\n", comment)
+}
+
 // Nothing is written when every entry matched.
 func TestWriteUnmatchedDropTablesWritesNothingWhenEveryEntryMatched(t *testing.T) {
 	assert.Empty(t, captureStdout(t, func() { WriteUnmatchedDropTables(nil, false) }))
