@@ -2815,8 +2815,15 @@ type PlanResponse struct {
 	// order the config lists them. Such an entry plans no drop, so the plan
 	// names it rather than reading as if the table were seen and kept.
 	UnmatchedDropTables []string `protobuf:"bytes,9,rep,name=unmatched_drop_tables,json=unmatchedDropTables,proto3" json:"unmatched_drop_tables,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The namespaces SchemaBot managed on the target, still holding a table the
+	// unmanaged namespace disclosure would name, that the request's
+	// ignore_namespaces kept out of the plan, in name order. Each would
+	// otherwise be disclosed as no longer managed, so the entry that names it
+	// excludes something even when no schema directory matches it. A data
+	// plane that predates the field leaves it empty.
+	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *PlanResponse) Reset() {
@@ -2912,6 +2919,13 @@ func (x *PlanResponse) GetUnmatchedDropTables() []string {
 	return nil
 }
 
+func (x *PlanResponse) GetIgnoredManagedNamespaces() []string {
+	if x != nil {
+		return x.IgnoredManagedNamespaces
+	}
+	return nil
+}
+
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
 // PlanResponse but omits plan_id: PlanDiff never persists a plan, so its result
 // is not applyable. Used by the control plane to compare deployments at review
@@ -2939,9 +2953,15 @@ type PlanDiffResponse struct {
 	// The tables the diff withheld, grouped by why, the same disclosure
 	// PlanResponse carries, so a caller that stores the diff as its plan shows
 	// them as Plan would. A data plane that predates the field leaves it empty.
-	ExemptTables  []*ExemptTables `protobuf:"bytes,9,rep,name=exempt_tables,json=exemptTables,proto3" json:"exempt_tables,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ExemptTables []*ExemptTables `protobuf:"bytes,9,rep,name=exempt_tables,json=exemptTables,proto3" json:"exempt_tables,omitempty"`
+	// The namespaces ignore_namespaces kept out of this target's diff that
+	// SchemaBot managed on it and that still hold a table, the same list
+	// PlanResponse carries, so an entry for a namespace retired on a member
+	// other than the primary is not reported as excluding nothing. A data
+	// plane that predates the field leaves it empty.
+	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *PlanDiffResponse) Reset() {
@@ -3033,6 +3053,13 @@ func (x *PlanDiffResponse) GetUnmatchedDropTables() []string {
 func (x *PlanDiffResponse) GetExemptTables() []*ExemptTables {
 	if x != nil {
 		return x.ExemptTables
+	}
+	return nil
+}
+
+func (x *PlanDiffResponse) GetIgnoredManagedNamespaces() []string {
+	if x != nil {
+		return x.IgnoredManagedNamespaces
 	}
 	return nil
 }
@@ -6522,7 +6549,7 @@ const file_tern_proto_rawDesc = "" +
 	"\tShardPlan\x12\x14\n" +
 	"\x05shard\x18\x01 \x01(\tR\x05shard\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12.\n" +
-	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xb6\x03\n" +
+	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xf4\x03\n" +
 	"\fPlanResponse\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12'\n" +
 	"\x06engine\x18\x02 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
@@ -6532,7 +6559,9 @@ const file_tern_proto_rawDesc = "" +
 	"\x06shards\x18\x06 \x03(\v2\x12.tern.v1.ShardPlanR\x06shards\x12>\n" +
 	"\x0fexisting_copies\x18\a \x03(\v2\x15.tern.v1.ExistingCopyR\x0eexistingCopies\x12:\n" +
 	"\rexempt_tables\x18\b \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x122\n" +
-	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\"\xdb\x03\n" +
+	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\x12<\n" +
+	"\x1aignored_managed_namespaces\x18\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\"\x99\x04\n" +
 	"\x10PlanDiffResponse\x12'\n" +
 	"\x06engine\x18\x01 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
 	"\achanges\x18\x02 \x03(\v2\x15.tern.v1.SchemaChangeR\achanges\x12?\n" +
@@ -6542,7 +6571,9 @@ const file_tern_proto_rawDesc = "" +
 	"\x0fexisting_copies\x18\x06 \x03(\v2\x15.tern.v1.ExistingCopyR\x0eexistingCopies\x128\n" +
 	"\x18existing_copies_reported\x18\a \x01(\bR\x16existingCopiesReported\x122\n" +
 	"\x15unmatched_drop_tables\x18\b \x03(\tR\x13unmatchedDropTables\x12:\n" +
-	"\rexempt_tables\x18\t \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\"\xd6\x06\n" +
+	"\rexempt_tables\x18\t \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x12<\n" +
+	"\x1aignored_managed_namespaces\x18\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\"\xd6\x06\n" +
 	"\fApplyRequest\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12<\n" +
 	"\aoptions\x18\x02 \x03(\v2\".tern.v1.ApplyRequest.OptionsEntryR\aoptions\x12I\n" +

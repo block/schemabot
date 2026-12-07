@@ -3563,12 +3563,12 @@ func TestPullSchemaHandlerRejectsUnknownRouteAsBadRequest(t *testing.T) {
 		{
 			name:     "unknown database",
 			body:     `{"database":"nonexistent","environment":"production","type":"cockroach"}`,
-			wantBody: `database "nonexistent" is not configured on this server`,
+			wantBody: `database "nonexistent" is not configured on this server. Run ` + "`schemabot databases`" + ` to list the configured ones.`,
 		},
 		{
 			name:     "unknown environment",
 			body:     `{"database":"orders","environment":"sandbox","type":"cockroach"}`,
-			wantBody: `database "orders" environment "sandbox" is not configured on this server`,
+			wantBody: `database "orders" has no environment "sandbox" on this server. Use one of its environments: production.`,
 		},
 	}
 	for _, tt := range tests {
@@ -3587,7 +3587,8 @@ func TestPullSchemaHandlerRejectsUnknownRouteAsBadRequest(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 			var resp apitypes.ErrorResponse
 			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-			assert.Contains(t, resp.Error, tt.wantBody)
+			assert.Equal(t, tt.wantBody, resp.Error)
+			assert.Equal(t, apitypes.ErrCodeRouteNotConfigured, resp.ErrorCode, "the CLI prints the answer as its own sentence only under this code")
 			assert.Nil(t, client.pullSchemaReq, "an unroutable request must not reach the data plane")
 		})
 	}
@@ -3632,10 +3633,11 @@ func TestPlanHandlerValidatesTypeAgainstServerConfig(t *testing.T) {
 	svc.ConfigureRoutes(mux)
 
 	tests := []struct {
-		name     string
-		body     string
-		wantCode int
-		wantBody string
+		name          string
+		body          string
+		wantCode      int
+		wantBody      string
+		wantErrorCode string
 	}{
 		{
 			name:     "missing type",
@@ -3650,16 +3652,18 @@ func TestPlanHandlerValidatesTypeAgainstServerConfig(t *testing.T) {
 			wantBody: `type "vitess" does not match server config type "mysql"`,
 		},
 		{
-			name:     "unknown database",
-			body:     `{"database":"nonexistent","environment":"production","type":"garbage","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
-			wantCode: http.StatusBadRequest,
-			wantBody: `database "nonexistent" is not configured on this server`,
+			name:          "unknown database",
+			body:          `{"database":"nonexistent","environment":"production","type":"garbage","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
+			wantCode:      http.StatusBadRequest,
+			wantErrorCode: apitypes.ErrCodeRouteNotConfigured,
+			wantBody:      `database "nonexistent" is not configured on this server`,
 		},
 		{
-			name:     "unknown environment",
-			body:     `{"database":"payments","environment":"sandbox","type":"mysql","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
-			wantCode: http.StatusBadRequest,
-			wantBody: `database "payments" environment "sandbox" is not configured on this server`,
+			name:          "unknown environment",
+			body:          `{"database":"payments","environment":"sandbox","type":"mysql","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
+			wantCode:      http.StatusBadRequest,
+			wantErrorCode: apitypes.ErrCodeRouteNotConfigured,
+			wantBody:      `database "payments" has no environment "sandbox" on this server. Use one of its environments: production.`,
 		},
 	}
 	for _, tt := range tests {
@@ -3674,6 +3678,9 @@ func TestPlanHandlerValidatesTypeAgainstServerConfig(t *testing.T) {
 			var resp apitypes.ErrorResponse
 			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 			assert.Contains(t, resp.Error, tt.wantBody)
+			if tt.wantErrorCode != "" {
+				assert.Equal(t, tt.wantErrorCode, resp.ErrorCode)
+			}
 		})
 	}
 }

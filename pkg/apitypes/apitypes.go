@@ -128,6 +128,7 @@ const (
 	ErrCodeDeferredCutoverCapacity = "deferred_cutover_capacity" // --defer-cutover refused: the apply would hold more drivers at its cutover than are left for deferred work; apply without the flag
 	ErrCodeChangeGateRefused       = "change_gate_refused"       // Apply, start or cutover refused by a change gate, such as a freeze; the blockers say why
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
+	ErrCodeRouteNotConfigured      = "route_not_configured"      // Plan or pull names a database or environment this server does not configure; the message says where the configured ones are
 	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
 )
 
@@ -179,6 +180,7 @@ var authoredErrorCodes = map[string]bool{
 	ErrCodeDeferredCutoverCapacity: true,
 	ErrCodeChangeGateRefused:       true,
 	ErrCodeChangeGateUnavailable:   true,
+	ErrCodeRouteNotConfigured:      true,
 }
 
 // IsAuthoredErrorCode reports whether the server writes the message sent under
@@ -1195,6 +1197,15 @@ type PlanResponse struct {
 	// time and a stored plan does not retain it. Empty when every entry
 	// matched or the config lists none.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
+	// IgnoredManagedNamespaces lists the namespaces SchemaBot managed on the
+	// target, still holding a table the unmanaged namespace disclosure would
+	// name, that the request's ignore_namespaces kept out of the plan, in
+	// name order. Each would otherwise be disclosed as no longer managed, so
+	// the entry naming it excludes something even when no schema directory
+	// matches it. Like UnmatchedDropTables it describes the target at
+	// planning time and a stored plan does not retain it. A data plane that
+	// predates the field leaves it empty.
+	IgnoredManagedNamespaces []string `json:"ignored_managed_namespaces,omitempty"`
 	// Rollout describes the plan of every member of the rollout when the
 	// environment fans out to more than one: the members grouped by the plan
 	// each runs, and the members that need attention before an apply can run
@@ -1279,6 +1290,11 @@ type PlanRolloutResponse struct {
 	// lists can still drop a table on another member. Empty when a member
 	// could not be planned, since what its target holds is unknown.
 	UnmatchedDropTables []string `json:"unmatched_drop_tables,omitempty"`
+	// IgnoredManagedNamespaces lists, in name order, the namespaces
+	// ignore_namespaces kept out of the plan that SchemaBot managed on any
+	// member, primary included, and that still hold a table there. The
+	// top-level IgnoredManagedNamespaces describes the primary member alone.
+	IgnoredManagedNamespaces []string `json:"ignored_managed_namespaces,omitempty"`
 	// LintResults are the advisory lint findings of every planned member, each
 	// once, sorted by table, when each member was planned against its own live
 	// schema. A finding names the members that raised it in Targets when only
@@ -1427,6 +1443,22 @@ func (r *PlanResponse) MemberPlans() []*PlanResponse {
 		})
 	}
 	return plans
+}
+
+// ExcludedManagedNamespaces returns, in name order, the namespaces
+// ignore_namespaces kept out of the plan that SchemaBot managed on the primary
+// target or on any other rollout member and that still hold a table. An entry
+// naming one excludes something even when no schema directory matches it.
+func (r *PlanResponse) ExcludedManagedNamespaces() []string {
+	if r == nil {
+		return nil
+	}
+	namespaces := slices.Clone(r.IgnoredManagedNamespaces)
+	if rollout := r.WholeRollout(); rollout != nil {
+		namespaces = append(namespaces, rollout.IgnoredManagedNamespaces...)
+	}
+	slices.Sort(namespaces)
+	return slices.Compact(namespaces)
 }
 
 // RolloutHasChanges reports whether an apply of the rollout would run work on

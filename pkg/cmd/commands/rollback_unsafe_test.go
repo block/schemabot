@@ -227,7 +227,7 @@ func TestRollbackCmd_BlockedPlanRefusesBeforeLock(t *testing.T) {
 		cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, AllowUnsafe: true}
 		runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
 	}))
-	assert.EqualError(t, runErr, "rollback refused: 1 change the engine refuses to execute (listed above)")
+	assert.EqualError(t, runErr, "nothing was rolled back, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then run the rollback again.")
 	assert.Contains(t, output, "- orders: direct execution is enabled but the table's size is unavailable")
 	assert.Contains(t, output, "DROP INDEX `idx_status`")
 	assert.Contains(t, output, presentation.RollbackBlockedChangesRemedy, "the list ends on running the rollback again")
@@ -317,7 +317,7 @@ func TestRollbackJSONOutput(t *testing.T) {
 		}))
 		require.Error(t, runErr)
 		assert.NotErrorIs(t, runErr, ErrSilent)
-		assert.Equal(t, "rollback refused: 1 change the engine refuses to execute:\n- orders: direct execution is enabled but the table's size is unavailable", runErr.Error(),
+		assert.Equal(t, "nothing was rolled back, because the engine refuses to execute 1 change. The refused change and its reason:\n- orders: direct execution is enabled but the table's size is unavailable\nMake the fix its reason names, then run the rollback again.", runErr.Error(),
 			"the error lists each refused table itself, since no plan is printed above it")
 		assert.Empty(t, strings.TrimSpace(output), "a refused rollback prints no plan before its JSON error")
 		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
