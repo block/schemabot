@@ -377,42 +377,17 @@ func rejectedStatementProblem(file string, rejected *schemadiff.DesiredStatement
 // to the next plan, which would then refuse it. Any other sequence type
 // difference keeps pg-sprite's wording.
 func serialWideningMessage(serial *schemadiff.SerialSequenceType) (string, bool) {
-	if serial == nil || !serial.ColumnRetyped {
+	if serial == nil || !serial.ColumnRetyped || !serial.Widens {
 		return "", false
 	}
-	desired := serialPseudoType(serial.Desired)
-	if desired == "" || sequenceTypeWidth(serial.Live) == 0 || sequenceTypeWidth(serial.Desired) <= sequenceTypeWidth(serial.Live) {
-		return "", false
+	// A file can declare the sequence with a type of its own, which no
+	// serial shorthand names, so the wording then states both types.
+	declared := serial.DesiredSerial
+	if declared == "" {
+		declared = fmt.Sprintf("%s with a sequence of type %s", serial.DesiredColumn, serial.Desired)
 	}
 	// The detail names the live sequence's type, not the live column's, which
 	// can differ from it, so the wording states only the sequence's type.
 	return fmt.Sprintf("%s: column %s owns a sequence of type %s, and the file declares it %s. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to %s, and run ALTER SEQUENCE %s AS %s. Then plan again",
-		schemadiff.ErrUnsupportedChange, quoteName(serial.Column), serial.Live, desired, serial.Desired, serial.Sequence, serial.Desired), true
-}
-
-// serialPseudoType is the serial shorthand for a sequence of typ, or "" for a
-// type no serial shorthand names.
-func serialPseudoType(typ string) string {
-	switch typ {
-	case "smallint":
-		return "smallserial"
-	case "integer":
-		return "serial"
-	case "bigint":
-		return "bigserial"
-	}
-	return ""
-}
-
-// sequenceTypeWidth ranks the types a sequence can have by their range.
-func sequenceTypeWidth(typ string) int {
-	switch typ {
-	case "smallint":
-		return 2
-	case "integer":
-		return 4
-	case "bigint":
-		return 8
-	}
-	return 0
+		schemadiff.ErrUnsupportedChange, quoteName(serial.Column), serial.Live, declared, serial.DesiredColumn, serial.Sequence, serial.Desired), true
 }

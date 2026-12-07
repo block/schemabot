@@ -188,24 +188,32 @@ func TestRefusedFileMessageForACommentOnlyFileNamesTheEmptyNamespaceMarker(t *te
 // wording, which already names the one change that converges it. The live
 // column's type can differ from its sequence's, so the wording names only the
 // sequence's: a bigint column holding a smallint sequence, declared serial,
-// reads as a smallint sequence, never as a smallserial column.
+// reads as a smallint sequence, never as a smallserial column. A file that
+// declares the sequence with a type of its own names both types, since no
+// serial shorthand does.
 func TestSerialWideningMessage(t *testing.T) {
-	widened := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "integer", Desired: "bigint", ColumnRetyped: true}
+	widened := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "integer", Desired: "bigint", DesiredColumn: "bigint", DesiredSerial: "bigserial", Widens: true, ColumnRetyped: true}
 	message, ok := serialWideningMessage(widened)
 	require.True(t, ok)
 	assert.Equal(t, `unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again`, message)
 
-	mismatched := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "smallint", Desired: "integer", ColumnRetyped: true}
+	mismatched := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "smallint", Desired: "integer", DesiredColumn: "integer", DesiredSerial: "serial", Widens: true, ColumnRetyped: true}
 	message, ok = serialWideningMessage(mismatched)
 	require.True(t, ok)
 	assert.Contains(t, message, `column "id" owns a sequence of type smallint, and the file declares it serial.`)
 	assert.Contains(t, message, "change the column to integer, and run ALTER SEQUENCE public.accounts_id_seq AS integer")
 	assert.NotContains(t, message, "smallserial")
 
+	ownSequenceType := &schemadiff.SerialSequenceType{Column: "id", Sequence: "public.accounts_id_seq", Live: "smallint", Desired: "bigint", DesiredColumn: "integer", Widens: true, ColumnRetyped: true}
+	message, ok = serialWideningMessage(ownSequenceType)
+	require.True(t, ok)
+	assert.Contains(t, message, `column "id" owns a sequence of type smallint, and the file declares it integer with a sequence of type bigint.`)
+	assert.Contains(t, message, "change the column to integer, and run ALTER SEQUENCE public.accounts_id_seq AS bigint")
+
 	for name, serial := range map[string]*schemadiff.SerialSequenceType{
 		"no serial detail":               nil,
-		"a column widened outside first": {Column: "id", Sequence: "public.accounts_id_seq", Live: "integer", Desired: "bigint"},
-		"a narrowed serial":              {Column: "id", Sequence: "public.accounts_id_seq", Live: "bigint", Desired: "integer", ColumnRetyped: true},
+		"a column widened outside first": {Column: "id", Sequence: "public.accounts_id_seq", Live: "integer", Desired: "bigint", DesiredColumn: "bigint", DesiredSerial: "bigserial", Widens: true},
+		"a narrowed serial":              {Column: "id", Sequence: "public.accounts_id_seq", Live: "bigint", Desired: "integer", DesiredColumn: "integer", DesiredSerial: "serial", ColumnRetyped: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, ok := serialWideningMessage(serial)
