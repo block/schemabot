@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -54,7 +55,7 @@ func planReconciliationFailureMessage(err error, database string) string {
 	if database == "" {
 		return planNotStartedMessage("check the schema files in this pull request")
 	}
-	return planNotStartedMessage(fmt.Sprintf("check the schema files in this pull request for `%s`", database))
+	return planNotStartedMessage("check the schema files in this pull request for " + ui.CodeSpan(database))
 }
 
 // prFilesRetryCannotClearMessage is the PR comment line for a plan or apply
@@ -83,7 +84,7 @@ func planHeadVerificationFailedMessage(database string) string {
 	if database == "" {
 		return planNotStartedMessage("read the latest commit of this pull request")
 	}
-	return planNotStartedMessage(fmt.Sprintf("read the latest commit of this pull request for `%s`", database))
+	return planNotStartedMessage("read the latest commit of this pull request for " + ui.CodeSpan(database))
 }
 
 // controlOperationFailureMessage is the PR comment detail for a control command
@@ -107,9 +108,9 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 	if status.Code(err) == codes.Unavailable {
 		return userFacingRemoteUnavailableError("", "")
 	}
-	return fmt.Sprintf("SchemaBot could not complete the %s command for apply `%s`. "+
+	return fmt.Sprintf("SchemaBot could not complete the %s command for apply %s. "+
 		"It may already be recorded, so check the progress comment for this apply before running the command again; "+
-		"the SchemaBot server logs have the cause.", command, applyID)
+		"the SchemaBot server logs have the cause.", command, ui.CodeSpan(applyID))
 }
 
 // nothingToControlMessage is the PR comment line for a control command refused
@@ -120,7 +121,7 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 // the new start that resumes it. The start carries the deployment's tenant, as
 // a command on a tenanted deployment must.
 func nothingToControlMessage(code, refusal, applyID, environment, tenant string) (string, bool) {
-	start := "`" + templates.TenantCommand("schemabot start "+applyID, environment, tenant) + "`"
+	start := ui.CodeSpan(templates.TenantCommand("schemabot start "+applyID, environment, tenant))
 	switch code {
 	case apitypes.ErrCodeAlreadyFinished:
 		if refusal == "" {
@@ -128,9 +129,9 @@ func nothingToControlMessage(code, refusal, applyID, environment, tenant string)
 		}
 		return capitalizeSentence(refusal), true
 	case apitypes.ErrCodeAlreadyStopped:
-		return fmt.Sprintf("Apply `%s` is already stopped. To resume it, comment %s.", applyID, start), true
+		return fmt.Sprintf("Apply %s is already stopped. To resume it, comment %s.", ui.CodeSpan(applyID), start), true
 	case apitypes.ErrCodeStoppedAfterStart:
-		return fmt.Sprintf("A stop sent after this start keeps apply `%s` stopped. To resume it, comment %s again.", applyID, start), true
+		return fmt.Sprintf("A stop sent after this start keeps apply %s stopped. To resume it, comment %s again.", ui.CodeSpan(applyID), start), true
 	default:
 		return "", false
 	}
@@ -155,8 +156,8 @@ func capitalizeSentence(clause string) string {
 // command, so the line names cancel as the comment to post and otherwise
 // points at the progress comment, which follows the apply to its end.
 func stopUnsupportedMessage(code, applyID, environment string) (string, bool) {
-	cancel := fmt.Sprintf("`schemabot cancel %s -e %s`", applyID, environment)
-	follow := fmt.Sprintf("the progress comment for apply `%s` follows it to the end", applyID)
+	cancel := ui.CodeSpan(fmt.Sprintf("schemabot cancel %s -e %s", applyID, environment))
+	follow := fmt.Sprintf("the progress comment for apply %s follows it to the end", ui.CodeSpan(applyID))
 	switch code {
 	case apitypes.ErrCodeStopUnsupportedCancel:
 		return "This schema change can't be paused. To end it, comment " + cancel + ".", true
@@ -173,6 +174,6 @@ func stopUnsupportedMessage(code, applyID, environment string) (string, bool) {
 // controlApplyLookupFailedMessage is the PR comment line for a control command
 // whose apply could not be read from storage.
 func controlApplyLookupFailedMessage(command, applyID string) string {
-	return fmt.Sprintf("SchemaBot could not look up apply `%s`, so the %s command did not run. %s",
-		applyID, command, planControlRetryAdvice)
+	return fmt.Sprintf("SchemaBot could not look up apply %s, so the %s command did not run. %s",
+		ui.CodeSpan(applyID), command, planControlRetryAdvice)
 }

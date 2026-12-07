@@ -117,7 +117,7 @@ func TestWatchModel_GivesUpAfterConsecutiveRetryableFailures(t *testing.T) {
 	assert.IsType(t, tea.QuitMsg{}, cmd())
 	assert.Equal(t, maxConsecutiveProgressFailures, model.consecutiveErrors)
 	assert.Equal(t, progressGiveUpMessage(scriptedApplyID, "staging", maxConsecutiveProgressFailures)+": "+failure.errorMsg, model.errorMsg)
-	assert.Contains(t, model.errorMsg, "fetch progress for apply "+scriptedApplyID+": 10 consecutive attempts failed; this watch does not affect the apply")
+	assert.Contains(t, model.errorMsg, "could not fetch progress for apply "+scriptedApplyID+" after 10 consecutive attempts; this watch does not affect the apply")
 	assert.Equal(t, state.Apply.Running, model.state, "the last known state is kept on screen")
 }
 
@@ -193,7 +193,7 @@ func TestWatchModel_FirstPollPermanentError_QuitsWithError(t *testing.T) {
 	model := updated.(WatchModel)
 
 	assert.True(t, model.initialized, "permanent error should mark initialized for view rendering")
-	assert.Contains(t, model.errorMsg, "apply not found")
+	assert.Contains(t, model.errorMsg, "no schema change found for apply")
 	assert.NotNil(t, retCmd, "permanent error should return tea.Quit")
 }
 
@@ -369,6 +369,7 @@ func TestWatchModel_EstimateExceededUsesActivityLabel(t *testing.T) {
 }
 
 func TestWatchModel_MultiDeploymentView(t *testing.T) {
+	setColors(t, true)
 	progress := multiDeploymentTUITestProgress()
 	msg := parseProgressResult(&progress)
 
@@ -386,7 +387,7 @@ func TestWatchModel_MultiDeploymentView(t *testing.T) {
 	assert.Contains(t, view, "1 completed · 1 halted · 1 failed")
 	assert.Contains(t, view, "❌ First failure: eu-west — duplicate key name 'idx_orders_source'")
 	assert.NotContains(t, view, "Apply ID:", "the rollout names its apply where the command that needs it does")
-	assert.Contains(t, view, "✗ Apply failed"+templates.ANSIReset+": 1 completed · 1 halted · 1 failed (3 deployments)")
+	assert.Contains(t, view, "✗ Apply failed"+templates.ANSIReset()+": 1 completed · 1 halted · 1 failed (3 deployments)")
 	assertContainsInOrder(t, view,
 		"✅ us-east — completed (orders-us-east)",
 		"External operation ID: remote-op-us-east-test",
@@ -457,6 +458,7 @@ func TestWatchModel_MultiDeploymentCutoverFollowsDeferCutover(t *testing.T) {
 // The retry's label carries the fact that decides whether to retry: a new
 // apply plans again from the live schema and runs only what is not applied yet.
 func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
+	setColors(t, true)
 	render := func(applyState, failedOpState string) string {
 		m := NewWatchModel("http://localhost:8080", "orders", "production", false)
 		m.applyID = "apply-rollout-end"
@@ -474,15 +476,15 @@ func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 	}
 
 	failed := render(state.Apply.Failed, state.ApplyOperation.Failed)
-	assert.True(t, strings.HasSuffix(failed, "schemabot apply -s <schema_dir> -e production"+templates.ANSIReset+"\n\n"),
+	assert.True(t, strings.HasSuffix(failed, "schemabot apply -s <schema_dir> -e production"+templates.ANSIReset()+"\n\n"),
 		"the retry command closes the view:\n%s", failed)
 	assert.Contains(t, failed, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n")
 	assert.Equal(t, 1, strings.Count(failed, "plans again from the live schema and runs only what is not applied yet"), "the retry guidance is said once:\n%s", failed)
 
 	stopped := render(state.Apply.Stopped, state.ApplyOperation.Stopped)
-	assert.True(t, strings.HasSuffix(stopped, "schemabot start apply-rollout-end -e production"+templates.ANSIReset+"\n\n"),
+	assert.True(t, strings.HasSuffix(stopped, "schemabot start apply-rollout-end -e production"+templates.ANSIReset()+"\n\n"),
 		"the resume command closes the view:\n%s", stopped)
-	assert.Contains(t, stopped, "⏹️ Apply stopped"+templates.ANSIReset+": 1 completed · 1 stopped (2 targets)\nTo resume from where it stopped:\n",
+	assert.Contains(t, stopped, "⏹️ Apply stopped"+templates.ANSIReset()+": 1 completed · 1 stopped (2 targets)\nTo resume from where it stopped:\n",
 		"the outcome states how the targets ended above the command:\n%s", stopped)
 	assert.Equal(t, 1, strings.Count(stopped, "Apply stopped"), "the outcome is said once:\n%s", stopped)
 }
@@ -493,6 +495,7 @@ func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 // without its pre-stop percent, and the detach key, never the stopped outcome
 // and the start command that would ask for the start again.
 func TestWatchModel_MultiTargetRolloutResumingAwaitsItsTargets(t *testing.T) {
+	setColors(t, true)
 	m := NewWatchModel("http://localhost:8080", "orders", "staging", true)
 	m.applyID = "apply-rollout-resuming"
 	m.state = state.Apply.Resuming
@@ -508,7 +511,7 @@ func TestWatchModel_MultiTargetRolloutResumingAwaitsItsTargets(t *testing.T) {
 
 	view := m.View().Content
 	assert.True(t, strings.HasPrefix(view, m.spinner.View()+"Resuming on all 2 targets...\n"), "the state line spins while the start lands:\n%s", view)
-	assert.Contains(t, view, "~ orders: "+templates.ANSICyan+"🔄 Resuming..."+templates.ANSIReset+"\n")
+	assert.Contains(t, view, "~ orders: "+templates.ANSICyan()+"🔄 Resuming..."+templates.ANSIReset()+"\n")
 	assert.Contains(t, view, "ESC to detach")
 	assert.NotContains(t, view, "Apply stopped")
 	assert.NotContains(t, view, "schemabot start")

@@ -51,7 +51,7 @@ func FormatRolloutTableSizes(noun presentation.Noun, sizes []*apitypes.PlanMembe
 		fmt.Fprintf(&b, "  • %s: %s\n", t.name, presentation.FormatMemberTableSize(noun, t.perMember, plainName))
 	}
 	if unlisted > 0 {
-		fmt.Fprintf(&b, "  %s%s%s\n", ANSIDim, presentation.UnlistedTables(unlisted, unlistedUnsized), ANSIReset)
+		fmt.Fprintf(&b, "  %s%s%s\n", ANSIDim(), presentation.UnlistedTables(unlisted, unlistedUnsized), ANSIReset())
 	}
 	b.WriteString("\n")
 	return b.String()

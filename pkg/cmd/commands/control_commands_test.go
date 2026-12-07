@@ -52,6 +52,9 @@ type controlTestStub struct {
 	// database is the database name the progress lookup reports; empty
 	// reports "orders".
 	database string
+	// environment is the environment the progress lookup reports; empty
+	// reports none.
+	environment string
 	// databaseType is the database type the progress lookup reports.
 	databaseType string
 	// tables are the tables the progress lookup reports.
@@ -113,6 +116,7 @@ func serveControlTestStub(t *testing.T, stub controlTestStub) (*httptest.Server,
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ProgressResponse{
 				State:           currentState,
 				Database:        database,
+				Environment:     stub.environment,
 				DatabaseType:    stub.databaseType,
 				ApplyID:         controlTestApplyID,
 				ControlRequests: controlRequests,
@@ -448,7 +452,7 @@ func TestCancelCmdReportsACancelWhoseStateCannotBeRead(t *testing.T) {
 	require.NoError(t, err)
 	assertSentOnce(t, *requests)
 	assert.Contains(t, out, "⏳ Cancel requested\n")
-	assert.Contains(t, out, "The cancel is recorded, but its state could not be read: get progress for apply "+controlTestApplyID)
+	assert.Contains(t, out, "The cancel is recorded, but its state could not be read: apply not found: "+controlTestApplyID)
 	assert.Contains(t, out, "schemabot progress "+controlTestApplyID+" -e staging")
 	assert.NotContains(t, out, "Schema change cancelled")
 }
@@ -813,7 +817,6 @@ func TestControlCmdsStopWhenProgressCannotBeRead(t *testing.T) {
 
 			out, err := runControlCmd(server.URL, tc.run)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "get progress")
 			assert.Contains(t, err.Error(), "apply not found: "+controlTestApplyID)
 			assert.Equal(t, 1, ExitCodeFor(err))
 			assert.Empty(t, *requests, "a schema change the CLI cannot read must not be sent a control request")

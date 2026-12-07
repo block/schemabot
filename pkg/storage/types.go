@@ -499,6 +499,13 @@ type Check struct {
 	// reconciliation publishes it again. Empty when nothing is owed.
 	OutcomePublishToken string `json:"-"`
 
+	// WriteRevision counts the writes to the row since it was inserted. Every
+	// write that updates the row raises it, including one that stores the
+	// values the row already holds, so close cleanup can tell a rewrite from
+	// an untouched row when both carry the same whole-second timestamp.
+	// ListRemovableOnPRClose loads it; other reads do not.
+	WriteRevision int64 `json:"-"`
+
 	// CreatedAt is when the check was created.
 	CreatedAt time.Time
 

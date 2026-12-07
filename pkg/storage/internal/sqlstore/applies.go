@@ -4086,31 +4086,36 @@ func (s *applyStore) GetByDatabase(ctx context.Context, database, dbType, enviro
 // filter. Applies created in the same instant are ordered by id, so the answer
 // does not depend on how the database breaks the tie.
 func (s *applyStore) GetLatestByDatabase(ctx context.Context, database, dbType, environment string) (*storage.Apply, error) {
-	database = storage.CanonicalKey(database)
-	dbType = storage.CanonicalKey(dbType)
-	environment = storage.CanonicalKey(environment)
+	query, args := latestByDatabaseQuery(database, dbType, environment)
+	apply, err := scanApply(s.db.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		return nil, fmt.Errorf("query latest apply for database %s: %w", storage.CanonicalKey(database), err)
+	}
+	return apply, nil
+}
 
+// latestByDatabaseQuery builds the GetLatestByDatabase query. When it names an
+// environment, idx_database_environment_created_id lets the engine read the
+// database's applies in that environment newest first and stop at the first
+// that matches, so the cost does not grow with the database's history. Without
+// an environment no index serves the order; the logs lookup always names one.
+func latestByDatabaseQuery(database, dbType, environment string) (string, []any) {
 	query := `
 		SELECT ` + applyColumns + `
 		FROM applies
 		WHERE database_name = ?`
-	args := []any{database}
+	args := []any{storage.CanonicalKey(database)}
 
-	if dbType != "" {
+	if dbType = storage.CanonicalKey(dbType); dbType != "" {
 		query += " AND database_type = ?"
 		args = append(args, dbType)
 	}
-	if environment != "" {
+	if environment = storage.CanonicalKey(environment); environment != "" {
 		query += " AND environment = ?"
 		args = append(args, environment)
 	}
 	query += " ORDER BY created_at DESC, id DESC LIMIT 1"
-
-	apply, err := scanApply(s.db.QueryRowContext(ctx, query, args...))
-	if err != nil {
-		return nil, fmt.Errorf("query latest apply for database %s: %w", database, err)
-	}
-	return apply, nil
+	return query, args
 }
 
 // GetNextOnDeployment returns the first apply after apply on its target that

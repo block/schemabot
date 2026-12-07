@@ -171,6 +171,18 @@ func (s *Service) handleFreezeList(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, response)
 }
 
+// freezeNotFoundMessage is the answer for a freeze ID this server has no
+// record of.
+func freezeNotFoundMessage(id string) string {
+	return fmt.Sprintf("no freeze found with ID %q on this server. Check the freeze ID.", id)
+}
+
+// overrideRequestNotFoundMessage is the answer for an override request ID this
+// server has no record of.
+func overrideRequestNotFoundMessage(id string) string {
+	return fmt.Sprintf("no override request found with ID %q on this server. Check the override request ID.", id)
+}
+
 // handleFreezeGet returns one freeze.
 func (s *Service) handleFreezeGet(w http.ResponseWriter, r *http.Request) {
 	if !s.freezeStorageReady(w) {
@@ -180,7 +192,7 @@ func (s *Service) handleFreezeGet(w http.ResponseWriter, r *http.Request) {
 	freeze, err := s.storage.Freezes().Get(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, storage.ErrFreezeNotFound) {
-			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, fmt.Sprintf("freeze %q not found", id))
+			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, freezeNotFoundMessage(id))
 			return
 		}
 		s.logger.Error("get freeze failed", "freeze_id", id, "error", err)
@@ -211,7 +223,7 @@ func (s *Service) handleFreezeLift(w http.ResponseWriter, r *http.Request) {
 	lifted, err := s.storage.Freezes().Lift(r.Context(), id, freezeCaller(r.Context()), strings.TrimSpace(req.Reason))
 	switch {
 	case errors.Is(err, storage.ErrFreezeNotFound):
-		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, fmt.Sprintf("freeze %q not found", id))
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, freezeNotFoundMessage(id))
 		return
 	case errors.Is(err, storage.ErrFreezeAlreadyLifted):
 		s.writeError(w, http.StatusConflict, fmt.Sprintf("freeze %q is already lifted", id))
@@ -377,7 +389,7 @@ func (s *Service) handleFreezeOverrideGet(w http.ResponseWriter, r *http.Request
 	request, err := s.storage.FreezeOverrides().Get(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, storage.ErrFreezeOverrideNotFound) {
-			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, fmt.Sprintf("override request %q not found", id))
+			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, overrideRequestNotFoundMessage(id))
 			return
 		}
 		s.logger.Error("get freeze override request failed", "override_request", id, "error", err)
@@ -410,7 +422,7 @@ func (s *Service) handleFreezeOverrideApprove(w http.ResponseWriter, r *http.Req
 	request, err := s.storage.FreezeOverrides().Get(r.Context(), id)
 	switch {
 	case errors.Is(err, storage.ErrFreezeOverrideNotFound):
-		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, fmt.Sprintf("override request %q not found", id))
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, overrideRequestNotFoundMessage(id))
 		return
 	case err != nil:
 		s.logger.Error("get freeze override request failed", "override_request", id, "error", err)
@@ -428,7 +440,7 @@ func (s *Service) handleFreezeOverrideApprove(w http.ResponseWriter, r *http.Req
 	approved, err := s.storage.FreezeOverrides().Approve(r.Context(), id, approver)
 	switch {
 	case errors.Is(err, storage.ErrFreezeOverrideNotFound):
-		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, fmt.Sprintf("override request %q not found", id))
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, overrideRequestNotFoundMessage(id))
 		return
 	case errors.Is(err, storage.ErrFreezeOverrideSelfApproval):
 		s.writeError(w, http.StatusForbidden, "an override needs an approver other than the person who asked for it")

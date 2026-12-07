@@ -20,6 +20,7 @@ CREATE TABLE `checks` (
   `planned_through_request_id` bigint NOT NULL DEFAULT '0',
   `aggregate_render` json DEFAULT NULL,
   `outcome_publish_token` varchar(64) DEFAULT NULL,
+  `write_revision` bigint NOT NULL DEFAULT '0',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
