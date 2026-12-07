@@ -113,17 +113,28 @@ concrete, unreserved name, or that repeats, answers `400` and says what to
 change. When the deployment that serves the database cannot be reached, pull
 answers `503` with `error_code` `engine_unavailable`; retry after a short wait.
 
-Every `400` from `POST /api/pull` carries `error_code` `invalid_request`,
-whatever the request got wrong: a missing or conflicting `database`, `app`, or
-`environment`, a route the server does not configure, a namespace no target
-selects, or a lint request the server cannot audit. Match the code rather than
-the message, and correct the request before sending it again. A request with no
-`environment` answers:
+A `400` from `POST /api/pull` carries `error_code` `invalid_request` when the
+request itself is wrong: a missing or conflicting `database`, `app`, or
+`environment`, a namespace no target selects, or a lint request the server
+cannot audit. Match the code rather than the message, and correct the request
+before sending it again. A request with no `environment` answers:
 
 ```json
 {
   "error": "environment is required",
   "error_code": "invalid_request"
+}
+```
+
+A database or environment the server does not configure answers `400` with
+`error_code` `route_not_configured`. `POST /api/plan` answers the same way. The
+message lists the database's environments, or, for an unknown database, points
+at the databases command:
+
+```json
+{
+  "error": "database \"shop\" has no environment \"nosuchenv\" on this server. Use one of its environments: staging, production.",
+  "error_code": "route_not_configured"
 }
 ```
 
@@ -2276,17 +2287,18 @@ Staging
 ⛔ Cannot apply: 1 change the engine refuses to execute
   - users: dropping primary key is not supported; direct execution is enabled but SchemaBot lacks a grant it needs to end sessions blocking the statement: grant its database user SELECT on performance_schema, PROCESS, and CONNECTION_ADMIN (or SUPER), then plan again
 
-Error: apply refused: 1 change the engine refuses to execute (listed above)
+Error: nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.
 ```
 
 A reason with several independent causes lists each on its own line, and a
 cause whose fix takes several steps numbers them beneath it. With
 `-o json` the plan is not rendered, so the error lists every refused table
-with its reason, one per line, under the same count.
+with its reason, one per line, between the count and the fix, and carries
+`"code": "plan_blocked"`, the API's code for the same refusal.
 This also applies to a whole rollout, where it is reported before any member
 the rollout refuses, to an apply narrowed with `--target`, and to `rollback`,
-whose refusal starts `rollback refused:`. No apply is submitted and no lock is
-acquired or released.
+whose refusal starts `nothing was rolled back` and ends `then run the rollback
+again.` No apply is submitted and no lock is acquired or released.
 
 A table change carries `"catalog_only": true` when the engine proved it
 touches only the catalog, so its cost does not grow with the table, such as a
