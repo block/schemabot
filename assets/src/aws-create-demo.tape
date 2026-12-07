@@ -36,7 +36,11 @@ Wait+Screen /enter create/
 Sleep 3500ms
 Enter
 # The still in docs/aws.md: the step list while the database is created.
-Wait+Screen@60s /creating the PostgreSQL database · 3\.\ds/
+# Creating the GitHub App scrolls the screen, and vhs matches a screen from
+# the top of its scrollback, so the still is timed instead: the demo is
+# deterministic, and the database is about two seconds in at this point.
+Sleep 12500ms
 Screenshot bin/aws-create-steps.png
-Wait+Screen@60s /SchemaBot is running/
+# The tape ends at the prompt the command returns to.
+Wait+Line@60s /^\$\s*$/
 Sleep 4s

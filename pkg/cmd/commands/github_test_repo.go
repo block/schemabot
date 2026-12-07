@@ -179,6 +179,12 @@ func createTestRepo(ctx context.Context, gh ghCLI, owner string, files map[strin
 	if err := pushSchemaFiles(ctx, gh, fullName, repo.DefaultBranch, files); err != nil {
 		return incomplete(fmt.Errorf("add the schema files: %w", err))
 	}
+	// A pull request whose base branch moved on offers to update its branch,
+	// so a plan made against an older default branch is a click from being
+	// made against the current one.
+	if _, err := gh(ctx, []byte(`{"allow_update_branch":true}`), "api", "--method", "PATCH", "repos/"+fullName, "--input", "-"); err != nil {
+		return incomplete(fmt.Errorf("turn on suggesting updates to pull request branches: %w", err))
+	}
 	return githubmanifest.TestRepo{FullName: fullName, URL: repo.HTMLURL, ID: repo.ID, OwnerID: repo.Owner.ID}, nil
 }
 

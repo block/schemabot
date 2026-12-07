@@ -1,6 +1,7 @@
 package githubmanifest
 
 import (
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,14 @@ const (
 	WebhookSecretFile = "webhook-secret"
 	ClientSecretFile  = "client-secret"
 	AppFile           = "app.json"
+	// LogoFile is SchemaBot's logo, saved beside the credentials for the
+	// user to upload: GitHub sets an App's logo only in its settings page,
+	// not through the manifest or the API.
+	LogoFile = "logo.png"
 )
+
+//go:embed logo.png
+var logoPNG []byte
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
@@ -59,6 +67,9 @@ type Saved struct {
 	Dir           string
 	PrivateKey    string
 	WebhookSecret string
+	// Logo is the logo saved for the user to upload in the App's settings;
+	// empty for an App saved before create-app saved one.
+	Logo string
 	// Installation is where the user installed the App, or nil when the run
 	// ended before they did.
 	Installation *Installation
@@ -143,6 +154,7 @@ func Save(root string, cfg *github.AppConfig) (Saved, error) {
 		{WebhookSecretFile, []byte(cfg.GetWebhookSecret() + "\n")},
 		{ClientSecretFile, []byte(cfg.GetClientSecret() + "\n")},
 		{AppFile, append(public, '\n')},
+		{LogoFile, logoPNG},
 	}
 	for _, f := range files {
 		if f.name == ClientSecretFile && cfg.GetClientSecret() == "" {
@@ -160,6 +172,7 @@ func Save(root string, cfg *github.AppConfig) (Saved, error) {
 		Dir:           dir,
 		PrivateKey:    filepath.Join(dir, PrivateKeyFile),
 		WebhookSecret: filepath.Join(dir, WebhookSecretFile),
+		Logo:          filepath.Join(dir, LogoFile),
 	}, nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
+	"github.com/block/schemabot/pkg/githubmanifest"
 )
 
 // TestAWSCreateDemo drives the screens of `schemabot aws create` for the
@@ -56,6 +57,22 @@ func TestAWSCreateDemo(t *testing.T) {
 		t.Fatalf("run the wizard: %v", err)
 	}
 
+	// Connecting GitHub comes first: the browser part happens outside the
+	// terminal, then one list of steps builds SchemaBot with the App and
+	// plans a demo pull request.
+	printAWSConnectGitHubNext(out, style)
+	_, _ = fmt.Fprint(out, "Creating GitHub App schemabot-alex.\nFinish in the browser: create the App, then install it on the repositories it should watch.\n\n")
+	_, _ = fmt.Fprint(out, "Open this URL in your browser to create the App:\n\n  http://127.0.0.1:52817/start/8f3c1a7e\n\n")
+	time.Sleep(2500 * time.Millisecond)
+	_, _ = fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
+	time.Sleep(600 * time.Millisecond)
+	_, _ = fmt.Fprint(out, "Saved. Waiting for you to install the App on GitHub; Ctrl-C skips this step.\n\n")
+	time.Sleep(2000 * time.Millisecond)
+	printCreatedGitHubApp(out, style, githubmanifest.Saved{
+		App:  githubmanifest.App{Slug: "schemabot-alex", Owner: "alex"},
+		Logo: "/Users/alex/.schemabot/credentials/github-app-schemabot-alex/logo.png",
+	})
+
 	steps := []awsStep{
 		{Title: "Prepare Terraform", Run: func(ctx context.Context, r awsStepReport) error {
 			time.Sleep(1500 * time.Millisecond)
@@ -76,12 +93,30 @@ func TestAWSCreateDemo(t *testing.T) {
 			time.Sleep(1500 * time.Millisecond)
 			return nil
 		}},
+		{Title: "Point the GitHub App at SchemaBot", Run: func(ctx context.Context, r awsStepReport) error {
+			time.Sleep(700 * time.Millisecond)
+			return nil
+		}},
+		{Title: "Require SchemaBot's check to merge", Run: func(ctx context.Context, r awsStepReport) error {
+			time.Sleep(700 * time.Millisecond)
+			return nil
+		}},
+		{Title: "Open a demo pull request", Run: func(ctx context.Context, r awsStepReport) error {
+			time.Sleep(1200 * time.Millisecond)
+			r.Note("#1 adds a note column to orders")
+			return nil
+		}},
+		{Title: "Wait for SchemaBot's plan", Hint: "SchemaBot comments on the pull request with its plan", Run: func(ctx context.Context, r awsStepReport) error {
+			time.Sleep(2500 * time.Millisecond)
+			return nil
+		}},
 	}
 	if err := runAWSSteps(ctx, out, "/Users/alex/.schemabot/aws/schemabot/create.log", steps); err != nil {
 		t.Fatalf("run the steps: %v", err)
 	}
 	printAWSRunning(out, style, "https://sb-4f2a9c.ecs.us-west-2.on.aws", awsProfileName, true)
-	_, _ = fmt.Fprintln(out)
+	printDemoResult(out, style, demoResult{URL: "https://github.com/alex/schemabot-test/pull/1", Conclusion: checkConclusionActionRequired, Repo: "alex/schemabot-test", File: sampleNextFile("postgres")}, "/ecs/schemabot")
+	_, _ = fmt.Fprintf(out, "\n  %s %s %s\n\n", style.faint.Render("Done trying it?"), style.pink.Render("schemabot aws destroy"), style.faint.Render("removes what create made, so nothing keeps billing."))
 	os.Exit(0)
 }
 

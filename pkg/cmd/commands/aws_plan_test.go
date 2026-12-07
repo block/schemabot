@@ -43,7 +43,7 @@ func TestRenderAWSPlan_ShowsTheAccountEveryResourceAndTheCost(t *testing.T) {
 		"+ SchemaBot server     ECS Express, 0.25 vCPU, 512 MiB",
 		"+ Load balancer        the server's public HTTPS URL",
 		"+ PostgreSQL database  RDS db.t4g.micro, 20 GB",
-		"→ GitHub App           you create it in your browser next",
+		"→ GitHub App           you create it in your browser first",
 		"$7/mo", "$14/mo", "free",
 		"Cost    ≈ $0.07 an hour · ≈ $50 a month",
 		"Image   ghcr.io/block/schemabot:v0.1.91",
@@ -150,9 +150,10 @@ func TestRenderAWSPlan_ChecksASetupThatHasEverything(t *testing.T) {
 	plan.Existing = testAWSExisting()
 	plan.Existing.Image = plan.Setup.Image
 	plan.Existing.GitHubApp = true
+	plan.GitHubApp = "schemabot-alex"
 	text, question := renderPlainAWSPlan(plan)
 	assert.Contains(t, text, "╭─ Checks schemabot ─")
-	assert.Regexp(t, `✓ GitHub App +connected`, text)
+	assert.Regexp(t, `✓ GitHub App +schemabot-alex, connected`, text)
 	assert.NotContains(t, text, "+ ")
 	assert.NotContains(t, text, "~ ")
 	assert.Equal(t, "\n  Check schemabot in AWS account 1234-5678-9012 (acme-dev), us-west-2?", question)
@@ -254,4 +255,25 @@ func TestAWSRegionSource(t *testing.T) {
 	assert.Equal(t, "from AWS_DEFAULT_REGION", awsRegionSource(""))
 	t.Setenv("AWS_REGION", "us-west-2")
 	assert.Equal(t, "from AWS_REGION", awsRegionSource(""))
+}
+
+// An App created before, named with --github-app or kept from a destroyed
+// setup, is listed by its slug instead of the browser step.
+func TestRenderAWSPlan_ListsASavedGitHubApp(t *testing.T) {
+	plan := testAWSPlan()
+	plan.GitHubApp = "schemabot-alex"
+	text, _ := renderPlainAWSPlan(plan)
+	assert.Regexp(t, `\+ GitHub App +schemabot-alex, saved on this computer +free`, text)
+	assert.NotContains(t, text, "in your browser")
+}
+
+// --github-app naming another App than the setup runs as marks the App as
+// changing.
+func TestRenderAWSPlan_MarksAnotherGitHubApp(t *testing.T) {
+	plan := testAWSPlan()
+	plan.Existing = testAWSExisting()
+	plan.Existing.GitHubApp = true
+	plan.GitHubApp, plan.GitHubAppChanges = "schemabot-other", true
+	text, _ := renderPlainAWSPlan(plan)
+	assert.Regexp(t, `~ GitHub App +schemabot-other takes over`, text)
 }

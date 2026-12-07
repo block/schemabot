@@ -50,7 +50,8 @@ func TestGitHubCreateAppForOrganization(t *testing.T) {
 
 	assert.Equal(t, githubmanifest.Options{Name: "schemabot-acme-corp", Org: "acme-corp"}, got.Options)
 	assert.Equal(t, "/home/ada/.schemabot/credentials", got.CredentialsDir)
-	assert.Equal(t, `Creating GitHub App schemabot-acme-corp. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.
+	assert.Equal(t, `Creating GitHub App schemabot-acme-corp.
+Finish in the browser: create the App, then install it on the repositories it should watch.
 
 Open this URL in your browser to create the App:
 
@@ -101,7 +102,8 @@ func TestGitHubCreateAppReportsEachStep(t *testing.T) {
 
 	require.NoError(t, cmd.Run(t.Context()))
 
-	assert.True(t, strings.HasPrefix(out.String(), `Creating GitHub App schemabot-acme-corp. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.
+	assert.True(t, strings.HasPrefix(out.String(), `Creating GitHub App schemabot-acme-corp.
+Finish in the browser: create the App, then install it on the repositories it should watch.
 
 Open this URL in your browser to create the App:
 

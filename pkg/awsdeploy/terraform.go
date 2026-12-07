@@ -78,12 +78,6 @@ func (t Terraform) Apply(ctx context.Context) error {
 	return t.run(ctx, "apply", "-input=false", "-auto-approve")
 }
 
-// Destroy deletes everything in the root folder. The caller has already asked
-// the user to confirm.
-func (t Terraform) Destroy(ctx context.Context) error {
-	return t.run(ctx, "destroy", "-input=false", "-auto-approve")
-}
-
 // ResourceTypes are the types of the resources in the root folder's state,
 // such as aws_db_instance, so a person can see what a setup already has. A
 // root folder Terraform never set up has nothing in its state yet.
@@ -271,13 +265,27 @@ func (e ApplyEvent) Changes() bool {
 // each event to on as it happens. The caller has already asked the user to
 // confirm.
 func (t Terraform) ApplyJSON(ctx context.Context, on func(ApplyEvent)) error {
-	cmd := t.command(ctx, "apply", "-input=false", "-auto-approve", "-json")
+	return t.streamJSON(ctx, "apply", on)
+}
+
+// DestroyJSON deletes everything in the root folder like Destroy, and
+// reports each event as ApplyJSON does. The caller has already asked the
+// user to confirm.
+func (t Terraform) DestroyJSON(ctx context.Context, on func(ApplyEvent)) error {
+	return t.streamJSON(ctx, "destroy", on)
+}
+
+// streamJSON runs terraform apply or destroy with its machine-readable
+// output, writing the line Terraform would print for each event to Stdout
+// and handing each event to on.
+func (t Terraform) streamJSON(ctx context.Context, verb string, on func(ApplyEvent)) error {
+	cmd := t.command(ctx, verb, "-input=false", "-auto-approve", "-json")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("terraform apply in %s: %w", t.Dir, err)
+		return fmt.Errorf("terraform %s in %s: %w", verb, t.Dir, err)
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("terraform apply in %s: %w", t.Dir, err)
+		return fmt.Errorf("terraform %s in %s: %w", verb, t.Dir, err)
 	}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -306,12 +314,12 @@ func (t Terraform) ApplyJSON(ctx context.Context, on func(ApplyEvent)) error {
 	waitErr := cmd.Wait()
 	if waitErr != nil {
 		if len(errored) > 0 {
-			return fmt.Errorf("terraform apply in %s: %s: %w", t.Dir, strings.Join(errored, "; "), waitErr)
+			return fmt.Errorf("terraform %s in %s: %s: %w", verb, t.Dir, strings.Join(errored, "; "), waitErr)
 		}
-		return fmt.Errorf("terraform apply in %s: %w", t.Dir, waitErr)
+		return fmt.Errorf("terraform %s in %s: %w", verb, t.Dir, waitErr)
 	}
 	if scanErr != nil {
-		return fmt.Errorf("read terraform apply output in %s: %w", t.Dir, scanErr)
+		return fmt.Errorf("read terraform %s output in %s: %w", verb, t.Dir, scanErr)
 	}
 	return nil
 }

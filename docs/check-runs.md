@@ -1868,6 +1868,12 @@ a publisher that can overwrite that block with a later-only success.
 
 Require the aggregate SchemaBot check in branch protection.
 
+GitHub enforces rulesets and branch protection on public repositories on every
+plan, but on a private repository only with GitHub Pro (for a personal account)
+or GitHub Team (for an organization). On a private repository on a free plan,
+SchemaBot still posts its checks and still refuses unsafe applies, but merging
+does not wait for its check.
+
 Branch protection applies required checks to every PR head commit for the
 protected branch, not only to PRs that contain managed schema files. After the
 SchemaBot aggregate is required, SchemaBot will publish a passing no-op aggregate

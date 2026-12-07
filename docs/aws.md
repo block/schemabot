@@ -6,9 +6,9 @@
 schemabot aws create
 ```
 
-With more than one AWS profile, it asks which one to use unless `--aws-profile` or `AWS_PROFILE` names one, and `status` and `destroy` use the same one later. Access keys exported in your shell come before `AWS_PROFILE`, as they do for the AWS CLI; `--aws-profile` uses the profile instead of them. It signs you in to AWS if you are not (with `aws sso login`, or `aws login` for a profile without SSO, which needs AWS CLI 2.32 or newer), asks which database to use, MySQL or PostgreSQL, and shows the account, the region and everything it is about to create with what it costs. Nothing happens until you say yes. It takes about fifteen minutes. Then it connects GitHub: your browser opens to create a GitHub App, and SchemaBot plans a demo pull request.
+With more than one AWS profile, it asks which one to use unless `--aws-profile` or `AWS_PROFILE` names one, and `status` and `destroy` use the same one later. Access keys exported in your shell come before `AWS_PROFILE`, as they do for the AWS CLI; `--aws-profile` uses the profile instead of them. It signs you in to AWS if you are not (with `aws sso login`, or `aws login` for a profile without SSO, which needs AWS CLI 2.32 or newer), asks which database to use, MySQL or PostgreSQL, and shows the account, the region and everything it is about to create with what it costs. Nothing happens until you say yes. First your browser opens to create the GitHub App that SchemaBot comments as. Then create builds SchemaBot with it, which takes about fifteen minutes, and SchemaBot plans a demo pull request.
 
-![The plan with its cost, the yes, then each step with its time until SchemaBot is running](../assets/aws-create-demo.gif)
+![The plan with its cost, the yes, the GitHub App, then each step with its time until SchemaBot plans a demo pull request](../assets/aws-create-demo.gif)
 
 The animation uses a fictional account, and its steps are shortened from minutes to seconds. The text below shows the same screens.
 
@@ -26,7 +26,7 @@ The animation uses a fictional account, and its steps are shortened from minutes
   │  + PostgreSQL database  RDS db.t4g.micro, 20 GB              $14/mo  │
   │  + Secrets, IAM roles   config, database password, API token  $1/mo  │
   │  + Logs and state       CloudWatch logs, an S3 state bucket     <$1  │
-  │  → GitHub App           you create it in your browser next     free  │
+  │  → GitHub App           you create it in your browser first     free  │
   │                                                                      │
   │  Cost    ≈ $0.07 an hour · ≈ $50 a month                             │
   │          on-demand prices, billed to this account                    │
@@ -37,11 +37,27 @@ The animation uses a fictional account, and its steps are shortened from minutes
 
   Create it in 1234-5678-9012 (acme-dev), us-west-2? [y/N]: y
 
-  ✓ Prepare Terraform                      9s  created the state bucket
-  ✓ Create SchemaBot and its database  11m42s
-  ✓ Load the shop sample                  48s
-  ✓ Connect this CLI                       1s  profile aws
-  ✓ Wait for SchemaBot to answer          20s
+  First: create the GitHub App
+    Your browser opens to create the App SchemaBot comments as.
+    Then create builds SchemaBot and opens a demo pull request on its own.
+
+Creating GitHub App schemabot-alex.
+Finish in the browser: create the App, then install it on the repositories it should watch.
+...
+  ✓ Created GitHub App schemabot-alex
+    Give it SchemaBot's logo: upload this file under Display information in its settings.
+      /Users/alex/.schemabot/credentials/github-app-schemabot-alex/logo.png
+      https://github.com/settings/apps/schemabot-alex
+
+  ✓ Prepare Terraform                       9s  created the state bucket
+  ✓ Create SchemaBot and its database   11m42s
+  ✓ Load the shop sample                   48s
+  ✓ Connect this CLI                        1s  profile aws
+  ✓ Wait for SchemaBot to answer           20s
+  ✓ Point the GitHub App at SchemaBot       1s
+  ✓ Require SchemaBot's check to merge      1s
+  ✓ Open a demo pull request                3s  #1 adds a note column to orders
+  ✓ Wait for SchemaBot's plan              31s
 
   ✓ SchemaBot is running  https://sc-0a1b2c3d.ecs.us-west-2.on.aws
     The CLI profile "aws" holds its URL and an API token, and is your default profile.
@@ -49,15 +65,17 @@ The animation uses a fictional account, and its steps are shortened from minutes
   Try it
     schemabot databases
 
-Connecting GitHub.
-Creating GitHub App schemabot-alex. Finish in the browser: create the App on GitHub, then install it on the repositories SchemaBot should watch.
-...
-Created GitHub App schemabot-alex. Passing it to SchemaBot...
+  ✓ SchemaBot planned the demo change  https://github.com/alex/schemabot-test/pull/1
+    Comment `schemabot apply -e staging` on the pull request to apply it.
 
-Opened https://github.com/alex/schemabot-test/pull/1, which adds a note column to orders. Waiting for SchemaBot's plan...
-SchemaBot planned the change: https://github.com/alex/schemabot-test/pull/1
-Comment `schemabot apply -e staging` on the pull request to apply it.
+  Make your own schema change
+    gh repo clone alex/schemabot-test && cd schemabot-test
+    git switch -c my-change
+    # edit schema/public/customers.sql, then:
+    git commit -am "Change customers" && gh pr create --fill
+    SchemaBot comments on the pull request with its plan.
 
+  Done trying it? schemabot aws destroy removes what create made, so nothing keeps billing.
   Terraform folder: /Users/alex/.schemabot/aws/schemabot
 ```
 
@@ -78,7 +96,7 @@ Pass `--type mysql` or `--type postgres` and `--yes` to run it without questions
 - **The `shop` sample.** After the first apply, a short task inside the VPC creates `shop` with two tables, `customers` and `orders`. It runs once: a later `create` leaves `shop` as it is.
 - **Access.** The API needs a token. `create` generates one named `cli` and saves it in the CLI profile `aws`, which becomes your default profile when you have none. `--profile` names another.
 
-- **GitHub.** In the browser, create the App, tick **Also create a private test repository**, and install the App on it. The repository, `schemabot-test`, starts with the `shop` sample's schema files. `create` passes the App to SchemaBot, then opens a pull request there that adds a `note` column to `orders`, and waits for SchemaBot's plan. The App's credentials stay in `~/.schemabot/credentials`; Terraform reads them from there and keeps them in Secrets Manager. The GitHub step needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
+- **GitHub.** In the browser, create the App, tick **Also create a private test repository**, and install the App on it. The repository, `schemabot-test`, starts with the `shop` sample's schema files. `create` passes the App to SchemaBot, then opens a pull request there that adds a `note` column to `orders`, and waits for SchemaBot's plan. It also requires SchemaBot's check to merge in that repository. GitHub enforces that on a private repository only with GitHub Pro or Team, so on a free plan `create` says how to make the test repository public instead; it holds only sample files. The App's credentials stay in `~/.schemabot/credentials`; Terraform reads them from there and keeps them in Secrets Manager. The GitHub step needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
 
 Running `create` again updates the setup to the CLI's release, and keeps the App it connected, pointed at the server's webhook URL. It never changes the database type, since that would replace the database.
 
@@ -129,4 +147,32 @@ The folder holds `main.tf`, which calls the module, and a README with the checkl
 schemabot aws destroy
 ```
 
-It asks you to type the setup's name, turns off the database's deletion protection, and deletes everything `create` made. RDS deletes the server without a final snapshot, so nothing is left to bill, and the data in it is gone for good. The state bucket stays, with the history of every change. So do the GitHub App and its test repository: a later `create` points the App at the new server. Delete them on GitHub when you no longer need them. An exported setup is yours: delete it with `terraform destroy` in its folder, after turning off `deletion_protection`.
+It shows what it deletes and what it leaves, then asks you to type the setup's name:
+
+```
+  SchemaBot  /  delete from AWS
+
+  ✓ Account   1234-5678-9012  acme-dev
+              as assumed-role/Admin/alex
+  ✓ Region    us-west-2
+
+  ╭─ Deletes schemabot ──────────────────────────────────────────────────╮
+  │                                                                      │
+  │  − SchemaBot server     ECS Express and its load balancer            │
+  │  − PostgreSQL database  SchemaBot's state and the shop sample        │
+  │  − Secrets, IAM roles   config, database password, API token         │
+  │  − Logs                 CloudWatch logs                              │
+  │  − CLI profile          aws                                          │
+  │                                                                      │
+  │  ✓ State bucket         the history of every change                  │
+  │  ✓ GitHub App           schemabot-alex and its test repository       │
+  │                                                                      │
+  │  Saves   ≈ $50 a month                                               │
+  │  Data    no snapshot is kept: it is gone for good                    │
+  │                                                                      │
+  ╰──────────────────────────────────────────────────────────────────────╯
+
+  Type schemabot to delete it:
+```
+
+Then it turns off the database's deletion protection and deletes everything `create` made, showing each step as `create` does; Terraform's own output goes to `destroy.log` beside the setup's record. Run it again to finish a destroy that stopped part way. RDS deletes the server without a final snapshot, so nothing is left to bill, and the data in it is gone for good. The state bucket stays, with the history of every change. So do the GitHub App and its test repository: a later `create` points the App at the new server. Delete them on GitHub when you no longer need them. An exported setup is yours: delete it with `terraform destroy` in its folder, after turning off `deletion_protection`.

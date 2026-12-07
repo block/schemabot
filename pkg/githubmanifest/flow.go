@@ -476,7 +476,7 @@ func (f *flow) installedCallback(w http.ResponseWriter, r *http.Request) {
 			"Reload this page to try again, or press Ctrl-C in the terminal to finish without it.")
 		return
 	}
-	render(w, http.StatusOK, "done", newDoneData(f.host, saved, inst))
+	render(w, http.StatusOK, "done", newDoneData(f.host, f.cfg.GitHubURL, saved, inst))
 	f.endInstall(inst)
 }
 

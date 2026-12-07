@@ -26,6 +26,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/filelock"
+	"github.com/block/schemabot/pkg/githubmanifest"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -50,7 +51,10 @@ type AWSCreateCmd struct {
 	Type string `help:"Database for SchemaBot's state and the shop sample: mysql or postgres" enum:",mysql,postgres" default:""`
 	Yes  bool   `short:"y" help:"Create without asking to confirm"`
 	// NoGitHub skips connecting a GitHub App, which needs a browser.
-	NoGitHub bool `name:"no-github" help:"Skip creating a GitHub App and the demo pull request"`
+	NoGitHub bool `name:"no-github" help:"Skip creating a GitHub App and the demo pull request" xor:"github"`
+	// GitHubApp runs SchemaBot as an App create-app saved before, instead
+	// of creating one in the browser.
+	GitHubApp string `name:"github-app" help:"Run SchemaBot as a GitHub App you created before: its slug, or the folder holding its credentials" xor:"github"`
 
 	// ModuleSource and Image replace the release's module and image, for
 	// testing a build of SchemaBot itself.
@@ -196,7 +200,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		if err != nil {
 			return awsCreatePlan{}, err
 		}
-		return cmd.plan(ctx, g, dir, terraform, previous, identity, engine)
+		return cmd.plan(ctx, g, dir, terraform, recorded, previous, identity, engine)
 	}
 
 	var plan awsCreatePlan
@@ -255,6 +259,36 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	setup := plan.Setup
 	cfg := plan.Identity.Config
+
+	// The GitHub App comes first, before anything in AWS: the one apply then
+	// starts SchemaBot with it, and the rest runs without anyone at the
+	// browser.
+	var newApp *githubmanifest.Saved
+	// githubLater says what to do before a later create connects GitHub or
+	// finishes the demo pull request; empty when nothing waits on it.
+	var githubLater string
+	switch {
+	case plan.ConnectsGitHub:
+		ready, missing := githubReady(ctx, exec.LookPath)
+		if !ready {
+			slog.Info("aws create leaves GitHub for later", "name", setup.Name, "region", setup.Region, "missing", missing)
+			githubLater = "To connect GitHub, " + missing
+			break
+		}
+		printAWSConnectGitHubNext(out, style)
+		saved, err := createGitHubApp(ctx, out, style, &setup)
+		if err != nil {
+			return fmt.Errorf("create the GitHub App; nothing was created in AWS: %w", err)
+		}
+		newApp = &saved
+	case setup.Demo != nil:
+		// An earlier create connected the App but stopped before SchemaBot
+		// planned the demo pull request.
+		if ready, missing := githubReady(ctx, exec.LookPath); !ready {
+			slog.Info("aws create leaves the demo pull request for later", "name", setup.Name, "region", setup.Region, "missing", missing)
+			githubLater = "To finish the demo pull request, " + missing
+		}
+	}
 
 	logPath := filepath.Join(dir, "create.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -363,7 +397,14 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 			},
 		},
 	)
-	_, _ = fmt.Fprintln(out)
+	if setup.GitHub != nil {
+		steps = append(steps, pointGitHubAppStep(&setup, &outputs))
+	}
+	var demo demoResult
+	runsDemo := setup.Demo != nil && githubLater == ""
+	if runsDemo {
+		steps = append(steps, demoSteps(runGH, &setup, dir, &demo)...)
+	}
 	if err := runAWSSteps(ctx, out, logPath, steps); err != nil {
 		if errors.Is(err, errAWSStepsStopped) {
 			slog.Info("aws create stopped with ctrl+c", "name", setup.Name, "region", setup.Region, "account", plan.Identity.Account, "error", err)
@@ -379,43 +420,29 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	printAWSRunning(out, style, outputs.URL, setup.Profile, madeDefault)
-
-	// Connecting GitHub prints as it goes, so Terraform's output goes to the
-	// terminal there.
-	tf.Stdout, tf.Stderr = out, os.Stderr
 	switch {
-	case cmd.connectsGitHub(setup):
-		if ready, missing := githubReady(ctx, exec.LookPath); ready {
-			_, _ = fmt.Fprintln(out, "\nConnecting GitHub.")
-			if err := connectGitHub(ctx, out, &setup, dir, tf, outputs); err != nil {
-				return err
-			}
-		} else {
-			_, _ = fmt.Fprintf(out, "\nTo connect GitHub, %s and run `%s` again.\n", missing, cmd.rerunCommand())
-		}
+	case newApp != nil:
+		printNewGitHubApp(out, style, *newApp, demo, outputs.LogGroup)
+	case runsDemo:
+		printDemoResult(out, style, demo, outputs.LogGroup)
+	case githubLater != "":
+		_, _ = fmt.Fprintf(out, "\n%s and run `%s` again.\n", githubLater, cmd.rerunCommand())
 	case setup.GitHub != nil:
-		// The server's URL can change, for one when create runs after a
-		// destroy, and the App only reaches the URL it was given.
-		if err := pointGitHubApp(ctx, out, githubAPIURL, setup.GitHub, outputs.WebhookURL); err != nil {
-			return err
-		}
+		printGitHubConnected(out, style, plan.GitHubApp)
 	default:
 		_, _ = fmt.Fprintf(out, "\n  %s\n    %s\n", "Webhook URL for a GitHub App", style.blue.Render(outputs.WebhookURL))
 	}
-	if setup.Demo != nil {
-		// An earlier create connected the App but stopped before SchemaBot
-		// planned the demo pull request.
-		if ready, missing := githubReady(ctx, exec.LookPath); ready {
-			_, _ = fmt.Fprintln(out, "\nFinishing the demo pull request.")
-			if err := runDemo(ctx, out, runGH, &setup, dir, outputs.LogGroup); err != nil {
-				return err
-			}
-		} else {
-			_, _ = fmt.Fprintf(out, "\nTo finish the demo pull request, %s and run `%s` again.\n", missing, cmd.rerunCommand())
-		}
-	}
-	_, _ = fmt.Fprintf(out, "\n  %s\n", style.faint.Render("Terraform folder: "+dir))
+	_, _ = fmt.Fprintf(out, "\n  %s %s %s\n", style.faint.Render("Done trying it?"), style.pink.Render(plan.Undo), style.faint.Render("removes what create made, so nothing keeps billing."))
+	_, _ = fmt.Fprintf(out, "  %s\n", style.faint.Render("Terraform folder: "+dir))
 	return nil
+}
+
+// printAWSConnectGitHubNext says what connecting GitHub does before the
+// browser opens for it, and that nothing after it needs the browser.
+func printAWSConnectGitHubNext(out io.Writer, style awsStyles) {
+	_, _ = fmt.Fprintf(out, "\n  %s\n    %s\n    %s\n\n", style.bold.Render("First: create the GitHub App"),
+		style.faint.Render("Your browser opens to create the App SchemaBot comments as."),
+		style.faint.Render("Then create builds SchemaBot and opens a demo pull request on its own."))
 }
 
 // printAWSRunning says where SchemaBot runs, which CLI profile reaches it,
@@ -530,7 +557,7 @@ func newestMainNote(image string) string {
 // plan works out what create will do in the account it signed in to, with
 // the database chosen: the setup's settings, where the server's image comes
 // from, and what the plan box shows.
-func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform string, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, error) {
+func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform string, recorded, previous *awsSetup, identity awsIdentity, engine string) (awsCreatePlan, error) {
 	cfg := identity.Config
 	setup := awsSetup{Settings: awsdeploy.Settings{
 		Name: cmd.Name, Region: cfg.Region, Engine: engine,
@@ -540,7 +567,20 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform st
 		// A connected App stays connected when create runs again.
 		setup.GitHub = previous.GitHub
 		setup.Demo = previous.Demo
+	} else if recorded != nil && recorded.GitHub != nil {
+		// A destroy leaves the App on GitHub, so create connects it again
+		// rather than making another. Its demo pull request went to the old
+		// server, so it is not picked up.
+		setup.GitHub = recorded.GitHub
 	}
+	app, changes, err := cmd.githubApp(setup.GitHub)
+	if err != nil {
+		return awsCreatePlan{}, err
+	}
+	if changes {
+		setup.Demo = nil
+	}
+	setup.GitHub = app
 	if setup.Profile == "" {
 		setup.Profile = awsProfileName
 	}
@@ -571,13 +611,15 @@ func (cmd *AWSCreateCmd) plan(ctx context.Context, g *Globals, dir, terraform st
 		existing = found
 	}
 	plan := awsCreatePlan{
-		Identity:       identity,
-		Setup:          setup,
-		Existing:       existing,
-		Resuming:       resuming,
-		Image:          imageNote,
-		ConnectsGitHub: cmd.connectsGitHub(setup),
-		Undo:           awsUndoCommand(cmd.awsSetupFlags),
+		Identity:         identity,
+		Setup:            setup,
+		Existing:         existing,
+		Resuming:         resuming,
+		Image:            imageNote,
+		ConnectsGitHub:   cmd.connectsGitHub(setup),
+		GitHubApp:        gitHubAppSlug(setup.GitHub),
+		GitHubAppChanges: changes,
+		Undo:             awsUndoCommand(cmd.awsSetupFlags),
 	}
 	return plan, nil
 }
@@ -669,6 +711,39 @@ func (cmd *AWSCreateCmd) rerunCommand() string {
 		command += " --image " + shellQuoteArg(cmd.Image)
 	}
 	return command
+}
+
+// githubApp is the App the setup runs as: the one --github-app names, or
+// current. changes is true when --github-app names another App than
+// current.
+func (cmd *AWSCreateCmd) githubApp(current *awsdeploy.GitHubApp) (app *awsdeploy.GitHubApp, changes bool, err error) {
+	if cmd.GitHubApp == "" {
+		return current, false, nil
+	}
+	root, err := githubmanifest.DefaultCredentialsDir()
+	if err != nil {
+		return nil, false, err
+	}
+	saved, err := findGitHubApp(cmd.GitHubApp, root)
+	if err != nil {
+		return nil, false, fmt.Errorf("--github-app %s: %w", cmd.GitHubApp, err)
+	}
+	slog.Info("aws create runs SchemaBot as a saved GitHub App", "app", saved.App.Slug, "app_id", saved.App.ID, "dir", saved.Dir)
+	return savedGitHubApp(saved), current != nil && current.AppID != saved.App.ID, nil
+}
+
+// gitHubAppSlug names app by its slug, or by its ID when its saved
+// credentials cannot be read; empty when there is no App.
+func gitHubAppSlug(app *awsdeploy.GitHubApp) string {
+	if app == nil {
+		return ""
+	}
+	saved, err := githubmanifest.ReadSaved(filepath.Dir(app.PrivateKeyFile))
+	if err != nil {
+		slog.Warn("could not read the setup's GitHub App", "app_id", app.AppID, "error", err)
+		return fmt.Sprintf("App %d", app.AppID)
+	}
+	return saved.App.Slug
 }
 
 // connectsGitHub reports whether create connects a GitHub App this run: the
@@ -764,100 +839,6 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 	}
 	_, _ = fmt.Fprintf(out, "Terraform folder: %s (state in s3://%s)\n", dir, setup.Bucket)
 	_, _ = fmt.Fprintf(out, "\nTo run it for real, `%s aws export%s` hands you the Terraform and a checklist for production.\n", cliname.Name(), cmd.nameFlag())
-	return nil
-}
-
-// AWSDestroyCmd deletes a setup.
-type AWSDestroyCmd struct {
-	awsSetupFlags
-	awsProfileFlags
-	Yes bool `short:"y" help:"Delete without asking to type the name"`
-}
-
-func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
-	out := os.Stdout
-	dir, setup, release, err := loadLockedAWSSetup(cmd.Name)
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := setup.refuseExported("destroy"); err != nil {
-		return err
-	}
-	terraform, err := awsdeploy.FindTerraform(ctx)
-	if err != nil {
-		return err
-	}
-	if err := applyAWSProfile(cmd.AWSProfile, setup.AWSProfile); err != nil {
-		return err
-	}
-	identity, err := loadAWS(ctx, setup.Region, out)
-	if err != nil {
-		return err
-	}
-	if err := setup.refuseOtherAccount(identity.Account); err != nil {
-		return err
-	}
-	cfg := identity.Config
-	_, _ = fmt.Fprintf(out, "This deletes %s in %s: the service, its secrets and roles, and the %s server with SchemaBot's state and the shop database.\n", setup.Name, setup.Region, engineTitle(setup.Engine))
-	_, _ = fmt.Fprintln(out, "No snapshot is kept: the data in it is gone for good.")
-	if !cmd.Yes {
-		if !ui.IsTerminal(os.Stdin) {
-			return fmt.Errorf("pass --yes to delete %s without a terminal", setup.Name)
-		}
-		_, _ = fmt.Fprintf(out, "Type %s to delete it: ", setup.Name)
-		answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil && answer == "" {
-			return fmt.Errorf("read the confirmation: %w", err)
-		}
-		if strings.TrimSpace(answer) != setup.Name {
-			return fmt.Errorf("nothing was deleted")
-		}
-	}
-
-	tf := awsdeploy.Terraform{Binary: terraform, Dir: dir, Stdout: out, Stderr: os.Stderr}
-	outputs, outputsErr := tf.Outputs(ctx)
-	if outputsErr != nil && !errors.Is(outputsErr, awsdeploy.ErrNoOutputs) {
-		return outputsErr
-	}
-	// Deletion protection comes off the server in an apply of the server
-	// alone, so the destroy that follows can delete it.
-	setup.DeletionProtection = false
-	// A destroy that stops part way leaves some of the setup deleted, so a
-	// create after it has to apply again rather than finish from the
-	// unfinished create's record.
-	setup.Unfinished = nil
-	if err := awsdeploy.WriteRoot(dir, setup.Settings); err != nil {
-		return err
-	}
-	if err := writeAWSSetup(dir, setup); err != nil {
-		return err
-	}
-	if err := tf.Init(ctx); err != nil {
-		return err
-	}
-	if _, err := tf.UnprotectDatabase(ctx); err != nil {
-		return err
-	}
-	if err := tf.Destroy(ctx); err != nil {
-		return err
-	}
-	if err := awsdeploy.ClearSeeded(ctx, s3.NewFromConfig(cfg), setup.Bucket, setup.Name); err != nil {
-		return err
-	}
-	if outputsErr == nil {
-		if err := removeAWSProfile(ctx, setup.Profile, outputs.URL); err != nil {
-			return err
-		}
-	}
-	setup.Destroyed = true
-	if err := writeAWSSetup(dir, setup); err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintf(out, "\nDeleted %s. The state bucket %s stays, with the history of every change.\n", setup.Name, setup.Bucket)
-	if setup.GitHub != nil {
-		_, _ = fmt.Fprintf(out, "The GitHub App %s stays on GitHub, with its test repository: a later `%s aws create` points it at the new server. Delete them on GitHub when you no longer need them.\n", gitHubAppLabel(setup.GitHub), cliname.Name())
-	}
 	return nil
 }
 

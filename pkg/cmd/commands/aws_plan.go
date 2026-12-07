@@ -88,7 +88,13 @@ type awsCreatePlan struct {
 	// Image says where the server's image comes from, for a person.
 	Image          string
 	ConnectsGitHub bool
-	Undo           string
+	// GitHubApp names the App the setup runs as, by its slug, when it has
+	// one already: from an earlier create, or from --github-app.
+	GitHubApp string
+	// GitHubAppChanges is true when --github-app names another App than
+	// the one the setup runs as.
+	GitHubAppChanges bool
+	Undo             string
 }
 
 // awsExisting is what a setup that exists already has, as create finds it
@@ -198,12 +204,17 @@ func (p awsCreatePlan) rows() []awsPlanRow {
 			step(e.Seeded, "Shop sample", "customers and orders to try it on"),
 			step(e.CLIProfile, "CLI profile", "profile "+p.Setup.Profile+" for this CLI"),
 		)
-		if e.GitHubApp {
-			rows = append(rows, awsPlanRow{state: awsRowThere, name: "GitHub App", detail: "connected"})
-		}
 	}
-	if p.ConnectsGitHub {
-		rows = append(rows, awsPlanRow{state: awsRowNext, name: "GitHub App", detail: "you create it in your browser next", cost: "free"})
+	switch {
+	case p.ConnectsGitHub:
+		rows = append(rows, awsPlanRow{state: awsRowNext, name: "GitHub App", detail: "you create it in your browser first", cost: "free"})
+	case p.GitHubApp == "":
+	case p.GitHubAppChanges:
+		rows = append(rows, awsPlanRow{state: awsRowChanges, name: "GitHub App", detail: p.GitHubApp + " takes over"})
+	case e != nil && e.GitHubApp:
+		rows = append(rows, awsPlanRow{state: awsRowThere, name: "GitHub App", detail: p.GitHubApp + ", connected"})
+	default:
+		rows = append(rows, awsPlanRow{state: awsRowAdds, name: "GitHub App", detail: p.GitHubApp + ", saved on this computer", cost: "free"})
 	}
 	return rows
 }
