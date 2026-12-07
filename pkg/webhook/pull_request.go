@@ -302,6 +302,20 @@ func autoPlanContext(parent context.Context) (context.Context, context.CancelFun
 	return ghclient.WithPRInfoCache(ctx), cancel
 }
 
+// aggregateFoldTimeout bounds one aggregate fold that runs outside an auto-plan
+// run: a participant re-fold, the fold of a PR with no managed schema, or the
+// stale-check cleanup that folds a PR which no longer plans any database.
+const aggregateFoldTimeout = 30 * time.Second
+
+// aggregateFoldContext returns the bounded work context for an aggregate fold
+// that no auto-plan run started. Like an auto-plan run's context it records the
+// context it was started from, so a failing aggregate post whose fold spent the
+// work deadline on discovery still gets its own budget (see
+// failClosedPostContext) rather than failing on an ended context.
+func aggregateFoldContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(withRunParent(context.Background()), aggregateFoldTimeout)
+}
+
 // runParentKey carries the context a bounded webhook run (an auto-plan run or
 // a PR command) was started from, before the run's own work deadline was
 // applied.
@@ -715,7 +729,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		}
 		if routeToFold {
 			h.goSafe(repo, pr, installationID, deliveryID, func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := aggregateFoldContext()
 				defer cancel()
 				ctx = withExpectedPRTarget(ctx, repo, pr, prInfo)
 				c, err := h.clientForRepo(repo, installationID)
@@ -1640,7 +1654,7 @@ func (h *Handler) cleanupStaleChecks(repo string, pr int, headSHA string, instal
 // empty environment covers every environment, as a push does. The settle rules
 // are the same either way; the environment only decides which rows they see.
 func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA string, installationID int64, affectedDatabases map[checkDatabaseKey]bool, environment string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := aggregateFoldContext()
 	defer cancel()
 
 	if h.service == nil {
