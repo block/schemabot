@@ -96,6 +96,12 @@ func closeCleanupWaitsForGitHub(retry bool, processErr error, event *storage.Web
 	return retry && errors.Is(processErr, errCloseCleanupGitHubUnavailable) && refusalIsUncharged(event, now)
 }
 
+// isPRCloseDelivery reports whether event is a pull request close, whose
+// processing releases the PR's locks and plan check state.
+func isPRCloseDelivery(event *storage.WebhookEvent) bool {
+	return event.Event == "pull_request" && event.Action == "closed"
+}
+
 // githubOutageRetryAt returns when to retry a close delivery that waits for
 // GitHub. The attempt count does not grow while the wait is uncharged, so the
 // backoff grows with the delivery's age instead: the wait is as long as the

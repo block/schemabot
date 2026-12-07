@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+
+	"strings"
 	"testing"
 	"time"
 
@@ -27,8 +29,18 @@ import (
 // so the test can check what was recorded and released.
 func driveDurableCloseAgainstGitHub(t *testing.T, receivedAgo time.Duration, prState string, status int) (*scriptedWebhookEventStore, *prClosedLockStore, *prClosedCheckStore) {
 	t.Helper()
+	factory, _ := prClosedGitHub(t, prState, status)
+	return driveDurableClose(t, receivedAgo, 0, factory, io.Discard)
+}
+
+// driveDurableClose drives one claim of an unmerged close delivery received
+// receivedAgo ago that has already spent priorAttempts, reading GitHub through
+// factory and writing the driver's logs to logs.
+func driveDurableClose(t *testing.T, receivedAgo time.Duration, priorAttempts int, factory *fakeClientFactory, logs io.Writer) (*scriptedWebhookEventStore, *prClosedLockStore, *prClosedCheckStore) {
+	t.Helper()
 	event := durableClosedEventWithMerged(false)
 	event.ReceivedAt = time.Now().Add(-receivedAgo)
+	event.Attempts = priorAttempts
 	scripted := newScriptedWebhookEventStore(event)
 	lockStore := &prClosedLockStore{locks: []*storage.Lock{prClosedLock("orders")}}
 	checkStore := &prClosedCheckStore{}
@@ -38,8 +50,7 @@ func driveDurableCloseAgainstGitHub(t *testing.T, receivedAgo time.Duration, prS
 		applies:       &prClosedApplyStore{},
 		checks:        checkStore,
 	}
-	factory, _ := prClosedGitHub(t, prState, status)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logger := slog.New(slog.NewTextHandler(logs, nil))
 	service := api.New(st, &api.ServerConfig{}, nil, logger)
 	h := NewHandler(service, factory, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
 	h.durableWebhookRetryJitterOverride = func(time.Duration) time.Duration { return 0 }
@@ -79,6 +90,24 @@ func TestDurablePRClosedChargesGitHubOutagePastTheUnchargedWindow(t *testing.T) 
 	require.Len(t, store.failed, 1)
 	failure := <-store.failed
 	require.NotNil(t, failure.retryAfter, "a charged failure under the attempt cap stays retryable")
+}
+
+// An outage that outlasts the uncharged window and the attempt budget ends the
+// close delivery. The lock stays held, and the driver logs that the PR's locks
+// and plan check state wait for an operator, naming the repository and PR.
+func TestDurablePRClosedTerminalOutageTellsTheOperatorTheLockIsHeld(t *testing.T) {
+	factory, _ := prClosedGitHub(t, "", http.StatusBadGateway)
+	var logs strings.Builder
+	store, lockStore, checkStore := driveDurableClose(t, unchargedRefusalWindow+time.Hour, maxDurableWebhookAttempts-1, factory, &logs)
+
+	assert.Empty(t, lockStore.releasedRows)
+	assert.Equal(t, 0, checkStore.deleteCalls)
+	require.Empty(t, store.failedUncharged)
+	require.Len(t, store.failed, 1)
+	failure := <-store.failed
+	assert.Nil(t, failure.retryAfter, "the delivery is terminal")
+	assert.Contains(t, logs.String(), "PR close cleanup gave up: the PR's locks and plan check state stay held until an operator releases them with schemabot unlock")
+	assert.Contains(t, logs.String(), "repo=octocat/hello-world pr=1")
 }
 
 // A close delivery whose live read GitHub rejects for a reason other than an
@@ -137,6 +166,10 @@ func TestClosedPRLiveReadClassification(t *testing.T) {
 		{name: "GitHub unavailable", err: fmt.Errorf("fetch pull request: %w", ghclient.ErrGitHubUnavailable), unavailable: true},
 		{name: "cleanup deadline", err: fmt.Errorf("wait to retry GitHub read: %w", context.DeadlineExceeded), unavailable: true},
 		{name: "rejected request", err: forbidden},
+		// A primary rate limit waits for its reset through the driver's rate
+		// limit deferral, not as an outage.
+		{name: "primary rate limit from the API", err: &gh.RateLimitError{Rate: gh.Rate{Reset: gh.Timestamp{Time: time.Now().Add(time.Hour)}}}},
+		{name: "primary rate limit from the rate limit transport", err: primaryRateLimitError(nil)},
 		{name: "other error", err: errors.New("decode pull request")},
 	}
 	for _, tc := range tests {

@@ -541,6 +541,12 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 				"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
 				"action", event.Action, "repo", event.Repository, "pr", event.PullRequest,
 				"attempts", event.Attempts, "error", processErr)
+			if isPRCloseDelivery(event) {
+				// Nothing runs the close cleanup again, so the operator has to.
+				h.logger.Error("PR close cleanup gave up: the PR's locks and plan check state stay held until an operator releases them with schemabot unlock",
+					"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest,
+					"attempts", event.Attempts, "error", processErr)
+			}
 			markErr = store.MarkFailed(finishCtx, event.ID, event.LeaseToken, processErr.Error(), nil)
 			outcome = "failed"
 			notifyTerminalCommand = true
