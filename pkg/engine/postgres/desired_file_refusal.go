@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/schema"
 )
 
 // desiredFileHolds is what a PostgreSQL schema file may declare, the fact
@@ -209,7 +210,7 @@ func undeclaredStatementMessage(kind statement.Kind) string {
 func refusedFileMessage(err error) string {
 	switch {
 	case errors.Is(err, statement.ErrEmptyDesired):
-		return "The file holds no statements. Declare a table or an enum type in it, or delete the file."
+		return "The file holds no statements. Declare a table or an enum type in it, or delete the file. To keep the namespace with no tables, make the file hold only the line `" + strings.TrimSpace(schema.EmptyNamespaceDeclaration) + "`"
 	case errors.Is(err, statement.ErrNoCreateTable):
 		return "The file declares no table. Add the table's CREATE TABLE, or move these statements to the file of the table they belong to."
 	default:
@@ -235,8 +236,13 @@ func sentence(text string) string {
 // problem of the file that asks for it. pg-sprite's refusal names the
 // difference and what to run or declare instead. It follows the file's name
 // mid-sentence, so it keeps pg-sprite's lower case and only gains a period.
+// A serial key the file widens gets SchemaBot's own wording, since the path
+// runs through a change SchemaBot refuses too (serialWideningMessage).
 func unsupportedChangeProblem(file string, unsupported *schemadiff.UnsupportedChangeError) engine.PlanProblem {
 	message := strings.TrimSpace(unsupported.Error())
+	if widening, ok := serialWideningMessage(unsupported.SerialSequence); ok {
+		message = widening
+	}
 	if !strings.HasSuffix(message, ".") {
 		message += "."
 	}
@@ -360,4 +366,28 @@ func rejectedStatementProblem(file string, rejected *schemadiff.DesiredStatement
 		Message:   message + " Correct it in this file, then plan again.",
 		Statement: rejected.Statement,
 	}
+}
+
+// serialWideningMessage words the refusal of a file that widens a serial key,
+// such as serial to bigserial, from the sequence and types pg-sprite names.
+// The column's own type change rewrites the table, which SchemaBot's
+// PostgreSQL support does not run, and it never retypes the column's
+// sequence, so both changes are made outside SchemaBot together. pg-sprite's
+// own wording runs the sequence change first and leaves the column's change
+// to the next plan, which would then refuse it. Any other sequence type
+// difference keeps pg-sprite's wording.
+func serialWideningMessage(serial *schemadiff.SerialSequenceType) (string, bool) {
+	if serial == nil || !serial.ColumnRetyped || !serial.Widens {
+		return "", false
+	}
+	// A file can declare the sequence with a type of its own, which no
+	// serial shorthand names, so the wording then states both types.
+	declared := serial.DesiredSerial
+	if declared == "" {
+		declared = fmt.Sprintf("%s with a sequence of type %s", serial.DesiredColumn, serial.Desired)
+	}
+	// The detail names the live sequence's type, not the live column's, which
+	// can differ from it, so the wording states only the sequence's type.
+	return fmt.Sprintf("%s: column %s owns a sequence of type %s, and the file declares it %s. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to %s, and run ALTER SEQUENCE %s AS %s. Then plan again",
+		schemadiff.ErrUnsupportedChange, quoteName(serial.Column), serial.Live, declared, serial.DesiredColumn, serial.Sequence, serial.Desired), true
 }

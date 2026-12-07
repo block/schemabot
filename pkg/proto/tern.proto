@@ -713,6 +713,23 @@ message PlanRequest {
   // carries it, and the engine refuses an entry that ignore_tables also
   // withholds or that a schema file declares.
   repeated string drop_tables = 16;
+  // The config's ignore_namespaces entries, resolved for the environment,
+  // whether or not a schema directory matched one. ignored_namespaces lists
+  // only the entries that removed a directory, so an entry whose directory is
+  // gone appears here alone. A plan reads this list to stay silent about a
+  // namespace the config says to leave alone.
+  repeated string ignore_namespaces = 17;
+  // The namespaces the target's entry in its database's targets list selects,
+  // or empty when it selects none and so holds every declared namespace.
+  // unselected_namespaces lists only the left-out namespaces whose directory
+  // still exists, so a namespace whose directory is gone is left out of this
+  // target only by being absent from this list.
+  repeated string selected_namespaces = 18;
+  // Set on a plan a person reviews, so the plan reports namespaces the files
+  // leave out that SchemaBot never managed. An internal re-plan (a rollback,
+  // a dispatch or a resume) leaves it off: it plans only the namespaces its
+  // source changed, so every other namespace would read as unmanaged.
+  bool report_unmanaged_namespaces = 19;
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses
@@ -940,6 +957,13 @@ message PlanResponse {
   // order the config lists them. Such an entry plans no drop, so the plan
   // names it rather than reading as if the table were seen and kept.
   repeated string unmatched_drop_tables = 9;
+  // The namespaces SchemaBot managed on the target, still holding a table the
+  // unmanaged namespace disclosure would name, that the request's
+  // ignore_namespaces kept out of the plan, in name order. Each would
+  // otherwise be disclosed as no longer managed, so the entry that names it
+  // excludes something even when no schema directory matches it. A data
+  // plane that predates the field leaves it empty.
+  repeated string ignored_managed_namespaces = 10;
 }
 
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
@@ -969,6 +993,12 @@ message PlanDiffResponse {
   // PlanResponse carries, so a caller that stores the diff as its plan shows
   // them as Plan would. A data plane that predates the field leaves it empty.
   repeated ExemptTables exempt_tables = 9;
+  // The namespaces ignore_namespaces kept out of this target's diff that
+  // SchemaBot managed on it and that still hold a table, the same list
+  // PlanResponse carries, so an entry for a namespace retired on a member
+  // other than the primary is not reported as excluding nothing. A data
+  // plane that predates the field leaves it empty.
+  repeated string ignored_managed_namespaces = 10;
 }
 
 // ApplyRequest requests execution of a previously generated plan.

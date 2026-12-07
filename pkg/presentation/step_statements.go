@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -106,10 +107,16 @@ func statementObjectName(parser ddl.StatementParser, stmt string, stmtType ddl.S
 // runs a set of new objects read as one row per statement (StepStatements),
 // the rows the terminal view and the PR comment show, for the surfaces that
 // print rows as data: JSON and log output. The row on the step's own table
-// keeps the step's progress, error and shards. Every other row carries the
-// step's identity, state and times, since the statements commit or roll back
-// together. A step with shards keeps its row, and so does a step that cannot
-// be read as a set, with the reason logged.
+// keeps the step's progress detail, error and shards. Every other row carries
+// the step's identity, state and times, since the statements commit or roll
+// back together, and once the step has completed its percent complete too. A
+// step that has not completed reports its progress on its own table's row
+// only, as the terminal view does. A step with shards keeps its row, and so
+// does a step that cannot be read as a set, with the reason logged.
+//
+// These rows stand alone, so each one carries what a reader needs without the
+// step's row beside it. The terminal view and the PR comment build their rows
+// separately, under the step's own row, and leave the percent to that row.
 func ProgressRowsPerStatement(databaseType, applyID string, tables []*apitypes.TableProgressResponse) []*apitypes.TableProgressResponse {
 	out := make([]*apitypes.TableProgressResponse, 0, len(tables))
 	for _, t := range tables {
@@ -139,6 +146,9 @@ func ProgressRowsPerStatement(databaseType, applyID string, tables []*apitypes.T
 				TaskID:       t.TaskID,
 				StartedAt:    t.StartedAt,
 				CompletedAt:  t.CompletedAt,
+			}
+			if state.IsState(t.Status, state.Apply.Completed) {
+				row.PercentComplete = t.PercentComplete
 			}
 			if stmt.CarriesStep {
 				copied := *t

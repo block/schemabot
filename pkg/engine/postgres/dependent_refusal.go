@@ -21,6 +21,12 @@ type refusalCause struct {
 	steps  []string
 }
 
+// equal reports whether two causes say the same thing, so a reason refused
+// on several operations is named once.
+func (c refusalCause) equal(other refusalCause) bool {
+	return c.blocks == other.blocks && slices.Equal(c.steps, other.steps)
+}
+
 // commitThenPlan ends a recipe that runs in one transaction outside
 // SchemaBot: the transaction is every step before it, and the plan that
 // follows sees the change already made.

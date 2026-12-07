@@ -19,6 +19,7 @@ CREATE TABLE `checks` (
   `plan_refused` tinyint(1) NOT NULL DEFAULT '0',
   `planned_through_request_id` bigint NOT NULL DEFAULT '0',
   `aggregate_render` json DEFAULT NULL,
+  `write_revision` bigint NOT NULL DEFAULT '0',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),

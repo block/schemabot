@@ -272,7 +272,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// The server records one attempt's error with and without the
 		// failed table's name in front, so the shown reason changes only
 		// when the error does, never between the two forms.
-		if presentation.TableTaskError(msg.errorMsg, tableNames(msg.tables)...) != presentation.TableTaskError(m.applyError, tableNames(msg.tables)...) {
+		if presentation.TableTaskError(msg.errorMsg, tableNames(msg.engine, msg.tables)...) != presentation.TableTaskError(m.applyError, tableNames(msg.engine, msg.tables)...) {
 			m.applyError = msg.errorMsg
 		}
 		m.buildWork = msg.buildWork

@@ -576,10 +576,14 @@ func (c *LocalClient) physicalNamespace(namespace string) (string, error) {
 	}
 	physical, ok := c.config.SchemaOverrides[namespace]
 	if !ok {
+		// The overrides are the namespaces the target serves, named as callers
+		// know them, so they are what a pull of an unserved name is told to use.
+		served := slices.Sorted(maps.Keys(c.config.SchemaOverrides))
+		missing := &engine.MissingNamespaceError{Namespace: namespace, Available: served}
 		if c.config.Type == storage.DatabaseTypeMySQL {
-			return "", fmt.Errorf("target does not authorize MySQL namespace %q; configured schema overrides map only %v", namespace, slices.Sorted(maps.Keys(c.config.SchemaOverrides)))
+			return "", fmt.Errorf("target does not authorize MySQL namespace %q; configured schema overrides map only %v: %w", namespace, served, missing)
 		}
-		return "", fmt.Errorf("target does not authorize namespace %q; configured schema overrides map only %v", namespace, slices.Sorted(maps.Keys(c.config.SchemaOverrides)))
+		return "", fmt.Errorf("target does not authorize namespace %q; configured schema overrides map only %v: %w", namespace, served, missing)
 	}
 	c.logger.Debug("resolved schema override for namespace",
 		"database", c.config.Database,
@@ -679,7 +683,27 @@ func (c *LocalClient) canonicalizePlanResult(result *engine.PlanResult) error {
 		}
 		exempt.Namespace = canonical
 	}
+	for i, namespace := range result.IgnoredManagedNamespaces {
+		canonical, err := c.canonicalNamespace(namespace)
+		if err != nil {
+			return fmt.Errorf("canonicalize ignored managed namespace: %w", err)
+		}
+		result.IgnoredManagedNamespaces[i] = canonical
+	}
+	slices.Sort(result.IgnoredManagedNamespaces)
 	return nil
+}
+
+// canonicalNamespaceIfMapped is canonicalNamespace for a caller that treats a
+// physical namespace no override maps as not SchemaBot's, rather than as an
+// error.
+func (c *LocalClient) canonicalNamespaceIfMapped(namespace string) (string, bool) {
+	for canonical, physical := range c.config.SchemaOverrides {
+		if physical == namespace {
+			return canonical, true
+		}
+	}
+	return "", false
 }
 
 // remapsPostgresNamespaces reports whether this target translates canonical
@@ -1010,7 +1034,7 @@ func (c *LocalClient) pullSchemaFromEngine(ctx context.Context, req *ternv1.Pull
 func (c *LocalClient) missingMappedNamespaceRefusal(namespace string, missing *engine.MissingNamespaceError, cause error) error {
 	c.logger.Warn("PostgreSQL pull refused: the schema a schema override maps to does not exist on the target",
 		"database", c.config.Database, "namespace", namespace, "physical_schema", missing.Namespace, "error", cause)
-	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(&engine.ConfigurationRefusalError{Err: cause},
 		"namespace %q maps through the target's schema overrides to a schema that does not exist on the target. "+
 			"Create the mapped schema on the target, or correct the schema override for %q in the server config; the server log names the schema",
 		namespace, namespace)}
@@ -1029,6 +1053,51 @@ func (c *LocalClient) unmappedNamespaceRefusal(namespace string, cause error) er
 	}
 	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(cause,
 		"namespace %q is not one this target serves. Pull one of %s", namespace, strings.Join(served, ", "))}
+}
+
+// namespaceIsRequestedDatabase reports whether a MySQL pull connects to the
+// database its caller named, so a database the server confirms is absent is the
+// caller's to correct. A target whose DSN names its database, or whose schema
+// overrides map the namespace to a database of their own, chose the database
+// itself: its absence is a fault of the target, which keeps its authentication
+// classification so the operator is sent to the configuration.
+func (c *LocalClient) namespaceIsRequestedDatabase() bool {
+	if len(c.config.SchemaOverrides) > 0 {
+		return false
+	}
+	bound, err := mysqlDSNHasDatabase(c.config.TargetDSN)
+	if err != nil {
+		// The DSN already parsed to open this connection, so this is not
+		// reachable; treating the database as the target's keeps the refusal
+		// from blaming the caller for a fault in the configuration.
+		c.logger.Warn("inspect MySQL target DSN for the database a pull connects to", "database", c.config.Database, "error", err)
+		return false
+	}
+	return !bound
+}
+
+// missingMySQLNamespaceRefusal answers a pull of a namespace the MySQL server
+// confirmed does not exist. The answer names the schemas the target's own
+// session can see, so the caller picks one instead of retrying a name that is
+// refused every time. A target that refuses to list them still gets the
+// refusal, without the list.
+func (c *LocalClient) missingMySQLNamespaceRefusal(ctx context.Context, namespace string, cause error) error {
+	missing := &engine.MissingNamespaceError{Namespace: namespace}
+	listDSN, err := mysqlDSNWithDatabase(c.config.TargetDSN, "")
+	if err == nil {
+		var available []string
+		if available, err = c.listMySQLPullNamespaces(ctx, listDSN); err == nil {
+			missing.Available = available
+		}
+	}
+	if err != nil {
+		c.logger.Warn("MySQL pull could not list the schemas the target has; the refusal of the requested namespace will not name them",
+			"database", c.config.Database, "namespace", namespace, "error", err)
+	}
+	c.logger.Warn("MySQL pull refused: the requested namespace does not exist on the target",
+		"database", c.config.Database, "namespace", namespace, "available_count", len(missing.Available), "error", cause)
+	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(fmt.Errorf("%w: %w", missing, cause),
+		"namespace %q does not exist. Pull again without a namespace to get every namespace", namespace)}
 }
 
 // canonicalNameOf returns the namespace a caller knows a physical schema by,
@@ -1087,11 +1156,17 @@ func (c *LocalClient) discoverPullNamespaces(ctx context.Context) ([]string, err
 		return namespaces, nil
 	}
 
+	return c.listMySQLPullNamespaces(ctx, c.config.TargetDSN)
+}
+
+// listMySQLPullNamespaces lists the schemas the session of dsn can see, without
+// the reserved ones, in name order.
+func (c *LocalClient) listMySQLPullNamespaces(ctx context.Context, dsn string) ([]string, error) {
 	attrs := []any{"database", c.config.Database}
-	attrs = append(attrs, dsnLogAttrs(c.config.TargetDSN)...)
+	attrs = append(attrs, dsnLogAttrs(dsn)...)
 	c.logger.Info("LocalClient.PullSchema: discovering live namespaces", attrs...)
 
-	db, err := mysqlconn.Open(c.config.TargetDSN)
+	db, err := mysqlconn.Open(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database target for namespace discovery: %w", err)
 	}
@@ -1181,6 +1256,9 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
 	if err := db.PingContext(ctx); err != nil {
+		if targetauth.Classify(err) == targetauth.AuthNoDatabase && c.namespaceIsRequestedDatabase() {
+			return nil, c.missingMySQLNamespaceRefusal(ctx, namespace, err)
+		}
 		return nil, fmt.Errorf("ping database %s namespace %s for schema pull: %w", c.config.Database, namespace, targetauth.Wrap(err))
 	}
 
@@ -1665,7 +1743,8 @@ func (c *LocalClient) credentialsForMySQLPullNamespace(namespace string) (*engin
 	}
 	if database != "" {
 		if database != namespace {
-			return nil, "", fmt.Errorf("target DSN database %q does not match requested namespace %q", database, namespace)
+			missing := &engine.MissingNamespaceError{Namespace: namespace, Available: []string{database}}
+			return nil, "", fmt.Errorf("target DSN database %q does not match requested namespace %q: %w", database, namespace, missing)
 		}
 		return c.credentials(), namespace, nil
 	}
@@ -1770,6 +1849,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			// An entry that names no table drops nothing, so a clean plan
 			// is also where it has to be reported.
 			UnmatchedDropTables: result.UnmatchedDropTables,
+			// An ignore_namespaces entry that keeps a retired namespace out
+			// of the plan excludes something even when nothing else changes.
+			IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 			// A plan with nothing to run can still carry a finding, such as
 			// an enum label the file dropped that stays on the type.
 			LintViolations: protoLintViolations(result.LintViolations),
@@ -1815,14 +1897,15 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 
 	changes, violations, protoShards := c.planResultToProtoChanges(result)
 	return &ternv1.PlanResponse{
-		PlanId:              result.PlanID,
-		Engine:              c.protoEngine(),
-		Changes:             changes,
-		LintViolations:      violations,
-		Shards:              protoShards,
-		ExistingCopies:      c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
-		ExemptTables:        protoExemptTables(result.ExemptTables),
-		UnmatchedDropTables: result.UnmatchedDropTables,
+		PlanId:                   result.PlanID,
+		Engine:                   c.protoEngine(),
+		Changes:                  changes,
+		LintViolations:           violations,
+		Shards:                   protoShards,
+		ExistingCopies:           c.protoExistingCopies(result, c.runningCopiesForPlan(ctx, result, req.Environment, localPlanTarget(req, c.config.Database))),
+		ExemptTables:             protoExemptTables(result.ExemptTables),
+		UnmatchedDropTables:      result.UnmatchedDropTables,
+		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 	}, nil
 }
 
@@ -2033,6 +2116,10 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// every member's diff says so, so each member reports its own.
 		UnmatchedDropTables: result.UnmatchedDropTables,
 		ExemptTables:        protoExemptTables(result.ExemptTables),
+		// The caller treats an ignore_namespaces entry as excluding something
+		// when any member's diff kept a namespace it managed out, so each
+		// member reports its own.
+		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 	}, nil
 }
 
@@ -2186,6 +2273,10 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		if c.config.Type == storage.DatabaseTypePostgres {
 			if history := c.newAppliedHistory(req.Environment); history != nil {
 				planReq.AppliedSchemaFiles = history.LastApplied
+				if req.GetReportUnmanagedNamespaces() {
+					planReq.NamespacesManaged = history.managedNamespacesFunc(
+						slices.Concat(req.GetIgnoredNamespaces(), req.GetIgnoreNamespaces()), req.GetUnselectedNamespaces(), req.GetSelectedNamespaces())
+				}
 			}
 		}
 		result, err := eng.Plan(ctx, planReq)
@@ -2299,7 +2390,8 @@ type appliedHistory struct {
 	environment string
 
 	mu        sync.Mutex
-	completed []*storage.Apply // nil until the applies are first read
+	loaded    bool             // whether completed holds the applies, possibly none
+	completed []*storage.Apply // the completed applies, newest first
 	next      int              // the next apply in completed to read
 	found     map[string]*schema.Namespace
 }
@@ -2336,30 +2428,116 @@ func (h *appliedHistory) LastApplied(ctx context.Context, namespace string) (*sc
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	files, _, err := h.lookup(ctx, stored)
+	return files, err
+}
+
+// lookup returns the files of the newest completed apply that addressed the
+// canonical namespace stored, and whether any did. The caller holds h.mu.
+func (h *appliedHistory) lookup(ctx context.Context, stored string) (*schema.Namespace, bool, error) {
+	c := h.client
 	if files, ok := h.found[stored]; ok {
-		return files, nil
+		return files, true, nil
 	}
-	if h.completed == nil {
+	if !h.loaded {
 		applies, err := c.storage.Applies().GetByDatabase(ctx, c.config.Database, c.config.Type, h.environment)
 		if err != nil {
-			return nil, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
+			return nil, false, fmt.Errorf("load the applies of database %q in %s: %w", c.config.Database, h.environment, err)
 		}
 		h.completed = completedNewestFirst(applies)
+		h.loaded = true
 	}
 	for h.next < len(h.completed) {
 		apply := h.completed[h.next]
 		if err := h.read(ctx, apply); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		h.next++
 		if files, ok := h.found[stored]; ok {
-			return files, nil
+			return files, true, nil
 		}
 	}
 	c.logger.Debug("no completed apply addressed the namespace; its files are read as written",
 		"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment,
 		"namespace", stored, "applies_read", len(h.completed))
-	return nil, nil
+	return nil, false, nil
+}
+
+// managedNamespacesFunc is the plan's engine.NamespacesManaged. The ignored
+// list is the plan's ignore_namespaces, resolved for the environment, and
+// unselected and selected are the target entry's selection, all in the
+// canonical names the schema files use. They are the whole policy the config
+// states, not the namespaces the current files still hold, so a namespace
+// whose directory is gone is withheld the same way it was while the directory
+// existed.
+func (h *appliedHistory) managedNamespacesFunc(ignored, unselected, selected []string) engine.NamespacesManaged {
+	return func(ctx context.Context, namespaces []string) (engine.ManagedNamespaces, error) {
+		managed, ignoredManaged, err := h.Managed(ctx, namespaces, ignored, unselected, selected)
+		if err != nil {
+			return engine.ManagedNamespaces{}, err
+		}
+		return engine.ManagedNamespaces{Managed: managed, Ignored: ignoredManaged}, nil
+	}
+}
+
+// withheldFromTarget reports whether the target's entry leaves the canonical
+// namespace to another target: it names the namespace as unselected, or selects
+// namespaces and this is not among them.
+func withheldFromTarget(namespace string, unselected, selected []string) bool {
+	return slices.Contains(unselected, namespace) || (len(selected) > 0 && !slices.Contains(selected, namespace))
+}
+
+// Managed returns the namespaces, among those the engine names (physical names
+// on its side), that SchemaBot managed on this route: a completed apply
+// addressed one. A namespace the target does not select is never returned. A
+// namespace ignore_namespaces withholds is never among managed; when a
+// completed apply addressed it, it is returned in ignoredManaged instead, so
+// the engine can report it when it still holds a table the notice would have
+// named. Both lists use the engine's names. The applies are read by one walk that stops when
+// every name is found.
+func (h *appliedHistory) Managed(ctx context.Context, namespaces, ignored, unselected, selected []string) (managed, ignoredManaged []string, err error) {
+	c := h.client
+	stored := make(map[string]string, len(namespaces)) // canonical -> the engine's name
+	for _, namespace := range namespaces {
+		canonical := namespace
+		if c.remapsPostgresNamespaces() {
+			var ok bool
+			if canonical, ok = c.canonicalNamespaceIfMapped(namespace); !ok {
+				c.logger.Debug("namespace is not one this target maps; SchemaBot never managed it",
+					"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", namespace)
+				continue
+			}
+		}
+		if withheldFromTarget(canonical, unselected, selected) {
+			c.logger.Debug("namespace is left to another target by the targets entry; no notice for it",
+				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", canonical)
+			continue
+		}
+		stored[canonical] = namespace
+	}
+	if len(stored) == 0 {
+		return nil, nil, nil
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, canonical := range slices.Sorted(maps.Keys(stored)) {
+		_, applied, lookupErr := h.lookup(ctx, canonical)
+		if lookupErr != nil {
+			return nil, nil, lookupErr
+		}
+		if !applied {
+			continue
+		}
+		if slices.Contains(ignored, canonical) {
+			c.logger.Debug("namespace is ignored by ignore_namespaces; no notice for it",
+				"database", c.config.Database, "database_type", c.config.Type, "environment", h.environment, "namespace", canonical)
+			ignoredManaged = append(ignoredManaged, stored[canonical])
+			continue
+		}
+		managed = append(managed, stored[canonical])
+	}
+	return managed, ignoredManaged, nil
 }
 
 // read remembers each namespace apply's plans on this deployment addressed
@@ -2398,6 +2576,11 @@ func (c *LocalClient) appliedPlanIDs(ctx context.Context, apply *storage.Apply) 
 		return nil, fmt.Errorf("load the operations of completed apply %s on database %q: %w", apply.ApplyIdentifier, c.config.Database, err)
 	}
 	if len(ops) == 0 {
+		if apply.Deployment != "" && apply.Deployment != c.config.Database {
+			c.logger.Debug("completed apply ran on another deployment; it adds no schema files last applied",
+				append(apply.LogAttrs(), "operation_deployment", c.config.Database)...)
+			return nil, nil
+		}
 		return []int64{apply.PlanID}, nil
 	}
 	var planIDs []int64
