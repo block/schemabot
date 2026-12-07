@@ -1711,7 +1711,7 @@ func (ic *InstallationClient) fetchPRFiles(ctx context.Context, repo string, pr 
 		opts.Page = readResult.resp.NextPage
 	}
 
-	scope := ic.schemaSymlinkScope(repo)
+	scope := ic.managedConfigScope(repo)
 	if !slices.ContainsFunc(allFiles, func(file PRFile) bool { return mayBeSchemaSymlink(file, scope) }) {
 		// Every path is named like a schema input, changed by more than one
 		// line, or outside every configured schema directory, so none can be
@@ -1772,7 +1772,7 @@ func (ic *InstallationClient) FetchChangedFilesBetween(ctx context.Context, repo
 	}
 	// The comparison is linear, so base is the commit the change was made
 	// from.
-	if err := ic.markSymlinks(ctx, repo, ChangeRange{Base: base, Head: head}, files, ic.schemaSymlinkScope(repo)); err != nil {
+	if err := ic.markSymlinks(ctx, repo, ChangeRange{Base: base, Head: head}, files, ic.managedConfigScope(repo)); err != nil {
 		return nil, fmt.Errorf("find which files changed between %s and %s in %s are symlinks: %w", base, head, repo, err)
 	}
 	return files, nil
@@ -1807,21 +1807,22 @@ func (s pathScope) contains(p string) bool {
 	return !s.bounded || pathInsideAny(p, s.dirs)
 }
 
-// schemaSymlinkScope returns where a changed path can be a schema symlink in
-// repo. A schema symlink sits in a config directory or under its schema root,
-// which stays inside the config directory, and every config directory a
-// database accepts from the repo lies in one of the database's configured
-// schema directories. So when the server's directory configuration provably
-// covers every config location for the repo, a path outside those
-// directories is not a schema symlink, and its mode is never read. Without
-// such configuration every path is admitted.
-func (ic *InstallationClient) schemaSymlinkScope(repo string) pathScope {
+// managedConfigScope returns the directories a config this server manages can
+// live in for repo. Every config directory a database accepts from the repo
+// lies in one of the database's configured schema directories, and a schema
+// symlink sits in a config directory or under its schema root, which stays
+// inside the config directory. So when the server's directory configuration
+// provably covers every config location for the repo, a path outside those
+// directories is not a schema symlink, its mode is never read, and a walk up
+// from a removed schema file there finds no config this server manages (see
+// FindConfigsForPRFiles). Without such configuration every path is admitted.
+func (ic *InstallationClient) managedConfigScope(repo string) pathScope {
 	if ic.configDirHints == nil {
 		return pathScope{}
 	}
 	dirs, exhaustive := ic.configDirHints.SchemaDirHintsForRepo(repo)
 	if !exhaustive {
-		ic.logger.Debug("a database accepts configs from the repository outside any configured schema directory, so every changed path that could be a symlink is read",
+		ic.logger.Debug("a database accepts configs from the repository outside any configured schema directory, so every changed path that could be a symlink is read and every directory above a changed schema file is probed",
 			"repo", repo, "schema_dirs", len(dirs))
 		return pathScope{}
 	}
@@ -2059,7 +2060,11 @@ func (ic *InstallationClient) nearestConfigDir(ctx context.Context, repo, ref, d
 // directory, or "" when the target could not be resolved.
 func (ic *InstallationClient) symlinkTargetIsDirectory(ctx context.Context, repo, ref, linkPath string, entry TreeEntry, levelCache map[string][]TreeEntry) (isDirectory bool, targetDir string, err error) {
 	for range maxSymlinkHops {
-		target, err := ic.FetchBlobContent(ctx, repo, entry.SHA)
+		// Links that name the same target share one blob, so a read is kept
+		// by SHA for every link in the change and for later passes.
+		target, err := ic.cachedBlobContent(ctx, repo, entry.SHA, func(ctx context.Context) (string, error) {
+			return ic.FetchBlobContent(ctx, repo, entry.SHA)
+		})
 		if err != nil {
 			return false, "", fmt.Errorf("read the target of symlink %s: %w", linkPath, err)
 		}
