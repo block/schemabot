@@ -268,14 +268,14 @@ func TestExecuteStart_CommandJoiningAPendingStartIsAnsweredOnceItSettles(t *test
 	})
 }
 
-// settlingStartControlStore settles the apply's pending start just before a
+// settlingControlStore completes the apply's pending request just before a
 // metadata write locks it, the way a driver on another pod does between the
-// intake's read of the pending start and its join.
-type settlingStartControlStore struct {
+// intake's read of the pending request and its join.
+type settlingControlStore struct {
 	*memoryControlRequestStore
 }
 
-func (s *settlingStartControlStore) UpdateMetadata(ctx context.Context, applyID int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+func (s *settlingControlStore) UpdateMetadata(ctx context.Context, applyID int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
 	if err := s.CompletePending(ctx, applyID, op); err != nil {
 		return false, err
 	}
@@ -332,7 +332,7 @@ func TestExecuteStart_JoinNeverReArmsAStartThatSettled(t *testing.T) {
 	_, err := f.send(t, first)
 	require.NoError(t, err)
 	settledRevision := f.stored(t).Revision
-	f.svc.storage.(*mockStorageWithApplyStores).controls = &settlingStartControlStore{memoryControlRequestStore: f.control}
+	f.svc.storage.(*mockStorageWithApplyStores).controls = &settlingControlStore{memoryControlRequestStore: f.control}
 
 	resp, err := f.send(t, second)
 	require.NoError(t, err)

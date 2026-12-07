@@ -62,6 +62,9 @@ func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 func (m *mockStorage) ArtifactReleases() storage.ArtifactReleaseStore {
 	return noArtifactReleases{}
 }
+func (m *mockStorage) WriteCutoff(context.Context) (time.Time, error) {
+	return time.Time{}, errors.New("mockStorage has no clock")
+}
 func (m *mockStorage) Ping(ctx context.Context) error { return m.pingErr }
 func (m *mockStorage) Close() error                   { return nil }
 

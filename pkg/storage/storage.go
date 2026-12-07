@@ -171,6 +171,15 @@ type Storage interface {
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
 
+	// WriteCutoff returns a time on the database's clock that splits row
+	// writes by their updated_at: a row whose updated_at is before the
+	// returned time was last written before WriteCutoff returned, and a write
+	// that starts after it returns stamps updated_at at or after it. Where
+	// writes stamp updated_at more coarsely than the clock, it waits for the
+	// clock to reach the next stamp value, so it can take up to one stamp
+	// interval.
+	WriteCutoff(ctx context.Context) (time.Time, error)
+
 	// Ping verifies the database connection is alive.
 	Ping(ctx context.Context) error
 
@@ -403,6 +412,15 @@ type CheckStore interface {
 	// exists for the target.
 	MarkCancelledApplyFailed(ctx context.Context, check *Check, apply *Apply) (bool, error)
 
+	// ClearOutcomePublishToken records that the apply outcome the row's
+	// OutcomePublishToken names is owed no further publish: the GitHub Check
+	// Run shows it, or nothing gates the PR on it. It clears the token
+	// only while the row still carries the one given, so an outcome written
+	// after the caller read the row stays owed. Stored check state is
+	// otherwise unchanged, updated_at included. Returns true when the token
+	// was cleared.
+	ClearOutcomePublishToken(ctx context.Context, check *Check, token string) (bool, error)
+
 	// Get returns stored check state by its unique key (PR + env + database), or nil if not found.
 	Get(ctx context.Context, repo string, pr int, environment, dbType, database string) (*Check, error)
 
@@ -496,12 +514,13 @@ type CheckStore interface {
 	ListRemovableOnPRClose(ctx context.Context, repo string, pr int, merged bool) ([]*Check, error)
 
 	// DeleteListedIfUnchanged deletes each row ListRemovableOnPRClose listed
-	// only while every column it was listed with, updated_at included, is
-	// unchanged, and returns the rows it kept because they were written since
-	// the listing. A row is compared and deleted under its row lock, so a
-	// write after the comparison cannot be deleted. A listed row already gone
-	// is neither deleted nor kept, and a row inserted since the listing is
-	// never touched.
+	// only while every column it was listed with, updated_at and the write
+	// revision included, is unchanged, and returns the rows it kept because
+	// they were written since the listing, even when a write stored the values
+	// the row already held. A row is compared and deleted under its row lock,
+	// so a write after the comparison cannot be deleted. A listed row already
+	// gone is neither deleted nor kept, and a row inserted since the listing
+	// is never touched.
 	DeleteListedIfUnchanged(ctx context.Context, listed []*Check) (kept []*Check, err error)
 }
 
@@ -1726,6 +1745,20 @@ type ApplyStore interface {
 	// recently updated first.
 	FindTerminalWithInProgressCheck(ctx context.Context, limit int) ([]*Apply, error)
 
+	// FindTerminalWithUnpublishedCheck returns GitHub-backed applies in a
+	// terminal state (stopped excluded) that are the newest apply for a
+	// target whose completed stored check state still carries an
+	// OutcomePublishToken: the outcome is stored, but no aggregate fold is
+	// known to have published it on the GitHub Check Run. A row qualifies
+	// once it has gone unchanged for settledFor, so a publisher still
+	// delivering the outcome is not raced, and only within
+	// UnpublishedOutcomeLookback of that write. Zero settledFor disables the
+	// floor. Returns at most limit applies with an ID above afterApplyID, in
+	// ID order, so a caller that passes the last ID of a full page and zero
+	// after a short one gives every owed row a turn, however many keep
+	// failing to publish. Zero afterApplyID starts from the first.
+	FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, afterApplyID int64, limit int) ([]*Apply, error)
+
 	// GetByPR returns all applies for a PR.
 	GetByPR(ctx context.Context, repo string, pr int) ([]*Apply, error)
 
@@ -2211,6 +2244,14 @@ const SummaryClaimStaleAfter = 2 * time.Minute
 // reconcile pass, so the window is what lets a summary whose publish failed
 // during a long GitHub outage still be posted once GitHub recovers.
 const MissingSummaryLookback = 24 * time.Hour
+
+// UnpublishedOutcomeLookback is how long after its outcome was stored a check
+// whose GitHub Check Run never showed that outcome stays eligible for terminal
+// check reconciliation. The window lets the outcome publish once a long GitHub
+// outage ends. Past it the Check Run keeps what it last showed, which for a
+// finished apply is still "in progress" and still blocks merge, until the next
+// fold of the PR's aggregate.
+const UnpublishedOutcomeLookback = 24 * time.Hour
 
 // PlanCommentStore tracks plan comments posted on PRs so a newer plan comment
 // for the same database can retire the ones it supersedes — minimizing a

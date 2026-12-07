@@ -58,7 +58,9 @@ const (
 	// of being rescheduled forever. A PR comment command this release does not
 	// drive is rescheduled without spending an attempt for the same window,
 	// so a rolling deploy has time to bring up a pod that drives it, and a
-	// release that never arrives still ends the delivery.
+	// release that never arrives still ends the delivery. A PR close cleanup
+	// that cannot read the live PR because GitHub is unavailable waits for
+	// GitHub without spending an attempt for the same window.
 	unchargedRefusalWindow = 3 * time.Hour
 
 	// primaryRateLimitRetryJitter is the most a delivery that waited out a
@@ -508,6 +510,14 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			retryAt = now.Add(durableWebhookRetryWait(1, jitter))
 			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
 			outcome = "command_not_driven_deferred"
+		case closeCleanupWaitsForGitHub(retry, processErr, event, now):
+			// Close cleanup could not read the live PR, so it released
+			// nothing. Spending attempts on a GitHub outage would dead-letter
+			// the delivery with the PR's lock still held, so the wait costs
+			// no attempt and backs off with the delivery's age.
+			retryAt = githubOutageRetryAt(event, now, jitter)
+			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
+			outcome = "github_unavailable_deferred"
 		case event.Attempts < maxDurableWebhookAttempts:
 			// event.Attempts already counts this claim, so the first failure
 			// waits the base delay and each later one waits twice as long,
@@ -531,6 +541,12 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 				"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
 				"action", event.Action, "repo", event.Repository, "pr", event.PullRequest,
 				"attempts", event.Attempts, "error", processErr)
+			if isPRCloseDelivery(event) {
+				// Nothing runs the close cleanup again, so the operator has to.
+				h.logger.Error("PR close cleanup gave up: the PR's locks and plan check state stay held until an operator releases them with schemabot unlock",
+					"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest,
+					"attempts", event.Attempts, "error", processErr)
+			}
 			markErr = store.MarkFailed(finishCtx, event.ID, event.LeaseToken, processErr.Error(), nil)
 			outcome = "failed"
 			notifyTerminalCommand = true
@@ -606,7 +622,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		// An uncharged deferral gave back the attempt its claim consumed, so
 		// log the count the row now holds, as logQuotaReserveRetry does.
 		attempts := event.Attempts
-		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" || outcome == "command_not_driven_deferred" {
+		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" || outcome == "command_not_driven_deferred" || outcome == "github_unavailable_deferred" {
 			attempts--
 		}
 		recordedAttrs := []any{
@@ -836,8 +852,7 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 	// is when the reads go out again.
 	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](processErr); ok {
 		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
-			"SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. "+
-				"Comment the command again after the quota resets at "+quotaResetTime(refusal.ResetAt)+".")
+			quotaReservedCommandMessage(refusal.ResetAt))
 		return
 	}
 	// A pull request past GitHub's changed-file cap fails the same way on
@@ -845,8 +860,7 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 	// another run.
 	if errors.Is(processErr, ghclient.ErrPRFilesIncomplete) {
 		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
-			"SchemaBot could not complete this command. "+prFileCapExceededSentence+
-				" Running the command again returns the same list. "+prFileCapSplitAdvice)
+			prFileCapCommandMessage)
 		return
 	}
 	// A remote data plane that never answered is named by its deployment and
@@ -1128,6 +1142,13 @@ func (h *Handler) processDurablePullRequestClosed(ctx context.Context, event *st
 	}
 	ran, err := h.runPRCloseCleanup(ctx, repo, pr, installationID, payload.PullRequest.Merged)
 	if err != nil {
+		if closeCleanupGitHubUnavailable(err) {
+			// Nothing was released or deleted, and the lock stays held until a
+			// live read proves the PR is still closed.
+			h.logger.Warn("durable pull_request close cleanup is waiting for GitHub: the live PR cannot be read, so its locks and check state stay until GitHub answers",
+				"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "received_at", event.ReceivedAt, "error", err)
+			return true, fmt.Errorf("pr close cleanup for durable delivery %s (%s#%d): %w: %w", event.DeliveryID, repo, pr, errCloseCleanupGitHubUnavailable, err)
+		}
 		return true, fmt.Errorf("pr close cleanup for durable delivery %s (%s#%d): %w", event.DeliveryID, repo, pr, err)
 	}
 	if !ran {
