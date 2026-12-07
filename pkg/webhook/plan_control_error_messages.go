@@ -48,7 +48,7 @@ func planReconciliationFailureMessage(err error, database string) string {
 	if closed, ok := errors.AsType[*closedPRRefreshError](err); ok {
 		return closed.Error()
 	}
-	if message, ok := prFilesRetryCannotClearMessage(err, "plan"); ok {
+	if message, ok := prFilesRetryCannotClearMessage(err); ok {
 		return message
 	}
 	if database == "" {
@@ -62,16 +62,15 @@ func planReconciliationFailureMessage(err error, database string) string {
 // the command again cannot clear right away. A pull request past GitHub's
 // changed-file cap fails the same way on every attempt, so its line says to
 // split the pull request, and a quota reserve refusal names when the reads go
-// out again. command is the command that did not start, "plan" or "apply". It
-// reports false for every other failure, whose line the caller writes.
-func prFilesRetryCannotClearMessage(err error, command string) (string, bool) {
+// out again. Both lines are the ones every other command failure shows for the
+// same cause. It reports false for every other failure, whose line the caller
+// writes.
+func prFilesRetryCannotClearMessage(err error) (string, bool) {
 	if errors.Is(err, ghclient.ErrPRFilesIncomplete) {
-		return "SchemaBot cannot " + command + " this pull request. " + prFileCapExceededSentence +
-			" Running the command again returns the same list. " + prFileCapSplitAdvice, true
+		return prFileCapCommandMessage, true
 	}
 	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](err); ok {
-		return "SchemaBot is holding back its remaining GitHub API quota for check runs, so the " + command + " did not start. " +
-			"Comment the command again after the quota resets at " + quotaResetTime(refusal.ResetAt) + ".", true
+		return quotaReservedCommandMessage(refusal.ResetAt), true
 	}
 	return "", false
 }

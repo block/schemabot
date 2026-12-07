@@ -97,8 +97,9 @@ var (
 	// ErrConfigDiscoveryTruncated is the config-discovery case of
 	// ErrGitTreeTruncated, which it wraps: the tree was truncated and the
 	// server-configured schema directories could not bound where a
-	// schemabot.yaml may live, so no scoped probe could stand in for the
-	// whole-repository scan. Schema-file loading below an already discovered
+	// schemabot.yaml may live, either because they leave it open or because
+	// one of them is itself too large to list, so no scoped probe could stand
+	// in for the whole-repository scan. Schema-file loading below an already discovered
 	// config returns the bare ErrGitTreeTruncated instead, so callers can tell
 	// "could not find the config" from "found it, could not list its files".
 	ErrConfigDiscoveryTruncated = fmt.Errorf("%w; the configured schema directories do not bound where schemabot.yaml may live", ErrGitTreeTruncated)
@@ -477,6 +478,12 @@ func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, 
 	levelCache := make(map[string][]TreeEntry)
 	for _, dir := range dirs {
 		entries, found, err := ic.fetchGitSubtreeCached(ctx, repo, ref, dir, levelCache)
+		if errors.Is(err, ErrGitTreeTruncated) {
+			// A configured directory too large to list leaves where a config
+			// may live as open as the truncated repository tree did, and only
+			// a narrower allowed_dirs entry, not the author, can bound it.
+			return nil, fmt.Errorf("scan configured schema dir %s: %w: %w", dir, ErrConfigDiscoveryTruncated, err)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("scan configured schema dir %s: %w", dir, err)
 		}

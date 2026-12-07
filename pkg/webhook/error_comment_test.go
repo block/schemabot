@@ -17,6 +17,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -250,7 +251,7 @@ func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
 		{
 			name: "schema directory past GitHub's directory listing cap",
 			err:  ghclient.ErrDirListingCapped,
-			want: "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. Move every file that is not a `.sql` schema file out of that directory, then push a commit.",
+			want: "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. Keep `schemabot.yaml`, the `.sql` files, and their subdirectories there, move everything else out, then push a commit. If the schema files alone fill the listing, no commit can fix it; ask a SchemaBot operator.",
 		},
 		{
 			name: "no config",
@@ -295,6 +296,20 @@ func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
 			assert.NotContains(t, body, "services/orders")
 			assert.NotContains(t, body, "abc123")
 			assert.NotContains(t, body, tc.err.Error())
+
+			// A multi-environment plan shows the same line in the section of
+			// the environment that failed.
+			multi := templates.RenderMultiEnvPlanComment(templates.MultiEnvPlanCommentData{
+				Database:     "orders",
+				DatabaseType: "mysql",
+				IsMySQL:      true,
+				Environments: []string{"staging", "production"},
+				Errors:       map[string]string{"production": userFacingError(err)},
+				Plans:        map[string]*templates.PlanCommentData{},
+			})
+			assert.Contains(t, multi, "### Production\n\n\n> "+glyph.Failed+" **Error:** "+html.EscapeString(tc.want))
+			assert.NotContains(t, multi, "services/orders")
+			assert.NotContains(t, multi, tc.err.Error())
 		})
 	}
 }
