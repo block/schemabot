@@ -1190,7 +1190,7 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 			"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 			"environment", environment, "plan_id", plan.PlanIdentifier, "command", action.RollbackConfirm, "error", err)
 		h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-			fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in %s, so nothing ran. %s", ui.CodeSpan(environment), rollbackRetryAdvice))
+			fmt.Sprintf("SchemaBot could not check whether this rollback plan already ran in %s, so nothing ran. %s", ui.CodeSpan(environment), rerunAdvice))
 		return true, true, fmt.Errorf("rollback-confirm command look up apply for rollback plan %s %s#%d: %w", plan.PlanIdentifier, repo, pr, err)
 	}
 	if existing == nil {
@@ -1218,7 +1218,7 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 			h.logger.Error("rollback-confirm could not read whether the running rollback apply's check and progress comment are in place; nothing was posted",
 				append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", err)...)
 			h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-				fmt.Sprintf("The rollback for %s in %s is already running, but SchemaBot could not check whether its required status check and progress comment are in place. %s", ui.CodeSpan(plan.Database), ui.CodeSpan(environment), rollbackRetryAdvice))
+				fmt.Sprintf("The rollback for %s in %s is already running, but SchemaBot could not check whether its required status check and progress comment are in place. %s", ui.CodeSpan(plan.Database), ui.CodeSpan(environment), rerunAdvice))
 			return true, true, fmt.Errorf("rollback-confirm command read start state of running rollback apply %s %s#%d: %w",
 				existing.ApplyIdentifier, repo, pr, err)
 		}
