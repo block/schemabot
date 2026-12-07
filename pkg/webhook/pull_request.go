@@ -303,7 +303,8 @@ func autoPlanContext(parent context.Context) (context.Context, context.CancelFun
 }
 
 // aggregateFoldTimeout bounds one aggregate fold that runs outside an auto-plan
-// run: a participant re-fold, or the fold of a PR with no managed schema.
+// run: a participant re-fold, the fold of a PR with no managed schema, or the
+// stale-check cleanup that folds a PR which no longer plans any database.
 const aggregateFoldTimeout = 30 * time.Second
 
 // aggregateFoldContext returns the bounded work context for an aggregate fold
@@ -1546,7 +1547,7 @@ func (h *Handler) cleanupStaleChecks(repo string, pr int, headSHA string, instal
 // empty environment covers every environment, as a push does. The settle rules
 // are the same either way; the environment only decides which rows they see.
 func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA string, installationID int64, affectedDatabases map[checkDatabaseKey]bool, environment string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := aggregateFoldContext()
 	defer cancel()
 
 	if h.service == nil {

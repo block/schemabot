@@ -9,8 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A participant re-fold, or the fold of a PR with no managed schema, can spend
-// its whole work deadline on config discovery. The failing aggregate it must
+// A participant re-fold, the fold of a PR with no managed schema, or the
+// stale-check cleanup's fold can spend its whole work deadline on config
+// discovery. The failing aggregate it must
 // then post runs on its own budget and its reads succeed, instead of failing
 // on the ended deadline and leaving the required check without the failure
 // (MG-1, MG-2).

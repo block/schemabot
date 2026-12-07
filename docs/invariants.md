@@ -545,8 +545,9 @@ or from one request that covers them all, never by a lookup per file.
 *Breaks if violated:* an App installation's rate limit is shared by every pull request in every
 repository it serves, so routine edits in one large repository use it up and required checks stop
 posting everywhere. *Enforced:* config discovery that walks only from changed schema files and
-configs, probing each directory once and skipping the directories above a removed schema file that
-sits outside every configured schema directory, when the server's configuration names every
+configs, probing each directory once and skipping the directories above a schema path the PR
+vacates, by removing it or renaming it away, that sits outside every configured schema directory,
+when the server's configuration names every
 directory the repository's configs can sit in (`pkg/github/config.go`); the changed-file listing
 (`pkg/github/client.go`, `pkg/github/symlink_modes.go`), which learns which changed paths are
 symlinks from one diff of the change, and reads the paths the diff gives no mode for with at most
@@ -679,9 +680,9 @@ scope and pending contributions for missing local results (`pkg/webhook/aggregat
 path's choice of discovery over a passing refresh, and the aggregate leader's expected-participant
 match, which all read the schema paths a PR vacates as well as those it changes
 (`FindConfigsForPRFiles` in `pkg/github/config.go`, `prHasCurrentSchemaBotFiles` in
-`pkg/webhook/schema_reconciliation.go`, `prFilePaths` in `pkg/webhook/check_publisher.go`), skipping the walk from a vacated path only where it sits
-outside every directory the server's configuration names for the repository, since no config
-there is one this server manages, with
+`pkg/webhook/schema_reconciliation.go`, `prFilePaths` in `pkg/webhook/check_publisher.go`),
+skipping the walk from a vacated path only where it sits outside every directory the server's
+configuration names for the repository, since no config there is one this server manages, with
 the narrowing to what a PR proposes keeping every vacated schema or config path the default branch
 still holds (`PRFilesProposedAgainstDefaultBranch` in `pkg/github/client.go`);
 required-check and environment-ordering gates (`pkg/webhook/apply_gating.go`,

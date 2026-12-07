@@ -757,10 +757,11 @@ func (ic *InstallationClient) FindConfigsForPRFiles(ctx context.Context, repo, r
 	for _, input := range discoverySchemaInputs(files) {
 		if input.vacated && scope.rulesOutConfigsAbove(path.Dir(input.path)) {
 			// With the server's directories covering every config location, a
-			// config above a schema file removed from outside them is one this
-			// server never manages, and removing a file there is not a change to
-			// managed schema, so the walk would only spend requests.
-			ic.logger.Debug("removed schema file is outside every configured schema directory, so the directories above it are not probed for a config",
+			// config above a schema path vacated outside them, by a removal or by
+			// a rename that moved the file away, is one this server never
+			// manages, and vacating a path there is not a change to managed
+			// schema, so the walk would only spend requests.
+			ic.logger.Debug("vacated schema path is outside every configured schema directory, so the directories above it are not probed for a config",
 				"repo", repo, "ref", ref, "path", input.path)
 			continue
 		}
