@@ -310,13 +310,166 @@ func TestE2EStopCommandQueuesDeferredCutoverLocalApplyWithoutRunner(t *testing.T
 // the durable driver against real storage.
 func TestE2EQueuedStartIsOrderedAgainstACLIStop(t *testing.T) {
 	ctx := t.Context()
+	th := newDurableStartHarness(t, "apply_cdef3456", "queued_start_order_db")
+	store, applyID, applyIdentifier := th.store, th.applyID, th.applyIdentifier
+
+	th.queue("queued-start-before-stop", 42, "alice", time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
+
+	_, err := th.service.ExecuteStop(ctx, apitypes.ControlRequest{ApplyID: applyIdentifier, Environment: "staging", Caller: "cli:bob"})
+	require.Error(t, err, "a stop on a stopped apply is refused as already stopped")
+	assert.Equal(t, apitypes.ErrCodeAlreadyStopped, api.ControlOperationErrorCode(err))
+	stopRow, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	require.NotNil(t, stopRow, "the refused stop still records when it was sent")
+	stopSentAt, found, err := stopRow.StopSentAt()
+	require.NoError(t, err)
+	require.True(t, found)
+
+	th.drive("queued-start-before-stop")
+	refusal := readComment(t, th.comments)
+	assert.Contains(t, refusal, "A stop sent after this start keeps apply `"+applyIdentifier+"` stopped.")
+	pending, err := store.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	assert.Nil(t, pending, "the refused start records no start request")
+	reloaded, err := store.Applies().GetByApplyIdentifier(ctx, applyIdentifier)
+	require.NoError(t, err)
+	assert.Equal(t, state.Apply.Stopped, reloaded.State)
+
+	th.queue("queued-start-after-stop", 43, "alice", stopSentAt.Add(2*time.Second).Truncate(time.Second))
+	th.drive("queued-start-after-stop")
+	accepted := readComment(t, th.comments)
+	assert.Contains(t, accepted, "Start Request Accepted")
+	pending, err = store.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	require.NotNil(t, pending, "the start posted after the stop is recorded")
+	assert.Equal(t, "github:alice@octocat/hello-world#1", pending.RequestedBy)
+}
+
+// Two operators comment `start` on a stopped schema change, and the durable
+// driver runs the first comment's start and then the second's while nothing
+// resumes the apply. The first start is recorded and acknowledged as accepted.
+// The second finds that start still pending and joins it instead of recording
+// another: the apply keeps one pending start request, owned by the first
+// operator, that now carries the second comment's command and is unchanged
+// otherwise. The second comment is answered as already requested.
+func TestE2EDurableStartsFromTwoCommentsJoinOnePendingStart(t *testing.T) {
+	ctx := t.Context()
+	th := newDurableStartHarness(t, "apply_def04567", "durable_start_join_db")
+	posted := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	th.queue("durable-start-first-comment", 42, "alice", posted)
+	th.drive("durable-start-first-comment")
+	first := readComment(t, th.comments)
+	assert.Contains(t, first, "Start request accepted. SchemaBot will resume this schema change")
+	assert.Contains(t, first, "`"+th.applyIdentifier+"`")
+	assert.Contains(t, first, "@alice")
+	recorded := th.startRequest()
+	assert.Equal(t, storage.ControlRequestPending, recorded.Status)
+	assert.Equal(t, "github:alice@octocat/hello-world#1", recorded.RequestedBy)
+	assert.Equal(t, 1, th.startRequestCount())
+	assertControlCommandID(t, recorded, storage.NewControlCommandID(th.applyID, 42))
+
+	th.queue("durable-start-second-comment", 43, "bob", posted.Add(time.Second))
+	th.drive("durable-start-second-comment")
+	second := readComment(t, th.comments)
+	assert.Contains(t, second, "Start was already requested. SchemaBot will keep the existing start request pending")
+	assert.NotContains(t, second, "will resume this schema change")
+	assert.Contains(t, second, "@bob")
+	assert.Empty(t, th.comments, "each comment is answered once")
+
+	joined := th.startRequest()
+	assert.Equal(t, 1, th.startRequestCount(), "the second comment joins the pending start instead of recording another")
+	assert.Equal(t, recorded.ID, joined.ID)
+	assert.Equal(t, recorded.Revision, joined.Revision, "joining a pending start does not re-arm it")
+	assert.Equal(t, storage.ControlRequestPending, joined.Status)
+	assert.Equal(t, "github:alice@octocat/hello-world#1", joined.RequestedBy, "the first operator still owns the start")
+	assertControlCommandID(t, joined, storage.NewControlCommandID(th.applyID, 43))
+
+	reloaded, err := th.store.Applies().GetByApplyIdentifier(ctx, th.applyIdentifier)
+	require.NoError(t, err)
+	assert.Equal(t, state.Apply.Stopped, reloaded.State, "nothing resumes the apply while the start is pending")
+	assert.Equal(t, map[string]int{
+		"Start requested by user (caller: github:alice@octocat/hello-world#1)": 1,
+		"Start requested by user (caller: github:bob@octocat/hello-world#1)":   1,
+	}, th.startRequestedLogs(), "each comment logs one start")
+}
+
+// An operator comments `start` on a stopped schema change and the durable
+// driver records the start and acknowledges it. GitHub then redelivers that
+// comment, reusing its delivery ID, while the start is still pending, and the
+// driver runs the comment again. The comment is the same command that already
+// holds the pending start, so it is answered as already requested: the apply
+// still has one start request, with the same revision and command, and the
+// start is logged once. The operator sees one acceptance, followed by one
+// reply saying the start was already requested.
+func TestE2EDurableStartRedeliveredWhilePendingIsAnsweredAsAlreadyRequested(t *testing.T) {
+	ctx := t.Context()
+	th := newDurableStartHarness(t, "apply_efa15678", "durable_start_redeliver_db")
+	deliveryID := "durable-start-redelivered-comment"
+	posted := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+
+	th.queue(deliveryID, 42, "alice", posted)
+	th.drive(deliveryID)
+	acceptance := readComment(t, th.comments)
+	assert.Contains(t, acceptance, "Start request accepted. SchemaBot will resume this schema change")
+	assert.Contains(t, acceptance, "@alice")
+	recorded := th.startRequest()
+	assert.Equal(t, storage.ControlRequestPending, recorded.Status)
+	assertControlCommandID(t, recorded, storage.NewControlCommandID(th.applyID, 42))
+
+	// A completed delivery is reopened by the same delivery ID, so this is the
+	// redelivery GitHub's Redeliver action sends, not a duplicate the inbox drops.
+	th.queue(deliveryID, 42, "alice", posted)
+	reopened, err := th.store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
+	require.NoError(t, err)
+	require.NotNil(t, reopened)
+	assert.Equal(t, storage.WebhookEventPending, reopened.State, "the redelivery is queued to run again")
+	th.drive(deliveryID)
+
+	reply := readComment(t, th.comments)
+	assert.Contains(t, reply, "Start was already requested. SchemaBot will keep the existing start request pending")
+	assert.NotContains(t, reply, "will resume this schema change")
+	assert.Contains(t, reply, "@alice")
+	assert.Empty(t, th.comments, "the redelivery is answered once")
+
+	after := th.startRequest()
+	assert.Equal(t, 1, th.startRequestCount(), "the redelivery records no second start request")
+	assert.Equal(t, recorded.ID, after.ID)
+	assert.Equal(t, recorded.Revision, after.Revision, "the redelivery does not re-arm the start")
+	assert.Equal(t, storage.ControlRequestPending, after.Status)
+	assertControlCommandID(t, after, storage.NewControlCommandID(th.applyID, 42))
+
+	reloaded, err := th.store.Applies().GetByApplyIdentifier(ctx, th.applyIdentifier)
+	require.NoError(t, err)
+	assert.Equal(t, state.Apply.Stopped, reloaded.State, "nothing resumes the apply while the start is pending")
+	assert.Equal(t, map[string]int{
+		"Start requested by user (caller: github:alice@octocat/hello-world#1)": 1,
+	}, th.startRequestedLogs(), "the redelivery logs no second start")
+}
+
+// durableStartHarness is a stopped schema change whose start comments run
+// through the durable webhook inbox and driver against real storage. Nothing
+// resumes the apply, so a recorded start stays pending.
+type durableStartHarness struct {
+	t               *testing.T
+	store           storage.Storage
+	db              *sql.DB
+	service         *api.Service
+	handler         *Handler
+	applyID         int64
+	applyIdentifier string
+	// comments receives each comment posted to the PR, in order.
+	comments chan string
+}
+
+func newDurableStartHarness(t *testing.T, applyIdentifier, database string) *durableStartHarness {
+	t.Helper()
+	ctx := t.Context()
 	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
 	require.NoError(t, err)
 	require.NoError(t, schemabotDB.PingContext(ctx))
 
 	store := mysqlstore.New(schemabotDB)
-	applyIdentifier := "apply_cdef3456"
-	database := "queued_start_order_db"
 	cleanupStopCommandTestRows(t, schemabotDB, applyIdentifier, database)
 	t.Cleanup(func() {
 		cleanupStopCommandTestRows(t, schemabotDB, applyIdentifier, database)
@@ -361,61 +514,87 @@ func TestE2EQueuedStartIsOrderedAgainstACLIStop(t *testing.T) {
 	service.RegisterTernClient(database, "staging", &stopCommandTernClient{})
 	h := NewHandler(service, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}, nil, testLogger(),
 		WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
-
-	queueStart := func(deliveryID string, commentID int64, posted time.Time) {
-		t.Helper()
-		req := buildWebhookRequest(t, webhookPayloadOpts{
-			comment:   "schemabot start " + applyIdentifier + " -e staging",
-			userLogin: "alice",
-			isPR:      true,
-			commentID: commentID,
-			createdAt: posted,
-		}, nil)
-		req.Header.Set(headerDeliveryID, deliveryID)
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, req)
-		require.Equal(t, http.StatusOK, rr.Code)
-		require.JSONEq(t, `{"message":"start queued"}`, rr.Body.String())
+	return &durableStartHarness{
+		t:               t,
+		store:           store,
+		db:              schemabotDB,
+		service:         service,
+		handler:         h,
+		applyID:         applyID,
+		applyIdentifier: applyIdentifier,
+		comments:        comments,
 	}
-	driveStart := func(deliveryID string) {
-		t.Helper()
-		require.True(t, h.driveNextDurableWebhook(ctx, 0, "test-host/1/webhook-driver-0"), "expected the queued start to be claimed")
-		row, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
-		require.NoError(t, err)
-		require.NotNil(t, row)
-		assert.Equal(t, storage.WebhookEventCompleted, row.State, "the start delivery completes rather than retrying")
+}
+
+// queue delivers a start comment to the webhook endpoint and expects it to be
+// queued in the inbox for the driver.
+func (th *durableStartHarness) queue(deliveryID string, commentID int64, user string, posted time.Time) {
+	th.t.Helper()
+	req := buildWebhookRequest(th.t, webhookPayloadOpts{
+		comment:   "schemabot start " + th.applyIdentifier + " -e staging",
+		userLogin: user,
+		isPR:      true,
+		commentID: commentID,
+		createdAt: posted,
+	}, nil)
+	req.Header.Set(headerDeliveryID, deliveryID)
+	rr := httptest.NewRecorder()
+	th.handler.ServeHTTP(rr, req)
+	require.Equal(th.t, http.StatusOK, rr.Code)
+	require.JSONEq(th.t, `{"message":"start queued"}`, rr.Body.String())
+}
+
+// drive runs the next queued delivery and expects it to be the one named.
+func (th *durableStartHarness) drive(deliveryID string) {
+	th.t.Helper()
+	ctx := th.t.Context()
+	require.True(th.t, th.handler.driveNextDurableWebhook(ctx, 0, "test-host/1/webhook-driver-0"), "expected the queued start to be claimed")
+	row, err := th.store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
+	require.NoError(th.t, err)
+	require.NotNil(th.t, row)
+	assert.Equal(th.t, storage.WebhookEventCompleted, row.State, "the start delivery completes rather than retrying")
+}
+
+// startRequest returns the apply's start control request, which must exist.
+func (th *durableStartHarness) startRequest() *storage.ApplyControlRequest {
+	th.t.Helper()
+	req, err := th.store.ControlRequests().GetByOperation(th.t.Context(), th.applyID, storage.ControlOperationStart)
+	require.NoError(th.t, err)
+	require.NotNil(th.t, req, "the apply has a start request")
+	return req
+}
+
+// startRequestCount counts the apply's start control request rows.
+func (th *durableStartHarness) startRequestCount() int {
+	th.t.Helper()
+	var count int
+	err := th.db.QueryRowContext(th.t.Context(),
+		"SELECT COUNT(*) FROM `apply_control_requests` WHERE `apply_id` = ? AND `operation` = ?",
+		th.applyID, storage.ControlOperationStart).Scan(&count)
+	require.NoError(th.t, err)
+	return count
+}
+
+// startRequestedLogs counts the apply's "Start requested by user" log entries
+// by message.
+func (th *durableStartHarness) startRequestedLogs() map[string]int {
+	th.t.Helper()
+	logs, err := th.store.ApplyLogs().List(th.t.Context(), storage.ApplyLogFilter{ApplyID: th.applyID, Limit: 20})
+	require.NoError(th.t, err)
+	counts := map[string]int{}
+	for _, entry := range logs {
+		if strings.HasPrefix(entry.Message, "Start requested by user") {
+			counts[entry.Message]++
+		}
 	}
+	return counts
+}
 
-	queueStart("queued-start-before-stop", 42, time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
-
-	_, err = service.ExecuteStop(ctx, apitypes.ControlRequest{ApplyID: applyIdentifier, Environment: "staging", Caller: "cli:bob"})
-	require.Error(t, err, "a stop on a stopped apply is refused as already stopped")
-	assert.Equal(t, apitypes.ErrCodeAlreadyStopped, api.ControlOperationErrorCode(err))
-	stopRow, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStop)
+func assertControlCommandID(t *testing.T, req *storage.ApplyControlRequest, want string) {
+	t.Helper()
+	got, err := req.ControlCommandID()
 	require.NoError(t, err)
-	require.NotNil(t, stopRow, "the refused stop still records when it was sent")
-	stopSentAt, found, err := stopRow.StopSentAt()
-	require.NoError(t, err)
-	require.True(t, found)
-
-	driveStart("queued-start-before-stop")
-	refusal := readComment(t, comments)
-	assert.Contains(t, refusal, "A stop sent after this start keeps apply `"+applyIdentifier+"` stopped.")
-	pending, err := store.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
-	require.NoError(t, err)
-	assert.Nil(t, pending, "the refused start records no start request")
-	reloaded, err := store.Applies().GetByApplyIdentifier(ctx, applyIdentifier)
-	require.NoError(t, err)
-	assert.Equal(t, state.Apply.Stopped, reloaded.State)
-
-	queueStart("queued-start-after-stop", 43, stopSentAt.Add(2*time.Second).Truncate(time.Second))
-	driveStart("queued-start-after-stop")
-	accepted := readComment(t, comments)
-	assert.Contains(t, accepted, "Start Request Accepted")
-	pending, err = store.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
-	require.NoError(t, err)
-	require.NotNil(t, pending, "the start posted after the stop is recorded")
-	assert.Equal(t, "github:alice@octocat/hello-world#1", pending.RequestedBy)
+	assert.Equal(t, want, got, "the command recorded on the start request")
 }
 
 // TestE2EStartCommandRecordsDurableRequest verifies that a PR comment start
