@@ -151,12 +151,14 @@ judgement runs only for a table direct execution cannot take: a statement that
 runs directly uses MySQL's native DDL whatever a copy would need.
 
 A blocked verdict names the foreign key refusal, the clause that requires a
-copy, and the limit that kept the table off direct execution, for example:
+copy, the limit that kept the table off direct execution, and the setting that
+admits it, for example:
 
 > `feed_items`: tables with existing foreign key constraints are not supported,
 > and the schema change engine cannot make the change with native MySQL DDL
 > either, because it moves column \`type\`; direct execution is enabled but the
-> table is above the configured limit of 100.0 MiB of data and indexes
+> table is above the configured limit of 100.0 MiB of data and indexes; raise
+> direct_execution.max_table_bytes to change a table this size, then plan again
 
 Only a table with a foreign key of its own is blocked, because only its own
 statement could drop that key, and that statement is the one the copy would

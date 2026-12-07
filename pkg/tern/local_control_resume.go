@@ -12,6 +12,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/state"
@@ -2923,7 +2924,7 @@ func failedTaskRefusingStart(tasks []*storage.Task) *storage.Task {
 // on the apply.
 func startRefusedForFailedTaskMessage(task *storage.Task) string {
 	return fmt.Sprintf("start refused: table %s failed before the apply was stopped (%s); plan the schema change again and apply the new plan",
-		task.TableName, settledTaskFailureMessage(task))
+		presentation.TaskReasonName(task), settledTaskFailureMessage(task))
 }
 
 // storedFailureAheadOfWork returns the task a previous drive failed permanently

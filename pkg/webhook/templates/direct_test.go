@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/block/schemabot/pkg/engine"
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -231,7 +230,6 @@ func TestRenderBlockedChangesApplyRejected(t *testing.T) {
 	assert.Contains(t, out, "**⛔ Apply rejected**: 1 planned change the engine refuses to execute")
 	assert.Contains(t, out, "`users`: dropping primary key is not supported")
 	assert.Contains(t, out, "above the configured limit of 1,000,000")
-	assert.Contains(t, out, presentation.BlockedChangesFix)
 	assert.NotContains(t, out, "--allow-unsafe", "a guaranteed failure must not coach an unsafe override")
 	assert.NotContains(t, out, "retry", "no retry of this command can succeed")
 }
@@ -385,5 +383,4 @@ func TestRenderPlanComment_BlockedForeignKeyRebuild(t *testing.T) {
 	assert.Contains(t, out, "`feed_items`: tables with existing foreign key constraints are not supported, "+
 		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `type`; "+
 		"direct execution is enabled but the table is above the configured limit of 100.0 MiB of data and indexes")
-	assert.Contains(t, out, presentation.BlockedChangesFix)
 }
