@@ -173,11 +173,10 @@ func TestRunDemoFinishesADemoAnEarlierCreateOpened(t *testing.T) {
 	assert.NotContains(t, fake.calls, "api --method POST repos/alex/schemabot-test/pulls --input -", "the open pull request is reused")
 	assert.Contains(t, out.String(), "✓ Open a demo pull request")
 	assert.Contains(t, out.String(), "#1, opened before")
-	assert.Contains(t, out.String(), "✓ SchemaBot planned the demo change  https://github.com/alex/schemabot-test/pull/1")
-	assert.Contains(t, out.String(), "Comment `schemabot apply -e staging`")
-	assert.Contains(t, out.String(), "gh repo clone alex/schemabot-test && cd schemabot-test")
-	assert.Contains(t, out.String(), "# edit schema/public/customers.sql, then:")
-	assert.Contains(t, out.String(), `git commit -am "Change customers" && gh pr create --fill`)
+	assert.Contains(t, out.String(), "✓ SchemaBot planned your pull request\n    https://github.com/alex/schemabot-test/pull/1\n")
+	assert.Contains(t, out.String(), "To apply it, comment on the pull request:\n      schemabot apply -e staging\n")
+	assert.Contains(t, out.String(), "Guide: "+prWorkflowGuide)
+	assert.NotContains(t, out.String(), "gh repo clone", "the guide covers making a change of your own")
 	assert.NotContains(t, out.String(), "Merging does not wait", "GitHub enforces the ruleset")
 	saved, err := readAWSSetup(dir)
 	require.NoError(t, err)
@@ -194,7 +193,7 @@ func TestRunDemoReportsAFailedPlan(t *testing.T) {
 	require.NoError(t, runDemo(t.Context(), &out, newAWSStyles(&out), plainStepRunner(&out), fake.gh, &setup, dir, "/ecs/schemabot"))
 
 	assert.Contains(t, out.String(), "#1 adds a note column to orders")
-	assert.Contains(t, out.String(), "✗ SchemaBot could not plan the demo change  https://github.com/alex/schemabot-test/pull/1")
+	assert.Contains(t, out.String(), "✗ SchemaBot could not plan your pull request\n    https://github.com/alex/schemabot-test/pull/1\n")
 	assert.NotContains(t, out.String(), "schemabot apply")
 }
 
@@ -214,7 +213,7 @@ func TestRunDemoKeepsADemoSchemaBotHasNotPlanned(t *testing.T) {
 
 	require.NoError(t, runDemo(t.Context(), &out, newAWSStyles(&out), plainStepRunner(&out), fake.gh, &setup, dir, "/ecs/schemabot"))
 
-	assert.Contains(t, out.String(), "! SchemaBot has not planned the demo change yet  https://github.com/alex/schemabot-test/pull/1")
+	assert.Contains(t, out.String(), "! SchemaBot has not planned your pull request yet\n    https://github.com/alex/schemabot-test/pull/1\n")
 	assert.Contains(t, out.String(), "Its logs are in /ecs/schemabot.")
 	assert.NotNil(t, setup.Demo, "the demo stays for the next create")
 }
@@ -362,7 +361,7 @@ func TestRunDemoWithoutRulesets(t *testing.T) {
 
 	assert.Contains(t, out.String(), "Require SchemaBot's check to merge")
 	assert.Contains(t, out.String(), "not enforced on a free private repository")
-	assert.Contains(t, out.String(), "✓ SchemaBot planned the demo change")
+	assert.Contains(t, out.String(), "✓ SchemaBot planned your pull request")
 	assert.Contains(t, out.String(), "! Merging does not wait for SchemaBot's check")
 	assert.Contains(t, out.String(), "GitHub Pro or Team, from $4 a month")
 	assert.Contains(t, out.String(), "gh repo edit alex/schemabot-test --visibility public --accept-visibility-change-consequences")

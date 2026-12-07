@@ -419,7 +419,13 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 
-	printAWSRunning(out, style, outputs.URL, setup.Profile, madeDefault)
+	// With a demo pull request, create ends on it alone: the pull request,
+	// how to apply it, and the guide, which covers the server and the CLI
+	// too.
+	showsDemo := demo.URL != ""
+	if !showsDemo {
+		printAWSRunning(out, style, outputs.URL, setup.Profile, madeDefault)
+	}
 	switch {
 	case newApp != nil:
 		printNewGitHubApp(out, style, *newApp, demo, outputs.LogGroup)
@@ -433,7 +439,9 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		_, _ = fmt.Fprintf(out, "\n  %s\n    %s\n", "Webhook URL for a GitHub App", style.blue.Render(outputs.WebhookURL))
 	}
 	_, _ = fmt.Fprintf(out, "\n  %s %s %s\n", style.faint.Render("Done trying it?"), style.pink.Render(plan.Undo), style.faint.Render("removes what create made, so nothing keeps billing."))
-	_, _ = fmt.Fprintf(out, "  %s\n", style.faint.Render("Terraform folder: "+dir))
+	if !showsDemo {
+		_, _ = fmt.Fprintf(out, "  %s\n", style.faint.Render("Terraform folder: "+dir))
+	}
 	return nil
 }
 

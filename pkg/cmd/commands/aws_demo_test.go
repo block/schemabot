@@ -114,8 +114,7 @@ func TestAWSCreateDemo(t *testing.T) {
 	if err := runAWSSteps(ctx, out, "/Users/alex/.schemabot/aws/schemabot/create.log", steps); err != nil {
 		t.Fatalf("run the steps: %v", err)
 	}
-	printAWSRunning(out, style, "https://sb-4f2a9c.ecs.us-west-2.on.aws", awsProfileName, true)
-	printDemoResult(out, style, demoResult{URL: "https://github.com/alex/schemabot-test/pull/1", Conclusion: checkConclusionActionRequired, Repo: "alex/schemabot-test", File: sampleNextFile("postgres")}, "/ecs/schemabot")
+	printDemoResult(out, style, demoResult{URL: "https://github.com/alex/schemabot-test/pull/1", Conclusion: checkConclusionActionRequired, Repo: "alex/schemabot-test"}, "/ecs/schemabot")
 	_, _ = fmt.Fprintf(out, "\n  %s %s %s\n\n", style.faint.Render("Done trying it?"), style.pink.Render("schemabot aws destroy"), style.faint.Render("removes what create made, so nothing keeps billing."))
 	os.Exit(0)
 }

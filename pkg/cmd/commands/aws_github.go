@@ -152,10 +152,8 @@ type awsDemo struct {
 type demoResult struct {
 	URL        string
 	Conclusion string
-	// Repo is the test repository, and File a schema file in it to change
-	// next, such as schema/public/customers.sql.
+	// Repo is the test repository.
 	Repo string
-	File string
 	// Unenforced is true when GitHub keeps rulesets off the test
 	// repository, so merging does not wait for SchemaBot's check.
 	Unenforced bool
@@ -205,7 +203,6 @@ func demoSteps(gh ghCLI, setup *awsSetup, dir string, result *demoResult) []awsS
 			Run: func(ctx context.Context, r awsStepReport) error {
 				demo := setup.Demo
 				result.URL, result.Repo = demo.PR.URL, demo.Repo
-				result.File = sampleNextFile(setup.Engine)
 				planCtx, cancel := context.WithTimeout(ctx, demoCommentTimeout)
 				defer cancel()
 				conclusion, err := waitForPlan(planCtx, gh, demo.Repo, demo.PR.Number, demo.AppSlug)
@@ -225,54 +222,40 @@ func demoSteps(gh ghCLI, setup *awsSetup, dir string, result *demoResult) []awsS
 	}
 }
 
-// sampleNextFile is the sample's table the demo pull request leaves alone,
-// for a first change of your own.
-func sampleNextFile(engine string) string {
-	if engine == "postgres" {
-		return "schema/public/customers.sql"
-	}
-	return "schema/customers.sql"
-}
+// prWorkflowGuide is the guide to the pull request workflow: applying a
+// planned change, making one of your own, and what SchemaBot's check means.
+const prWorkflowGuide = "https://github.com/block/schemabot/blob/main/docs/pre-merge-workflow.md"
 
-// printDemoResult says how SchemaBot answered the demo pull request, and
-// how to make a schema change of your own in the test repository.
+// printDemoResult ends create with the demo pull request: how SchemaBot
+// answered it, the comment that applies it, and the guide for the rest.
 func printDemoResult(out io.Writer, style awsStyles, result demoResult, logGroup string) {
 	var mark, headline, next string
+	applies := false
 	switch result.Conclusion {
 	case checkConclusionActionRequired:
-		mark, headline = style.green.Render("✓"), "SchemaBot planned the demo change"
-		next = "Comment `schemabot apply -e staging` on the pull request to apply it."
+		mark, headline, applies = style.green.Render("✓"), "SchemaBot planned your pull request", true
 	case checkConclusionSuccess:
-		mark, headline = style.green.Render("✓"), "SchemaBot found nothing to change"
+		mark, headline = style.green.Render("✓"), "SchemaBot found nothing to change in your pull request"
 	case "":
-		mark, headline = style.amber.Render("!"), "SchemaBot has not planned the demo change yet"
+		mark, headline = style.amber.Render("!"), "SchemaBot has not planned your pull request yet"
 		next = "Its logs are in " + logGroup + "."
 	default:
-		mark, headline = style.red.Render("✗"), "SchemaBot could not plan the demo change"
+		mark, headline = style.red.Render("✗"), "SchemaBot could not plan your pull request"
 		next = "Its comment on the pull request says why."
 	}
-	_, _ = fmt.Fprintf(out, "\n  %s %s  %s\n", mark, style.bold.Render(headline), style.blue.Render(result.URL))
+	_, _ = fmt.Fprintf(out, "\n  %s %s\n    %s\n", mark, style.bold.Render(headline), style.blue.Render(result.URL))
 	if next != "" {
 		_, _ = fmt.Fprintf(out, "    %s\n", style.faint.Render(next))
+	}
+	if applies {
+		// The command is a pull request comment, so it is always
+		// "schemabot", whatever this CLI is called.
+		_, _ = fmt.Fprintf(out, "\n    %s\n      %s\n", style.faint.Render("To apply it, comment on the pull request:"), style.pink.Render("schemabot apply -e staging"))
 	}
 	if result.Unenforced && result.Repo != "" {
 		printUnenforcedCheck(out, style, result.Repo)
 	}
-	if result.Repo == "" || result.File == "" {
-		return
-	}
-	name := path.Base(result.Repo)
-	table := strings.TrimSuffix(path.Base(result.File), ".sql")
-	_, _ = fmt.Fprintf(out, "\n  %s\n", style.bold.Render("Make your own schema change"))
-	for _, line := range []string{
-		"gh repo clone " + result.Repo + " && cd " + name,
-		"git switch -c my-change",
-		style.faint.Render("# edit " + result.File + ", then:"),
-		`git commit -am "Change ` + table + `" && gh pr create --fill`,
-	} {
-		_, _ = fmt.Fprintf(out, "    %s\n", style.pink.Render(line))
-	}
-	_, _ = fmt.Fprintf(out, "    %s\n", style.faint.Render("SchemaBot comments on the pull request with its plan."))
+	_, _ = fmt.Fprintf(out, "\n    %s %s\n", style.faint.Render("Guide:"), style.blue.Render(prWorkflowGuide))
 }
 
 // printUnenforcedCheck says that merging in the test repository does not

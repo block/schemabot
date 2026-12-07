@@ -59,24 +59,15 @@ Finish in the browser: create the App, then install it on the repositories it sh
   ✓ Open a demo pull request                3s  #1 adds a note column to orders
   ✓ Wait for SchemaBot's plan              31s
 
-  ✓ SchemaBot is running  https://sc-0a1b2c3d.ecs.us-west-2.on.aws
-    The CLI profile "aws" holds its URL and an API token, and is your default profile.
+  ✓ SchemaBot planned your pull request
+    https://github.com/alex/schemabot-test/pull/1
 
-  Try it
-    schemabot databases
+    To apply it, comment on the pull request:
+      schemabot apply -e staging
 
-  ✓ SchemaBot planned the demo change  https://github.com/alex/schemabot-test/pull/1
-    Comment `schemabot apply -e staging` on the pull request to apply it.
-
-  Make your own schema change
-    gh repo clone alex/schemabot-test && cd schemabot-test
-    git switch -c my-change
-    # edit schema/public/customers.sql, then:
-    git commit -am "Change customers" && gh pr create --fill
-    SchemaBot comments on the pull request with its plan.
+    Guide: https://github.com/block/schemabot/blob/main/docs/pre-merge-workflow.md
 
   Done trying it? schemabot aws destroy removes what create made, so nothing keeps billing.
-  Terraform folder: /Users/alex/.schemabot/aws/schemabot
 ```
 
 ![The step list while the database is created: each step with its time, and how many of the resources Terraform has made](../assets/aws-create-steps.png)
