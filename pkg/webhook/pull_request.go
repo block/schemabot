@@ -468,10 +468,10 @@ type autoPlanDispatch struct {
 func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, installationID int64, source string, action string, beforeSHA string, deliveryID string, opts autoPlanOptions) (autoPlanDispatch, error) {
 	repo = storage.CanonicalKey(repo)
 	// Every discovery failure below posts through this one call, so whether
-	// the check says SchemaBot retries at the quota reset is decided in one
+	// the delivery's own retry lifts a quota reserve block is decided in one
 	// place. A schema exception delivery's retry stops before it clears the
 	// aggregate block when the PR is within the database limit, so its retry
-	// does not lift the block and the check asks for a re-run instead.
+	// does not lift the block and a re-plan is queued for the reset instead.
 	retriedAtReset := durableRetryAtQuotaReset(ctx) && !opts.schemaExceptionEvent
 	postDiscoveryFailure := func(err error) bool {
 		return h.postConfigDiscoveryFailure(ctx, client, repo, pr, headSHA, err, retriedAtReset)
@@ -1069,8 +1069,10 @@ func discoveryRanOutOfTime(ctx context.Context, discoveryErr error) bool {
 
 // postConfigDiscoveryFailure fails the aggregate closed for a discovery that
 // could not finish. retriedAtReset reports whether the caller's durable
-// delivery re-runs this discovery when a quota reserve refusal lifts, which
-// decides whether the check says SchemaBot retries or asks for a re-run.
+// delivery re-runs this discovery when a quota reserve refusal lifts. When it
+// does not, a durable re-plan of the head is queued for the reset instead, so
+// the stored block converges without a re-run or a push (MG-10); the check
+// asks for a re-run only when neither will happen.
 // It reports whether the author can see the failure: the failing check was
 // posted, or the repository publishes no checks, so no later attempt could
 // post one either.
@@ -1100,6 +1102,9 @@ func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclie
 	case errors.As(discoveryErr, &refusal):
 		// The refusal is a deliberate hold on SchemaBot's own reads, not a
 		// discovery error; the quota reserve already counts and logs it.
+		if !retriedAtReset {
+			retriedAtReset = h.queueQuotaResetReplan(ctx, repo, pr, headSHA, client.InstallationID(), refusal.ResetAt)
+		}
 		block = githubQuotaReservedBlockFor(refusal.ResetAt, retriedAtReset)
 		discoveryStatus = "blocked"
 	}

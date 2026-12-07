@@ -159,34 +159,93 @@ func TestQuotaResetTimeNamesAMinuteThatIsNeverEarly(t *testing.T) {
 	assert.Equal(t, "04:04 UTC", quotaResetTime(time.Date(2026, 11, 22, 15, 4, 0, 0, aedt)))
 }
 
+// quotaReplanStorage serves stored check state and the durable inbox, so a
+// test can see both the block a refused discovery stores and the re-plan it
+// queues for the reset.
+type quotaReplanStorage struct {
+	foldStorage
+	events storage.WebhookEventStore
+}
+
+func (s *quotaReplanStorage) WebhookEvents() storage.WebhookEventStore { return s.events }
+
 // An auto-plan whose discovery the quota reserve refuses fails the aggregate
-// closed, and the check says who acts at the reset: SchemaBot when the
-// auto-plan runs inside a durable delivery whose retry lifts the block, and
-// the author otherwise. A schema exception delivery's retry stops early for a
-// PR within the database limit, so it asks for a re-run.
-func TestAutoPlanDiscoveryRefusedByQuotaReserveSaysWhoRetries(t *testing.T) {
+// closed, and the stored block converges at the reset without a re-run or a
+// push. A durable delivery whose own retry runs the auto-plan again at the
+// reset needs nothing more. Every other path queues one durable re-plan of
+// the head that no driver claims before the reset: a schema exception
+// delivery, whose retry stops early for a PR within the database limit; work
+// the driver does not retry, such as a delivery's last attempt past the
+// uncharged window; and checks backfill. Either way the check says SchemaBot
+// retries. Only a handler without durable dispatch, which has no inbox driver
+// to run a re-plan, asks the author to re-run the check.
+func TestAutoPlanDiscoveryRefusedByQuotaReserveConvergesAtTheReset(t *testing.T) {
+	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
+	dispatch := func(ctx context.Context, opts autoPlanOptions) func(*Handler, *ghclient.InstallationClient) error {
+		return func(h *Handler, client *ghclient.InstallationClient) error {
+			_, err := h.dispatchAutoPlanForPR(ctx, client, "octocat/hello-world", 1, "abc123", 12345, "pull_request", "opened", "", "delivery-1", opts)
+			return err
+		}
+	}
 	for _, tc := range []struct {
-		name      string
-		durable   bool
-		exception bool
-		want      string
+		name            string
+		durableDispatch bool
+		run             func(*Handler, *ghclient.InstallationClient) error
+		want            string
+		queued          bool
 	}{
-		{name: "durable delivery retried at the reset", durable: true, want: "It will retry after the quota resets at "},
-		{name: "request path", durable: false, want: "Re-run this check after the quota resets at "},
-		{name: "durable schema exception delivery", durable: true, exception: true, want: "Re-run this check after the quota resets at "},
+		{
+			name:            "durable delivery retried at the reset",
+			durableDispatch: true,
+			run:             dispatch(withDurableRetryAtQuotaReset(t.Context()), autoPlanOptions{}),
+			want:            "It will retry after the quota resets at ",
+		},
+		{
+			name:            "durable schema exception delivery",
+			durableDispatch: true,
+			run:             dispatch(withDurableRetryAtQuotaReset(t.Context()), autoPlanOptions{schemaExceptionEvent: true}),
+			want:            "It will retry after the quota resets at ",
+			queued:          true,
+		},
+		{
+			name:            "work the durable driver does not retry",
+			durableDispatch: true,
+			run:             dispatch(t.Context(), autoPlanOptions{}),
+			want:            "It will retry after the quota resets at ",
+			queued:          true,
+		},
+		{
+			name:            "checks backfill",
+			durableDispatch: true,
+			run: func(h *Handler, _ *ghclient.InstallationClient) error {
+				_, err := h.BackfillPRCheckRuns(t.Context(), "octocat/hello-world", 1, 12345, api.CheckRunBackfillOptions{Plan: true})
+				return err
+			},
+			want:   "It will retry after the quota resets at ",
+			queued: true,
+		},
+		{
+			name: "handler without durable dispatch",
+			run:  dispatch(t.Context(), autoPlanOptions{}),
+			want: "Re-run this check after the quota resets at ",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &foldCheckStore{}
+			events := newRecordingWebhookEventStore()
 			plain, mux := setupGitHubServer(t)
-			reserve := &refuseSchemaReadsOutsidePublication{}
+			reserve := &refuseSchemaReadsOutsidePublication{resetAt: resetAt}
 			client := gh.NewClient(&http.Client{Transport: reserve})
 			client.BaseURL = plain.BaseURL
 			installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
+			installClient.SetInstallationIDForTest(12345)
 			h := &Handler{
-				service:   api.New(&foldStorage{checks: store}, nonAggregateConfig(), nil, testLogger()),
-				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
-				logger:    testLogger(),
+				service:                api.New(&quotaReplanStorage{foldStorage: foldStorage{checks: store}, events: events}, nonAggregateConfig(), nil, testLogger()),
+				ghClients:              ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+				logger:                 testLogger(),
+				durableWebhookDispatch: tc.durableDispatch,
 			}
+			pinQuotaReserveJitter(h)
 			serveHeadSHA(t, mux, "abc123")
 			serveAggregateScopeInputs(t, mux, []string{"schemabot.yaml"}, "database: orders\ntype: mysql\n")
 			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, _ *http.Request) {
@@ -194,16 +253,71 @@ func TestAutoPlanDiscoveryRefusedByQuotaReserveSaysWhoRetries(t *testing.T) {
 				_, _ = fmt.Fprint(w, `{"id":39}`)
 			})
 
-			ctx := t.Context()
-			if tc.durable {
-				ctx = withDurableRetryAtQuotaReset(ctx)
-			}
-			_, err := h.dispatchAutoPlanForPR(ctx, installClient, "octocat/hello-world", 1, "abc123", 12345, "pull_request", "opened", "", "delivery-1", autoPlanOptions{schemaExceptionEvent: tc.exception})
+			err := tc.run(h, installClient)
 
 			require.ErrorIs(t, err, ghclient.ErrGitHubQuotaReserved)
 			require.NotEmpty(t, store.upserted)
 			assert.Equal(t, githubQuotaReservedBlock.blockingReason, store.upserted[0].BlockingReason)
 			assert.Contains(t, store.upserted[0].ErrorMessage, tc.want)
+			if !tc.queued {
+				assert.Empty(t, events.events, "no re-plan is queued")
+				return
+			}
+			require.Len(t, events.events, 1, "one re-plan of the head is queued, however many reads were refused")
+			for _, queued := range events.events {
+				assert.Equal(t, synthesizedDeliveryGUID("octocat/hello-world", 1, "abc123", quotaResetReplanIdentity(resetAt)), queued.DeliveryID)
+				assert.Equal(t, "pull_request", queued.Event)
+				assert.Equal(t, webhookReconcileSynthesizedAction, queued.Action)
+				assert.Equal(t, "octocat/hello-world", queued.Repository)
+				assert.Equal(t, 1, queued.PullRequest)
+				assert.Equal(t, "abc123", queued.HeadSHA)
+				assert.Equal(t, "12345", queued.TenantID)
+				require.NotNil(t, queued.RetryAfter)
+				assert.True(t, resetAt.Add(reserveJitter).Equal(*queued.RetryAfter),
+					"no driver claims the re-plan before the quota reset %s plus the jitter, got %s", resetAt, queued.RetryAfter)
+			}
+		})
+	}
+}
+
+// A refusal until a reset whose re-plan is still waiting in the inbox reuses
+// that row, while a refusal until a reset whose re-plan already ran queues
+// nothing: reopening that row would hand it to a driver at once, before the
+// quota resets. The check then asks for a re-run.
+func TestQuotaResetReplanIsQueuedOncePerReset(t *testing.T) {
+	resetAt := time.Now().Add(40 * time.Minute).Truncate(time.Second)
+	guid := synthesizedDeliveryGUID("octocat/hello-world", 1, "abc123", quotaResetReplanIdentity(resetAt))
+	for _, tc := range []struct {
+		state  string
+		queued bool
+	}{
+		{state: storage.WebhookEventPending, queued: true},
+		{state: storage.WebhookEventFailedRetryable, queued: true},
+		{state: storage.WebhookEventCompleted, queued: false},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			events := newRecordingWebhookEventStore()
+			notBefore := resetAt.Add(time.Minute)
+			_, err := events.Create(t.Context(), &storage.WebhookEvent{
+				Provider: storage.ProviderGitHub, DeliveryID: guid, Event: "pull_request", Action: webhookReconcileSynthesizedAction,
+				Repository: "octocat/hello-world", PullRequest: 1, HeadSHA: "abc123", TenantID: "12345", RetryAfter: &notBefore,
+			})
+			require.NoError(t, err)
+			events.events[storage.ProviderGitHub+":"+guid].State = tc.state
+			h := &Handler{
+				service:                api.New(&quotaReplanStorage{foldStorage: foldStorage{checks: &foldCheckStore{}}, events: events}, nonAggregateConfig(), nil, testLogger()),
+				logger:                 testLogger(),
+				durableWebhookDispatch: true,
+			}
+
+			queued := h.queueQuotaResetReplan(t.Context(), "octocat/hello-world", 1, "abc123", 12345, resetAt)
+
+			assert.Equal(t, tc.queued, queued)
+			require.Len(t, events.events, 1)
+			row := events.events[storage.ProviderGitHub+":"+guid]
+			assert.Equal(t, tc.state, row.State, "the existing row is left as it is")
+			require.NotNil(t, row.RetryAfter)
+			assert.True(t, notBefore.Equal(*row.RetryAfter))
 		})
 	}
 }
