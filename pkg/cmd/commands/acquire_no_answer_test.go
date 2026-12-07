@@ -41,10 +41,12 @@ const releasedUnlessInUse = "🔒 Lock for testdb (mysql) is held under your own
 	"   Nothing was submitted, so it is released unless an apply runs under it.\n"
 
 // The server reads the lock acquire of an apply or a rollback and either the
-// connection drops before it answers, or it answers with success in a body
-// the client cannot decode. Either way the command cannot tell whether it took
-// the lock. It looks the lock up and tells the operator only the case that
-// applies, on lines of its own, then fails with the acquire error. It submits
+// connection drops before it answers, it answers with success in a body the
+// client cannot decode, or it answers with a server error, such as a gateway's
+// 502 or the server's own 500 after a write that committed. In every case the
+// command cannot tell whether it took the lock. It looks the lock up and tells
+// the operator only the case that applies, on lines of its own, then fails
+// with the acquire error. It submits
 // nothing, and the only release it sends is the row-pinned one that keeps a
 // lock an apply runs under.
 func TestLockAcquireWithoutAReadableAnswerSaysWhatItLeftBehind(t *testing.T) {
@@ -169,6 +171,8 @@ func TestLockAcquireWithoutAReadableAnswerSaysWhatItLeftBehind(t *testing.T) {
 		{"no answer", unsubmittedLockServer{dropAcquire: true}},
 		{"unreadable answer", unsubmittedLockServer{acquireStatus: http.StatusOK, acquireBody: `{"lock":{"id":7,`}},
 		{"answer naming no lock", unsubmittedLockServer{acquireStatus: http.StatusOK, acquireBody: `{"lock":null,"created":true}`}},
+		{"gateway error", unsubmittedLockServer{acquireStatus: http.StatusBadGateway, acquireBody: `<html>Bad Gateway</html>`}},
+		{"server error", unsubmittedLockServer{acquireStatus: http.StatusInternalServerError, acquireBody: `{"error":"storage unavailable"}`}},
 	}
 	for _, command := range commands {
 		for _, failure := range failures {
@@ -213,11 +217,11 @@ func TestLockAcquireWithoutAReadableAnswerSaysWhatItLeftBehind(t *testing.T) {
 	}
 }
 
-// The server answers the lock acquire of an apply or a rollback with an error
-// of its own. That is an answer, so the command fails with it as it always
-// has: it does not look the lock up and tell the operator the lock is free,
-// since a server that failed after taking the lock may still hold it.
-func TestLockAcquireThatGotAnAnswerIsNotLookedUp(t *testing.T) {
+// The server refuses the lock acquire of an apply or a rollback with a 4xx
+// answer. A refusal comes before the server takes anything, so the command
+// fails with it: it does not look the lock up and tell the operator what it
+// found.
+func TestLockAcquireThatTheServerRefusedIsNotLookedUp(t *testing.T) {
 	owner := client.GenerateCLIOwner()
 	commands := []struct {
 		name string
@@ -228,23 +232,33 @@ func TestLockAcquireThatGotAnAnswerIsNotLookedUp(t *testing.T) {
 		}},
 		{"rollback", runUnsubmittedRollback},
 	}
+	refusals := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"bad request", http.StatusBadRequest, `{"error":"database is required"}`},
+		{"forbidden", http.StatusForbidden, `{"error":"not allowed"}`},
+	}
 	for _, command := range commands {
-		t.Run(command.name, func(t *testing.T) {
-			t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
-			server, releases := unsubmittedLockServer{acquireStatus: http.StatusInternalServerError, acquireBody: `{"error":"storage unavailable"}`,
-				lockAfter: lockBody(t, acquiredLockRowID, owner), applyStatus: http.StatusOK, applyBody: `{"accepted":true,"apply_id":"apply-never"}`}.start(t)
+		for _, refusal := range refusals {
+			t.Run(command.name+"/"+refusal.name, func(t *testing.T) {
+				t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
+				server, releases := unsubmittedLockServer{acquireStatus: refusal.status, acquireBody: refusal.body,
+					lockAfter: lockBody(t, acquiredLockRowID, owner), applyStatus: http.StatusOK, applyBody: `{"accepted":true,"apply_id":"apply-never"}`}.start(t)
 
-			out, err := command.run(t, server)
+				out, err := command.run(t, server)
 
-			require.Error(t, err)
-			assert.True(t, strings.HasPrefix(err.Error(), "acquire lock: "), err.Error())
-			assert.False(t, client.ServerMayHaveActed(err), "the server answered: %v", err)
-			for _, headline := range acquireNoAnswerHeadlines {
-				assert.NotContains(t, out, headline)
-			}
-			assert.NotContains(t, out, "Applying")
-			assert.Equal(t, int32(0), releases.Load(), out)
-		})
+				require.Error(t, err)
+				assert.True(t, strings.HasPrefix(err.Error(), "acquire lock: "), err.Error())
+				assert.False(t, client.ServerMayHaveActed(err), "the server refused: %v", err)
+				for _, headline := range acquireNoAnswerHeadlines {
+					assert.NotContains(t, out, headline)
+				}
+				assert.NotContains(t, out, "Applying")
+				assert.Equal(t, int32(0), releases.Load(), out)
+			})
+		}
 	}
 }
 
