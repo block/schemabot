@@ -2441,6 +2441,10 @@ func (s *Service) queueStopForApplyOwner(ctx context.Context, apply *storage.App
 		if current == nil {
 			return resp, stopResponseStatusAlreadyRequested, nil
 		}
+		// The recursion ends: each pass reaches here only when another stop
+		// was pending when this one read it and settled before this stop's
+		// sent time reached it, so another pass needs a fresh stop recorded
+		// and settled in that window.
 		return s.queueStopForApplyOwner(ctx, current, caller, sentAt)
 	}
 	return &ternv1.StopResponse{

@@ -373,14 +373,141 @@ func TestStopWithdrawsAQueuedStart(t *testing.T) {
 		assert.Equal(t, []string{"stop-joins-pending-stop-that-settles cli:bob"}, withdrawnCallers)
 		requireStartRefused(t, applyID, start)
 	})
+
+	// setState moves the apply and every operation to state, as a drive that
+	// stops or resumes the rollout does.
+	setState := func(t *testing.T, applyID int64, applyState, opState string) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, "UPDATE applies SET state = ? WHERE id = ?", applyState, applyID)
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, "UPDATE apply_operations SET state = ? WHERE apply_id = ?", opState, applyID)
+		require.NoError(t, err)
+	}
+
+	// The operator's stop reads a running rollout with no stop pending. Before
+	// it records its own request, another operator's stop is recorded, so it
+	// finds that stop pending. Before it records its sent time there, that
+	// stop lands and a start sent between the two stops is queued against the
+	// first stop's earlier time. The second stop was sent after the start, so
+	// it withdraws that start rather than answering as already requested.
+	t.Run("WithdrawsAStartQueuedWhileJoiningAStopRecordedAfterTheRead", func(t *testing.T) {
+		resetMatrixTables(t, ctx, db)
+		withdrawnCallers = nil
+		seed := seedGroupedApply(t, ctx, stor, multiOpSeed{
+			applyIdentifier: "stop-joins-stop-recorded-after-read",
+			parentState:     state.Apply.Running,
+			cutoverPolicy:   storage.CutoverPolicyBarrier,
+			onFailure:       storage.OnFailureHalt,
+			deployments:     []string{"eu", "us", "au"},
+			opState:         state.ApplyOperation.Running,
+			taskState:       state.Task.Running,
+		})
+		applyID := seed.applyID
+		firstStop := time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
+		start, secondStop := firstStop.Add(10*time.Second), firstStop.Add(20*time.Second)
+
+		controls := &settleBeforeRecordingStore{ControlRequestStore: stor.ControlRequests()}
+		controls.beforeRequesting = func() {
+			metadata, _, err := storage.WithStopSentAt([]byte(`{"stopped_count":3}`), firstStop)
+			require.NoError(t, err)
+			_, _, err = stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+				ApplyID: applyID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending,
+				RequestedBy: "cli:alice", Metadata: metadata,
+			})
+			require.NoError(t, err)
+		}
+		controls.beforeRecording = func() {
+			require.NoError(t, stor.ControlRequests().CompletePending(ctx, applyID, storage.ControlOperationStop))
+			setState(t, applyID, state.Apply.Stopped, state.ApplyOperation.Stopped)
+			_, _, err := stor.ControlRequests().RequestPending(storage.WithStartSentAt(ctx, start), &storage.ApplyControlRequest{
+				ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending, RequestedBy: "github:carol",
+			})
+			require.NoError(t, err, "the start is admitted against the first stop's time")
+		}
+		racing := New(&controlStoreOverride{Storage: stor, controls: controls}, &ServerConfig{}, nil, logger)
+		racing.OnQueuedStartWithdrawn = svc.OnQueuedStartWithdrawn
+
+		apply := getApply(t, ctx, stor, applyID)
+		resp, _, err := racing.executeStopForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob", secondStop)
+		require.NoError(t, err)
+		require.Nil(t, controls.beforeRequesting, "the stop found the other stop pending when it wrote its request")
+		require.Nil(t, controls.beforeRecording, "the stop recorded its sent time on the other stop")
+		assert.Equal(t, apitypes.ControlStatusStartWithdrawn, resp.Status)
+		requireStatus(t, applyID, storage.ControlOperationStart, storage.ControlRequestCompleted)
+		assert.Equal(t, state.Apply.Stopped, getApply(t, ctx, stor, applyID).State, "the rollout stays stopped")
+		assert.Equal(t, []string{"stop-joins-stop-recorded-after-read cli:bob"}, withdrawnCallers)
+		requireStartRefused(t, applyID, start)
+	})
+
+	// The operator stops the rollout, sends start, then stops it again. The
+	// second stop finds the first still pending, and before it records its
+	// sent time there, the first stop lands, the start is queued, and a
+	// driver claims it and resumes the rollout. The second stop was sent after
+	// the start, so it is recorded as a new pending stop for the resumed
+	// rollout's drive rather than answered as already requested.
+	t.Run("StopsTheRolloutAStartResumedWhileJoiningAPendingStop", func(t *testing.T) {
+		applyID := seedStoppedRollout(t, "stop-joins-pending-stop-start-resumes", nil)
+		firstStop := time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
+		start, secondStop := firstStop.Add(10*time.Second), firstStop.Add(20*time.Second)
+		metadata, _, err := storage.WithStopSentAt([]byte(`{"stopped_count":3}`), firstStop)
+		require.NoError(t, err)
+		_, _, err = stor.ControlRequests().RequestPending(ctx, &storage.ApplyControlRequest{
+			ApplyID: applyID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending,
+			RequestedBy: "cli:alice", Metadata: metadata,
+		})
+		require.NoError(t, err)
+
+		controls := &settleBeforeRecordingStore{ControlRequestStore: stor.ControlRequests(), beforeRecording: func() {
+			require.NoError(t, stor.ControlRequests().CompletePending(ctx, applyID, storage.ControlOperationStop))
+			_, _, err := stor.ControlRequests().RequestPending(storage.WithStartSentAt(ctx, start), &storage.ApplyControlRequest{
+				ApplyID: applyID, Operation: storage.ControlOperationStart, Status: storage.ControlRequestPending, RequestedBy: "github:carol",
+			})
+			require.NoError(t, err, "the start is admitted against the first stop's time")
+			require.NoError(t, stor.ControlRequests().CompletePending(ctx, applyID, storage.ControlOperationStart))
+			setState(t, applyID, state.Apply.Running, state.ApplyOperation.Running)
+		}}
+		racing := New(&controlStoreOverride{Storage: stor, controls: controls}, &ServerConfig{}, nil, logger)
+		racing.OnQueuedStartWithdrawn = svc.OnQueuedStartWithdrawn
+
+		apply := getApply(t, ctx, stor, applyID)
+		resp, httpStatus, err := racing.executeStopForApply(ctx, nil, apply, apply.ApplyIdentifier, "cli:bob", secondStop)
+		require.NoError(t, err)
+		require.Nil(t, controls.beforeRecording, "the stop recorded its sent time on the other stop")
+		assert.Equal(t, http.StatusOK, httpStatus)
+		assert.True(t, resp.Accepted)
+		assert.Empty(t, resp.Status, "the stop is pending like any stop of a running rollout")
+		stopRow, err := stor.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStop)
+		require.NoError(t, err)
+		require.NotNil(t, stopRow)
+		assert.Equal(t, storage.ControlRequestPending, stopRow.Status, "the resumed rollout's drive delivers the stop")
+		assert.Equal(t, "cli:bob", stopRow.RequestedBy)
+		sentAt, found, err := stopRow.StopSentAt()
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.True(t, secondStop.Equal(sentAt), "recorded %s, want %s", sentAt, secondStop)
+		assert.Equal(t, state.Apply.Running, getApply(t, ctx, stor, applyID).State)
+		assert.Empty(t, withdrawnCallers, "there is no queued start left to withdraw")
+	})
 }
 
-// settleBeforeRecordingStore runs beforeRecording once, just before the first
-// write that records a stop's sent time on the stop request, as another pod's
-// drive settling that stop at that moment would.
+// settleBeforeRecordingStore runs beforeRequesting once, just before the first
+// write of a new stop request, as another pod recording its own stop at that
+// moment would. It runs beforeRecording once, just before the first write that
+// records a stop's sent time on the stop request, as another pod's drive
+// settling that stop at that moment would.
 type settleBeforeRecordingStore struct {
 	storage.ControlRequestStore
-	beforeRecording func()
+	beforeRequesting func()
+	beforeRecording  func()
+}
+
+func (s *settleBeforeRecordingStore) RequestPending(ctx context.Context, req *storage.ApplyControlRequest) (*storage.ApplyControlRequest, bool, error) {
+	if req.Operation == storage.ControlOperationStop && s.beforeRequesting != nil {
+		run := s.beforeRequesting
+		s.beforeRequesting = nil
+		run()
+	}
+	return s.ControlRequestStore.RequestPending(ctx, req)
 }
 
 func (s *settleBeforeRecordingStore) UpdateMetadata(ctx context.Context, applyID int64, operation storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {

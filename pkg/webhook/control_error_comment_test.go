@@ -285,7 +285,8 @@ func TestNothingToControlMessage(t *testing.T) {
 
 // A start refused because the operator sent a stop after it is answered from
 // the apply as SchemaBot reads it now. Still stopped, the reply names the start
-// that resumes it, with the deployment's tenant. Resumed since by a later
+// that resumes it, with the deployment's tenant. Waiting for its deploy, the
+// reply names that state, not a stop, and the start. Resumed since by a later
 // start, or finished, the reply says so and offers no start, which would be
 // refused or do nothing. An apply that cannot be read gets a reply that names
 // no state and offers no start.
@@ -305,6 +306,10 @@ func TestStoppedAfterStartReplyReadsTheApplyNow(t *testing.T) {
 			apply:  &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Stopped},
 			tenant: "acme",
 			want:   "A stop sent after this start keeps apply `apply-123` stopped. To resume it, comment `schemabot start apply-123 -e staging --tenant acme` again.",
+		},
+		"waiting for its deploy": {
+			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.WaitingForDeploy},
+			want:  refused + " Apply `apply-123` is now `waiting_for_deploy`. To start it, comment `schemabot start apply-123 -e staging` again.",
 		},
 		"resumed by a later start": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Running},

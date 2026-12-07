@@ -217,12 +217,12 @@ func (s *failingWebhookEventStore) Create(context.Context, *storage.WebhookEvent
 // never stored.
 func TestDurableIssueCommentIsAcknowledgedOnlyOnceStored(t *testing.T) {
 	cases := map[string]struct {
-		events       storage.WebhookEventStore
-		wantStatus   int
-		wantReaction bool
+		events        storage.WebhookEventStore
+		wantStatus    int
+		wantReactions int32
 	}{
-		"stored":             {events: newRecordingWebhookEventStore(), wantStatus: http.StatusOK, wantReaction: true},
-		"inbox write failed": {events: &failingWebhookEventStore{newRecordingWebhookEventStore()}, wantStatus: http.StatusInternalServerError},
+		"stored":             {events: newRecordingWebhookEventStore(), wantStatus: http.StatusOK, wantReactions: 1},
+		"inbox write failed": {events: &failingWebhookEventStore{newRecordingWebhookEventStore()}, wantStatus: http.StatusInternalServerError, wantReactions: 0},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -245,7 +245,7 @@ func TestDurableIssueCommentIsAcknowledgedOnlyOnceStored(t *testing.T) {
 			h.DrainInProcessWebhookWork(t.Context())
 
 			assert.Equal(t, tc.wantStatus, rr.Code)
-			assert.Equal(t, tc.wantReaction, reactions.Load() == 1, "eyes reaction posted: %d", reactions.Load())
+			assert.Equal(t, tc.wantReactions, reactions.Load(), "eyes reactions posted")
 		})
 	}
 }

@@ -398,6 +398,27 @@ func TestControlRequests(t *testing.T, h Harness) {
 		require.NoError(t, startSentAt(t, store, applyID, t2), "a start sent after the stop that took effect is admitted")
 	})
 
+	// StopQueuedStart_RecordingOverAFailedStopDropsItsSentTime verifies a stop
+	// that finds the apply stopped, with no start queued, and records itself
+	// over a stop request that failed keeps only its own sent time. The failed
+	// stop never took effect, so a start sent between the two stops is ordered
+	// against the stop that did, and is admitted.
+	t.Run("StopQueuedStart_RecordingOverAFailedStopDropsItsSentTime", func(t *testing.T) {
+		store := h.NewStorage(t)
+		applyID := createControlRequestApply(t, store, "control_stop_in_effect_failed_db", "apply_control_stop_in_effect_failed")
+		_, _, err := store.ControlRequests().RequestPending(t.Context(), stopSentAt(t, applyID, "failed-operator", t3))
+		require.NoError(t, err)
+		require.NoError(t, store.ControlRequests().FailPending(t.Context(), applyID, storage.ControlOperationStop, "engine refused the stop"))
+
+		_, outcome, err := store.ControlRequests().StopQueuedStart(t.Context(), stopSentAt(t, applyID, "late-operator", t1), true)
+		require.NoError(t, err)
+		assert.Equal(t, storage.QueuedStartNone, outcome)
+		row := requireStopSentAt(t, store, applyID, t1)
+		assert.Equal(t, storage.ControlRequestCompleted, row.Status)
+		assert.Equal(t, "late-operator", row.RequestedBy)
+		require.NoError(t, startSentAt(t, store, applyID, t2), "a start sent after the stop that took effect is admitted")
+	})
+
 	// StopQueuedStart_WritesNothingWithoutAQueuedStart verifies a stop on a
 	// stopped apply with no start waiting records nothing when it carries no
 	// sent time: there is nothing for it to stop, and it refuses no start.

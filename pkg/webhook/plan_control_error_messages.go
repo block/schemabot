@@ -140,14 +140,18 @@ func nothingToControlMessage(code, refusal, applyID, environment, tenant string)
 // the operator sent a stop after it (CO-4). The refused start changed nothing,
 // but the apply may have moved on since that stop, such as when a later start
 // resumed it, so the line names the start that resumes the apply only when its
-// state as read now admits one. applyState is empty when the apply could not
-// be read, and the line then names no state and offers no start.
+// state as read now admits one. It says the stop keeps the apply stopped only
+// when the apply is stopped; another state that admits a start is named as it
+// is. applyState is empty when the apply could not be read, and the line then
+// names no state and offers no start.
 func stoppedAfterStartMessage(applyID, environment, tenant, applyState string, startable bool) string {
 	const refused = "A stop was sent after this start, so SchemaBot did not run it."
+	start := ui.CodeSpan(templates.TenantCommand("schemabot start "+applyID, environment, tenant))
 	switch {
-	case startable:
-		start := ui.CodeSpan(templates.TenantCommand("schemabot start "+applyID, environment, tenant))
+	case startable && state.IsState(applyState, state.Apply.Stopped):
 		return fmt.Sprintf("A stop sent after this start keeps apply %s stopped. To resume it, comment %s again.", ui.CodeSpan(applyID), start)
+	case startable:
+		return fmt.Sprintf("%s Apply %s is now %s. To start it, comment %s again.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState), start)
 	case applyState == "":
 		return fmt.Sprintf("%s The PR progress comment shows where apply %s is.", refused, ui.CodeSpan(applyID))
 	case state.IsState(applyState, state.SettledApplyStates...):
