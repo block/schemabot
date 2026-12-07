@@ -56,7 +56,7 @@ func formatTableDDL(t TableProgress) string {
 	if block == "" || t.OnTargets == "" {
 		return block
 	}
-	return indentContent + ANSIBold + t.OnTargets + ANSIReset + "\n" + block
+	return indentContent + ANSIBold() + t.OnTargets + ANSIReset() + "\n" + block
 }
 
 // indentContent is the indentation for DDL lines under a table name.
@@ -67,7 +67,7 @@ const indentDetail = "       • " // 7 spaces + bullet + space
 
 // FormatKeyspaceHeader returns a keyspace divider line.
 func FormatKeyspaceHeader(ns string) string {
-	return fmt.Sprintf("\n  %s── %s ──%s\n\n", ANSIBold, ns, ANSIReset)
+	return fmt.Sprintf("\n  %s── %s ──%s\n\n", ANSIBold(), ns, ANSIReset())
 }
 
 // nowFunc returns the current time. Overridden in previews for deterministic output.
@@ -174,11 +174,11 @@ func WriteProgress(data ProgressData) {
 	if callout := shardFailureCallout(data); callout != "" {
 		fmt.Printf("\n%s", callout)
 	} else if (data.State == state.Apply.Failed || data.Sharded) && data.ErrorMessage != "" {
-		fmt.Printf("\n  %s%s%s\n", ANSIRed, data.ErrorMessage, ANSIReset)
+		fmt.Printf("\n  %s%s%s\n", ANSIRed(), data.ErrorMessage, ANSIReset())
 	} else if reason := progressRetryReason(data); reason != "" {
 		// The attempt that just failed says why, and SchemaBot retries it on
 		// its own, so the reason reads as a warning rather than a failure.
-		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow, reason, ANSIReset)
+		fmt.Printf("\n  %sRetrying: %s%s\n", ANSIYellow(), reason, ANSIReset())
 	}
 	writeStoppedByFreeze(data)
 	writeLeftConstraints(data, false)
@@ -354,7 +354,7 @@ func FormatNamespacedTablesWithActivity(tables []TableProgress, activityBar, act
 			for i, ns := range g.namespaces {
 				if i >= maxShown {
 					fmt.Fprintf(&b, "\n  %s... and %d more keyspaces (all %s)%s\n",
-						ANSIDim, len(g.namespaces)-maxShown, g.tables[0].Status, ANSIReset)
+						ANSIDim(), len(g.namespaces)-maxShown, g.tables[0].Status, ANSIReset())
 					break
 				}
 				b.WriteString(FormatKeyspaceHeader(ns))
@@ -417,10 +417,10 @@ func FormatVSchemaDiff(diff, indent string) string {
 func writeFailureGuidance(rollback bool) {
 	fmt.Println()
 	if rollback {
-		fmt.Printf("%sTo recover:%s %s\n", ANSIBold, ANSIReset, presentation.RollbackFailedRecovery)
+		fmt.Printf("%sTo recover:%s %s\n", ANSIBold(), ANSIReset(), presentation.RollbackFailedRecovery)
 		return
 	}
-	fmt.Printf("%sTo recover:%s Fix the issue above, then run a new apply.\n", ANSIBold, ANSIReset)
+	fmt.Printf("%sTo recover:%s Fix the issue above, then run a new apply.\n", ANSIBold(), ANSIReset())
 	fmt.Printf("The new apply %s.\n", presentation.NewApplyRunsWhatRemains)
 }
 
@@ -434,57 +434,57 @@ func FormatProgressState(s string) string {
 	case state.Apply.Pending:
 		return "⏳ Queued"
 	case state.Apply.PreparingBranch:
-		return ANSICyan + "🔄 Preparing branch..." + ANSIReset
+		return ANSICyan() + "🔄 Preparing branch..." + ANSIReset()
 	case state.Apply.ApplyingBranchChanges:
-		return ANSICyan + "🔄 Applying changes to branch..." + ANSIReset
+		return ANSICyan() + "🔄 Applying changes to branch..." + ANSIReset()
 	case state.Apply.ValidatingBranch:
-		return ANSICyan + "🔄 Validating branch schema..." + ANSIReset
+		return ANSICyan() + "🔄 Validating branch schema..." + ANSIReset()
 	case state.Apply.CreatingDeployRequest:
-		return ANSICyan + "🔄 Creating deploy request..." + ANSIReset
+		return ANSICyan() + "🔄 Creating deploy request..." + ANSIReset()
 	case state.Apply.ValidatingDeployRequest:
-		return ANSICyan + "🔄 Validating deploy request..." + ANSIReset
+		return ANSICyan() + "🔄 Validating deploy request..." + ANSIReset()
 	case "idle":
 		return "Idle"
 	case state.Apply.Running:
-		return ANSICyan + "🔄 Running" + ANSIReset
+		return ANSICyan() + "🔄 Running" + ANSIReset()
 	case state.Apply.RunningDegraded:
-		return ANSICyan + "🔄 Running (degraded)" + ANSIReset
+		return ANSICyan() + "🔄 Running (degraded)" + ANSIReset()
 	case state.Apply.CatchingUp:
-		return ANSICyan + "⏩ Catching up" + ANSIReset
+		return ANSICyan() + "⏩ Catching up" + ANSIReset()
 	case state.Apply.Checksumming:
-		return ANSICyan + "🔍 Checksumming" + ANSIReset
+		return ANSICyan() + "🔍 Checksumming" + ANSIReset()
 	case state.Apply.PostChecksum:
-		return ANSICyan + "⏩ Applying final changes" + ANSIReset
+		return ANSICyan() + "⏩ Applying final changes" + ANSIReset()
 	case state.Apply.WaitingForDeploy:
-		return ANSIYellow + "🟨 Waiting for deploy" + ANSIReset
+		return ANSIYellow() + "🟨 Waiting for deploy" + ANSIReset()
 	case state.Apply.WaitingForCutover:
-		return ANSIYellow + "🟨 Waiting for cutover" + ANSIReset
+		return ANSIYellow() + "🟨 Waiting for cutover" + ANSIReset()
 	case state.Apply.Recovering:
-		return ANSIYellow + "🟨 Recovering" + ANSIReset
+		return ANSIYellow() + "🟨 Recovering" + ANSIReset()
 	case state.Apply.Paused:
-		return ANSIYellow + "⏸️  Paused" + ANSIReset
+		return ANSIYellow() + "⏸️  Paused" + ANSIReset()
 	case state.Apply.Resuming:
-		return ANSICyan + "🔄 Resuming..." + ANSIReset
+		return ANSICyan() + "🔄 Resuming..." + ANSIReset()
 	case state.Apply.CuttingOver:
-		return ANSICyan + "🔄 Cutting over..." + ANSIReset
+		return ANSICyan() + "🔄 Cutting over..." + ANSIReset()
 	case state.Apply.Completed:
-		return ANSIGreen + "✓ Completed" + ANSIReset
+		return ANSIGreen() + "✓ Completed" + ANSIReset()
 	case state.Apply.FailedRetryable:
-		return ANSIYellow + "↻ Retrying" + ANSIReset
+		return ANSIYellow() + "↻ Retrying" + ANSIReset()
 	case state.Apply.Failed:
-		return ANSIRed + "✗ Failed" + ANSIReset
+		return ANSIRed() + "✗ Failed" + ANSIReset()
 	case state.Apply.Stopped:
-		return ANSIOrange + "⏹️  Stopped" + ANSIReset
+		return ANSIOrange() + "⏹️  Stopped" + ANSIReset()
 	case state.Apply.Cancelled:
-		return ANSIOrange + "🚫 Cancelled" + ANSIReset
+		return ANSIOrange() + "🚫 Cancelled" + ANSIReset()
 	case state.Apply.RevertWindow:
-		return ANSIYellow + "🟨 Revert window open" + ANSIReset
+		return ANSIYellow() + "🟨 Revert window open" + ANSIReset()
 	case state.Apply.SkippingRevert:
-		return ANSICyan + "🔄 Finalizing (closing revert window)..." + ANSIReset
+		return ANSICyan() + "🔄 Finalizing (closing revert window)..." + ANSIReset()
 	case state.Apply.Reverting:
-		return ANSIYellow + "↩️ Reverting" + ANSIReset
+		return ANSIYellow() + "↩️ Reverting" + ANSIReset()
 	case state.Apply.Reverted:
-		return ANSIOrange + "↩️ Reverted" + ANSIReset
+		return ANSIOrange() + "↩️ Reverted" + ANSIReset()
 	default:
 		return s
 	}
@@ -528,6 +528,13 @@ func isInstantAlter(t TableProgress) bool {
 func writeTableLine(b *strings.Builder, t TableProgress, format string, args ...any) {
 	fmt.Fprintf(b, indentTable+progressSymbol(t.ChangeType)+"%s: ", ui.TerminalSafeLine(t.TableName))
 	fmt.Fprintf(b, format, args...)
+	if !t.ConstraintsRemoved {
+		// Whatever state the table is in, the targets that had its constraints
+		// removed are named, as on the PR comment.
+		if clause := presentation.ConstraintsRemovedClause(t.ConstraintsRemovedTargets, len(t.Shards)); clause != "" {
+			b.WriteString(" · " + clause)
+		}
+	}
 	b.WriteString("\n")
 }
 
@@ -553,7 +560,7 @@ func awaitsResume(t TableProgress) (string, bool) {
 // DDL, as the PR comment does, until its targets report how the copy goes on.
 func formatResumingTable(t TableProgress, coverage string) string {
 	var b strings.Builder
-	writeTableLine(&b, t, "%s%s", ANSICyan+"🔄 Resuming..."+ANSIReset, coverage)
+	writeTableLine(&b, t, "%s%s", ANSICyan()+"🔄 Resuming..."+ANSIReset(), coverage)
 	if t.DDL != "" {
 		b.WriteString(formatTableDDL(t))
 	}
@@ -571,15 +578,15 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	if t.AcrossTargets && t.BuildWork.IsConcurrentIndexBuild() {
 		return formatIndexBuildAcrossTargets(t)
 	}
-	if keepsAcrossTargetsBar(t) {
+	if t.AcrossTargets && presentation.KeepsBarAcrossTargets(shardTaskStatuses(t), t.RolloutSettled) {
 		if out, ok := formatAcrossTargetsProgress(t); ok {
 			return out
 		}
 	}
-	if isHaltedAcrossTargets(t) {
+	if t.AcrossTargets && presentation.HaltedAcrossTargets(t.Status) {
 		return formatHaltedAcrossTargets(t)
 	}
-	if isPartlyCompletedAcrossTargets(t) {
+	if _, _, partly := presentation.PartlyCompletedAcrossTargets(shardTaskStatuses(t)); t.AcrossTargets && partly {
 		return formatPartlyCompletedAcrossTargets(t)
 	}
 	if isNotStartedAcrossTargets(t) {
@@ -606,6 +613,22 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Apply.Completed:
 		bar := ui.ProgressBarComplete()
 		label := "✓ Complete"
+		if t.ConstraintsRemoved {
+			// The statement ran, but what it added is gone, so the row drops
+			// the full bar that would read as a change still on the table.
+			writeTableLine(&b, t, "↩ %s", presentation.ConstraintsRemovedLabel)
+			if t.DDL != "" {
+				b.WriteString(formatTableDDL(t))
+			}
+			b.WriteString("\n")
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
+		if t.ConstraintsRemovedTargets > 0 {
+			// Some targets kept what the step added and others had it
+			// removed, so the line is complete only on those that kept it.
+			label += " on " + presentation.CoveragePhrase(presentation.TargetNoun, len(t.Shards)-t.ConstraintsRemovedTargets, len(t.Shards))
+		}
 		if isInstantAlter(t) {
 			label = "⚡ Applied instantly"
 		}
@@ -828,7 +851,7 @@ func FormatThrottleReference(tables []TableProgress) string {
 // are unavailable the full URL takes the reference's place, so the line reads
 // the same and the address is never lost.
 func DocsLine(url string) string {
-	return glyph.Docs + " Docs: " + ANSIBlue + ui.Link(ui.DocRef(url), url) + ANSIReset
+	return glyph.Docs + " Docs: " + ANSIBlue() + ui.Link(ui.DocRef(url), url) + ANSIReset()
 }
 
 // writeInFlightTable writes a table the engine is working on as every surface
@@ -885,7 +908,7 @@ func tableFacts(t TableProgress) presentation.TableFacts {
 // view (FormatThrottleReference) rather than on every line.
 func writeTableDetail(b *strings.Builder, d presentation.TableDetail) {
 	if d.Note {
-		b.WriteString(indentDetail + ANSIDim + d.NoteText() + ANSIReset + "\n")
+		b.WriteString(indentDetail + ANSIDim() + d.NoteText() + ANSIReset() + "\n")
 		return
 	}
 	b.WriteString(indentDetail + d.Text + "\n")
@@ -956,7 +979,7 @@ type StopData struct {
 
 // WriteStopSuccess writes the stop command success output.
 func WriteStopSuccess(data StopData) {
-	fmt.Printf("%s%s⏹️  Schema change stopped%s\n", ANSIBold, ANSIYellow, ANSIReset)
+	fmt.Printf("%s%s⏹️  Schema change stopped%s\n", ANSIBold(), ANSIYellow(), ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
@@ -965,18 +988,18 @@ func WriteStopSuccess(data StopData) {
 		fmt.Println("The start requested earlier had not taken effect yet, so this stop withdrew it.")
 	} else {
 		if data.StoppedCount > 0 {
-			fmt.Printf("Stopped:     %d table(s)\n", data.StoppedCount)
+			fmt.Printf("Stopped:     %d %s\n", data.StoppedCount, ui.Pluralize("table", data.StoppedCount))
 		}
 		if data.SkippedCount > 0 {
-			fmt.Printf("Skipped:     %d table(s) (already complete)\n", data.SkippedCount)
+			fmt.Printf("Skipped:     %d %s (already complete)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 		}
 	}
 	fmt.Println()
 	if data.ApplyID != "" {
-		fmt.Printf("%sCheckpoint saved.%s\n", ANSIDim, ANSIReset)
+		fmt.Printf("%sCheckpoint saved.%s\n", ANSIDim(), ANSIReset())
 		fmt.Print(FormatNextCommand(ResumeLabel, ControlCommand("start", data.ApplyID, data.Environment)))
 	} else {
-		fmt.Printf("%sCheckpoint saved. Use '%s' to resume from where you left off.%s\n", ANSIDim, cliname.Command("start"), ANSIReset)
+		fmt.Printf("%sCheckpoint saved. Use '%s' to resume from where you left off.%s\n", ANSIDim(), cliname.Command("start"), ANSIReset())
 	}
 }
 
@@ -990,18 +1013,18 @@ type CancelData struct {
 
 // WriteCancelSuccess writes the cancel command success output.
 func WriteCancelSuccess(data CancelData) {
-	fmt.Printf("%s%s✖ Schema change cancelled%s\n", ANSIBold, ANSIOrange, ANSIReset)
+	fmt.Printf("%s%s✖ Schema change cancelled%s\n", ANSIBold(), ANSIOrange(), ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
-		fmt.Printf("Cancelled:   %d table(s)\n", data.CancelledCount)
+		fmt.Printf("Cancelled:   %d %s\n", data.CancelledCount, ui.Pluralize("table", data.CancelledCount))
 	}
 	if data.SkippedCount > 0 {
-		fmt.Printf("Skipped:     %d table(s) (already terminal)\n", data.SkippedCount)
+		fmt.Printf("Skipped:     %d %s (already terminal)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 	}
 	fmt.Println()
-	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
+	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim(), ANSIReset())
 }
 
 // CancelPendingData contains data for rendering a cancel the server recorded
@@ -1028,12 +1051,12 @@ type CancelPendingData struct {
 // consumes the request, and a new apply is refused until it does, so the
 // output must not read as done.
 func WriteCancelPending(data CancelPendingData) {
-	fmt.Printf("%s%s⏳ Cancel requested%s\n", ANSIBold, ANSIYellow, ANSIReset)
+	fmt.Printf("%s%s⏳ Cancel requested%s\n", ANSIBold(), ANSIYellow(), ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.CancelledCount > 0 {
-		fmt.Printf("Cancelling:  %d table(s)\n", data.CancelledCount)
+		fmt.Printf("Cancelling:  %d %s\n", data.CancelledCount, ui.Pluralize("table", data.CancelledCount))
 	}
 	fmt.Println()
 	switch {
@@ -1065,7 +1088,7 @@ type CancelDeclinedData struct {
 // declined, such as a step that cannot be interrupted. The change keeps
 // running to its own end, so the output says the cancel did nothing.
 func WriteCancelDeclined(data CancelDeclinedData) {
-	fmt.Printf("%s%s%s Cancel did not take effect%s\n", ANSIBold, ANSIYellow, glyph.Refused, ANSIReset)
+	fmt.Printf("%s%s%s Cancel did not take effect%s\n", ANSIBold(), ANSIYellow(), glyph.Refused, ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
@@ -1094,7 +1117,7 @@ type CancelNotSentData struct {
 // refusal reads the progress the drive last saved, so the step may have moved
 // on since; the output names the command that sends the cancel anyway.
 func WriteCancelNotSent(data CancelNotSentData) {
-	fmt.Printf("%s%s%s Cancel not sent%s\n", ANSIBold, ANSIYellow, glyph.Refused, ANSIReset)
+	fmt.Printf("%s%s%s Cancel not sent%s\n", ANSIBold(), ANSIYellow(), glyph.Refused, ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", data.Database)
 	fmt.Printf("Environment: %s\n", data.Environment)
@@ -1121,7 +1144,7 @@ type CancelOvertakenData struct {
 // WriteCancelOvertaken writes the output of a cancel that arrived after the
 // schema change had already reached another terminal state.
 func WriteCancelOvertaken(data CancelOvertakenData) {
-	fmt.Printf("%sSchema change ended as %s before the cancel took effect%s\n", ANSIBold, ui.TerminalSafeLine(data.State), ANSIReset)
+	fmt.Printf("%sSchema change ended as %s before the cancel took effect%s\n", ANSIBold(), ui.TerminalSafeLine(data.State), ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
@@ -1133,13 +1156,13 @@ func WriteCancelOvertaken(data CancelOvertakenData) {
 // the schema change still running, on an apply that ended in another state
 // because a part of it had already failed.
 func WriteCancelTookEffect(data CancelOvertakenData) {
-	fmt.Printf("%s%s✖ Cancel took effect%s\n", ANSIBold, ANSIOrange, ANSIReset)
+	fmt.Printf("%s%s✖ Cancel took effect%s\n", ANSIBold(), ANSIOrange(), ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	fmt.Printf("The parts still running were cancelled. The schema change ended %s because another part had already failed.\n", ui.TerminalSafeLine(data.State))
-	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim, ANSIReset)
+	fmt.Printf("%sThis schema change cannot be resumed.%s\n", ANSIDim(), ANSIReset())
 	fmt.Println()
 	fmt.Print(FormatNextCommand("To see what failed", ControlCommand("progress", data.ApplyID, data.Environment)))
 }
@@ -1155,18 +1178,18 @@ type StartData struct {
 
 // WriteStartSuccess writes the start command success output.
 func WriteStartSuccess(data StartData) {
-	fmt.Printf("%s%s▶️  Schema change resumed%s\n", ANSIBold, ANSIGreen, ANSIReset)
+	fmt.Printf("%s%s▶️  Schema change resumed%s\n", ANSIBold(), ANSIGreen(), ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	if data.StartedCount > 0 {
-		fmt.Printf("Resumed:     %d table(s)\n", data.StartedCount)
+		fmt.Printf("Resumed:     %d %s\n", data.StartedCount, ui.Pluralize("table", data.StartedCount))
 	}
 	if data.SkippedCount > 0 {
-		fmt.Printf("Skipped:     %d table(s) (already complete)\n", data.SkippedCount)
+		fmt.Printf("Skipped:     %d %s (already complete)\n", data.SkippedCount, ui.Pluralize("table", data.SkippedCount))
 	}
 	fmt.Println()
-	fmt.Printf("%sResuming from checkpoint...%s\n", ANSIDim, ANSIReset)
+	fmt.Printf("%sResuming from checkpoint...%s\n", ANSIDim(), ANSIReset())
 }
 
 // ProgressCommand is the command that watches an apply on the server and in
@@ -1185,7 +1208,7 @@ func ProgressCommand(applyID, environment string) string {
 
 // WriteStartNoWatch writes the start command output when --watch=false.
 func WriteStartNoWatch(applyID, database, environment string) {
-	fmt.Printf("%s%s▶️  Schema change resumed%s\n", ANSIBold, ANSIGreen, ANSIReset)
+	fmt.Printf("%s%s▶️  Schema change resumed%s\n", ANSIBold(), ANSIGreen(), ANSIReset())
 	fmt.Println()
 	if applyID != "" {
 		fmt.Printf("To watch and manage: %s\n", ProgressCommand(applyID, environment))
@@ -1203,15 +1226,15 @@ type ReleaseData struct {
 
 // WriteReleaseSuccess writes the release command success output.
 func WriteReleaseSuccess(data ReleaseData) {
-	fmt.Printf("%s%s▶️  Paused rollout released%s\n", ANSIBold, ANSIGreen, ANSIReset)
+	fmt.Printf("%s%s▶️  Paused rollout released%s\n", ANSIBold(), ANSIGreen(), ANSIReset())
 	fmt.Println()
 	fmt.Printf("Database:    %s\n", ui.TerminalSafeLine(data.Database))
 	fmt.Printf("Environment: %s\n", data.Environment)
 	fmt.Println()
 	if data.ApplyID != "" {
-		fmt.Printf("%sHeld deployments will resume. Use '%s' to follow them.%s\n", ANSIDim, ProgressCommand(data.ApplyID, data.Environment), ANSIReset)
+		fmt.Printf("%sHeld deployments will resume. Use '%s' to follow them.%s\n", ANSIDim(), ProgressCommand(data.ApplyID, data.Environment), ANSIReset())
 	} else {
-		fmt.Printf("%sHeld deployments will resume.%s\n", ANSIDim, ANSIReset)
+		fmt.Printf("%sHeld deployments will resume.%s\n", ANSIDim(), ANSIReset())
 	}
 }
 
@@ -1265,7 +1288,7 @@ func statusWindowSuffix(data StatusListData) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(" %s(%s)%s", ANSIDim, strings.Join(parts, ", "), ANSIReset)
+	return fmt.Sprintf(" %s(%s)%s", ANSIDim(), strings.Join(parts, ", "), ANSIReset())
 }
 
 // statusFilterPhrases returns one human-readable phrase per active list
@@ -1306,7 +1329,7 @@ func writeStatusStateSummary(counts map[string]int) {
 	for _, s := range states {
 		parts = append(parts, fmt.Sprintf("%d %s", counts[s], state.Label(s)))
 	}
-	fmt.Printf("%s%d total: %s%s\n", ANSIDim, total, strings.Join(parts, " · "), ANSIReset)
+	fmt.Printf("%s%d total: %s%s\n", ANSIDim(), total, strings.Join(parts, " · "), ANSIReset())
 }
 
 // WriteStatusList writes the status list output.
@@ -1328,7 +1351,7 @@ func WriteStatusList(data StatusListData) {
 	if data.ActiveCount > 0 {
 		writeActiveStatusHeader(data, data.ActiveCount)
 	} else {
-		fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold, ANSIReset, statusWindowSuffix(data))
+		fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	}
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
@@ -1350,24 +1373,24 @@ func writeSectionedStatusList(data StatusListData) {
 	}
 	if data.After == "" {
 		if len(data.Active) == 0 {
-			fmt.Printf("%sNo active schema changes%s%s\n", ANSIDim, ANSIReset, statusWindowSuffix(data))
+			fmt.Printf("%sNo active schema changes%s%s\n", ANSIDim(), ANSIReset(), statusWindowSuffix(data))
 		} else {
 			writeActiveStatusHeader(data, len(data.Active))
 			fmt.Println()
 			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.State })
 			if data.ActiveHasMore {
-				fmt.Printf("\n%sShowing the %d most recent active schema changes.%s\n", ANSIDim, len(data.Active), ANSIReset)
+				fmt.Printf("\n%sShowing the %d most recent active schema changes.%s\n", ANSIDim(), len(data.Active), ANSIReset())
 			}
 		}
 		fmt.Println()
 	}
 
 	if len(data.Applies) == 0 {
-		fmt.Printf("%sNo recent finished schema changes%s%s\n", ANSIDim, ANSIReset, statusWindowSuffix(data))
+		fmt.Printf("%sNo recent finished schema changes%s%s\n", ANSIDim(), ANSIReset(), statusWindowSuffix(data))
 		writeStatusListFooter(data)
 		return
 	}
-	fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold, ANSIReset, statusWindowSuffix(data))
+	fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
 	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
@@ -1376,10 +1399,10 @@ func writeSectionedStatusList(data StatusListData) {
 
 func writeActiveStatusHeader(data StatusListData, count int) {
 	if count == 1 {
-		fmt.Printf("%s1 active schema change%s%s\n", ANSIBold, ANSIReset, statusWindowSuffix(data))
+		fmt.Printf("%s1 active schema change%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 		return
 	}
-	fmt.Printf("%s%d active schema changes%s%s\n", ANSIBold, count, ANSIReset, statusWindowSuffix(data))
+	fmt.Printf("%s%d active schema changes%s%s\n", ANSIBold(), count, ANSIReset(), statusWindowSuffix(data))
 }
 
 func writeEmptyStatusList(data StatusListData) {
@@ -1392,13 +1415,13 @@ func writeEmptyStatusList(data StatusListData) {
 		if data.FailuresOnly {
 			item = "failed schema changes"
 		}
-		fmt.Printf("%sNo %s older than %s%s%s\n", ANSIDim, item, data.After, filters, ANSIReset)
+		fmt.Printf("%sNo %s older than %s%s%s\n", ANSIDim(), item, data.After, filters, ANSIReset())
 		return
 	}
 	if data.FailuresOnly {
-		fmt.Printf("%sNo recent failed schema changes%s%s\n", ANSIDim, filters, ANSIReset)
+		fmt.Printf("%sNo recent failed schema changes%s%s\n", ANSIDim(), filters, ANSIReset())
 	} else {
-		fmt.Printf("%sNo recent schema changes%s%s\n", ANSIDim, filters, ANSIReset)
+		fmt.Printf("%sNo recent schema changes%s%s\n", ANSIDim(), filters, ANSIReset())
 	}
 }
 
@@ -1414,13 +1437,13 @@ func writeStatusListTruncation(data StatusListData, item string) {
 	}
 	switch {
 	case data.After != "" && last != "":
-		fmt.Printf("%sShowing %d more %s. Add --after %s for the next %d.%s\n", ANSIDim, len(data.Applies), item, last, data.Limit, ANSIReset)
+		fmt.Printf("%sShowing %d more %s. Add --after %s for the next %d.%s\n", ANSIDim(), len(data.Applies), item, last, data.Limit, ANSIReset())
 	case atCap && last != "":
-		fmt.Printf("%sShowing the %d most recent %s. Add --after %s for the next %d.%s\n", ANSIDim, data.Limit, item, last, data.Limit, ANSIReset)
+		fmt.Printf("%sShowing the %d most recent %s. Add --after %s for the next %d.%s\n", ANSIDim(), data.Limit, item, last, data.Limit, ANSIReset())
 	case atCap:
-		fmt.Printf("%sShowing the %d most recent %s. This server caps status history at %d.%s\n", ANSIDim, data.Limit, item, data.MaxLimit, ANSIReset)
+		fmt.Printf("%sShowing the %d most recent %s. This server caps status history at %d.%s\n", ANSIDim(), data.Limit, item, data.MaxLimit, ANSIReset())
 	default:
-		fmt.Printf("%sShowing the %d most recent %s. Use --limit N to show more.%s\n", ANSIDim, data.Limit, item, ANSIReset)
+		fmt.Printf("%sShowing the %d most recent %s. Use --limit N to show more.%s\n", ANSIDim(), data.Limit, item, ANSIReset())
 	}
 }
 
@@ -1433,11 +1456,11 @@ func writeStatusListFooter(data StatusListData) {
 		}
 		writeStatusListTruncation(data, item)
 	}
-	fmt.Printf("%sUse '%s' to view details%s\n", ANSIDim, cliname.Command("status", "<apply_id>"), ANSIReset)
+	fmt.Printf("%sUse '%s' to view details%s\n", ANSIDim(), cliname.Command("status", "<apply_id>"), ANSIReset())
 }
 
 func writeFailedStatusList(data StatusListData) {
-	fmt.Printf("%sRecent failed schema changes%s%s\n", ANSIBold, ANSIReset, statusWindowSuffix(data))
+	fmt.Printf("%sRecent failed schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
 
@@ -1482,14 +1505,14 @@ type statusColumn[Row any] struct {
 func writeStatusTable[Row any](columns []statusColumn[Row], rows []Row, rowState func(Row) string) {
 	widths := statusColumnWidths(columns, rows)
 
-	fmt.Print("  " + ANSIDim)
+	fmt.Print("  " + ANSIDim())
 	for i, column := range columns {
 		fmt.Print(statusCell(column.header, widths[i], column.last))
 		if !column.last {
 			fmt.Print("  ")
 		}
 	}
-	fmt.Println(ANSIReset)
+	fmt.Println(ANSIReset())
 
 	for _, row := range rows {
 		fmt.Print("  ")
@@ -1704,17 +1727,17 @@ func databaseHistoryColumns() []statusColumn[ApplyHistoryData] {
 // WriteDatabaseHistory writes the database history output.
 func WriteDatabaseHistory(data DatabaseHistoryData) {
 	if len(data.Applies) == 0 {
-		fmt.Printf("%s%s%s\n", ANSIDim, emptyHistoryLine(data.Database, data.Environment), ANSIReset)
+		fmt.Printf("%s%s%s\n", ANSIDim(), emptyHistoryLine(data.Database, data.Environment), ANSIReset())
 		return
 	}
 
-	fmt.Printf("%sSchema change history for %s%s\n", ANSIBold, data.Database, ANSIReset)
+	fmt.Printf("%sSchema change history for %s%s\n", ANSIBold(), data.Database, ANSIReset())
 	fmt.Println()
 
 	writeStatusTable(databaseHistoryColumns(), data.Applies, func(a ApplyHistoryData) string { return a.State })
 
 	fmt.Println()
-	fmt.Printf("%sUse '%s' to view details%s\n", ANSIDim, cliname.Command("status", "<apply_id>"), ANSIReset)
+	fmt.Printf("%sUse '%s' to view details%s\n", ANSIDim(), cliname.Command("status", "<apply_id>"), ANSIReset())
 }
 
 // emptyHistoryLine says that no apply has been recorded for the database, in
@@ -1738,38 +1761,38 @@ func emptyHistoryLine(database, environment string) string {
 func stateColorFunc(s string) func(string) string {
 	switch s {
 	case state.Apply.Completed:
-		return colorWrap(ANSIGreen)
+		return colorWrap(ANSIGreen())
 	case state.Apply.Failed:
-		return colorWrap(ANSIRed)
+		return colorWrap(ANSIRed())
 	case state.Apply.FailedRetryable:
-		return colorWrap(ANSIYellow)
+		return colorWrap(ANSIYellow())
 	case state.Apply.Running, state.Apply.RunningDegraded,
 		state.Apply.CatchingUp, state.Apply.Checksumming, state.Apply.PostChecksum:
-		return colorWrap(ANSICyan)
+		return colorWrap(ANSICyan())
 	case state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover, state.Apply.Recovering:
-		return colorWrap(ANSIYellow)
+		return colorWrap(ANSIYellow())
 	case state.Apply.Paused:
-		return colorWrap(ANSIYellow) // the rollout holds until an operator releases it
+		return colorWrap(ANSIYellow()) // the rollout holds until an operator releases it
 	case state.Apply.Resuming:
-		return colorWrap(ANSICyan) // a start is being processed
+		return colorWrap(ANSICyan()) // a start is being processed
 	case state.Apply.CuttingOver:
-		return colorWrap(ANSICyan) // active work, matches the blue "Cutting over..." table bar
+		return colorWrap(ANSICyan()) // active work, matches the blue "Cutting over..." table bar
 	case state.Apply.Stopped:
-		return colorWrap(ANSIOrange)
+		return colorWrap(ANSIOrange())
 	case state.Apply.Cancelled:
-		return colorWrap(ANSIOrange)
+		return colorWrap(ANSIOrange())
 	case state.Apply.Pending:
-		return colorWrap(ANSIDim)
+		return colorWrap(ANSIDim())
 	case state.Apply.PreparingBranch, state.Apply.ApplyingBranchChanges, state.Apply.ValidatingBranch, state.Apply.CreatingDeployRequest, state.Apply.ValidatingDeployRequest:
-		return colorWrap(ANSICyan)
+		return colorWrap(ANSICyan())
 	case state.Apply.Reverted:
-		return colorWrap(ANSIOrange)
+		return colorWrap(ANSIOrange())
 	case state.Apply.RevertWindow:
-		return colorWrap(ANSIYellow)
+		return colorWrap(ANSIYellow())
 	case state.Apply.SkippingRevert:
-		return colorWrap(ANSICyan)
+		return colorWrap(ANSICyan())
 	case state.Apply.Reverting:
-		return colorWrap(ANSIYellow) // matches the yellow "undoing the change" table bar
+		return colorWrap(ANSIYellow()) // matches the yellow "undoing the change" table bar
 	default:
 		return nil
 	}
@@ -1808,10 +1831,11 @@ func progressRetryReason(data ProgressData) string {
 	if !state.IsState(data.State, state.Apply.FailedRetryable) {
 		return ""
 	}
-	names := make([]string, len(data.Tables))
+	var names []string
+	postgres := presentation.IsPostgresEngine(data.Engine)
 	retrying := 0
-	for i, table := range data.Tables {
-		names[i] = table.TableName
+	for _, table := range data.Tables {
+		names = append(names, presentation.TableReasonNames(postgres, table.Namespace, table.TableName)...)
 		if state.IsState(table.Status, state.Task.FailedRetryable) {
 			retrying++
 		}

@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -60,6 +62,11 @@ type PlanRequest struct {
 	// environment. Forwarded to the data plane so it can refuse engine shapes
 	// that cannot honor the exclusion.
 	IgnoredNamespaces []string `json:"ignored_namespaces,omitempty"`
+	// IgnoreNamespaces is the config's ignore_namespaces resolved for the
+	// environment, whether or not a schema directory matched an entry.
+	// IgnoredNamespaces names only the entries that removed a directory, so
+	// an entry whose directory is gone appears here alone.
+	IgnoreNamespaces []string `json:"ignore_namespaces,omitempty"`
 	// IgnoreTables lists the live tables the config's ignore_tables withholds
 	// from the planner, so a table no schema file declares is not proposed for
 	// DROP TABLE. Unlike ignored namespaces the exclusion cannot be expressed
@@ -158,6 +165,29 @@ func requestedRouteNotConfigured(err error) bool {
 	var dbNotConfigured *DatabaseNotConfiguredError
 	var envNotConfigured *EnvironmentNotConfiguredError
 	return errors.As(err, &dbNotConfigured) || errors.As(err, &envNotConfigured)
+}
+
+// unconfiguredRouteMessage is the 400 body of a request that names a database
+// or environment this server has no configuration for, sent under
+// route_not_configured so the CLI prints it as the whole answer. It is the
+// answer itself, without the step that found the miss, and it names where the right
+// value is: the databases command for an unknown database, and the database's
+// own environments for an unknown environment, so the caller picks one rather
+// than guessing again.
+func (s *Service) unconfiguredRouteMessage(err error) string {
+	if envErr, ok := errors.AsType[*EnvironmentNotConfiguredError](err); ok {
+		environments, listErr := s.config.DatabaseEnvironments(envErr.Database)
+		if listErr != nil {
+			s.logger.Warn("could not list the database's environments for the unconfigured environment answer; answering without them",
+				"database", envErr.Database, "environment", envErr.Environment, "error", listErr)
+			return fmt.Sprintf("database %q has no environment %q on this server. Use an environment this server configures for it.", envErr.Database, envErr.Environment)
+		}
+		return fmt.Sprintf("database %q has no environment %q on this server. Use one of its environments: %s.", envErr.Database, envErr.Environment, strings.Join(environments, ", "))
+	}
+	if dbErr, ok := errors.AsType[*DatabaseNotConfiguredError](err); ok {
+		return fmt.Sprintf("database %q is not configured on this server. Run `schemabot databases` to list the configured ones.", dbErr.Database)
+	}
+	return err.Error()
 }
 
 // RemoteDeploymentUnavailableError carries routing metadata for remote
@@ -282,7 +312,7 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("pull schema rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured, s.unconfiguredRouteMessage(err))
 			return
 		}
 		if unselectedErr, ok := errors.AsType[*UnselectedPullNamespaceError](err); ok {
@@ -313,6 +343,16 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 				"target", unavailableErr.Target,
 				"error", err)
 			s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, pullUnavailableMessage(req.Database, req.Environment))
+			return
+		}
+		// A namespace the target does not have is the caller's to correct, and
+		// no retry changes the answer, so it is a 404 that names the namespaces
+		// to ask for rather than a failure the caller is told to retry.
+		if missing, ok := engine.CallerMissingNamespace(err); ok {
+			s.logger.Warn("pull schema rejected for a namespace the target does not have",
+				"database", req.Database, "environment", req.Environment, "namespace", missing.Namespace,
+				"available_count", len(missing.Available), "error", err)
+			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, missingPullNamespaceMessage(req.Database, missing))
 			return
 		}
 		// A refusal, such as a target reached through a transaction-mode
@@ -738,7 +778,7 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("plan rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured, s.unconfiguredRouteMessage(err))
 			return
 		}
 		s.logger.Error("plan failed: the environment's rollout members did not resolve, so the rollout rendering check refuses the plan",
@@ -766,7 +806,7 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		if requestedRouteNotConfigured(err) {
 			s.logger.Warn("plan rejected for unconfigured database route", "database", req.Database, "environment", req.Environment, "error", err)
-			s.writeError(w, http.StatusBadRequest, err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured, s.unconfiguredRouteMessage(err))
 			return
 		}
 		if NamespacePlacementRefused(err) {
@@ -794,11 +834,11 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, ok := errors.AsType[*SourcePolicyError](err); ok {
-			s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeSourcePolicyDenied, "plan failed: "+err.Error())
+			s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeSourcePolicyDenied, rejectionMessage("plan", apitypes.ErrCodeSourcePolicyDenied, err))
 			return
 		}
 		if _, ok := errors.AsType[*DropTablesInUseError](err); ok {
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, "plan rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, rejectionMessage("plan", apitypes.ErrCodeActiveApplyExists, err))
 			return
 		}
 		if s.refusedSchema(w, req, err) {
@@ -839,6 +879,9 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	// cannot hold the finished plan past the write deadline. A lookup the
 	// budget ends leaves the freezes off, which the apply checks again.
 	resp.Freezes = s.planResponseFreezes(ctx, req.Database, req.Environment, req.Repository, resp)
+	// The running-apply lookup shares the plan's budget; one that fails
+	// leaves the notice off.
+	s.AnnotatePlanRunningApply(ctx, req, resp)
 
 	s.writeJSON(w, http.StatusOK, resp)
 }
@@ -1005,13 +1048,16 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		Target:            resolvedTarget.Target,
 		SchemaPath:        trustedSchemaPath,
 		IgnoredNamespaces: req.IgnoredNamespaces,
+		IgnoreNamespaces:  req.IgnoreNamespaces,
 		// The namespaces the planned member's entry (the primary's, or for a
 		// narrowed plan the named member's) leaves to other targets, so an
 		// engine that diffs the whole target as one unit refuses rather than
 		// planning their live tables as drops.
-		UnselectedNamespaces: unselected,
-		IgnoreTables:         req.IgnoreTables,
-		DropTables:           req.DropTables,
+		UnselectedNamespaces:      unselected,
+		SelectedNamespaces:        resolvedTarget.Namespaces,
+		ReportUnmanagedNamespaces: true,
+		IgnoreTables:              req.IgnoreTables,
+		DropTables:                req.DropTables,
 		// Always stated, never left absent: absence tells the data plane the
 		// caller predates the grouping choice, and this caller has made one.
 		GroupedExecution: new(req.GroupedExecution),
@@ -1270,7 +1316,7 @@ func (s *Service) normalizeExecutionVerdict(tc *ternv1.TableChange, database, de
 	)
 	// The quoted verdict is planner output, so the reason is neutralized like
 	// any other cause an engine composes from text it did not write.
-	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize; the change is blocked because SchemaBot cannot determine how the statement would run", tc.ExecutionMode))
+	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize; the change is blocked because SchemaBot cannot determine how the statement would run; ask your SchemaBot operators to upgrade SchemaBot", tc.ExecutionMode))
 	tc.ExecutionMode = engine.ExecutionModeBlocked
 }
 
@@ -1676,7 +1722,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, storage.ErrPlanNotFound) {
 			s.logger.Warn("apply rejected because the stored plan does not exist", "plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, storedPlanNotFoundMessage("apply", req.PlanID))
+			s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, storedPlanNotFoundMessage(req.PlanID))
 			return
 		}
 		if _, ok := errors.AsType[*PlanEnvironmentMismatchError](err); ok {
@@ -1696,17 +1742,17 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, ok := errors.AsType[*DropTablesInUseError](err); ok {
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, rejectionMessage("apply", apitypes.ErrCodeActiveApplyExists, err))
 			return
 		}
 		if released, ok := errors.AsType[*applyLockReleasedError](err); ok {
 			s.logger.Warn("apply rejected: the database lock it would record was released or acquired again while it was being queued; no apply was created",
 				"plan_id", req.PlanID, "database", released.Database, "environment", req.Environment, "error", released.Err)
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, rejectionMessage("apply", apitypes.ErrCodeLockChanged, err))
 			return
 		}
 		if _, ok := errors.AsType[*SourcePolicyError](err); ok {
-			s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeSourcePolicyDenied, "apply failed: "+err.Error())
+			s.writeErrorCode(w, http.StatusForbidden, apitypes.ErrCodeSourcePolicyDenied, rejectionMessage("apply", apitypes.ErrCodeSourcePolicyDenied, err))
 			return
 		}
 		if _, ok := errors.AsType[*UnsupportedFeatureError](err); ok {
@@ -1721,19 +1767,19 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			status, code := memberPlanRefusalResponse(refused.Refusal)
 			s.logger.Warn("apply rejected: a rollout member's own plan cannot run in an apply created from the primary's plan",
 				"plan_id", req.PlanID, "environment", req.Environment, "member", refused.MemberID, "refusal", refused.Refusal.String(), "error", err)
-			s.writeErrorCode(w, status, code, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, status, code, rejectionMessage("apply", code, err))
 			return
 		}
 		if _, ok := errors.AsType[*unsafeOptInRequiredError](err); ok {
 			s.logger.Warn("apply rejected because the plan carries an unsafe change without allow_unsafe",
 				"plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeUnsafeOptInRequired, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeUnsafeOptInRequired, rejectionMessage("apply", apitypes.ErrCodeUnsafeOptInRequired, err))
 			return
 		}
 		if _, ok := errors.AsType[*blockedPlanError](err); ok {
 			s.logger.Warn("apply rejected because the plan carries a change the engine refuses",
 				"plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusUnprocessableEntity, apitypes.ErrCodePlanBlocked, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, http.StatusUnprocessableEntity, apitypes.ErrCodePlanBlocked, rejectionMessage("apply", apitypes.ErrCodePlanBlocked, err))
 			return
 		}
 		if _, ok := errors.AsType[*RolloutMemberSelectionError](err); ok {
@@ -1762,7 +1808,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if refused, ok := errors.AsType[*DeferredCutoverCapacityError](err); ok {
-			s.writeErrorCode(w, deferredCutoverRefusalStatus(refused), apitypes.ErrCodeDeferredCutoverCapacity, "apply rejected: "+err.Error())
+			s.writeErrorCode(w, deferredCutoverRefusalStatus(refused), apitypes.ErrCodeDeferredCutoverCapacity, rejectionMessage("apply", apitypes.ErrCodeDeferredCutoverCapacity, err))
 			return
 		}
 		if storageErr, ok := errors.AsType[*applyStorageError](err); ok {
@@ -1861,8 +1907,8 @@ func storedPlanLookupFailedMessage(operation, planID string) string {
 
 // storedPlanNotFoundMessage is the response for an operation that names a
 // plan SchemaBot has no record of.
-func storedPlanNotFoundMessage(operation, planID string) string {
-	return fmt.Sprintf("%s rejected: plan not found: %s; check the plan_id or create a new plan", operation, planID)
+func storedPlanNotFoundMessage(planID string) string {
+	return fmt.Sprintf("no plan found with ID %q on this server. Check the plan_id or create a new plan.", planID)
 }
 
 // applyStorageError marks a storage read or write that failed while queueing
@@ -1974,7 +2020,7 @@ func (s *Service) refusedSchema(w http.ResponseWriter, req PlanRequest, err erro
 	text, problems, cut := ternconv.BoundPlanRefusal(text, problems)
 	omitted += cut
 	s.writeJSON(w, http.StatusUnprocessableEntity, apitypes.ErrorResponse{
-		Error:           "plan failed: " + text,
+		Error:           text,
 		ErrorCode:       apitypes.ErrCodeSchemaRefused,
 		Problems:        planProblemsToAPI(problems),
 		ProblemsOmitted: omitted,
@@ -2013,7 +2059,7 @@ func authoredPlanFailureText(err error) (string, bool) {
 //     text, without the cause of a refusal SchemaBot worded itself) or a remote
 //     data plane that answered FailedPrecondition (the status message, without
 //     the "rpc error" framing);
-//   - a schema file the drop check could not parse.
+//   - a schema file the drop check could not parse, as the parser's complaint.
 func schemaRefusalText(err error) (string, bool) {
 	if refusal, ok := errors.AsType[*engine.PlanRefusedError](err); ok {
 		text, _ := refusal.AuthoredText()
@@ -2028,8 +2074,12 @@ func schemaRefusalText(err error) (string, bool) {
 		}
 	}
 	if check, ok := errors.AsType[*UnselectedTableDropCheckError](err); ok {
-		if _, parse := errors.AsType[*schemaFileParseError](check.Err); parse {
-			return check.Error(), true
+		if parseErr, parse := errors.AsType[*schemaFileParseError](check.Err); parse {
+			// The parser's complaint names the file and the statement, which
+			// is what its author fixes; the drop check that read the file is
+			// SchemaBot's own step and stays in the server log.
+			text, _ := parseErr.AuthoredText()
+			return text, true
 		}
 	}
 	return "", false
@@ -2048,6 +2098,54 @@ const (
 func pullFailureMessage(database, environment string) string {
 	return fmt.Sprintf("pull schema failed for database %q in environment %q: SchemaBot hit an internal error while reading the live schema. "+
 		"Retry in a moment. %s", database, environment, retryFailureTail)
+}
+
+// missingPullNamespaceMessage is the 404 body of a pull of a namespace the
+// target does not have. It names the namespaces the target does have, in name
+// order and bounded, so the caller picks one instead of guessing again. A target
+// that could not list its namespaces gets the refusal without the list. The
+// requested namespace is caller input and the available ones come from the
+// target, so each is rendered through pullIdentifier before it joins a message
+// the CLI prints to a terminal (AV-8).
+func missingPullNamespaceMessage(database string, missing *engine.MissingNamespaceError) string {
+	requested := pullIdentifier(missing.Namespace)
+	available := slices.Sorted(slices.Values(missing.Available))
+	if len(available) == 0 {
+		return fmt.Sprintf("Namespace %s doesn't exist in %s.", requested, pullIdentifier(database))
+	}
+	listed := available
+	more := ""
+	if len(available) > engine.MissingNamespaceListed {
+		listed = available[:engine.MissingNamespaceListed]
+		more = fmt.Sprintf(", and %d more", len(available)-engine.MissingNamespaceListed)
+	}
+	names := make([]string, len(listed))
+	for i, name := range listed {
+		names[i] = pullIdentifier(name)
+	}
+	return fmt.Sprintf("Namespace %s doesn't exist in %s. Namespaces: %s%s.", requested, pullIdentifier(database), strings.Join(names, ", "), more)
+}
+
+// pullIdentifier renders a name in a pull message as a code span. A name that
+// is plain printable text keeps the backtick form. A name with a control or
+// other non-printable character, invalid UTF-8, or a backtick is rendered in Go
+// quoted form instead, such as "a\nb", so no raw control byte reaches the
+// terminal, the name cannot break out of the span, and it stays distinct from a
+// real name that merely lacks those characters.
+func pullIdentifier(name string) string {
+	if isPlainPullIdentifier(name) {
+		return "`" + name + "`"
+	}
+	return strconv.Quote(name)
+}
+
+// isPlainPullIdentifier reports whether name can sit in a backtick code span as
+// written.
+func isPlainPullIdentifier(name string) bool {
+	if !utf8.ValidString(name) {
+		return false
+	}
+	return !strings.ContainsFunc(name, func(r rune) bool { return r == '`' || !strconv.IsPrint(r) })
 }
 
 // callerAbandonedPull reports whether a failed pull ended because the caller
@@ -2101,7 +2199,7 @@ func pullUnavailableMessage(database, environment string) string {
 // server log unless it is text written for the reader.
 func planFailureMessage(database, environment string, err error) string {
 	if text, ok := authoredPlanFailureText(err); ok {
-		return "plan failed: " + text
+		return text
 	}
 	return fmt.Sprintf("plan failed for database %q in environment %q: SchemaBot hit an internal error. "+
 		"Plan again in a moment. %s", database, environment, retryFailureTail)
@@ -2112,7 +2210,7 @@ func planFailureMessage(database, environment string, err error) string {
 // recorded, because that depends on how far planning got.
 func planRolloutFailureMessage(database, environment string, err error) string {
 	if text, ok := authoredPlanFailureText(err); ok {
-		return "plan failed: " + text
+		return text
 	}
 	return fmt.Sprintf("plan failed for database %q in environment %q: SchemaBot could not finish planning every rollout member. "+
 		"Plan again in a moment. %s", database, environment, retryFailureTail)
@@ -2136,32 +2234,32 @@ func applyFailureMessage(planID string, err error) string {
 func activeApplyConflictMessage(err error) string {
 	conflict, ok := errors.AsType[*storage.ActiveApplyError](err)
 	if !ok {
-		return "apply blocked: another apply is still in progress on this database. Wait for it to finish, then apply again."
+		return "another apply is still in progress on this database. Wait for it to finish, then apply again."
 	}
 	id := conflict.HolderApplyID
 	where := fmt.Sprintf("on %s in %s", conflict.Database, conflict.Environment)
 	switch {
 	case state.IsState(conflict.HolderState, state.Apply.Stopped):
-		return fmt.Sprintf("apply blocked: %s is stopped %s. Start or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is stopped %s. Start or cancel it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.Paused):
-		return fmt.Sprintf("apply blocked: %s is paused %s. Release or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is paused %s. Release or cancel it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.WaitingForDeploy):
-		return fmt.Sprintf("apply blocked: %s is waiting for its deploy %s. Start or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is waiting for its deploy %s. Start or cancel it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.WaitingForCutover):
-		return fmt.Sprintf("apply blocked: %s is waiting for its cutover %s. Run its cutover or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is waiting for its cutover %s. Run its cutover or cancel it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.RevertWindow):
 		// The cutover already ran, so stop and cancel are rejected here.
-		return fmt.Sprintf("apply blocked: %s is in its revert window %s. Skip-revert or revert it, then apply again.", id, where)
+		return fmt.Sprintf("%s is in its revert window %s. Skip-revert or revert it, then apply again.", id, where)
 	case state.IsState(conflict.HolderState, state.Apply.FailedRetryable):
 		// The driver retries it without an operator, so waiting is enough,
 		// and cancel abandons it instead.
-		return fmt.Sprintf("apply blocked: %s is retrying after an error %s. Wait for it to finish or cancel it, then apply again.", id, where)
+		return fmt.Sprintf("%s is retrying after an error %s. Wait for it to finish or cancel it, then apply again.", id, where)
 	case state.IsTerminalApplyState(conflict.HolderState):
 		// An ended apply accepts no control, so the only step is to wait for
 		// its operation still in progress.
-		return fmt.Sprintf("apply blocked: %s has ended, but part of its work is still in progress %s. Wait for that to finish, then apply again.", id, where)
+		return fmt.Sprintf("%s has ended, but part of its work is still in progress %s. Wait for that to finish, then apply again.", id, where)
 	default:
-		return fmt.Sprintf("apply blocked: %s is still in progress %s. Wait for it to finish, then apply again.", id, where)
+		return fmt.Sprintf("%s is still in progress %s. Wait for it to finish, then apply again.", id, where)
 	}
 }
 

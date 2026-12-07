@@ -26,7 +26,7 @@ func changeWithRollbackBlocker() []*apitypes.SchemaChangeResponse {
 func TestWritePlanBody_SaysWhyASingleTargetApplyCannotBeRolledBack(t *testing.T) {
 	plan := &apitypes.PlanResponse{Database: "orders", Engine: "postgres", Changes: changeWithRollbackBlocker()}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 
 	assert.Contains(t, out, "No rollback for namespace public", "%s", out)
 	assert.Contains(t, out, "- orders: unlogged tables cannot be rendered as a desired schema", "%s", out)
@@ -45,7 +45,7 @@ func TestWritePlanBody_RolloutNamesNoRollbackBlockers(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 
 	assert.Contains(t, out, "ALTER TABLE users ADD COLUMN email INT", "%s", out)
 	assert.NotContains(t, out, "No rollback", "%s", out)

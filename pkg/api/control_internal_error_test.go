@@ -311,7 +311,7 @@ func TestStopOfPostgresApplyIsRefusedBeforeItIsRecorded(t *testing.T) {
 				operation(`{"executor_operation":"concurrent-index-build","step":"1","steps_total":"1"}`),
 			}},
 			code: apitypes.ErrCodeStopUnsupportedCancel,
-			want: "stop rejected: PostgreSQL can't pause an index build. To end it: " + cancel,
+			want: "PostgreSQL can't pause an index build. To end it: " + cancel + ".",
 		},
 		{
 			name: "plain DDL is left to finish",
@@ -319,7 +319,7 @@ func TestStopOfPostgresApplyIsRefusedBeforeItIsRecorded(t *testing.T) {
 				operation(`{"step":"1","steps_total":"1","statement":"ALTER TABLE users ADD COLUMN email text"}`),
 			}},
 			code: apitypes.ErrCodeStopUnsupportedFinishes,
-			want: "stop rejected: PostgreSQL can't pause this schema change, and it finishes on its own. To follow it: " + progress,
+			want: "PostgreSQL can't pause this schema change, and it finishes on its own. To follow it: " + progress + ".",
 		},
 		{
 			name: "an index build among other statements is left to finish",
@@ -327,14 +327,14 @@ func TestStopOfPostgresApplyIsRefusedBeforeItIsRecorded(t *testing.T) {
 				operation(`{"executor_operation":"concurrent-index-build","step":"2","steps_total":"3"}`),
 			}},
 			code: apitypes.ErrCodeStopUnsupportedFinishes,
-			want: "stop rejected: PostgreSQL can't pause this schema change, and it finishes on its own. To follow it: " + progress,
+			want: "PostgreSQL can't pause this schema change, and it finishes on its own. To follow it: " + progress + ".",
 		},
 		{
 			name:       "unreadable progress names the remedy for each kind of statement",
 			operations: &staticApplyOperationStore{err: errors.New(sensitiveControlFailure)},
 			code:       apitypes.ErrCodeStopUnsupported,
-			want: "stop rejected: PostgreSQL can't pause a schema change. If it is a single index build, end it with " + cancel +
-				"; anything else finishes on its own. To follow it: " + progress,
+			want: "PostgreSQL can't pause a schema change. If it is a single index build, end it with " + cancel +
+				"; anything else finishes on its own. To follow it: " + progress + ".",
 		},
 	}
 	for _, tt := range tests {

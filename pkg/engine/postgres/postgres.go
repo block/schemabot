@@ -960,6 +960,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			result.Changes = append(result.Changes, schemaChange)
 		}
 	}
+	unmanaged, err := unmanagedNamespaceExemptions(ctx, poolNamespaceCatalog{pool: pool}, req, ignored)
+	if err != nil {
+		return nil, err
+	}
+	result.ExemptTables = append(result.ExemptTables, unmanaged...)
 	sizeDroppedTables(ctx, pool, req.Database, result.Changes)
 	unlabelBlockedChanges(result.Changes)
 	result.NoChanges = len(result.Changes) == 0
@@ -1095,10 +1100,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 	rebuilds := invalidIndexRebuilds(report)
 	for i, statement := range report.Statements {
 		mode, reason, encoded := verdicts[i].mode, verdicts[i].reason, verdicts[i].encoded
-		rendered := statement.ExecSQL
-		if len(rendered) == 0 {
-			rendered = []string{statement.SQL}
-		}
+		rendered := renderedSteps(statement)
 		for _, sql := range rendered {
 			operation, table, err := parser.Classify(sql)
 			if err != nil {
@@ -1155,6 +1157,11 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 					return nil, nil, nil, fmt.Errorf("note what a step of table %q does to its rows: %w", report.Table, err)
 				}
 				notes = append(workNotes, notes...)
+				identityNotes, err := identityAlwaysNotes(sql)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("note a switch to GENERATED ALWAYS for table %q: %w", report.Table, err)
+				}
+				notes = append(identityNotes, notes...)
 			}
 			replacementMetadata, err := stepReplacementMetadata(statement, sql)
 			if err != nil {
@@ -1655,6 +1662,21 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 	return nil
 }
 
+// renderedSteps returns the statements a planned step shows: what the planner
+// executes, else the drop and re-add it shows in place of a SET EXPRESSION the
+// server cannot run, else the statement itself. A step that shows a drop and
+// re-add is blocked whatever its disposition (executionVerdict).
+func renderedSteps(statement pgplan.Statement) []string {
+	switch {
+	case len(statement.ExecSQL) > 0:
+		return statement.ExecSQL
+	case statement.DropAndAdd != "":
+		return []string{statement.DropAndAdd}
+	default:
+		return []string{statement.SQL}
+	}
+}
+
 // fullCopyKeepsItsVerdict reports whether a step is one the planner routed to
 // a full copy and already carries a blocked verdict, which is the only case
 // the size cause skips. A full-copy step that reaches the size check without
@@ -1673,10 +1695,7 @@ func fullCopySteps(report pgplan.Report) map[string]bool {
 		if statement.Backend != router.BackendCopyAndSwap {
 			continue
 		}
-		rendered := statement.ExecSQL
-		if len(rendered) == 0 {
-			rendered = []string{statement.SQL}
-		}
+		rendered := renderedSteps(statement)
 		for _, sql := range rendered {
 			steps[sql] = true
 		}
@@ -2096,7 +2115,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized plan contract", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized plan contract"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(formatVersion)},
 		}
 	}
@@ -2110,6 +2129,12 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		if verdict, ok := partitionedIndexShapeVerdict(statement.ExecSQL, table); !ok {
 			return verdict
 		}
+	}
+	if statement.DropAndAdd != "" {
+		// The drop and re-add is shown for the operator to run by hand. It
+		// drops the column and its data, so it is never applied here, even
+		// if the planner routes the step to run.
+		return stepVerdict{mode: engine.ExecutionModeBlocked, reason: generatedExpressionRefusalReason(table, serverVersion, true)}
 	}
 	if statement.Disposition == router.DispositionExecute && statement.Route == planner.RouteNative &&
 		statement.Backend == router.BackendNative && len(statement.ExecSQL) > 0 {
@@ -2128,7 +2153,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		if statement.Backend == router.BackendCopyAndSwap {
 			return blocked(copyAndSwapRefusalReason(schema, table, statement))
 		}
-		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet", quoteName(table)))
+		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet"+refusalFixNoPath, quoteName(table)))
 	case router.DispositionRewriteRequired:
 		if reason, ok := rewriteRequiredReason(statement.Guidance, table); ok {
 			return blocked(reason)
@@ -2152,7 +2177,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
-			return blocked(generatedExpressionRefusalReason(table, serverVersion))
+			return blocked(generatedExpressionRefusalReason(table, serverVersion, false))
 		}
 		reason, unknown, ok := operationRefusalReason(statement.Decisions, table, policies)
 		if ok {
@@ -2160,7 +2185,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			refusal.encoded = true
 			return refusal
 		}
-		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written", quoteName(table)))
+		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why", quoteName(table)))
 		// An absent cause is a refusal from outside the create path and an
 		// absent refused decision leaves nothing to name, so the generic
 		// sentence is the right one; only a cause, a refusal reason, or a
@@ -2185,14 +2210,14 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		// route or backend this build does not run, or a plan with nothing
 		// to run; the disposition itself is known, so the shape is what the
 		// triager needs to see.
-		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)))
+		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)))
 		verdict.unrecognized = &unrecognizedPlannerVocabulary{
 			kind:  "execute_shape",
 			value: fmt.Sprintf("route=%s backend=%s steps=%d", statement.Route, statement.Backend, len(statement.ExecSQL)),
 		}
 		return verdict
 	default:
-		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)))
+		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)))
 		verdict.unrecognized = &unrecognizedPlannerVocabulary{kind: "disposition", value: string(statement.Disposition)}
 		return verdict
 	}
@@ -2245,7 +2270,7 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 	default:
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: string(execution)},
 		}, false
 	}
@@ -2327,7 +2352,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 	if len(execSQL) != 1 {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: strconv.Itoa(len(execSQL))},
 		}, false
 	}
@@ -2340,7 +2365,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 	}
 	return stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: fmt.Sprintf("statement for table %s builds an index on a partitioned table in a shape SchemaBot's PostgreSQL support does not run", quoteName(table)),
+		reason: fmt.Sprintf("statement for table %s builds an index on a partitioned table in a shape SchemaBot's PostgreSQL support does not run"+refusalFixNoPath, quoteName(table)),
 	}, false
 }
 
@@ -2508,6 +2533,14 @@ func droppedForeignKey(statement pgplan.Statement) string {
 	return "a foreign key"
 }
 
+// refusalFixUpgrade ends a refusal whose planner output this build does not
+// recognize: the planner is newer than the server, so the fix is an upgrade.
+const refusalFixUpgrade = "; ask your SchemaBot operators to upgrade SchemaBot"
+
+// refusalFixNoPath ends a refusal for a change SchemaBot's PostgreSQL support
+// has no execution path for, where no rewrite of the statement is known to help.
+const refusalFixNoPath = "; ask your SchemaBot operators how to make this change"
+
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
 // can run. Whether the planning library has that route open or not, SchemaBot
 // does not drive it, so both read the same and name the two ways forward. A
@@ -2516,6 +2549,7 @@ func droppedForeignKey(statement pgplan.Statement) string {
 // that bounds its values fails on any live value the type cannot hold, by
 // whatever path it runs, so those values come first, with a query that lists
 // them when the query fits the PR comment intact and a pointer to the column
+
 // otherwise.
 func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) string {
 	if slices.ContainsFunc(statement.Decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
@@ -2566,18 +2600,25 @@ func statementTypeFit(schema, table string, st pgplan.Statement) (pgstatement.Ro
 // declaring the live expression first, which plans no change. A blocked step
 // blocks the whole plan, and a new expression may use a column the same plan
 // adds, so changing it has the rest of the plan applied first. SET EXPRESSION
-// exists from PostgreSQL 17, so a server known to be older is told the way
-// it can run instead; an unknown version keeps both.
-func generatedExpressionRefusalReason(table, serverVersion string) string {
-	change := "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"
+// exists from PostgreSQL 17; on an older server the planner shows the drop
+// and re-add of the column instead (dropAndAdd), which takes the column's
+// indexes and constraints with it, so the remedy says the next plan adds back
+// the ones the file declares.
+func generatedExpressionRefusalReason(table, serverVersion string, dropAndAdd bool) string {
+	change := "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file"
 	major, ok := serverMajorVersion(serverVersion)
-	if !ok {
-		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy only", "table", table, "server_version", serverVersion)
+	if dropAndAdd {
+		server := "this server"
+		if ok {
+			server = fmt.Sprintf("PostgreSQL %d", major)
+		} else {
+			slog.Warn("server version unreadable; generated column refusal names no version", "table", table, "server_version", serverVersion)
+		}
+		change = fmt.Sprintf("run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; %s has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares", server)
+	} else if !ok {
+		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy", "table", table, "server_version", serverVersion)
 	}
-	if ok && major < 17 {
-		change = fmt.Sprintf("drop the column and add it back with the new expression (PostgreSQL %d has no SET EXPRESSION) outside SchemaBot through a separately reviewed process", major)
-	}
-	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s and put the new expression back in the file", quoteName(table), change)
+	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s", quoteName(table), change)
 }
 
 // serverMajorVersion reads the major version from a server_version string

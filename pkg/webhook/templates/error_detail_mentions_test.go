@@ -231,7 +231,7 @@ func TestErrorRenderersWriteMentionsAsCode(t *testing.T) {
 		"engine reason in a folded exempt-table summary": func() string {
 			var sb strings.Builder
 			tables := []string{"a", "b", "c", "d", "e", "f"}
-			writeExemptTables(&sb, []ExemptTablesData{{Namespace: "ks", Tables: tables, Reason: detail}})
+			writeExemptTables(&sb, []ExemptTablesData{{Namespace: "ks", Tables: tables, Reason: detail}}, "staging")
 			return sb.String()
 		},
 	}
@@ -251,7 +251,7 @@ func TestErrorRenderersWriteMentionsAsCode(t *testing.T) {
 func TestExemptTablesSummaryWritesEveryMentionFormAsCode(t *testing.T) {
 	var sb strings.Builder
 	tables := []string{"a", "b", "c", "d", "e", "f"}
-	writeExemptTables(&sb, []ExemptTablesData{{Namespace: "ks", Tables: tables, Reason: "@octocat owns these; mail dba@example.com; see `@hubot`"}})
+	writeExemptTables(&sb, []ExemptTablesData{{Namespace: "ks", Tables: tables, Reason: "@octocat owns these; mail dba@example.com; see `@hubot`"}}, "staging")
 
 	assert.Contains(t, sb.String(), "(<code>@octocat</code> owns these; mail dba@example.com; see `<code>@hubot</code>`)</summary>")
 }

@@ -53,7 +53,7 @@ func (cmd *StatusCmd) Run(g *Globals) error {
 
 	// Mode 1: Show details for specific apply by ID
 	if cmd.ApplyIDArg != "" {
-		return showApplyByID(ep, cmd.ApplyIDArg, cmd.JSON, !cmd.JSON)
+		return showApplyByID(ep, cmd.ApplyIDArg, cmd.Environment, cmd.JSON, !cmd.JSON)
 	}
 
 	// Mode 2: Show history for a database
@@ -260,7 +260,7 @@ func activeApplyDataFromResponse(a *apitypes.ActiveApplyResponse) templates.Acti
 }
 
 // showApplyByID shows details for a specific apply by its ID.
-func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error {
+func showApplyByID(endpoint, applyID, environment string, outputJSON, showLoader bool) error {
 	var result *apitypes.ProgressResponse
 	err := withLoading("Loading schema change details...", showLoader, func() error {
 		var loadErr error
@@ -268,10 +268,7 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 		return loadErr
 	})
 	if err != nil {
-		if serverHasNoSuchApply(err) {
-			return applyNotFound(applyID)
-		}
-		return err
+		return applyNotFoundOr(applyID, err)
 	}
 
 	if outputJSON {
@@ -282,6 +279,7 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 	if result.State == "" || state.IsState(result.State, state.NoActiveChange) {
 		return applyNotFound(applyID)
 	}
+	noteApplyEnvironmentMismatch(applyID, environment, result.Environment)
 
 	// Display using the progress template
 	data := templates.ParseProgressResponse(result)
@@ -291,7 +289,16 @@ func showApplyByID(endpoint, applyID string, outputJSON, showLoader bool) error 
 }
 
 // applyNotFound is the answer for an apply ID this server has no record of.
+// A server answers an apply ID without being told its environment, so the
+// absence is about the server this run reached. A CLI that picks the server by
+// environment records the one it picked, and then the answer names it and says
+// how to reach another; without one, -e would not change the server, so the
+// answer sends the operator to the applies the server does list.
 func applyNotFound(applyID string) error {
+	if environment, ok := cliname.RouteValue("-e"); ok && environment != "" {
+		return &NotFoundError{Message: fmt.Sprintf("apply %s isn't in %s; it may have run in another environment. Rerun with -e <environment>.",
+			ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment))}
+	}
 	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies %s lists",
 		applyID, cliname.Command("status"))}
 }

@@ -168,7 +168,7 @@ func showStoredPlan(endpoint, planID, environment string, outputJSON bool) error
 	}
 
 	writeStoredPlanHeader(result)
-	writePlanBody(result.Plan, false)
+	writePlanBody(result.Plan, environment, false)
 	return nil
 }
 

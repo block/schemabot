@@ -215,6 +215,7 @@ func progressResponseFromProto(resp *ternv1.ProgressResponse) *apitypes.Progress
 			Throttled:           t.Throttled,
 			ThrottleReason:      t.ThrottleReason,
 			IsInstant:           t.IsInstant,
+			ConstraintsRemoved:  t.ConstraintsRemoved,
 			ProgressDetail:      t.ProgressDetail,
 			TaskID:              t.TaskId,
 		}
@@ -446,7 +447,7 @@ func (s *Service) handleProgressByApplyID(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if apply == nil {
-		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, "apply not found: "+applyID)
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, applyNotFoundMessage(applyID))
 		return
 	}
 
@@ -1530,6 +1531,7 @@ func (s *Service) progressFromLocalStorage(ctx context.Context, apply *storage.A
 			Throttled:           task.Throttled,
 			ThrottleReason:      task.ThrottleReason,
 			IsInstant:           task.IsInstant,
+			ConstraintsRemoved:  task.ConstraintsRemoved,
 		}
 		attributeStoredTask(tpr, task, stored.operationByID)
 		if task.StartedAt != nil {

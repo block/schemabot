@@ -79,7 +79,7 @@ func TestPlanListsSyntaxErrorsAndFileRefusalsTogether(t *testing.T) {
 
 	assert.Equal(t, "public/broken.sql", refused.Problems[0].File)
 	assert.Equal(t, 1, refused.Problems[0].Line)
-	assert.Contains(t, refused.Problems[0].Message, "The statement has a syntax error at column")
+	assert.Contains(t, refused.Problems[0].Message, "The parser stopped at column")
 
 	assert.Equal(t, engine.PlanProblem{
 		File:    "public/indexes.sql",
@@ -168,4 +168,14 @@ func TestPlanSaysWhereAnAlterTableBelongs(t *testing.T) {
 	require.Len(t, refused.Problems, 1)
 	assert.Equal(t, 2, refused.Problems[0].Line)
 	assert.Equal(t, "A schema file declares each table as it should end up, not the steps that change it. Declare this column or constraint in the table's CREATE TABLE, in that table's file, and remove the ALTER TABLE.", refused.Problems[0].Message)
+}
+
+// A file that holds only comments is refused with the way to keep the
+// namespace with no tables, so emptying a namespace does not end in deleting
+// its last file.
+func TestRefusedFileMessageForACommentOnlyFileNamesTheEmptyNamespaceMarker(t *testing.T) {
+	message := refusedFileMessage(pgstatement.ErrEmptyDesired)
+
+	assert.Contains(t, message, "The file holds no statements. Declare a table or an enum type in it, or delete the file.")
+	assert.Contains(t, message, "To keep the namespace with no tables, make the file hold only the line `-- This namespace is empty. Add CREATE TABLE declarations here.`")
 }

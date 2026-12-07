@@ -56,9 +56,9 @@ func TestEnginePlanBlocksEveryTableWhoseFileItRefusesAsWritten(t *testing.T) {
 	}
 	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, planned, "the file the planner accepts still plans, and no refused table is dropped")
 	require.Len(t, blocked, 3, "every refused file blocks its own table")
-	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.",
+	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" owns a sequence of type integer, and the file declares it bigserial. Changing a column's type never retypes its sequence, and the next plan changes the column once the sequence is widened. Run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target, then plan again.",
 		blocked["accounts"])
-	assert.Contains(t, blocked["ledgers"], "run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first")
+	assert.Contains(t, blocked["ledgers"], "Run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target, then plan again.")
 	assert.True(t, strings.HasPrefix(blocked["notes"], "public/notes.sql, at CREATE TABLE notes"), "a problem located by its statement names it: %s", blocked["notes"])
 	assert.Contains(t, blocked["notes"], "PostgreSQL rejects this statement: function nosuch279() does not exist")
 	for table, reason := range blocked {
@@ -127,7 +127,7 @@ func TestEnginePlanBlocksEveryEnumTypeWhoseFileItRefusesAsWritten(t *testing.T) 
 	require.Len(t, blocked, 3, "every refused file blocks its own type or table: %v", blocked)
 	assert.True(t, strings.HasPrefix(blocked["order_status"], "public/order_status.sql"), "the type's problem names its file: %s", blocked["order_status"])
 	assert.True(t, strings.HasPrefix(blocked["order_kind"], "public/order_kind.sql"), "the type's problem names its file: %s", blocked["order_kind"])
-	assert.Contains(t, blocked["accounts"], "run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first")
+	assert.Contains(t, blocked["accounts"], "Run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target, then plan again.")
 	var planned []string
 	for _, change := range result.Changes[0].TableChanges {
 		if change.ExecutionMode != engine.ExecutionModeBlocked {

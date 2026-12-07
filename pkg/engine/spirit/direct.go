@@ -224,8 +224,21 @@ type refusedModeDecision struct {
 // blockedSizeUnknownReason is the mode-reason suffix when the size gate could
 // not be evaluated at all: no target connection, no statistics row, a NULL or
 // negative figure the policy's bound needs, or a failed count. Every such
-// uncertainty blocks.
-const blockedSizeUnknownReason = "; direct execution is enabled but the table's size is unavailable"
+// uncertainty blocks. The cause stays in the server log and may pass, so the
+// reason asks for a fresh plan.
+const blockedSizeUnknownReason = "; direct execution is enabled but the table's size is unavailable: plan again"
+
+// blockedPolicyDisabledReason is the mode-reason suffix when the policy turns
+// direct execution off, which leaves the engine's refusal standing. It names
+// the setting that would run the statement as native MySQL DDL.
+const blockedPolicyDisabledReason = "; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again"
+
+// blockedSizeLimitFix ends the mode reason of a statement on a table above the
+// policy's bound with the setting that admits a table that size, the way the
+// PostgreSQL engine names its table size limit.
+func blockedSizeLimitFix(bound string) string {
+	return "; raise direct_execution." + bound + " to change a table this size, then plan again"
+}
 
 // blockedForceKillUnavailableReason is the mode-reason suffix when the target
 // denies SchemaBot a grant the kill needs to end the sessions blocking a direct
@@ -350,7 +363,7 @@ func (e *Engine) resolveSizeGate(ctx context.Context, target *lazyTargetDB, poli
 	if !policy.Enabled {
 		return refusedModeDecision{
 			mode:       engine.ExecutionModeBlocked,
-			modeReason: refusalReason,
+			modeReason: refusalReason + blockedPolicyDisabledReason,
 			outcome:    "blocked_policy_disabled",
 		}
 	}
@@ -380,8 +393,8 @@ func (e *Engine) resolveSizeGate(ctx context.Context, target *lazyTargetDB, poli
 	}
 	aboveRowBound := refusedModeDecision{
 		mode: engine.ExecutionModeBlocked,
-		modeReason: fmt.Sprintf("%s; direct execution is enabled but the table is above the configured limit of %s rows",
-			refusalReason, ui.FormatNumber(policy.MaxTableRows)),
+		modeReason: fmt.Sprintf("%s; direct execution is enabled but the table is above the configured limit of %s rows%s",
+			refusalReason, ui.FormatNumber(policy.MaxTableRows), blockedSizeLimitFix("max_table_rows")),
 		outcome: "blocked_size_limit",
 		rows:    size.estimatedRows,
 	}
@@ -416,8 +429,8 @@ func (e *Engine) resolveByteBound(policy directPolicy, database, tableName, refu
 			"database", database, "table", tableName, "estimated_bytes", size.bytes, "max_table_bytes", policy.MaxTableBytes)
 		return refusedModeDecision{
 			mode: engine.ExecutionModeBlocked,
-			modeReason: fmt.Sprintf("%s; direct execution is enabled but the table is above the configured limit of %s of data and indexes",
-				refusalReason, ui.FormatBytesBinary(policy.MaxTableBytes)),
+			modeReason: fmt.Sprintf("%s; direct execution is enabled but the table is above the configured limit of %s of data and indexes%s",
+				refusalReason, ui.FormatBytesBinary(policy.MaxTableBytes), blockedSizeLimitFix("max_table_bytes")),
 			outcome: "blocked_size_limit",
 			bytes:   size.bytes,
 		}

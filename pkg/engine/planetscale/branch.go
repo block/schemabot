@@ -40,7 +40,7 @@ import (
 // case because the rejection is deterministic and the statement is common;
 // predicting the rest would mean reimplementing the engine's own DDL acceptance
 // rules, and getting that wrong would refuse changes that work.
-const foreignKeyRefusalReason = "foreign key constraints are not supported"
+const foreignKeyRefusalReason = "foreign key constraints are not supported; remove the foreign key, then plan again"
 
 // branchValidationAttempts and branchValidationPollInterval bound how long
 // post-apply branch validation retries a VSchema difference or a transient

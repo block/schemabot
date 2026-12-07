@@ -397,7 +397,7 @@ func TestEngine_Plan_DirectBlockedAboveByteBound(t *testing.T) {
 
 	changes := planPKReshape(t, dsn, byteBoundPolicyMetadata(1<<10), "direct_bytes_mid", "direct_bytes_big")
 
-	const wantSuffix = "; direct execution is enabled but the table is above the configured limit of 1.0 KiB of data and indexes"
+	const wantSuffix = "; direct execution is enabled but the table is above the configured limit of 1.0 KiB of data and indexes; raise direct_execution.max_table_bytes to change a table this size, then plan again"
 	for table, change := range changes {
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode, "%s is above the byte bound", table)
 		assert.Contains(t, change.ModeReason, "dropping primary key is not supported", table)
@@ -482,7 +482,7 @@ func TestEngine_ResolveRefusedMode_UnknownSizeBlockedWithByteBound(t *testing.T)
 		database, "direct_bytes_missing", "dropping primary key is not supported")
 	assert.Equal(t, engine.ExecutionModeBlocked, decision.mode)
 	assert.Equal(t, "blocked_size_unknown", decision.outcome)
-	assert.Equal(t, "dropping primary key is not supported; direct execution is enabled but the table's size is unavailable", decision.modeReason)
+	assert.Equal(t, "dropping primary key is not supported; direct execution is enabled but the table's size is unavailable: plan again", decision.modeReason)
 }
 
 // A row-bound policy blocks when the exact row count fails, even though the
@@ -525,7 +525,7 @@ func TestEngine_ResolveRefusedMode_FailedRowCountBlocks(t *testing.T) {
 		database, "direct_count_denied", "dropping primary key is not supported")
 	assert.Equal(t, engine.ExecutionModeBlocked, decision.mode)
 	assert.Equal(t, "blocked_size_unknown", decision.outcome)
-	assert.Equal(t, "dropping primary key is not supported; direct execution is enabled but the table's size is unavailable", decision.modeReason)
+	assert.Equal(t, "dropping primary key is not supported; direct execution is enabled but the table's size is unavailable: plan again", decision.modeReason)
 
 	approved := eng.resolveRefusedMode(t.Context(), target,
 		directPolicy{Enabled: true, MaxTableBytes: 100 << 20},

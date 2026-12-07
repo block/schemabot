@@ -27,19 +27,28 @@ const releaseRetryHelper = "users_name_not_null_check"
 // stays and goes on rejecting NULL writes. The release records what it left,
 // and the apply log says SchemaBot retries the drop. Once the transaction
 // ends, the operator's retry drops the helper, NULL writes land again, and
-// the record completes.
+// the record completes. The step stays unmarked: only the release that runs
+// before the outcome is recorded marks a step, so every surface that already
+// rendered the outcome keeps agreeing with the stored tasks.
 func TestLocalClientPostgresRetriesTheHelperDropALockHolderBlocked(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
 
 	rig := cancelSetNotNullBehindAReader(t, "release_retry")
+	tasks, err := rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "the helper is still on the table, so no step is marked")
 
 	require.NoError(t, rig.reader.Rollback())
 	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
 
 	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry drops the helper once the reader ends")
-	_, err := rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
+	tasks, err = rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, tasks)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "a retry after the outcome is recorded marks no step")
+	_, err = rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
 	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
 
 	release := onlyRelease(t, rig.stor, rig.apply.ID)
@@ -169,6 +178,69 @@ func TestLocalClientPostgresCancelAfterTheHelperValidatesDropsTheHelper(t *testi
 	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release drops the helper the plan added")
 	_, err = rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
 	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
+}
+
+// An apply making users.name NOT NULL fails at the helper's validation while
+// an open transaction reads the table. The failure's release cannot get the
+// brief lock the drop needs, so the helper stays and goes on rejecting NULL
+// writes. The release records what it left, as a cancel's does, and the apply
+// log says SchemaBot retries the drop. Once the transaction ends, the
+// operator's retry drops the helper and NULL writes land again.
+func TestLocalClientPostgresRetriesTheHelperDropAFailedApplyLeft(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig, _ := completeSetNotNull(t, "failed_release_retry")
+	stor, client, targetDB, apply := rig.stor, rig.client, rig.targetDB, rig.apply
+	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 4)
+	addHelper := tasks[0].DDL
+
+	// The drive's copies of the steps as a failed validation leaves them: the
+	// helper added, its validation failed, and the last two never run.
+	_, err = targetDB.ExecContext(t.Context(), `ALTER TABLE public.users ALTER COLUMN name DROP NOT NULL`)
+	require.NoError(t, err)
+	_, err = targetDB.ExecContext(t.Context(), addHelper)
+	require.NoError(t, err)
+	tasks[1].State = state.Task.Failed
+	tasks[2].State = state.Task.Cancelled
+	tasks[3].State = state.Task.Cancelled
+
+	reader, err := targetDB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Rollback() })
+	_, err = reader.ExecContext(t.Context(), `SELECT count(*) FROM public.users`)
+	require.NoError(t, err)
+
+	client.releaseFailedApplyArtifacts(t.Context(), apply, tasks, tasks[1])
+
+	assert.Equal(t, 1, checkConstraintCount(t, targetDB, releaseRetryHelper), "the helper stays while the reader holds the table")
+	release := pendingRelease(t, stor, apply.ID)
+	assert.Equal(t, "failed", release.Outcome)
+	require.Len(t, release.Remaining, 1)
+	assert.Equal(t, releaseRetryHelper, release.Remaining[0].Name)
+	assert.Equal(t, "CHECK ((name IS NOT NULL)) NOT VALID", release.Remaining[0].Definition,
+		"the release records the definition it left, so a retry drops only that constraint")
+	logs, err := stor.ApplyLogs().GetByApply(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`SchemaBot retries dropping users_name_not_null_check on public.users until the drop succeeds, starting in 1m0s`),
+		"the apply log says SchemaBot retries the drop")
+
+	require.NoError(t, reader.Rollback())
+	require.NoError(t, client.RetryArtifactRelease(t.Context(), rig.claim(t)))
+
+	assert.Zero(t, checkConstraintCount(t, targetDB, releaseRetryHelper), "the retry drops the helper once the reader ends")
+	_, err = targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
+	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
+	assert.Equal(t, storage.ArtifactReleaseCompleted, onlyRelease(t, stor, apply.ID).Status)
+	logs, err = stor.ApplyLogs().GetByApply(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`Removed constraint users_name_not_null_check from public.users. The failed schema change added it`),
+		"the apply log names the constraint the retry removed")
 }
 
 // releaseRetryRig is a cancelled SET NOT NULL whose release left the helper
