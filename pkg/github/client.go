@@ -777,6 +777,19 @@ func IsNotFoundError(err error) bool {
 	return false
 }
 
+// InstallationTokenStatus returns the HTTP status GitHub answered with when
+// the client could not mint the installation token a request needed, and
+// whether the error is such a failure. A 404 means the installation no
+// longer exists. A failure to reach GitHub at all carries no status and is
+// classified by IsUnavailableError instead.
+func InstallationTokenStatus(err error) (int, bool) {
+	var tokenErr *ghinstallation.HTTPError
+	if !errors.As(err, &tokenErr) || tokenErr.Response == nil {
+		return 0, false
+	}
+	return tokenErr.Response.StatusCode, true
+}
+
 // IsRejectedRequestError reports whether GitHub answered the request with a
 // client error that repeating the same request will not change: a 4xx other
 // than 404, which callers handle as "gone", and other than the statuses
@@ -870,26 +883,16 @@ func (ic *InstallationClient) readGraphQL(ctx context.Context, payload []byte, o
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := ic.client.Client().Do(req)
 	if err != nil {
-		return classifyGraphQLTransportError(err)
+		return classifyGitHubAPIError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return graphQLEndpointStatusError(resp)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decode response: %w", classifyGraphQLTransportError(err))
+		return fmt.Errorf("decode response: %w", classifyGitHubAPIError(err))
 	}
 	return nil
-}
-
-// classifyGraphQLTransportError marks a dropped connection, which surfaces as
-// an end-of-file error from the request or the body, as GitHub being
-// unavailable, and otherwise classifies the error as a REST read would.
-func classifyGraphQLTransportError(err error) error {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return &githubUnavailableError{err: err}
-	}
-	return classifyGitHubAPIError(err)
 }
 
 // IsUnavailableError returns true when the error chain contains a GitHub API
@@ -913,6 +916,11 @@ func isGitHubUnavailable(err error) bool {
 		return true
 	}
 	if isGitHubSecondaryRateLimited(err) {
+		return true
+	}
+	// A connection dropped before or during the answer surfaces as an
+	// end-of-file error from the request or the body.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 

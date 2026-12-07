@@ -764,7 +764,9 @@ or remove one in an environment the database no longer has, only while no apply 
 the block decided against the row as stored under its row lock (`BlockStaleStartedApply`), and the
 apply completion that keeps that block rather than writing it away (`CompleteForApply`, both in
 `pkg/storage/internal/sqlstore/checks.go`);
-close and reopen handlers release nothing they cannot read (`pkg/webhook/pull_request.go`); and the
+close and reopen handlers release nothing while GitHub's answer about the PR is unknown, and treat a
+PR GitHub reports as no longer existing as closed (`pkg/webhook/pull_request.go`,
+`pkg/webhook/pr_close_github_outage.go`); and the
 guard block a narrowed apply writes, which keeps a reconciliation block in place instead of replacing
 it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGuardBlock` in
 `pkg/storage/internal/sqlstore/checks.go`).
