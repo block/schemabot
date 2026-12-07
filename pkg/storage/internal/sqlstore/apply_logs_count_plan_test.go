@@ -5,9 +5,11 @@ package sqlstore
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,9 +42,16 @@ func TestMySQLSettledApplyLogCountReadsEligibleAppliesFirst(t *testing.T) {
 	// connection.
 	conn, err := testDB.Conn(ctx)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, conn.Close()) }()
+	defer utils.CloseAndLog(conn)
 	_, err = conn.ExecContext(ctx, fmt.Sprintf(`SET SESSION cte_max_recursion_depth = %d`, countPlanApplies))
 	require.NoError(t, err)
+	// Closing a *sql.Conn returns it to the pool, so the session setting is
+	// restored first, whether or not the test got to the end, on a context the
+	// test's deadline cannot cancel.
+	defer func() {
+		_, err := conn.ExecContext(context.WithoutCancel(t.Context()), `SET SESSION cte_max_recursion_depth = DEFAULT`)
+		assert.NoError(t, err, "restore cte_max_recursion_depth before the connection returns to the pool")
+	}()
 	_, err = conn.ExecContext(ctx, fmt.Sprintf(`
 		INSERT INTO applies (apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, engine, state, options, completed_at)
@@ -62,12 +71,19 @@ func TestMySQLSettledApplyLogCountReadsEligibleAppliesFirst(t *testing.T) {
 	eligible, args := settledApplyLogEligibility(MySQLDialect{}, countPlanWindow)
 	plan := explainPlan(ctx, t, testDB, "FORMAT=TREE "+settledApplyLogCountQuery(eligible), args...)
 
+	// The primary check: the plan never reads the whole of apply_logs, either
+	// row by row ("Table scan on l") or through a full pass over one of its
+	// indexes ("Index scan on l", "Covering index scan on l").
+	assert.NotContains(t, plan, "Table scan on l ",
+		"the count must not read every log entry: %s", plan)
+	assert.NotContains(t, strings.ToLower(plan), "index scan on l ",
+		"the count must not read every log entry: %s", plan)
+	// The secondary checks name the indexes the plan is expected to use, so
+	// they follow the planner's wording more closely.
 	assert.Contains(t, plan, "on a using idx_completed_at_state",
 		"the count must read applies through the completed_at index: %s", plan)
 	assert.Contains(t, plan, "on l using idx_apply_created",
 		"the count must probe apply_logs by apply id: %s", plan)
-	assert.NotContains(t, plan, "Table scan on l ",
-		"the count must not read every log entry: %s", plan)
 
 	var counted int64
 	require.NoError(t, conn.QueryRowContext(ctx, settledApplyLogCountQuery(eligible), args...).Scan(&counted))
@@ -101,14 +117,17 @@ func TestPostgresSettledApplyLogCountReadsEligibleAppliesFirst(t *testing.T) {
 	query := PostgresDialect{}.Rebind(settledApplyLogCountQuery(eligible))
 	plan := explainPlan(ctx, t, db, query, args...)
 
+	// The primary check: the plan never reads the whole of apply_logs.
+	assert.NotContains(t, plan, "Seq Scan on apply_logs",
+		"the count must not read every log entry: %s", plan)
+	// The secondary checks name the indexes and the probe the plan is expected
+	// to use, so they follow the planner's wording more closely.
 	assert.Contains(t, plan, "on idx_applies_completed_at_state",
 		"the count must read applies through the completed_at index: %s", plan)
 	assert.Contains(t, plan, "Index Cond: (apply_id = a.id)",
 		"the count must probe apply_logs by apply id: %s", plan)
 	assert.Contains(t, plan, "idx_apply_logs_apply_created",
 		"the count must probe apply_logs by apply id: %s", plan)
-	assert.NotContains(t, plan, "Seq Scan on apply_logs",
-		"the count must not read every log entry: %s", plan)
 
 	var counted int64
 	require.NoError(t, db.QueryRowContext(ctx, query, args...).Scan(&counted))

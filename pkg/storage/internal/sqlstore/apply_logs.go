@@ -430,9 +430,10 @@ func settledApplyLogCountQuery(eligible string) string {
 //
 // It is one count over every eligible entry, with no limit, so on a deployment
 // that has never purged it reads every entry of the backlog, though no entry of
-// an apply it keeps (see settledApplyLogCountQuery). A caller bounds it with a
-// deadline and reads a deadline error as a count that is unavailable, never as
-// zero.
+// an apply it keeps (see settledApplyLogCountQuery). On a deployment's first
+// purge, when most applies are eligible, it probes apply_logs once per apply
+// and so can run past its deadline. A caller bounds it with a deadline and
+// reads a deadline error as a count that is unavailable, never as zero.
 func (s *applyLogStore) CountForSettledAppliesOlderThan(ctx context.Context, age time.Duration) (int64, error) {
 	if age.Microseconds() <= 0 {
 		return 0, fmt.Errorf("count apply logs of settled applies: age must be positive, got %s", age)

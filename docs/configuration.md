@@ -1842,7 +1842,10 @@ pass: rows keep aging into the window, so a later pass can delete more or
 fewer. Each count has one minute to finish. A table whose count runs out of
 time logs a warning that its count is unavailable for that pass, with no
 `rows_would_delete` at all rather than a count of zero, and the other table is
-still counted.
+still counted. Once `dry_run: false` is set, each table's pass logs
+`storage retention pass complete` with `rows_deleted` instead, or
+`storage retention pass stopped at its batch cap` when a backlog is left for
+the next pass.
 
 ### Apply log window
 
