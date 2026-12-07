@@ -1157,9 +1157,12 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 			"is_remote", client.IsRemote(),
 			"error", err,
 		}
-		if isPlanRefusal(err) {
+		switch {
+		case isPlanRefusal(err):
 			s.logger.Warn("ExecutePlan: engine refused the plan; it plans once the change the refusal names is made to the schema files or the target", planFailureAttrs...)
-		} else {
+		case planStopped(ctx, err):
+			s.logger.Debug("ExecutePlan: client.Plan ended because the plan stopped; its caller reports the stop", planFailureAttrs...)
+		default:
 			s.logger.Error("ExecutePlan: client.Plan failed", planFailureAttrs...)
 		}
 		if client.IsRemote() && grpcstatus.Code(err) == grpccodes.Unavailable {
@@ -2164,7 +2167,20 @@ func isPlainPullIdentifier(name string) bool {
 // cancelled itself after a genuine failure, which must still be logged as that
 // failure. There is no one left to answer, so the handler writes nothing.
 func callerAbandonedRequest(requestCtx context.Context, err error) bool {
-	return errors.Is(err, context.Canceled) && errors.Is(requestCtx.Err(), context.Canceled)
+	return isCancellation(err) && errors.Is(requestCtx.Err(), context.Canceled)
+}
+
+// planStopped reports whether a plan failed because its own context was
+// cancelled, not because planning went wrong.
+func planStopped(ctx context.Context, err error) bool {
+	return isCancellation(err) && errors.Is(ctx.Err(), context.Canceled)
+}
+
+// isCancellation reports whether err is a cancellation, in-process or from a
+// remote data plane. A cancelled gRPC call returns a codes.Canceled status,
+// which does not wrap context.Canceled.
+func isCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || grpcstatus.Code(err) == grpccodes.Canceled
 }
 
 // pullBudgetExceededMessage is the 504 body of a pull that did not finish

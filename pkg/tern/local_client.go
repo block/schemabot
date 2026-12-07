@@ -1795,6 +1795,17 @@ func pulledSchemaFileContent(database string, tableName string, tableDDL string)
 	return content, nil
 }
 
+// logPlanFailure logs a plan that failed at error level. A plan whose context
+// ended first was stopped, not failed: the caller that stopped it reports the
+// stop once, so each interrupted plan logs only at debug.
+func (c *LocalClient) logPlanFailure(ctx context.Context, msg string, err error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		c.logger.Debug(msg+": the plan stopped before the engine finished", "error", err, "context_error", ctxErr, "database", c.config.Database)
+		return
+	}
+	c.logger.Error(msg, "error", err, "database", c.config.Database)
+}
+
 // Plan generates a schema change plan from declarative schema files.
 func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
 	if c.getEngine() == nil {
@@ -1814,7 +1825,7 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 
 	result, err := c.planWithEngine(ctx, req, c.config.Database, schemaFiles)
 	if err != nil {
-		c.logger.Error("plan failed", "error", err, "database", c.config.Database)
+		c.logPlanFailure(ctx, "plan failed", err)
 		return nil, err // Error already has clear prefix (SQL syntax/usage error)
 	}
 
@@ -2091,7 +2102,7 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 
 	result, err := c.planWithEngine(ctx, req, c.config.Database, schemaFiles)
 	if err != nil {
-		c.logger.Error("plan diff failed", "error", err, "database", c.config.Database)
+		c.logPlanFailure(ctx, "plan diff failed", err)
 		return nil, err // Error already has clear prefix (SQL syntax/usage error)
 	}
 
