@@ -1088,10 +1088,11 @@ func (s *Service) ExecuteCutover(ctx context.Context, req apitypes.ControlReques
 // later command that finds an earlier one's cutover pending is answered as
 // already requested and joins it, so its own re-send is answered the same way
 // (joinPendingCutoverCommand); when that cutover settled before the join, the
-// command is answered with its outcome as already handled. That holds while
-// the request still names the command: a cutover recorded without a command,
-// such as one sent over the HTTP route, replaces the name, and a later re-send
-// of the command then reads as a new one.
+// command is answered with its outcome as already handled. A cutover recorded
+// without a command, such as one sent over the HTTP route, keeps the command
+// the request already names when it re-arms it
+// (storage.ControlRequestStore.RequestPending), so a later re-send of that
+// command still finds the retry's outcome.
 func (s *Service) executeCutoverForApply(ctx context.Context, client tern.Client, apply *storage.Apply, ternApplyID, caller, override, commandID string) (*apitypes.ControlResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
 	controlStore := s.storage.ControlRequests()
@@ -3367,7 +3368,7 @@ func (s *Service) startResponseForPendingStartRequest(ctx context.Context, apply
 
 // pendingStartResponseIfPresent answers a start that finds an earlier start
 // still pending as already requested. A non-empty commandID joins that pending
-// start (joinPendingStartCommand), so a re-send of this command after the start
+// start (joinPendingControlCommand), so a re-send of this command after the start
 // settles is answered as already handled rather than starting the schema
 // change again. When the start settled between the read and the join, the
 // command is answered with that outcome as already handled.
@@ -3390,7 +3391,7 @@ func (s *Service) pendingStartResponseIfPresent(ctx context.Context, apply *stor
 	if commandID == "" {
 		return resp, startResponseStatusAlreadyRequested, true, nil
 	}
-	settled, err := s.joinPendingStartCommand(ctx, apply, pending.Revision, commandID)
+	settled, err := s.joinPendingControlCommand(ctx, apply, storage.ControlOperationStart, pending.Revision, commandID)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -3404,26 +3405,27 @@ func (s *Service) pendingStartResponseIfPresent(ctx context.Context, apply *stor
 	return resp, startResponseStatusAlreadyRequested, true, nil
 }
 
-// joinPendingStartCommand records commandID on the start request it read as
-// pending at revision observed, when it is the latest command to reach it
-// (storage.ApplyControlRequest.TakesControlCommand). The write is made under
-// the request's row lock and changes only its metadata, so it never re-arms a
-// start: re-arming one would start the schema change again without running
-// the change gates or the state checks a new start gets.
+// joinPendingControlCommand records commandID on the apply's op request it
+// read as pending at revision observed, when it is the latest command to reach
+// it (storage.ApplyControlRequest.TakesControlCommand). The write is made under
+// the request's row lock and changes only its metadata, so it never re-arms
+// the request: re-arming a start would start the schema change again without
+// running the change gates or the state checks a new start gets, and
+// re-arming a release would rewind a latch that already completed.
 //
-// A start that settled after the read, such as one a stop withdrew, still
-// records the command and is returned, so the caller answers this command
-// with that outcome and a re-send of it finds the start settled
-// (SettledByControlCommand) instead of starting the schema change again. A
-// request re-armed since the read is a later start and is left alone.
-func (s *Service) joinPendingStartCommand(ctx context.Context, apply *storage.Apply, observed int64, commandID string) (*storage.ApplyControlRequest, error) {
+// A request that settled after the read, such as a start a stop withdrew,
+// still records the command and is returned, so the caller answers this
+// command with that outcome and a re-send of it finds the request settled
+// (SettledByControlCommand) instead of running the operation again. A request
+// re-armed since the read is a later request and is left alone.
+func (s *Service) joinPendingControlCommand(ctx context.Context, apply *storage.Apply, op storage.ControlOperation, observed int64, commandID string) (*storage.ApplyControlRequest, error) {
 	controlStore := s.storage.ControlRequests()
 	if controlStore == nil {
 		return nil, fmt.Errorf("control request store is not available")
 	}
 	var current *storage.ApplyControlRequest
 	recorded := false
-	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationStart, func(req *storage.ApplyControlRequest) ([]byte, error) {
+	found, err := controlStore.UpdateMetadata(ctx, apply.ID, op, func(req *storage.ApplyControlRequest) ([]byte, error) {
 		current, recorded = req, false
 		if req.Revision != observed {
 			return nil, nil
@@ -3443,25 +3445,25 @@ func (s *Service) joinPendingStartCommand(ctx context.Context, apply *storage.Ap
 		return metadata, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("record command %s on the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+		return nil, fmt.Errorf("record command %s on the %s control request for apply %s: %w", commandID, op, apply.ApplyIdentifier, err)
 	}
-	attrs := append(apply.LogAttrs(), "command_id", commandID, "observed_revision", observed)
+	attrs := append(apply.LogAttrs(), "operation", op, "command_id", commandID, "observed_revision", observed)
 	switch {
 	case !found:
-		s.logger.Warn("start request disappeared before this command could join it; a re-send of the command is handled as a new start", attrs...)
+		s.logger.Warn("control request disappeared before this command could join it; a re-send of the command is handled as a new command", attrs...)
 		return nil, nil
 	case current.Revision != observed:
-		s.logger.Info("start request was re-armed by a later start since this command read it; the command is not recorded on it",
+		s.logger.Info("control request was re-armed by a later request since this command read it; the command is not recorded on it",
 			append(attrs, "revision", current.Revision)...)
 		return nil, nil
 	case current.Status != storage.ControlRequestPending:
-		s.logger.Warn("start request settled between this command's read and its join; answering the command with that outcome as already handled",
+		s.logger.Warn("control request settled between this command's read and its join; answering the command with that outcome as already handled",
 			append(attrs, "status", current.Status, "recorded", recorded)...)
 		return current, nil
 	case recorded:
-		s.logger.Info("start command joined the pending start request", attrs...)
+		s.logger.Info("control command joined the pending control request", attrs...)
 	default:
-		s.logger.Info("start command not recorded on the pending start request: it carries the same, an earlier, or an unordered command", attrs...)
+		s.logger.Info("control command not recorded on the pending control request: it carries the same, an earlier, or an unordered command", attrs...)
 	}
 	return nil, nil
 }
@@ -3683,6 +3685,10 @@ func (s *Service) ExecuteRelease(ctx context.Context, req apitypes.ControlReques
 // again.
 func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.Apply, caller, commandID string) (*apitypes.ReleaseResponse, int, error) {
 	caller = resolveCaller(ctx, caller)
+	// pendingAtRead is the release this command first read as pending. The
+	// command joins it at that revision, so a release that fails before the
+	// later latch read is answered as the failure instead of re-armed.
+	var pendingAtRead *storage.ApplyControlRequest
 	if commandID != "" {
 		settled, err := s.settledControlRequestForCommand(ctx, apply, storage.ControlOperationRelease, commandID)
 		if err != nil {
@@ -3714,6 +3720,9 @@ func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.App
 				"Release requested by user while release was already latched", "", http.StatusAccepted, releaseResponseStatusAlreadyRequested)
 			return resp, httpStatus, nil
 		}
+		if latch != nil && latch.Status == storage.ControlRequestPending {
+			pendingAtRead = latch
+		}
 	}
 	if err := s.validateReleaseRequestState(ctx, apply); err != nil {
 		s.recordReleaseRejectionMetric(ctx, apply, err)
@@ -3722,6 +3731,20 @@ func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.App
 	if err := s.rejectControlIfStopPending(ctx, "release", apply); err != nil {
 		s.recordReleaseRejectionMetric(ctx, apply, err)
 		return nil, 0, err
+	}
+	// A command that finds another release pending joins it, so a re-send of
+	// this command after that release fails finds it settled instead of
+	// re-arming it without the operator asking again (CO-2).
+	if pendingAtRead != nil {
+		settled, err := s.joinPendingControlCommand(ctx, apply, storage.ControlOperationRelease, pendingAtRead.Revision, commandID)
+		if err != nil {
+			s.recordReleaseRejectionMetric(ctx, apply, err)
+			return nil, 0, err
+		}
+		if settled != nil {
+			resp, httpStatus := s.settledReleaseResponse(apply, settled, commandID)
+			return resp, httpStatus, nil
+		}
 	}
 
 	// The release latch is one-way: once a release request latches a paused
@@ -3751,6 +3774,21 @@ func (s *Service) executeReleaseForApply(ctx context.Context, apply *storage.App
 		return resp, httpStatus, nil
 	}
 	if latch.ReleasesPausedRollout() {
+		// A release that became pending, or was re-armed, after the first
+		// read is joined here at its current revision. A latch that already
+		// completed stays completed and is never failed, so a command that
+		// finds it so has nothing to record.
+		if commandID != "" && latch.Status == storage.ControlRequestPending && (pendingAtRead == nil || latch.Revision != pendingAtRead.Revision) {
+			settled, err := s.joinPendingControlCommand(ctx, apply, storage.ControlOperationRelease, latch.Revision, commandID)
+			if err != nil {
+				s.recordReleaseRejectionMetric(ctx, apply, err)
+				return nil, 0, err
+			}
+			if settled != nil {
+				resp, httpStatus := s.settledReleaseResponse(apply, settled, commandID)
+				return resp, httpStatus, nil
+			}
+		}
 		resp, httpStatus := s.acceptedReleaseResponse(ctx, apply, caller,
 			"Release requested by user while release was already latched", "", http.StatusAccepted, releaseResponseStatusAlreadyRequested)
 		return resp, httpStatus, nil
