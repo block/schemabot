@@ -741,6 +741,19 @@ func (e *rollbackConfirmRejectionError) Unwrap() error { return e.err }
 
 func rollbackConfirmRejection(err error) error { return &rollbackConfirmRejectionError{err: err} }
 
+// rollbackConfirmRefusalError is a rollback-confirm rejection whose words
+// SchemaBot wrote for the person who ran the command, from the lock and plan
+// identifiers, so a PR comment shows them as they stand.
+type rollbackConfirmRefusalError struct{ message string }
+
+func (e *rollbackConfirmRefusalError) Error() string { return e.message }
+
+// rollbackConfirmRefusal is rollbackConfirmRejection for a refusal SchemaBot
+// words itself.
+func rollbackConfirmRefusal(format string, args ...any) error {
+	return rollbackConfirmRejection(&rollbackConfirmRefusalError{message: fmt.Sprintf(format, args...)})
+}
+
 func isRollbackConfirmRejection(err error) bool {
 	var rejection *rollbackConfirmRejectionError
 	return errors.As(err, &rejection)
@@ -1471,8 +1484,8 @@ func (h *Handler) rollbackConfirmPlanForPR(ctx context.Context, repo string, pr 
 			continue
 		}
 		if lock.Owner != lockOwner {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("rollback lock for %s/%s belongs to %s, not %s",
-				lock.DatabaseName, lock.DatabaseType, lock.Owner, lockOwner))
+			return nil, nil, rollbackConfirmRefusal("rollback lock for %s/%s belongs to %s, not %s",
+				lock.DatabaseName, lock.DatabaseType, lock.Owner, lockOwner)
 		}
 
 		plan, err := h.rollbackPlanForLock(ctx, lock)
@@ -1493,10 +1506,10 @@ func (h *Handler) rollbackConfirmPlanForPR(ctx context.Context, repo string, pr 
 			continue
 		}
 		if mismatch := rollbackPlanCommandMismatch(plan, repo, pr, lock.DatabaseName, lock.DatabaseType, environment); mismatch != "" {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("rollback lock %s/%s has mismatched pinned plan: %s", lock.DatabaseName, lock.DatabaseType, mismatch))
+			return nil, nil, rollbackConfirmRefusal("rollback lock %s/%s has mismatched pinned plan: %s", lock.DatabaseName, lock.DatabaseType, mismatch)
 		}
 		if matchedPlan != nil {
-			return nil, nil, rollbackConfirmRejection(fmt.Errorf("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment))
+			return nil, nil, rollbackConfirmRefusal("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment)
 		}
 		matchedLock = lock
 		matchedPlan = plan
@@ -1533,7 +1546,7 @@ func (h *Handler) rollbackPlanForLock(ctx context.Context, lock *storage.Lock) (
 		return nil, fmt.Errorf("load rollback plan %s: %w", planID, err)
 	}
 	if plan == nil {
-		return nil, rollbackConfirmRejection(fmt.Errorf("rollback plan not found: %s", planID))
+		return nil, rollbackConfirmRefusal("rollback plan not found: %s", planID)
 	}
 	return plan, nil
 }

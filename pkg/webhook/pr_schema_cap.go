@@ -18,19 +18,27 @@ import (
 )
 
 // prSchemaRefusalError is a refusal SchemaBot wrote for the person who ran the
-// plan, so a PR comment shows its words as they stand.
-type prSchemaRefusalError struct{ message string }
+// plan, so a PR comment shows its words as they stand. kind, when set, is the
+// broader refusal this one is a case of, so errors.Is matches both.
+type prSchemaRefusalError struct {
+	message string
+	kind    error
+}
 
 func (e *prSchemaRefusalError) Error() string { return e.message }
+func (e *prSchemaRefusalError) Unwrap() error { return e.kind }
 
 var (
 	errPRSchemaCapHeld = &prSchemaRefusalError{message: "SchemaBot planning is paused by the PR database limit"}
-	errPRSchemaMoved   = &prSchemaRefusalError{message: "the PR or database registrations changed during planning"}
+	errPRSchemaMoved   = &prSchemaRefusalError{message: "The pull request or its database registrations changed during planning, so SchemaBot stopped. Run the command again."}
 	// errPRSchemaHeadMoved is the errPRSchemaMoved a push causes. An auto-plan
 	// that meets it planned nothing for its head, so its delivery ends
 	// superseded rather than completed; a base, state, or registration change
 	// leaves the head the delivery carried still current.
-	errPRSchemaHeadMoved = fmt.Errorf("%w: the head commit moved", errPRSchemaMoved)
+	errPRSchemaHeadMoved = &prSchemaRefusalError{
+		message: "A new commit was pushed to the pull request during planning, so SchemaBot stopped. Run the command again.",
+		kind:    errPRSchemaMoved,
+	}
 )
 
 type prSchemaAdmission struct {

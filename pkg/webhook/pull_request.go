@@ -616,12 +616,15 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 				return nil
 			})
 		}
+		// The refusal's own words are the outcome; any context a caller
+		// wrapped around it stays out of the webhook response and the
+		// backfill result.
 		if errors.Is(err, errPRSchemaMoved) {
-			return autoPlanDispatch{message: err.Error(), headMoved: errors.Is(err, errPRSchemaHeadMoved)}, nil
+			return autoPlanDispatch{message: userFacingError(err), headMoved: errors.Is(err, errPRSchemaHeadMoved)}, nil
 		}
 		if errors.Is(err, errPRSchemaCapHeld) {
 			h.retireStalePlanCommentsForPR(ctx, client, repo, pr, headSHA)
-			return autoPlanDispatch{message: err.Error()}, nil
+			return autoPlanDispatch{message: userFacingError(err)}, nil
 		}
 		if err != nil {
 			return autoPlanDispatch{message: "could not evaluate the PR schema cap"}, err

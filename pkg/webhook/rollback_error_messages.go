@@ -102,12 +102,12 @@ func rollbackLockFailureMessage(err error, database, failedStep string) string {
 
 // rollbackConfirmPlanFailureMessage is the PR comment line for a rollback-confirm
 // that could not resolve its pinned rollback plan. A deterministic rejection
-// carries text SchemaBot wrote from the lock and plan identifiers, so it is shown
-// as it stands. Any other failure is a storage read whose text stays in the
-// server log.
+// shows the words SchemaBot wrote from the lock and plan identifiers, and never
+// the text of a cause it wraps. Any other failure is a storage read whose text
+// stays in the server log.
 func rollbackConfirmPlanFailureMessage(err error, environment string) string {
-	if rejection, ok := errors.AsType[*rollbackConfirmRejectionError](err); ok {
-		return rejection.Error()
+	if isRollbackConfirmRejection(err) {
+		return userFacingError(err)
 	}
 	return fmt.Sprintf("SchemaBot could not read the pending rollback for this pull request in `%s`, so nothing was confirmed and nothing ran. %s",
 		environment, rollbackRetryAdvice)

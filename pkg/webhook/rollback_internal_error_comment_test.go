@@ -230,6 +230,21 @@ func TestRollbackLockFailureMessage(t *testing.T) {
 		rollbackLockFailureMessage(storage.ErrLockHeld, "orders", step))
 }
 
+// A rollback-confirm rejection shows only the words SchemaBot wrote for it. A
+// refusal keeps its words however a caller wrapped it, and a rejection whose
+// wrapped error SchemaBot did not write shows a fixed line, never that error's
+// text.
+func TestRollbackConfirmPlanFailureMessageShowsOnlyAuthoredText(t *testing.T) {
+	refusal := rollbackConfirmRefusal("rollback plan not found: %s", "rbplan-1")
+	got := rollbackConfirmPlanFailureMessage(fmt.Errorf("resolve pinned plan: %w: %s", refusal, rollbackInternalFailureText), "staging")
+	assert.Equal(t, "rollback plan not found: rbplan-1", got)
+	assertNoInternalFailureText(t, got)
+
+	got = rollbackConfirmPlanFailureMessage(rollbackConfirmRejection(errors.New(rollbackInternalFailureText)), "staging")
+	assert.Equal(t, unexpectedFailureMessage, got)
+	assertNoInternalFailureText(t, got)
+}
+
 // pinLockTakenStore takes the command's lock on the first Acquire and reports
 // the lock held by someone else on the second, which pins the rollback plan.
 type pinLockTakenStore struct {
