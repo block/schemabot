@@ -2551,7 +2551,7 @@ func TestApplies(t *testing.T, h Harness) {
 			return err
 		},
 		"FindTerminalWithUnpublishedCheck_DBError": func(t *testing.T, store storage.ApplyStore) error {
-			_, err := store.FindTerminalWithUnpublishedCheck(t.Context(), time.Minute, 10)
+			_, err := store.FindTerminalWithUnpublishedCheck(t.Context(), time.Minute, 0, 10)
 			return err
 		},
 		"GetByPR_DBError": func(t *testing.T, store storage.ApplyStore) error {

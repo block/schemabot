@@ -403,8 +403,9 @@ type CheckStore interface {
 	// exists for the target.
 	MarkCancelledApplyFailed(ctx context.Context, check *Check, apply *Apply) (bool, error)
 
-	// ClearOutcomePublishToken records that the GitHub Check Run shows the
-	// apply outcome the row's OutcomePublishToken names. It clears the token
+	// ClearOutcomePublishToken records that the apply outcome the row's
+	// OutcomePublishToken names is owed no further publish: the GitHub Check
+	// Run shows it, or nothing gates the PR on it. It clears the token
 	// only while the row still carries the one given, so an outcome written
 	// after the caller read the row stays owed. Stored check state is
 	// otherwise unchanged, updated_at included. Returns true when the token
@@ -1743,8 +1744,11 @@ type ApplyStore interface {
 	// once it has gone unchanged for settledFor, so a publisher still
 	// delivering the outcome is not raced, and only within
 	// UnpublishedOutcomeLookback of that write. Zero settledFor disables the
-	// floor. Returns at most limit applies, most recently updated first.
-	FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, limit int) ([]*Apply, error)
+	// floor. Returns at most limit applies with an ID above afterApplyID, in
+	// ID order, so a caller that passes the last ID of a full page and zero
+	// after a short one gives every owed row a turn, however many keep
+	// failing to publish. Zero afterApplyID starts from the first.
+	FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, afterApplyID int64, limit int) ([]*Apply, error)
 
 	// GetByPR returns all applies for a PR.
 	GetByPR(ctx context.Context, repo string, pr int) ([]*Apply, error)

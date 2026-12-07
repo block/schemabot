@@ -510,7 +510,7 @@ func TestChecks(t *testing.T, h Harness) {
 			return stored
 		}
 		unpublished := func(settledFor time.Duration) []string {
-			applies, err := store.Applies().FindTerminalWithUnpublishedCheck(ctx, settledFor, 10)
+			applies, err := store.Applies().FindTerminalWithUnpublishedCheck(ctx, settledFor, 0, 10)
 			require.NoError(t, err)
 			var ids []string
 			for _, a := range applies {
@@ -571,6 +571,60 @@ func TestChecks(t *testing.T, h Harness) {
 		require.NotEmpty(t, get().OutcomePublishToken)
 		CreateApplyWithStateAndEnv(t, store, lock, "outcome-token-newer", 721, state.Apply.Running, "staging")
 		assert.Empty(t, unpublished(0))
+	})
+
+	// A failed publish changes nothing on the row, so the rows that keep
+	// failing would fill every page if pages started from the same place.
+	// Pages walk the apply id instead: the call after a full page reaches the
+	// owed rows past it, and a caller that starts over after a short page
+	// comes back to the first.
+	t.Run("FindTerminalWithUnpublishedCheckPagesPastRowsThatKeepFailing", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		var owed []*storage.Apply
+		for i, database := range []string{"outcome_page_a_db", "outcome_page_b_db", "outcome_page_c_db"} {
+			lock := CreateLock(t, store, database, storage.DatabaseTypeMySQL)
+			apply := &storage.Apply{
+				ApplyIdentifier: "outcome-page-" + database, LockID: lock.ID, PlanID: int64(730 + i),
+				Database: lock.DatabaseName, DatabaseType: lock.DatabaseType,
+				Repository: lock.Repository, PullRequest: lock.PullRequest, Environment: "staging",
+				Engine: storage.EngineForType(lock.DatabaseType), State: state.Apply.Failed, InstallationID: 4242,
+			}
+			id, err := store.Applies().Create(ctx, apply)
+			require.NoError(t, err)
+			apply.ID = id
+			check := &storage.Check{
+				Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "abc",
+				Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+				ApplyID: apply.ID, HasChanges: true, Status: "in_progress",
+			}
+			require.NoError(t, store.Checks().Upsert(ctx, check))
+			check.Status = "completed"
+			check.Conclusion = "failure"
+			updated, err := store.Checks().CompleteForApply(ctx, check, apply)
+			require.NoError(t, err)
+			require.True(t, updated)
+			owed = append(owed, apply)
+		}
+		page := func(after int64) []string {
+			applies, err := store.Applies().FindTerminalWithUnpublishedCheck(ctx, 0, after, 2)
+			require.NoError(t, err)
+			ids := make([]string, 0, len(applies))
+			for _, a := range applies {
+				ids = append(ids, a.ApplyIdentifier)
+			}
+			return ids
+		}
+
+		first, err := store.Applies().FindTerminalWithUnpublishedCheck(ctx, 0, 0, 2)
+		require.NoError(t, err)
+		require.Len(t, first, 2)
+		assert.Equal(t, owed[0].ApplyIdentifier, first[0].ApplyIdentifier)
+		assert.Equal(t, owed[1].ApplyIdentifier, first[1].ApplyIdentifier)
+		assert.Equal(t, []string{owed[2].ApplyIdentifier}, page(first[1].ID), "the row past a full page of rows that are still owed is reached next")
+		assert.Equal(t, []string{owed[0].ApplyIdentifier, owed[1].ApplyIdentifier}, page(0), "starting over after a short page reaches the first rows again")
+		assert.Empty(t, page(owed[2].ID), "nothing is owed past the last row")
 	})
 
 	t.Run("MarkActionRequiredForApplyGuards", func(t *testing.T) {
@@ -667,6 +721,7 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "action_required", stored.Conclusion)
 		assert.Equal(t, "rollback_completed", stored.BlockingReason)
 		assert.Zero(t, stored.ApplyID, "the write releases ownership like MarkActionRequiredForApply")
+		assert.NotEmpty(t, stored.OutcomePublishToken, "the held apply's outcome is owed a publish")
 	})
 
 	// A completed task under the cancelled apply is durable evidence that the
@@ -760,6 +815,7 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "failure", stored.Conclusion)
 		assert.Equal(t, check.BlockingReason, stored.BlockingReason)
 		assert.Equal(t, check.ErrorMessage, stored.ErrorMessage)
+		assert.NotEmpty(t, stored.OutcomePublishToken, "the cancelled apply's outcome is owed a publish")
 	})
 
 	// A cancelled apply's claim on stored check state can fail to land — the

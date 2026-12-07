@@ -493,9 +493,10 @@ type Check struct {
 	// OutcomePublishToken is set by every write that records an apply's
 	// terminal outcome on the row, in the same statement, and names that
 	// write. It stays set until an aggregate fold that started after the
-	// write publishes the GitHub Check Run, which clears it with
-	// ClearOutcomePublishToken. A row that still carries one has a stored
-	// outcome no Check Run is known to show, and terminal check
+	// write either writes the GitHub Check Run that gates the row's
+	// environment or finds that SchemaBot gates nothing on the PR, and
+	// clears it with ClearOutcomePublishToken. A row that still carries one
+	// has a stored outcome no Check Run is known to show, and terminal check
 	// reconciliation publishes it again. Empty when nothing is owed.
 	OutcomePublishToken string `json:"-"`
 

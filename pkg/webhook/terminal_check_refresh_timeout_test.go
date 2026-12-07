@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -140,6 +141,55 @@ func TestTerminalCheckRefreshThatPublishesLeavesNothingToReconcile(t *testing.T)
 	f.assertOutcomePublishedAndSettled(t)
 }
 
+// An apply finishes and its terminal refresh publishes the outcome, but the
+// storage write that records the publish fails. The stored outcome stays owed
+// a publish, so terminal check reconciliation finds it again, and the log
+// names the check whose record failed.
+func TestTerminalCheckRefreshKeepsTheOutcomeOwedWhenRecordingThePublishFails(t *testing.T) {
+	f := newTerminalRefreshTimeoutFixture(t, "octocat/terminal-outcome-clear-failed", "terminal_outcome_clear_failed_db",
+		func(s storage.Storage) storage.Storage { return &failingOutcomeClearStorage{Storage: s} })
+	f.headAnswers.Store(true)
+
+	f.refresh(t)
+	require.Equal(t, int64(1), f.published.Load(), "the refresh published the outcome")
+
+	stored := f.storedCheck(t)
+	assert.NotEmpty(t, stored.OutcomePublishToken, "the outcome stays owed a publish while its record failed")
+	warnings := logRecordsContaining(t, f.logs, "aggregate Check Run published but the stored outcome is still marked unpublished")
+	require.Len(t, warnings, 1)
+	assert.Equal(t, float64(stored.ID), warnings[0]["check_id"])
+	assert.Equal(t, f.apply.ApplyIdentifier, warnings[0]["apply_id"])
+	assert.Contains(t, warnings[0]["error"], errOutcomeClearFailed.Error())
+
+	owed, err := f.store.Applies().FindTerminalWithUnpublishedCheck(t.Context(), 0, 0, terminalCheckReconcileBatch)
+	require.NoError(t, err)
+	var owedIDs []string
+	for _, a := range owed {
+		owedIDs = append(owedIDs, a.ApplyIdentifier)
+	}
+	assert.Contains(t, owedIDs, f.apply.ApplyIdentifier, "terminal check reconciliation publishes it again")
+}
+
+var errOutcomeClearFailed = errors.New("outcome publish token clear failed")
+
+// failingOutcomeClearStorage fails every write that records a published
+// outcome, the way a storage connection that drops after the publish does.
+type failingOutcomeClearStorage struct {
+	storage.Storage
+}
+
+func (s *failingOutcomeClearStorage) Checks() storage.CheckStore {
+	return &failingOutcomeClearStore{CheckStore: s.Storage.Checks()}
+}
+
+type failingOutcomeClearStore struct {
+	storage.CheckStore
+}
+
+func (s *failingOutcomeClearStore) ClearOutcomePublishToken(context.Context, *storage.Check, string) (bool, error) {
+	return false, errOutcomeClearFailed
+}
+
 // reconcileUntilPublished runs terminal check reconciliation until a Check
 // Run is published. A pass publishes only a row that has settled past the
 // refresh deadline, so the first passes may find nothing yet.
@@ -169,7 +219,7 @@ func (f *terminalRefreshTimeoutFixture) assertOutcomePublishedAndSettled(t *test
 
 	stored := f.storedCheck(t)
 	assert.Empty(t, stored.OutcomePublishToken, "a published outcome is not owed again")
-	owed, err := f.store.Applies().FindTerminalWithUnpublishedCheck(t.Context(), 0, terminalCheckReconcileBatch)
+	owed, err := f.store.Applies().FindTerminalWithUnpublishedCheck(t.Context(), 0, 0, terminalCheckReconcileBatch)
 	require.NoError(t, err)
 	for _, a := range owed {
 		assert.NotEqual(t, f.apply.ApplyIdentifier, a.ApplyIdentifier, "reconciliation does not find a published outcome")

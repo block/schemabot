@@ -4273,8 +4273,9 @@ const unpublishedOutcomeLookbackHours = uint64(storage.UnpublishedOutcomeLookbac
 // The row is matched to its apply by target rather than by apply_id, because
 // the action-required outcomes release the row's ownership. Recency and the
 // settle floor are judged on the check row's updated_at, which the write that
-// set the token stamped.
-func (s *applyStore) FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, limit int) ([]*storage.Apply, error) {
+// set the token stamped. Pages walk the apply id, which a failed publish does
+// not move, so the rows that keep failing cannot take every page.
+func (s *applyStore) FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, afterApplyID int64, limit int) ([]*storage.Apply, error) {
 	settled := "TRUE"
 	var settledArgs []any
 	if settledFor > 0 {
@@ -4283,7 +4284,7 @@ func (s *applyStore) FindTerminalWithUnpublishedCheck(ctx context.Context, settl
 	}
 	args := []any{checkStatusCompleted}
 	args = append(args, settledArgs...)
-	args = append(args, state.Apply.Completed, state.Apply.Failed, state.Apply.Reverted, state.Apply.Cancelled, limit)
+	args = append(args, state.Apply.Completed, state.Apply.Failed, state.Apply.Reverted, state.Apply.Cancelled, afterApplyID, limit)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+applyColumnsForApplyAlias+`
 		FROM checks c
@@ -4301,6 +4302,7 @@ func (s *applyStore) FindTerminalWithUnpublishedCheck(ctx context.Context, settl
 		  AND a.pull_request > 0
 		  AND a.installation_id > 0
 		  AND a.state IN (?, ?, ?, ?)
+		  AND a.id > ?
 		  AND NOT EXISTS (
 		    SELECT 1
 		    FROM applies newer
@@ -4311,11 +4313,11 @@ func (s *applyStore) FindTerminalWithUnpublishedCheck(ctx context.Context, settl
 		      AND newer.database_name = c.database_name
 		      AND newer.id > a.id
 		  )
-		ORDER BY a.updated_at DESC
+		ORDER BY a.id
 		LIMIT ?
 	`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("find terminal applies whose stored check outcome is unpublished: %w", err)
+		return nil, fmt.Errorf("find terminal applies after apply row %d whose stored check outcome is unpublished: %w", afterApplyID, err)
 	}
 	defer utils.CloseAndLog(rows)
 

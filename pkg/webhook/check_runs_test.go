@@ -112,7 +112,7 @@ func (s *emptyApplyStore) FindTerminalWithInProgressCheck(context.Context, int) 
 	return nil, nil
 }
 
-func (s *emptyApplyStore) FindTerminalWithUnpublishedCheck(context.Context, time.Duration, int) ([]*storage.Apply, error) {
+func (s *emptyApplyStore) FindTerminalWithUnpublishedCheck(context.Context, time.Duration, int64, int) ([]*storage.Apply, error) {
 	return nil, nil
 }
 
