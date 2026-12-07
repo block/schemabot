@@ -684,8 +684,10 @@ func WriteErrors(errors []string) {
 
 // WriteIgnoredNamespaces disclosure: the plan was built from a deliberately
 // partial desired state, so a reader can distinguish "this namespace has no
-// changes" from "this namespace was withheld by config". Unmatched entries are
-// configured exclusions that removed nothing (typo, case mismatch, or stale
+// changes" from "this namespace was withheld by config". Ignored names every
+// namespace config withheld, including a retired one whose directory is gone
+// but whose live tables the entry keeps out of the plan. Unmatched entries are
+// configured exclusions that excluded nothing (typo, case mismatch, or stale
 // entry) — the namespaces they name are fully reconciled.
 func WriteIgnoredNamespaces(ignored, unmatched []string) {
 	if len(ignored) > 0 {

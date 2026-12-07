@@ -388,11 +388,12 @@ type PlanCommentData struct {
 	LintRuleNames []string
 	Errors        []string
 
-	// IgnoredNamespaces lists the namespaces whose schema files were excluded
-	// from this plan by the repository's ignore_namespaces config — only entries
-	// that actually removed a namespace, resolved and sorted. Disclosed on the
-	// comment so a reviewer can tell "this namespace has no changes" apart from
-	// "this namespace was withheld by config", which is what makes a PR that
+	// IgnoredNamespaces lists the namespaces the repository's ignore_namespaces
+	// config kept out of this plan, sorted: those whose schema directory an
+	// entry removed, and retired ones whose directory is gone but whose live
+	// tables on a target the entry withholds. Disclosed on the comment so a
+	// reviewer can tell "this namespace has no changes" apart from "this
+	// namespace was withheld by config", which is what makes a PR that
 	// introduces an ignore_namespaces entry visible in review.
 	IgnoredNamespaces []string
 
@@ -623,6 +624,11 @@ type DeploymentDriftData struct {
 	// when a target could not be planned or the rollup was not computed,
 	// since what that target holds is unknown.
 	UnmatchedDropTables []string
+	// IgnoredManagedNamespaces are the namespaces ignore_namespaces kept out
+	// of the plan that SchemaBot managed on any target, primary included, and
+	// that still hold a table there, in name order. The plan comment lists
+	// them with the namespaces whose directory the entries removed.
+	IgnoredManagedNamespaces []string
 }
 
 // TargetExistingCopy is an unfinished copy on one rollout target.
@@ -2000,14 +2006,16 @@ func exemptCauseMarkdown(cause presentation.ExemptCause) string {
 }
 
 // exemptCauseHTML renders why tables were exempted for a <summary>, which
-// GitHub renders as HTML rather than markdown.
+// GitHub renders as HTML rather than markdown. An engine reason SchemaBot has
+// no wording for is escaped as HTML with its mentions written as code, as the
+// markdown form writes them.
 func exemptCauseHTML(cause presentation.ExemptCause) string {
 	text := html.EscapeString(cause.Text)
 	if cause.Setting != "" {
 		text += " <code>" + html.EscapeString(cause.Setting) + "</code>"
 	}
 	if cause.Unrecognized != "" {
-		text += " (" + html.EscapeString(presentation.InlineError(cause.Unrecognized)) + ")"
+		text += " (" + codeMentionTags(html.EscapeString(presentation.InlineError(cause.Unrecognized))) + ")"
 	}
 	return text
 }

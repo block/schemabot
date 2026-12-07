@@ -208,7 +208,7 @@ func (h *Handler) executeApply(
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID)
 			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "the primary target has changes the confirmation did not cover")
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-				fmt.Sprintf("The comment this confirmation acts on showed target `%s` already at the desired schema, but it now has changes of its own, so nothing was applied. Run apply again for this environment to review and confirm the current plans.", primary))
+				fmt.Sprintf("The comment this confirmation acts on showed target %s already at the desired schema, but it now has changes of its own, so nothing was applied. Run apply again for this environment to review and confirm the current plans.", ui.CodeSpan(primary)))
 			return
 		case convergedRoundAccepts:
 		}
@@ -284,7 +284,7 @@ func (h *Handler) executeApply(
 		// confirmation, so an automatic apply rejects it here rather than
 		// pausing on a confirmation that would only be rejected in turn.
 		if storedPlan != nil && planResp.HasBlockedChanges() {
-			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, result, expectedPendingPlanID)
+			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, expectedPendingPlanID)
 			return
 		}
 		if !covered && storedPlan != nil {
@@ -319,7 +319,7 @@ func (h *Handler) executeApply(
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
 				h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-					"The targets' plans changed before this apply could start. SchemaBot stopped the apply but could not record the confirmation; re-run `schemabot apply -e "+environment+"` to review them.")
+					"The targets' plans changed before this apply could start. SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review them.")
 			}
 			return
 		}
@@ -405,7 +405,7 @@ func (h *Handler) executeApply(
 	// statement newly resolved to blocked above instead, since how each
 	// statement runs is part of the confirmed plan it is held to.
 	if planResp.HasBlockedChanges() {
-		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, result, expectedPendingPlanID)
+		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, expectedPendingPlanID)
 		return
 	}
 
@@ -547,7 +547,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-				"Applying would destroy work in progress on the target. SchemaBot stopped the apply but could not record the confirmation; re-run `schemabot apply -e "+environment+"` to see what is at stake.")
+				"Applying would destroy work in progress on the target. SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to see what is at stake.")
 		}
 		return
 	}
@@ -817,7 +817,7 @@ func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, pl
 	heading := "The targets' plans changed before this apply could start"
 	switch {
 	case len(changed) == 1:
-		heading = fmt.Sprintf("The plan for target `%s` changed before this apply could start", changed[0].name)
+		heading = fmt.Sprintf("The plan for target %s changed before this apply could start", ui.CodeSpan(changed[0].name))
 	case len(changed) > 1:
 		heading = fmt.Sprintf("The plans for %d targets changed before this apply could start", len(changed))
 	}
@@ -851,7 +851,7 @@ func targetPlanDriftEntries(was, is *storage.Plan, name string) []string {
 	}
 	tablePrefix, subject := "", "It"
 	if name != "" {
-		tablePrefix, subject = fmt.Sprintf("Target `%s`: ", name), fmt.Sprintf("Target `%s`", name)
+		tablePrefix, subject = "Target "+ui.CodeSpan(name)+": ", "Target "+ui.CodeSpan(name)
 	}
 	if entries := planDriftEntries(planDriftStatements(isIDs), planDriftStatements(wasIDs), tablePrefix); len(entries) > 0 {
 		if was != nil && is != nil {
@@ -905,10 +905,10 @@ func (h *Handler) rejectUnverifiedMemberWork(
 // would only force a manual unlock after the schema is rewritten.
 func (h *Handler) rejectBlockedChanges(
 	ctx context.Context, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
-	planResp *apitypes.PlanResponse, environment, requestedBy, actionName string, result CommandResult, expectedPendingPlanID string,
+	planResp *apitypes.PlanResponse, rolloutPreview *templates.DeploymentDriftData, environment, requestedBy, actionName string, result CommandResult, expectedPendingPlanID string,
 ) {
 	database, dbType := schemaResult.Database, schemaResult.Type
-	commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
 	commentData.Target = narrowedTarget(planResp, result.Target)
 	h.logger.Info("apply rejected: re-plan contains engine-blocked changes",
@@ -941,7 +941,7 @@ func applyExecutionErrorMessage(command, environment, tenant string, err error) 
 		tenant:      tenant,
 		lockIntentChanged: "The pending schema change changed while this command was running. " +
 			"The apply was rejected; review the latest plan and run the command again.",
-		replan:   fmt.Sprintf("Run `%s` to create a new plan.", templates.TenantCommand("schemabot "+action.Apply, environment, tenant)),
+		replan:   fmt.Sprintf("Run %s to create a new plan.", ui.CodeSpan(templates.TenantCommand("schemabot "+action.Apply, environment, tenant))),
 		internal: "Failed to execute apply. See SchemaBot server logs for details.",
 	})
 }
@@ -1061,7 +1061,7 @@ func unsupportedFeatureRemedy(feature schema.Feature, msgs dispatchMessages) str
 	if feature != schema.FeatureDeferredCutover {
 		return ""
 	}
-	return fmt.Sprintf("Run `%s` again without `--defer-cutover`.", templates.TenantCommand("schemabot "+msgs.command, msgs.environment, msgs.tenant))
+	return fmt.Sprintf("Run %s again without `--defer-cutover`.", ui.CodeSpan(templates.TenantCommand("schemabot "+msgs.command, msgs.environment, msgs.tenant)))
 }
 
 // rolloutShapeRefusalMessage is the PR comment line for an apply a multi-target
@@ -1079,9 +1079,9 @@ func unsupportedFeatureRemedy(feature schema.Feature, msgs dispatchMessages) str
 func rolloutShapeRefusalMessage(refused *api.RolloutShapeRefusedError, command, environment, tenant string) string {
 	switch refused.Refusal {
 	case api.RolloutDeferCutoverRefused:
-		return fmt.Sprintf("`--defer-cutover` is not supported on an apply to more than one target: each target runs its cutover as its table finishes. Run `%s` again without `--defer-cutover`.", templates.TenantCommand("schemabot "+command, environment, tenant))
+		return fmt.Sprintf("`--defer-cutover` is not supported on an apply to more than one target: each target runs its cutover as its table finishes. Run %s again without `--defer-cutover`.", ui.CodeSpan(templates.TenantCommand("schemabot "+command, environment, tenant)))
 	case api.RolloutMultiTargetDeploymentsRefused:
-		narrowed := fmt.Sprintf("`%s --target %s`", templates.TenantCommand("schemabot "+action.Apply, environment, tenant), refused.FirstTarget)
+		narrowed := ui.CodeSpan(templates.TenantCommand("schemabot "+action.Apply, environment, tenant) + " --target " + refused.FirstTarget)
 		if command == action.RollbackConfirm {
 			// The refused rollback still holds this PR's lock, which would
 			// block the apply the remedy names, so the remedy releases it first.
@@ -1089,7 +1089,7 @@ func rolloutShapeRefusalMessage(refused *api.RolloutShapeRefusedError, command, 
 			if tenant != "" {
 				unlock += " --tenant " + tenant
 			}
-			return fmt.Sprintf("A rollback to more than one deployment is not currently supported when a deployment has several targets. Release this PR's lock with `%s`, then revert the schema files in a new PR and apply it one target at a time, starting with %s.", unlock, narrowed)
+			return fmt.Sprintf("A rollback to more than one deployment is not currently supported when a deployment has several targets. Release this PR's lock with %s, then revert the schema files in a new PR and apply it one target at a time, starting with %s.", ui.CodeSpan(unlock), narrowed)
 		}
 		return "An apply to more than one deployment is not supported yet when a deployment has several targets. Apply one target at a time, starting with " + narrowed + "."
 	}
@@ -1111,19 +1111,19 @@ func deferredCutoverCapacityMessage(refused *api.DeferredCutoverCapacityError, c
 	if command == action.RollbackConfirm {
 		work, rerunCommand = "rollback", action.RollbackConfirm
 	}
-	rerun := templates.TenantCommand("schemabot "+rerunCommand, environment, tenant)
+	rerun := ui.CodeSpan(templates.TenantCommand("schemabot "+rerunCommand, environment, tenant))
 	if refused.Deployment != "" {
 		return deploymentDeferredCutoverCapacityMessage(refused, work, rerun)
 	}
 	switch {
 	case refused.ExceedsPerApplyCap():
-		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover, and one apply can use at most %d (`max_drivers_per_apply`). To defer it, raise `max_drivers_per_apply` to %d. Otherwise run `%s` without `--defer-cutover`.",
+		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover, and one apply can use at most %d (`max_drivers_per_apply`). To defer it, raise `max_drivers_per_apply` to %d. Otherwise run %s without `--defer-cutover`.",
 			work, refused.Operations, refused.PerApplyCap, refused.Operations, rerun)
 	case refused.NoLiveServers():
-		return fmt.Sprintf("This %s can't defer its cutover: no SchemaBot server running drivers has checked in during the last %s. Apply again once SchemaBot's drivers are running, or run `%s` without `--defer-cutover`.",
+		return fmt.Sprintf("This %s can't defer its cutover: no SchemaBot server running drivers has checked in during the last %s. Apply again once SchemaBot's drivers are running, or run %s without `--defer-cutover`.",
 			work, api.LiveWindowText(), rerun)
 	default:
-		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover, and SchemaBot's servers have %d drivers that can wait. To defer it, give the servers %d more by raising `drivers` or running more servers. Otherwise run `%s` without `--defer-cutover`.",
+		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover, and SchemaBot's servers have %d drivers that can wait. To defer it, give the servers %d more by raising `drivers` or running more servers. Otherwise run %s without `--defer-cutover`.",
 			work, refused.Operations, refused.Drivers, refused.Operations-refused.Drivers, rerun)
 	}
 }
@@ -1135,17 +1135,17 @@ func deferredCutoverCapacityMessage(refused *api.DeferredCutoverCapacityError, c
 func deploymentDeferredCutoverCapacityMessage(refused *api.DeferredCutoverCapacityError, work, rerun string) string {
 	switch {
 	case refused.Unreported:
-		return fmt.Sprintf("This %s can't defer its cutover: the `%s` deployment doesn't report its drivers. To defer it, upgrade SchemaBot there. Otherwise run `%s` without `--defer-cutover`.",
-			work, refused.Deployment, rerun)
+		return fmt.Sprintf("This %s can't defer its cutover: the %s deployment doesn't report its drivers. To defer it, upgrade SchemaBot there. Otherwise run %s without `--defer-cutover`.",
+			work, ui.CodeSpan(refused.Deployment), rerun)
 	case refused.ExceedsPerApplyCap():
-		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover on the `%s` deployment, and one apply can use at most %d there (`max_drivers_per_apply`). To defer it, raise `max_drivers_per_apply` on that deployment to %d. Otherwise run `%s` without `--defer-cutover`.",
-			work, refused.Operations, refused.Deployment, refused.PerApplyCap, refused.Operations, rerun)
+		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover on the %s deployment, and one apply can use at most %d there (`max_drivers_per_apply`). To defer it, raise `max_drivers_per_apply` on that deployment to %d. Otherwise run %s without `--defer-cutover`.",
+			work, refused.Operations, ui.CodeSpan(refused.Deployment), refused.PerApplyCap, refused.Operations, rerun)
 	case refused.NoLiveServers():
-		return fmt.Sprintf("This %s can't defer its cutover: no SchemaBot server running drivers on the `%s` deployment has checked in during the last %s. Apply again once its drivers are running, or run `%s` without `--defer-cutover`.",
-			work, refused.Deployment, api.LiveWindowText(), rerun)
+		return fmt.Sprintf("This %s can't defer its cutover: no SchemaBot server running drivers on the %s deployment has checked in during the last %s. Apply again once its drivers are running, or run %s without `--defer-cutover`.",
+			work, ui.CodeSpan(refused.Deployment), api.LiveWindowText(), rerun)
 	default:
-		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover on the `%s` deployment, and its servers have %d drivers that can wait. To defer it, give that deployment's servers %d more by raising `drivers` or running more servers. Otherwise run `%s` without `--defer-cutover`.",
-			work, refused.Operations, refused.Deployment, refused.Drivers, refused.Operations-refused.Drivers, rerun)
+		return fmt.Sprintf("This %s can't defer its cutover: it would keep %d drivers waiting for the cutover on the %s deployment, and its servers have %d drivers that can wait. To defer it, give that deployment's servers %d more by raising `drivers` or running more servers. Otherwise run %s without `--defer-cutover`.",
+			work, refused.Operations, ui.CodeSpan(refused.Deployment), refused.Drivers, refused.Operations-refused.Drivers, rerun)
 	}
 }
 
@@ -1168,7 +1168,7 @@ func (h *Handler) postAutoConfirmDowngrade(
 	planResp *apitypes.PlanResponse, environment string, result CommandResult, requestedBy string,
 	cause *templates.PausedApplyCauseData, rolloutPreview *templates.DeploymentDriftData, runsMemberWork bool,
 ) error {
-	commentData := h.commandPlanCommentData(schemaResult, planResp, environment, requestedBy, result)
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
 	commentData.Target = narrowedTarget(planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)
@@ -1212,7 +1212,7 @@ func (h *Handler) moveConfirmationToShownReplan(ctx context.Context, repo string
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 		"environment", environment, "plan_id", planID, "stop", stop, "error", err)
 	h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-		stopped+". SchemaBot stopped the apply but could not record the confirmation; re-run `schemabot apply -e "+environment+"` to review the new plan.")
+		stopped+". SchemaBot stopped the apply but could not record the confirmation; re-run "+ui.CodeSpan("schemabot apply -e "+environment)+" to review the new plan.")
 }
 
 // repinPendingConfirmation moves this PR's apply lock onto the plan whose

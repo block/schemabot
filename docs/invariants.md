@@ -343,8 +343,11 @@ database, and command, so nothing is lost for triage. Inbound webhook payloads a
 before decode. *Enforced:* the comment and table-cell sanitizers and the error-detail
 escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, over the redaction they
 share (`RedactError` and `RedactRowValues` in `pkg/presentation/error_redaction.go`), applied by the error renderers themselves
-(`pkg/webhook/templates/errors.go`); the code fences sized past any backtick run in their
-content, DDL fences drawing on a budget shared across the comment, and the code span that holds
+(`pkg/webhook/templates/errors.go`), with `TestErrorTextIsEscapedOnlyThroughErrorDetailMarkdown`
+failing on any HTML or inline markdown escape in that package that leaves mentions live and is
+not listed as escaping text other than an error, and the folded exempt-table summary writing a
+reason's mentions as code (`codeMentionTags`, `pkg/webhook/templates/fence.go`); the code
+fences sized past any backtick run in their content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
 table, namespace, keyspace, shard, schema path, database, check name — flattened to one line and
 delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exercised across
@@ -732,9 +735,9 @@ of the plan rather than a guard, and it is the reason this path is reached only 
 explicit plan command and is skipped outright when review-time deployment drift blocks the check.
 
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
-single transaction with the row held, because a row count cannot answer the question: a plan
-rewriting a row with the values it already holds changes nothing, and so reports nothing changed,
-which is indistinguishable from being refused. Reading ownership after the write is no better,
+single transaction with the row held, because a row count cannot answer the question: the writes
+carry no ownership guard, so a write's row count says only that the row exists, not whether the
+write was entitled to land. Reading ownership after the write is no better,
 since it answers about a later moment than the one the write was authorized under. Either shortcut
 would report a refusal that never happened, or hide one that did. *Enforced:* `apply_id` ownership
 markers on `checks` rows, with the ownership read and the conditional write in one transaction

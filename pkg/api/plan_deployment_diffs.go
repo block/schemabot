@@ -57,6 +57,12 @@ type DeploymentPlanDiff struct {
 	// live table on this member. The primary's entry carries its plan's list.
 	UnmatchedDropTables []string
 
+	// IgnoredManagedNamespaces are the namespaces the request's
+	// ignore_namespaces kept out of this member's diff that SchemaBot managed
+	// on it and that still hold a table. The primary's entry carries its
+	// plan's list.
+	IgnoredManagedNamespaces []string
+
 	// DirectExecution is the policy this member's diff was judged under. The
 	// member's stored plan records it, so the apply that dispatches this
 	// member runs its statements under the policy its verdicts were computed
@@ -143,6 +149,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 			results[i].Shards = primaryPlan.Shards
 			results[i].LintViolations = primaryPlan.LintViolations
 			results[i].UnmatchedDropTables = primaryPlan.UnmatchedDropTables
+			results[i].IgnoredManagedNamespaces = primaryPlan.IgnoredManagedNamespaces
 			// The primary plan that reported planning errors is not a trustworthy
 			// baseline; record the error so the rollup fails closed rather than
 			// comparing deployments against a broken primary.
@@ -240,6 +247,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 			results[i].ExistingCopies = resp.ExistingCopies
 			results[i].ExistingCopiesReported = resp.ExistingCopiesReported
 			results[i].UnmatchedDropTables = resp.UnmatchedDropTables
+			results[i].IgnoredManagedNamespaces = resp.IgnoredManagedNamespaces
 			// A diff that succeeded at the RPC layer but reported planning errors
 			// is not a trustworthy comparison input; block on it so the rollup
 			// never mistakes an incomplete diff for agreement.
