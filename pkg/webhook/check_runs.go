@@ -210,6 +210,20 @@ const (
 	prFileCapSplitAdvice      = "Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
 )
 
+// prFileCapCommandMessage is the PR comment line for a command that failed
+// because the pull request is past GitHub's changed-file cap.
+const prFileCapCommandMessage = "SchemaBot could not complete this command. " + prFileCapExceededSentence +
+	" Running the command again returns the same list. " + prFileCapSplitAdvice
+
+// quotaReservedCommandMessage is the PR comment line for a command whose
+// GitHub reads the quota reserve held back. The refusal's own text carries the
+// installation's remaining quota and reserve, which belong in the server log;
+// the author needs only when the reads go out again.
+func quotaReservedCommandMessage(resetAt time.Time) string {
+	return "SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. " +
+		"Comment the command again after the quota resets at " + quotaResetTime(resetAt) + "."
+}
+
 var prSchemaCapBlock = checkBlockReason{
 	blockingReason: checkstate.BlockPRSchemaCapExceeded,
 	message:        prSchemaCapTitle,

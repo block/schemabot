@@ -836,8 +836,7 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 	// is when the reads go out again.
 	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](processErr); ok {
 		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
-			"SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. "+
-				"Comment the command again after the quota resets at "+quotaResetTime(refusal.ResetAt)+".")
+			quotaReservedCommandMessage(refusal.ResetAt))
 		return
 	}
 	// A pull request past GitHub's changed-file cap fails the same way on
@@ -845,8 +844,7 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 	// another run.
 	if errors.Is(processErr, ghclient.ErrPRFilesIncomplete) {
 		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
-			"SchemaBot could not complete this command. "+prFileCapExceededSentence+
-				" Running the command again returns the same list. "+prFileCapSplitAdvice)
+			prFileCapCommandMessage)
 		return
 	}
 	// A remote data plane that never answered is named by its deployment and
