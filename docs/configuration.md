@@ -1835,10 +1835,14 @@ pass that fails logs at error level and the next interval tries again. The two
 tables are purged independently, so a failure on one does not stop the other.
 
 Read a dry run's log line before turning deletion on: set `enabled: true`, let a
-pass run, and check `rows_would_delete` for each table, `webhook_events` and,
-when you set `apply_logs`, `apply_logs`. Each count has one minute to finish; a
-table whose count runs out of time logs a warning that the pass has no figure
-for it, rather than a count of zero, and the other table is still counted.
+pass run, and check `rows_would_delete` on the
+`storage retention dry run complete` line for each table, `webhook_events` and,
+when you set `apply_logs`, `apply_logs`. The figure is an estimate as of that
+pass: rows keep aging into the window, so a later pass can delete more or
+fewer. Each count has one minute to finish. A table whose count runs out of
+time logs a warning that its count is unavailable for that pass, with no
+`rows_would_delete` at all rather than a count of zero, and the other table is
+still counted.
 
 ### Apply log window
 

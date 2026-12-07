@@ -404,11 +404,20 @@ func (s *applyLogStore) DeleteForSettledAppliesOlderThan(ctx context.Context, ag
 // settledApplyLogCountQuery renders the statement that counts the apply log
 // entries belonging to applies that pass the eligibility test from
 // settledApplyLogEligibility, the same test settledApplyLogPageQuery renders.
+//
+// The statement selects from applies alone and counts each eligible apply's
+// entries in a subquery correlated on the apply id, rather than joining the two
+// tables. A join leaves the planner free to read apply_logs first, and
+// PostgreSQL does: it scans every log entry, those of recent and stopped
+// applies included, and hashes them against the eligible applies. With the
+// subquery both databases read applies through the completed_at index and
+// probe apply_logs by apply_id once per eligible apply, so the count reads the
+// entries it counts and no others. COALESCE turns the SUM over no applies into
+// zero.
 func settledApplyLogCountQuery(eligible string) string {
 	return `
-		SELECT COUNT(*)
-		FROM apply_logs l
-		JOIN applies a ON a.id = l.apply_id
+		SELECT COALESCE(SUM((SELECT COUNT(*) FROM apply_logs l WHERE l.apply_id = a.id)), 0)
+		FROM applies a
 		WHERE ` + eligible + `
 	`
 }
@@ -416,14 +425,14 @@ func settledApplyLogCountQuery(eligible string) string {
 // CountForSettledAppliesOlderThan counts the log entries
 // DeleteForSettledAppliesOlderThan may delete for the same age, using the same
 // eligibility test, so a dry run reports what a real pass could remove. The
-// figure holds as of the statement: applies keep settling and leases come and
-// go, so a later pass can remove more or fewer entries.
+// figure is an estimate as of the statement: applies keep settling and leases
+// come and go, so a later pass can remove more or fewer entries.
 //
 // It is one count over every eligible entry, with no limit, so on a deployment
-// that has never purged it reads the whole backlog. Unlike the page select it
-// has no ORDER BY to steer the join, so which table the database reads first
-// is the planner's choice. A caller bounds it with a deadline and reads a
-// deadline error as a count that is unavailable, never as zero.
+// that has never purged it reads every entry of the backlog, though no entry of
+// an apply it keeps (see settledApplyLogCountQuery). A caller bounds it with a
+// deadline and reads a deadline error as a count that is unavailable, never as
+// zero.
 func (s *applyLogStore) CountForSettledAppliesOlderThan(ctx context.Context, age time.Duration) (int64, error) {
 	if age.Microseconds() <= 0 {
 		return 0, fmt.Errorf("count apply logs of settled applies: age must be positive, got %s", age)
