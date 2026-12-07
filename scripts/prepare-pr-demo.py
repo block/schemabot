@@ -20,7 +20,9 @@ def only_demo_change(s):
  s=re.sub(r'💡 \*\*Lint Warnings\*\*.*?(?=📋)', '',s,flags=re.S)
  s=s.replace('**2** tables to create, **1** table to alter','**1** table to alter')
  tables=set(re.findall(r'`(\w+)`',s))&{'orders','products'}
- assert s.count('```sql')==1 and not tables and '**1** table to alter' in s, f'demo comment plans more than users: {sorted(tables)}'
+ assert s.count('```sql')==1, f"demo comment has {s.count('```sql')} SQL blocks, expected only the users statement"
+ assert not tables, f'demo comment still names other tables: {sorted(tables)}'
+ assert '**1** table to alter' in s, 'demo comment lost its "**1** table to alter" plan count'
  return s
 comments={}
 for name,anchor in [('plan','mysql-plan'),('apply','schema-change-apply-automatic')]:
