@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -30,12 +31,10 @@ func (cmd *CutoverCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	// Check current state first
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
+	if notFound, ok := errors.AsType[*NotFoundError](err); ok {
+		return notFound
+	}
 	if err == nil {
 		populateControlDisplayFields(&cmd.Database, result)
 		if state.IsState(result.State, state.Apply.Completed) {

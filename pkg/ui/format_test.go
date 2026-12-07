@@ -436,3 +436,21 @@ func TestRowCopyEstimateHelpers(t *testing.T) {
 		})
 	}
 }
+
+// A code span's delimiter is one backtick longer than the longest run in the
+// name, and a name holding a backtick is padded on each side, so a backtick
+// at either edge cannot join the delimiter. A name without one keeps single
+// backticks.
+func TestCodeSpanSizesDelimiterPastBacktickRuns(t *testing.T) {
+	for name, tc := range map[string]struct{ in, want string }{
+		"plain":           {"orders", "`orders`"},
+		"one inner":       {"a`b", "`` a`b ``"},
+		"run of two":      {"a``b", "``` a``b ```"},
+		"leading":         {"`a", "`` `a ``"},
+		"trailing":        {"a`", "`` a` ``"},
+		"backticks only":  {"``", "``` `` ```"},
+		"spaces and tick": {" a`b ", "``  a`b  ``"},
+	} {
+		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, CodeSpan(tc.in)) })
+	}
+}

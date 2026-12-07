@@ -253,7 +253,7 @@ func runControlCommand[R any](
 	resp, err := execute(ctx, request)
 	if err != nil {
 		h.logControlCommandError(actionName, repo, pr, result.ApplyID, result.Environment, requestedBy, err)
-		retry, wrapped := h.answerControlExecuteError(repo, pr, installationID, requestedBy, result, actionName, err)
+		retry, wrapped := h.answerControlExecuteError(ctx, repo, pr, installationID, requestedBy, result, actionName, err)
 		return controlOutcome[R]{retry: retry, err: wrapped}
 	}
 	if resp == nil {
@@ -304,7 +304,7 @@ func prControlCommandID(apply *storage.Apply, result CommandResult) string {
 // check that could not decide, and an internal failure such as a storage or
 // data plane error, may clear on a later attempt, so they are retryable and
 // their comment is withheld under a durable driver.
-func (h *Handler) answerControlExecuteError(repo string, pr int, installationID int64, requestedBy string, result CommandResult, actionName string, err error) (bool, error) {
+func (h *Handler) answerControlExecuteError(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, actionName string, err error) (bool, error) {
 	wrapped := fmt.Errorf("%s command apply %s for %s#%d: %w", actionName, result.ApplyID, repo, pr, err)
 	if _, refused := errors.AsType[*api.ChangeGateRefusedError](err); refused {
 		h.postChangeGateRefusal(repo, pr, installationID, actionName, result.Environment, requestedBy, err)
@@ -319,6 +319,10 @@ func (h *Handler) answerControlExecuteError(repo string, pr int, installationID 
 		}
 		return true, wrapped
 	}
+	if api.ControlOperationErrorCode(err) == apitypes.ErrCodeStoppedAfterStart {
+		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, h.stoppedAfterStartReply(ctx, repo, pr, result))
+		return false, nil
+	}
 	refusal, _ := api.AuthoredControlFailureMessage(err)
 	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment, h.deploymentTenant()); ok {
 		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, message)
@@ -332,6 +336,26 @@ func (h *Handler) answerControlExecuteError(repo string, pr int, installationID 
 	h.postControlRetryableError(repo, pr, installationID, requestedBy, result, actionName,
 		controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))
 	return true, wrapped
+}
+
+// stoppedAfterStartReply is the reply to a start refused because a stop was
+// sent after it, from the apply as read now (stoppedAfterStartMessage). When
+// that read fails, the reply names no state and offers no start.
+func (h *Handler) stoppedAfterStartReply(ctx context.Context, repo string, pr int, result CommandResult) string {
+	tenant := h.deploymentTenant()
+	attrs := []any{"repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment}
+	apply, err := h.service.Storage().Applies().GetByApplyIdentifier(ctx, result.ApplyID)
+	switch {
+	case err != nil:
+		h.logger.Warn("failed to reload apply to answer a start refused by a later stop; the reply names no state and offers no start",
+			append(attrs, "error", err)...)
+		return stoppedAfterStartMessage(result.ApplyID, result.Environment, tenant, "", false)
+	case apply == nil:
+		h.logger.Warn("apply not found when answering a start refused by a later stop; the reply names no state and offers no start", attrs...)
+		return stoppedAfterStartMessage(result.ApplyID, result.Environment, tenant, "", false)
+	}
+	applyState := state.NormalizeState(apply.State)
+	return stoppedAfterStartMessage(result.ApplyID, result.Environment, tenant, applyState, applyStateAdmitsStart(apply, applyState))
 }
 
 // withPullRequestOverrideRequester marks ctx with the commenter asking for an
@@ -477,6 +501,16 @@ func (h *Handler) handleStartCommand(repo string, pr int, installationID int64, 
 	_, _ = h.startCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
 }
 
+// queuedStartWithoutSentTime reports whether a start command the durable
+// driver runs carries no time its comment was posted. A queued start runs
+// after it was sent, so it is ordered against stops by that time (CO-4); with
+// none it would read as sent now and could resume a schema change that a
+// later stop keeps stopped. A start handled as it arrives is sent now, so it
+// needs no posted time.
+func queuedStartWithoutSentTime(result CommandResult) bool {
+	return result.SuppressRetryComments && result.RequestedAt.IsZero()
+}
+
 // startCommandCore runs a start command and returns its disposition for a
 // durable driver, as stopCommandCore describes. Recording the start's
 // acknowledgement is best-effort and logs its own failures, so it never
@@ -484,6 +518,16 @@ func (h *Handler) handleStartCommand(repo string, pr int, installationID int64, 
 func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
+
+	if queuedStartWithoutSentTime(result) {
+		h.logger.Warn("durable start command refused because its comment carries no posted time to order it against a stop",
+			"repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment,
+			"requested_by", requestedBy, "delivery_id", result.DeliveryID, "comment_id", result.CommentID)
+		start := "`" + templates.TenantCommand("schemabot start "+result.ApplyID, result.Environment, h.deploymentTenant()) + "`"
+		h.postCommandError(repo, pr, installationID, action.Start, result.Environment, requestedBy,
+			fmt.Sprintf("SchemaBot could not tell when this start was sent, so it cannot tell whether a later stop keeps apply `%s` stopped. To resume it, comment %s again.", result.ApplyID, start))
+		return false, nil
+	}
 
 	// A command that already ran is answered with how that run ended, which
 	// may be a start that failed. Its own reply says so; the refusal comment

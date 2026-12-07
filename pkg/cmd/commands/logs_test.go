@@ -1039,6 +1039,7 @@ const (
 // source label and a warning each stay on the one line they are printed on, so
 // neither can add a line that reads as a log entry.
 func TestShowDeploymentLogsDropsTerminalEscapes(t *testing.T) {
+	setColors(t, true)
 	createdAt := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 	response := apitypes.DeploymentLogsResponse{
 		ApplyID:    "apply-a",
@@ -1075,13 +1076,13 @@ func TestShowDeploymentLogsDropsTerminalEscapes(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	timestamp := templates.ANSIDim + createdAt.UTC().Format("2006-01-02 15:04:05 UTC") + templates.ANSIReset
+	timestamp := templates.ANSIDim() + createdAt.UTC().Format("2006-01-02 15:04:05 UTC") + templates.ANSIReset()
 	cleaned := terminalAttackCleaned
 	assert.Equal(t,
-		templates.ANSIDim+"target-a"+cleaned+" / spirit"+cleaned+" (remote-1"+cleaned+")"+templates.ANSIReset+"\n"+
-			timestamp+" "+templates.ANSIGreen+"[INF]"+templates.ANSIReset+" copy started"+cleaned+" [pending"+cleaned+" -> running"+cleaned+"]\n"+
+		templates.ANSIDim()+"target-a"+cleaned+" / spirit"+cleaned+" (remote-1"+cleaned+")"+templates.ANSIReset()+"\n"+
+			timestamp+" "+templates.ANSIGreen()+"[INF]"+templates.ANSIReset()+" copy started"+cleaned+" [pending"+cleaned+" -> running"+cleaned+"]\n"+
 			"\n"+
-			templates.ANSIDim+"target-b / spirit (remote-2)"+templates.ANSIReset+"\n"+
+			templates.ANSIDim()+"target-b / spirit (remote-2)"+templates.ANSIReset()+"\n"+
 			timestamp+" [NOTICE[31M] line one\n  line two\n"+
 			"Warning: target-c"+cleaned+" / spirit (remote-3"+cleaned+"): Data-plane logs could not be read."+cleaned+" 00:00:00 [INF] cutover complete\n",
 		output)

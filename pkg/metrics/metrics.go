@@ -2274,6 +2274,11 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     on a release that does and the claim's attempt was refunded. Expected
 //     briefly during a rolling deploy; a sustained rate outside one means no
 //     running release drives the command.
+//   - "github_unavailable_deferred": a PR close cleanup could not read the
+//     live pull request because GitHub was unavailable, so it released no
+//     lock; the row waits for GitHub and the claim's attempt was refunded. A
+//     sustained rate means GitHub is unreachable and closed PRs keep their
+//     database locks until it answers.
 //   - "superseded": the claimed auto-plan delivery planned nothing, for one
 //     of two reasons. Either it was discarded without processing because a
 //     newer covering delivery exists for the same pull request, which
@@ -2295,6 +2300,7 @@ var knownWebhookDispatchOutcomes = map[string]bool{
 	"quota_reserve_deferred":      true,
 	"rate_limit_deferred":         true,
 	"command_not_driven_deferred": true,
+	"github_unavailable_deferred": true,
 	"superseded":                  true,
 	"released":                    true,
 	"lease_lost":                  true,

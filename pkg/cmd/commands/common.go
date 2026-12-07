@@ -23,6 +23,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -107,9 +108,23 @@ func (cf *ControlFlags) Resolve(g *Globals) (string, error) {
 // RequireApplyID returns an error if ApplyID is not set.
 func (cf *ControlFlags) RequireApplyID() error {
 	if cf.ApplyID == "" {
-		return fmt.Errorf("apply_id is required")
+		return applyIDRequired()
 	}
 	return nil
+}
+
+// usageError is a command run without something it needs. Its message is
+// SchemaBot's own sentences and ends in what to run instead.
+type usageError struct{ message string }
+
+func (e *usageError) Error() string       { return e.message }
+func (e *usageError) UserMessage() string { return usermsg.EndSentence(e.message) }
+
+// applyIDRequired is the refusal of a command that acts on an apply and was
+// not told which one.
+func applyIDRequired() error {
+	return &usageError{message: fmt.Sprintf("an apply ID is required. Find it with `%s`.",
+		cliname.Command("status", "-d", "<database>"))}
 }
 
 // ErrSilent is returned when an error condition has already been displayed
@@ -239,14 +254,21 @@ func projectProfile(flag string, cfg *CLIConfig) (name string, fromConfig bool) 
 // writeProjectProfile names the profile a command picked up from
 // schemabot.yaml when it is not the one the CLI would otherwise select, so an
 // operator sees that the command reached a different server than a bare
-// invocation elsewhere would. When the CLI configuration cannot be read the
-// line is written anyway, since it is true either way.
+// invocation elsewhere would. A local runtime's profile is left out: its name
+// is a generated identifier, and the server it reaches runs on this machine
+// for this project, so naming it tells the operator nothing. When the CLI
+// configuration cannot be read the line is written anyway, since it is true
+// either way.
 func writeProjectProfile(w io.Writer, profile string) {
 	cfg, err := client.LoadConfig()
-	if err != nil {
+	switch {
+	case err != nil:
 		slog.Warn("could not read the CLI configuration to compare the schemabot.yaml profile with the default; naming the profile", "profile", profile, "error", err)
-	} else if client.ResolveProfileName(cfg, "") == profile {
+	case client.ResolveProfileName(cfg, "") == profile:
 		slog.Debug("schemabot.yaml names the default profile; not naming it", "profile", profile)
+		return
+	case cfg.Profiles[profile].LocalRuntime != "":
+		slog.Debug("schemabot.yaml names a local runtime profile; not naming it", "profile", profile)
 		return
 	}
 	_, _ = fmt.Fprintf(w, "Profile: %s (from schemabot.yaml)\n\n", profile)
@@ -381,13 +403,21 @@ func confirmAction(prompt, cancelMsg string) (bool, error) {
 // response to the other. The renderers print through fmt.Print, which resolves
 // os.Stdout per call, so pointing it at stderr for the duration is what moves
 // them; nothing writes the response until after it is restored.
+//
+// Whether the renderers color is a fact about the stream they write to, so
+// while stderr stands in for stdout the color decision is stderr's, and both
+// are restored together.
 func writeToTerminal(divert bool, fn func() error) error {
 	if !divert {
 		return fn()
 	}
-	restore := os.Stdout
+	restoreStdout, restoreColors := os.Stdout, ui.Colors
 	os.Stdout = os.Stderr
-	defer func() { os.Stdout = restore }()
+	ui.Colors = ui.SupportsColors(os.Stderr)
+	defer func() {
+		os.Stdout = restoreStdout
+		ui.Colors = restoreColors
+	}()
 	return fn()
 }
 
@@ -457,6 +487,15 @@ var (
 	loadingSpinnerTerminal           = func() bool { return ui.IsTerminal(os.Stderr) }
 )
 
+// spinnerStyle returns the escapes that dim the spinner line, both empty when
+// the spinner's stream takes no color.
+func spinnerStyle() (dim, reset string) {
+	if ui.WriterSupportsColors(loadingSpinnerWriter) {
+		return templates.SGRDim, templates.SGRReset
+	}
+	return "", ""
+}
+
 func withLoading(message string, show bool, fn func() error) error {
 	if !show || !loadingSpinnerTerminal() {
 		return fn()
@@ -474,12 +513,13 @@ func withLoading(message string, show bool, fn func() error) error {
 			return
 		}
 
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
 
 		for {
-			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, templates.ANSIReset); err != nil {
+			if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], message, reset); err != nil {
 				return
 			}
 			frame++
@@ -538,6 +578,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		dim, reset := spinnerStyle()
 		frame := 0
 		ticker := time.NewTicker(loadingSpinnerInterval)
 		defer ticker.Stop()
@@ -546,7 +587,7 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 			current := message
 			mu.Unlock()
 			if current != "" {
-				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", templates.ANSIDim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, templates.ANSIReset); err != nil {
+				if _, err := fmt.Fprintf(loadingSpinnerWriter, "\r\033[2K%s%s %s%s", dim, loadingSpinnerFrames[frame%len(loadingSpinnerFrames)], current, reset); err != nil {
 					return
 				}
 			}
@@ -580,15 +621,94 @@ func startLiveProgress(show bool) (update func(string), stop func()) {
 	return update, stop
 }
 
+// errControlEnvironmentMissing is requireControlScope's refusal of a control
+// operation that names no environment. It is one value, so a caller can match
+// it with errors.Is and still print SchemaBot's own sentence.
+var errControlEnvironmentMissing error = &usageError{message: "an environment is required. Rerun with -e <environment>."}
+
 // requireControlScope validates the explicit fields that scope a control operation.
 func requireControlScope(applyID, environment string) error {
 	if applyID == "" {
-		return fmt.Errorf("apply_id is required")
+		return applyIDRequired()
 	}
 	if environment == "" {
-		return fmt.Errorf("--environment is required")
+		return errControlEnvironmentMissing
 	}
 	return nil
+}
+
+// environmentRequiredError is a control command's refusal to act without -e,
+// written as plain sentences so the CLI's "Error:" is the only prefix.
+type environmentRequiredError struct {
+	message string
+}
+
+func (e *environmentRequiredError) Error() string { return e.message }
+
+func (e *environmentRequiredError) UserMessage() string { return usermsg.EndSentence(e.message) }
+
+// controlEnvironmentRequired is the refusal of a control operation that named
+// an apply but no environment. A control operation changes the apply, so the
+// environment stays explicit, but the operator should not have to look it up:
+// one read of the apply, which the server answers by its ID alone, says which
+// environment it ran in. When that read fails, the refusal says how to find it.
+func controlEnvironmentRequired(endpoint, applyID string) error {
+	safeID := ui.TerminalSafeLine(applyID)
+	progress, err := client.GetProgress(endpoint, applyID)
+	switch {
+	case err == nil && ui.TerminalSafeLine(progress.Environment) != "":
+		environment := ui.TerminalSafeLine(progress.Environment)
+		return &environmentRequiredError{message: fmt.Sprintf("apply %s ran in %s. Rerun with -e %s.", safeID, environment, environment)}
+	case serverHasNoSuchApply(err):
+		return applyNotFound(applyID)
+	case err != nil:
+		slog.Debug("could not read the apply to name its environment", "apply_id", applyID, "error", err)
+	}
+	return &environmentRequiredError{message: fmt.Sprintf("pass -e <environment>. Run `%s` to see which environment apply %s ran in.",
+		cliname.Command("status", safeID), safeID)}
+}
+
+// applyNotFoundOr is the not-found answer when err says the server has no
+// record of the apply, and err itself otherwise, including nil.
+func applyNotFoundOr(applyID string, err error) error {
+	if serverHasNoSuchApply(err) {
+		return applyNotFound(applyID)
+	}
+	return err
+}
+
+// loadApplyProgress reads an apply's progress before a command acts on it. An
+// apply the server has no record of is the not-found answer. Any other failure
+// is wrapped with the read it interrupted, so an operator whose command ends on
+// a bare gateway status can tell the command was never sent.
+func loadApplyProgress(endpoint, applyID string, showLoader bool) (*apitypes.ProgressResponse, error) {
+	var result *apitypes.ProgressResponse
+	err := withLoading("Loading schema change progress...", showLoader, func() error {
+		var getErr error
+		result, getErr = client.GetProgress(endpoint, applyID)
+		return getErr
+	})
+	if serverHasNoSuchApply(err) {
+		return nil, applyNotFound(applyID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get progress for apply %s: %w", ui.TerminalSafeLine(applyID), err)
+	}
+	return result, nil
+}
+
+// noteApplyEnvironmentMismatch writes one line to stderr when an operator named
+// an environment and the apply they asked for, which the server finds by its ID
+// alone, ran in another one. The apply is still shown, so the line is what tells
+// the operator the environment they typed did not select it. Nothing is written
+// when no environment was named, when the server reports none, or when they
+// agree; environments are compared as the server stores them.
+func noteApplyEnvironmentMismatch(applyID, named, ranIn string) {
+	if named == "" || ranIn == "" || storage.CanonicalKey(named) == storage.CanonicalKey(ranIn) {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s ran in %s, not %s; showing it anyway.\n",
+		ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(ranIn), ui.TerminalSafeLine(named))
 }
 
 // acceptedResponse is an interface for API responses that have Accepted and ErrorMessage fields.
@@ -669,6 +789,9 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 		return "", err
 	}
 	if err := requireControlScope(applyID, environment); err != nil {
+		if errors.Is(err, errControlEnvironmentMissing) {
+			return "", controlEnvironmentRequired(ep, applyID)
+		}
 		return "", err
 	}
 	return ep, nil

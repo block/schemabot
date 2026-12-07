@@ -343,8 +343,11 @@ database, and command, so nothing is lost for triage. Inbound webhook payloads a
 before decode. *Enforced:* the comment and table-cell sanitizers and the error-detail
 escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, over the redaction they
 share (`RedactError` and `RedactRowValues` in `pkg/presentation/error_redaction.go`), applied by the error renderers themselves
-(`pkg/webhook/templates/errors.go`); the code fences sized past any backtick run in their
-content, DDL fences drawing on a budget shared across the comment, and the code span that holds
+(`pkg/webhook/templates/errors.go`), with `TestErrorTextIsEscapedOnlyThroughErrorDetailMarkdown`
+failing on any HTML or inline markdown escape in that package that leaves mentions live and is
+not listed as escaping text other than an error, and the folded exempt-table summary writing a
+reason's mentions as code (`codeMentionTags`, `pkg/webhook/templates/fence.go`); the code
+fences sized past any backtick run in their content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
 table, namespace, keyspace, shard, schema path, database, check name — flattened to one line and
 delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exercised across
@@ -542,7 +545,10 @@ or from one request that covers them all, never by a lookup per file.
 *Breaks if violated:* an App installation's rate limit is shared by every pull request in every
 repository it serves, so routine edits in one large repository use it up and required checks stop
 posting everywhere. *Enforced:* config discovery that walks only from changed schema files and
-configs, probing each directory once (`pkg/github/config.go`); the changed-file listing
+configs, probing each directory once and skipping the directories above a schema path the PR
+vacates, by removing it or renaming it away, that sits outside every configured schema directory,
+when the server's configuration names every
+directory the repository's configs can sit in (`pkg/github/config.go`); the changed-file listing
 (`pkg/github/client.go`, `pkg/github/symlink_modes.go`), which learns which changed paths are
 symlinks from one diff of the change, and reads the paths the diff gives no mode for with at most
 one request per side: one directory listing when they fit in one batch, otherwise one listing of
@@ -550,8 +556,12 @@ the whole tree. It asks only about paths inside the configured schema directorie
 server's configuration names every directory the repository's configs can sit in. When GitHub
 truncates the tree, the paths the listing still names keep its modes; the rest are listed by
 directory in batches when they are inside those schema directories, and are otherwise treated as
-not symlinks. It reads a symlink's target only when a config file sits above it; and
-`TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`
+not symlinks. It reads a symlink's target only when a config file sits above it, and reads each
+distinct target blob once, however many links name it (`cachedBlobContent` in
+`pkg/github/blob_content_cache.go`); `TestFindAllConfigsForPRRequestCost`
+(`pkg/github/config_discovery_budget_test.go`), which pins the requests discovery sends for a small
+PR and for a large onboarding PR, with and without the configured directories covering the
+repository; and `TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`
 (`pkg/webhook/github_request_cost_integration_test.go`), which plans one PR with one and then many
 one-line edits outside its schema directory and requires the same GitHub requests, with the diff
 served, refused as too large, and naming pure renames. It covers an auto-plan when the PR opens and
@@ -670,7 +680,9 @@ scope and pending contributions for missing local results (`pkg/webhook/aggregat
 path's choice of discovery over a passing refresh, and the aggregate leader's expected-participant
 match, which all read the schema paths a PR vacates as well as those it changes
 (`FindConfigsForPRFiles` in `pkg/github/config.go`, `prHasCurrentSchemaBotFiles` in
-`pkg/webhook/schema_reconciliation.go`, `prFilePaths` in `pkg/webhook/check_publisher.go`), with
+`pkg/webhook/schema_reconciliation.go`, `prFilePaths` in `pkg/webhook/check_publisher.go`),
+skipping the walk from a vacated path only where it sits outside every directory the server's
+configuration names for the repository, since no config there is one this server manages, with
 the narrowing to what a PR proposes keeping every vacated schema or config path the default branch
 still holds (`PRFilesProposedAgainstDefaultBranch` in `pkg/github/client.go`);
 required-check and environment-ordering gates (`pkg/webhook/apply_gating.go`,
@@ -732,9 +744,9 @@ of the plan rather than a guard, and it is the reason this path is reached only 
 explicit plan command and is skipped outright when review-time deployment drift blocks the check.
 
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
-single transaction with the row held, because a row count cannot answer the question: a plan
-rewriting a row with the values it already holds changes nothing, and so reports nothing changed,
-which is indistinguishable from being refused. Reading ownership after the write is no better,
+single transaction with the row held, because a row count cannot answer the question: the writes
+carry no ownership guard, so a write's row count says only that the row exists, not whether the
+write was entitled to land. Reading ownership after the write is no better,
 since it answers about a later moment than the one the write was authorized under. Either shortcut
 would report a refusal that never happened, or hide one that did. *Enforced:* `apply_id` ownership
 markers on `checks` rows, with the ownership read and the conditional write in one transaction
@@ -761,7 +773,9 @@ or remove one in an environment the database no longer has, only while no apply 
 the block decided against the row as stored under its row lock (`BlockStaleStartedApply`), and the
 apply completion that keeps that block rather than writing it away (`CompleteForApply`, both in
 `pkg/storage/internal/sqlstore/checks.go`);
-close and reopen handlers release nothing they cannot read (`pkg/webhook/pull_request.go`); and the
+close and reopen handlers release nothing while GitHub's answer about the PR is unknown, and treat a
+PR GitHub reports as no longer existing as closed (`pkg/webhook/pull_request.go`,
+`pkg/webhook/pr_close_github_outage.go`); and the
 guard block a narrowed apply writes, which keeps a reconciliation block in place instead of replacing
 it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGuardBlock` in
 `pkg/storage/internal/sqlstore/checks.go`).
@@ -812,6 +826,10 @@ push. After that it converges by the PR's next plan, for the same reason.
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
+terminal check reconciliation, which retries the aggregate fold for a stored apply outcome until
+the fold writes the Check Run or finds that SchemaBot gates nothing on the PR, for at most 24 hours
+after the outcome was stored (`ReconcileTerminalApplyChecks` in `pkg/webhook/handler.go`,
+`UnpublishedOutcomeLookback` in `pkg/storage/storage.go`),
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
 `pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
@@ -1569,8 +1587,9 @@ re-send of a command that already settled instead of re-arming it (`RequestPendi
 `pkg/tern/local_control.go` and from the start, release, cutover, revert and skip-revert intakes
 in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or skip-revert PR comment
 arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
-a start command that finds an earlier start pending is recorded on it without re-arming it, even
-when that start has settled since (`joinPendingStartCommand`)),
+a start, release or cutover command that finds an earlier request of its kind pending, a release
+only while the rollout is still paused, is recorded on it without re-arming it, even when that
+request has settled since (`joinPendingControlCommand`, `joinPendingCutoverCommand`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1617,10 +1636,11 @@ before it hands a VSchema to the engine (`finalizerStandsDownForPendingControl`,
 `pkg/tern/grpc_client.go`); conflict rejection at request intake
 (`pkg/api/control_handlers.go`), including a start sent before the apply's latest stop, ordered by
 the sent time every stop records on its request (`rejectStartSentBeforeLatestStop`,
-`recordStopInEffectSentAt`), checked again under the apply lock by the write that records the start
-and kept when a stop re-arms its request (`checkStartAfterLatestStop`, `keepLaterStopSentAt`,
-`recordStopInEffectTx`, `pkg/storage/internal/sqlstore/control_requests.go`); a stop on a stopped
-apply withdrawing the start queued behind it
+`recordStopInEffectSentAt`, `joinPendingStop`), checked again under the apply lock by the write
+that records the start and kept when a stop re-arms its request (`checkStartAfterLatestStop`,
+`keepLaterStopSentAt`, `recordStopInEffectTx`,
+`pkg/storage/internal/sqlstore/control_requests.go`); a stop on a stopped apply withdrawing the
+start queued behind it
 in the write that records the stop, under the locks the resuming claims take (`StopQueuedStart`,
 `pkg/storage/internal/sqlstore/control_requests.go`, reached from `pkg/api/control_handlers.go`);
 and failing the cutover a stop superseded before the stop's
@@ -1838,6 +1858,18 @@ that the next step always exists: some situations genuinely need a decision only
 make, and saying so plainly is the actionable answer. What it rules out is a dead end, where a surface reports a
 condition and leaves the operator to infer the remedy from the code. This has a hard boundary in
 AV-8: guidance is written by SchemaBot, never assembled out of an untrusted error string.
+
+An error a surface shows reads as one prefix and then SchemaBot's own sentences, never a chain of
+the internal prefixes callers wrapped around it on the way up. An error that carries a message
+SchemaBot wrote is shown by that message alone, and the wrapping context stays in the logs.
+*Enforced:* the CLI's top-level printer (`displayText` in `pkg/cmd/cli/cli.go`, for the terminal
+line and the JSON error alike) shows the message of the outermost error that implements
+`usermsg.Messager` (`pkg/cmd/internal/usermsg/usermsg.go`), and `userMessageRegistry` in
+`pkg/cmd/commands/user_message_test.go` holds every implementer's message to that shape and fails
+for an implementer it does not list. An error that joins several failures is shown whole. The
+server's messages under the error codes the CLI prints as they stand (`apitypes.AuthoredErrorCodes`)
+are held to the same shape by `TestAuthoredErrorCodeMessagesAreSentences` in
+`pkg/api/authored_error_messages_test.go`, which fails for a code it has no sample for.
 
 ### UX-5: One vocabulary, one meaning, every surface
 
@@ -2078,8 +2110,9 @@ invariant does rule out. *Enforced:* the atomic summary claim and its stale-clai
 recovery paths (`pkg/webhook/comment_observer.go`, `pkg/webhook/handler.go`), the retryable
 expiry pass, which publishes for each apply it moves to failed (`runRetryableExpiryPass` in
 `pkg/api/reaper.go`), and terminal outcome reconciliation, which at startup and on every webhook
-reconcile pass posts missing summaries and completes stored check state a terminal apply left in
-progress (`ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, run from
+reconcile pass posts missing summaries, completes stored check state a terminal apply left in
+progress, and publishes a stored outcome whose Check Run write was lost
+(`ReconcileTerminalApplyOutcomes` in `pkg/webhook/handler.go`, run from
 `pkg/webhook/durable_reconcile.go`).
 
 ## Review integrity and data safety (RV)

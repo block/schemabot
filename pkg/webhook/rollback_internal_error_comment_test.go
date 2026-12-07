@@ -138,6 +138,34 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 	})
 }
 
+// A rollback failure line names the database as one code span whatever the
+// name holds: a backtick in the name widens the span's delimiter instead of
+// closing it early, and an ordinary name keeps its single backticks.
+func TestRollbackFailureLineKeepsDatabaseInOneCodeSpan(t *testing.T) {
+	for _, tc := range []struct {
+		database string
+		span     string
+	}{
+		{database: "orders", span: "`orders`"},
+		{database: "ord`ers", span: "`` ord`ers ``"},
+	} {
+		t.Run(tc.database, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			st := validRollbackStorage(&rollbackTestLockStore{getErr: errors.New(rollbackInternalFailureText)})
+			st.applies.(*rollbackTestApplyStore).apply.Database = tc.database
+			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+			retry, err := h.rollbackCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", rollbackCommand())
+
+			require.Error(t, err)
+			assert.True(t, retry)
+			body := requireComment(t, comments, "lock status failure comment")
+			assert.Contains(t, body, "SchemaBot could not check the lock for "+tc.span+", so the rollback did not start. "+rollbackRetryAdvice)
+		})
+	}
+}
+
 // A site that can receive either a refusal SchemaBot wrote for the requester or
 // an internal failure renders each as its own kind: the refusal keeps its text
 // and the internal failure gets the fixed line.

@@ -302,6 +302,20 @@ func autoPlanContext(parent context.Context) (context.Context, context.CancelFun
 	return ghclient.WithPRInfoCache(ctx), cancel
 }
 
+// aggregateFoldTimeout bounds one aggregate fold that runs outside an auto-plan
+// run: a participant re-fold, the fold of a PR with no managed schema, or the
+// stale-check cleanup that folds a PR which no longer plans any database.
+const aggregateFoldTimeout = 30 * time.Second
+
+// aggregateFoldContext returns the bounded work context for an aggregate fold
+// that no auto-plan run started. Like an auto-plan run's context it records the
+// context it was started from, so a failing aggregate post whose fold spent the
+// work deadline on discovery still gets its own budget (see
+// failClosedPostContext) rather than failing on an ended context.
+func aggregateFoldContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(withRunParent(context.Background()), aggregateFoldTimeout)
+}
+
 // runParentKey carries the context a bounded webhook run (an auto-plan run or
 // a PR command) was started from, before the run's own work deadline was
 // applied.
@@ -715,7 +729,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		}
 		if routeToFold {
 			h.goSafe(repo, pr, installationID, deliveryID, func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := aggregateFoldContext()
 				defer cancel()
 				ctx = withExpectedPRTarget(ctx, repo, pr, prInfo)
 				c, err := h.clientForRepo(repo, installationID)
@@ -1196,19 +1210,37 @@ func (h *Handler) aggregateMessagesForAllEnvironments(message string) map[string
 //
 // The live state is read once, before anything is released or deleted. A
 // reopen that lands after that read, while cleanup is still running, is not
-// seen by this pass, so the pass acts only on what it listed. The PR's
-// removable stored check state is listed before any lock is released, and the
-// delete removes a listed row only while it is still exactly as listed. A row
-// an apply or plan wrote again after the listing, such as one a reopened PR's
-// `apply` stored with its new lock, is kept, and the pass returns an error the
-// same way it does for a lock held again, so a retry starts from a fresh live
-// read.
+// seen by the read, so an unmerged close takes a write cutoff on the storage
+// clock before it reads, and the pass removes only state last written before
+// the cutoff. Anything the reopened PR writes, such as its auto-plan's check
+// state or the lock its `apply` takes or re-pins, is written after the cutoff.
+// When the pass lists a lock it would release, or a check row it would delete,
+// that was written since the cutoff, it releases and deletes nothing and
+// returns an error, so a retry starts from a fresh live read and a new cutoff.
+//
+// The PR's removable stored check state is also listed before any lock is
+// released, and the delete removes a listed row only while it is still
+// exactly as listed. A row an apply or plan wrote again after the listing is
+// kept, and the pass returns an error the same way it does for a lock held
+// again.
 //
 // The returned bool reports whether cleanup ran. It is false, with a nil
 // error, when the PR is open again and nothing was touched.
 func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, installationID int64, merged bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+
+	cutoff, err := h.closeCleanupWriteCutoff(ctx, repo, pr, merged)
+	if err != nil {
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:  "pr_close_cleanup",
+			Repository: repo,
+			Status:     "error",
+		})
+		h.logger.Error("PR close cleanup skipped: cannot read the storage clock to bound what this pass removes; all locks and check state are retained",
+			"repo", repo, "pr", pr, "merged", merged, "error", err)
+		return false, fmt.Errorf("take write cutoff for close cleanup of PR %s#%d: %w", repo, pr, err)
+	}
 
 	stillClosed, err := h.prStillClosed(ctx, repo, pr, installationID, merged)
 	if err != nil {
@@ -1261,8 +1293,23 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 			"repo", repo, "pr", pr, "merged", merged, "error", err)
 		return false, fmt.Errorf("list removable checks for closed PR %s#%d (merged=%t): %w", repo, pr, merged, err)
 	}
+	if newer := checksWrittenSinceCutoff(removable, cutoff); len(newer) > 0 {
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:  "pr_close_cleanup",
+			Repository: repo,
+			Status:     "error",
+		})
+		for _, check := range newer {
+			h.logger.Warn("stored check state written since PR close cleanup began is kept; this cleanup pass releases no lock and deletes no check state, and a retry re-reads the live PR",
+				"repo", repo, "pr", pr, "merged", merged,
+				"environment", check.Environment, "database_type", check.DatabaseType, "database", check.DatabaseName,
+				"check_id", check.ID, "check_run_id", check.CheckRunID, "head_sha", check.HeadSHA,
+				"check_updated_at", check.UpdatedAt, "write_cutoff", cutoff.at)
+		}
+		return false, fmt.Errorf("%d stored check rows for closed PR %s#%d were written since close cleanup began; nothing is released or deleted", len(newer), repo, pr)
+	}
 
-	keptForApply, err := h.releaseLocksForClosedPR(ctx, repo, pr, inFlight)
+	keptForApply, err := h.releaseLocksForClosedPR(ctx, repo, pr, inFlight, cutoff)
 	if err != nil {
 		return false, fmt.Errorf("release locks for closed PR %s#%d: %w", repo, pr, err)
 	}
@@ -1326,9 +1373,11 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 // reads the PR live — a cached snapshot could predate a reopen — and answers
 // false, with the skip logged, when the PR is open again. Any state other than
 // open or closed is an error, so an unrecognized answer never authorizes
-// cleanup. A merged PR cannot reopen, so merged skips the read and costs no
-// GitHub request. Otherwise the cost is one request per close delivery
-// attempt.
+// cleanup. A failed read never authorizes cleanup either, unless GitHub says
+// the PR, its repository, or the App's installation no longer exists, so the
+// PR can never reopen there (see closedPRLiveReadFailed). A merged PR cannot
+// reopen, so merged skips the read and costs no GitHub request. Otherwise the
+// cost is one request per close delivery attempt.
 func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, installationID int64, merged bool) (bool, error) {
 	if merged {
 		h.logger.Debug("PR close cleanup proceeds without a live read: a merged PR cannot reopen",
@@ -1346,7 +1395,7 @@ func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, instal
 	// after the close this delivery carries.
 	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
-		return false, fmt.Errorf("fetch live PR %s#%d: %w", repo, pr, err)
+		return h.closedPRLiveReadFailed(repo, pr, installationID, err)
 	}
 	switch {
 	case prInfo.IsClosed():
@@ -1358,6 +1407,60 @@ func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, instal
 	default:
 		return false, fmt.Errorf("live PR %s#%d reports unrecognized state %q", repo, pr, prInfo.State)
 	}
+}
+
+// closeCleanupCutoff bounds what a close cleanup pass removes to state last
+// written before the pass began. A merged close has no bound: a merged PR
+// cannot reopen, so nothing written during the pass can belong to a reopen.
+type closeCleanupCutoff struct {
+	at      time.Time
+	bounded bool
+}
+
+// predates reports whether state last written at updatedAt was written before
+// the pass began, so the pass may remove it.
+func (c closeCleanupCutoff) predates(updatedAt time.Time) bool {
+	return !c.bounded || updatedAt.Before(c.at)
+}
+
+// closeCleanupWriteCutoff takes the cutoff for a close cleanup pass. An
+// unmerged close takes it on the storage clock before the pass reads the live
+// PR, so whatever a reopen after that read writes is stamped at or after it.
+func (h *Handler) closeCleanupWriteCutoff(ctx context.Context, repo string, pr int, merged bool) (closeCleanupCutoff, error) {
+	if merged {
+		h.logger.Debug("PR close cleanup takes no write cutoff: a merged PR cannot reopen",
+			"repo", repo, "pr", pr)
+		return closeCleanupCutoff{}, nil
+	}
+	at, err := h.service.Storage().WriteCutoff(ctx)
+	if err != nil {
+		return closeCleanupCutoff{}, err
+	}
+	return closeCleanupCutoff{at: at, bounded: true}, nil
+}
+
+// checksWrittenSinceCutoff returns the listed stored check rows written since
+// the close cleanup pass began.
+func checksWrittenSinceCutoff(checks []*storage.Check, cutoff closeCleanupCutoff) []*storage.Check {
+	var newer []*storage.Check
+	for _, check := range checks {
+		if !cutoff.predates(check.UpdatedAt) {
+			newer = append(newer, check)
+		}
+	}
+	return newer
+}
+
+// locksWrittenSinceCutoff returns the listed locks acquired or re-pinned
+// since the close cleanup pass began.
+func locksWrittenSinceCutoff(locks []*storage.Lock, cutoff closeCleanupCutoff) []*storage.Lock {
+	var newer []*storage.Lock
+	for _, lock := range locks {
+		if !cutoff.predates(lock.UpdatedAt) {
+			newer = append(newer, lock)
+		}
+	}
+	return newer
 }
 
 // closedPRDatabase identifies the database lock an apply holds.
@@ -1419,23 +1522,41 @@ func (h *Handler) inFlightAppliesForClosedPR(ctx context.Context, repo string, a
 // caller keeps the PR's check state and completes, and a retry would only find
 // the same apply again.
 //
+// Before releasing anything, the listed locks it would release are compared
+// with the pass's write cutoff. A lock acquired, or re-pinned for a new plan,
+// since the pass began may belong to the PR reopened after its live read, so
+// when there is one no lock is released and an error is returned.
+//
 // Every release is attempted even if an earlier one fails, and the failures
 // are joined and returned so a caller with a retry mechanism re-attempts the
 // still-held locks. Each attempt re-lists the PR's locks first, and a released
 // lock's row is deleted, so a retry converges.
-func (h *Handler) releaseLocksForClosedPR(ctx context.Context, repo string, pr int, inFlight map[closedPRDatabase]bool) (keptForApply int, err error) {
+func (h *Handler) releaseLocksForClosedPR(ctx context.Context, repo string, pr int, inFlight map[closedPRDatabase]bool, cutoff closeCleanupCutoff) (keptForApply int, err error) {
 	locks, err := h.service.Storage().Locks().GetByPR(ctx, repo, pr)
 	if err != nil {
 		h.logger.Error("failed to look up locks for closed PR; no locks released", "repo", repo, "pr", pr, "error", err)
 		return 0, fmt.Errorf("look up locks for closed PR %s#%d: %w", repo, pr, err)
 	}
-	var releaseErrs []error
+	var releasable []*storage.Lock
 	for _, lock := range locks {
 		if inFlight[closedPRDatabase{database: lock.DatabaseName, databaseType: lock.DatabaseType}] {
 			h.logger.Info("lock retained on PR close because an apply is in flight",
 				"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType)
 			continue
 		}
+		releasable = append(releasable, lock)
+	}
+	if newer := locksWrittenSinceCutoff(releasable, cutoff); len(newer) > 0 {
+		for _, lock := range newer {
+			h.logger.Warn("lock acquired or re-pinned since PR close cleanup began is kept; this cleanup pass releases no lock and deletes no check state, and a retry re-reads the live PR",
+				"repo", repo, "pr", pr, "database", lock.DatabaseName, "database_type", lock.DatabaseType,
+				"owner", lock.Owner, "pending_plan_id", lock.PendingPlanID,
+				"lock_updated_at", lock.UpdatedAt, "write_cutoff", cutoff.at)
+		}
+		return 0, fmt.Errorf("%d locks of closed PR %s#%d were written since close cleanup began; no lock is released", len(newer), repo, pr)
+	}
+	var releaseErrs []error
+	for _, lock := range releasable {
 		err := h.service.Storage().Locks().ReleaseByIDIfUnused(ctx, lock.ID, lock.DatabaseName, lock.DatabaseType, lock.Owner, lock.PendingPlanID)
 		var inUse *storage.LockInUseError
 		switch {
@@ -1533,7 +1654,7 @@ func (h *Handler) cleanupStaleChecks(repo string, pr int, headSHA string, instal
 // empty environment covers every environment, as a push does. The settle rules
 // are the same either way; the environment only decides which rows they see.
 func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA string, installationID int64, affectedDatabases map[checkDatabaseKey]bool, environment string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := aggregateFoldContext()
 	defer cancel()
 
 	if h.service == nil {

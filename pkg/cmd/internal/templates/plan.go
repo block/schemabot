@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/text/cases"
@@ -51,7 +52,8 @@ func WritePlanHeader(data PlanHeaderData) {
 		dbType = data.EngineLabel
 	}
 
-	if strings.EqualFold(data.Engine, "postgres") || strings.EqualFold(data.Engine, "PostgreSQL") {
+	postgres := strings.EqualFold(data.Engine, "postgres") || strings.EqualFold(data.Engine, "PostgreSQL")
+	if postgres {
 		dbType = "PostgreSQL"
 	}
 
@@ -69,8 +71,11 @@ func WritePlanHeader(data PlanHeaderData) {
 	if data.Environment != "" {
 		lines = append(lines, fmt.Sprintf("Environment: %s", data.Environment))
 	}
-	// Show schema name (directory) for MySQL. Vitess uses keyspace headers instead.
-	showSchemaName := data.SchemaName != "" && (data.IsMySQL || data.EngineLabel != "")
+	// Show schema name (directory) for MySQL, where it names the database the
+	// files describe. Vitess uses keyspace headers instead. PostgreSQL leaves
+	// it out: there "schema" means a namespace, which the plan's namespace
+	// headers already name, so a row naming the directory would read as one.
+	showSchemaName := data.SchemaName != "" && (data.EngineLabel != "" || (data.IsMySQL && !postgres))
 	schemaLabel := "Schema name"
 	if data.SchemaLabel != "" {
 		schemaLabel = data.SchemaLabel
@@ -182,7 +187,7 @@ func WriteNamespaceChanges(namespaces []NamespaceChange, isMySQL bool, database 
 			for i, ns := range g.namespaces {
 				if i >= maxShown {
 					fmt.Printf("\n  %s... and %d more keyspaces with identical changes%s\n",
-						ANSIDim, len(g.namespaces)-maxShown, ANSIReset)
+						ANSIDim(), len(g.namespaces)-maxShown, ANSIReset())
 					break
 				}
 				fmt.Print(FormatKeyspaceHeader(ns.Namespace))
@@ -245,16 +250,16 @@ func ddlChangesEqual(a, b []DDLChange) bool {
 // red for removals, cyan for hunk headers, dim for file headers.
 func colorizeDiffLine(line string) string {
 	if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-		return "\033[32m" + line + "\033[0m" // green
+		return ANSIGreen() + line + ANSIReset()
 	}
 	if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
-		return "\033[31m" + line + "\033[0m" // red
+		return ANSIRed() + line + ANSIReset()
 	}
 	if strings.HasPrefix(line, "@@") {
-		return "\033[36m" + line + "\033[0m" // cyan
+		return ANSICyan() + line + ANSIReset()
 	}
 	if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") {
-		return "\033[2m" + line + "\033[0m" // dim
+		return ANSIDim() + line + ANSIReset()
 	}
 	return line
 }
@@ -658,8 +663,7 @@ func lintMembers(members []string, noun presentation.Noun, total int) string {
 
 // WriteEnvironmentHeader writes an environment section header.
 func WriteEnvironmentHeader(env string) {
-	// Use ANSI bold: \033[1m = bold on, \033[0m = reset
-	fmt.Printf("\033[1m%s\033[0m\n", cases.Title(language.English).String(env))
+	fmt.Printf("%s%s%s\n", ANSIBold(), cases.Title(language.English).String(env), ANSIReset())
 }
 
 // WriteNoChanges writes the no changes message.
@@ -680,8 +684,10 @@ func WriteErrors(errors []string) {
 
 // WriteIgnoredNamespaces disclosure: the plan was built from a deliberately
 // partial desired state, so a reader can distinguish "this namespace has no
-// changes" from "this namespace was withheld by config". Unmatched entries are
-// configured exclusions that removed nothing (typo, case mismatch, or stale
+// changes" from "this namespace was withheld by config". Ignored names every
+// namespace config withheld, including a retired one whose directory is gone
+// but whose live tables the entry keeps out of the plan. Unmatched entries are
+// configured exclusions that excluded nothing (typo, case mismatch, or stale
 // entry) — the namespaces they name are fully reconciled.
 func WriteIgnoredNamespaces(ignored, unmatched []string) {
 	if len(ignored) > 0 {
@@ -698,8 +704,9 @@ func WriteIgnoredNamespaces(ignored, unmatched []string) {
 // WriteExemptTables disclosure: one line per namespace holding live tables no
 // schema file declares that the plan leaves in place rather than dropping, so
 // a reader can tell an exempted table from a declared one. No-op when nothing
-// was exempted, which is the ordinary case.
-func WriteExemptTables(groups []*apitypes.ExemptTablesResponse) {
+// was exempted, which is the ordinary case. environment is the plan's, for the
+// wording that depends on it; empty when the caller has none.
+func WriteExemptTables(groups []*apitypes.ExemptTablesResponse, environment string) {
 	wrote := false
 	for _, group := range groups {
 		if group == nil || len(group.Tables) == 0 {
@@ -710,8 +717,11 @@ func WriteExemptTables(groups []*apitypes.ExemptTablesResponse) {
 		if more > 0 {
 			names += fmt.Sprintf(", and %d more", more)
 		}
-		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n",
-			group.Namespace, exemptCauseText(presentation.ExemptTablesCause(group.Reason)), names)
+		cause := presentation.ExemptTablesCause(group.Reason)
+		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", group.Namespace, exemptCauseText(cause), names)
+		if cause.UnmanagedNamespace {
+			fmt.Println("   " + presentation.UnmanagedNamespaceAction(group.Namespace, environment, strconv.Quote))
+		}
 		wrote = true
 	}
 	if wrote {
@@ -735,14 +745,16 @@ func exemptCauseText(cause presentation.ExemptCause) string {
 // no live table on the target, so the plan says the entry drops nothing
 // instead of reading as if the table were seen and kept. No-op when every
 // entry matched, which is the ordinary case. A long list names the first
-// entries and counts the rest, as the PR comment does.
-func WriteUnmatchedDropTables(entries []string) {
+// entries and counts the rest, as the PR comment does. rollout is set for a
+// plan across several targets, whose entries are the ones no target matched,
+// so the lines say no target has the table.
+func WriteUnmatchedDropTables(entries []string, rollout bool) {
 	shown, more := presentation.UnmatchedDropTableEntries(entries)
 	for _, entry := range shown {
-		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesEntry("drop_tables", fmt.Sprintf("%q", entry)))
+		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesEntry("drop_tables", fmt.Sprintf("%q", entry), rollout))
 	}
 	if more > 0 {
-		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesMore("drop_tables", more))
+		fmt.Println(glyph.Attention + "  " + presentation.UnmatchedDropTablesMore("drop_tables", more, rollout))
 	}
 	if len(entries) > 0 {
 		fmt.Println()
@@ -857,8 +869,9 @@ func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 // heading the PR comment uses. Each cause after a change's first is its own
 // line, since each needs its own fix. An apply refuses these whatever its
 // flags, so the section names the refusal rather than asking for consent.
-// heading names what the refused command cannot do, and remedy closes the
-// list with that command's next step.
+// heading names what the refused command cannot do. remedy, when set, closes
+// the list with a next step the reasons do not already give; a plan's reasons
+// each end in their fix, so a plan passes none.
 func WriteBlockedChanges(changes []BlockedChange, heading, remedy string) {
 	if len(changes) == 0 {
 		return
@@ -868,8 +881,10 @@ func WriteBlockedChanges(changes []BlockedChange, heading, remedy string) {
 		fmt.Printf("  %s\n", line)
 	}
 	fmt.Println()
-	fmt.Println(remedy)
-	fmt.Println()
+	if remedy != "" {
+		fmt.Println(remedy)
+		fmt.Println()
+	}
 }
 
 // BlockedChangeCount counts the statements changes refuse, as "1 change" or
@@ -985,7 +1000,7 @@ func WriteUnsafeChangesBlocked(changes []UnsafeChange, rerun []string) {
 // name so it runs as pasted. rerun is built as for WriteUnsafeChangesBlocked.
 func UnsafeChangesBlockedSummary(changes []UnsafeChange, rerun []string) string {
 	findings := unsafeFindingLines(changes)
-	return fmt.Sprintf("apply blocked: %d unsafe change(s) detected (%s); to proceed with these destructive changes, re-run with: %s",
+	return fmt.Sprintf("apply blocked by %d unsafe change(s) (%s). To proceed with these destructive changes, rerun with `%s`.",
 		len(findings), strings.Join(findings, "; "), cliname.Command(rerun...))
 }
 

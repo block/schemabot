@@ -640,6 +640,25 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="postgres-plan-unmanaged-namespace"></a><strong>Postgres Plan (Unmanaged Namespace)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `PostgreSQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+ℹ️ Tables in `orders` are no longer managed by SchemaBot (no schema directory): `line_items`, `orders`
+
+Restore `orders/` to keep managing them, or keep it with only a `schema.sql` holding `-- This namespace is empty. Add CREATE TABLE declarations here.` to plan their drop.
+
+
+</details>
+
+<details>
 <summary><a name="postgres-plan-no-changes-enum-label-kept"></a><strong>Postgres Plan (No Changes, Enum Label Kept)</strong></summary>
 
 
@@ -1189,10 +1208,8 @@ ALTER TABLE `orders`
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `users`: dropping primary key is not supported
-- `orders`: adding foreign key constraints is not supported
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+- `users`: dropping primary key is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again
+- `orders`: adding foreign key constraints is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again
 
 📋 **Plan**: **1** table to alter, **2** changes refused
 
@@ -1227,14 +1244,12 @@ ALTER TABLE orders
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `users`: the statement is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
+- `users`: changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
   1. Drop the view.
   2. Change the column.
   3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
   4. Commit, then plan again.
   - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 📋 **Plan**: **1** table to alter, **1** change refused
 
@@ -1272,8 +1287,6 @@ CREATE INDEX CONCURRENTLY posts_title_trgm
 - `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
   - The other 2 statements on `posts` are not refused.
 
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
-
 📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused
 
 
@@ -1303,10 +1316,8 @@ ALTER TABLE public.posts
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.
-- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first, and the next plan retypes the column.
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
+- `accounts`: public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again.
+- `ledgers`: public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.ledgers_id_seq AS bigint. Then plan again.
 
 📋 **Plan**: **1** table to alter, **2** changes refused
 
@@ -1762,8 +1773,6 @@ ALTER TABLE orders
 **⛔ Apply rejected**: 1 planned change the engine refuses to execute
 - `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
   - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
-
-Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 </details>
 
@@ -3220,6 +3229,34 @@ ALTER TABLE `refunds`
 </details>
 
 <details>
+<summary><a name="plan-while-an-apply-is-running"></a><strong>Plan While An Apply Is Running</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_status`(`status`);
+```
+
+📋 **Plan**: **1** table to alter
+
+
+---
+
+🚧 **Waiting on** `apply-9f2c41d7a3b8e605` from [#482](https://github.com/block/schemabot/pull/482), which is still running on this database.
+Once it finishes, comment:
+```
+schemabot plan -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-converging"></a><strong>Rollout Plans (Converging)</strong></summary>
 
 
@@ -4376,6 +4413,19 @@ A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume
 </details>
 
 <details>
+<summary><a name="start-sent-before-a-later-stop-already-resumed"></a><strong>Start Sent Before A Later Stop, Already Resumed</strong></summary>
+
+
+## ℹ️ Nothing to Start
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 
@@ -4656,7 +4706,6 @@ Options: ⏸️ Defer Cutover
 │                                             │
 │  Database: testapp                          │
 │  Environment: staging                       │
-│  Schema name: testapp                       │
 ╰─────────────────────────────────────────────╯
 
      + sessions
@@ -4709,8 +4758,6 @@ Options: ⏸️ Defer Cutover
 ⛔ Cannot apply: 4 changes the engine refuses to execute
   - events (4 steps): the table is 1.4 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
-
 
 ```
 </details>
@@ -4734,13 +4781,11 @@ An apply will fail on these statements. Each reason names its fix: make it and p
 📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
-  - orders: the statement is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
+  - orders: changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
       1. Drop the view.
       2. Change the column.
       3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
       4. Commit, then plan again. The table's reads and writes wait until the commit, through the table's rewrite.
-
-An apply will fail on these statements. Each reason names its fix: make it and plan again, or contact your SchemaBot operators for help.
 
 
 ```
@@ -4990,13 +5035,13 @@ SchemaBot cannot determine whether this PR contains managed schema changes. This
 
 **When SchemaBot retries at the reset**
 
-Plan failed
+Waiting for the GitHub quota to reset
 
 SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. It will retry after the quota resets at 15:05 UTC.
 
 **When the check has to be re-run**
 
-Plan failed
+Waiting for the GitHub quota to reset
 
 SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. Re-run this check after the quota resets at 15:05 UTC.
 </details>
@@ -5945,7 +5990,7 @@ The lock is released when that PR is merged or closed, or when `schemabot unlock
 
 A CLI session currently holds the lock for this database.
 
-**Locked by**: `cli:jackjackbits`
+**Locked by**: `jackjackbits` from the CLI
 **Since**: 2026-03-15 14:00:00 UTC
 
 Ask the lock holder to run `schemabot unlock -d testapp -t mysql` from their CLI, or force-unlock with:
@@ -8469,7 +8514,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 Start request accepted. SchemaBot will resume this schema change; status remains available from the PR progress comment or CLI.
 
-**Tasks selected for start**: 1 started, 0 skipped.
+**Tables selected for start**: 1 started, 0 skipped.
 
 </details>
 
@@ -8485,7 +8530,7 @@ Start request accepted. SchemaBot will resume this schema change; status remains
 
 Start was already requested. SchemaBot will keep the existing start request pending until the operator owner finishes it.
 
-**Tasks selected for start**: 1 started, 0 skipped.
+**Tables selected for start**: 1 started, 0 skipped.
 
 </details>
 
@@ -8996,7 +9041,7 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
 
 *Applied by @jackjackbits at 2026-03-15 14:27:00 UTC*
 
-> ❌ **Error:** table users failed: schema change failed: canceling statement due to lock timeout
+> ❌ **Error:** table public.users failed: schema change failed: canceling statement due to lock timeout
 
 1 of 3 statements completed before failure.
 
@@ -11370,8 +11415,8 @@ Stop command: User runs 'schemabot stop <apply_id> -e staging'
 
 Database:    myapp
 Environment: staging
-Stopped:     2 table(s)
-Skipped:     1 table(s) (already complete)
+Stopped:     2 tables
+Skipped:     1 table (already complete)
 
 Checkpoint saved.
 To resume from where it stopped:
@@ -11423,8 +11468,8 @@ Start command: User runs 'schemabot start <apply_id> -e staging'
 
 Database:    myapp
 Environment: staging
-Resumed:     2 table(s)
-Skipped:     1 table(s) (already complete)
+Resumed:     2 tables
+Skipped:     1 table (already complete)
 
 Resuming from checkpoint...
 

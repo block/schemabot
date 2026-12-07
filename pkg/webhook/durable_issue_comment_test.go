@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,8 +42,8 @@ func durableIssueCommentPayload(comment string) []byte {
 }
 
 // newDurableIssueCommentEnqueueHandler builds a durable-dispatch handler whose
-// GitHub client points at a permissive stub server, so the synchronous
-// acknowledgment reaction the request path posts before enqueueing does not
+// GitHub client points at a permissive stub server, so the acknowledgment
+// reaction the request path posts once the command is stored does not
 // dereference a nil client.
 func newDurableIssueCommentEnqueueHandler(t *testing.T, events storage.WebhookEventStore) *Handler {
 	t.Helper()
@@ -163,6 +164,7 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 		{name: "skip-revert", command: action.SkipRevert, comment: "schemabot skip-revert apply_123 -e production", message: "skip-revert queued"},
 		{name: "rollback-confirm", command: action.RollbackConfirm, comment: "schemabot rollback-confirm -e production", message: "rollback-confirm queued"},
 		{name: "cutover", command: action.Cutover, comment: "schemabot cutover apply_123 -e production", message: "cutover queued"},
+		{name: "start", command: action.Start, comment: "schemabot start apply_123 -e production", message: "start queued"},
 		{name: "release", command: action.Release, comment: "schemabot release apply_123 -e production", message: "release queued"},
 		{name: "freeze approve", command: action.Freeze, comment: "schemabot freeze approve ovr-1a2b3c", message: "freeze queued"},
 	}
@@ -199,11 +201,60 @@ func TestDurableIssueCommentCommandQueuesAndAcks(t *testing.T) {
 	}
 }
 
+// failingWebhookEventStore refuses every inbox write, as a database that is
+// down does.
+type failingWebhookEventStore struct {
+	*recordingWebhookEventStore
+}
+
+func (s *failingWebhookEventStore) Create(context.Context, *storage.WebhookEvent) (bool, error) {
+	return false, errors.New("inbox write refused")
+}
+
+// A durably dispatched command gets its eyes reaction only once the inbox
+// holds it. When the write fails, GitHub is answered with an error so it
+// redelivers the comment, and the PR shows no reaction on a command SchemaBot
+// never stored.
+func TestDurableIssueCommentIsAcknowledgedOnlyOnceStored(t *testing.T) {
+	cases := map[string]struct {
+		events        storage.WebhookEventStore
+		wantStatus    int
+		wantReactions int32
+	}{
+		"stored":             {events: newRecordingWebhookEventStore(), wantStatus: http.StatusOK, wantReactions: 1},
+		"inbox write failed": {events: &failingWebhookEventStore{newRecordingWebhookEventStore()}, wantStatus: http.StatusInternalServerError, wantReactions: 0},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			var reactions atomic.Int32
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/comments/42/reactions", func(w http.ResponseWriter, _ *http.Request) {
+				reactions.Add(1)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{}`))
+			})
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			service := api.New(&durableWebhookTestStorage{webhookEvents: tc.events}, &api.ServerConfig{}, nil, logger)
+			installClient := ghclient.NewInstallationClient(client, testLogger())
+			h := NewHandler(service, &fakeClientFactory{client: installClient}, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
+
+			req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot apply -e production", isPR: true}, nil)
+			req.Header.Set(headerDeliveryID, "delivery-issue-comment-1")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			h.DrainInProcessWebhookWork(t.Context())
+
+			assert.Equal(t, tc.wantStatus, rr.Code)
+			assert.Equal(t, tc.wantReactions, reactions.Load(), "eyes reactions posted")
+		})
+	}
+}
+
 // Every PR comment command is either durably dispatched through a driver core
 // or deliberately handled in process, never neither: a command added to the
 // parser without a route in either place fails here rather than in review.
 func TestEveryCommentCommandHasOneDispatchRoute(t *testing.T) {
-	inProcess := []string{action.Plan, action.Help, action.Stop, action.Cancel, action.Start, action.FixLint}
+	inProcess := []string{action.Plan, action.Help, action.Stop, action.Cancel, action.FixLint}
 	for _, name := range CommandNames() {
 		_, durable := durableIssueCommentCores[name]
 		assert.NotEqual(t, durable, slices.Contains(inProcess, name),

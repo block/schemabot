@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
@@ -48,6 +49,17 @@ const aggregateSentinel = checkstate.AggregateSentinel
 type checkBlockReason struct {
 	blockingReason string
 	message        string
+	// title is the failing aggregate Check Run's title when this block is
+	// posted, for a block whose message would contradict the default "Plan
+	// failed". Empty keeps the default. It changes only the words: the Check
+	// Run still fails.
+	title string
+}
+
+// checkTitle is the title a failing aggregate Check Run shows when b is
+// posted: b's own title, or "Plan failed" when it names none.
+func (b checkBlockReason) checkTitle() string {
+	return cmp.Or(b.title, planFailedCheckText)
 }
 
 // schemaRemovedAfterApplyBlock is used when the latest PR commit removes a
@@ -131,9 +143,10 @@ var invalidConfigBlock = checkBlockReason{
 // discover the PR's schema changes were not sent. Nothing is wrong with the
 // PR or its configuration, and the reads go out again once the quota resets,
 // so its message is built per refusal by githubQuotaReservedBlockFor to name
-// the reset time.
+// the reset time. Nothing failed, so its title says what the check waits for.
 var githubQuotaReservedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockGitHubQuotaReserved,
+	title:          "Waiting for the GitHub quota to reset",
 }
 
 // githubQuotaReservedBlockFor returns githubQuotaReservedBlock with a message
@@ -196,6 +209,20 @@ const (
 	prFileCapExceededSentence = "This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete."
 	prFileCapSplitAdvice      = "Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
 )
+
+// prFileCapCommandMessage is the PR comment line for a command that failed
+// because the pull request is past GitHub's changed-file cap.
+const prFileCapCommandMessage = "SchemaBot could not complete this command. " + prFileCapExceededSentence +
+	" Running the command again returns the same list. " + prFileCapSplitAdvice
+
+// quotaReservedCommandMessage is the PR comment line for a command whose
+// GitHub reads the quota reserve held back. The refusal's own text carries the
+// installation's remaining quota and reserve, which belong in the server log;
+// the author needs only when the reads go out again.
+func quotaReservedCommandMessage(resetAt time.Time) string {
+	return "SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. " +
+		"Comment the command again after the quota resets at " + quotaResetTime(resetAt) + "."
+}
 
 var prSchemaCapBlock = checkBlockReason{
 	blockingReason: checkstate.BlockPRSchemaCapExceeded,
