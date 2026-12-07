@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,9 @@ type fakeGitHub struct {
 	// with instead.
 	rulesets      string
 	rulesetStatus int
+	// branches are the test repository's branches besides main, such as
+	// one an earlier demo pull request left.
+	branches []string
 }
 
 // included answers like gh api --include: a status line, headers, a blank
@@ -55,6 +59,12 @@ func (f *fakeGitHub) gh(_ context.Context, stdin []byte, args ...string) ([]byte
 			f.bodies = map[string]map[string]any{}
 		}
 		f.bodies[call] = body
+	}
+	if branch, ok := strings.CutPrefix(call, "api --include --silent repos/alex/schemabot-test/git/ref/heads/"); ok {
+		if slices.Contains(f.branches, branch) {
+			return included(http.StatusOK, `{}`), nil
+		}
+		return included(http.StatusNotFound, `{"message":"Not Found"}`), fmt.Errorf("gh %s: exit status 1", call)
 	}
 	if strings.HasPrefix(call, "api --include ") {
 		if f.rulesetStatus != 0 {
@@ -80,7 +90,8 @@ func (f *fakeGitHub) gh(_ context.Context, stdin []byte, args ...string) ([]byte
 		return []byte(`{"object":{"sha":"base123"}}`), nil
 	case "api --method POST repos/alex/schemabot-test/git/refs --input -":
 		return []byte(`{"ref":"refs/heads/try-schemabot"}`), nil
-	case "api repos/alex/schemabot-test/contents/schema/public/orders.sql?ref=try-schemabot":
+	case "api repos/alex/schemabot-test/contents/schema/public/orders.sql?ref=try-schemabot",
+		"api repos/alex/schemabot-test/contents/schema/public/orders.sql?ref=try-schemabot-2":
 		return []byte(`{"sha":"blob456"}`), nil
 	case "api --method PUT repos/alex/schemabot-test/contents/schema/public/orders.sql --input -":
 		return []byte(`{}`), nil
@@ -153,6 +164,19 @@ func TestWaitForPlan(t *testing.T) {
 			require.ErrorContains(t, err, "no completed plan from schemabot-alex on alex/schemabot-test#1")
 		})
 	}
+}
+
+// A test repository an earlier demo pull request used still has its
+// branch, so the new pull request goes on the next free name.
+func TestOpenDemoPRTakesAFreeBranch(t *testing.T) {
+	fake := &fakeGitHub{branches: []string{"try-schemabot"}}
+
+	_, err := openDemoPR(t.Context(), fake.gh, "alex/schemabot-test", "postgres")
+	require.NoError(t, err)
+
+	assert.Equal(t, map[string]any{"ref": "refs/heads/try-schemabot-2", "sha": "base123"},
+		fake.bodies["api --method POST repos/alex/schemabot-test/git/refs --input -"])
+	assert.Equal(t, "try-schemabot-2", fake.bodies["api --method POST repos/alex/schemabot-test/pulls --input -"]["head"])
 }
 
 // A demo a create stopped part-way through is kept in the setup's record and

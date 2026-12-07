@@ -32,7 +32,7 @@ func newTestAWSWizard(color bool, prepared *string) *awsCreateWizard {
 		styles:        termui.New(io.Discard, color),
 		signInCommand: []string{"aws", "sso", "login"},
 		profile:       "default",
-		prepare: func(identity awsIdentity, engine string) (awsCreatePlan, error) {
+		prepare: func(identity awsIdentity, engine string, _ awsGitHubChoice) (awsCreatePlan, error) {
 			*prepared = engine
 			return awsCreatePlan{
 				Identity: identity,
@@ -51,7 +51,7 @@ func (m *awsCreateWizard) run(msg tea.Msg) {
 	for cmd != nil {
 		next := cmd()
 		switch next.(type) {
-		case awsWizardPreparedMsg, awsWizardSignedInMsg:
+		case awsWizardPreparedMsg, awsWizardSignedInMsg, awsWizardAppCheckedMsg:
 			_, cmd = m.Update(next)
 		default:
 			return

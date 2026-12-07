@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -296,26 +297,30 @@ func openDemoPR(ctx context.Context, gh ghCLI, fullName, engine string) (demoPR,
 	if err := ghJSON(ctx, gh, nil, &base, "api", "repos/"+fullName+"/git/ref/heads/"+repo.DefaultBranch); err != nil {
 		return demoPR{}, fmt.Errorf("read branch %s: %w", repo.DefaultBranch, err)
 	}
+	branch, err := freeDemoBranch(ctx, gh, fullName)
+	if err != nil {
+		return demoPR{}, err
+	}
 	var created struct {
 		Ref string `json:"ref"`
 	}
 	if err := ghJSONInput(ctx, gh, &created, "repos/"+fullName+"/git/refs", map[string]any{
-		"ref": "refs/heads/" + demoBranch, "sha": base.Object.SHA,
+		"ref": "refs/heads/" + branch, "sha": base.Object.SHA,
 	}); err != nil {
-		return demoPR{}, fmt.Errorf("create branch %s: %w", demoBranch, err)
+		return demoPR{}, fmt.Errorf("create branch %s: %w", branch, err)
 	}
 	filePath := path.Join("schema", file)
 	var current struct {
 		SHA string `json:"sha"`
 	}
-	if err := ghJSON(ctx, gh, nil, &current, "api", "repos/"+fullName+"/contents/"+filePath+"?ref="+demoBranch); err != nil {
+	if err := ghJSON(ctx, gh, nil, &current, "api", "repos/"+fullName+"/contents/"+filePath+"?ref="+branch); err != nil {
 		return demoPR{}, fmt.Errorf("read %s: %w", filePath, err)
 	}
 	update, err := json.Marshal(map[string]any{
 		"message": "Add a note column to orders",
 		"content": base64.StdEncoding.EncodeToString([]byte(content)),
 		"sha":     current.SHA,
-		"branch":  demoBranch,
+		"branch":  branch,
 	})
 	if err != nil {
 		return demoPR{}, fmt.Errorf("encode the change to %s: %w", filePath, err)
@@ -326,13 +331,39 @@ func openDemoPR(ctx context.Context, gh ghCLI, fullName, engine string) (demoPR,
 	var pr demoPR
 	if err := ghJSONInput(ctx, gh, &pr, "repos/"+fullName+"/pulls", map[string]any{
 		"title": "Add a note column to orders",
-		"head":  demoBranch,
+		"head":  branch,
 		"base":  repo.DefaultBranch,
 		"body":  "Adds a nullable `note` column to `orders`. SchemaBot comments with its plan for the change.",
 	}); err != nil {
 		return demoPR{}, fmt.Errorf("open the pull request: %w", err)
 	}
 	return pr, nil
+}
+
+// freeDemoBranch is the branch the demo pull request goes on: try-schemabot,
+// or the first free try-schemabot-N in a test repository an earlier demo
+// pull request already used.
+func freeDemoBranch(ctx context.Context, gh ghCLI, fullName string) (string, error) {
+	for n := 1; n <= maxTestRepoSuffix; n++ {
+		branch := demoBranch
+		if n > 1 {
+			branch = fmt.Sprintf("%s-%d", demoBranch, n)
+		}
+		stdout, ghErr := gh(ctx, nil, "api", "--include", "--silent", "repos/"+fullName+"/git/ref/heads/"+branch)
+		status, err := httpStatus(stdout)
+		switch {
+		case err != nil && ghErr != nil:
+			return "", fmt.Errorf("check whether branch %s exists in %s: %w", branch, fullName, ghErr)
+		case err != nil:
+			return "", fmt.Errorf("check whether branch %s exists in %s: %w", branch, fullName, err)
+		case status == http.StatusNotFound:
+			return branch, nil
+		case status != http.StatusOK:
+			return "", fmt.Errorf("check whether branch %s exists in %s: GitHub answered HTTP %d", branch, fullName, status)
+		}
+		slog.Debug("the demo branch is taken; trying the next name", "repository", fullName, "branch", branch)
+	}
+	return "", fmt.Errorf("%s already has branches %s through %s-%d", fullName, demoBranch, demoBranch, maxTestRepoSuffix)
 }
 
 // The conclusions SchemaBot's checks end a plan with: changes to apply,
