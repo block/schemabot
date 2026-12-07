@@ -1807,6 +1807,15 @@ func (s pathScope) contains(p string) bool {
 	return !s.bounded || pathInsideAny(p, s.dirs)
 }
 
+// rulesOutConfigsAbove reports whether no config this server manages can sit
+// at or above p: the server's directories bound every config location for the
+// repository, and p lies outside all of them. A scope with no directories rules
+// out nothing, because then no database the repository may manage names a
+// directory, and the source policy keeps every config the repository holds.
+func (s pathScope) rulesOutConfigsAbove(p string) bool {
+	return s.bounded && len(s.dirs) > 0 && !pathInsideAny(p, s.dirs)
+}
+
 // managedConfigScope returns the directories a config this server manages can
 // live in for repo. Every config directory a database accepts from the repo
 // lies in one of the database's configured schema directories, and a schema

@@ -755,7 +755,7 @@ func (ic *InstallationClient) FindConfigsForPRFiles(ctx context.Context, repo, r
 
 	scope := ic.managedConfigScope(repo)
 	for _, input := range discoverySchemaInputs(files) {
-		if input.vacated && !scope.contains(path.Dir(input.path)) {
+		if input.vacated && scope.rulesOutConfigsAbove(path.Dir(input.path)) {
 			// With the server's directories covering every config location, a
 			// config above a schema file removed from outside them is one this
 			// server never manages, and removing a file there is not a change to

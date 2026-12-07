@@ -49,7 +49,8 @@ var (
 type budgetShape struct {
 	files []map[string]any
 	// hints is what the server's directory configuration provably covers, or
-	// nil when it does not cover the repository.
+	// nil when it does not cover the repository. An empty, non-nil list is a
+	// server where no database the repository may manage names a directory.
 	hints []string
 }
 
@@ -192,7 +193,12 @@ func serveBudgetRepo(t *testing.T, tree budgetRepoTree, shape budgetShape, laten
 		}
 		respond(w, shape.files)
 	})
-	registerBaseTipRef(t, mux, "tip-sha")
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/ref/heads/main", func(w http.ResponseWriter, r *http.Request) {
+		if !wait(w, r, "ref", "") {
+			return
+		}
+		respond(w, map[string]any{"ref": "refs/heads/main", "object": map[string]any{"type": "commit", "sha": "tip-sha"}})
+	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/compare/{basehead}", func(w http.ResponseWriter, r *http.Request) {
 		if !wait(w, r, "compare", "") {
 			return
@@ -364,6 +370,28 @@ func TestFindConfigsForPRFilesWalksUpOnlyWhereAManagedConfigCanLive(t *testing.T
 		assert.True(t, requests.probed(budgetRootOrders+"/base/orders"))
 		assert.True(t, requests.probed(budgetRootOrders+"/base"))
 	})
+
+	// When no database the repository may manage names a directory, the source
+	// policy keeps every config the repository holds, so a schema file removed
+	// or renamed away from anywhere still leads to the config above it.
+	noDirectories := map[string]map[string]any{
+		"removed": {"filename": budgetRootOrders + "/base/orders/gone.sql", "status": "removed", "additions": 0, "deletions": 20},
+		"renamed away": {
+			"filename": "archive/gone.sql", "previous_filename": budgetRootOrders + "/base/orders/gone.sql",
+			"status": "renamed", "additions": 0, "deletions": 0,
+		},
+	}
+	for name, file := range noDirectories {
+		t.Run(name+" with no database naming a directory", func(t *testing.T) {
+			shape := budgetShape{files: []map[string]any{file}, hints: []string{}}
+			ic, requests := serveBudgetRepo(t, newBudgetRepoTree(), shape, 0)
+			configs, err := discoverBudgetPR(t.Context(), ic)
+			require.NoError(t, err)
+			require.Len(t, configs, 1)
+			assert.Equal(t, budgetRootOrders, configs[0].SchemaDir)
+			assert.True(t, requests.probed(budgetRootOrders+"/base/orders"))
+		})
+	}
 }
 
 // What discovery costs in GitHub requests for a small pull request, the large
@@ -388,12 +416,12 @@ func TestFindAllConfigsForPRRequestCost(t *testing.T) {
 		{
 			name:  "large onboarding, directories cover the repository",
 			shape: largeOnboardingShape(budgetRoots),
-			want:  map[string]int{"pull": 2, "files": 1, "compare": 2, "blob": 4, "tree": 14, "contents": 8},
+			want:  map[string]int{"pull": 2, "files": 1, "ref": 1, "compare": 2, "blob": 4, "tree": 14, "contents": 8},
 		},
 		{
 			name:  "large onboarding, directories do not cover the repository",
 			shape: largeOnboardingShape(nil),
-			want:  map[string]int{"pull": 2, "files": 1, "compare": 2, "blob": 4, "tree": 14, "contents": 21},
+			want:  map[string]int{"pull": 2, "files": 1, "ref": 1, "compare": 2, "blob": 4, "tree": 14, "contents": 21},
 		},
 	}
 	for _, tt := range tests {
