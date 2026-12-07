@@ -1562,8 +1562,8 @@ re-send of a command that already settled instead of re-arming it (`RequestPendi
 `pkg/tern/local_control.go` and from the start, release, cutover, revert and skip-revert intakes
 in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or skip-revert PR comment
 arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
-a start command that finds an earlier start pending is recorded on it without re-arming it, even
-when that start has settled since (`joinPendingStartCommand`)),
+a start or cutover command that finds an earlier one pending is recorded on it without re-arming
+it, even when it has settled since (`joinPendingStartCommand`, `joinPendingCutoverCommand`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
