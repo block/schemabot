@@ -113,7 +113,7 @@ func TestVerifyInstallationRefusesASuspendedInstallation(t *testing.T) {
 	for _, selection := range []string{"all", "selected"} {
 		api := fakeInstallationAPIWith(t, fakeInstall{selection: selection, suspended: true, total: 2})
 		_, err := VerifyInstallation(t.Context(), api, savedWithRealKey(t), 42)
-		require.ErrorIs(t, err, errInstallationSuspended, selection)
+		require.ErrorIs(t, err, ErrInstallationSuspended, selection)
 		assert.ErrorContains(t, err, "installation 42 of app schemabot-acme on acme-corp", selection)
 	}
 }
