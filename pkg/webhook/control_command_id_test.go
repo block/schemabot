@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -28,6 +29,58 @@ func (s *settledReleaseControlStore) GetByOperation(_ context.Context, _ int64, 
 		return nil, nil
 	}
 	return s.release, nil
+}
+
+// UpdateMetadata rewrites the served release request's metadata, as the store
+// does under the request's row lock.
+func (s *settledReleaseControlStore) UpdateMetadata(_ context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	if op != storage.ControlOperationRelease {
+		return false, nil
+	}
+	return updateServedRequestMetadata(s.release, update)
+}
+
+// updateServedRequestMetadata applies update to the one request a test store
+// serves, as ControlRequestStore.UpdateMetadata does.
+func updateServedRequestMetadata(req *storage.ApplyControlRequest, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	if req == nil {
+		return false, nil
+	}
+	metadata, err := update(req)
+	if err != nil {
+		return true, err
+	}
+	if metadata != nil {
+		req.Metadata = metadata
+	}
+	return true, nil
+}
+
+// commandMetadata is control request metadata recording commandID as the
+// request's command and, when acknowledged is true, that its answer is on
+// the PR.
+func commandMetadata(t *testing.T, commandID string, acknowledged bool) []byte {
+	t.Helper()
+	metadata, err := storage.WithControlCommandID(nil, commandID)
+	require.NoError(t, err)
+	if !acknowledged {
+		return metadata
+	}
+	fields := map[string]any{}
+	require.NoError(t, json.Unmarshal(metadata, &fields))
+	fields[prNoticeMetadataKey] = prNotice{AcknowledgedCommands: []string{commandID}}
+	metadata, err = json.Marshal(fields)
+	require.NoError(t, err)
+	return metadata
+}
+
+// acknowledgedCommands returns the commands whose answer req records as on the
+// PR.
+func acknowledgedCommands(t *testing.T, req *storage.ApplyControlRequest) []string {
+	t.Helper()
+	notice, _, err := decodePRNotice(req)
+	require.NoError(t, err)
+	return notice.AcknowledgedCommands
 }
 
 type settledReleaseStorage struct {

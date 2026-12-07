@@ -980,43 +980,61 @@ func (s *recordingApplyLogStore) Append(_ context.Context, log *storage.ApplyLog
 
 // The driver re-drives a release delivery whose earlier attempt recorded the
 // release, which stays pending as the rollout's latch until the apply
-// settles. The re-drive is the same command, so it is answered as already
-// requested without recording a second release, and the delivery completes.
-// The control store serves only the pending release, so a second request
-// would fail the attempt.
+// settles. The re-drive is the same command, so it records no second release,
+// and the delivery completes. When the earlier attempt's answer landed on the
+// PR, the re-drive posts nothing more. When the earlier attempt stopped before
+// its answer landed, the re-drive answers it once, as already requested, and
+// records that the answer landed. The control store serves only the pending
+// release, so a second request would fail the attempt.
 func TestDurableIssueCommentDriverAnswersAReDrivenReleaseWhileItIsPending(t *testing.T) {
-	store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot release apply-123 -e staging"))
-	apply := commandIDTestApply()
-	apply.PullRequest = 7
-	metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
-	require.NoError(t, err)
-	logs := &recordingApplyLogStore{}
-	st := &durableWebhookTestStorage{
-		webhookEvents: store,
-		applies:       &planControlApplyStore{apply: apply},
-		controls: &settledReleaseControlStore{release: &storage.ApplyControlRequest{
-			ApplyID:   apply.ID,
-			Operation: storage.ControlOperationRelease,
-			Status:    storage.ControlRequestPending,
-			Metadata:  metadata,
-		}},
-		applyLogs: logs,
-	}
-	h, comments := newDurableDriverHarness(t, st, nil, nil)
-	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+	for _, tt := range []struct {
+		name         string
+		acknowledged bool
+	}{
+		{name: "answer not yet on the PR", acknowledged: false},
+		{name: "answer already on the PR", acknowledged: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot release apply-123 -e staging"))
+			apply := commandIDTestApply()
+			apply.PullRequest = 7
+			commandID := storage.NewControlCommandID(apply.ID, 42)
+			release := &storage.ApplyControlRequest{
+				ApplyID:   apply.ID,
+				Operation: storage.ControlOperationRelease,
+				Status:    storage.ControlRequestPending,
+				Metadata:  commandMetadata(t, commandID, tt.acknowledged),
+			}
+			logs := &recordingApplyLogStore{}
+			st := &durableWebhookTestStorage{
+				webhookEvents: store,
+				applies:       &planControlApplyStore{apply: apply},
+				controls:      &settledReleaseControlStore{release: release},
+				applyLogs:     logs,
+			}
+			h, comments := newDurableDriverHarness(t, st, nil, nil)
+			h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
 
-	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 
-	select {
-	case <-store.completed:
-	default:
-		require.FailNow(t, "expected the re-driven release command to complete its delivery")
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the re-driven release command to complete its delivery")
+			}
+			require.Empty(t, store.failed)
+			if tt.acknowledged {
+				require.Empty(t, comments, "a re-drive whose answer is already on the PR posts nothing")
+			} else {
+				body := requireComment(t, comments, "release already requested answer")
+				require.Contains(t, body, "Release was already requested")
+				require.Empty(t, comments, "the re-drive must post only one answer")
+			}
+			assert.Equal(t, []string{commandID}, acknowledgedCommands(t, release))
+			require.Len(t, logs.appended, 1)
+			assert.Equal(t, "Release requested by user while release was already latched (caller: github:testuser@octocat/hello-world#7)", logs.appended[0].Message)
+		})
 	}
-	require.Empty(t, store.failed)
-	body := requireComment(t, comments, "release already requested answer")
-	require.Contains(t, body, "Release was already requested")
-	require.Len(t, logs.appended, 1)
-	assert.Equal(t, "Release requested by user while release was already latched (caller: github:testuser@octocat/hello-world#7)", logs.appended[0].Message)
 }
 
 // newDurableFreezeApproveHarness is a durable driver whose freeze approvers
@@ -1282,10 +1300,13 @@ func TestDurableIssueCommentDriverAnswersAReDrivenRevertWindowCommandWithTheFirs
 
 // The driver re-drives a revert or skip-revert delivery whose earlier attempt
 // recorded the control, which stays pending until the apply owner settles it,
-// but did not complete the delivery. The re-drive is the same command, so it is
-// answered as accepted without recording a second request or calling the data
-// plane, and the delivery completes. The control store serves only the pending
-// request, so a second request would fail the attempt.
+// but did not complete the delivery. The re-drive is the same command, so it
+// records no second request and does not call the data plane, and the delivery
+// completes. When the earlier attempt's answer landed on the PR, the re-drive
+// posts nothing more. When the earlier attempt stopped before its answer
+// landed, the re-drive answers it once, as accepted, and records that the
+// answer landed. The control store serves only the pending request, so a
+// second request would fail the attempt.
 func TestDurableIssueCommentDriverAnswersAReDrivenRevertWindowCommandWhileItIsPending(t *testing.T) {
 	for _, cmd := range []struct {
 		name      string
@@ -1295,40 +1316,143 @@ func TestDurableIssueCommentDriverAnswersAReDrivenRevertWindowCommandWhileItIsPe
 		{name: "revert", heading: "## Revert Request Accepted", operation: storage.ControlOperationRevert},
 		{name: "skip-revert", heading: "## Skip-Revert Request Accepted", operation: storage.ControlOperationSkipRevert},
 	} {
+		for _, acknowledged := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/acknowledged=%t", cmd.name, acknowledged), func(t *testing.T) {
+				store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot " + cmd.name + " apply-123 -e staging"))
+				apply := commandIDTestApply()
+				apply.PullRequest = 7
+				apply.Engine = storage.EnginePlanetScale
+				apply.DatabaseType = storage.DatabaseTypeVitess
+				apply.State = state.Apply.RevertWindow
+				commandID := storage.NewControlCommandID(apply.ID, 42)
+				request := &storage.ApplyControlRequest{
+					ApplyID:   apply.ID,
+					Operation: cmd.operation,
+					Status:    storage.ControlRequestPending,
+					Metadata:  commandMetadata(t, commandID, acknowledged),
+				}
+				st := &durableWebhookTestStorage{
+					webhookEvents: store,
+					applies:       &planControlApplyStore{apply: apply},
+					controls:      &settledRevertWindowControlStore{request: request},
+				}
+				h, comments := newDurableDriverHarness(t, st, nil, nil)
+				h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+				h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+				select {
+				case <-store.completed:
+				default:
+					require.FailNow(t, "expected the re-driven "+cmd.name+" command to complete its delivery")
+				}
+				require.Empty(t, store.failed)
+				if acknowledged {
+					require.Empty(t, comments, "a re-drive whose answer is already on the PR posts nothing")
+				} else {
+					body := requireComment(t, comments, cmd.name+" accepted answer")
+					require.Contains(t, body, cmd.heading)
+					require.NotContains(t, body, "Already Handled")
+					require.Empty(t, comments, "the re-drive must post only one answer")
+				}
+				assert.Equal(t, []string{commandID}, acknowledgedCommands(t, request))
+			})
+		}
+	}
+}
+
+// joiningRevertWindowControlStore serves one pending revert-window request and
+// lets a newer command join it, as the store records the latest command to
+// reach a pending request.
+type joiningRevertWindowControlStore struct {
+	settledRevertWindowControlStore
+}
+
+func (s *joiningRevertWindowControlStore) GetPending(_ context.Context, _ int64, op storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	if op != s.request.Operation {
+		return nil, nil
+	}
+	return s.request, nil
+}
+
+func (s *joiningRevertWindowControlStore) RequestPendingCommand(_ context.Context, req *storage.ApplyControlRequest) (*storage.ApplyControlRequest, bool, error) {
+	commandID, err := req.ControlCommandID()
+	if err != nil {
+		return nil, false, err
+	}
+	joins, err := s.request.JoinedByControlCommand(commandID)
+	if err != nil {
+		return nil, false, err
+	}
+	if joins {
+		metadata, err := storage.WithControlCommandID(s.request.Metadata, commandID)
+		if err != nil {
+			return nil, false, err
+		}
+		s.request.Metadata = metadata
+	}
+	return s.request, true, nil
+}
+
+// A newer revert or skip-revert comment arrives while the request an earlier
+// comment recorded is pending and the PR already has the earlier comment's
+// answer. The newer comment is a command of its own, so it gets its own
+// answer that the request is accepted, and its answer is recorded beside the
+// earlier one. A re-drive of the newer comment then posts nothing more.
+func TestDurableIssueCommentDriverAnswersANewerRevertWindowCommentWhileAnEarlierOneIsPending(t *testing.T) {
+	for _, cmd := range []struct {
+		name      string
+		heading   string
+		operation storage.ControlOperation
+	}{
+		{name: "revert", heading: "## Revert Request Accepted", operation: storage.ControlOperationRevert},
+		{name: "skip-revert", heading: "## Skip-Revert Request Accepted", operation: storage.ControlOperationSkipRevert},
+	} {
 		t.Run(cmd.name, func(t *testing.T) {
-			store := newScriptedWebhookEventStore(durableIssueCommentEvent("schemabot " + cmd.name + " apply-123 -e staging"))
 			apply := commandIDTestApply()
 			apply.PullRequest = 7
 			apply.Engine = storage.EnginePlanetScale
 			apply.DatabaseType = storage.DatabaseTypeVitess
 			apply.State = state.Apply.RevertWindow
-			metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
-			require.NoError(t, err)
-			st := &durableWebhookTestStorage{
-				webhookEvents: store,
-				applies:       &planControlApplyStore{apply: apply},
-				controls: &settledRevertWindowControlStore{request: &storage.ApplyControlRequest{
-					ApplyID:   apply.ID,
-					Operation: cmd.operation,
-					Status:    storage.ControlRequestPending,
-					Metadata:  metadata,
-				}},
+			earlier := storage.NewControlCommandID(apply.ID, 42)
+			newer := storage.NewControlCommandID(apply.ID, 43)
+			request := &storage.ApplyControlRequest{
+				ApplyID:   apply.ID,
+				Operation: cmd.operation,
+				Status:    storage.ControlRequestPending,
+				Metadata:  commandMetadata(t, earlier, true),
 			}
-			h, comments := newDurableDriverHarness(t, st, nil, nil)
-			h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
-
-			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
-
-			select {
-			case <-store.completed:
-			default:
-				require.FailNow(t, "expected the re-driven "+cmd.name+" command to complete its delivery")
+			controls := &joiningRevertWindowControlStore{settledRevertWindowControlStore{request: request}}
+			driveNewerComment := func() chan string {
+				event := durableIssueCommentEvent("schemabot " + cmd.name + " apply-123 -e staging")
+				event.Payload = bytes.Replace(event.Payload, []byte(`"id": 42`), []byte(`"id": 43`), 1)
+				store := newScriptedWebhookEventStore(event)
+				st := &durableWebhookTestStorage{
+					webhookEvents: store,
+					applies:       &planControlApplyStore{apply: apply},
+					controls:      controls,
+				}
+				h, comments := newDurableDriverHarness(t, st, nil, nil)
+				h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+				h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+				select {
+				case <-store.completed:
+				default:
+					require.FailNow(t, "expected the newer "+cmd.name+" command to complete its delivery")
+				}
+				require.Empty(t, store.failed)
+				return comments
 			}
-			require.Empty(t, store.failed)
-			body := requireComment(t, comments, cmd.name+" accepted answer")
+
+			comments := driveNewerComment()
+			body := requireComment(t, comments, "newer "+cmd.name+" command answer")
 			require.Contains(t, body, cmd.heading)
 			require.NotContains(t, body, "Already Handled")
-			require.Empty(t, comments, "the re-drive must post only one answer")
+			require.Empty(t, comments, "the newer command must post only one answer")
+			assert.Equal(t, []string{earlier, newer}, acknowledgedCommands(t, request))
+
+			comments = driveNewerComment()
+			require.Empty(t, comments, "a re-drive of the newer command whose answer is already on the PR posts nothing")
 		})
 	}
 }

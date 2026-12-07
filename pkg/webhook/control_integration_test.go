@@ -420,7 +420,10 @@ func TestE2EQueuedStartIsOrderedAgainstACLIStop(t *testing.T) {
 
 // TestE2EStartCommandRecordsDurableRequest verifies that a PR comment start
 // command records durable operator intent for a stopped apply without directly
-// claiming execution from the webhook process.
+// claiming execution from the webhook process. A newer comment gets its own
+// answer, and a command that runs again while its start is pending answers the
+// PR once: not at all when its answer is already recorded, and once when it is
+// not.
 func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 	ctx := t.Context()
 	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
@@ -511,13 +514,51 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 	assert.Contains(t, secondComment, "Start was already requested")
 	assert.Contains(t, secondComment, "@bob")
 
-	// GitHub delivers alice's comment again while the start is pending. It is
-	// the same command, so it is answered as already requested and logs no
-	// second start.
-	postStartCommand(t, h, applyIdentifier, "alice")
+	// Each command's answer is recorded on the start request once it lands.
+	aliceCommand := storage.NewControlCommandID(applyID, 42)
+	bobCommand := storage.NewControlCommandID(applyID, 43)
+	require.Eventually(t, func() bool {
+		start, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
+		if err != nil || start == nil {
+			return false
+		}
+		notice, _, err := decodePRNotice(start)
+		return err == nil && assert.ObjectsAreEqual([]string{aliceCommand, bobCommand}, notice.AcknowledgedCommands)
+	}, webhookIntegrationCheckRunDeadline, 20*time.Millisecond, "both start commands' answers are recorded on the start request")
+
+	// alice's comment runs again while the start is pending, as a re-drive of
+	// its delivery does. It is the same command and the PR already has its
+	// answer, so it posts nothing and logs no second start.
+	aliceStart := NewCommandParser().ParseCommand("schemabot start " + applyIdentifier + " -e staging")
+	aliceStart.CommentID = 42
+	retry, err := h.startCommandCore(ctx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Empty(t, comments, "a re-drive whose answer is already on the PR posts nothing")
+
+	// When the first run stopped after recording the start but before its
+	// answer was recorded, the re-drive answers alice once, as already
+	// requested, and records that the answer landed.
+	found, err := store.ControlRequests().UpdateMetadata(ctx, applyID, storage.ControlOperationStart, func(start *storage.ApplyControlRequest) ([]byte, error) {
+		fields := map[string]json.RawMessage{}
+		require.NoError(t, json.Unmarshal(start.Metadata, &fields))
+		delete(fields, prNoticeMetadataKey)
+		return json.Marshal(fields)
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	retry, err = h.startCommandCore(ctx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
 	thirdComment := readComment(t, comments)
 	assert.Contains(t, thirdComment, "Start was already requested")
 	assert.Contains(t, thirdComment, "@alice")
+	assert.Empty(t, comments, "the re-drive posts only one answer")
+	start, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	notice, _, err := decodePRNotice(start)
+	require.NoError(t, err)
+	assert.Equal(t, []string{aliceCommand}, notice.AcknowledgedCommands)
 
 	logs, err := store.ApplyLogs().List(ctx, storage.ApplyLogFilter{ApplyID: applyID, Limit: 20})
 	require.NoError(t, err)
@@ -532,7 +573,6 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 		"Start requested by user (caller: github:bob@octocat/hello-world#1)":   1,
 	}, startLogs, "each start command logs one start, however often it is delivered")
 
-	assertReactionEventually(t, reactions)
 	assertReactionEventually(t, reactions)
 	assertReactionEventually(t, reactions)
 }
@@ -608,7 +648,7 @@ func TestE2EStartAcknowledgementDelayedPastAWithdrawal(t *testing.T) {
 					return false
 				}
 				var metadata struct {
-					Notice startNotice `json:"pr_notice"`
+					Notice prNotice `json:"pr_notice"`
 				}
 				return json.Unmarshal(start.Metadata, &metadata) == nil && metadata.Notice.Withdrawn
 			}, webhookIntegrationCheckRunDeadline, 20*time.Millisecond, "the withdrawal is recorded on the start request")
