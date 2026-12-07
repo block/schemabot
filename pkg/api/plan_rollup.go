@@ -136,6 +136,11 @@ type DeploymentRollupEntry struct {
 	// on this member. Empty for a member that errored, whose tables are
 	// unknown.
 	UnmatchedDropTables []string
+
+	// IgnoredManagedNamespaces are the namespaces ignore_namespaces kept out
+	// of this member's plan that SchemaBot managed on it and that still hold
+	// a table. Empty for a member that errored, whose tables are unknown.
+	IgnoredManagedNamespaces []string
 }
 
 // markErrored classifies a member as errored and drops the plan it was
@@ -156,6 +161,7 @@ func (e *DeploymentRollupEntry) markErrored(err error) {
 	e.PlanFingerprint = ""
 	e.LintViolations = nil
 	e.UnmatchedDropTables = nil
+	e.IgnoredManagedNamespaces = nil
 }
 
 // PlanRollup aggregates every rollout member's review-time classification for a
@@ -244,13 +250,14 @@ func RollupDeploymentDiffs(diffs []DeploymentPlanDiff, expectedMembers []routing
 	clean := true
 	for i, d := range diffs {
 		entry := DeploymentRollupEntry{
-			DatabaseType:           d.DatabaseType,
-			Deployment:             d.Deployment,
-			Target:                 d.Target,
-			ExistingCopies:         d.ExistingCopies,
-			ExistingCopiesReported: d.ExistingCopiesReported,
-			LintViolations:         d.LintViolations,
-			UnmatchedDropTables:    d.UnmatchedDropTables,
+			DatabaseType:             d.DatabaseType,
+			Deployment:               d.Deployment,
+			Target:                   d.Target,
+			ExistingCopies:           d.ExistingCopies,
+			ExistingCopiesReported:   d.ExistingCopiesReported,
+			LintViolations:           d.LintViolations,
+			UnmatchedDropTables:      d.UnmatchedDropTables,
+			IgnoredManagedNamespaces: d.IgnoredManagedNamespaces,
 		}
 		switch {
 		case d.Err != nil:
@@ -356,13 +363,14 @@ func rollupIndependentMembers(diffs []DeploymentPlanDiff) PlanRollup {
 	clean := true
 	for i, d := range diffs {
 		entry := DeploymentRollupEntry{
-			DatabaseType:           d.DatabaseType,
-			Deployment:             d.Deployment,
-			Target:                 d.Target,
-			ExistingCopies:         d.ExistingCopies,
-			ExistingCopiesReported: d.ExistingCopiesReported,
-			LintViolations:         d.LintViolations,
-			UnmatchedDropTables:    d.UnmatchedDropTables,
+			DatabaseType:             d.DatabaseType,
+			Deployment:               d.Deployment,
+			Target:                   d.Target,
+			ExistingCopies:           d.ExistingCopies,
+			ExistingCopiesReported:   d.ExistingCopiesReported,
+			LintViolations:           d.LintViolations,
+			UnmatchedDropTables:      d.UnmatchedDropTables,
+			IgnoredManagedNamespaces: d.IgnoredManagedNamespaces,
 		}
 		switch {
 		case d.Err != nil:

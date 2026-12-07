@@ -623,6 +623,11 @@ type DeploymentDriftData struct {
 	// when a target could not be planned or the rollup was not computed,
 	// since what that target holds is unknown.
 	UnmatchedDropTables []string
+	// IgnoredManagedNamespaces are the namespaces ignore_namespaces kept out
+	// of the plan that SchemaBot managed on any target, primary included, and
+	// that still hold a table there, in name order. The plan comment lists
+	// them with the namespaces whose directory the entries removed.
+	IgnoredManagedNamespaces []string
 }
 
 // TargetExistingCopy is an unfinished copy on one rollout target.

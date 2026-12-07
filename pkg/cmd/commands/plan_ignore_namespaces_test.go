@@ -17,8 +17,8 @@ import (
 // An operator retires namespace ns85, deletes its directory, and lists it under
 // ignore_namespaces to silence the "no longer managed" notice; an {env} entry
 // does the same for nsx_staging. The plan names both as namespaces the entries
-// kept out of it, so neither entry is reported as matching nothing, while a
-// typo that keeps nothing out still is.
+// kept out of it, so both are listed as excluded and neither entry is reported
+// as matching nothing, while a typo that keeps nothing out still is.
 func TestPlanDoesNotReportAnIgnoreEntryThatKeptARetiredNamespaceOut(t *testing.T) {
 	setColors(t, false)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,15 +43,38 @@ func TestPlanDoesNotReportAnIgnoreEntryThatKeptARetiredNamespaceOut(t *testing.T
 	out := captureStdout(func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
 	require.NoError(t, runErr)
 
+	assert.Contains(t, out, "Namespaces excluded by ignore_namespaces: ns85, nsx_staging", out)
 	assert.NotContains(t, out, `entry "ns85"`, out)
 	assert.NotContains(t, out, `entry "nsx_staging"`, out)
 	assert.Contains(t, out, `ignore_namespaces entry "ns58" matched no namespace and excluded nothing`, out)
 }
 
 // A plan from a data plane that does not report the namespaces it kept out
-// leaves the warning as the schema directories alone decide it.
-func TestUnmatchedIgnoreNamespacesWithoutAPlan(t *testing.T) {
-	assert.Equal(t, []string{"ns85"}, unmatchedIgnoreNamespaces([]string{"ns85", "keep"}, "staging", []string{"keep"}, nil))
-	assert.Equal(t, []string{"ns85"}, unmatchedIgnoreNamespaces([]string{"ns85", "keep"}, "staging", []string{"keep"}, &apitypes.PlanResponse{}))
-	assert.Empty(t, unmatchedIgnoreNamespaces([]string{"ns85", "keep"}, "staging", []string{"keep"}, &apitypes.PlanResponse{IgnoredManagedNamespaces: []string{"ns85"}}))
+// leaves the disclosure as the schema directories alone decide it. A
+// namespace retired on a rollout member other than the primary is excluded
+// as much as one retired on the primary.
+func TestIgnoreNamespacesDisclosure(t *testing.T) {
+	configured := []string{"ns85", "keep"}
+	for name, tc := range map[string]struct {
+		plan          *apitypes.PlanResponse
+		wantExcluded  []string
+		wantUnmatched []string
+	}{
+		"no plan":                  {plan: nil, wantExcluded: []string{"keep"}, wantUnmatched: []string{"ns85"}},
+		"a plan without the field": {plan: &apitypes.PlanResponse{}, wantExcluded: []string{"keep"}, wantUnmatched: []string{"ns85"}},
+		"retired on the primary": {
+			plan:         &apitypes.PlanResponse{IgnoredManagedNamespaces: []string{"ns85"}},
+			wantExcluded: []string{"keep", "ns85"},
+		},
+		"retired on another member": {
+			plan:         &apitypes.PlanResponse{Rollout: &apitypes.PlanRolloutResponse{IgnoredManagedNamespaces: []string{"ns85"}}},
+			wantExcluded: []string{"keep", "ns85"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			excluded, unmatched := ignoreNamespacesDisclosure(configured, "staging", []string{"keep"}, tc.plan)
+			assert.Equal(t, tc.wantExcluded, excluded)
+			assert.Equal(t, tc.wantUnmatched, unmatched)
+		})
+	}
 }

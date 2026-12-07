@@ -2628,11 +2628,14 @@ out of the plan, in name order. Each is a namespace SchemaBot managed on the
 target that still holds a table the plan would disclose, so without the entry
 the plan would disclose it as no longer managed. A namespace holding only
 archive tables, or only tables `ignore_tables` withholds, would draw no
-disclosure, so it is not listed. The CLI does not report such an
-entry as matching nothing, even when no schema directory matches it. The field
-describes the primary target, is carried on the response to the plan request
-only, and is omitted when nothing was kept out. A deployment whose data plane
-predates the field leaves it out.
+disclosure, so it is not listed. The PR comment and CLI list each such
+namespace among the namespaces `ignore_namespaces` excluded, and do not report
+its entry as matching nothing, even when no schema directory matches it. On a
+plan with a `rollout`, the field describes the primary target only, and
+`rollout.ignored_managed_namespaces` lists the namespaces kept out on any
+target, so a namespace retired on another target is listed too. The field is
+carried on the response to the plan request only, and is omitted when nothing
+was kept out. A deployment whose data plane predates the field leaves it out.
 
 ```json
 {

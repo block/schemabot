@@ -2116,6 +2116,10 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		// every member's diff says so, so each member reports its own.
 		UnmatchedDropTables: result.UnmatchedDropTables,
 		ExemptTables:        protoExemptTables(result.ExemptTables),
+		// The caller treats an ignore_namespaces entry as excluding something
+		// when any member's diff kept a namespace it managed out, so each
+		// member reports its own.
+		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 	}, nil
 }
 

@@ -959,10 +959,10 @@ message PlanResponse {
   repeated string unmatched_drop_tables = 9;
   // The namespaces SchemaBot managed on the target, still holding a table the
   // unmanaged namespace disclosure would name, that the request's
-  // ignore_namespaces kept out of the plan, in name order. Each would otherwise be disclosed as no longer
-  // managed, so the entry that names it excludes something even when no
-  // schema directory matches it. A data plane that predates the field leaves
-  // it empty.
+  // ignore_namespaces kept out of the plan, in name order. Each would
+  // otherwise be disclosed as no longer managed, so the entry that names it
+  // excludes something even when no schema directory matches it. A data
+  // plane that predates the field leaves it empty.
   repeated string ignored_managed_namespaces = 10;
 }
 
@@ -993,6 +993,12 @@ message PlanDiffResponse {
   // PlanResponse carries, so a caller that stores the diff as its plan shows
   // them as Plan would. A data plane that predates the field leaves it empty.
   repeated ExemptTables exempt_tables = 9;
+  // The namespaces ignore_namespaces kept out of this target's diff that
+  // SchemaBot managed on it and that still hold a table, the same list
+  // PlanResponse carries, so an entry for a namespace retired on a member
+  // other than the primary is not reported as excluding nothing. A data
+  // plane that predates the field leaves it empty.
+  repeated string ignored_managed_namespaces = 10;
 }
 
 // ApplyRequest requests execution of a previously generated plan.

@@ -109,8 +109,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 	if cmd.Output != OutputFormatJSON {
-		templates.WriteIgnoredNamespaces(ignoredNamespaces,
-			unmatchedIgnoreNamespaces(cfg.IgnoreNamespaces, cmd.Environment, ignoredNamespaces, planResult))
+		templates.WriteIgnoredNamespaces(ignoreNamespacesDisclosure(cfg.IgnoreNamespaces, cmd.Environment, ignoredNamespaces, planResult))
 	}
 
 	// Validate engine-specific options

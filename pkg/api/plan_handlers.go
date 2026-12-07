@@ -4354,15 +4354,16 @@ type rollbackPlannedChanges interface {
 // discloses.
 func rollbackPlanFromDiff(diff *ternv1.PlanDiffResponse) *ternv1.PlanResponse {
 	return &ternv1.PlanResponse{
-		PlanId:              engine.NewPlanID(),
-		Engine:              diff.GetEngine(),
-		Changes:             diff.GetChanges(),
-		LintViolations:      diff.GetLintViolations(),
-		Errors:              diff.GetErrors(),
-		Shards:              diff.GetShards(),
-		ExistingCopies:      diff.GetExistingCopies(),
-		ExemptTables:        diff.GetExemptTables(),
-		UnmatchedDropTables: diff.GetUnmatchedDropTables(),
+		PlanId:                   engine.NewPlanID(),
+		Engine:                   diff.GetEngine(),
+		Changes:                  diff.GetChanges(),
+		LintViolations:           diff.GetLintViolations(),
+		Errors:                   diff.GetErrors(),
+		Shards:                   diff.GetShards(),
+		ExistingCopies:           diff.GetExistingCopies(),
+		ExemptTables:             diff.GetExemptTables(),
+		UnmatchedDropTables:      diff.GetUnmatchedDropTables(),
+		IgnoredManagedNamespaces: diff.GetIgnoredManagedNamespaces(),
 	}
 }
 
