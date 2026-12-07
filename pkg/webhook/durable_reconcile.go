@@ -3,8 +3,9 @@
 // own. Each pass does three things:
 //
 //   - Repairs terminal apply outcomes a failed publisher left undelivered: a
-//     missing summary comment, and stored check state (with its Check Run)
-//     still in progress for an apply that already finished.
+//     missing summary comment, stored check state (with its Check Run) still
+//     in progress for an apply that already finished, and a completed stored
+//     check whose outcome its aggregate Check Run never showed.
 //   - Actively terminates inbox rows wedged in processing (driver hard-killed on
 //     its final attempt, lease expired, attempts at the cap) that FindNext never
 //     reclaims, emitting each as a durable failure so it surfaces in

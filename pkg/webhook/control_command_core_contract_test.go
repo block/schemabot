@@ -13,6 +13,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
@@ -300,19 +301,26 @@ func TestControlCommandCoreAuthorizationDispositions(t *testing.T) {
 // A freeze refusal is the command's answer and is posted under the durable
 // driver too. A freeze check that could not decide may decide on a later
 // attempt, so it is retryable and its comment is withheld under the durable
-// driver.
+// driver. A start refused because a stop was sent after it is answered once
+// from the apply as it stands, and never retried.
 func TestControlCommandChangeGateErrorDispositions(t *testing.T) {
 	refused := &api.ChangeGateRefusedError{
 		Environment: "staging",
 		Blockers:    []apitypes.ChangeGateBlocker{{Gate: "freeze", ID: "frz-1", Reason: "release week"}},
 	}
 	unavailable := &api.ChangeGateUnavailableError{Gate: "freeze", Err: errors.New(rawInfrastructureError)}
+	stopped := durableStartTestApply(state.Apply.Stopped)
 	cases := map[string]struct {
 		err       error
 		result    CommandResult
+		apply     *storage.Apply
 		wantRetry bool
 		comment   string
 	}{
+		"a start sent before a later stop is answered from the apply and not retried": {
+			err: startRefusedByALaterStop(t, stopped), result: durableControlCommandResult(), apply: stopped,
+			comment: "A stop sent after this start keeps apply `apply-123` stopped. To resume it, comment `schemabot start apply-123 -e staging` again.",
+		},
 		"a freeze refusal is terminal": {
 			err: refused, result: durableControlCommandResult(), comment: "frz-1",
 		},
@@ -327,9 +335,9 @@ func TestControlCommandChangeGateErrorDispositions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client, mux := setupGitHubServer(t)
 			comments := recordComments(t, mux)
-			h := unlockTestHandler(t, &planControlStorage{applies: &planControlApplyStore{}}, ghclient.NewInstallationClient(client, testLogger()))
+			h := unlockTestHandler(t, &planControlStorage{applies: &planControlApplyStore{apply: tc.apply}}, ghclient.NewInstallationClient(client, testLogger()))
 
-			retry, err := h.answerControlExecuteError("octocat/hello-world", 1, 12345, "testuser", tc.result, action.Start, tc.err)
+			retry, err := h.answerControlExecuteError(t.Context(), "octocat/hello-world", 1, 12345, "testuser", tc.result, action.Start, tc.err)
 
 			assert.Equal(t, tc.wantRetry, retry)
 			if tc.wantRetry {
@@ -347,4 +355,31 @@ func TestControlCommandChangeGateErrorDispositions(t *testing.T) {
 			requireNoInfrastructureDetail(t, body)
 		})
 	}
+}
+
+// startRefusedByALaterStop is the error the start intake returns for a start
+// of apply sent before the apply's latest stop.
+func startRefusedByALaterStop(t *testing.T, apply *storage.Apply) error {
+	t.Helper()
+	sentAt := time.Date(2026, 1, 15, 14, 30, 0, 0, time.UTC)
+	stopMetadata, _, err := storage.WithStopSentAt(nil, sentAt.Add(time.Minute))
+	require.NoError(t, err)
+	st := &durableWebhookTestStorage{
+		applies: &planControlApplyStore{apply: apply},
+		controls: &durableStartControlStore{stop: &storage.ApplyControlRequest{
+			ApplyID:     apply.ID,
+			Operation:   storage.ControlOperationStop,
+			Status:      storage.ControlRequestCompleted,
+			RequestedBy: "cli:alice",
+			Metadata:    stopMetadata,
+		}},
+	}
+	service := api.New(st, &api.ServerConfig{}, nil, testLogger())
+	service.RegisterTernClient(api.DefaultDeployment, apply.Environment, &controlStubTernClient{})
+	_, err = service.ExecuteStart(t.Context(), apitypes.ControlRequest{
+		ApplyID: apply.ApplyIdentifier, Environment: apply.Environment, Caller: "github:testuser", SentAt: sentAt,
+	})
+	require.Error(t, err)
+	require.Equal(t, apitypes.ErrCodeStoppedAfterStart, api.ControlOperationErrorCode(err), "start refused with %v", err)
+	return err
 }

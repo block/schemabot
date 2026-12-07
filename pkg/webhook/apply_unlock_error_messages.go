@@ -17,7 +17,7 @@ const rerunAdvice = "Run the command again; if it fails again, the SchemaBot ser
 // state. Failures running the command again cannot clear get the line from
 // prFilesRetryCannotClearMessage instead of the rerun advice.
 func applyPRChangesCheckFailedMessage(err error, environment string) string {
-	if message, ok := prFilesRetryCannotClearMessage(err, "apply"); ok {
+	if message, ok := prFilesRetryCannotClearMessage(err); ok {
 		return message
 	}
 	return "SchemaBot could not check the schema changes in this PR" + forEnvironment(environment) + ", so the apply did not start. " + rerunAdvice
@@ -28,7 +28,7 @@ func applyPRChangesCheckFailedMessage(err error, environment string) string {
 // check reads the PR's changed files, so a failure running the command again
 // cannot clear gets the line from prFilesRetryCannotClearMessage.
 func applyAdmissionFailedMessage(err error) string {
-	if message, ok := prFilesRetryCannotClearMessage(err, "apply"); ok {
+	if message, ok := prFilesRetryCannotClearMessage(err); ok {
 		return message
 	}
 	return "Could not verify the PR database limit. Retry the command."
