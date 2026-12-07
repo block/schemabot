@@ -246,6 +246,7 @@ locals {
   execution_secret_arns = concat(
     [aws_secretsmanager_secret.config.arn],
     aws_secretsmanager_secret.database_password[*].arn,
+    compact([try(var.otlp.headers_secret_arn, null)]),
   )
 }
 
@@ -349,11 +350,11 @@ resource "aws_ecs_express_gateway_service" "main" {
   health_check_path       = "/health"
   wait_for_steady_state   = true
 
-  # One task: an apply runs on whichever task claims it, and more tasks add
-  # cost before they add anything a single server needs.
+  # A fixed number of tasks: an apply runs on whichever task claims it, and
+  # another task takes it over if that one stops. Zero stops SchemaBot.
   scaling_target {
-    min_task_count            = 1
-    max_task_count            = 1
+    min_task_count            = var.task_count
+    max_task_count            = var.task_count
     auto_scaling_metric       = "AVERAGE_CPU"
     auto_scaling_target_value = 70
   }
@@ -385,6 +386,25 @@ resource "aws_ecs_express_gateway_service" "main" {
     environment {
       name  = "SCHEMABOT_CONFIG_SHA256"
       value = sha256(local.server_config)
+    }
+
+    dynamic "environment" {
+      for_each = var.otlp == null ? {} : {
+        OTEL_EXPORTER_OTLP_ENDPOINT = var.otlp.endpoint
+        OTEL_EXPORTER_OTLP_PROTOCOL = var.otlp.protocol
+      }
+      content {
+        name  = environment.key
+        value = environment.value
+      }
+    }
+
+    dynamic "secret" {
+      for_each = compact([try(var.otlp.headers_secret_arn, null)])
+      content {
+        name       = "OTEL_EXPORTER_OTLP_HEADERS"
+        value_from = secret.value
+      }
     }
   }
 

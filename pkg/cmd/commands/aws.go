@@ -967,6 +967,7 @@ func (cmd *AWSExportCmd) Run() error {
 	_, _ = fmt.Fprint(out, "  terraform init\n  terraform plan\n\n")
 	_, _ = fmt.Fprintf(out, "From now on, change it there; `%s aws create` and `destroy` leave it alone.\n", cliname.Name())
 	_, _ = fmt.Fprintln(out, "README.md in that folder lists the steps to take it to production.")
+	_, _ = fmt.Fprintf(out, "Guide: %s\n", awsDeployGuide)
 	return nil
 }
 

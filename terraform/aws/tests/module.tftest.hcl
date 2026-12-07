@@ -158,3 +158,82 @@ run "refuses_a_vpc_without_subnets" {
   }
   expect_failures = [var.subnet_ids]
 }
+
+# One task runs by default.
+run "runs_one_task" {
+  command = plan
+  variables {
+    database = { engine = "postgres" }
+  }
+
+  assert {
+    condition     = aws_ecs_express_gateway_service.main.scaling_target[0].min_task_count == 1 && aws_ecs_express_gateway_service.main.scaling_target[0].max_task_count == 1
+    error_message = "the service runs exactly one task"
+  }
+  assert {
+    condition     = length([for env in aws_ecs_express_gateway_service.main.primary_container[0].environment : env if startswith(env.name, "OTEL_")]) == 0
+    error_message = "no OpenTelemetry export without otlp"
+  }
+}
+
+# task_count fixes how many tasks run; zero stops SchemaBot.
+run "stops_with_zero_tasks" {
+  command = plan
+  variables {
+    database   = { engine = "postgres" }
+    task_count = 0
+  }
+
+  assert {
+    condition     = aws_ecs_express_gateway_service.main.scaling_target[0].min_task_count == 0 && aws_ecs_express_gateway_service.main.scaling_target[0].max_task_count == 0
+    error_message = "zero tasks run"
+  }
+}
+
+run "refuses_a_negative_task_count" {
+  command = plan
+  variables {
+    database   = { engine = "postgres" }
+    task_count = -1
+  }
+  expect_failures = [var.task_count]
+}
+
+# otlp sets the OpenTelemetry endpoint and protocol, and reads the headers
+# from their secret.
+run "exports_to_otlp" {
+  command = plan
+  variables {
+    database = { engine = "postgres" }
+    otlp = {
+      endpoint           = "https://otlp.example.com"
+      protocol           = "grpc"
+      headers_secret_arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:otlp-headers-AbCdEf"
+    }
+  }
+
+  assert {
+    condition = length(setsubtract(
+      ["OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.example.com", "OTEL_EXPORTER_OTLP_PROTOCOL=grpc"],
+      [for env in aws_ecs_express_gateway_service.main.primary_container[0].environment : "${env.name}=${env.value}"],
+    )) == 0
+    error_message = "the endpoint and protocol reach the container"
+  }
+  assert {
+    condition     = contains([for secret in aws_ecs_express_gateway_service.main.primary_container[0].secret : "${secret.name}=${secret.value_from}"], "OTEL_EXPORTER_OTLP_HEADERS=arn:aws:secretsmanager:us-west-2:123456789012:secret:otlp-headers-AbCdEf")
+    error_message = "the headers come from their secret"
+  }
+  assert {
+    condition     = contains(jsondecode(aws_iam_role_policy.execution_secrets.policy).Statement[0].Resource, "arn:aws:secretsmanager:us-west-2:123456789012:secret:otlp-headers-AbCdEf")
+    error_message = "the execution role can read the headers secret"
+  }
+}
+
+run "refuses_an_unknown_otlp_protocol" {
+  command = plan
+  variables {
+    database = { engine = "postgres" }
+    otlp     = { endpoint = "https://otlp.example.com", protocol = "http/json" }
+  }
+  expect_failures = [var.otlp]
+}

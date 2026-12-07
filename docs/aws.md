@@ -130,9 +130,10 @@ It keeps the same state in s3://schemabot-tfstate-123456789012-us-west-2, so a p
 
 From now on, change it there; `schemabot aws create` and `destroy` leave it alone.
 README.md in that folder lists the steps to take it to production.
+Guide: https://github.com/block/schemabot/blob/main/docs/deploy-aws.md
 ```
 
-The folder holds `main.tf`, which calls the module, and a README with the checklist for production: pin a release, use your own network, give each database its own server and a `production` environment, keep credentials in Secrets Manager, connect your organization's GitHub App, and remove the sample. Each step is a change to `main.tf` that `terraform plan` shows first. `main.tf` takes the GitHub App's credentials as the variables `github_private_key` and `github_webhook_secret`, so the folder runs on any machine. Commit it to a repository and run it like the rest of your infrastructure.
+The folder holds `main.tf`, which calls the module, and a README with the checklist for production: pin a release, use your own network, give each database its own server and a `production` environment, keep credentials in Secrets Manager, connect your organization's GitHub App, and remove the sample. Each step is a change to `main.tf` that `terraform plan` shows first. `main.tf` takes the GitHub App's credentials as the variables `github_private_key` and `github_webhook_secret`, so the folder runs on any machine. Commit it to a repository and run it like the rest of your infrastructure. [Deploy SchemaBot on AWS ECS](deploy-aws.md) walks through each step, from running Terraform in CI to moving SchemaBot's storage to Aurora.
 
 ## Delete it
 

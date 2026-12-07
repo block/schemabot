@@ -25,6 +25,11 @@ output "execution_role_arn" {
   value       = aws_iam_role.execution.arn
 }
 
+output "task_role_arn" {
+  description = "Role the running server uses to read the secrets in var.secret_arns; null when there are none. Grant it a secret in another account to reach that account's databases"
+  value       = try(aws_iam_role.task[0].arn, null)
+}
+
 output "vpc_id" {
   value = data.aws_vpc.selected.id
 }

@@ -13,7 +13,7 @@ From now on, change the setup here. `schemabot aws create` and `destroy` refuse 
 
 ## Taking it to production
 
-Each step is a change to `main.tf` that `terraform plan` shows before you apply it.
+Each step is a change to `main.tf` that `terraform plan` shows before you apply it. The [AWS ECS deployment guide](https://github.com/block/schemabot/blob/main/docs/deploy-aws.md) explains each one.
 
 1. **Pin a release.** Set the module's `?ref=` and its `image` to the same release tag, and move both together when you upgrade.
 2. **Keep the database safe.** The state server has deletion protection and keeps a final snapshot when deleted. Leave both on. Raise `backup_retention_period` if you need more than seven days of backups.

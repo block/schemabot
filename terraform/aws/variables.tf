@@ -134,3 +134,29 @@ variable "log_retention_days" {
   type        = number
   default     = 30
 }
+
+variable "task_count" {
+  description = "How many SchemaBot tasks run. They share the work through SchemaBot's storage; 0 stops SchemaBot, such as while you move its storage"
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.task_count >= 0 && floor(var.task_count) == var.task_count
+    error_message = "task_count must be a whole number, 0 or more."
+  }
+}
+
+variable "otlp" {
+  description = "Where SchemaBot sends its metrics and traces over OpenTelemetry (OTLP). headers_secret_arn names a secret holding the OTLP headers, such as Authorization=Bearer <token>. Null sends none"
+  type = object({
+    endpoint           = string
+    protocol           = optional(string, "http/protobuf")
+    headers_secret_arn = optional(string)
+  })
+  default = null
+
+  validation {
+    condition     = var.otlp == null || contains(["grpc", "http/protobuf"], try(var.otlp.protocol, ""))
+    error_message = "otlp.protocol must be grpc or http/protobuf."
+  }
+}
