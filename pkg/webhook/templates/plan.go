@@ -2006,14 +2006,16 @@ func exemptCauseMarkdown(cause presentation.ExemptCause) string {
 }
 
 // exemptCauseHTML renders why tables were exempted for a <summary>, which
-// GitHub renders as HTML rather than markdown.
+// GitHub renders as HTML rather than markdown. An engine reason SchemaBot has
+// no wording for is escaped as HTML with its mentions written as code, as the
+// markdown form writes them.
 func exemptCauseHTML(cause presentation.ExemptCause) string {
 	text := html.EscapeString(cause.Text)
 	if cause.Setting != "" {
 		text += " <code>" + html.EscapeString(cause.Setting) + "</code>"
 	}
 	if cause.Unrecognized != "" {
-		text += " (" + html.EscapeString(presentation.InlineError(cause.Unrecognized)) + ")"
+		text += " (" + codeMentionTags(html.EscapeString(presentation.InlineError(cause.Unrecognized))) + ")"
 	}
 	return text
 }
