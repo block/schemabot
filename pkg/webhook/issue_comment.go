@@ -1142,6 +1142,7 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	result.CommentID = payload.Comment.ID
 	result.RequestedAt = payload.Comment.CreatedAt
 	result.DeliveryID = event.DeliveryID
+	result.Delivery = event
 	result.SuppressRetryComments = true
 	// The request path queues only a command it has a core for, so a row whose
 	// comment this binary has no core for was most likely queued by a newer

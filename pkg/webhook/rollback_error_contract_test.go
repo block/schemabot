@@ -208,6 +208,11 @@ func (s *rollbackTestLockStore) Acquire(_ context.Context, _ *storage.Lock) erro
 	return s.acquireErr
 }
 
+func (s *rollbackTestLockStore) AcquireIfPendingPlanID(_ context.Context, _ *storage.Lock, _ string) error {
+	s.acquireCalls++
+	return s.acquireErr
+}
+
 func (s *rollbackTestLockStore) ReleaseIfPendingPlanID(ctx context.Context, _, _, _, _ string) (bool, error) {
 	s.releaseCalls++
 	s.released.Store(true)
@@ -646,20 +651,17 @@ func TestRollbackCommandCoreWithholdsRetryableCommentsUnderDurableDriver(t *test
 	}
 }
 
-// pinFailsLockStore takes the command's lock on the first Acquire and fails
-// the second, which pins the rollback plan, with a transient storage error.
+// pinFailsLockStore takes the command's lock and fails the conditional
+// acquire that pins the rollback plan with a transient storage error.
 type pinFailsLockStore struct {
 	*rollbackTestLockStore
 }
 
-func (s *pinFailsLockStore) Acquire(ctx context.Context, lock *storage.Lock) error {
-	if err := s.rollbackTestLockStore.Acquire(ctx, lock); err != nil {
+func (s *pinFailsLockStore) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observed string) error {
+	if err := s.rollbackTestLockStore.AcquireIfPendingPlanID(ctx, lock, observed); err != nil {
 		return err
 	}
-	if s.acquireCalls > 1 {
-		return errors.New("storage write failed")
-	}
-	return nil
+	return errors.New("storage write failed")
 }
 
 // rollbackPlanWithOneChange is a remote deployment that returns a rollback
