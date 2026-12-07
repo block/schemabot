@@ -777,6 +777,19 @@ func IsNotFoundError(err error) bool {
 	return false
 }
 
+// InstallationTokenStatus returns the HTTP status GitHub answered with when
+// the client could not mint the installation token a request needed, and
+// whether the error is such a failure. A 404 means the installation no
+// longer exists. A failure to reach GitHub at all carries no status and is
+// classified by IsUnavailableError instead.
+func InstallationTokenStatus(err error) (int, bool) {
+	var tokenErr *ghinstallation.HTTPError
+	if !errors.As(err, &tokenErr) || tokenErr.Response == nil {
+		return 0, false
+	}
+	return tokenErr.Response.StatusCode, true
+}
+
 // IsRejectedRequestError reports whether GitHub answered the request with a
 // client error that repeating the same request will not change: a 4xx other
 // than 404, which callers handle as "gone", and other than the statuses
