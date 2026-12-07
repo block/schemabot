@@ -1526,7 +1526,10 @@ func (h *Handler) postFailingAggregateTargetsWithBlock(ctx context.Context, clie
 					"blocking_reason", blockingReason)
 			}
 		}
-		title, conclusion := planFailedCheckText, checkConclusionFailure
+		// The title follows the block this call posts, never one carried
+		// forward from storage: a carried block sits under a new failure's
+		// summary, and that failure is what the title has to name.
+		title, conclusion := block.checkTitle(), checkConclusionFailure
 		if block == prSchemaCapBlock {
 			title, conclusion = prSchemaCapTitle, checkConclusionActionRequired
 			existing, err := h.service.Storage().Checks().Get(ctx, repo, pr, ec.environment, aggregateSentinel, aggregateSentinel)

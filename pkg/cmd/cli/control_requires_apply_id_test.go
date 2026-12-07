@@ -31,7 +31,7 @@ func TestEveryCLIControlCommandRequiresAnApplyID(t *testing.T) {
 
 			err = ctx.Run(&cli.Globals)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "apply_id is required")
+			assert.Contains(t, err.Error(), "an apply ID is required")
 		})
 	}
 

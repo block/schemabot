@@ -50,7 +50,7 @@ func WriteRolloutAttention(noun presentation.Noun, attention []*apitypes.PlanMem
 	if len(attention) == 1 {
 		word, verb, pronoun = noun.Singular, "needs", "it"
 	}
-	fmt.Printf("%s%s %d %s %s attention before an apply can run on %s:%s\n", ANSIYellow, glyph.Attention, len(attention), word, verb, pronoun, ANSIReset)
+	fmt.Printf("%s%s %d %s %s attention before an apply can run on %s:%s\n", ANSIYellow(), glyph.Attention, len(attention), word, verb, pronoun, ANSIReset())
 	for _, a := range attention {
 		fmt.Printf("  • %s — %s\n", a.Member, a.Detail)
 	}
@@ -69,12 +69,12 @@ func WriteRolloutAttention(noun presentation.Noun, attention []*apitypes.PlanMem
 func FormatRolloutGroupHeading(noun presentation.Noun, members []string, total int, opensOnNamespaceHeader bool) string {
 	var b strings.Builder
 	if heading, ok := inlineGroupHeading(noun, members); ok {
-		fmt.Fprintf(&b, "%s%s%s\n", ANSIBold, heading, ANSIReset)
+		fmt.Fprintf(&b, "%s%s%s\n", ANSIBold(), heading, ANSIReset())
 	} else {
-		fmt.Fprintf(&b, "%s▸ %s%s\n", ANSIBold, presentation.CoveragePhrase(noun, len(members), total), ANSIReset)
+		fmt.Fprintf(&b, "%s▸ %s%s\n", ANSIBold(), presentation.CoveragePhrase(noun, len(members), total), ANSIReset())
 		shown := members[:min(len(members), memberNamesListLimit)]
 		for _, line := range wrapNames(shown, len(members)-len(shown), utf8.RuneCountInString(memberNamesIndent)) {
-			fmt.Fprintf(&b, "%s%s%s%s\n", memberNamesIndent, ANSIDim, line, ANSIReset)
+			fmt.Fprintf(&b, "%s%s%s%s\n", memberNamesIndent, ANSIDim(), line, ANSIReset())
 		}
 	}
 	if !opensOnNamespaceHeader {

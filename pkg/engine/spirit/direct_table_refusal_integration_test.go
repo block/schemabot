@@ -180,7 +180,7 @@ func TestEngine_Plan_ForeignKeyTablesAboveBound(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, changes["fk_owners"].ExecutionMode)
 	assert.Equal(t, "tables with existing foreign key constraints are not supported, "+
 		"and the schema change engine cannot make the change with native MySQL DDL either, because it changes the type of column `created_at`; "+
-		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
+		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes; raise direct_execution.max_table_bytes to change a table this size, then plan again",
 		changes["fk_owners"].ModeReason)
 	for _, table := range []string{"fk_groups", "fk_standalone"} {
 		assert.Empty(t, changes[table].ExecutionMode, "table %s", table)
@@ -235,7 +235,7 @@ func TestEngine_Plan_ForeignKeyChildReorderAboveBoundBlocked(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Regexp(t, "^tables with existing foreign key constraints are not supported, "+
 		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `(group_id|created_at)`; "+
-		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes$",
+		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes; raise direct_execution\\.max_table_bytes to change a table this size, then plan again$",
 		change.ModeReason)
 }
 
@@ -292,7 +292,7 @@ func TestEngine_Plan_ForeignKeyChildAddColumnAtRowVersionLimitBlocked(t *testing
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Equal(t, "tables with existing foreign key constraints are not supported, "+
 		"and the schema change engine cannot make the change with native MySQL DDL either, because it adds or drops a column on a table that has used all 64 instant row versions MySQL "+version+" allows; "+
-		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
+		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes; raise direct_execution.max_table_bytes to change a table this size, then plan again",
 		change.ModeReason)
 }
 
@@ -399,7 +399,7 @@ func TestEngine_ExecuteAlterPhase_ForeignKeyChildReorderAboveBoundRefused(t *tes
 	assert.Equal(t, `Statement on table "fk_owners" cannot run on the schema change engine or directly: `+
 		"tables with existing foreign key constraints are not supported, "+
 		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `group_id`; "+
-		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes",
+		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes; raise direct_execution.max_table_bytes to change a table this size, then plan again",
 		errorMessage)
 	assert.Equal(t, before, columnOrder(t, db, "fk_owners"), "the child is untouched")
 	assert.Equal(t, "timestamp", columnType(t, db, "fk_standalone", "created_at"), "no other table ran")

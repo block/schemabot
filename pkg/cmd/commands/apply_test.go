@@ -205,9 +205,12 @@ func TestApplyCmd_BlockedPrimaryRefusesBeforeLockOrPrompt(t *testing.T) {
 							label = "users (shard -80)"
 						}
 						if output == OutputFormatJSON {
-							assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute:\n- "+label+": direct execution is disabled")
+							assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change. The refused change and its reason:\n- "+label+": direct execution is disabled\nMake the fix its reason names, then plan again.")
+							var blocked *PlanBlockedError
+							require.ErrorAs(t, runErr, &blocked)
+							assert.Equal(t, apitypes.ErrCodePlanBlocked, blocked.ErrorCode(), "JSON output carries the API's code for a blocked plan")
 						} else {
-							assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute (listed above)")
+							assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.")
 							assert.Contains(t, out, "- "+label+": direct execution is disabled", "the list the error points at")
 						}
 						if output == OutputFormatJSON {
@@ -294,10 +297,10 @@ func TestApplyCmd_BlockedPrimaryRefusalListsEachCause(t *testing.T) {
 			out := stripAnsi(captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint}) }))
 
 			if output == OutputFormatJSON {
-				assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute:\n"+causes)
+				assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change. The refused change and its reason:\n"+causes+"\nMake the fix its reason names, then plan again.")
 				assert.Empty(t, out)
 			} else {
-				assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute (listed above)")
+				assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.")
 				assert.Contains(t, out, "ALTER TABLE `users` DROP PRIMARY KEY")
 				assert.Contains(t, out, "  - users: direct execution is enabled but the table is above the configured limit of 1,000,000 rows\n"+
 					"    - the target denies a grant the kill needs: grant it PROCESS, then plan again", "the list the error points at")
@@ -336,7 +339,7 @@ func TestApplyCmd_BlockedPrimaryRefusesBeforeMemberReruns(t *testing.T) {
 	var runErr error
 	out := stripAnsi(captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint}) }))
 
-	assert.EqualError(t, runErr, "apply refused: 1 change the engine refuses to execute (listed above)")
+	assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.")
 	assert.Contains(t, out, "- users: direct execution is enabled but the table is above the configured limit of 1,000,000 rows")
 	assert.NotContains(t, out, "then apply the rollout again for the rest")
 	recorded.mu.Lock()

@@ -100,7 +100,9 @@ func TestRolledUpTableReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 // way, failure first: `orders` failed on one target reads as failed on both
 // surfaces however far another target has got, until a target is copying rows
 // whose progress the table's bar shows instead. A table with every other target
-// copying, queued or complete reads as its bar on both (UX-7). A table still
+// copying, queued or complete reads as its bar on both (UX-7). A table stopped,
+// cancelled or retrying on one target beside a running one reads as that halt
+// in the same words and glyph on both (UX-5). A table still
 // reverting on one target reads as reverting on both, whichever target is
 // listed first.
 func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
@@ -151,7 +153,7 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 				{opState: state.ApplyOperation.Running, status: state.Task.Running},
 				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped},
 			},
-			headline: "⏹️ Stopped (not started)", prHeadline: "⏹️ Stopped",
+			headline: "⏹️ Stopped",
 		},
 		{
 			name: "running on one target and cancelled on another",
@@ -159,7 +161,48 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 				{opState: state.ApplyOperation.Running, status: state.Task.Running},
 				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
 			},
-			headline: "🚫 Cancelled (not started)", prHeadline: "⊘ Cancelled (not started)",
+			headline: "🚫 Cancelled",
+		},
+		{
+			name: "in its revert window on one target with no rows copied and stopped on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Running, status: state.Task.RevertWindow},
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped},
+			},
+			headline: "⏹️ Stopped",
+		},
+		{
+			name: "complete on one target and cancelled before another started",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000},
+				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
+			},
+			headline:   "🚫 Cancelled · 1 complete",
+			prHeadline: "🚫 Cancelled · 1 complete, 1 not started",
+		},
+		{
+			name: "failed on one target and stopped on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Failed, status: state.Task.Failed},
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped},
+			},
+			headline: "❌ Failed",
+		},
+		{
+			name: "stopped on one target and cancelled on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped},
+				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
+			},
+			headline: "⏹️ Stopped (not started)",
+		},
+		{
+			name: "retrying on one target and complete on another",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Running, status: state.Task.FailedRetryable},
+				{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000},
+			},
+			headline: "🔄 Interrupted — retrying automatically · 1 complete, 1 retrying",
 		},
 		{
 			name: "running on one target and retrying on another",
@@ -167,7 +210,7 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 				{opState: state.ApplyOperation.Running, status: state.Task.Running},
 				{opState: state.ApplyOperation.Running, status: state.Task.FailedRetryable},
 			},
-			headline: "Retrying", prHeadline: "🔄 Interrupted — retrying automatically",
+			headline: "🔄 Interrupted — retrying automatically",
 		},
 		{
 			name: "copying on one target and failed on another",
@@ -209,7 +252,7 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 				{opState: state.ApplyOperation.Cancelled, status: state.Task.Cancelled},
 			},
 			headline:   "🚫 Cancelled · ↩ Constraint added, then removed on 1 of 2 targets",
-			prHeadline: "⊘ Cancelled · 1 not started · ↩ Constraint added, then removed on 1 of 2 targets",
+			prHeadline: "🚫 Cancelled · 1 not started · ↩ Constraint added, then removed on 1 of 2 targets",
 		},
 	}
 	for _, tc := range cases {
