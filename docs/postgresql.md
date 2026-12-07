@@ -955,7 +955,7 @@ they would break the table. The plan comment names the fix:
 
 | Change | Fix |
 |---|---|
-| Adds a `NOT NULL` column with no default to a table that holds rows | Give the column a default. Or add it nullable, fill every row, and declare `NOT NULL` in a later change, which SchemaBot runs online. |
+| Adds a `NOT NULL` column with no default to a table that holds rows | Give the column a default. Or add it nullable, fill every row, then set `NOT NULL` in a later change. |
 | Drops the index, key, or column the table's replica identity uses | Point `REPLICA IDENTITY` at another index outside SchemaBot. |
 | Drops with `CASCADE` | Drop each dependent object as its own change, and remove `CASCADE`. |
 | Retypes or drops a column that a view reads | Drop or redefine the view outside SchemaBot, then plan again. |
@@ -1161,6 +1161,9 @@ This happens when:
 
 - A pull request deletes a table's file. Deleting every file in one namespace
   drops every table in it. Deleting every schema file fails the plan instead.
+  A namespace whose whole directory is gone plans no drop; the plan lists its
+  tables as no longer managed. See
+  [Removing a namespace](namespaces.md#removing-a-namespace).
 - You onboard an existing database, and some tables have no file yet.
 - Another tool creates a table in the namespace.
 

@@ -343,8 +343,11 @@ database, and command, so nothing is lost for triage. Inbound webhook payloads a
 before decode. *Enforced:* the comment and table-cell sanitizers and the error-detail
 escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, over the redaction they
 share (`RedactError` and `RedactRowValues` in `pkg/presentation/error_redaction.go`), applied by the error renderers themselves
-(`pkg/webhook/templates/errors.go`); the code fences sized past any backtick run in their
-content, DDL fences drawing on a budget shared across the comment, and the code span that holds
+(`pkg/webhook/templates/errors.go`), with `TestErrorTextIsEscapedOnlyThroughErrorDetailMarkdown`
+failing on any HTML or inline markdown escape in that package that leaves mentions live and is
+not listed as escaping text other than an error, and the folded exempt-table summary writing a
+reason's mentions as code (`codeMentionTags`, `pkg/webhook/templates/fence.go`); the code
+fences sized past any backtick run in their content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
 table, namespace, keyspace, shard, schema path, database, check name — flattened to one line and
 delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exercised across
@@ -732,9 +735,9 @@ of the plan rather than a guard, and it is the reason this path is reached only 
 explicit plan command and is skipped outright when review-time deployment drift blocks the check.
 
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
-single transaction with the row held, because a row count cannot answer the question: a plan
-rewriting a row with the values it already holds changes nothing, and so reports nothing changed,
-which is indistinguishable from being refused. Reading ownership after the write is no better,
+single transaction with the row held, because a row count cannot answer the question: the writes
+carry no ownership guard, so a write's row count says only that the row exists, not whether the
+write was entitled to land. Reading ownership after the write is no better,
 since it answers about a later moment than the one the write was authorized under. Either shortcut
 would report a refusal that never happened, or hide one that did. *Enforced:* `apply_id` ownership
 markers on `checks` rows, with the ownership read and the conditional write in one transaction
@@ -1562,8 +1565,9 @@ re-send of a command that already settled instead of re-arming it (`RequestPendi
 `pkg/tern/local_control.go` and from the start, release, cutover, revert and skip-revert intakes
 in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or skip-revert PR comment
 arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
-a start or release command that finds an earlier request of its kind pending is recorded on it
-without re-arming it, even when that request has settled since (`joinPendingControlCommand`)),
+a start, release or cutover command that finds an earlier request of its kind pending is recorded
+on it without re-arming it, even when that request has settled since (`joinPendingControlCommand`,
+`joinPendingCutoverCommand`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 
@@ -1831,6 +1835,18 @@ that the next step always exists: some situations genuinely need a decision only
 make, and saying so plainly is the actionable answer. What it rules out is a dead end, where a surface reports a
 condition and leaves the operator to infer the remedy from the code. This has a hard boundary in
 AV-8: guidance is written by SchemaBot, never assembled out of an untrusted error string.
+
+An error a surface shows reads as one prefix and then SchemaBot's own sentences, never a chain of
+the internal prefixes callers wrapped around it on the way up. An error that carries a message
+SchemaBot wrote is shown by that message alone, and the wrapping context stays in the logs.
+*Enforced:* the CLI's top-level printer (`displayText` in `pkg/cmd/cli/cli.go`, for the terminal
+line and the JSON error alike) shows the message of the outermost error that implements
+`usermsg.Messager` (`pkg/cmd/internal/usermsg/usermsg.go`), and `userMessageRegistry` in
+`pkg/cmd/commands/user_message_test.go` holds every implementer's message to that shape and fails
+for an implementer it does not list. An error that joins several failures is shown whole. The
+server's messages under the error codes the CLI prints as they stand (`apitypes.AuthoredErrorCodes`)
+are held to the same shape by `TestAuthoredErrorCodeMessagesAreSentences` in
+`pkg/api/authored_error_messages_test.go`, which fails for a code it has no sample for.
 
 ### UX-5: One vocabulary, one meaning, every surface
 

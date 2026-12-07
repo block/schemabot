@@ -9,9 +9,9 @@
 // level cannot enter through a glyph the vocabulary never defined.
 //
 // The vocabulary's non-severity members, the documentation pointer 📖, the
-// tip 💡 and the freeze ❄️, are flagged the same way: they share the package so every surface
-// renders the same glyph, and a literal spelled at a rendering site would let
-// them drift.
+// tip 💡, the freeze ❄️ and the wait on another apply 🚧, are flagged the same
+// way: they share the package so every surface renders the same glyph, and a
+// literal spelled at a rendering site would let them drift.
 //
 // The analyzer inspects decoded string values, so escape-spelled glyphs
 // (e.g. "❌") are caught the same as literal ones. It matches on the
@@ -72,6 +72,7 @@ var vocabularyGlyphs = []struct {
 	{"📖", "glyph.Docs", "documentation"},
 	{"💡", "glyph.Tip", "tip"},
 	{"❄", "glyph.Frozen", "freeze"},
+	{"🚧", "glyph.Waiting", "waiting"},
 }
 
 // Analyzer flags string literals containing a severity glyph in non-test

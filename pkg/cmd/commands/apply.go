@@ -17,7 +17,6 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
-	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
@@ -87,7 +86,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// deployment alone: members of a targets list share one deployment, and one
 	// running on another deployment does not conflict with it.
 	if cmd.Target == "" {
-		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
+		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output, func() (*client.ActiveSchemaChange, error) {
 			return client.CheckActiveSchemaChange(ep, cfg.Database, cmd.Environment)
 		}); err != nil {
 			return err
@@ -110,8 +109,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 	if cmd.Output != OutputFormatJSON {
-		templates.WriteIgnoredNamespaces(ignoredNamespaces,
-			schema.UnmatchedIgnoreEntries(cfg.IgnoreNamespaces, cmd.Environment, ignoredNamespaces))
+		templates.WriteIgnoredNamespaces(ignoreNamespacesDisclosure(cfg.IgnoreNamespaces, cmd.Environment, ignoredNamespaces, planResult))
 	}
 
 	// Validate engine-specific options
@@ -154,8 +152,8 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		// live tables the plan was not shown. Every other path reaches the
 		// body, which discloses them on both of its own branches.
 		if cmd.Output != OutputFormatJSON {
-			templates.WriteExemptTables(planResult.ExemptTables)
-			templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(planResult))
+			templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
+			writeUnmatchedDropTables(planResult)
 		}
 		return nil
 	}
@@ -179,7 +177,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// A targeted apply's preflight: the plan has resolved its member, and has
 	// work that would conflict with a schema change on that deployment.
 	if cmd.Target != "" {
-		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
+		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output, func() (*client.ActiveSchemaChange, error) {
 			return client.CheckActiveSchemaChangeOnDeployment(ep, cfg.Database, cmd.Environment, planResult.Deployment)
 		}); err != nil {
 			return err
@@ -748,7 +746,7 @@ func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, 
 	if output == OutputFormatJSON {
 		summary := templates.UnsafeChangesBlockedSummary(unsafeChanges, retry)
 		if override == "" && anyFreezeInEffect(planResult.Freezes) {
-			summary += "; " + templates.FrozenRetrySummary(environment, planResult.Freezes)
+			summary += " " + templates.FrozenRetrySummary(environment, planResult.Freezes)
 		}
 		return &UnsafeChangesBlockedError{Summary: summary}
 	}
@@ -786,11 +784,29 @@ func blockedPlanError(command string, plan *apitypes.PlanResponse, listed bool) 
 	if len(changes) == 0 {
 		return nil
 	}
-	refused := fmt.Sprintf("%s refused: %s the engine refuses to execute", command, templates.BlockedChangeCount(changes))
-	if listed {
-		return fmt.Errorf("%s (listed above)", refused)
+	count := templates.BlockedChangeCount(changes)
+	// One notice has one reason, however many statements its change takes.
+	reason := "each reason names"
+	if len(changes) == 1 {
+		reason = "its reason names"
 	}
-	return fmt.Errorf("%s:\n%s", refused, strings.Join(templates.BlockedChangeLines(changes), "\n"))
+	outcome := "nothing was applied"
+	next := "then plan again."
+	if command == "rollback" {
+		outcome = "nothing was rolled back"
+		next = "then run the rollback again."
+	}
+	if listed {
+		return &PlanBlockedError{Summary: fmt.Sprintf("%s, because the engine refuses to execute %s (listed above). Make the fix %s, %s", outcome, count, reason, next)}
+	}
+	// The refused changes sit between the two sentences, so the message still
+	// ends in the next action rather than in an engine's reason.
+	listing := "The refused changes and their reasons:"
+	if len(changes) == 1 {
+		listing = "The refused change and its reason:"
+	}
+	return &PlanBlockedError{Summary: fmt.Sprintf("%s, because the engine refuses to execute %s. %s\n%s\nMake the fix %s, %s",
+		outcome, count, listing, strings.Join(templates.BlockedChangeLines(changes), "\n"), reason, next)}
 }
 
 // rolloutAttentionSummary names each rollout member that needs attention with
@@ -1388,9 +1404,10 @@ func withDuration(kvs []string, d time.Duration, known bool) []string {
 func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProgressResponse) (text, key string) {
 	waiting := state.IsState(result.State, state.Apply.FailedRetryable)
 	retrying := 0
-	names := make([]string, len(tables))
-	for i, tbl := range tables {
-		names[i] = tbl.TableName
+	var names []string
+	postgres := presentation.IsPostgresEngine(result.Engine)
+	for _, tbl := range tables {
+		names = append(names, presentation.TableReasonNames(postgres, tbl.Keyspace, tbl.TableName)...)
 		if state.IsState(tbl.Status, state.Task.FailedRetryable) {
 			retrying++
 		}

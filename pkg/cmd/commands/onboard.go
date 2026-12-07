@@ -669,7 +669,7 @@ func (p *onboardWritePlan) strayFiles() (strays, withheldStrays []string, err er
 // this an operator diffing the output against the catalog sees tables missing
 // with no stated reason.
 func (p *onboardWritePlan) printExclusionDisclosure() {
-	templates.WriteExemptTables(p.withheld)
+	templates.WriteExemptTables(p.withheld, "")
 	for _, group := range p.skipped {
 		templates.WriteOnboardSkippedTables(group.Namespace, group.Tables)
 	}

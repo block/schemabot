@@ -19,6 +19,7 @@ CREATE TABLE checks (
   plan_refused boolean NOT NULL DEFAULT FALSE,
   planned_through_request_id bigint NOT NULL DEFAULT 0,
   aggregate_render jsonb DEFAULT NULL,
+  write_revision bigint NOT NULL DEFAULT 0,
   created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id)
