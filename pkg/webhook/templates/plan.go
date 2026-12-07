@@ -388,11 +388,12 @@ type PlanCommentData struct {
 	LintRuleNames []string
 	Errors        []string
 
-	// IgnoredNamespaces lists the namespaces whose schema files were excluded
-	// from this plan by the repository's ignore_namespaces config — only entries
-	// that actually removed a namespace, resolved and sorted. Disclosed on the
-	// comment so a reviewer can tell "this namespace has no changes" apart from
-	// "this namespace was withheld by config", which is what makes a PR that
+	// IgnoredNamespaces lists the namespaces the repository's ignore_namespaces
+	// config kept out of this plan, sorted: those whose schema directory an
+	// entry removed, and retired ones whose directory is gone but whose live
+	// tables on a target the entry withholds. Disclosed on the comment so a
+	// reviewer can tell "this namespace has no changes" apart from "this
+	// namespace was withheld by config", which is what makes a PR that
 	// introduces an ignore_namespaces entry visible in review.
 	IgnoredNamespaces []string
 
@@ -623,6 +624,11 @@ type DeploymentDriftData struct {
 	// when a target could not be planned or the rollup was not computed,
 	// since what that target holds is unknown.
 	UnmatchedDropTables []string
+	// IgnoredManagedNamespaces are the namespaces ignore_namespaces kept out
+	// of the plan that SchemaBot managed on any target, primary included, and
+	// that still hold a table there, in name order. The plan comment lists
+	// them with the namespaces whose directory the entries removed.
+	IgnoredManagedNamespaces []string
 }
 
 // TargetExistingCopy is an unfinished copy on one rollout target.
@@ -951,7 +957,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			sb.WriteString("\n")
 			writeIgnoredNamespaces(&sb, data.IgnoredNamespaces)
 			writeExemptTables(&sb, data.ExemptTables, data.Environment)
-			writeUnmatchedDropTables(&sb, data.shownUnmatchedDropTables())
+			writeUnmatchedDropTables(&sb, data)
 		}
 		return appendAgentHint(sb.String(), data.AgentHint)
 	}
@@ -1656,7 +1662,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 		}
 		writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
 		writeExemptTables(sb, data.ExemptTables, data.Environment)
-		writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
+		writeUnmatchedDropTables(sb, data)
 		return
 	}
 
@@ -1680,7 +1686,7 @@ func writePlanSummary(sb *strings.Builder, data PlanCommentData, totalStatements
 	// then which drop_tables entries planned nothing.
 	writeIgnoredNamespaces(sb, data.IgnoredNamespaces)
 	writeExemptTables(sb, data.ExemptTables, data.Environment)
-	writeUnmatchedDropTables(sb, data.shownUnmatchedDropTables())
+	writeUnmatchedDropTables(sb, data)
 	writeRollbackBlockers(sb, data.shownRollbackBlockers(), len(data.BlockedChanges) == 0)
 }
 
@@ -2000,14 +2006,16 @@ func exemptCauseMarkdown(cause presentation.ExemptCause) string {
 }
 
 // exemptCauseHTML renders why tables were exempted for a <summary>, which
-// GitHub renders as HTML rather than markdown.
+// GitHub renders as HTML rather than markdown. An engine reason SchemaBot has
+// no wording for is escaped as HTML with its mentions written as code, as the
+// markdown form writes them.
 func exemptCauseHTML(cause presentation.ExemptCause) string {
 	text := html.EscapeString(cause.Text)
 	if cause.Setting != "" {
 		text += " <code>" + html.EscapeString(cause.Setting) + "</code>"
 	}
 	if cause.Unrecognized != "" {
-		text += " (" + html.EscapeString(presentation.InlineError(cause.Unrecognized)) + ")"
+		text += " (" + codeMentionTags(html.EscapeString(presentation.InlineError(cause.Unrecognized))) + ")"
 	}
 	return text
 }
@@ -2145,18 +2153,26 @@ func exemptTablesEqual(a, b ExemptTablesData) bool {
 	return a.Namespace == b.Namespace && a.Reason == b.Reason && slices.Equal(a.Tables, b.Tables)
 }
 
-// writeUnmatchedDropTables renders one line per drop_tables entry that names
-// no live table on the target, naming the first entries of a long list and
-// counting the rest. The entry comes from the repository's config, so it
-// renders as inline code whatever characters it holds. No-op when every entry
-// matched, which is the ordinary case.
-func writeUnmatchedDropTables(sb *strings.Builder, entries []string) {
+// writeUnmatchedDropTables renders one line per drop_tables entry the plan
+// reports as naming no live table, naming the first entries of a long list
+// and counting the rest. A rollout plan, one with a deployment rollup, says
+// no target has the table, since its entries are the ones no target matched.
+// The entry comes from the repository's config, so it renders as inline code
+// whatever characters it holds. No-op when every entry matched, which is the
+// ordinary case.
+func writeUnmatchedDropTables(sb *strings.Builder, data PlanCommentData) {
+	writeUnmatchedDropTableLines(sb, data.shownUnmatchedDropTables(), data.DeploymentDrift != nil)
+}
+
+// writeUnmatchedDropTableLines renders the unmatched entries, saying no
+// target has the table when rollout is set.
+func writeUnmatchedDropTableLines(sb *strings.Builder, entries []string, rollout bool) {
 	shown, more := presentation.UnmatchedDropTableEntries(entries)
 	for _, entry := range shown {
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesEntry("`drop_tables`", inlineCode(entry)))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesEntry("`drop_tables`", inlineCode(entry), rollout))
 	}
 	if more > 0 {
-		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesMore("`drop_tables`", more))
+		fmt.Fprintf(sb, glyph.Attention+" %s\n\n", presentation.UnmatchedDropTablesMore("`drop_tables`", more, rollout))
 	}
 }
 
@@ -2177,14 +2193,24 @@ func (d PlanCommentData) shownUnmatchedDropTables() []string {
 // the all-environments-clean path, where no per-environment sections exist to
 // carry them. RenderMultiEnvPlanComment has already narrowed every plan to the
 // entries no environment matched, so the environments agree and the lines
-// render once.
+// render once. When any environment is a rollout, the lines say no target
+// has the table: an entry no environment matched is unmatched on every
+// target of every environment, so the sentence holds whichever environment
+// is listed first.
 func writeMultiEnvUnmatchedDropTables(sb *strings.Builder, data MultiEnvPlanCommentData) {
+	var entries []string
+	rollout := false
 	for _, env := range data.Environments {
-		if plan := data.Plans[env]; plan != nil {
-			writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
-			return
+		plan := data.Plans[env]
+		if plan == nil {
+			continue
 		}
+		if entries == nil {
+			entries = plan.shownUnmatchedDropTables()
+		}
+		rollout = rollout || plan.DeploymentDrift != nil
 	}
+	writeUnmatchedDropTableLines(sb, entries, rollout)
 }
 
 // multiEnvHasUnmatchedDropTables reports whether any environment's plan has a
@@ -5416,7 +5442,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
 		writeExemptTables(sb, plan.ExemptTables, plan.Environment)
-		writeUnmatchedDropTables(sb, plan.shownUnmatchedDropTables())
+		writeUnmatchedDropTables(sb, *plan)
 		return
 	}
 

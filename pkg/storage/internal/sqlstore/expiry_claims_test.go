@@ -716,9 +716,9 @@ func TestPostgresBatchedLeaseRecheckStaysIndexed(t *testing.T) {
 		"the lease lookup must ride the per-apply index: %s", plan)
 }
 
-func explainPlan(ctx context.Context, t *testing.T, db *sql.DB, stmt string) string {
+func explainPlan(ctx context.Context, t *testing.T, db *sql.DB, stmt string, args ...any) string {
 	t.Helper()
-	rows, err := db.QueryContext(ctx, "EXPLAIN "+stmt)
+	rows, err := db.QueryContext(ctx, "EXPLAIN "+stmt, args...)
 	require.NoError(t, err)
 	defer utils.CloseAndLog(rows)
 	var b strings.Builder

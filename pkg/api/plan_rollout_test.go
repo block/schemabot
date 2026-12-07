@@ -232,6 +232,40 @@ func TestPlanRollout_UnmatchedDropTablesListsOnlyEntriesNoTargetMatched(t *testi
 	}
 }
 
+// The rollout lists a namespace ignore_namespaces kept out on any target,
+// primary included, so an entry for a namespace retired only on another
+// target is not reported as excluding nothing. A target that could not be
+// planned adds nothing, since what it holds is unknown.
+func TestPlanRollout_IgnoredManagedNamespacesListsEveryTargets(t *testing.T) {
+	ddl := "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	reviewed := func() *ternv1.PlanResponse {
+		plan := reviewedUsersPlan(ddl)
+		plan.IgnoredManagedNamespaces = []string{"ns85"}
+		return plan
+	}
+	memberDiff := alterUsersDiff(ddl)
+	memberDiff.IgnoredManagedNamespaces = []string{"ns58"}
+
+	cases := map[string]struct {
+		client *mockTernClient
+		want   []string
+	}{
+		"other target retired another namespace": {client: &mockTernClient{planDiffResp: memberDiff}, want: []string{"ns58", "ns85"}},
+		"other target not planned":               {client: &mockTernClient{planDiffErr: errors.New("dial target")}, want: []string{"ns85"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			svc := multiTargetService(t, tc.client, reviewedPlanStore(t, reviewed(), "testapp-001"))
+
+			rollout, err := svc.planRollout(t.Context(), planDiffReq(t), reviewed(),
+				&apitypes.PlanResponse{Deployment: "eu", Target: "testapp-001"})
+			require.NoError(t, err)
+			require.NotNil(t, rollout)
+			assert.Equal(t, tc.want, rollout.IgnoredManagedNamespaces)
+		})
+	}
+}
+
 // A target that could not be planned joins no group: it is listed for
 // attention with a fixed detail, because the raw error can carry hostnames and
 // dial failures that do not belong in a response.
