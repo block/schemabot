@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,4 +27,23 @@ func TestExcludedNamespacesListsNamespacesRetiredOnAnyTarget(t *testing.T) {
 	excluded := excludedNamespaces(schemaResult, planResp, drift)
 	assert.Equal(t, []string{"ns58", "ns85", "scratch"}, excluded)
 	assert.Equal(t, []string{"ns85", "scratch"}, excludedNamespaces(schemaResult, planResp, nil))
+}
+
+// An apply command's comment lists the same excluded namespaces as the plan
+// comment on the PR, including one retired only on another rollout target,
+// so the two comments never disagree about what config withholds.
+func TestApplyCommandCommentListsNamespacesRetiredOnAnotherTarget(t *testing.T) {
+	h := &Handler{logger: slog.Default()}
+	schemaResult := &ghclient.SchemaRequestResult{
+		Database:          "testdb",
+		IgnoredNamespaces: []string{"scratch"},
+		IgnoreNamespaces:  []string{"scratch", "ns58"},
+	}
+	planResp := &apitypes.PlanResponse{PlanID: "plan-1"}
+	rollout := &templates.DeploymentDriftData{IgnoredManagedNamespaces: []string{"ns58"}}
+
+	plan := h.planCommentData(schemaResult, planResp, rollout, "staging", "", "jdoe")
+	apply := h.commandPlanCommentData(schemaResult, planResp, rollout, "staging", "jdoe", CommandResult{})
+	assert.Equal(t, []string{"ns58", "scratch"}, apply.IgnoredNamespaces)
+	assert.Equal(t, plan.IgnoredNamespaces, apply.IgnoredNamespaces)
 }

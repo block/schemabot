@@ -118,8 +118,8 @@ func (ic *InstallationClient) CreateSchemaRequestForConfig(ctx context.Context, 
 			"schema_root", schemaRoot, "ignored_namespaces", ignoredNamespaces)
 	}
 	// An entry that removed no directory can still keep a retired namespace's
-	// live tables out of the plan, which only the plan can tell, so the plan
-	// comment is where an entry that excluded nothing is reported.
+	// live tables out of the plan, which only the plan can tell, so an entry
+	// that excluded nothing is logged once the plan is known.
 	prFiles, err := ic.FetchPRFiles(ctx, repo, pr)
 	if err != nil {
 		return nil, fmt.Errorf("fetch changed files for %s#%d: %w", repo, pr, err)

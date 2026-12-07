@@ -248,9 +248,7 @@ func outputPlanRequestError(database, environment string, err error) bool {
 // out of the unmanaged namespace notice, so the namespace is listed as
 // excluded and the entry is not reported as excluding nothing.
 func ignoreNamespacesDisclosure(configured []string, env string, ignored []string, plan *apitypes.PlanResponse) (excluded, unmatched []string) {
-	excluded = slices.Concat(ignored, plan.ExcludedManagedNamespaces())
-	slices.Sort(excluded)
-	excluded = slices.Compact(excluded)
+	excluded = presentation.ExcludedNamespaces(ignored, plan.ExcludedManagedNamespaces())
 	return excluded, schema.UnmatchedIgnoreEntries(configured, env, excluded)
 }
 

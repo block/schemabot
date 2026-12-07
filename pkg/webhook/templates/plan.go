@@ -388,11 +388,12 @@ type PlanCommentData struct {
 	LintRuleNames []string
 	Errors        []string
 
-	// IgnoredNamespaces lists the namespaces whose schema files were excluded
-	// from this plan by the repository's ignore_namespaces config — only entries
-	// that actually removed a namespace, resolved and sorted. Disclosed on the
-	// comment so a reviewer can tell "this namespace has no changes" apart from
-	// "this namespace was withheld by config", which is what makes a PR that
+	// IgnoredNamespaces lists the namespaces the repository's ignore_namespaces
+	// config kept out of this plan, sorted: those whose schema directory an
+	// entry removed, and retired ones whose directory is gone but whose live
+	// tables on a target the entry withholds. Disclosed on the comment so a
+	// reviewer can tell "this namespace has no changes" apart from "this
+	// namespace was withheld by config", which is what makes a PR that
 	// introduces an ignore_namespaces entry visible in review.
 	IgnoredNamespaces []string
 

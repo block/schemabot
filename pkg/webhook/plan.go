@@ -18,6 +18,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/lint"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
@@ -248,6 +249,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	commentData := h.planCommentData(schemaResult, planResp, driftPreview, environment, tenant, requestedBy)
 	commentData.BaseSchema = h.planBaseSchema(ctx, client, repo, pr, schemaResult, environment)
 	commentData.ScopedDatabase = databaseName
+	commentData.DeploymentDrift = driftPreview
 	h.annotateMemberApplyRefusal(ctx, &commentData, planResp, environment, drift, repo, pr)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, driftPreview, repo, pr, environment)
 	h.annotatePlanFreezes(ctx, &commentData, planResp, schemaResult.Database, environment, false, repo, pr)
@@ -995,6 +997,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		commentData.ScopedDatabase = planCommentDatabaseFlag(databaseName, schemaDatabase, isAutoPlan, commandScopeDatabases)
 		h.annotateAttributedChanges(ctx, client, &commentData, planResp, driftPreview, repo, pr, env)
 		commentData.RecoveredApplyOwnedCheckState = recoveredApplyOwnedCheckState
+		commentData.DeploymentDrift = driftPreview
 		h.annotateMemberApplyRefusal(ctx, &commentData, planResp, env, drift, repo, pr)
 		h.annotatePlanFreezes(ctx, &commentData, planResp, schemaResult.Database, env, false, repo, pr)
 		multiEnvData.Plans[env] = &commentData
@@ -1953,37 +1956,34 @@ func planTableSizes(schema *ghclient.SchemaRequestResult, sc *apitypes.SchemaCha
 // commandPlanCommentData builds the plan comment a command posts, stamped with
 // the time the command was posted. Its "Requested by" line then reads when the
 // operator asked, however long planning took, rather than when it rendered.
-func (h *Handler) commandPlanCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, result CommandResult) templates.PlanCommentData {
-	data := h.planCommentData(schemaResult, planResp, nil, environment, result.Tenant, requestedBy)
+func (h *Handler) commandPlanCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData, environment, requestedBy string, result CommandResult) templates.PlanCommentData {
+	data := h.planCommentData(schemaResult, planResp, rollout, environment, result.Tenant, requestedBy)
 	data.RequestedAt = result.RequestedAt
 	return data
 }
 
 // planCommentData builds the plan comment this server posts, stating how many
-// of the apply's operations its drivers run at once. Drift is the rollout's
-// review-time drift preview, nil for a plan of one target.
-func (h *Handler) planCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, drift *templates.DeploymentDriftData, environment, tenant, requestedBy string) templates.PlanCommentData {
+// of the apply's operations its drivers run at once. Rollout is the rollout's
+// review-time drift preview, nil for a plan of one target; it supplies the
+// namespaces ignore_namespaces kept out on the other targets, whether or not
+// the comment renders the other targets' plans.
+func (h *Handler) planCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData, environment, tenant, requestedBy string) templates.PlanCommentData {
 	data := buildPlanCommentData(schemaResult, planResp, environment, tenant, requestedBy, h.agentHint(), h.cliName())
 	data.OperationsAtOnce = h.operationsAtOnce()
-	data.DeploymentDrift = drift
-	data.IgnoredNamespaces = excludedNamespaces(schemaResult, planResp, drift)
+	data.IgnoredNamespaces = excludedNamespaces(schemaResult, planResp, rollout)
 	h.warnUnmatchedIgnoreNamespaces(schemaResult, environment, data.IgnoredNamespaces)
 	return data
 }
 
-// excludedNamespaces returns, in name order, the namespaces ignore_namespaces
-// kept out of the plan: those whose schema directory an entry removed, and
-// those a target reports as managed by SchemaBot and still holding a table. An
-// entry for a retired namespace whose directory is gone removes no directory,
-// yet it keeps that namespace's live tables out of the plan, so the plan lists
-// the namespace as excluded.
-func excludedNamespaces(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, drift *templates.DeploymentDriftData) []string {
-	excluded := slices.Concat(schemaResult.IgnoredNamespaces, planResp.ExcludedManagedNamespaces())
-	if drift != nil {
-		excluded = append(excluded, drift.IgnoredManagedNamespaces...)
+// excludedNamespaces returns the namespaces ignore_namespaces kept out of the
+// plan (see presentation.ExcludedNamespaces), from the directories an entry
+// removed, the primary plan, and every other rollout target.
+func excludedNamespaces(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData) []string {
+	var members []string
+	if rollout != nil {
+		members = rollout.IgnoredManagedNamespaces
 	}
-	slices.Sort(excluded)
-	return slices.Compact(excluded)
+	return presentation.ExcludedNamespaces(schemaResult.IgnoredNamespaces, planResp.ExcludedManagedNamespaces(), members)
 }
 
 // warnUnmatchedIgnoreNamespaces logs the ignore_namespaces entries that
