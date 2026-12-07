@@ -244,6 +244,18 @@ func TestErrorRenderersWriteMentionsAsCode(t *testing.T) {
 	}
 }
 
+// An engine's reason for leaving tables in place shows in the folded summary
+// of a long exempt-table list, which GitHub renders as HTML. A mention there
+// at the start of the reason or inside backticks is written as code, and an
+// email address is left as text.
+func TestExemptTablesSummaryWritesEveryMentionFormAsCode(t *testing.T) {
+	var sb strings.Builder
+	tables := []string{"a", "b", "c", "d", "e", "f"}
+	writeExemptTables(&sb, []ExemptTablesData{{Namespace: "ks", Tables: tables, Reason: "@octocat owns these; mail dba@example.com; see `@hubot`"}})
+
+	assert.Contains(t, sb.String(), "(<code>@octocat</code> owns these; mail dba@example.com; see `<code>@hubot</code>`)</summary>")
+}
+
 // escapesOfNonErrorText lists the html.EscapeString uses in this package that
 // escape text which is not an error message, keyed by enclosing function and
 // the escaping expression, with why the text cannot carry an error.
@@ -269,11 +281,20 @@ var escapesOfNonErrorText = map[string]string{
 	"summaryCode: html.EscapeString(flattenIdentifier(name))":                           "an identifier set in a code element",
 }
 
-// html.EscapeString leaves a mention live, so an error message escaped with it
-// notifies whoever the message names. Every html.EscapeString in this package
-// is either errorDetailMarkdown's own, handed straight to codeMentionTags, or
-// listed in escapesOfNonErrorText; a new renderer that escapes an error any
-// other way fails here rather than in review.
+// html.EscapeString and escapeInlineMarkdown leave a mention live, so an error
+// message escaped with either notifies whoever the message names. Every
+// html.EscapeString in this package is either errorDetailMarkdown's own,
+// handed straight to codeMentionTags, or listed in escapesOfNonErrorText, and
+// escapeInlineMarkdown is called only by escapeProseWords, whose callers write
+// mentions as code; a new renderer that escapes an error any other way fails
+// here rather than in review. Text written with no escape at all, such as a
+// bare %s, is outside what this test can see.
+//
+// An allowlist entry is keyed by its function and the escaped expression, not
+// by the call, so a second escape of the same expression in the same function
+// matches the entry. Such a call is reviewed against the reason the entry
+// gives: the path and namespace entries are safe because they sit inside a
+// code element.
 func TestErrorTextIsEscapedOnlyThroughErrorDetailMarkdown(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	require.NoError(t, err)
@@ -287,13 +308,21 @@ func TestErrorTextIsEscapedOnlyThroughErrorDetailMarkdown(t *testing.T) {
 		file, err := parser.ParseFile(fset, name, nil, 0)
 		require.NoError(t, err)
 		htmlName := importName(file, "html")
-		if htmlName == "" {
-			continue
-		}
 		for _, decl := range file.Decls {
 			function := "package scope"
 			if fn, ok := decl.(*ast.FuncDecl); ok {
 				function = fn.Name.Name
+			}
+			if function != "escapeInlineMarkdown" && function != "escapeProseWords" {
+				for _, call := range callsOf(decl, "escapeInlineMarkdown") {
+					assert.Fail(t, "escapeInlineMarkdown outside escapeProseWords",
+						"%s: %s escapes text with escapeInlineMarkdown, which leaves a mention in it live. "+
+							"Route error text through errorDetailMarkdown, or prose through escapeProse.",
+						fset.Position(call.Pos()), function)
+				}
+			}
+			if htmlName == "" {
+				continue
 			}
 			for _, use := range htmlEscapeUses(decl, htmlName) {
 				if function == "errorDetailMarkdown" || use.mentionsAsCode {
@@ -348,6 +377,20 @@ func htmlEscapeUses(node ast.Node, htmlName string) []htmlEscapeUse {
 		return true
 	})
 	return uses
+}
+
+// callsOf finds every call of the package function name under node.
+func callsOf(node ast.Node, name string) []*ast.CallExpr {
+	var calls []*ast.CallExpr
+	ast.Inspect(node, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == name {
+				calls = append(calls, call)
+			}
+		}
+		return true
+	})
+	return calls
 }
 
 func isPackageFunc(sel *ast.SelectorExpr, pkg, name string) bool {

@@ -344,9 +344,10 @@ before decode. *Enforced:* the comment and table-cell sanitizers and the error-d
 escaper (`errorDetailMarkdown`) in `pkg/webhook/templates/common.go`, over the redaction they
 share (`RedactError` and `RedactRowValues` in `pkg/presentation/error_redaction.go`), applied by the error renderers themselves
 (`pkg/webhook/templates/errors.go`), with `TestErrorTextIsEscapedOnlyThroughErrorDetailMarkdown`
-failing on any HTML escape in that package that leaves mentions live and is not listed as
-escaping text other than an error; the code fences sized past any backtick run in their
-content, DDL fences drawing on a budget shared across the comment, and the code span that holds
+failing on any HTML or inline markdown escape in that package that leaves mentions live and is
+not listed as escaping text other than an error, and the folded exempt-table summary writing a
+reason's mentions as code (`codeMentionTags`, `pkg/webhook/templates/fence.go`); the code
+fences sized past any backtick run in their content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
 table, namespace, keyspace, shard, schema path, database, check name — flattened to one line and
 delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exercised across
