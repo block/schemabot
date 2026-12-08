@@ -131,8 +131,9 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 
 	results := make([]DeploymentPlanDiff, len(targets))
 	// finished counts the members whose plan is complete, whether it
-	// succeeded or failed: the reused primary plan and every diff that came
-	// back before the plan stopped.
+	// succeeded or failed: the reused primary plan, every member that failed
+	// before its diff could run, and every diff that came back before the
+	// plan stopped.
 	var finished atomic.Int64
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(planDeploymentDiffConcurrency)
@@ -175,6 +176,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 				"error", err)
 			metrics.RecordDeploymentDiff(ctx, req.Database, target.Deployment, req.Environment, "errored")
 			results[i].Err = err
+			finished.Add(1)
 			continue
 		}
 		results[i].SchemaFiles = schemaFiles
@@ -204,6 +206,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 					"error", policyErr)
 				metrics.RecordDeploymentDiff(gctx, req.Database, target.Deployment, req.Environment, "errored")
 				results[i].Err = policyErr
+				finished.Add(1)
 				return nil
 			}
 			results[i].DirectExecution = directExecution
