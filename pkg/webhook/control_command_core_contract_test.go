@@ -3,7 +3,9 @@ package webhook
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -45,6 +47,19 @@ func controlCommandCores() map[string]func(ctx context.Context, h *Handler, requ
 			return h.revertCommandCore(ctx, repo, pr, installation, requestedBy, r)
 		},
 	}
+}
+
+// The tests in this file hold every control command core to the same
+// contract, so the cores they run must be every control operation
+// SchemaBot recognizes. A new operation fails here until its core is
+// listed, and then each test's own fixture check names what it is missing.
+func TestControlCommandCoresCoverEveryControlOperation(t *testing.T) {
+	var commands []string
+	for _, op := range storage.ControlOperations() {
+		commands = append(commands, op.Command())
+	}
+	assert.ElementsMatch(t, commands, slices.Collect(maps.Keys(controlCommandCores())),
+		"controlCommandCores must list exactly the operations in storage.ControlOperations()")
 }
 
 // durableControlCommandResult is planControlCommandResult as the durable
@@ -214,6 +229,154 @@ func TestRunControlCommandNeverRetriesADecidedOperation(t *testing.T) {
 			assert.Nil(t, outcome.resp)
 			body := requireComment(t, comments, "decided operation comment")
 			assert.Contains(t, body, tt.comment)
+		})
+	}
+}
+
+// pendingControlStore serves one pending control request, the one an
+// accepted command leaves behind, for every read of its operation.
+type pendingControlStore struct {
+	storage.ControlRequestStore
+	request *storage.ApplyControlRequest
+}
+
+func (s *pendingControlStore) GetPending(_ context.Context, _ int64, op storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	if op != s.request.Operation {
+		return nil, nil
+	}
+	return s.request, nil
+}
+
+func (s *pendingControlStore) GetByOperation(ctx context.Context, applyID int64, op storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	return s.GetPending(ctx, applyID, op)
+}
+
+// UpdateMetadata runs update on the stored request, as the real store does
+// under its row lock, so a caller that reads the request's status inside
+// update sees it pending.
+func (s *pendingControlStore) UpdateMetadata(_ context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	if op != s.request.Operation {
+		return false, nil
+	}
+	metadata, err := update(s.request)
+	if err != nil {
+		return true, err
+	}
+	if metadata != nil {
+		s.request.Metadata = metadata
+	}
+	return true, nil
+}
+
+type pendingControlStorage struct {
+	planControlStorage
+	controls *pendingControlStore
+}
+
+func (s *pendingControlStorage) ControlRequests() storage.ControlRequestStore { return s.controls }
+
+func (s *pendingControlStorage) ApplyLogs() storage.ApplyLogStore { return &recordingApplyLogStore{} }
+
+// ApplyOperations serves an apply with two operations, which the immediate
+// cancel leaves to the operator's per-operation fan-out, so an accepted
+// cancel makes no data plane call.
+func (s *pendingControlStorage) ApplyOperations() storage.ApplyOperationStore {
+	return &twoOperationListStore{}
+}
+
+type twoOperationListStore struct {
+	storage.ApplyOperationStore
+}
+
+func (s *twoOperationListStore) ListByApply(_ context.Context, applyID int64) ([]*storage.ApplyOperation, error) {
+	return []*storage.ApplyOperation{{ApplyID: applyID, Deployment: "us"}, {ApplyID: applyID, Deployment: "eu"}}, nil
+}
+
+// Every control command core reports an accepted command as its final answer:
+// it posts the acknowledgement and returns no retry and no error, so a durable
+// driver completes the delivery rather than running the command again. Each
+// operation's fixture is a command whose request is pending, carrying the
+// command, which every operation's intake accepts without a data plane call.
+func TestControlCommandCoreAcceptanceIsTerminal(t *testing.T) {
+	revertWindow := func(apply *storage.Apply) {
+		apply.Engine = storage.EnginePlanetScale
+		apply.DatabaseType = storage.DatabaseTypeVitess
+		apply.State = state.Apply.RevertWindow
+	}
+	fixtures := map[string]struct {
+		operation storage.ControlOperation
+		apply     func(*storage.Apply)
+		heading   string
+	}{
+		action.Stop: {
+			operation: storage.ControlOperationStop,
+			apply:     func(apply *storage.Apply) { apply.State = state.Apply.Running },
+			heading:   "## Stop Request Accepted",
+		},
+		action.Cancel: {
+			operation: storage.ControlOperationCancel,
+			apply:     func(apply *storage.Apply) { apply.State = state.Apply.Running },
+			heading:   "## Cancel Request Accepted",
+		},
+		action.Start: {
+			operation: storage.ControlOperationStart,
+			apply:     func(apply *storage.Apply) { apply.State = state.Apply.Stopped },
+			heading:   "## Start Request Accepted",
+		},
+		action.Release: {
+			operation: storage.ControlOperationRelease,
+			apply:     func(apply *storage.Apply) { apply.State = state.Apply.Paused },
+			heading:   "## Release Request Accepted",
+		},
+		action.Cutover: {
+			operation: storage.ControlOperationCutover,
+			apply:     func(apply *storage.Apply) { apply.State = state.Apply.WaitingForCutover },
+			heading:   "## Cutover Request Accepted",
+		},
+		action.SkipRevert: {
+			operation: storage.ControlOperationSkipRevert,
+			apply:     revertWindow,
+			heading:   "## Skip-Revert Request Accepted",
+		},
+		action.Revert: {
+			operation: storage.ControlOperationRevert,
+			apply:     revertWindow,
+			heading:   "## Revert Request Accepted",
+		},
+	}
+	cores := controlCommandCores()
+	require.Len(t, fixtures, len(cores), "every control command core needs an acceptance fixture")
+	for command, run := range cores {
+		t.Run(command, func(t *testing.T) {
+			fixture, ok := fixtures[command]
+			require.True(t, ok, "no acceptance fixture for %s", command)
+			apply := commandIDTestApply()
+			fixture.apply(apply)
+			result := durableControlCommandResult()
+			result.CommentID = 42
+			metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, result.CommentID))
+			require.NoError(t, err)
+			st := &pendingControlStorage{
+				planControlStorage: planControlStorage{applies: &planControlApplyStore{apply: apply}},
+				controls: &pendingControlStore{request: &storage.ApplyControlRequest{
+					ApplyID:     apply.ID,
+					Operation:   fixture.operation,
+					Status:      storage.ControlRequestPending,
+					RequestedBy: "github:testuser@octocat/hello-world#1",
+					Metadata:    metadata,
+				}},
+			}
+			client, mux := setupGitHubServer(t)
+			comments := recordComments(t, mux)
+			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+			h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+
+			retry, err := run(t.Context(), h, "testuser", result)
+
+			require.NoError(t, err)
+			assert.False(t, retry, "an accepted command must not be re-driven")
+			body := requireComment(t, comments, command+" acceptance comment")
+			assert.Contains(t, body, fixture.heading)
 		})
 	}
 }

@@ -116,6 +116,24 @@ func TestPlanChangedSincePRPlanCause(t *testing.T) {
 	assert.Equal(t, "The database changed since this PR's plan at 2026-11-30 01:41 UTC, so the apply plans different changes", cause.Heading)
 	assert.Equal(t, []string{"`events` (alter) is new"}, cause.Entries,
 		"the users change both plans carry is not listed")
+
+	// The plan of an earlier commit can differ because the push changed the
+	// files, so the heading does not say the database changed.
+	earlier := *shown
+	earlier.HeadSHA = "earlier-head"
+	assert.Equal(t, "This apply plans different changes from the PR's plan at 2026-11-30 01:41 UTC, made for an earlier commit",
+		planChangedSincePRPlanCause(&earlier, current).Heading)
+}
+
+// A plan comment covers an environment when its scope names it, whether the
+// comment covers every environment of the database or only some of them, and
+// never by a prefix of another environment's name.
+func TestPlanCommentScopeCovers(t *testing.T) {
+	assert.True(t, planCommentScopeCovers("production,staging", "staging"), "a comment of every environment covers each")
+	assert.True(t, planCommentScopeCovers("staging", "staging"), "a comment of one environment covers it")
+	assert.False(t, planCommentScopeCovers("production", "staging"), "a comment of another environment does not")
+	assert.False(t, planCommentScopeCovers("staging-eu", "staging"), "an environment whose name starts the same does not")
+	assert.False(t, planCommentScopeCovers("", "staging"), "a comment with no scope covers nothing")
 }
 
 // A plan whose tables read the same still differs from the PR's when a shard

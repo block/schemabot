@@ -741,6 +741,16 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// plan whose comment began posting but was never recorded as posted.
 	shown, shownErr := h.planThisPRShowedBefore(ctx, storedPlan)
 	switch {
+	case errors.Is(shownErr, errShownPlanCommentUntracked):
+		h.logger.Warn("automatic apply downgraded: this PR showed a plan of an earlier head that no tracked plan comment accounts for, so which plan the PR shows is unknown",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", planResp.PlanID, "head_sha", storedPlan.HeadSHA, "error", shownErr)
+		commentData.PendingManualConfirmation = true
+		commentData.PausedApplyCause = &templates.PausedApplyCauseData{
+			Heading: "SchemaBot could not confirm which plan this PR showed last",
+		}
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "PR plan comment untracked")
 	case shownErr != nil:
 		h.logger.Warn("automatic apply downgraded: could not read the plans this PR was shown",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,

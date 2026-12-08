@@ -439,7 +439,7 @@ func TestLocalClientPostgresCancelDuringCommitLeavesTheApplyFailed(t *testing.T)
 	t.Cleanup(func() { utils.CloseAndLog(client) })
 
 	const unknownOutcome = `whether the statement for "users" committed is unknown; inspect the target catalog before re-running`
-	reason := `cancel rejected: the PostgreSQL schema change failed before the cancel took effect: ` + unknownOutcome
+	reason := "Cancel rejected: the schema change for apply `task-add-column` had already failed: " + unknownOutcome
 	eng := &controlCaptureEngine{
 		cancelErr:      engine.NewSettledOutcomeError("%s", reason),
 		progressResult: &engine.ProgressResult{State: engine.StateFailed, ErrorMessage: unknownOutcome},
