@@ -3,7 +3,9 @@ package webhook
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -45,6 +47,19 @@ func controlCommandCores() map[string]func(ctx context.Context, h *Handler, requ
 			return h.revertCommandCore(ctx, repo, pr, installation, requestedBy, r)
 		},
 	}
+}
+
+// The tests in this file hold every control command core to the same
+// contract, so the cores they run must be every control operation
+// SchemaBot recognizes. A new operation fails here until its core is
+// listed, and then each test's own fixture check names what it is missing.
+func TestControlCommandCoresCoverEveryControlOperation(t *testing.T) {
+	var commands []string
+	for _, op := range storage.ControlOperations() {
+		commands = append(commands, op.Command())
+	}
+	assert.ElementsMatch(t, commands, slices.Collect(maps.Keys(controlCommandCores())),
+		"controlCommandCores must list exactly the operations in storage.ControlOperations()")
 }
 
 // durableControlCommandResult is planControlCommandResult as the durable
