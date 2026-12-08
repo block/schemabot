@@ -2177,13 +2177,15 @@ each statement the confirmed plan ran to the engine's record of the objects it a
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
 (`memberWorkDifference` and `objectsChangedSinceReview` in `pkg/webhook/apply_member_work.go`,
 called from `executeApply` in `pkg/webhook/apply_execute.go`).
-An automatic apply whose plan differs from the plan the PR last showed for the same head, or
-whose earlier plans cannot be read, waits for manual confirmation against a comment that names
-what changed. A plan comment's post is recorded before it is made, so a post whose outcome was
-not recorded also waits for confirmation (`planThisPRShowedBefore` and
-`planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from
-`applyCommandCore` in `pkg/webhook/apply_handlers.go`; `publishPlans` in
-`pkg/webhook/plan_comment_retire.go`).
+An automatic apply whose plan differs from the plan the PR last showed, or whose earlier plans
+cannot be read, waits for manual confirmation against a comment that names what changed. The plan
+the PR showed is the last one posted for the same head or, when the PR showed none of that head,
+the one behind the newest plan comment it still shows for the environment from an earlier head.
+A plan comment's post is recorded before it is made, so a post whose outcome was not recorded,
+or a plan the PR showed that no tracked comment accounts for, also waits for confirmation
+(`planThisPRShowedBefore`, `visiblePlanCommentCovering` and `planChangedSincePRPlanCause` in
+`pkg/webhook/apply_pr_plan_drift.go`, called from `applyCommandCore` in
+`pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the
