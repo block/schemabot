@@ -112,17 +112,21 @@ func (h *Handler) clearDeliveryCommandPlan(ctx context.Context, delivery *storag
 	}
 }
 
-// handOverDeliveryToApply clears the delivery's recorded plan before an
-// automatic apply goes on to run, since a recorded confirmation no longer
-// describes what a later attempt should resume. The write is lease-fenced, so
-// it also stops an attempt another driver displaced from running the apply.
-// On any failure nothing has been posted or run for this plan, so its pin is
-// released and the command stays retryable.
-func (h *Handler) handOverDeliveryToApply(ctx context.Context, repo string, pr int, database, dbType, environment, planID string, delivery *storage.WebhookEvent) error {
+// recordAutomaticApplyPlan records the plan an automatic apply pinned on its
+// durable delivery before the apply is announced or run, so an attempt that
+// stops before the apply is stored is resumed from the record as a pending
+// confirmation instead of being planned and run again. The write is
+// lease-fenced, so it also stops an attempt another driver displaced. On any
+// failure nothing has been posted or run for this plan and nothing names its
+// pin, so the pin is released and the command stays retryable.
+func (h *Handler) recordAutomaticApplyPlan(ctx context.Context, repo string, pr int, database, dbType, environment, planID string, delivery *storage.WebhookEvent) error {
 	if delivery == nil {
 		return nil
 	}
-	err := h.webhookEventStore().ClearCommandPlan(ctx, delivery.ID, delivery.LeaseToken)
+	err := h.webhookEventStore().RecordCommandPlan(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandPlan{
+		PlanID:    planID,
+		LockOwner: fmt.Sprintf("%s#%d", repo, pr),
+	})
 	if err == nil {
 		return nil
 	}
@@ -131,10 +135,84 @@ func (h *Handler) handOverDeliveryToApply(ctx context.Context, repo string, pr i
 	if isWebhookEventLeaseGone(err) {
 		h.logger.Warn("automatic apply not run: another driver owns the delivery and plans it again; releasing this attempt's pin", attrs...)
 	} else {
-		h.logger.Error("automatic apply not run: could not clear the delivery's recorded plan; releasing the pin and staying retryable", attrs...)
+		h.logger.Error("automatic apply not run: could not record its plan on the delivery; releasing the pin and staying retryable", attrs...)
 	}
-	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "delivery hand-over to the apply failed")
-	return fmt.Errorf("apply command hand over delivery %s to the apply of plan %s %s#%d: %w", delivery.DeliveryID, planID, repo, pr, err)
+	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "recording the automatic apply's plan on the delivery failed")
+	return fmt.Errorf("apply command record automatic apply plan %s on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
+}
+
+// markAutomaticApplyCommentPosting records on a durable delivery that the
+// comment announcing its automatic apply is about to be posted. The comment is
+// posted only when this returns nil.
+func (h *Handler) markAutomaticApplyCommentPosting(ctx context.Context, delivery *storage.WebhookEvent) error {
+	if delivery == nil {
+		return nil
+	}
+	if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandCommentAutomaticApply); err != nil {
+		return fmt.Errorf("mark automatic apply comment posting on delivery %s: %w", delivery.DeliveryID, err)
+	}
+	return nil
+}
+
+// handOverDeliveryToApply records on a durable delivery that the comment
+// announcing its automatic apply was posted, when it was, and then that the
+// recorded plan is handed over to run. The apply runs only when the hand-over
+// is recorded. Both writes are lease-fenced, so an attempt another driver
+// displaced runs nothing. A failure leaves the pin and the record in place:
+// the attempt that holds the delivery finds no apply stored against the pin
+// and asks for apply-confirm rather than running the apply on its own.
+func (h *Handler) handOverDeliveryToApply(ctx context.Context, repo string, pr int, database, dbType, environment, planID string, delivery *storage.WebhookEvent, commentID int64) error {
+	if delivery == nil {
+		return nil
+	}
+	attrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+		"plan_id", planID, "delivery_id", delivery.DeliveryID}
+	events := h.webhookEventStore()
+	if commentID != 0 {
+		if err := events.MarkCommandCommentPosted(ctx, delivery.ID, delivery.LeaseToken, commentID); err != nil {
+			if isWebhookEventLeaseGone(err) {
+				h.logger.Warn("automatic apply not run: another driver owns the delivery and asks for apply-confirm instead; the pin stays",
+					append(attrs, "comment_id", commentID, "error", err)...)
+				return fmt.Errorf("apply command record automatic apply comment %d on delivery %s %s#%d: %w", commentID, delivery.DeliveryID, repo, pr, err)
+			}
+			// The hand-over below is what decides whether the apply runs, so
+			// a comment whose post could not be recorded does not stop it.
+			h.logger.Error("automatic apply comment posted, but recording it on the delivery failed; the apply still runs once its hand-over is recorded",
+				append(attrs, "comment_id", commentID, "error", err)...)
+		}
+	}
+	if err := events.MarkCommandHandedOver(ctx, delivery.ID, delivery.LeaseToken); err != nil {
+		if isWebhookEventLeaseGone(err) {
+			h.logger.Warn("automatic apply not run: another driver owns the delivery and asks for apply-confirm instead; the pin stays",
+				append(attrs, "error", err)...)
+		} else {
+			h.logger.Error("automatic apply not run: could not record its hand-over on the delivery; the pin stays and the re-drive asks for apply-confirm",
+				append(attrs, "error", err)...)
+		}
+		return fmt.Errorf("apply command hand over delivery %s to the apply of plan %s %s#%d: %w", delivery.DeliveryID, planID, repo, pr, err)
+	}
+	return nil
+}
+
+// recordDowngradedConfirmation records on a durable delivery the re-plan an
+// automatic apply stopped on, with the pin it moves the confirmation from, and
+// marks the comment about to ask for apply-confirm against it. The comment is
+// posted only when this returns nil, so an attempt another driver displaced
+// posts nothing and moves no pin; the attempt that holds the delivery resumes
+// from whichever plan this one last recorded.
+func (h *Handler) recordDowngradedConfirmation(ctx context.Context, repo string, pr int, delivery *storage.WebhookEvent, postedPlanID, planID string) error {
+	events := h.webhookEventStore()
+	if err := events.RecordCommandPlan(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandPlan{
+		PlanID:             planID,
+		PriorPendingPlanID: postedPlanID,
+		LockOwner:          fmt.Sprintf("%s#%d", repo, pr),
+	}); err != nil {
+		return fmt.Errorf("record re-plan %s replacing pin %s on delivery %s: %w", planID, postedPlanID, delivery.DeliveryID, err)
+	}
+	if err := events.MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandCommentPendingConfirmation); err != nil {
+		return fmt.Errorf("mark pending confirmation comment posting for re-plan %s on delivery %s: %w", planID, delivery.DeliveryID, err)
+	}
+	return nil
 }
 
 // applyCommandOutOfDateMessage answers an apply whose recorded plan is no
@@ -154,9 +232,48 @@ func applyPinIntact(lock *storage.Lock, progress *storage.WebhookCommandProgress
 		lock.PendingPlanID == progress.PlanID
 }
 
+// Headings of a pending confirmation comment a re-drive rebuilds from
+// storage, one for each thing the earlier attempt recorded it was posting.
+const (
+	repostedConfirmationHeading = "This apply is waiting for confirmation, and SchemaBot posted this comment again because it could not confirm the first one reached the PR"
+	unknownCommentHeading       = "This apply is waiting for confirmation, and SchemaBot posted this comment because it could not tell which comment about this plan reached the PR"
+)
+
+// interruptedAutomaticApplyHeading heads the pending confirmation a re-drive
+// posts in place of an automatic apply that was interrupted before its apply
+// was stored.
+func interruptedAutomaticApplyHeading(environment string) string {
+	return "This automatic apply was interrupted before it started and did not run, so it now waits for " +
+		ui.CodeSpan("schemabot apply-confirm -e "+environment)
+}
+
 // resumeApplyCommand drives an apply delivery an earlier attempt already
-// pinned and recorded for apply-confirm. It never plans again and never pins:
-// the recorded plan is the only one this delivery may offer for confirmation.
+// pinned and recorded. It never plans again, never pins, and never runs an
+// apply: the recorded plan is the only one this delivery may offer, and only
+// for confirmation. The comment kind the earlier attempt recorded says which
+// comment the PR may show.
+//
+//   - A pending confirmation resumes as one (resumeApplyConfirmation).
+//   - An automatic apply, or a comment of unknown kind, resumes as an apply
+//     that may have been created (resumeUnconfirmedApply).
+func (h *Handler) resumeApplyCommand(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, requestedBy string, schemaResult *ghclient.SchemaRequestResult, result CommandResult) (bool, error) {
+	progress := result.Delivery.CommandProgress
+	database, dbType := schemaResult.Database, schemaResult.Type
+	attrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", result.Environment,
+		"command", action.Apply, "plan_id", progress.PlanID, "delivery_id", result.DeliveryID, "comment_kind", string(progress.CommentKind)}
+	lock, err := h.service.Storage().Locks().Get(ctx, database, dbType)
+	if err != nil {
+		h.logger.Error("failed to read the lock an earlier attempt pinned the apply's plan on; the delivery stays retryable", append(attrs, "error", err)...)
+		return true, fmt.Errorf("apply command read lock for recorded plan %s %s#%d database %s: %w", progress.PlanID, repo, pr, database, err)
+	}
+	if progress.CommentKind == storage.WebhookCommandCommentPendingConfirmation {
+		return h.resumeApplyConfirmation(ctx, client, repo, pr, installationID, requestedBy, schemaResult, result, lock, attrs)
+	}
+	return h.resumeUnconfirmedApply(ctx, client, repo, pr, installationID, requestedBy, schemaResult, result, lock, attrs)
+}
+
+// resumeApplyConfirmation resumes a delivery whose earlier attempt was posting
+// a pending confirmation.
 //
 //   - A lock that no longer pins the recorded plan under the recorded owner
 //     means the operator unlocked or another command pinned since, so the
@@ -166,22 +283,10 @@ func applyPinIntact(lock *storage.Lock, progress *storage.WebhookCommandProgress
 //     lock while that apply runs.
 //   - Otherwise the pending confirmation's comment is posted again from the
 //     stored plan.
-func (h *Handler) resumeApplyCommand(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, requestedBy string, schemaResult *ghclient.SchemaRequestResult, result CommandResult) (bool, error) {
+func (h *Handler) resumeApplyConfirmation(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, requestedBy string, schemaResult *ghclient.SchemaRequestResult, result CommandResult, lock *storage.Lock, attrs []any) (bool, error) {
 	progress := result.Delivery.CommandProgress
-	database, dbType, environment := schemaResult.Database, schemaResult.Type, result.Environment
-	attrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-		"command", action.Apply, "plan_id", progress.PlanID, "delivery_id", result.DeliveryID}
-	stor := h.service.Storage()
-	lock, err := stor.Locks().Get(ctx, database, dbType)
-	if err != nil {
-		h.logger.Error("failed to read the lock an earlier attempt pinned the apply's plan on; the delivery stays retryable", append(attrs, "error", err)...)
-		return true, fmt.Errorf("apply command read lock for recorded plan %s %s#%d database %s: %w", progress.PlanID, repo, pr, database, err)
-	}
 	if !applyPinIntact(lock, progress) {
-		h.logger.Info("apply delivery re-driven after its pinned plan stopped being the pending confirmation; answering that the plan is out of date and leaving the lock as it is",
-			append(attrs, "lock_owner", progress.LockOwner, "lock_present", lock != nil)...)
-		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-			applyCommandOutOfDateMessage(database, environment, templates.ApplyCommand(environment, result.Database, applyCommandOptionsOf(result))))
+		h.answerApplyPinOutOfDate(repo, pr, installationID, requestedBy, schemaResult.Database, result, lock, attrs)
 		return false, nil
 	}
 	if progress.CommentPostedAt != nil {
@@ -193,7 +298,71 @@ func (h *Handler) resumeApplyCommand(ctx context.Context, client *ghclient.Insta
 	// on the PR. Posting again risks a duplicate comment; not posting risks a
 	// pinned plan nobody was shown, which apply-confirm would still run. A
 	// duplicate is the lesser harm, so the comment is posted again.
-	body, rebuildable, err := h.storedPendingConfirmationComment(ctx, client, repo, pr, schemaResult, lock, progress.PlanID, requestedBy, result)
+	h.logger.Info("apply delivery re-driven before its pending confirmation comment was recorded as posted; posting it again from the stored plan",
+		append(attrs, "comment_posting_started", progress.CommentPostingAt != nil)...)
+	return h.postStoredPendingConfirmation(ctx, client, repo, pr, installationID, requestedBy, schemaResult, result, lock, repostedConfirmationHeading, attrs)
+}
+
+// resumeUnconfirmedApply resumes a delivery whose earlier attempt recorded
+// an automatic apply, or a comment of unknown kind, which a release that did
+// not record the kind leaves. Either may have gone on to create the apply,
+// and the applies created against the recorded pin tell whether it did.
+//
+//   - An apply stored against the pin means it ran, so the attempt completes
+//     silently: the apply's own progress comment and check answer the PR.
+//   - A lock that no longer pins the recorded plan under the recorded owner
+//     answers that the plan is out of date, as a pending confirmation does.
+//   - Otherwise no apply exists, and none is run now: the PR may show a
+//     comment announcing an apply that never started, or no comment at all,
+//     and running it this late would apply a plan nobody may still be
+//     watching. The pinned plan is posted from storage as a pending
+//     confirmation instead, whatever the earlier attempt recorded about its
+//     comment, so the operator decides with apply-confirm.
+func (h *Handler) resumeUnconfirmedApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, requestedBy string, schemaResult *ghclient.SchemaRequestResult, result CommandResult, lock *storage.Lock, attrs []any) (bool, error) {
+	progress := result.Delivery.CommandProgress
+	if lock != nil {
+		applies, err := h.service.Storage().Applies().GetByLockAndPendingPlan(ctx, lock.ID, progress.PlanID)
+		if err != nil {
+			h.logger.Error("failed to look up the apply an earlier attempt may have created from its pinned plan; the delivery stays retryable", append(attrs, "error", err)...)
+			return true, fmt.Errorf("apply command look up applies of recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+		}
+		if len(applies) > 0 {
+			h.logger.Info("apply delivery re-driven after its apply was stored; completing without posting, since the apply's own comment and check answer the PR",
+				append(attrs, "apply_id", applies[0].ApplyIdentifier, "handed_over", progress.HandedOverAt != nil)...)
+			return false, nil
+		}
+	}
+	if !applyPinIntact(lock, progress) {
+		h.answerApplyPinOutOfDate(repo, pr, installationID, requestedBy, schemaResult.Database, result, lock, attrs)
+		return false, nil
+	}
+	heading := unknownCommentHeading
+	if progress.CommentKind == storage.WebhookCommandCommentAutomaticApply {
+		heading = interruptedAutomaticApplyHeading(result.Environment)
+	}
+	h.logger.Info("apply delivery re-driven with no apply stored against its pinned plan; asking for apply-confirm instead of running the apply",
+		append(attrs, "comment_posting_started", progress.CommentPostingAt != nil, "comment_posted", progress.CommentPostedAt != nil,
+			"handed_over", progress.HandedOverAt != nil)...)
+	return h.postStoredPendingConfirmation(ctx, client, repo, pr, installationID, requestedBy, schemaResult, result, lock, heading, attrs)
+}
+
+// answerApplyPinOutOfDate answers a re-driven apply whose recorded plan the
+// lock no longer pins under the recorded owner, and leaves the lock as it is.
+func (h *Handler) answerApplyPinOutOfDate(repo string, pr int, installationID int64, requestedBy, database string, result CommandResult, lock *storage.Lock, attrs []any) {
+	progress := result.Delivery.CommandProgress
+	h.logger.Info("apply delivery re-driven after its pinned plan stopped being the pending confirmation; answering that the plan is out of date and leaving the lock as it is",
+		append(attrs, "lock_owner", progress.LockOwner, "lock_present", lock != nil)...)
+	h.postCommandError(repo, pr, installationID, action.Apply, result.Environment, requestedBy,
+		applyCommandOutOfDateMessage(database, result.Environment, templates.ApplyCommand(result.Environment, result.Database, applyCommandOptionsOf(result))))
+}
+
+// postStoredPendingConfirmation posts the recorded plan's pending
+// confirmation, rebuilt from storage under heading, for a pin the caller
+// found intact.
+func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, requestedBy string, schemaResult *ghclient.SchemaRequestResult, result CommandResult, lock *storage.Lock, heading string, attrs []any) (bool, error) {
+	progress := result.Delivery.CommandProgress
+	database, dbType, environment := schemaResult.Database, schemaResult.Type, result.Environment
+	body, rebuildable, err := h.storedPendingConfirmationComment(ctx, client, repo, pr, schemaResult, lock, progress.PlanID, requestedBy, result, heading)
 	if err != nil {
 		h.logger.Error("failed to rebuild the pending confirmation comment from storage; the delivery stays retryable", append(attrs, "error", err)...)
 		return true, fmt.Errorf("apply command rebuild comment for recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
@@ -201,16 +370,18 @@ func (h *Handler) resumeApplyCommand(ctx context.Context, client *ghclient.Insta
 	if !rebuildable {
 		// The comment disclosed what storage does not keep, so a rebuilt one
 		// would show less than apply-confirm runs. The pin does not outlive a
-		// comment nobody may have seen, so it is released and the retry plans
-		// from the top.
-		h.logger.Warn("apply delivery re-driven before its pending confirmation comment was recorded as posted, and that comment cannot be rebuilt from storage; releasing the pin so the retry plans again",
+		// comment nobody may have seen, so it is released. The delivery is not
+		// retried: a retry plans from the top, and a plan with nothing to stop
+		// for runs as an automatic apply, which a late re-drive must never
+		// start without a human. The operator is told to apply again instead.
+		h.logger.Warn("apply delivery re-driven, and the pending confirmation comment of its pinned plan cannot be rebuilt from storage; releasing the pin and answering that the plan is out of date",
 			attrs...)
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, progress.PlanID, "pending confirmation comment cannot be rebuilt from storage")
 		h.clearDeliveryCommandPlan(ctx, result.Delivery, attrs)
-		return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, so the pin was released to plan again", progress.PlanID, repo, pr)
+		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
+			applyCommandOutOfDateMessage(database, environment, templates.ApplyCommand(environment, result.Database, applyCommandOptionsOf(result))))
+		return false, nil
 	}
-	h.logger.Info("apply delivery re-driven before its pending confirmation comment was recorded as posted; posting it again from the stored plan",
-		append(attrs, "comment_posting_started", progress.CommentPostingAt != nil)...)
 	if err := h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, result.Delivery, database, dbType, environment, progress.PlanID, body,
 		"re-driven pending confirmation post failure"); err != nil {
 		return true, fmt.Errorf("apply command post recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
@@ -221,11 +392,12 @@ func (h *Handler) resumeApplyCommand(ctx context.Context, client *ghclient.Insta
 // storedPendingConfirmationComment renders the pending confirmation comment
 // for a stored plan of one target. Lint warnings and the reason the apply
 // stopped are not stored with a plan, so the comment omits the warnings and
-// says only that it is posted again; the statements and unsafe changes, which
-// apply-confirm gates on, come from the stored plan. It reports false when the
-// first comment disclosed something storage does not keep: the plans of the
-// other rollout targets, or an unfinished copy the apply discards.
-func (h *Handler) storedPendingConfirmationComment(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemaResult *ghclient.SchemaRequestResult, lock *storage.Lock, planID, requestedBy string, result CommandResult) (string, bool, error) {
+// says only why it is posted now, under heading; the statements and unsafe
+// changes, which apply-confirm gates on, come from the stored plan. It reports
+// false when the first comment disclosed something storage does not keep: the
+// plans of the other rollout targets, or an unfinished copy the apply
+// discards.
+func (h *Handler) storedPendingConfirmationComment(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemaResult *ghclient.SchemaRequestResult, lock *storage.Lock, planID, requestedBy string, result CommandResult, heading string) (string, bool, error) {
 	if len(lock.DisclosedCopies) > 0 {
 		return "", false, nil
 	}
@@ -259,8 +431,6 @@ func (h *Handler) storedPendingConfirmationComment(ctx context.Context, client *
 	commentData.SkipRevert = result.SkipRevert
 	commentData.AllowUnsafe = result.AllowUnsafe
 	commentData.PendingManualConfirmation = true
-	commentData.PausedApplyCause = &templates.PausedApplyCauseData{
-		Heading: "This apply is waiting for confirmation, and SchemaBot posted this comment again because it could not confirm the first one reached the PR",
-	}
+	commentData.PausedApplyCause = &templates.PausedApplyCauseData{Heading: heading}
 	return templates.RenderPlanComment(commentData), true, nil
 }

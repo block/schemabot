@@ -325,10 +325,13 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 pin and comment progress its delivery's row records, under the row's lease, rather than planning
 and pinning again (`resumeRollbackCommand` and `postPinnedRollbackPlan` in
 `pkg/webhook/rollback.go`). A re-driven `apply` that stopped for apply-confirm resumes the same
-way from its recorded pending confirmation, and an apply that goes on to run clears the record
-first, so its re-drive plans from the top (`resumeApplyCommand`,
-`postRecordedPendingConfirmation` and `handOverDeliveryToApply` in
-`pkg/webhook/apply_redrive.go`).
+way from its recorded pending confirmation. An automatic apply records its plan, its comment and
+its hand-over under the lease before it runs, so a displaced attempt runs nothing, and a re-drive
+never runs the apply: it completes silently when an apply is stored against the recorded pin and
+otherwise posts the pinned plan as a pending confirmation (`resumeApplyCommand`,
+`resumeUnconfirmedApply`, `postRecordedPendingConfirmation`, `recordAutomaticApplyPlan` and
+`handOverDeliveryToApply` in `pkg/webhook/apply_redrive.go`, over
+`ApplyStore.GetByLockAndPendingPlan`).
 
 ### AV-8: Untrusted text never reaches operator surfaces raw
 
@@ -2212,7 +2215,12 @@ those changes: when that comment cannot be posted, `rollback` withdraws its pin 
 `LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
 posts that comment again from storage only when storage holds everything the comment disclosed,
-releasing the pin otherwise (`storedPendingConfirmationComment`). On the data plane, apply admission requires the opt-in for the
+releasing the pin and answering that the plan is out of date otherwise, never planning again
+(`storedPendingConfirmationComment` and `postStoredPendingConfirmation`). A re-driven automatic apply with
+no apply stored against its pin asks for apply-confirm on that pin's plan rather than running
+it (`resumeUnconfirmedApply`), and an automatic apply that stops on its re-plan records the
+re-plan on its delivery before the comment that asks for confirmation (`postAutoConfirmDowngrade`
+in `pkg/webhook/apply_execute.go`). On the data plane, apply admission requires the opt-in for the
 applying deployment's own re-planned unsafe verdicts, stamped onto the materialized plan and the
 dispatch scope, a shard dispatch attaching or creating from a stored plan row re-planned against
 its own shard and stamped with that shard's verdict, and a shard dispatch this deployment cannot
