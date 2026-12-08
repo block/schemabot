@@ -1244,7 +1244,7 @@ ALTER TABLE orders
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `users`: changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
+- `users`: changes the type of a column that view "public"."user_emails" reads. Outside SchemaBot, in one transaction:
   1. Drop the view.
   2. Change the column.
   3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
@@ -4781,7 +4781,7 @@ Options: ⏸️ Defer Cutover
 📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
-  - orders: changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
+  - orders: changes the type of a column that view "public"."order_totals" reads. Outside SchemaBot, in one transaction:
       1. Drop the view.
       2. Change the column.
       3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.

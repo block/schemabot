@@ -614,7 +614,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ALTER COLUMN email TYPE citext", engine.JoinBlockedCauses([]string{
-			engine.BlockedCauseWithSteps(`statement for table "users" is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:`, []string{
+			engine.BlockedCauseWithSteps(`statement for table "users" is refused: it changes the type of a column that view "public"."user_emails" reads. Outside SchemaBot, in one transaction:`, []string{
 				"Drop the view.",
 				"Change the column.",
 				"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
