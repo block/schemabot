@@ -264,6 +264,13 @@ func TestConnectionDSN_RequirePQTLS(t *testing.T) {
 
 	_, err = ConnectionDSN("root:secret@tcp(localhost:3306)/app?requirePQTLS=true")
 	require.ErrorContains(t, err, "requirePQTLS")
+
+	// The requirement is opt-in. A driver release that turned it on by
+	// default would refuse every DSN without verified TLS, such as a local
+	// plaintext target, so it has to fail here first.
+	plain, err := mysql.ParseDSN("root:secret@tcp(localhost:3306)/app")
+	require.NoError(t, err)
+	assert.False(t, plain.RequirePQTLS, "a DSN that does not ask for post-quantum TLS must not require it")
 }
 
 func TestConnectionDSN_WithConnectTimeout(t *testing.T) {

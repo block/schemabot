@@ -125,6 +125,18 @@ func TestResolveConnectorRejectsBadDSN(t *testing.T) {
 	require.Error(t, err)
 }
 
+// The reloadable storage pool dials through resolveConnector rather than
+// Open, so it must keep a post-quantum TLS requirement the same way: an RDS
+// DSN that asks for it builds a connector, and a host that would connect
+// without TLS is refused.
+func TestResolveConnectorRequirePQTLS(t *testing.T) {
+	_, err := resolveConnector("spirit:secret@tcp(database.cluster-abc123.us-west-2.rds.amazonaws.com:3306)/app?requirePQTLS=true", WithUTCSession())
+	require.NoError(t, err)
+
+	_, err = resolveConnector("root:secret@tcp(localhost:3306)/app?requirePQTLS=true")
+	require.ErrorContains(t, err, "requirePQTLS")
+}
+
 // The reloadable storage pool must reach an RDS host *with TLS* — not merely
 // open. This is the case that was broken and could not be seen: `tls=rds` is a
 // name, and a name only resolves inside the registry of the driver package
