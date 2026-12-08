@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // memberNamesInlineLimit caps how many member names a group heading names
@@ -41,7 +42,8 @@ func RolloutNoun(rollout *apitypes.PlanRolloutResponse) presentation.Noun {
 
 // WriteRolloutAttention writes the members an apply cannot run on as
 // planned, ahead of the plans, so they are read before the plans that do not
-// cover them.
+// cover them. The member and what it needs are the server's, so both stay on
+// the member's line without their control runes.
 func WriteRolloutAttention(noun presentation.Noun, attention []*apitypes.PlanMemberAttentionResponse) {
 	if len(attention) == 0 {
 		return
@@ -52,7 +54,7 @@ func WriteRolloutAttention(noun presentation.Noun, attention []*apitypes.PlanMem
 	}
 	fmt.Printf("%s%s %d %s %s attention before an apply can run on %s:%s\n", ANSIYellow(), glyph.Attention, len(attention), word, verb, pronoun, ANSIReset())
 	for _, a := range attention {
-		fmt.Printf("  • %s — %s\n", a.Member, a.Detail)
+		fmt.Printf("  • %s — %s\n", ui.TerminalSafeLine(a.Member), ui.TerminalSafeInline(a.Detail))
 	}
 	fmt.Println()
 }
@@ -66,7 +68,11 @@ func WriteRolloutAttention(noun presentation.Noun, attention []*apitypes.PlanMem
 // One blank line separates the heading from what follows. A plan that opens
 // on a namespace header brings that line itself, so opensOnNamespaceHeader
 // leaves it to the header rather than stacking a second one above it.
+//
+// The member names are the server's, so their control runes are removed
+// before they are measured against the line.
 func FormatRolloutGroupHeading(noun presentation.Noun, members []string, total int, opensOnNamespaceHeader bool) string {
+	members = terminalSafeEach(members, ui.TerminalSafeLine)
 	var b strings.Builder
 	if heading, ok := inlineGroupHeading(noun, members); ok {
 		fmt.Fprintf(&b, "%s%s%s\n", ANSIBold(), heading, ANSIReset())

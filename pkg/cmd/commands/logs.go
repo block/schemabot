@@ -629,8 +629,8 @@ func isRetryableFollowFailure(err error) bool {
 
 // printLogs formats and prints log entries. An entry's level, message and
 // states are relayed from the engine and the database, so control runes are
-// removed from them; the colors around the timestamp and the level are the
-// CLI's own and are added afterwards.
+// removed from them, and a state stays on the entry's line; the colors around
+// the timestamp and the level are the CLI's own and are added afterwards.
 func printLogs(logs []*client.LogEntry) {
 	for _, log := range logs {
 		ts := webhooktemplates.LogEntryTimestamp(log.CreatedAt)
@@ -643,7 +643,7 @@ func printLogs(logs []*client.LogEntry) {
 
 		// Add state transition info if present
 		if log.OldState != "" && log.NewState != "" {
-			msg = fmt.Sprintf("%s [%s -> %s]", msg, log.OldState, log.NewState)
+			msg = fmt.Sprintf("%s [%s -> %s]", msg, ui.TerminalSafeLine(log.OldState), ui.TerminalSafeLine(log.NewState))
 		}
 
 		// Print formatted log line

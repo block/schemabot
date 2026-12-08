@@ -3,14 +3,18 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -77,16 +81,69 @@ func hostile[T any]() *T {
 	return v
 }
 
-// assertNoServerControlRunes checks that the only escapes in output are the
-// CLI's own colors, and that the hostile text reached the output, cleaned, so
-// the check is not passing on output that never showed it.
-func assertNoServerControlRunes(t *testing.T, output string) {
-	t.Helper()
-	plain := cliColorPattern.ReplaceAllString(output, "")
-	assert.Contains(t, plain, "]8;;evil", "the rendering showed none of the server's text")
-	for _, control := range []string{"\x1b", "\x07", "\r", "\u009b", "\u202e"} {
-		assert.NotContains(t, plain, control)
+// setEveryField sets each field called name, in every struct v holds at any
+// depth, to value. A case uses it to print a field across lines on purpose
+// (hostileMultilineText), or to set the flag or the value that picks a
+// rendering branch, wherever in the response the field sits.
+func setEveryField(v reflect.Value, name string, value any) {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if !v.IsNil() {
+			setEveryField(v.Elem(), name, value)
+		}
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if !v.Type().Field(i).IsExported() {
+				continue
+			}
+			if v.Type().Field(i).Name == name {
+				v.Field(i).Set(reflect.ValueOf(value))
+				continue
+			}
+			setEveryField(v.Field(i), name, value)
+		}
+	case reflect.Slice:
+		for i := 0; i < v.Len(); i++ {
+			setEveryField(v.Index(i), name, value)
+		}
+	default:
+		// Maps hold no struct a renderer reads a field of by name.
 	}
+}
+
+// hostileMultilineText is hostileServerText for a field a renderer prints
+// across lines on purpose, such as a statement, a diff, an error message or a
+// log message, where the line break is kept. It clears with "[3J" where
+// hostileServerText clears with "[2J", so a kept break here is told apart from
+// one leaked out of a value that belongs on one line.
+const hostileMultilineText = "x\x1b]8;;evil\x07\x1b[3J\r\n\u009b\u202ey"
+
+// leakedLineEnd is how a line ends when a line break in hostileServerText
+// reached the output: the value did not stay on the line it was printed on.
+const leakedLineEnd = "[2J"
+
+// cliEscapePattern matches the escapes the CLI writes itself: its colors and
+// its OSC 8 hyperlinks, which end in ST. The hostile text ends its hyperlink
+// in BEL, so it is never mistaken for one of the CLI's.
+var cliEscapePattern = regexp.MustCompile("\x1b\\[[0-9;]*m|\x1b\\]8;;[^\x1b\x07]*\x1b\\\\")
+
+// assertTerminalSafe checks that the hostile text reached the output, so the
+// check is not passing on output that never showed it, and reached it
+// cleaned: no control rune outside the CLI's own escapes, and no line break
+// left by a value that belongs on one line. Only a field set to
+// hostileMultilineText may keep its break. It reports each line that fails, so
+// a failure names the output that needs a cleaner.
+func assertTerminalSafe(t *testing.T, output string) {
+	t.Helper()
+	plain := cliEscapePattern.ReplaceAllString(output, "")
+	assert.Contains(t, plain, "]8;;evil", "the rendering showed none of the server's text")
+	var unsafe []string
+	for line := range strings.SplitSeq(plain, "\n") {
+		if strings.ContainsAny(line, "\x1b\x07\r\u009b\u202e") || strings.HasSuffix(line, leakedLineEnd) {
+			unsafe = append(unsafe, strconv.Quote(line))
+		}
+	}
+	assert.Empty(t, unsafe, "these lines hold a control rune, or end where a value that belongs on one line broke")
 }
 
 // hostileProgressMetadata is progress display metadata with hostile text
@@ -100,7 +157,7 @@ func hostileProgressMetadata(t *testing.T) map[string]string {
 	vschema, err := apitypes.EncodeVSchemaChanges([]apitypes.VSchemaChange{{
 		Namespace: hostileServerText,
 		Status:    hostileServerText,
-		Diff:      hostileServerText,
+		Diff:      hostileMultilineText,
 	}})
 	require.NoError(t, err)
 	return map[string]string{
@@ -124,6 +181,9 @@ func hostileProgress(t *testing.T, applyState string, sharded bool, operations i
 	t.Helper()
 	result := hostile[apitypes.ProgressResponse]()
 	result.Metadata = hostileProgressMetadata(t)
+	result.Metadata[apitypes.ProgressStatementMetadataKey] = hostileMultilineText
+	setEveryField(reflect.ValueOf(result), "DDL", hostileMultilineText)
+	setEveryField(reflect.ValueOf(result), "ErrorMessage", hostileMultilineText)
 	result.Sharded = sharded
 	result.Operations = result.Operations[:operations]
 	if applyState == "" {
@@ -145,7 +205,8 @@ func hostileProgress(t *testing.T, applyState string, sharded bool, operations i
 // Every identifier and message the server sends back for a human to read,
 // such as a table, a database, a deployment, a shard or an apply ID, reaches
 // the operator's terminal without its control runes, whichever field it is
-// in: the only escapes left in the output are the CLI's own colors. The
+// in: the only escapes left in the output are the CLI's own, and only a
+// statement, a diff or a message keeps its line breaks. The
 // responses are filled field by field by reflection, so a field added later is
 // checked without this test changing; the engine metadata progress prints, such
 // as the deploy request URL, is filled key by key. It covers progress (the
@@ -186,19 +247,19 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 					output := captureOutput(t, func() {
 						templates.WriteProgress(templates.ParseProgressResponse(result))
 					})
-					assertNoServerControlRunes(t, output)
+					assertTerminalSafe(t, output)
 				})
 				t.Run("watch "+name, func(t *testing.T) {
 					result := hostileProgress(t, applyState, sharded, operations)
 					m, _ := NewWatchModel("http://localhost:8080", "", "", false).Update(parseProgressResult(result))
-					assertNoServerControlRunes(t, m.View().Content)
+					assertTerminalSafe(t, m.View().Content)
 				})
 				t.Run("watch with its apply ID "+name, func(t *testing.T) {
 					result := hostileProgress(t, applyState, sharded, operations)
 					model := NewWatchModel("http://localhost:8080", "", hostileServerText, false)
 					model.applyID = hostileServerText
 					m, _ := model.Update(parseProgressResult(result))
-					assertNoServerControlRunes(t, m.View().Content)
+					assertTerminalSafe(t, m.View().Content)
 				})
 			}
 		}
@@ -234,7 +295,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 				output := captureOutput(t, func() {
 					templates.WriteStatusList(view(cmd, result))
 				})
-				assertNoServerControlRunes(t, output)
+				assertTerminalSafe(t, output)
 			})
 		}
 	}
@@ -248,14 +309,14 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			}
 			templates.WriteDatabaseHistory(templates.DatabaseHistoryData{Database: "orders", Applies: applies})
 		})
-		assertNoServerControlRunes(t, output)
+		assertTerminalSafe(t, output)
 	})
 
 	t.Run("databases", func(t *testing.T) {
 		result := hostile[apitypes.DatabaseListResponse]()
 		var output bytes.Buffer
 		require.NoError(t, writeDatabaseList(&output, result, ""))
-		assertNoServerControlRunes(t, output.String())
+		assertTerminalSafe(t, output.String())
 	})
 
 	for _, activeState := range []string{"", state.Apply.WaitingForCutover} {
@@ -270,7 +331,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 				})
 				require.Error(t, err)
 			})
-			assertNoServerControlRunes(t, output)
+			assertTerminalSafe(t, output)
 		})
 	}
 
@@ -278,7 +339,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 		output := captureOutput(t, func() {
 			templates.WriteRunningApplyNotice(hostile[apitypes.RunningApplyResponse](), hostileServerText, true)
 		})
-		assertNoServerControlRunes(t, output)
+		assertTerminalSafe(t, output)
 	})
 
 	t.Run("stored plan header", func(t *testing.T) {
@@ -288,7 +349,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			writeStoredPlanHeader(result)
 		})
 		require.NotEmpty(t, output)
-		assertNoServerControlRunes(t, output)
+		assertTerminalSafe(t, output)
 	})
 
 	checksViews := map[string]func(response *apitypes.ChecksInspectResponse){
@@ -331,12 +392,13 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			view(response)
 			var output bytes.Buffer
 			require.NoError(t, renderChecksInspection(&output, response))
-			assertNoServerControlRunes(t, output.String())
+			assertTerminalSafe(t, output.String())
 		})
 	}
 
 	hostileStorageReport := func() *apitypes.StorageSchemaReport {
 		report := hostile[apitypes.StorageSchemaReport]()
+		setEveryField(reflect.ValueOf(report), "DDL", hostileMultilineText)
 		report.Dialect = string(schema.DialectMySQL)
 		for _, statements := range [][]apitypes.StorageSchemaStatement{report.Outstanding, report.Destructive, report.Manual} {
 			for i := range statements {
@@ -376,7 +438,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 				err = view()
 			})
 			require.NoError(t, err)
-			assertNoServerControlRunes(t, output)
+			assertTerminalSafe(t, output)
 		})
 	}
 
@@ -386,6 +448,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			for _, entry := range source.Logs {
 				// Metadata is raw JSON, which the filler cannot make valid.
 				entry.Metadata = nil
+				entry.Message = hostileMultilineText
 			}
 		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -398,7 +461,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			err = showDeploymentLogs(t.Context(), server.URL, "apply-a", "region-a", client.LogScope{}, 10, false)
 		})
 		require.NoError(t, err)
-		assertNoServerControlRunes(t, output)
+		assertTerminalSafe(t, output)
 	})
 }
 
@@ -501,7 +564,7 @@ func TestWatchEndLinesDropTerminalEscapesFromServerText(t *testing.T) {
 		"no active change": noActiveChangeError(hostileServerText, hostileServerText).Error(),
 	} {
 		t.Run(name, func(t *testing.T) {
-			assertNoServerControlRunes(t, output)
+			assertTerminalSafe(t, output)
 		})
 	}
 }
@@ -548,6 +611,209 @@ func TestProgressDDLDropsControlsDecodedFromSQLEscapes(t *testing.T) {
 			plain := cliColorPattern.ReplaceAllString(output, "")
 			assert.Contains(t, plain, "note", "the statement is shown")
 			assert.NotContains(t, plain, tc.decoded)
+		})
+	}
+}
+
+// serveHostileJSON serves body as JSON at path, and fails the test on any
+// other request.
+func serveHostileJSON(t *testing.T, path string, body any) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(body))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// hostilePlan is a plan response with every string hostile and its
+// statements, notes and lint advice multi-line, so each part of the plan output is reached:
+// errors when withErrors is set, otherwise its changes, and a rollout's
+// groups when rollout is set. Each of fields is set wherever it appears, to pick
+// a branch such as an unsafe or a refused change.
+func hostilePlan(engine string, withErrors, rollout bool, fields map[string]any) *apitypes.PlanResponse {
+	result := hostile[apitypes.PlanResponse]()
+	result.Engine = engine
+	result.NarrowedTo = ""
+	if !rollout {
+		result.Rollout = nil
+	}
+	result.Errors = nil
+	if withErrors {
+		result.Errors = []string{hostileMultilineText, hostileMultilineText}
+	}
+	setEveryField(reflect.ValueOf(result), "DDL", hostileMultilineText)
+	setEveryField(reflect.ValueOf(result), "Suggestion", hostileMultilineText)
+	// A note's line breaks list its steps.
+	setEveryField(reflect.ValueOf(result), "Notes", []string{hostileMultilineText, hostileMultilineText})
+	for name, value := range fields {
+		setEveryField(reflect.ValueOf(result), name, value)
+	}
+	return result
+}
+
+// Every human-readable surface the CLI prints a plan, an apply's control
+// results, locks, stored plans or logs on reaches the terminal without the
+// control runes of the text the server sent: schema text from the PR (table
+// names, statements, lint findings, plan errors), the server's own messages,
+// and the identifiers it echoes back. Each response is filled field by field
+// by reflection, so a field added to it later is checked without this test
+// changing. A surface added to the CLI gets an entry here, rendered from a
+// response built with hostile; a field printed across lines on purpose is set
+// to hostileMultilineText, and every other value must stay on its line.
+func TestTerminalOutputDropsControlRunesFromServerText(t *testing.T) {
+	setHyperlinks(t, true)
+	renderers := map[string]func(t *testing.T) string{}
+
+	for _, engine := range []string{"spirit", "planetscale"} {
+		for _, isApply := range []bool{false, true} {
+			unsafe := map[string]any{"IsUnsafe": true, "ChangeType": "drop_table"}
+			refused := map[string]any{"ExecutionMode": "blocked"}
+			// shows is a line the case's branch prints, so the case fails if
+			// the plan stops reaching that branch.
+			for name, variant := range map[string]struct {
+				plan  func() *apitypes.PlanResponse
+				shows string
+			}{
+				"errors":          {func() *apitypes.PlanResponse { return hostilePlan(engine, true, false, nil) }, "Errors:"},
+				"changes":         {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, nil) }, "📋 Plan:"},
+				"unsafe changes":  {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, unsafe) }, "Unsafe Changes Detected"},
+				"refused changes": {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, refused) }, "the engine refuses to execute"},
+				"rollout":         {func() *apitypes.PlanResponse { return hostilePlan(engine, false, true, nil) }, "📊 Table sizes:"},
+				"rollout unsafe":  {func() *apitypes.PlanResponse { return hostilePlan(engine, false, true, unsafe) }, "Unsafe Changes Detected"},
+				"rollout errors":  {func() *apitypes.PlanResponse { return hostilePlan(engine, true, true, nil) }, "need attention"},
+			} {
+				if isApply && strings.Contains(variant.shows, "Unsafe") {
+					// An apply prints its own consent prompt for unsafe changes.
+					variant.shows = "📋 Plan:"
+				}
+				label := fmt.Sprintf("plan %s %s apply=%t", name, engine, isApply)
+				renderers[label] = func(t *testing.T) string {
+					output := captureOutput(t, func() {
+						OutputPlanResult(variant.plan(), "orders", "staging", "schema", isApply)
+					})
+					require.Contains(t, output, variant.shows)
+					return output
+				}
+			}
+		}
+		renderers["apply refused for unsafe changes "+engine] = func(t *testing.T) string {
+			plan := hostilePlan(engine, false, false, map[string]any{"IsUnsafe": true, "ChangeType": "drop_table"})
+			return captureOutput(t, func() {
+				err := blockUnsafeApply(plan, "orders", "staging", "schema", "", "", OutputFormatInteractive)
+				require.ErrorIs(t, err, ErrSilent)
+			})
+		}
+	}
+
+	renderers["lint"] = func(t *testing.T) string {
+		warnings := *hostile[[]apitypes.LintViolationResponse]()
+		for i := range warnings {
+			warnings[i].Suggestion = hostileMultilineText
+		}
+		return captureOutput(t, func() { templates.WriteLintViolations(warnings) })
+	}
+
+	renderers["apply and rollback plan errors"] = func(t *testing.T) string {
+		return captureOutput(t, func() {
+			err := planErrorsRefusal("plan", []string{hostileMultilineText, hostileMultilineText}, OutputFormatInteractive)
+			require.Error(t, err)
+		})
+	}
+
+	renderers["cutover on a complete schema change"] = func(t *testing.T) string {
+		tables := *hostile[[]*apitypes.TableProgressResponse]()
+		for _, table := range tables {
+			table.DDL = hostileMultilineText
+		}
+		server, _ := serveControlTestStub(t, controlTestStub{
+			applyState:  state.Apply.Completed,
+			controlPath: "/api/cutover",
+			tables:      tables,
+		})
+		cmd := CutoverCmd{ControlFlags: controlTestFlags()}
+		return captureOutput(t, func() {
+			require.NoError(t, cmd.Run(t.Context(), &Globals{Endpoint: server.URL}))
+		})
+	}
+
+	controlResults := map[string]func(err error) tea.Msg{
+		"start":       func(err error) tea.Msg { return deployResultMsg{err: err} },
+		"cutover":     func(err error) tea.Msg { return cutoverResultMsg{err: err} },
+		"stop":        func(err error) tea.Msg { return stopResultMsg{err: err} },
+		"skip-revert": func(err error) tea.Msg { return stopResultMsg{err: err} },
+	}
+	controlErrors := map[string]func() error{
+		"error": func() error { return errors.New(hostileServerText) },
+		"refusal": func() error {
+			return &client.APIError{Status: http.StatusConflict, ErrorCode: apitypes.ErrCodeAlreadyFinished, Message: hostileServerText}
+		},
+		"change gate refusal": func() error {
+			apiErr := hostile[client.APIError]()
+			apiErr.Status = http.StatusConflict
+			apiErr.ErrorCode = apitypes.ErrCodeChangeGateRefused
+			return apiErr
+		},
+	}
+	for operation, result := range controlResults {
+		for kind, controlErr := range controlErrors {
+			renderers["watch "+operation+" "+kind] = func(t *testing.T) string {
+				// The watch shows a result under the schema change it follows,
+				// so it has read the change's progress first; a stopped
+				// change's view prints the error it holds.
+				model := NewWatchModel("http://localhost:8080", "orders", "staging", true)
+				m, _ := model.Update(parseProgressResult(&apitypes.ProgressResponse{
+					ApplyID: "apply-1", Database: "orders", Environment: "staging", State: state.Apply.Stopped,
+				}))
+				m, _ = m.Update(result(controlErr()))
+				return m.View().Content
+			}
+		}
+	}
+
+	renderers["progress retry warning"] = func(t *testing.T) string {
+		return captureStderr(t, func() {
+			printProgressRetry(progressRetry{err: errors.New(hostileServerText), attempt: 1, wait: time.Second, cappedFrom: time.Hour})
+		})
+	}
+
+	renderers["locks"] = func(t *testing.T) string {
+		endpoint := serveHostileJSON(t, "/api/locks", hostile[struct {
+			Locks []*client.LockInfo `json:"locks"`
+		}]())
+		return captureOutput(t, func() {
+			require.NoError(t, (&LocksCmd{}).Run(&Globals{Endpoint: endpoint}))
+		})
+	}
+
+	for name, hasMore := range map[string]bool{"plans": false, "plans truncated": true} {
+		renderers[name] = func(t *testing.T) string {
+			response := hostile[apitypes.PlansResponse]()
+			response.StartingAfter = ""
+			response.HasMore = hasMore
+			endpoint := serveHostileJSON(t, "/api/plans", response)
+			return captureOutput(t, func() {
+				require.NoError(t, (&PlansCmd{}).Run(&Globals{Endpoint: endpoint}))
+			})
+		}
+	}
+
+	renderers["logs"] = func(t *testing.T) string {
+		entries := *hostile[[]*client.LogEntry]()
+		for _, entry := range entries {
+			entry.Message = hostileMultilineText
+		}
+		return captureOutput(t, func() { printLogs(entries) })
+	}
+
+	for name, render := range renderers {
+		t.Run(name, func(t *testing.T) {
+			assertTerminalSafe(t, render(t))
 		})
 	}
 }

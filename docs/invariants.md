@@ -335,6 +335,10 @@ to a fixed line, since a Check Run has to carry some summary, while a comment si
 error block rather than rendering an empty quote.
 Text bound for a table cell is additionally flattened to one line with the cell separator
 neutralized, so it cannot break the layout around it.
+On the operator's terminal, text the server sent, including names and statements from the schema
+files it planned, reaches the CLI's human-readable output with its control and bidi-format
+characters removed, and a value that belongs on one line, such as a name, is held to it; only a
+statement, a diff or a message keeps its line breaks.
 
 Sanitizing is a property of the rendering boundary rather than of each call site, which is what
 makes it hold: the callers that pass an error through to a comment do not individually decide to
@@ -362,7 +366,14 @@ refusals, and throttle reasons
 summary sanitizer and its markup escaper (`pkg/webhook/check_publisher.go`); the drift summary
 clamp (`pkg/webhook/plan_drift.go`); the log-text sanitizer applied to every line, level, and
 group heading in the failed-summary log fold (`pkg/webhook/templates/failure_logs.go`); the
-request body limit (`pkg/webhook/handler.go`).
+request body limit (`pkg/webhook/handler.go`). On the terminal: the cleaners `TerminalSafe`,
+`TerminalSafeLine` and `TerminalSafeInline` (`pkg/ui/link.go`), applied at each site where the CLI
+prints the server's text, with `TestHumanOutputDropsTerminalEscapesFromServerText` and
+`TestTerminalOutputDropsControlRunesFromServerText` (`pkg/cmd/commands/terminal_safe_output_test.go`)
+rendering the human-readable surfaces they list from a response whose every string field carries
+control runes and a line break, and failing when one gets through; and
+`TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
+lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
 ### AV-9: SchemaBot never destroys its own storage to start
 

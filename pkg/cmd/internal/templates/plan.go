@@ -273,7 +273,8 @@ func colorizeDiffLine(line string) string {
 // The table name and the DDL come from the schema files, which are written by
 // whoever opened the PR rather than the operator reading the plan, so their
 // control runes are removed; formatProgressDDLForDialect cleans the DDL after
-// formatting and before coloring.
+// formatting and before coloring. A change's notes can quote those names, so
+// theirs are removed too; a note keeps its line breaks, which list its steps.
 func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	combined := changes
 	if dialect == schema.DialectMySQL {
@@ -284,7 +285,7 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 	for i, change := range grouped {
 		steps := make([]presentation.ChangeStep, len(change))
 		for j, statement := range change {
-			steps[j] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: statement.Notes}
+			steps[j] = presentation.ChangeStep{CatalogOnly: statement.CatalogOnly, Notes: terminalSafeEach(statement.Notes, ui.TerminalSafe)}
 		}
 		sectionSteps[i] = steps
 	}
@@ -302,6 +303,21 @@ func WriteSQLChanges(changes []DDLChange, dialect schema.Dialect) {
 		}
 		fmt.Println()
 	}
+}
+
+// terminalSafeEach is values with clean applied to each, for a list of names
+// or sentences from the server that the terminal prints, so each value reaches
+// it without the control runes ui.TerminalSafe describes. The input is not
+// modified.
+func terminalSafeEach(values []string, clean func(string) string) []string {
+	if values == nil {
+		return nil
+	}
+	cleaned := make([]string, len(values))
+	for i, v := range values {
+		cleaned[i] = clean(v)
+	}
+	return cleaned
 }
 
 // groupTableChanges splits changes into runs of consecutive statements on one
@@ -705,20 +721,22 @@ func WriteIgnoredNamespaces(ignored, unmatched []string) {
 // schema file declares that the plan leaves in place rather than dropping, so
 // a reader can tell an exempted table from a declared one. No-op when nothing
 // was exempted, which is the ordinary case. environment is the plan's, for the
-// wording that depends on it; empty when the caller has none.
+// wording that depends on it; empty when the caller has none. The namespace,
+// the table names and an unrecognized reason are the server's, so each is held
+// to the line without its control runes.
 func WriteExemptTables(groups []*apitypes.ExemptTablesResponse, environment string) {
 	wrote := false
 	for _, group := range groups {
 		if group == nil || len(group.Tables) == 0 {
 			continue
 		}
-		shown, more := presentation.ExemptTableNames(group.Tables)
+		shown, more := presentation.ExemptTableNames(terminalSafeEach(group.Tables, ui.TerminalSafeLine))
 		names := strings.Join(shown, ", ")
 		if more > 0 {
 			names += fmt.Sprintf(", and %d more", more)
 		}
 		cause := presentation.ExemptTablesCause(group.Reason)
-		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", group.Namespace, exemptCauseText(cause), names)
+		fmt.Printf(glyph.Info+"  Tables in %s %s: %s\n", ui.TerminalSafeLine(group.Namespace), exemptCauseText(cause), names)
 		if cause.UnmanagedNamespace {
 			fmt.Println("   " + presentation.UnmanagedNamespaceAction(group.Namespace, environment, strconv.Quote))
 		}
@@ -736,7 +754,7 @@ func exemptCauseText(cause presentation.ExemptCause) string {
 		text += " " + cause.Setting
 	}
 	if cause.Unrecognized != "" {
-		text += " (" + cause.Unrecognized + ")"
+		text += " (" + ui.TerminalSafeInline(cause.Unrecognized) + ")"
 	}
 	return text
 }
@@ -765,16 +783,18 @@ func WriteUnmatchedDropTables(entries []string, rollout bool) {
 // cannot be rolled back and which tables are why, as the PR comment does.
 // No-op when every changed namespace's current schema was saved, which is the
 // ordinary case. applies is false when the plan has a change the engine
-// refuses (presentation.RollbackNotCaptured).
+// refuses (presentation.RollbackNotCaptured). The namespace, the tables and
+// their reasons are the server's, so each stays on its line without its
+// control runes.
 func WriteRollbackBlockers(changes []*apitypes.SchemaChangeResponse, applies bool) {
 	for _, change := range changes {
 		if change == nil || len(change.RollbackBlockers) == 0 {
 			continue
 		}
-		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(change.Namespace, applies))
+		fmt.Println(glyph.Attention + "  " + presentation.RollbackNotCaptured(ui.TerminalSafeLine(change.Namespace), applies))
 		shown, more := presentation.RollbackBlockersShown(len(change.RollbackBlockers))
 		for _, table := range change.RollbackBlockers[:shown] {
-			fmt.Printf("     - %s: %s\n", table.Table, table.Reason)
+			fmt.Printf("     - %s: %s\n", ui.TerminalSafeLine(table.Table), ui.TerminalSafeInline(table.Reason))
 		}
 		if more > 0 {
 			fmt.Printf("     - %s\n", presentation.RollbackBlockersMore(more))
@@ -811,7 +831,9 @@ func WriteUnsafeChangesWarning(changes []UnsafeChange) {
 // splitting it renders half of it as a finding of its own — "NOT NULL without a
 // DEFAULT" and "add it manually" as two separate things to fix, the second of
 // them the remedy for the first. A change carrying no reason is named by what it
-// would do, which keeps an entry a line rather than a block of DDL.
+// would do, which keeps an entry a line rather than a block of DDL. The table
+// and the reason are the server's, so both stay on that line without their
+// control runes.
 func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 	if len(changes) == 0 {
 		return
@@ -822,7 +844,7 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 		if reason == "" {
 			reason = c.ChangeType
 		}
-		fmt.Printf("  %d. %s: %s\n", i+1, c.Table, reason)
+		fmt.Printf("  %d. %s: %s\n", i+1, ui.TerminalSafeLine(c.Table), ui.TerminalSafeInline(reason))
 	}
 	fmt.Println()
 }
@@ -849,14 +871,16 @@ type BlockedChange struct {
 
 // BlockedChangeNotices is the plan's blocked changes, each with its engine's
 // reason split into causes, from the same derivation the PR comment lists.
+// The table and the shards are the server's, so each is held to the line
+// that names it without its control runes.
 func BlockedChangeNotices(result *apitypes.PlanResponse) []BlockedChange {
 	var notices []BlockedChange
 	for _, bc := range result.BlockedChanges() {
 		notices = append(notices, BlockedChange{
-			Table:       bc.Table,
+			Table:       ui.TerminalSafeLine(bc.Table),
 			Causes:      presentation.InlineBlockedCauses(bc.Reason),
 			Steps:       bc.Steps,
-			Shards:      bc.Shards,
+			Shards:      terminalSafeEach(bc.Shards, ui.TerminalSafeLine),
 			TotalShards: bc.TotalShards,
 			Statements:  bc.Statements,
 			Unrefused:   bc.Unrefused,
@@ -1038,17 +1062,19 @@ func writeUnsafeChangesList(changes []UnsafeChange) {
 }
 
 // unsafeFindingLines is each unsafe finding as "table: finding", in the order
-// the list numbers them.
+// the list numbers them. The table and the finding are the server's, so both
+// stay on the finding's line without their control runes.
 func unsafeFindingLines(changes []UnsafeChange) []string {
 	var lines []string
 	for _, c := range changes {
+		table := ui.TerminalSafeLine(c.Table)
 		reasons := unsafeChangeFindings(c)
 		if len(reasons) == 0 {
-			lines = append(lines, c.Table+": "+c.ChangeType)
+			lines = append(lines, table+": "+ui.TerminalSafeLine(c.ChangeType))
 			continue
 		}
 		for _, r := range reasons {
-			lines = append(lines, c.Table+": "+r)
+			lines = append(lines, table+": "+ui.TerminalSafeInline(r))
 		}
 	}
 	return lines

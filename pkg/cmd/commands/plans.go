@@ -88,12 +88,14 @@ func (cmd *PlansCmd) Run(g *Globals) error {
 		return writeJSON(result)
 	}
 
+	// The plan ID, database and environment are the server's, so their
+	// control runes are removed before the columns are sized around them.
 	rows := make([]templates.PlanSummaryData, 0, len(result.Plans))
 	for _, p := range result.Plans {
 		rows = append(rows, templates.PlanSummaryData{
-			PlanID:       p.PlanID,
-			Database:     p.Database,
-			Environment:  p.Environment,
+			PlanID:       ui.TerminalSafeLine(p.PlanID),
+			Database:     ui.TerminalSafeLine(p.Database),
+			Environment:  ui.TerminalSafeLine(p.Environment),
 			Source:       planSource(p),
 			CreatedAt:    p.CreatedAt,
 			Changes:      planChangeSummary(p),
