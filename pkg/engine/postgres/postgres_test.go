@@ -95,14 +95,14 @@ func TestExecutionVerdict(t *testing.T) {
 			statement: pgplan.Statement{Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap,
 				Disposition: router.DispositionUnavailable},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
+			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
 		},
 		{
 			name: "copy and swap the engine carries",
 			statement: pgplan.Statement{Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap,
 				Disposition: router.DispositionExecute},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
+			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
 		},
 		{
 			name: "copy and swap for a type change that narrows a column",
@@ -134,14 +134,14 @@ func TestExecutionVerdict(t *testing.T) {
 				Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap, Disposition: router.DispositionUnavailable,
 				Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonTypeRewrite, LiveType: "bigint"}}},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
+			wantReason: `statement for table "users": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot`,
 		},
 		{
 			name: "copy and swap for a stored generated column",
 			statement: pgplan.Statement{Route: planner.RouteCopyAndSwap, Backend: router.BackendCopyAndSwap,
 				Disposition: router.DispositionUnavailable, Decisions: []planner.Decision{{Route: planner.RouteCopyAndSwap, Reason: planner.ReasonGeneratedStored}}},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users" adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet; add the column outside SchemaBot through a separately reviewed process, then plan again`,
+			wantReason: `statement for table "users" adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet. Add the column outside SchemaBot through a separately reviewed process, then plan again`,
 		},
 		{
 			name: "unavailable without copy-and-swap backend",
@@ -160,7 +160,7 @@ func TestExecutionVerdict(t *testing.T) {
 			name:       "refuse",
 			statement:  pgplan.Statement{Route: planner.RouteRefuse, Disposition: router.DispositionRefuse},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
+			wantReason: `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
 		},
 		{
 			name:             "unrecognized disposition",
@@ -262,7 +262,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
+		reason:       `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "create_shape_cause", value: "unknown"},
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
@@ -275,7 +275,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
+		reason: `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 	}, "public", "users", nil))
@@ -447,14 +447,14 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 		unknown *unrecognizedPlannerVocabulary
 	}{
 		{name: "undeclarable key", cause: verdict.CauseUndeclarableForeignKey, drops: recorded,
-			want: `statement for table "users" drops foreign key "users_region_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`},
+			want: `statement for table "users" drops foreign key "users_region_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it. The plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`},
 		{name: "changed key", cause: verdict.CauseChangedForeignKey, drops: recorded,
-			want: `statement for table "users" drops foreign key "users_region_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`},
+			want: `statement for table "users" drops foreign key "users_region_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key, so SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped`},
 		{name: "unknown cause", cause: verdict.Cause("a-later-cause"), drops: recorded,
-			want:    `statement for table "users" drops foreign key "users_region_id_fkey", which SchemaBot does not apply; if the file changes the key, declare the changed key under a new name and re-plan, otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`,
+			want:    `statement for table "users" drops foreign key "users_region_id_fkey", which SchemaBot does not apply. If the file changes the key, declare the changed key under a new name and plan again. Otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`,
 			unknown: &unrecognizedPlannerVocabulary{kind: "refusal_cause", value: "a-later-cause"}},
 		{name: "unrecorded key", cause: verdict.CauseChangedForeignKey,
-			want: `statement for table "users" drops a foreign key before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`},
+			want: `statement for table "users" drops a foreign key before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key, so SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, stepVerdict{mode: engine.ExecutionModeBlocked, reason: tt.want, unrecognized: tt.unknown},
@@ -488,7 +488,7 @@ func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 		{name: "unread version", serverVersion: "", change: setExpression},
 		{name: "PostgreSQL 17", serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: setExpression},
 		{name: "PostgreSQL 16", serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file. PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table. That drops the column's indexes and constraints too, and it fails while a view, policy, trigger, rule or another table's foreign key depends on the column. The next plan adds back the indexes and constraints the file declares"},
-		{name: "drop and re-add on an unread version", serverVersion: "not a version", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file. this server has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table. That drops the column's indexes and constraints too, and it fails while a view, policy, trigger, rule or another table's foreign key depends on the column. The next plan adds back the indexes and constraints the file declares"},
+		{name: "drop and re-add on an unread version", serverVersion: "not a version", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file. This server has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table. That drops the column's indexes and constraints too, and it fails while a view, policy, trigger, rule or another table's foreign key depends on the column. The next plan adds back the indexes and constraints the file declares"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, stepVerdict{
@@ -2800,7 +2800,7 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 			st := pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}
 			assert.Equal(t, stepVerdict{
 				mode:         engine.ExecutionModeBlocked,
-				reason:       `statement for table "orders" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
+				reason:       `statement for table "orders" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
 			}, executionVerdict(pgplan.FormatVersion, "", st, "public", "orders", nil))
 		})

@@ -100,9 +100,9 @@ func TestTableChangesRunsAForeignKeyDropAsAReviewedUnsafeStep(t *testing.T) {
 func TestTableChangesNamesWhyAForeignKeyDropIsRefused(t *testing.T) {
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	require.NoError(t, err)
-	const undeclarable = `statement for table "orders" drops foreign key "orders_user_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`
-	const changed = `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`
-	const columnFirst = `statement for table "orders" drops foreign key "orders_user_id_fkey" in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place; SchemaBot does not apply it, so make the column change in its own pull request, then the foreign key change`
+	const undeclarable = `statement for table "orders" drops foreign key "orders_user_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it. The plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`
+	const changed = `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key, so SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped`
+	const columnFirst = `statement for table "orders" drops foreign key "orders_user_id_fkey" in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place, so SchemaBot does not apply it. Make the column change in its own pull request, then the foreign key change`
 	readd := executedStatement(schemadiff.ChangeAddForeignKey, "ALTER TABLE public.orders ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users (id) ON DELETE CASCADE")
 	for _, tt := range []struct {
 		name   string
@@ -176,7 +176,7 @@ func TestTableChangesNamesWhyAForeignKeyDropIsRefused(t *testing.T) {
 				statement.Drops = nil
 				return statement
 			}()),
-			want: `statement for table "orders" drops a foreign key, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`,
+			want: `statement for table "orders" drops a foreign key, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it. The plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

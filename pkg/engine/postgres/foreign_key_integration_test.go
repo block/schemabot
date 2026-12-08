@@ -103,7 +103,7 @@ func TestEnginePlanForeignKeys(t *testing.T) {
 	dropCrossNamespaceFK, ok := byDDL["ALTER TABLE public.invoices DROP CONSTRAINT invoices_account_id_fkey"]
 	require.True(t, ok, "the undeclared foreign key into another managed namespace is planned as a drop")
 	assert.Equal(t, engine.ExecutionModeBlocked, dropCrossNamespaceFK.ExecutionMode)
-	assert.Equal(t, `statement for table "invoices" drops foreign key "invoices_account_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`, dropCrossNamespaceFK.ModeReason)
+	assert.Equal(t, `statement for table "invoices" drops foreign key "invoices_account_id_fkey", which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it. The plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process`, dropCrossNamespaceFK.ModeReason)
 
 	assert.Equal(t, []string{
 		"CREATE TABLE public.shipments (id bigint PRIMARY KEY, order_id bigint NOT NULL REFERENCES public.orders (id))",
@@ -730,7 +730,7 @@ func TestEnginePlanForeignKeyChangedUnderTheSameNameOnAPartitionedTable(t *testi
 	}
 	require.NotNil(t, drop, "the old key's drop is shown for review, got %+v", plan.Changes)
 	assert.Equal(t, engine.ExecutionModeBlocked, drop.ExecutionMode)
-	assert.Equal(t, `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped`, drop.ModeReason)
+	assert.Equal(t, `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key, so SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped`, drop.ModeReason)
 }
 
 // A schema file cannot declare a foreign key into another namespace that has

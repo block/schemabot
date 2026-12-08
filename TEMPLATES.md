@@ -1284,7 +1284,7 @@ CREATE INDEX CONCURRENTLY posts_title_trgm
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
+- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
   - The other 2 statements on `posts` are not refused.
 
 📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused

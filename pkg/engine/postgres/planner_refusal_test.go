@@ -91,7 +91,7 @@ func TestPlannerRefusalReasonJoinsDistinctReasons(t *testing.T) {
 func TestPlannerRefusalReasonUnknownReason(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
+		reason:       `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "refusal_reason", value: "future-reason"},
 	}, executionVerdict(pgplan.FormatVersion, "",
 		refusedStatement(planner.ReasonNotNullWithoutDefault, planner.Reason("future-reason")), "public", "users", nil))
@@ -106,7 +106,7 @@ func TestPlannerRefusalReasonSkipsOperationsNotRefused(t *testing.T) {
 	}}
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
+		reason: `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
 	}, executionVerdict(pgplan.FormatVersion, "", st, "public", "users", nil))
 }
 
@@ -137,7 +137,7 @@ func TestPlannerRefusalReasonUnknownReasonBesideADependentObject(t *testing.T) {
 	})
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
+		reason:       `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "refusal_reason", value: "future-reason"},
 	}, executionVerdict(pgplan.FormatVersion, "", st, "public", "users", nil))
 }
