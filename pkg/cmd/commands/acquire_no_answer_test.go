@@ -301,3 +301,24 @@ func TestUnansweredAcquireWithARefusedLookupIsPrintedWhole(t *testing.T) {
 	assert.Contains(t, err.Error(), "look up lock for testdb after the acquire failed")
 	assertPrintedWhole(t, err)
 }
+
+// The acquire is answered with a server error whose message the server wrote
+// for the operator, and the lock lookup that follows fails too. The error
+// joins both failures, so the CLI prints both rather than only the server's
+// sentence, which would hide that the lock may have been taken.
+func TestServerErrorAcquireWithAFailedLookupIsPrintedWhole(t *testing.T) {
+	t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
+	server, _ := unsubmittedLockServer{
+		acquireStatus:   http.StatusServiceUnavailable,
+		acquireBody:     `{"error":"The change gate could not be checked. Run the command again.","error_code":"change_gate_unavailable"}`,
+		lockAfterStatus: http.StatusInternalServerError,
+	}.start(t)
+
+	_, err := runUnsubmittedApply(t.Context(), writeTestSchemaDir(t), server)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "The change gate could not be checked.")
+	assert.Contains(t, err.Error(), "look up lock for testdb after the acquire failed")
+	assert.Contains(t, err.Error(), "may already have acted")
+	assertPrintedWhole(t, err)
+}
