@@ -888,8 +888,13 @@ func (s *webhookEventStore) TerminateStuckProcessing(ctx context.Context, reason
 // and expose the current head's row. A row with no pull request or repository
 // can never cover a head, so it is not protected. A row that does not count as
 // coverage (failed outside its cool-off, failed synthesized, superseded) is
-// purgeable on age alone. The guard probes idx_provider_repo_pr (MySQL) and
-// idx_webhook_events_provider_repo_pr_id (PostgreSQL). Both hold the id after
+// purgeable on age alone, and so is a row of an action that never covers a
+// head, such as an edited delivery that retargeted the pull request. When that
+// row is the delivery the pull request's target observation names, the
+// reconciler plans the pull request's head once more after it is deleted, and
+// the recovery it queues becomes the observed delivery. The guard probes
+// idx_provider_repo_pr (MySQL) and idx_webhook_events_provider_repo_pr_id
+// (PostgreSQL). Both hold the id after
 // the pull request, InnoDB's because it ends every secondary index with the
 // primary key, so the probe tests newer.id inside the index and reads only the
 // newer rows of the pull request rather than every row of it.
