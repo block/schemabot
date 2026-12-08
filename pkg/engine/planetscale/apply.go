@@ -781,6 +781,25 @@ func snapshotRetryReason(left time.Duration) string {
 	return fmt.Sprintf("PlanetScale is taking a schema snapshot of the branch, retrying for up to %s more", ui.FormatHumanDuration(left.Round(time.Second)))
 }
 
+// codeSpans renders names as code spans in an English list, for the tables a
+// refusal names.
+func codeSpans(names []string) string {
+	spans := make([]string, len(names))
+	for i, name := range names {
+		spans[i] = ui.CodeSpan(name)
+	}
+	switch len(spans) {
+	case 0:
+		return ""
+	case 1:
+		return spans[0]
+	case 2:
+		return spans[0] + " and " + spans[1]
+	default:
+		return strings.Join(spans[:len(spans)-1], ", ") + ", and " + spans[len(spans)-1]
+	}
+}
+
 // transientRetryReason says how many more transient failures in a row the
 // keyspace can take before it fails.
 func transientRetryReason(left int) string {
@@ -788,7 +807,7 @@ func transientRetryReason(left int) string {
 	if left == 1 {
 		retries = "time"
 	}
-	return fmt.Sprintf("the previous attempt failed with a transient error, retrying up to %d more %s; see server logs", left, retries)
+	return fmt.Sprintf("the previous attempt hit a temporary error. SchemaBot retries up to %d more %s. The server log has the cause.", left, retries)
 }
 
 // applyKeyspaceChangesOnce applies VSchema and DDL for a single keyspace in one attempt.
@@ -1012,12 +1031,12 @@ func remainingPlannedChanges(planned []engine.SchemaChange, branchDiff map[strin
 		}
 	}
 	if len(unplanned) > 0 {
-		return nil, engine.NewPermanentError("branch differs from the declared schema on tables the plan does not change (%s); refusing to run DDL outside the plan — re-plan and apply again",
-			strings.Join(unplanned, ", "))
+		return nil, engine.NewPermanentError("The branch differs from the declared schema on %s, which the plan does not change. SchemaBot will not run DDL outside the plan. Plan and apply again.",
+			codeSpans(unplanned))
 	}
 	if len(unreviewed) > 0 {
-		return nil, engine.NewPermanentError("branch still needs changes on planned tables that differ from the reviewed DDL (%s); refusing to run DDL outside the plan — re-plan and apply again",
-			strings.Join(unreviewed, ", "))
+		return nil, engine.NewPermanentError("The branch still needs changes on %s that differ from the reviewed DDL. SchemaBot will not run DDL outside the plan. Plan and apply again.",
+			codeSpans(unreviewed))
 	}
 
 	var remaining []engine.SchemaChange
@@ -1311,8 +1330,8 @@ func (e *Engine) resumeApply(ctx context.Context, client psclient.PSClient, org 
 			"branch", meta.BranchName,
 			"deploy_requests", numbers,
 		)
-		return nil, engine.NewPermanentError("branch %s has %d open deploy requests into %s (%s), and SchemaBot will not choose which one deploys; close all of them in PlanetScale, then plan and apply again",
-			meta.BranchName, len(open), main, strings.Join(numbers, ", "))
+		return nil, engine.NewPermanentError("Branch %s has %d open deploy requests into %s (%s), and SchemaBot will not pick one. Close them all in PlanetScale, then plan and apply again.",
+			ui.CodeSpan(meta.BranchName), len(open), ui.CodeSpan(main), strings.Join(numbers, ", "))
 	}
 
 	// An adopted deploy request whose deploy may already have started is past
@@ -1853,7 +1872,7 @@ func isDeployRequestNotFound(err error) bool {
 func (e *Engine) failRecoveredDeployRequestNotFound(req *engine.ApplyRequest, meta *psMetadata, err error) error {
 	e.applyLogger(req).Error("deploy request not found on resume; failing the apply rather than starting a second schema change",
 		"database", req.Database, "branch", meta.BranchName, "deploy_request", meta.DeployRequestID, "error", err)
-	return engine.NewPermanentError("deploy request #%d not found on resume; check that the credentials can read it, then plan and apply again: %w", meta.DeployRequestID, err)
+	return engine.NewPermanentError("Deploy request #%d was not found on resume. Check that the credentials can read it, then plan and apply again: %w", meta.DeployRequestID, err)
 }
 
 // deployRequestNeedsResumeDeploy reports whether a recovered deploy request must

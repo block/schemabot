@@ -874,7 +874,7 @@ func TestApply_LeaseLostDuringTheDeleteOfARecordedBranchAbandonsIt(t *testing.T)
 
 // unauthorizedBranchDeleteHint is what a branch delete PlanetScale refused as
 // unauthorized tells the operator to check.
-const unauthorizedBranchDeleteHint = "PlanetScale refused the delete as unauthorized; check that the service token is valid and has the delete_branch permission on this database"
+const unauthorizedBranchDeleteHint = "PlanetScale refused the delete as unauthorized. Check that the service token is valid and has the `delete_branch` permission on this database"
 
 // unauthorizedBranchDeleteMessage is the response text of that refusal.
 const unauthorizedBranchDeleteMessage = "You are not authorized to perform this action"
@@ -1225,7 +1225,7 @@ func TestResumeApply_HoldsTheDeployRequestItAdopts(t *testing.T) {
 			wantLog: "resumed apply failed after adopting an open deploy request on the operator-supplied branch; leaving it open, since the operator may have opened it; close it in PlanetScale if it should not deploy", wantLevel: "WARN"},
 		{name: "several open deploy requests fail the resume and keep the branch they carry",
 			open: []*ps.DeployRequest{refusedOnBranch, readyOnBranch}, reread: ready,
-			wantErr: []string{"branch schemabot-testdb-1a2b has 2 open deploy requests into main (#57, #58)", "close all of them in PlanetScale, then plan and apply again"},
+			wantErr: []string{"Branch `schemabot-testdb-1a2b` has 2 open deploy requests into `main` (#57, #58)", "Close them all in PlanetScale, then plan and apply again."},
 			wantLog: "resumed apply failed on a branch with several open deploy requests; keeping the branch they carry", wantLevel: "INFO"},
 		{name: "a listing that fails pauses the resume and keeps the branch",
 			listErr: listFailure, reread: ready,
@@ -1476,7 +1476,7 @@ func TestReclaimCancelledResumeState_UnreachableClientWithDeployRequestKeepsBran
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Empty(t, result.Reclaimed)
-	assert.Equal(t, []string{"branch " + ownedBranch}, result.Kept)
+	assert.Equal(t, []string{"branch `" + ownedBranch + "`"}, result.Kept)
 	assert.Contains(t, result.KeptReason, "delete the branch by hand")
 }
 
@@ -1504,7 +1504,7 @@ func TestReclaimCancelledResumeState_ResolvesDatabaseName(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, []string{"read commerce_main", "delete commerce_main"}, client.databases)
-	assert.Equal(t, []string{"branch " + ownedBranch}, result.Reclaimed)
+	assert.Equal(t, []string{"branch `" + ownedBranch + "`"}, result.Reclaimed)
 }
 
 // A cancel of a deferred deploy closes its deploy request before the deploy
@@ -1535,7 +1535,7 @@ func TestReclaimCancelledResumeState_DeployRequest(t *testing.T) {
 			name:      "a branch whose deploy request closed before it deployed is deleted",
 			meta:      &psMetadata{BranchName: ownedBranch, DeployRequestID: 42},
 			dr:        &ps.DeployRequest{Number: 42, State: deployRequestClosed, DeploymentState: "ready"},
-			wantReads: []uint64{42}, wantAttempts: []string{ownedBranch}, wantReclaimed: []string{"branch " + ownedBranch},
+			wantReads: []uint64{42}, wantAttempts: []string{ownedBranch}, wantReclaimed: []string{"branch `" + ownedBranch + "`"},
 		},
 		{
 			name:      "a branch whose deploy request closed by deploying is left to the deploy request",
@@ -1553,13 +1553,13 @@ func TestReclaimCancelledResumeState_DeployRequest(t *testing.T) {
 			name:      "a branch whose deploy request cannot be read is kept and reported",
 			meta:      &psMetadata{BranchName: ownedBranch, DeployRequestID: 42},
 			getErr:    errors.New("planetscale unavailable"),
-			wantReads: []uint64{42}, wantKept: []string{"branch " + ownedBranch},
+			wantReads: []uint64{42}, wantKept: []string{"branch `" + ownedBranch + "`"},
 		},
 		{
 			name: "an operator-supplied branch with a deploy request is kept for the operator",
 			meta: &psMetadata{BranchName: "my-dev-branch", DeployRequestID: 42}, options: map[string]string{"branch": "my-dev-branch"},
 			dr:       &ps.DeployRequest{Number: 42, State: deployRequestClosed, DeploymentState: "ready"},
-			wantKept: []string{"branch my-dev-branch"},
+			wantKept: []string{"branch `my-dev-branch`"},
 		},
 	}
 	for _, tt := range tests {
@@ -1610,11 +1610,11 @@ func TestReclaimCancelledResumeState(t *testing.T) {
 	}{
 		{
 			name: "a branch with no deploy request is deleted", meta: &psMetadata{BranchName: ownedBranch},
-			wantAttempts: []string{ownedBranch}, wantReclaimed: []string{"branch " + ownedBranch},
+			wantAttempts: []string{ownedBranch}, wantReclaimed: []string{"branch `" + ownedBranch + "`"},
 		},
 		{
 			name: "an operator-supplied branch is kept for the operator", meta: &psMetadata{BranchName: "my-dev-branch"}, options: map[string]string{"branch": "my-dev-branch"},
-			wantKept: []string{"branch my-dev-branch"},
+			wantKept: []string{"branch `my-dev-branch`"},
 		},
 		{
 			name: "a branch a drive already removed is not a failure", meta: &psMetadata{BranchName: ownedBranch}, deleteErr: &ps.Error{Code: ps.ErrNotFound},
@@ -1622,15 +1622,15 @@ func TestReclaimCancelledResumeState(t *testing.T) {
 		},
 		{
 			name: "a delete that fails reports the branch as left in place", meta: &psMetadata{BranchName: ownedBranch}, deleteErr: errors.New("planetscale unavailable"),
-			wantAttempts: []string{ownedBranch}, wantKept: []string{"branch " + ownedBranch},
+			wantAttempts: []string{ownedBranch}, wantKept: []string{"branch `" + ownedBranch + "`"},
 			wantErr:        "delete branch " + ownedBranch + " of the cancelled apply on commerce: planetscale unavailable",
-			wantKeptReason: "the delete failed; delete it by hand to reclaim branch quota",
+			wantKeptReason: "the delete failed. Delete it by hand to reclaim branch quota.",
 		},
 		{
 			name: "a delete refused as unauthorized says what to check on the service token", meta: &psMetadata{BranchName: ownedBranch}, deleteErr: unauthorizedBranchDelete(t),
-			wantAttempts: []string{ownedBranch}, wantKept: []string{"branch " + ownedBranch},
+			wantAttempts: []string{ownedBranch}, wantKept: []string{"branch `" + ownedBranch + "`"},
 			wantErr:        "delete branch " + ownedBranch + " of the cancelled apply on commerce: " + unauthorizedBranchDeleteMessage,
-			wantKeptReason: unauthorizedBranchDeleteHint + ", then delete the branch by hand to reclaim branch quota",
+			wantKeptReason: unauthorizedBranchDeleteHint + ", then delete the branch by hand to reclaim branch quota.",
 		},
 	}
 	for _, tt := range tests {

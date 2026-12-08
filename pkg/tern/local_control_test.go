@@ -1105,7 +1105,7 @@ func (e *failingReclaimEngine) ReclaimCancelledResumeState(ctx context.Context, 
 	e.deadline, e.hasDeadline = ctx.Deadline()
 	return &engine.ReclaimResumeStateResult{
 			Kept:       []string{"branch schemabot-testdb-1a2b"},
-			KeptReason: "the delete failed; delete it by hand to reclaim branch quota",
+			KeptReason: "the delete failed. Delete it by hand to reclaim branch quota.",
 		},
 		errors.New("delete branch schemabot-testdb-1a2b of the cancelled apply on testdb: planetscale unavailable")
 }
@@ -1155,7 +1155,7 @@ func TestLocalClient_FailedReclaimDoesNotHoldBackTheCancel(t *testing.T) {
 	for _, log := range logs.logs {
 		messages = append(messages, log.Message)
 	}
-	assert.Contains(t, messages, "Left in place because the delete failed; delete it by hand to reclaim branch quota: branch schemabot-testdb-1a2b")
+	assert.Contains(t, messages, "Left branch schemabot-testdb-1a2b in place, because the delete failed. Delete it by hand to reclaim branch quota.")
 }
 
 // A PlanetScale apply is cancelled before its deploy request exists, and its

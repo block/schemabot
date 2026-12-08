@@ -193,7 +193,7 @@ func TestCancel_AlreadyClosedDeployRequest(t *testing.T) {
 
 			require.Error(t, err)
 			assert.True(t, engine.IsSettledOutcome(err), "a failed deploy request must type the rejection so the failure stands instead of reading as cancelled")
-			assert.Contains(t, err.Error(), "cancel rejected: deploy request #121 on database")
+			assert.Contains(t, err.Error(), "Cancel rejected: deploy request #121 on database `mydb` had already failed.")
 			assert.NotContains(t, err.Error(), "The deploy request is closed.", "the provider's rejection text stays in the log, out of the operator-facing reason")
 		})
 	}
