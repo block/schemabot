@@ -981,7 +981,7 @@ func (e *Engine) verifyAdoptedDeployRequestHoldsCutover(ctx context.Context, cli
 		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off. Close it in PlanetScale, then plan and apply again: %w", number, err)
 	}
 	if autoCutover {
-		return engine.NewPermanentError("adopted deploy request #%d was not deployed: SchemaBot did not create it, and it holds auto-cutover on, so it would swap the schema on its own once the deploy finishes. Auto-cutover cannot be changed after a deploy request is created, so close it in PlanetScale, then plan and apply again to get a deploy request that holds the cutover", number)
+		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it, and its auto-cutover is on, so it would swap the schema as soon as the deploy finishes. Auto-cutover can't be changed after a deploy request is created. Close it in PlanetScale, then plan and apply again.", number)
 	}
 	e.logger.Info("the adopted deploy request holds auto-cutover off",
 		"database", database, "deploy_request", number)

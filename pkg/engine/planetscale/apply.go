@@ -778,7 +778,7 @@ func keyspaceRetryEvent(keyspace, branch string, attempt int, delay time.Duratio
 // snapshotRetryReason says how much of the snapshot window is left, so a retry
 // late in the window does not read as though the whole window were still ahead.
 func snapshotRetryReason(left time.Duration) string {
-	return fmt.Sprintf("PlanetScale is taking a schema snapshot of the branch, retrying for up to %s more", ui.FormatHumanDuration(left.Round(time.Second)))
+	return fmt.Sprintf("PlanetScale is taking a schema snapshot of the branch. SchemaBot retries for up to %s more.", ui.FormatHumanDuration(left.Round(time.Second)))
 }
 
 // codeSpans renders names as code spans in an English list, for the tables a

@@ -527,7 +527,7 @@ func TestApplyKeyspaceChanges_SnapshotDeferralIsRetriedAndReported(t *testing.T)
 	require.Len(t, events, 3*maxRetries)
 	assert.Contains(t, events[0].Message, "Retrying keyspace commerce on branch schemabot-testdb-snap")
 	assert.Contains(t, events[0].Message, "(attempt 2)")
-	assert.Contains(t, events[0].Message, "PlanetScale is taking a schema snapshot of the branch, retrying for up to 1m more")
+	assert.Contains(t, events[0].Message, "PlanetScale is taking a schema snapshot of the branch. SchemaBot retries for up to 1m more.")
 	assert.NotContains(t, events[0].Message, "Cannot update VSchema")
 }
 
@@ -558,8 +558,8 @@ func TestApplyKeyspaceChanges_SnapshotRetryReportsTheWindowLeft(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Len(t, events, 2)
-	assert.Contains(t, events[0].Message, "retrying for up to 3s more")
-	assert.Contains(t, events[1].Message, "retrying for up to 2s more")
+	assert.Contains(t, events[0].Message, "retries for up to 3s more.")
+	assert.Contains(t, events[1].Message, "retries for up to 2s more.")
 }
 
 // scriptedVSchemaClient answers each VSchema write with the next error in its

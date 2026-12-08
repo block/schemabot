@@ -92,7 +92,7 @@ func (e *Engine) cancelDeployRequest(ctx context.Context, operation engine.Contr
 				ResumeState: req.ResumeState,
 			}, nil
 		case cancelRejectionAlreadyCompleted:
-			return nil, engine.NewAlreadyCompletedError("cancel deploy request #%d rejected: the deploy request completed before the cancel arrived (deployment state %q): %w", meta.DeployRequestID, dr.DeploymentState, err)
+			return nil, engine.NewAlreadyCompletedError("Cancel rejected: deploy request #%d on database %s had already completed. Its deployment state is %q: %w", meta.DeployRequestID, ui.CodeSpan(req.Database), dr.DeploymentState, err)
 		case cancelRejectionUndeployed:
 			return e.closeUndeployedDeployRequest(ctx, client, req, meta.DeployRequestID, dr, err)
 		case cancelRejectionAlreadyFailed:

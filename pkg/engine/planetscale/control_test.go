@@ -176,7 +176,7 @@ func TestCancel_AlreadyClosedDeployRequest(t *testing.T) {
 
 			require.Error(t, err)
 			assert.True(t, engine.IsAlreadyCompleted(err), "a completed deploy request must type the rejection so the caller reconciles instead of retrying")
-			assert.Contains(t, err.Error(), "cancel deploy request #121 rejected: the deploy request completed before the cancel arrived")
+			assert.Contains(t, err.Error(), "Cancel rejected: deploy request #121 on database `mydb` had already completed.")
 			assert.Contains(t, err.Error(), completedState)
 			assert.Contains(t, err.Error(), "The deploy request is closed.")
 		})

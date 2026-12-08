@@ -2278,10 +2278,10 @@ func TestResumeApply_RefusesToDeployAnAdoptedDeployRequestHoldingAutoCutover(t *
 	}{
 		{name: "auto-cutover on, on an operator-supplied branch",
 			branch: "feature-add-phone", options: map[string]string{"branch": "feature-add-phone"}, autoCutover: true,
-			wantErr: "adopted deploy request #58 was not deployed: SchemaBot did not create it, and it holds auto-cutover on"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 		{name: "auto-cutover on, on a branch SchemaBot generated",
 			branch: "schemabot-testdb-crash", autoCutover: true,
-			wantErr: "adopted deploy request #58 was not deployed: SchemaBot did not create it, and it holds auto-cutover on"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 		{name: "the auto-cutover setting cannot be read",
 			branch: "schemabot-testdb-crash", autoCutoverErr: errors.New("planetscale unavailable"),
 			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off."},
@@ -2325,7 +2325,7 @@ func TestResumeExistingDeployRequest_RefusesToDeployAnAdoptedDeployRequestHoldin
 		wantErr     string
 	}{
 		{name: "an adopted deploy request holding auto-cutover on is refused", adopted: true, autoCutover: true,
-			wantErr: "adopted deploy request #58 was not deployed: SchemaBot did not create it, and it holds auto-cutover on"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 		{name: "an adopted deploy request holding auto-cutover off is deployed", adopted: true, wantDeploys: 1},
 		{name: "a deploy request this engine created is deployed without reading the setting", autoCutover: true, wantDeploys: 1},
 	}
@@ -2370,7 +2370,7 @@ func TestResumeApply_AdoptedDeployRequestWithDeferredCutoverIsHeldAtTheCutover(t
 	}{
 		{name: "a held cutover deploys with a row copy and parks at the cutover"},
 		{name: "a cutover the deploy request would take itself is refused", autoCutover: true,
-			wantErr: "adopted deploy request #58 was not deployed: SchemaBot did not create it, and it holds auto-cutover on"},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

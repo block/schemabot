@@ -154,7 +154,7 @@ func (e *Engine) settledCancel(key string, tracked *trackedApply) (*engine.Contr
 	e.mu.Unlock()
 	switch state {
 	case engine.StateCompleted:
-		return nil, engine.NewAlreadyCompletedError("cancel rejected: the PostgreSQL schema change for apply %q completed before the cancel took effect", key)
+		return nil, engine.NewAlreadyCompletedError("Cancel rejected: the schema change for apply %s had already completed.", ui.CodeSpan(key))
 	case engine.StateCancelled:
 		if !build {
 			return &engine.ControlResult{Accepted: true, Message: "Schema change cancelled before its statement committed"}, nil
@@ -164,9 +164,9 @@ func (e *Engine) settledCancel(key string, tracked *trackedApply) (*engine.Contr
 		logger.Info("PostgreSQL cancel refused: the schema change had already failed, and the failure stands",
 			"task_id", key, "detail", detail)
 		if detail == "" {
-			return nil, engine.NewSettledOutcomeError("cancel rejected: the PostgreSQL schema change for apply %q failed before the cancel took effect", key)
+			return nil, engine.NewSettledOutcomeError("Cancel rejected: the schema change for apply %s had already failed. Plan and apply again to retry.", ui.CodeSpan(key))
 		}
-		return nil, engine.NewSettledOutcomeError("cancel rejected: the PostgreSQL schema change for apply %q failed before the cancel took effect: %s", key, detail)
+		return nil, engine.NewSettledOutcomeError("Cancel rejected: the schema change for apply %s had already failed: %s", ui.CodeSpan(key), detail)
 	default:
 		return nil, fmt.Errorf("cancel PostgreSQL schema change for apply %q: the drive settled in state %q, which cancel has no answer for", key, state)
 	}
