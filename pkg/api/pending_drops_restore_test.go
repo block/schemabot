@@ -25,7 +25,26 @@ import (
 type restoreApplyStore struct {
 	storage.ApplyStore
 	applies []*storage.Apply
-	held    []string
+	// operations holds the operations of each apply, by apply identifier.
+	operations map[string][]*storage.ApplyOperation
+	held       []string
+}
+
+func (s *restoreApplyStore) UnsettledWorkOnTarget(_ context.Context, database, dbType, environment string) (*storage.UnsettledWork, error) {
+	for _, apply := range s.applies {
+		if apply.Database != database || apply.DatabaseType != dbType || apply.Environment != environment {
+			continue
+		}
+		if !state.IsState(apply.State, state.SettledApplyStates...) {
+			return &storage.UnsettledWork{ApplyIdentifier: apply.ApplyIdentifier, ApplyState: apply.State}, nil
+		}
+		for _, op := range s.operations[apply.ApplyIdentifier] {
+			if !state.IsState(op.State, state.SettledApplyStates...) {
+				return &storage.UnsettledWork{ApplyIdentifier: apply.ApplyIdentifier, ApplyState: apply.State, OperationDeployment: op.Deployment, OperationState: op.State}, nil
+			}
+		}
+	}
+	return nil, nil
 }
 
 func (s *restoreApplyStore) WithTargetHeld(ctx context.Context, database, dbType, environment string, fn func(context.Context) error) error {
@@ -87,9 +106,27 @@ func completedDropApply() *storage.Apply {
 	return &storage.Apply{ApplyIdentifier: "apply-drop", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Completed}
 }
 
+// restoreOperationStore maps a data plane's apply identifier to the control
+// plane's apply that dispatched it.
+type restoreOperationStore struct {
+	storage.ApplyOperationStore
+	remote map[string]string
+}
+
+func (s *restoreOperationStore) ApplyIdentifierForRemoteApply(_ context.Context, externalID string) (string, error) {
+	return s.remote[externalID], nil
+}
+
 func newRestoreService(t *testing.T, applies *restoreApplyStore, client *restoreTernClient) *Service {
 	t.Helper()
-	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies}, &ServerConfig{
+	return newRestoreServiceMapping(t, applies, nil, client)
+}
+
+// newRestoreServiceMapping builds a restore service whose storage maps each
+// data plane apply identifier in remote to the control plane's apply.
+func newRestoreServiceMapping(t *testing.T, applies *restoreApplyStore, remote map[string]string, client *restoreTernClient) *Service {
+	t.Helper()
+	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{remote: remote}}, &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"shop": {
 				Type: storage.DatabaseTypeMySQL,
@@ -145,14 +182,37 @@ func TestHandlePendingDropRestoreRenamesTheRecordedCopy(t *testing.T) {
 // copy back could be undone by an apply, could restore another database's
 // table, or has no recorded source to restore to. A refusal from the target
 // itself is reported with what to do next.
+// In split mode the data plane executes the apply, so its quarantine log names
+// the data plane's apply. The control plane maps that identifier back to the
+// apply it dispatched to confirm the copy belongs to the database, and asks the
+// data plane to restore against its own identifier.
+func TestHandlePendingDropRestoreMapsTheDataPlaneApply(t *testing.T) {
+	copied := recordedRefundsCopy()
+	copied.ApplyIdentifier = "apply-dataplane-41"
+	client := &restoreTernClient{copies: []*ternv1.PendingDropCopy{copied}}
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	rec := postRestore(t, newRestoreServiceMapping(t, applies, map[string]string{"apply-dataplane-41": "apply-drop"}, client), restoreCopyName)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, client.restored, 1)
+	assert.Equal(t, "apply-dataplane-41", client.restored[0].GetApplyIdentifier(),
+		"the target checks its record against its own identifier")
+}
+
 func TestHandlePendingDropRestoreRefusals(t *testing.T) {
 	otherDatabase := &storage.Apply{ApplyIdentifier: "apply-drop", Database: "billing", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Completed}
 	running := &storage.Apply{ApplyIdentifier: "apply-running", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Running}
+	stopped := &storage.Apply{ApplyIdentifier: "apply-stopped", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Stopped}
+	failedRollout := &storage.Apply{ApplyIdentifier: "apply-rollout", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Failed}
+	rolloutOperations := map[string][]*storage.ApplyOperation{"apply-rollout": {
+		{Deployment: "eu", State: state.ApplyOperation.Failed},
+		{Deployment: "us", State: state.ApplyOperation.Running},
+	}}
 	unrecorded := &ternv1.PendingDropCopy{Table: restoreCopyName}
 
 	cases := []struct {
 		name        string
 		applies     []*storage.Apply
+		operations  map[string][]*storage.ApplyOperation
 		copies      []*ternv1.PendingDropCopy
 		resp        *ternv1.RestorePendingDropResponse
 		err         error
@@ -166,6 +226,16 @@ func TestHandlePendingDropRestoreRefusals(t *testing.T) {
 			name: "an apply can still run", applies: []*storage.Apply{completedDropApply(), running}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
 			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodeActiveApplyExists,
 			wantMessage: "Apply apply-running is running on shop/staging. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for the apply to finish or cancel it, then try again.",
+		},
+		{
+			name: "a stopped apply can be started again", applies: []*storage.Apply{completedDropApply(), stopped}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodeActiveApplyExists,
+			wantMessage: "Apply apply-stopped is stopped on shop/staging. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for the apply to finish or cancel it, then try again.",
+		},
+		{
+			name: "a failed apply's work is still running", applies: []*storage.Apply{completedDropApply(), failedRollout}, operations: rolloutOperations, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodeActiveApplyExists,
+			wantMessage: "Apply apply-rollout is failed, but its work on deployment us is still running on shop/staging. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for that work to finish or cancel the apply, then try again.",
 		},
 		{
 			name: "no such copy", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()}, table: "20261208143022123_missing",
@@ -206,7 +276,7 @@ func TestHandlePendingDropRestoreRefusals(t *testing.T) {
 			if table == "" {
 				table = restoreCopyName
 			}
-			rec := postRestore(t, newRestoreService(t, &restoreApplyStore{applies: tc.applies}, client), table)
+			rec := postRestore(t, newRestoreService(t, &restoreApplyStore{applies: tc.applies, operations: tc.operations}, client), table)
 			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 
 			var errResp apitypes.ErrorResponse

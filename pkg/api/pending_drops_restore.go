@@ -11,7 +11,6 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
-	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -181,22 +180,30 @@ func (s *Service) restorePendingDropHeld(ctx context.Context, req apitypes.Pendi
 }
 
 // refuseRestoreWhileApplyUnsettled refuses while an apply of the database in
-// the environment can still run. It reads under the held target, so no apply
-// starts between the read and the rename.
+// the environment can still change it. Terminal is not enough: a stopped apply
+// can be started again, and a settled parent's operation can still be running
+// and reopen it. It reads under the held target, so no apply is created or
+// claimed between the read and the rename.
 func (s *Service) refuseRestoreWhileApplyUnsettled(ctx context.Context, req apitypes.PendingDropRestoreRequest, databaseType string) error {
-	applies, err := s.storage.Applies().GetByDatabase(ctx, req.Database, databaseType, req.Environment)
+	work, err := s.storage.Applies().UnsettledWorkOnTarget(ctx, req.Database, databaseType, req.Environment)
 	if err != nil {
-		return fmt.Errorf("read applies of %s/%s to restore %s: %w", req.Database, req.Environment, req.Table, err)
+		return fmt.Errorf("read unsettled applies of %s/%s to restore %s: %w", req.Database, req.Environment, req.Table, err)
 	}
-	for _, apply := range applies {
-		if state.IsTerminalApplyState(apply.State) {
-			continue
-		}
+	if work == nil {
+		return nil
+	}
+	s.logger.Info("refused to restore pending drop while an apply can still change the database",
+		"database", req.Database, "environment", req.Environment, "quarantine_table", req.Table,
+		"apply_id", work.ApplyIdentifier, "apply_state", work.ApplyState,
+		"operation_deployment", work.OperationDeployment, "operation_state", work.OperationState)
+	if work.OperationDeployment != "" {
 		return refuseRestore(apitypes.ErrCodeActiveApplyExists, http.StatusConflict,
-			"Apply %s is %s on %s/%s. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for the apply to finish or cancel it, then try again.",
-			apply.ApplyIdentifier, apply.State, req.Database, req.Environment)
+			"Apply %s is %s, but its work on deployment %s is still %s on %s/%s. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for that work to finish or cancel the apply, then try again.",
+			work.ApplyIdentifier, work.ApplyState, work.OperationDeployment, work.OperationState, req.Database, req.Environment)
 	}
-	return nil
+	return refuseRestore(apitypes.ErrCodeActiveApplyExists, http.StatusConflict,
+		"Apply %s is %s on %s/%s. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for the apply to finish or cancel it, then try again.",
+		work.ApplyIdentifier, work.ApplyState, req.Database, req.Environment)
 }
 
 // findPendingDrop lists the quarantine of every target and returns the one copy
@@ -237,7 +244,7 @@ func (s *Service) findPendingDrop(ctx context.Context, req apitypes.PendingDropR
 // make. The pending drops database belongs to the server, so it can hold the
 // copies of every database that shares it.
 func (s *Service) refuseRestoreOfOtherDatabase(ctx context.Context, req apitypes.PendingDropRestoreRequest, copied apitypes.PendingDropCopy) error {
-	apply, err := s.storage.Applies().GetByApplyIdentifier(ctx, copied.ApplyID)
+	apply, err := s.applyOfQuarantineRecord(ctx, copied.ApplyID)
 	if err != nil {
 		return fmt.Errorf("read apply %s that quarantined %s: %w", copied.ApplyID, copied.Table, err)
 	}
@@ -251,6 +258,36 @@ func (s *Service) refuseRestoreOfOtherDatabase(ctx context.Context, req apitypes
 			copied.Table, copied.ApplyID, apply.Database, apply.Environment, req.Database, req.Environment, apply.Database)
 	}
 	return nil
+}
+
+// applyOfQuarantineRecord returns the apply a quarantine log record names, or
+// nil when this server has no record of it. The log carries the identifier of
+// the apply on the server that executed it: this server's own when it
+// executes against the target, and the data plane's when it dispatched the
+// apply over Tern, which external_id on the apply or its operation maps back.
+func (s *Service) applyOfQuarantineRecord(ctx context.Context, identifier string) (*storage.Apply, error) {
+	if identifier == "" {
+		return nil, nil
+	}
+	apply, err := s.storage.Applies().GetByApplyIdentifier(ctx, identifier)
+	if err != nil {
+		return nil, fmt.Errorf("read apply %s: %w", identifier, err)
+	}
+	if apply != nil {
+		return apply, nil
+	}
+	local, err := s.storage.ApplyOperations().ApplyIdentifierForRemoteApply(ctx, identifier)
+	if err != nil {
+		return nil, fmt.Errorf("map remote apply %s: %w", identifier, err)
+	}
+	if local == "" {
+		return nil, nil
+	}
+	apply, err = s.storage.Applies().GetByApplyIdentifier(ctx, local)
+	if err != nil {
+		return nil, fmt.Errorf("read apply %s dispatched as remote apply %s: %w", local, identifier, err)
+	}
+	return apply, nil
 }
 
 // restoreRefusalError says why the target refused a restore and what to do.

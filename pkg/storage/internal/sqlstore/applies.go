@@ -3291,6 +3291,55 @@ func (s *applyStore) WithTargetHeld(ctx context.Context, database, dbType, envir
 	return fn(ctx)
 }
 
+// UnsettledWorkOnTarget returns an apply of the target whose work can still
+// change it: one that has not settled, or a settled one with an operation that
+// has not settled.
+func (s *applyStore) UnsettledWorkOnTarget(ctx context.Context, database, dbType, environment string) (*storage.UnsettledWork, error) {
+	database = storage.CanonicalKey(database)
+	dbType = storage.CanonicalKey(dbType)
+	environment = storage.CanonicalKey(environment)
+	if !hasApplyTarget(database, dbType, environment) {
+		return nil, fmt.Errorf("apply target %s/%s/%s is incomplete: database, type, and environment are all required to read its unsettled work", database, dbType, environment)
+	}
+	settled := settledApplyStates()
+
+	var work storage.UnsettledWork
+	err := s.db.QueryRowContext(ctx, `
+		SELECT apply_identifier, state FROM applies
+		WHERE database_name = ? AND database_type = ? AND environment = ?
+		AND state NOT IN (`+placeholders(len(settled))+`)
+		ORDER BY created_at, id
+		LIMIT 1`,
+		append([]any{database, dbType, environment}, stringArgs(settled)...)...).Scan(&work.ApplyIdentifier, &work.ApplyState)
+	switch {
+	case err == nil:
+		return &work, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, fmt.Errorf("read unsettled applies of %s/%s/%s: %w", database, dbType, environment, err)
+	}
+
+	args := []any{database, dbType, environment}
+	args = append(args, stringArgs(settled)...)
+	args = append(args, stringArgs(settled)...)
+	err = s.db.QueryRowContext(ctx, `
+		SELECT a.apply_identifier, a.state, o.deployment, o.state
+		FROM applies a
+		JOIN apply_operations o ON o.apply_id = a.id
+		WHERE a.database_name = ? AND a.database_type = ? AND a.environment = ?
+		AND a.state IN (`+placeholders(len(settled))+`)
+		AND o.state NOT IN (`+placeholders(len(settled))+`)
+		ORDER BY a.created_at, a.id, o.id
+		LIMIT 1`, args...).Scan(&work.ApplyIdentifier, &work.ApplyState, &work.OperationDeployment, &work.OperationState)
+	switch {
+	case err == nil:
+		return &work, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("read unsettled operations of settled applies of %s/%s/%s: %w", database, dbType, environment, err)
+	}
+}
+
 // checkTargetUnclaimed reports whether any active apply other than this one
 // owns the target, as ErrActiveApplyExists.
 func (s *applyStore) checkTargetUnclaimed(ctx context.Context, conn *rebindConn, apply *storage.Apply, database, dbType, environment, deployment string) error {

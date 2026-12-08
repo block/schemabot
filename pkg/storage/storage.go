@@ -1280,6 +1280,16 @@ type PlanStore interface {
 // Methods accepting *Apply canonicalize repository, database, database type,
 // and environment in place before persisting; Update rewrites these fields on
 // the struct even though its SQL statement writes only state and progress.
+// UnsettledWork names an apply whose work can still change its target. The
+// operation fields are set when the apply has settled and one of its
+// operations has not.
+type UnsettledWork struct {
+	ApplyIdentifier     string
+	ApplyState          string
+	OperationDeployment string
+	OperationState      string
+}
+
 type ApplyStore interface {
 	// Create stores a new apply and returns its ID.
 	// Returns ErrActiveApplyExists if another active apply already exists for
@@ -1654,6 +1664,16 @@ type ApplyStore interface {
 	// binds SchemaBot's own applies and nothing else, and fn must be bounded,
 	// because every apply competing for the target waits behind it.
 	WithTargetHeld(ctx context.Context, database, dbType, environment string, fn func(context.Context) error) error
+
+	// UnsettledWorkOnTarget returns an apply of the target named by database,
+	// dbType, and environment whose work can still change the target, or nil
+	// when there is none. That is an apply that has not settled, stopped
+	// included because it can be started again, or a settled apply with an
+	// operation that has not settled: a sibling's failure can settle the parent
+	// while an operation is still under way, and its drive can reopen the
+	// parent (ST-1, OW-5). Read it under WithTargetHeld, so no apply is created
+	// or claimed between the read and the held work's last statement.
+	UnsettledWorkOnTarget(ctx context.Context, database, dbType, environment string) (*UnsettledWork, error)
 
 	// ExpireRetryable transitions failed_retryable applies that exhausted their
 	// retry budget or recovery freshness window to permanent failed, settling
@@ -2460,11 +2480,13 @@ type ApplyOperationStore interface {
 	//
 	// A remote apply this control plane did not start is the ordinary empty
 	// answer, not an error — another control plane or a direct engine run owns
-	// it, and there is no handle to offer. The correlation is read from the
-	// operation rows because a multi-operation apply has no single authoritative
-	// remote identifier; every operation carrying one remote apply id belongs to
-	// the same parent, so more than one parent matching means the correlation
-	// itself is broken and the store refuses to guess.
+	// it, and there is no handle to offer. A whole-apply drive records the
+	// remote identifier on the apply row, and an operation-scoped drive on each
+	// operation row, because a multi-operation apply has no single
+	// authoritative remote identifier, so both are read. Every row carrying one
+	// remote apply id belongs to the same parent, so more than one parent
+	// matching means the correlation itself is broken and the store refuses to
+	// guess.
 	ApplyIdentifierForRemoteApply(ctx context.Context, externalID string) (string, error)
 
 	// SaveEngineResumeState stores opaque engine resume state on the operation.
