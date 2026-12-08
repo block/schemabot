@@ -605,6 +605,8 @@ var knownDirectWriteAuthOperations = map[string]bool{
 	"freeze_create":      true,
 	"freeze_lift":        true,
 
+	"restore_pending_drop": true,
+
 	"freeze_override_approve": true,
 
 	"storage_schema_plan":  true,
