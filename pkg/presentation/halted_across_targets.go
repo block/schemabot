@@ -70,7 +70,10 @@ const InterruptedRetryingLabel = "🔄 Interrupted — retrying automatically"
 // CancelledLabel is how a cancelled schema change or table reads, on the PR
 // comment and in the CLI, whether it is one target, several, or a sharded
 // table. A surface appends what it knows about how far the work had come.
-const CancelledLabel = "🚫 Cancelled"
+const CancelledLabel = CancelledGlyph + " Cancelled"
+
+// CancelledGlyph marks a cancelled schema change or table on every surface.
+const CancelledGlyph = "🚫"
 
 // TargetBegan reports whether a target has begun a table rolled up across
 // targets: it reported a start or copied rows, is still working on the change,
