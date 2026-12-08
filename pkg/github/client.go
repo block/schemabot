@@ -652,6 +652,13 @@ func (ic *InstallationClient) InstallationID() int64 {
 	return ic.installationID
 }
 
+// SetInstallationIDForTest scopes a client built by NewInstallationClient to
+// an installation, as ForInstallation does, so tests of work scheduled for
+// the same installation can see which one it is.
+func (ic *InstallationClient) SetInstallationIDForTest(installationID int64) {
+	ic.installationID = installationID
+}
+
 // SetConfigDirHints provides the configured schema directories that may serve
 // a repo, used by config discovery when GitHub truncates the repository tree.
 // Production clients receive this from the parent Client (WithConfigDirHints);
