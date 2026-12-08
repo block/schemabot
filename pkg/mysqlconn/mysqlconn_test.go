@@ -249,6 +249,23 @@ func TestConnectionDSN(t *testing.T) {
 	}
 }
 
+// TestConnectionDSN_RequirePQTLS pins that an operator who asks the Go MySQL
+// driver to require a post-quantum TLS key exchange keeps that requirement:
+// the RDS TLS injection rebuilds the DSN, and dropping the parameter there
+// would silently accept a classical key exchange. A host that would connect
+// without TLS is refused rather than connected in plaintext.
+func TestConnectionDSN_RequirePQTLS(t *testing.T) {
+	got, err := ConnectionDSN("spirit:secret@tcp(database.cluster-abc123.us-west-2.rds.amazonaws.com:3306)/app?requirePQTLS=true", WithUTCSession())
+	require.NoError(t, err)
+	cfg, err := mysql.ParseDSN(got)
+	require.NoError(t, err)
+	assert.Equal(t, "rds", cfg.TLSConfig)
+	assert.True(t, cfg.RequirePQTLS)
+
+	_, err = ConnectionDSN("root:secret@tcp(localhost:3306)/app?requirePQTLS=true")
+	require.ErrorContains(t, err, "requirePQTLS")
+}
+
 func TestConnectionDSN_WithConnectTimeout(t *testing.T) {
 	t.Run("sets timeout on a plain DSN", func(t *testing.T) {
 		got, err := ConnectionDSN(
