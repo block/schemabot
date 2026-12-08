@@ -5,6 +5,7 @@
 ## Table of Contents
 
 - [Goals](#goals)
+- [Architecture](#architecture)
 - [Where the state lives](#where-the-state-lives)
 - [Deployment modes](#deployment-modes)
 - [Quarantine flow](#quarantine-flow)
@@ -15,8 +16,8 @@
 - [Restore](#restore)
 - [Decision: restore by ID without a database](#decision-restore-by-id-without-a-database)
 - [Decision: list across databases](#decision-list-across-databases)
-- [Cleaner](#cleaner)
-- [Decision: reap by server](#decision-reap-by-server)
+- [Cleanup](#cleanup)
+- [Decision: sweep from the control plane](#decision-sweep-from-the-control-plane)
 - [Plans never show the quarantine](#plans-never-show-the-quarantine)
 - [Invariants](#invariants)
 - [Delivery](#delivery)
@@ -26,10 +27,10 @@
 
 When pending drops is enabled on a deployment whose engine supports it, a
 `DROP TABLE` does not destroy the table. On MySQL, Spirit renames it into the
-server's `_pending_drops` database, and a cleaner drops it once its retention
-expires. This document is for
+server's `_pending_drops` database. Once its retention expires, the control
+plane asks the target's deployment to drop it. This document is for
 maintainers. It describes where that state lives, the API and Tern RPCs that let
-an operator see and restore it from the CLI, how the cleaner works in each
+an operator see and restore it from the CLI, how cleanup works in each
 deployment mode, and the decisions still to build. The operator guide is
 [pending-drops.md](../pending-drops.md).
 
@@ -46,9 +47,51 @@ deployment mode, and the decisions still to build. The operator guide is
   restoring by ID needs only the environment.
 - Everything works the same in bundled mode and in split mode, where the
   control plane reaches targets through a data plane over gRPC.
-- The cleaner reaps every target whose deployment quarantines drops, including
-  targets a data plane resolves at request time.
+- Every target whose deployment quarantines drops is reaped, including targets
+  a data plane resolves at request time, and nothing is dropped that its own
+  deployment has not checked.
 - Plan comments never show `_pending_drops` tables.
+
+## Architecture
+
+In split mode, with two data planes and three databases on two servers:
+
+```
+ ┌─────────┐  HTTP  ┌─────────────────────────────┐      ┌────────────────────┐
+ │ CLI     ├───────►│ control plane               ├─────►│ SchemaBot storage  │
+ └─────────┘        │                             │      │                    │
+                    │ pending drops API           │      │ applies            │
+                    │ sweep, every 15 minutes     │      │ apply_operations   │
+                    └──────────────┬──────────────┘      │ pending_drops      │
+                                   │                     └────────────────────┘
+                                   │ Tern RPC: ListPendingDrops,
+                                   │ RestorePendingDrop, DropPendingDrop
+                                   │
+              ┌────────────────────┴────────────────────┐
+              ▼                                         ▼
+    ┌───────────────────┐                     ┌───────────────────┐
+    │ data plane A      │                     │ data plane B      │
+    │ TargetRouter      │                     │ TargetRouter      │
+    │ LocalClient       │                     │ LocalClient       │
+    └─────────┬─────────┘                     └─────────┬─────────┘
+              ▼                                         ▼
+    ┌───────────────────┐                     ┌───────────────────┐
+    │ MySQL server 1    │                     │ MySQL server 2    │
+    │ app, billing      │                     │ ledger            │
+    │ _pending_drops    │                     │ _pending_drops    │
+    └───────────────────┘                     └───────────────────┘
+```
+
+- **The CLI** talks only to the control plane's HTTP API.
+- **The control plane** decides who may list or restore what, and when a copy
+  is due. Its storage holds the `pending_drops` index next to `applies`.
+- **A data plane** is the only process that connects to a target. It runs every
+  read and write of `_pending_drops` and rechecks each request against the
+  target before it changes anything.
+- **The target** holds the copies and the log, and its log is the truth.
+
+In bundled mode one process is both the control plane and the data plane, and
+the Tern calls stay in process.
 
 ## Where the state lives
 
@@ -102,8 +145,9 @@ process holds the connection.
  ┌────────────────────────────┐        ┌────────────────────────────┐
  │ schemabot                  │        │ control plane              │
  │                            │        │                            │
- │  HTTP API                  │        │  HTTP API                  │
- │    │                       │        │    │                       │
+ │  HTTP API     sweep        │        │  HTTP API     sweep        │
+ │    │            │          │        │    │            │          │
+ │    ├────────────┘          │        │    ├────────────┘          │
  │    ▼                       │        │    ▼                       │
  │  LocalClient               │        │  GRPCClient                │
  │    │                       │        └────┼───────────────────────┘
@@ -115,8 +159,6 @@ process holds the connection.
  │    │                       │        │    │                       │
  │    │                       │        │    ▼                       │
  │    │                       │        │  LocalClient               │
- │    │                       │        │    │                       │
- │  cleaner goroutine         │        │  cleaner goroutine         │
  └────┼───────────────────────┘        └────┼───────────────────────┘
       ▼                                     ▼
  ┌────────────────────────────┐        ┌────────────────────────────┐
@@ -129,11 +171,14 @@ process holds the connection.
 `pkg/pendingdrops`. In split mode the data plane's `TargetRouter` resolves the
 opaque target the control plane sends, retrying once on an authentication
 failure, then hands the call to a `LocalClient` for that target. The control
-plane never connects to a target and never runs the cleaner.
+plane never connects to a target. Its sweep, described in
+[Cleanup](#cleanup), reaches every target through the same RPCs the CLI uses.
 
 The deployment that executes against a target reports its pending drops policy
 in engine metadata: whether the quarantine is enabled, the retention, and the
-cleanup mode (`drops`, `dry_run`, or `off`). In bundled mode the policy comes
+cleanup mode (`drops`, `dry_run`, or `off`). The deployment applies that policy
+itself when asked to drop a copy, so the control plane's own settings never
+decide a drop. In bundled mode the policy comes
 from the server's own config for each configured target. In split mode the data
 plane reports it from `serverEngineMetadata`, and the control plane receives it
 over the Tern RPC rather than guessing it from its own config.
@@ -157,7 +202,7 @@ over the Tern RPC rather than guessing it from its own config.
 ```
 
 The name prefix is the UTC time of the drop to the millisecond. It is how the
-cleaner tells a copy's age, so a name without a valid prefix is never dropped
+deployment tells a copy's age, so a name without a valid prefix is never dropped
 automatically. A name longer than MySQL's 64-character limit is shortened and
 ends in `_<hash>`, which is why the source is read from the log and never parsed
 from the name.
@@ -243,8 +288,8 @@ To restore a table:
 
 A copy with no log record shows `Source: not recorded, so it cannot be
 restored`. A copy past its retention says what happens next from the reported
-cleanup mode: the cleaner drops it on its next pass, keeps it in dry-run mode,
-or no cleaner reaps the server.
+cleanup mode: the next sweep drops it, the deployment keeps it in dry-run
+mode, or the deployment does not reap the server.
 
 ## Decision: give each pending drop an ID
 
@@ -328,52 +373,65 @@ server drives the apply. It is an index, not a second source of truth:
  │ database_type          mysql                                    │
  │ environment            staging                                  │
  │ deployment             primary                                  │
+ │ target                 app-staging                              │
  │ quarantine_table       20260610143022123_users                  │
  │ source_schema          app                                      │
  │ source_table           users                                    │
  │ reason                 drop                                     │
- │ state                  quarantined, restored                    │
+ │ state                  quarantined, restored, dropped, missing  │
  └─────────────────────────────────────────────────────────────────┘
 ```
 
 - **It finds the target from an ID.** A restore by ID reads the row, then
-  authorizes against its database and restores on that target. No request scans
+  authorizes against its database and restores on its target. No request scans
   every quarantine of the environment.
 - **It ties the copy to the apply that moved it on the server that drove it.**
   In split mode the target's log carries the data plane's apply ID, which the
-  control plane's storage does not hold. The row carries the control plane's.
+  control plane's storage does not hold. The sweep maps it through
+  `apply_operations.external_id`, and the row carries the control plane's.
 - **The target wins.** A restore checks the target's log before it renames
   anything, and refuses when the two disagree. A missing row does not block a
   restore by name, which reads the target as it always has.
 - **A drop ID names one move**, so the first record of an ID is kept and a later
-  one changes nothing. That is what lets a row be written on every progress poll.
+  one changes nothing. That is what lets every sweep pass record what it reads.
 
-How a row gets written depends on the mode:
+The sweep writes the rows, so one path covers every move in both modes: a
+`DROP TABLE`, the copy a cancel leaves, a move made by a pod that restarted
+before it reported anything, and a change someone made on the server by hand.
+A row lags its move by up to one pass. Until it exists, a restore by ID refuses
+with the command that lists the quarantine, and a restore by name works.
+
+Each copy ends in one of three ways, and its index row records which:
 
 ```
- Bundled mode                          Split mode
-
- engine moves app.users                engine moves app.users
-   │                                     │ (data plane)
-   ▼                                     ▼
- LocalClient records the row           data plane's LocalClient
- in SchemaBot storage                  records the row in its storage
-                                         │
-                                         ▼
-                                       Progress reply: TableProgress
-                                       carries the moved copy
-                                         │ Tern RPC (gRPC)
-                                         ▼
-                                       control plane's GRPCClient
-                                       records the row under its
-                                       own apply in its storage
+                   ┌─────────────────────────────┐
+                   │ app.users                   │
+                   │ a live table                │
+                   └──────────────┬──────────────┘
+                                  │
+                                  │ apply DROP phase: log row, then RENAME
+                                  ▼
+  ┌───────────────────────────────────────────────────────────────┐
+  │ quarantined                                                   │
+  │ _pending_drops.20260610143022123_users                        │
+  │ drop-3e9b0c7d21a4f586                                         │
+  │ index row: quarantined, written by the next sweep pass        │
+  └─────────┬─────────────────────┬─────────────────────┬─────────┘
+            │ restore             │ past retention,     │ removed outside
+            │                     │ sweep drops it      │ SchemaBot
+            │                     │                     │
+            ▼                     ▼                     ▼
+  ┌───────────────────┐ ┌───────────────────┐ ┌───────────────────┐
+  │ restored          │ │ dropped           │ │ missing           │
+  │ app.users is back │ │ DROP TABLE ran    │ │ copy is gone      │
+  │ index: restored   │ │ index: dropped    │ │ index: missing    │
+  └───────────────────┘ └───────────────────┘ └───────────────────┘
 ```
 
-The control plane already copies per-table facts from every Progress reply onto
-its task rows, and it makes one last poll after a cancel, after the data plane
-has moved the copies a cancelled schema change leaves. So every move reaches the
-control plane before the apply's drive ends. A row that fails to write fails the
-poll, which the drive retries.
+A row leaves `quarantined` when the copy does: `restored` when SchemaBot
+restores it, `dropped` when the sweep drops it, and `missing` when a server
+that answered no longer holds it, because the shipped cleaner or someone on the
+server removed it. A server that cannot be read changes none of its rows.
 
 ## Restore
 
@@ -413,8 +471,8 @@ record names, then deletes the record.
 
 Two locks keep it safe. The control plane holds the environment's apply target,
 so no apply can start, or resume a DROP phase that would drop the table again,
-until the restore returns. The target takes the cleanup lock, so a cleaner pass
-cannot drop the copy between the checks and the rename. The request carries the
+until the restore returns. The target takes the cleanup lock, so a drop cannot
+remove the copy between the checks and the rename. The request carries the
 record the control plane read, and the target refuses if the log no longer says
 the same thing.
 
@@ -438,14 +496,36 @@ Restored app.users from _pending_drops.20260610143022123_users.
 Now restore users.sql in the schema repository. Without it, the next plan drops the table again.
 ```
 
-The request is `{environment, drop_id}`. The control plane reads the ID's
-`pending_drops` row, refuses one in another environment, and takes the database
-from the row. It authorizes the caller against that database, holds that
-database's apply target, and calls `RestorePendingDrop` with the ID. The target
-rechecks its log under the cleanup lock, as it does for a restore by name, and
-refuses when the log records another ID. A restored table's row moves to
-`restored`. An ID with no row is refused with the command that lists the
-quarantine, where an older copy without one can be restored by name.
+```
+ CLI               control plane                             target
+  │                     │                                       │
+  │ POST /api/pending-drops/restore                             │
+  │ {environment: staging, drop_id: drop-3e9b0c7d21a4f586}      │
+  ├────────────────────►│                                       │
+  │                     │ read the pending_drops row            │
+  │                     │ database app, target app-staging      │
+  │                     │ refuse a row of another environment   │
+  │                     │ authorize the caller on app           │
+  │                     │ hold the apply target of app          │
+  │                     │                                       │
+  │                     │ RestorePendingDrop                    │
+  │                     │ {table, drop_id, source_schema,       │
+  │                     │  source_table, apply_identifier}      │
+  │                     ├──────────────────────────────────────►│
+  │                     │                                       │ take the cleanup lock
+  │                     │                                       │ log row still has this ID?
+  │                     │                                       │ RENAME TABLE back
+  │                     │                                       │ delete the log row
+  │                     │◄──────────────────────────────────────┤
+  │                     │ mark the row restored                 │
+  │                     │ release the apply target              │
+  │◄────────────────────┤                                       │
+```
+
+The database comes from the row, never from the caller. The target rechecks its
+log under the cleanup lock, as it does for a restore by name, and refuses when
+the log records another ID. An ID with no row is refused with the command that
+lists the quarantine, where an older copy without one can be restored by name.
 
 A target names one server, so the control plane reads each distinct
 (deployment, target) once. When two target names reach the same server, both
@@ -481,62 +561,141 @@ of the apply its record names. A copy with no record, or whose apply SchemaBot
 does not know, is counted on an unrecorded row that names the target, since no
 database can claim it. A caller sees only the rows of databases they may read.
 
-## Cleaner
+## Cleanup
 
-`StartPendingDropsCleaner` starts one goroutine on each process that serves
-targets: the bundled server, or a data plane. It never runs on the control
-plane. It runs a pass at startup, then every six hours
-(`PendingDropsCleanupInterval`).
+The control plane decides when a copy is due, and the deployment that executes
+against the target drops it. One control-plane instance runs the sweep every 15
+minutes (`PendingDropsSweepInterval`), elected by an advisory lock in SchemaBot
+storage as the artifact release retry is. In bundled mode the server is both.
 
 ```
- every 6h
-   │
-   ▼
- for each target this process reaps
-   │
-   ├─ GET_LOCK('schemabot_pending_drops_<hash>')   skip if held
-   │
-   ├─ for each copy in _pending_drops
-   │    ├─ no timestamp in the name       keep, never dropped
-   │    ├─ younger than retention         keep
-   │    └─ older than retention           DROP TABLE (dry_run: log only)
-   │
-   ├─ delete log rows whose copy is gone and are past retention
-   │
-   └─ RELEASE_LOCK
+ control plane sweep                                     deployment that executes
+                                                         against the target
+   │                                                     │
+   │ ListPendingDrops {database, environment, target}    │
+   ├────────────────────────────────────────────────────►│ read log, then copies
+   │◄────────────────────────────────────────────────────┤
+   │ copies, retention, cleanup                          │
+   │                                                     │
+   │ record each new drop ID in pending_drops            │
+   │ mark rows whose copy is gone as missing             │
+   │                                                     │
+   │ for each copy past the reported retention:          │
+   │ DropPendingDrop {table, drop_id}                    │
+   ├────────────────────────────────────────────────────►│ take the cleanup lock
+   │                                                     │ recheck the table, the record,
+   │                                                     │ and the age by its own clock
+   │                                                     │ DROP TABLE, delete the record
+   │◄────────────────────────────────────────────────────┤
+   │ mark the row dropped                                │
 ```
 
-It declines to start when the quarantine is off, cleanup is disabled, the
-retention is invalid, or the process has no target with a local DSN. Retention
-defaults to seven days.
+One pass, with the branches that keep a failure from dropping anything:
 
-Two gaps remain in the shipped cleaner.
+```
+ sweep pass, on the elected instance only
+                     │
+                     ▼
+ ┌──────────────────────────────────────┐
+ │ group the execution targets of every │
+ │ database by environment, deployment, │
+ │ and target: one entry per server     │
+ └───────────────────┬──────────────────┘
+                     │ for each server
+                     ▼
+ ┌──────────────────────────────────────┐  error    ┌────────────────────────────┐
+ │ ListPendingDrops                     ├──────────►│ log the error, leave the   │
+ └───────────────────┬──────────────────┘           │ server's rows as they are, │
+                     │ ok                           │ go to the next server      │
+                     ▼                              └────────────────────────────┘
+ ┌──────────────────────────────────────┐
+ │ record each new drop ID              │
+ │ mark rows whose copy is gone missing │
+ └───────────────────┬──────────────────┘
+                     │ for each copy past the reported retention
+                     ▼
+ ┌──────────────────────────────────────┐  refused  ┌────────────────────────────┐
+ │ DropPendingDrop {table, drop_id}     ├──────────►│ log the refusal, keep the  │
+ └───────────────────┬──────────────────┘           │ copy and its row           │
+                     │ dropped                      └────────────────────────────┘
+                     ▼
+ ┌──────────────────────────────────────┐
+ │ mark the row dropped                 │
+ └──────────────────────────────────────┘
+```
 
-1. **Resolver targets are never reaped.** A data plane reaps only targets
-   configured with a DSN. Targets it resolves at request time, which is how the
-   main split deployments run, are never cleaned, so their copies stay until
-   someone drops them. The list reports these targets with cleanup `off` so the
-   gap is visible, never hidden.
-2. **The lock is keyed by database, not by server.** The lock name hashes the
-   database and environment. Two databases on one server take different locks
-   and can run passes on the same `_pending_drops` at once. The restore takes
-   the same per-database lock, so a pass for another database on the server can
-   drop a copy while it is being restored.
+The sweep reads each distinct (environment, deployment, target) once, not once
+per database, because the quarantine belongs to the server. Databases the
+control plane's config routes anywhere are covered, including targets a data
+plane resolves at request time, which the shipped cleaner never reached. A
+server that cannot be listed is logged with its identifiers and skipped for the
+pass, and its index rows are left as they are, so an outage never reads as an
+empty quarantine.
 
-## Decision: reap by server
+`DropPendingDrop` names a copy by its table and drop ID. The ID is empty for a
+copy recorded before IDs existed, or not recorded at all, so those are reaped
+as the shipped cleaner reaps them. The deployment runs every check under the
+cleanup lock, then drops the copy and deletes its log record. Otherwise it
+refuses and changes nothing:
 
-- The cleaner enumerates resolver targets as well as DSN targets, then groups
-  every target it can reach by server, and runs one pass per server rather than
-  one per database. A target that cannot be resolved or reached is logged with
-  its identifiers and skipped for that pass, never treated as empty.
-- The cleanup lock takes one fixed name, `schemabot_pending_drops`. `GET_LOCK`
-  is already scoped to the MySQL server, so a fixed name is a server lock: every
-  pass and every restore on the server, whichever database it came through,
-  waits for the same lock. Passes are grouped by `@@server_uuid`, read on the
-  pinned connection, so two targets that reach one server through different
-  hostnames run one pass.
-- Once a data plane reaps resolver targets, `serverEngineMetadata` reports the
-  real cleanup mode instead of `off`.
+| Check | Refusal |
+|---|---|
+| The quarantine holds the table | `COPY_NOT_FOUND` |
+| The log records the drop ID the request names | `RECORD_CHANGED` |
+| The table's name carries a quarantine time | `AGE_UNKNOWN` |
+| That time is past the deployment's retention, by the deployment's clock | `NOT_EXPIRED` |
+| The deployment's cleanup is on and not a dry run | `CLEANUP_OFF`, `CLEANUP_DRY_RUN` |
+| No restore or other drop holds the cleanup lock | `CLEANUP_RUNNING` |
+
+A drop also deletes the log records of copies that are gone and past
+retention, such as a record whose rename never landed, as the shipped cleaner
+does.
+
+The cleanup lock is one server lock, `schemabot_pending_drops`, which every
+drop and every restore takes, whichever database it came through. `GET_LOCK` is
+scoped to the MySQL server, so a fixed name is a server lock. Each also takes
+the per-database lock the shipped cleaner takes, until no deployment runs that
+cleaner.
+
+## Decision: sweep from the control plane
+
+The shipped cleaner is a goroutine on every process that serves targets, and it
+reaps only targets configured with a DSN. The sweep replaces it.
+
+- **It reaches every target.** The control plane knows every database and the
+  target each runs on. A data plane that resolves targets at request time knows
+  none of them until a request names one.
+- **It feeds the index.** Reading each server's quarantine is what finds every
+  move, so one pass both records copies and drops expired ones.
+- **Either side can only delay a drop.** The control plane picks a copy from
+  the reported retention, and the deployment refuses one younger than its own.
+  A clock skewed between the planes, a retention misread, or a stale list ends
+  in a refusal, never in an early drop.
+- **Every failure delays a drop.** A control-plane outage, an unreachable data
+  plane, or a data plane that predates `DropPendingDrop` drops nothing, and the
+  quarantine grows until a pass reaches it. Disk is the cost, never a table.
+- **The cleaner goes last.** The data plane keeps its cleaner goroutine until a
+  later layer removes it, so a data plane upgraded before its control plane
+  still reaps its DSN targets. When both run, they serialize on the
+  per-database lock, and the second finds the copy gone.
+
+A skewed clock shows how either side only delays a drop. The retention is 7
+days, the control plane's clock runs 2 hours ahead of the target's, and the
+times below are the target's:
+
+```
+      Jun 10 14:30        Jun 17 12:30           Jun 17 14:30    Jun 17 14:45
+      quarantined         the control plane      expires         next pass
+                          calls it due
+ ─────┼───────────────────┼──────────────────────┼───────────────┼─────────►
+                          │                                      │
+                          │ DropPendingDrop on every             │ DropPendingDrop:
+                          │ pass until 14:30:                    │ expired, so
+                          │ NOT_EXPIRED, copy kept               │ DROP TABLE
+```
+
+A control plane whose clock runs behind calls the copy due late, so the drop
+comes late. Neither skew drops a copy early.
 
 ## Plans never show the quarantine
 
@@ -556,8 +715,9 @@ render plans a target that holds copies in `_pending_drops` and asserts that no
 - **RV-5** (a drop is never silent, and where a recovery window exists it is
   honored). Upheld: the list and restore never drop a copy, a restore refuses
   rather than overwrites, and a copy without a timestamp is still never dropped.
-  Reaping resolver targets extends the enforcement to the targets the cleaner
-  does not reach today; the entry's *Enforced:* line names the cleaner.
+  The sweep extends the enforcement to resolver targets. The entry's *Enforced:*
+  line moves from the cleaner to the sweep and the deployment's checks under the
+  cleanup lock.
 - **AZ-1** (the server decides where a change runs). Upheld: a request names a
   database and an environment, or an environment and a drop ID. The server
   resolves the targets. The restore-by-ID path derives the database from the
@@ -578,14 +738,14 @@ Each layer is a draft PR under about a thousand lines, stacked with `gh stack`:
 5. `POST /api/pending-drops/restore` and `schemabot pending-drops restore`.
 6. Drop IDs, the shadow-table log row, and restore by ID.
 7. The `pending_drops` index in SchemaBot storage.
-8. The quarantine as an optional engine interface, and each move reported on
-   `TableProgress`.
-9. The control plane records the moves its data plane reports.
-10. Restore by ID through the index.
-11. The PostgreSQL quarantine.
-12. The cross-database summary.
-13. Reaping resolver targets under a server lock.
-14. End-to-end tests of list and restore in bundled and gRPC modes.
+8. The quarantine as an optional engine interface.
+9. The `DropPendingDrop` Tern RPC, under the server lock.
+10. The control-plane sweep, which records the index and drops expired copies.
+11. Removing the data plane's cleaner goroutine.
+12. Restore by ID through the index.
+13. The PostgreSQL quarantine.
+14. The cross-database summary.
+15. End-to-end tests of list, restore, and the sweep in bundled and gRPC modes.
 
 The restore layers ship before the server lock. Until it lands a restore
 holds only its own database's cleanup lock, so another database's cleaner on
