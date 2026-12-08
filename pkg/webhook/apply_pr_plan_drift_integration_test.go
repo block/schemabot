@@ -176,11 +176,15 @@ func TestE2EAutomaticApplyComparesWithThePlanCommentOfAnEarlierHead(t *testing.T
 	require.NotEmpty(t, visible, "the plan comment is tracked as the PR's visible plan")
 	assert.Equal(t, "abc123", visible[len(visible)-1].HeadSHA, "the visible comment is of the head that was planned")
 
-	registerFreshBaseComparison(t, f.mux, "def789")
-	f.result.MovedHeadSHA.Store(new("def789"))
+	f.pushWithoutSchemaChange(t)
 	f.changeTargetOutsideSchemaBot(t)
 
-	f.requirePausedOnChangedPlan(t, f.run("schemabot apply -e staging", "the paused apply comment"))
+	applied := f.run("schemabot apply -e staging", "the paused apply comment")
+	assert.Contains(t, applied, "**This apply plans different changes from the PR's plan at ",
+		"the comment says the plan differs from the one shown for an earlier commit")
+	assert.Contains(t, applied, ", made for an earlier commit**\n- `events` (alter) now runs a different statement\n",
+		"the comment names the table whose statement changed")
+	f.requirePausedForConfirmation(t, applied)
 	var applyPlans int
 	for _, plan := range f.plansOfThisDatabase(t) {
 		if plan.HeadSHA == "def789" {
@@ -188,6 +192,116 @@ func TestE2EAutomaticApplyComparesWithThePlanCommentOfAnEarlierHead(t *testing.T
 		}
 	}
 	assert.Equal(t, 1, applyPlans, "the apply planned the new head")
+}
+
+// pushWithoutSchemaChange moves the PR to a new head that changes no schema
+// file, so the PR keeps the plan comment of its earlier head.
+func (f *prPlanDriftFixture) pushWithoutSchemaChange(t *testing.T) {
+	t.Helper()
+	registerFreshBaseComparison(t, f.mux, "def789")
+	f.result.MovedHeadSHA.Store(new("def789"))
+}
+
+// The PR shows a plan of its head, then a push changes no schema file, and
+// the database is left as it was. An automatic apply of the new head plans
+// what the PR's comment shows, so it runs without waiting for apply-confirm.
+func TestE2EAutomaticApplyRunsWhenThePlanCommentOfAnEarlierHeadStillMatches(t *testing.T) {
+	f := newPRPlanDriftFixture(t, "webhook_apply_pr_plan_carried_same")
+
+	planned := f.run("schemabot plan -e staging", "the PR's plan comment")
+	require.Contains(t, planned, "idx_actor_id", "the PR's plan shows the index it adds")
+	f.pushWithoutSchemaChange(t)
+
+	applied := f.run("schemabot apply -e staging", "the apply comment")
+	assert.Contains(t, applied, "**Applying now**", "the apply runs the plan the PR showed")
+	assert.NotContains(t, applied, "Confirmation required")
+}
+
+// planCommentFailureStorage fails recording a posted plan comment while
+// failInsert is set, and reading the tracked plan comments while failList is
+// set, as a storage outage would.
+type planCommentFailureStorage struct {
+	storage.Storage
+	failInsert, failList *atomic.Bool
+}
+
+func (s *planCommentFailureStorage) PlanComments() storage.PlanCommentStore {
+	return &planCommentFailurePlanComments{PlanCommentStore: s.Storage.PlanComments(), storage: s}
+}
+
+type planCommentFailurePlanComments struct {
+	storage.PlanCommentStore
+	storage *planCommentFailureStorage
+}
+
+func (p *planCommentFailurePlanComments) Insert(ctx context.Context, comment *storage.PlanComment) error {
+	if p.storage.failInsert.Load() {
+		return errors.New("plan comments store unavailable")
+	}
+	return p.PlanCommentStore.Insert(ctx, comment)
+}
+
+func (p *planCommentFailurePlanComments) ListUnretiredForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*storage.PlanComment, error) {
+	if p.storage.failList.Load() {
+		return nil, errors.New("plan comments store unavailable")
+	}
+	return p.PlanCommentStore.ListUnretiredForSlot(ctx, repo, pr, database, databaseType)
+}
+
+func newPlanCommentFailureFixture(t *testing.T, dbName string) (*prPlanDriftFixture, *planCommentFailureStorage) {
+	t.Helper()
+	failing := &planCommentFailureStorage{failInsert: &atomic.Bool{}, failList: &atomic.Bool{}}
+	f := newPRPlanDriftFixtureWithStorage(t, dbName, func(inner storage.Storage) storage.Storage {
+		failing.Storage = inner
+		return failing
+	})
+	return f, failing
+}
+
+// The PR's plan comment posts, but recording it as the PR's tracked plan
+// comment fails, so no tracked comment says which plan the PR shows. A push
+// then changes no schema file and the database changes outside SchemaBot. An
+// automatic apply of the new head does not take the PR as having shown
+// nothing: it waits for apply-confirm against a comment that says SchemaBot
+// could not confirm which plan the PR showed last.
+func TestE2EAutomaticApplyPausesWhenThePlanCommentOfAnEarlierHeadWasNotTracked(t *testing.T) {
+	f, failing := newPlanCommentFailureFixture(t, "webhook_apply_pr_plan_untracked")
+
+	failing.failInsert.Store(true)
+	planned := f.run("schemabot plan -e staging", "the PR's plan comment")
+	require.Contains(t, planned, "idx_actor_id", "the PR's plan comment posts")
+	failing.failInsert.Store(false)
+	visible, err := f.svc.Storage().PlanComments().ListUnretiredForSlot(t.Context(), "octocat/hello-world", 1, f.dbName, storage.DatabaseTypeMySQL)
+	require.NoError(t, err)
+	require.Empty(t, visible, "recording the posted comment failed")
+
+	f.pushWithoutSchemaChange(t)
+	f.changeTargetOutsideSchemaBot(t)
+
+	applied := f.run("schemabot apply -e staging", "the paused apply comment")
+	assert.Contains(t, applied, "**SchemaBot could not confirm which plan this PR showed last**",
+		"the comment says why the apply waits")
+	f.requirePausedForConfirmation(t, applied)
+}
+
+// The PR shows a plan of its head, then a push changes no schema file, and
+// reading the PR's tracked plan comments fails when the apply looks for the
+// comment the PR still shows. The apply does not run as if the PR had shown
+// nothing: it waits for apply-confirm.
+func TestE2EAutomaticApplyPausesWhenThePlanCommentsCannotBeRead(t *testing.T) {
+	f, failing := newPlanCommentFailureFixture(t, "webhook_apply_pr_plan_unreadable")
+
+	planned := f.run("schemabot plan -e staging", "the PR's plan comment")
+	require.Contains(t, planned, "idx_actor_id", "the PR's plan shows the index it adds")
+	f.pushWithoutSchemaChange(t)
+	f.changeTargetOutsideSchemaBot(t)
+
+	failing.failList.Store(true)
+	applied := f.run("schemabot apply -e staging", "the paused apply comment")
+	failing.failList.Store(false)
+	assert.Contains(t, applied, "**The plan this PR showed before this apply could not be read**",
+		"the comment says why the apply waits")
+	f.requirePausedForConfirmation(t, applied)
 }
 
 // The PR shows a plan that adds an index on `events`. The database then
