@@ -247,7 +247,7 @@ const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 // Only RPCs that are safe to re-send are retried, in two budgets:
 //
 // Caller-facing reads (PullSchema, Plan, PlanDiff, CompareSchemaFileChange,
-// ResolveNamespaces) get a long budget: a
+// ResolveNamespaces, ListPendingDrops) get a long budget: a
 // human or review workflow is waiting on the response, and a data-plane pod
 // restart or mesh drain lasts seconds — well past a sub-second budget — so
 // these ride out up to roughly fifteen seconds before surfacing UNAVAILABLE.
@@ -277,7 +277,8 @@ const retryServiceConfig = `{
 			{"service": "tern.v1.Tern", "method": "Plan"},
 			{"service": "tern.v1.Tern", "method": "PlanDiff"},
 			{"service": "tern.v1.Tern", "method": "CompareSchemaFileChange"},
-			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"}
+			{"service": "tern.v1.Tern", "method": "ResolveNamespaces"},
+			{"service": "tern.v1.Tern", "method": "ListPendingDrops"}
 		],
 		"retryPolicy": {
 			"maxAttempts": 5,

@@ -1596,6 +1596,18 @@ func serverEngineMetadata(config *api.ServerConfig, resolved map[string]string, 
 	// leaving it out during a rolling deploy would quarantine on a deployment
 	// that has turned the quarantine off.
 	metadata["pending_drops"] = strconv.FormatBool(config.PendingDropsEnabled())
+	// The retention lets the data plane report when each copy it lists
+	// expires. An invalid retention is left out, and Validate() rejects it
+	// before startup.
+	if retention, err := config.PendingDropsRetention(); err != nil {
+		slog.Warn("pending drops retention is invalid; quarantined tables are listed without an expiry", "error", err)
+	} else {
+		metadata[tern.PendingDropsRetentionMetadataKey] = retention.String()
+	}
+	// The cleaner reaps only the targets configured with a local DSN, never a
+	// target this resolver returns, so a resolved target's expired copies stay
+	// whatever this server's cleanup settings say.
+	metadata[tern.PendingDropsCleanupMetadataKey] = tern.PendingDropsCleanupOff
 	// Server-level spirit overrides are defaults; a database's own metadata
 	// entry for the same key wins.
 	for key, value := range spiritMetadata {
