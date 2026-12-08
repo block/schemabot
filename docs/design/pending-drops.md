@@ -76,7 +76,9 @@ server shares its `_pending_drops`, so a list read through one database returns
 the copies of every database on that server. The log's `apply_identifier` is
 what ties a copy back to the database that dropped it: the control plane looks
 that apply up in its own storage to decide whether a caller may see or restore
-the copy.
+the copy. In split mode the log holds the data plane's apply identifier, not the
+control plane's, so the control plane first maps it to its own apply through
+`ApplyOperations().ApplyIdentifierForRemoteApply`, then loads that apply.
 
 The log row is written before the rename, so a copy never exists without its
 record unless the rename was not a `DROP TABLE`. The one such case today is the
@@ -287,7 +289,7 @@ record names, then deletes the record.
   │                       ├─────────────────────────────────►│
   │                       │◄─────────────────────────────────┤
   │                       │ find the one copy; refuse if     │
-  │                       │ its apply is not app's           │
+  │                       │ its apply is not app's in staging│
   │                       │                                  │
   │                       │ RestorePendingDrop               │
   │                       │ {table, source_schema,           │
@@ -317,7 +319,7 @@ Every refusal changes nothing and says what to do next:
 | Copy on more than one target | `<table> is quarantined on 2 targets of app/staging, so SchemaBot cannot tell which copy to restore.` |
 | Apply unknown to SchemaBot | `<table> was quarantined by apply <id>, which SchemaBot has no record of, so it cannot confirm which database the table belongs to.` |
 | Source schema gone | `Schema app, which <table> came from, no longer exists. Create the schema again, then retry.` |
-| Source name taken | `Table app.users already exists, so <table> was not restored. A plan may have created it again, empty. Remove users.sql from the schema repository and apply that change, then retry.` |
+| Source name taken | `Table app.users already exists, so <table> was not restored. Check whether app.users holds rows you need. Then remove users.sql from the schema repository, apply that change, and retry.` |
 
 ## Decision: restore by ID without a database
 
@@ -331,11 +333,20 @@ Now restore users.sql in the schema repository. Without it, the next plan drops 
 
 The request is `{environment, drop_id}`. The control plane lists the
 quarantine of every target of the environment, finds the one copy with that ID,
-and reads the database from the apply the record names. It authorizes the
-caller against that database, holds that database's apply target, and calls
+and reads the database and environment from the apply the record names. The
+quarantine is shared by every database on the server, so a staging target can
+return a production copy: the control plane refuses a copy whose apply ran in
+another environment. It authorizes the caller against the apply's database in
+the requested environment, holds that database's apply target, and calls
 `RestorePendingDrop` with the ID. The data plane rechecks the record under the
 cleanup lock, as it does for a restore by name. An ID found on no target, or on
 more than one, is refused.
+
+A target names one server, so the control plane reads each distinct
+(deployment, target) once. When two target names reach the same server, both
+return the same copy. A restore then refuses the copy as ambiguous and changes
+nothing, and the cross-database summary counts the copy once per target. The
+listings do not report a server identity to deduplicate by.
 
 Restore by table name keeps `-d` and `-e`, for rows written before IDs existed.
 
@@ -463,6 +474,16 @@ Each layer is a draft PR under about a thousand lines, stacked with `gh stack`:
 6. Drop IDs, the shadow-table log row, and restore by ID.
 7. The cross-database summary.
 8. Reaping resolver targets under a server lock.
+
+Layers 4 and 5 ship before the server lock of layer 8. Until then a restore
+holds only its own database's cleanup lock, so another database's cleaner on
+the same server can drop the copy while it is being restored. The restore
+rechecks the record under its lock and renames the table in one statement, so
+the race leaves one of two outcomes. Either the cleaner drops the copy first
+and the restore fails, or the restore renames it first and the cleaner finds
+nothing to drop. The cleaner drops only copies past their retention, so the
+recovery window RV-5 requires is honored either way. The same holds while
+servers from before layer 8 are still running.
 9. End-to-end tests of list and restore in bundled and gRPC modes.
 
 ## Non-goals
