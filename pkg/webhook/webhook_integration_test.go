@@ -448,6 +448,10 @@ type planFlowResult struct {
 	// merged-PR rejection copy set this together with PRState "closed".
 	PRMerged atomic.Bool
 
+	// PRDraft marks the open PR served by /pulls/1 as a draft, for tests
+	// exercising the draft-PR apply gate.
+	PRDraft atomic.Bool
+
 	// CheckStatusNodes optionally overrides the default passing-checks REST
 	// responses installed by setupFakeGitHubForPlan. Tests that need to drive
 	// different check-gate responses across consecutive calls (e.g. PASS at the
@@ -917,6 +921,7 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 			prState = *override
 		}
 		merged := result.PRMerged.Load()
+		draft := result.PRDraft.Load()
 		baseRef := "main"
 		if override := result.BaseRef.Load(); override != nil {
 			baseRef = *override
@@ -924,6 +929,7 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
 			State:  &prState,
 			Merged: &merged,
+			Draft:  &draft,
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: &sha,

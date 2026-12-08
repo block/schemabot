@@ -207,6 +207,69 @@ func TestE2EApplyConfirmRejectedOnClosedPR(t *testing.T) {
 	assert.Nil(t, lock)
 }
 
+// TestE2EApplyRejectedOnDraftPR verifies the draft-PR apply gate: an apply or
+// apply-confirm comment on an open draft PR is refused before any plan, lock,
+// or execution work, and the comment tells the operator to mark the PR ready
+// for review. A draft is still being written, so applying from it would change
+// the database ahead of the review the PR is waiting for.
+func TestE2EApplyRejectedOnDraftPR(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+		dbName  string
+	}{
+		{name: "apply", command: "schemabot apply -e staging", dbName: "webhook_apply_draft_pr"},
+		{name: "apply-confirm", command: "schemabot apply-confirm -e staging", dbName: "webhook_applyconfirm_draft_pr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := setupE2EService(t, tc.dbName)
+
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+
+			client := gh.NewClient(nil)
+			client.BaseURL, _ = url.Parse(server.URL + "/")
+
+			schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", tc.dbName)
+			schemaFiles := map[string]string{
+				"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+			}
+
+			result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, tc.dbName)
+			result.PRDraft.Store(true)
+
+			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+			installClient := ghclient.NewInstallationClient(client, logger)
+			factory := &fakeClientFactory{client: installClient}
+
+			h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+
+			req := buildWebhookRequest(t, webhookPayloadOpts{
+				comment: tc.command,
+				isPR:    true,
+			}, nil)
+
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusOK, rr.Code)
+
+			select {
+			case body := <-result.comments:
+				assert.Contains(t, body, "Apply Blocked: PR Is a Draft")
+				assert.Contains(t, body, "Mark this PR ready for review, then run the command again.")
+				assert.NotContains(t, body, "Applying now")
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "timed out waiting for draft-PR rejection comment")
+			}
+
+			lock, err := svc.Storage().Locks().Get(t.Context(), tc.dbName, "mysql")
+			require.NoError(t, err)
+			assert.Nil(t, lock)
+		})
+	}
+}
+
 // TestE2EApplyRejectedOnMergedPR verifies the closed-PR gate's merged flavor:
 // GitHub reports a merged PR as closed, so the gate still blocks the apply,
 // but the rejection copy must not tell the operator to reopen the PR (a

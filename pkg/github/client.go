@@ -1150,6 +1150,9 @@ type PullRequestInfo struct {
 	// State "closed", so callers that message operators differently for a
 	// merged PR versus an abandoned one must consult this alongside IsClosed.
 	Merged bool
+	// Draft reports whether the PR is a draft. A draft PR is open, so callers
+	// that refuse work on drafts must consult this alongside IsClosed.
+	Draft bool
 	// BaseSHA is the base branch commit GitHub recorded for the PR. GitHub
 	// does not advance it as the base branch moves, so it is not the base
 	// branch's tip.
@@ -1597,6 +1600,7 @@ func pullRequestInfoFromGitHub(ghPR *pullRequestWithStack) PullRequestInfo {
 		User:          ghPR.GetUser().GetLogin(),
 		State:         ghPR.GetState(),
 		Merged:        ghPR.GetMerged(),
+		Draft:         ghPR.GetDraft(),
 		BaseSHA:       ghPR.GetBase().GetSHA(),
 	}
 	for _, label := range ghPR.Labels {

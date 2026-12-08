@@ -707,6 +707,20 @@ func RenderApplyBlockedClosedPR(environment, requestedBy string, merged bool) st
 	return offerSupportChannel(sb.String())
 }
 
+// RenderApplyBlockedDraftPR renders a rejection when an apply command targets
+// a draft PR. The author marks the PR ready for review to say its change is
+// ready, and only then does SchemaBot run it against a database.
+func RenderApplyBlockedDraftPR(environment, requestedBy string) string {
+	var sb strings.Builder
+
+	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked: PR Is a Draft", environment)
+	writeRequesterOrTimestamp(&sb, requestedBy)
+	sb.WriteString("\nThis PR is a draft. SchemaBot applies schema changes only from PRs that are ready for review.\n\n")
+	sb.WriteString("Mark this PR ready for review, then run the command again.\n")
+
+	return sb.String()
+}
+
 // RenderNoLocksFound renders a comment when unlock finds no locks for this PR.
 func RenderNoLocksFound() string {
 	var sb strings.Builder

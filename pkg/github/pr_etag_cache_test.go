@@ -81,6 +81,7 @@ func (s *etagPRServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"state":  "closed",
 		"merged": true,
+		"draft":  true,
 		"head":   map[string]string{"ref": "feature", "sha": s.headSHA},
 		"base": map[string]any{
 			"ref": "main", "sha": "base111",
@@ -115,7 +116,7 @@ func TestFetchPullRequest_UnchangedPRIsAnsweredNotModified(t *testing.T) {
 
 	want := &PullRequestInfo{
 		HeadRef: "feature", HeadSHA: "head111", BaseRef: "main", BaseSHA: "base111",
-		DefaultBranch: "main", User: "octocat", State: "closed", Merged: true,
+		DefaultBranch: "main", User: "octocat", State: "closed", Merged: true, Draft: true,
 		NativeStack: true, StackBaseRef: "release",
 		labels: []string{"example"},
 	}

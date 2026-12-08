@@ -437,6 +437,7 @@ func renderApplyRejections() map[string]string {
 		"lock held by another PR":         templates.RenderApplyBlockedByOtherPR(lock),
 		"apply already in progress":       templates.RenderApplyInProgress(lock),
 		"closed PR":                       templates.RenderApplyBlockedClosedPR("development", "octocat", false),
+		"draft PR":                        templates.RenderApplyBlockedDraftPR("development", "octocat"),
 		"failing checks":                  templates.RenderApplyBlockedByNonPassingChecks("development", failing),
 		"pending checks":                  templates.RenderApplyBlockedByInProgressChecks("development", failing, nil),
 		"check status error":              templates.RenderApplyBlockedByCheckStatusError("development", errors.New("unavailable"), nil),

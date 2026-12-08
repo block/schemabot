@@ -388,6 +388,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"APPLY BLOCKED: ALREADY APPLYING THE LATEST COMMIT", func() { fmt.Print(webhooktemplates.PreviewCommentApplyInProgressLatestCommit()) }},
 		{"APPLY BLOCKED: PR CLOSED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedClosedPR()) }},
 		{"APPLY BLOCKED: PR MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedMergedPR()) }},
+		{"APPLY BLOCKED: PR DRAFT", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedDraftPR()) }},
 		{"APPLY BLOCKED: BASE SCHEMA CHANGED SINCE PR DIVERGED", func() { fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejected()) }},
 		{"APPLY BLOCKED: SHARED SCHEMA CHANGED SINCE PR DIVERGED", func() {
 			fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejectedSharedSchemaPeer())
