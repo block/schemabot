@@ -251,7 +251,20 @@ func (s *pendingControlStore) GetByOperation(ctx context.Context, applyID int64,
 	return s.GetPending(ctx, applyID, op)
 }
 
-func (s *pendingControlStore) UpdateMetadata(context.Context, int64, storage.ControlOperation, func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+// UpdateMetadata runs update on the stored request, as the real store does
+// under its row lock, so a caller that reads the request's status inside
+// update sees it pending.
+func (s *pendingControlStore) UpdateMetadata(_ context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	if op != s.request.Operation {
+		return false, nil
+	}
+	metadata, err := update(s.request)
+	if err != nil {
+		return true, err
+	}
+	if metadata != nil {
+		s.request.Metadata = metadata
+	}
 	return true, nil
 }
 
