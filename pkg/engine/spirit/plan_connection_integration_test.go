@@ -48,8 +48,9 @@ func TestEngine_Plan_ReadsTheTargetOverOneConnection(t *testing.T) {
 	cleanupTables(t, db)
 	// The other tests in this package plan the whole test database, so the
 	// table must not outlive this one.
+	cleanupCtx := context.WithoutCancel(t.Context())
 	t.Cleanup(func() {
-		_, err := db.ExecContext(t.Context(), "DROP TABLE IF EXISTS `users`")
+		_, err := db.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS `users`")
 		assert.NoError(t, err, "drop users table")
 	})
 	_, err := db.ExecContext(t.Context(), `CREATE TABLE users (
