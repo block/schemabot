@@ -19,6 +19,10 @@ type Copy struct {
 	// empty for a copy the log has no record of, and for a record written
 	// before drop identifiers existed.
 	DropID string
+	// Reason is why the copy was moved, ReasonDrop or ReasonCancel, as the
+	// quarantine log records it. It is empty for a copy the log has no record
+	// of.
+	Reason string
 	// QuarantinedAt is when the copy was made, read from its name's timestamp
 	// prefix. It is zero for a name without one, which the cleaner never drops.
 	QuarantinedAt time.Time
@@ -76,6 +80,7 @@ func List(ctx context.Context, db *sql.DB) ([]Copy, error) {
 			copies[i].SourceTable = source.table
 			copies[i].ApplyIdentifier = source.applyIdentifier
 			copies[i].DropID = source.dropID
+			copies[i].Reason = source.reason
 		}
 	}
 	slices.SortFunc(copies, newestFirst)
@@ -125,7 +130,7 @@ func listCopies(ctx context.Context, db *sql.DB) ([]Copy, error) {
 }
 
 type recordedSource struct {
-	schema, table, applyIdentifier, dropID string
+	schema, table, applyIdentifier, dropID, reason string
 }
 
 // recordedSources reads the quarantine log, keyed by lower-cased copy name. A
@@ -139,7 +144,7 @@ func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource
 	}
 	rows, err := db.QueryContext(ctx,
 		"SELECT quarantine_table, source_schema, source_table, apply_identifier, "+dropIdentifierSelect(hasDropID)+
-			" FROM `"+Database+"`.`"+LogTable+"`")
+			", "+reasonSelect(hasDropID)+" FROM `"+Database+"`.`"+LogTable+"`")
 	if isMissingLog(err) {
 		return nil, nil
 	}
@@ -152,7 +157,7 @@ func recordedSources(ctx context.Context, db *sql.DB) (map[string]recordedSource
 		var name string
 		var source recordedSource
 		var dropID sql.NullString
-		if err := rows.Scan(&name, &source.schema, &source.table, &source.applyIdentifier, &dropID); err != nil {
+		if err := rows.Scan(&name, &source.schema, &source.table, &source.applyIdentifier, &dropID, &source.reason); err != nil {
 			return nil, fmt.Errorf("scan %s.%s record: %w", Database, LogTable, err)
 		}
 		source.dropID = dropID.String

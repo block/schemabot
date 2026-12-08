@@ -346,7 +346,9 @@ Pending drops for orders (staging): 2 quarantined tables
     Size:        ~48.2k rows, ~9.4 MB
 
   20261201090000000__line_items_new
-    Source:      not recorded, so it cannot be restored
+    ID:          drop-9a1c2e3f4b5d6e7f
+    Source:      orders._line_items_new, left by a cancelled schema change, so it cannot be restored
+    Apply:       apply-2b8e4f60c1d97a35
     Quarantined: 7 days ago
     Expires:     due now (2026-12-08 09:00 UTC); the cleaner drops it on its next pass
     Size:        ~0 rows, ~16.4 KB
@@ -355,9 +357,10 @@ To restore a table:
   schemabot pending-drops restore <table> -d orders -e staging
 ```
 
-`Source` and `Apply` come from the quarantine log. A copy with no log row, such
-as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
-past retention, `Expires` says whether the cleaner drops it, keeps it in
+`ID`, `Source` and `Apply` come from the quarantine log. A copy with no log
+row, such as one moved in by hand, shows `not recorded`. The working table a
+cancelled schema change leaves is recorded but cannot be restored, since no
+table was dropped. Once a copy is past retention, `Expires` says whether the cleaner drops it, keeps it in
 dry-run mode, or does not reap the server at all. Pass `--json` for the same
 list in a script. The list covers MySQL databases only.
 

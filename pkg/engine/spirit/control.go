@@ -414,7 +414,7 @@ func (e *Engine) dropCancelledArtifacts(ctx context.Context, rm *runningSchemaCh
 	if err := db.PingContext(ctx); err != nil {
 		return fmt.Errorf("connect to database %s to clean up cancelled schema change artifacts: %w", rm.database, err)
 	}
-	result, err := e.releaseArtifacts(ctx, db, rm.database, rm.tables)
+	result, err := e.releaseArtifacts(ctx, db, rm.database, rm.tables, rm.applyIdentifier)
 	if err != nil {
 		// The error alone reads as nothing reclaimed, but the copy may already
 		// be in quarantine, so say where it went before failing the cancel.

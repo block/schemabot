@@ -77,6 +77,19 @@ func tablesIn(t *testing.T, db *sql.DB, schema string) []string {
 	return tables
 }
 
+// quarantinedCopies returns the copies in the quarantine database, leaving out
+// the quarantine log a recorded release writes beside them.
+func quarantinedCopies(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	var copies []string
+	for _, name := range listQuarantinedTables(t, db) {
+		if name != pendingdrops.LogTable {
+			copies = append(copies, name)
+		}
+	}
+	return copies
+}
+
 // quarantineDatabaseExists reports whether the quarantine database was created.
 func quarantineDatabaseExists(t *testing.T, db *sql.DB) bool {
 	t.Helper()
@@ -106,9 +119,10 @@ func TestEngine_ReleaseCancelledArtifacts_PreCutoverPreservesCopy(t *testing.T) 
 
 	eng := New(Config{})
 	result, err := eng.ReleaseCancelledArtifacts(t.Context(), &engine.ReleaseArtifactsRequest{
-		Database:    "testdb",
-		Tables:      []string{baseTable},
-		Credentials: &engine.Credentials{DSN: dsn},
+		Database:        "testdb",
+		Tables:          []string{baseTable},
+		Credentials:     &engine.Credentials{DSN: dsn},
+		ApplyIdentifier: "apply-cancelled",
 	})
 	require.NoError(t, err, "ReleaseCancelledArtifacts()")
 	require.NotNil(t, result)
@@ -116,10 +130,18 @@ func TestEngine_ReleaseCancelledArtifacts_PreCutoverPreservesCopy(t *testing.T) 
 	assert.True(t, tableExists(t, db, baseTable), "the live table must be left alone")
 	assert.False(t, tableExists(t, db, utils.NewTableName(baseTable)), "the shadow table must leave the target")
 
+	copies, err := pendingdrops.List(t.Context(), db)
+	require.NoError(t, err, "list the quarantine")
+	require.Len(t, copies, 1, "the shadow copy is recorded")
+	assert.Equal(t, pendingdrops.ReasonCancel, copies[0].Reason, "the record says a cancelled change left it")
+	assert.Equal(t, "apply-cancelled", copies[0].ApplyIdentifier)
+	assert.Equal(t, utils.NewTableName(baseTable), copies[0].SourceTable)
+	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, copies[0].DropID)
+
 	require.Len(t, result.Preserved, 1, "only the shadow table holds rows before cutover")
 	assert.Equal(t, "testdb."+utils.NewTableName(baseTable), result.Preserved[0].Source)
 
-	quarantined := listQuarantinedTables(t, db)
+	quarantined := quarantinedCopies(t, db)
 	require.Len(t, quarantined, 1)
 	assert.Contains(t, quarantined[0], utils.NewTableName(baseTable))
 	assert.Equal(t, pendingdrops.Database+"."+quarantined[0], result.Preserved[0].Destination)

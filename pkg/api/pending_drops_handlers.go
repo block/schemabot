@@ -121,6 +121,7 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 		out.Copies = append(out.Copies, apitypes.PendingDropCopy{
 			Table:         copied.GetTable(),
 			DropID:        copied.GetDropId(),
+			Reason:        pendingDropReasonName(copied.GetReason()),
 			QuarantinedAt: copied.GetQuarantinedAt(),
 			ExpiresAt:     expiresAt,
 			SourceSchema:  copied.GetSourceSchema(),
@@ -143,6 +144,19 @@ func pendingDropsCleanupName(cleanup ternv1.PendingDropsCleanup) string {
 		return apitypes.PendingDropsCleanupDryRun
 	case ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_OFF:
 		return apitypes.PendingDropsCleanupOff
+	default:
+		return ""
+	}
+}
+
+// pendingDropReasonName names why a copy was moved for the API, or returns ""
+// for a copy the quarantine log has no record of.
+func pendingDropReasonName(reason ternv1.PendingDropReason) string {
+	switch reason {
+	case ternv1.PendingDropReason_PENDING_DROP_REASON_DROP:
+		return apitypes.PendingDropReasonDrop
+	case ternv1.PendingDropReason_PENDING_DROP_REASON_CANCEL:
+		return apitypes.PendingDropReasonCancel
 	default:
 		return ""
 	}

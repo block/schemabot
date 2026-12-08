@@ -41,6 +41,16 @@ const (
 	PendingDropsCleanupOff = "off"
 )
 
+// The values of PendingDropCopy.Reason.
+const (
+	// PendingDropReasonDrop means a DROP TABLE was quarantined, so the copy is
+	// the dropped table and can be restored.
+	PendingDropReasonDrop = "drop"
+	// PendingDropReasonCancel means a cancelled schema change left the copy.
+	// It holds the change's unfinished work, so it cannot be restored.
+	PendingDropReasonCancel = "cancel"
+)
+
 // PendingDropCopy is one quarantined table.
 type PendingDropCopy struct {
 	// Table is the copy's name in the _pending_drops database.
@@ -49,6 +59,10 @@ type PendingDropCopy struct {
 	// quarantine log has no record of, and for one recorded before drop
 	// identifiers existed.
 	DropID string `json:"drop_id,omitempty"`
+	// Reason is why the copy was moved: PendingDropReasonDrop or
+	// PendingDropReasonCancel. It is empty for a copy the quarantine log has
+	// no record of.
+	Reason string `json:"reason,omitempty"`
 	// QuarantinedAt is when the copy was made, in RFC 3339 UTC. ExpiresAt is
 	// when the cleaner drops it. Both are empty for a copy whose name carries
 	// no timestamp, which the cleaner never drops, and ExpiresAt is empty
@@ -56,9 +70,9 @@ type PendingDropCopy struct {
 	QuarantinedAt string `json:"quarantined_at,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
 	// SourceSchema and SourceTable name the table the copy was made from, and
-	// ApplyID the apply that made it. They are empty when the quarantine log
-	// has no record of the copy, as for the shadow table a cancelled schema
-	// change leaves.
+	// ApplyID the apply that made it. For a copy a cancelled schema change
+	// left, the source is that change's own working table. They are empty
+	// when the quarantine log has no record of the copy.
 	SourceSchema string `json:"source_schema,omitempty"`
 	SourceTable  string `json:"source_table,omitempty"`
 	ApplyID      string `json:"apply_id,omitempty"`

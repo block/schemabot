@@ -38,12 +38,12 @@ func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, copies, 4)
 
-	assert.Equal(t, Copy{Table: newer, DropID: recordedDropID(t, db, newer), QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-b"},
+	assert.Equal(t, Copy{Table: newer, DropID: recordedDropID(t, db, newer), Reason: ReasonDrop, QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-b"},
 		withoutSize(copies[0]))
 	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, copies[0].DropID, "a recorded copy carries its drop identifier")
 	assert.Equal(t, Copy{Table: unrecorded, QuarantinedAt: now.Add(-2 * time.Hour)}, withoutSize(copies[1]),
 		"a copy the log has no record of is still listed, with no source")
-	assert.Equal(t, Copy{Table: older, DropID: recordedDropID(t, db, older), QuarantinedAt: now.Add(-48 * time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-a"},
+	assert.Equal(t, Copy{Table: older, DropID: recordedDropID(t, db, older), Reason: ReasonDrop, QuarantinedAt: now.Add(-48 * time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-a"},
 		withoutSize(copies[2]))
 	assert.NotEqual(t, copies[0].DropID, copies[2].DropID, "each copy has its own drop identifier")
 	assert.Equal(t, Copy{Table: "hand_made"}, withoutSize(copies[3]), "a copy whose age is unknown is listed last")

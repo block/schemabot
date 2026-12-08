@@ -547,6 +547,21 @@ message PendingDropCopy {
   // It is empty when the log has no record of the copy, or recorded it before
   // drop identifiers existed.
   string drop_id = 8;
+  // reason is why the copy was moved, as the quarantine log records it. It is
+  // unspecified when the log has no record of the copy.
+  PendingDropReason reason = 9;
+}
+
+// PendingDropReason is why a table was moved into the pending drops
+// quarantine.
+enum PendingDropReason {
+  // The quarantine log has no record of the copy.
+  PENDING_DROP_REASON_UNSPECIFIED = 0;
+  // A DROP TABLE was intercepted, so the copy is the dropped table.
+  PENDING_DROP_REASON_DROP = 1;
+  // A cancelled schema change left the copy, so it holds the change's
+  // unfinished work rather than a dropped table.
+  PENDING_DROP_REASON_CANCEL = 2;
 }
 
 // RestorePendingDropRequest names the copy to restore and the quarantine log
@@ -586,6 +601,8 @@ enum RestorePendingDropRefusal {
   RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS = 5;
   // A cleanup pass held the cleanup lock for the whole wait.
   RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 6;
+  // The copy is what a cancelled schema change left, not a dropped table.
+  RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY = 7;
 }
 
 // RestorePendingDropResponse reports a restore or the refusal that stopped it.

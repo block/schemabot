@@ -13,9 +13,19 @@ import (
 // that made it, so it is refused before the target is touched.
 func TestRecordQuarantinesRequiresAnApplyIdentifier(t *testing.T) {
 	moved := []QuarantinedTable{{SchemaName: "app", TableName: "orders", QuarantineSchema: Database, QuarantineTable: TableName("app", "orders", time.Now())}}
-	_, err := RecordQuarantines(t.Context(), nil, slog.Default(), "", moved, time.Now())
+	_, err := RecordQuarantines(t.Context(), nil, slog.Default(), "", ReasonDrop, moved, time.Now())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "apply identifier is required")
+}
+
+// A record's reason is what restore reads to tell a dropped table from the
+// leftovers of a cancelled change, so a reason it does not know is refused
+// before the target is touched.
+func TestRecordQuarantinesRequiresAKnownReason(t *testing.T) {
+	moved := []QuarantinedTable{{SchemaName: "app", TableName: "orders", QuarantineSchema: Database, QuarantineTable: TableName("app", "orders", time.Now())}}
+	_, err := RecordQuarantines(t.Context(), nil, slog.Default(), "apply-1", "expired", moved, time.Now())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown reason "expired"`)
 }
 
 // A server with lower_case_table_names set lists a quarantined copy under its

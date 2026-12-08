@@ -136,10 +136,25 @@ func (c *LocalClient) pendingDropsCleanup() ternv1.PendingDropsCleanup {
 	}
 }
 
+// pendingDropReasonProto reports a quarantine log reason over the RPC. A
+// reason this build does not know is reported as unspecified, the way an
+// unrecorded copy is, so it is never mistaken for a drop.
+func pendingDropReasonProto(reason string) ternv1.PendingDropReason {
+	switch reason {
+	case pendingdrops.ReasonDrop:
+		return ternv1.PendingDropReason_PENDING_DROP_REASON_DROP
+	case pendingdrops.ReasonCancel:
+		return ternv1.PendingDropReason_PENDING_DROP_REASON_CANCEL
+	default:
+		return ternv1.PendingDropReason_PENDING_DROP_REASON_UNSPECIFIED
+	}
+}
+
 func pendingDropCopyProto(copied pendingdrops.Copy) *ternv1.PendingDropCopy {
 	out := &ternv1.PendingDropCopy{
 		Table:           copied.Table,
 		DropId:          copied.DropID,
+		Reason:          pendingDropReasonProto(copied.Reason),
 		SourceSchema:    copied.SourceSchema,
 		SourceTable:     copied.SourceTable,
 		ApplyIdentifier: copied.ApplyIdentifier,

@@ -84,8 +84,9 @@ type rowQuerier interface {
 }
 
 // RecordQuarantines records in the target's quarantine log that the apply named
-// applyIdentifier is moving each table in moved into pending drops, and returns
-// moved with each table's drop identifier set. It creates the pending drops
+// applyIdentifier is moving each table in moved into pending drops for reason,
+// ReasonDrop or ReasonCancel, and returns moved with each table's drop
+// identifier set. It creates the pending drops
 // database and the log when they are missing.
 //
 // Record before the RENAME, not after it returns: a RENAME a stopped schema
@@ -99,9 +100,12 @@ type rowQuerier interface {
 // failure converges on one record per copy, and keeps the drop identifier the
 // first attempt minted. A destination already recorded for another apply or
 // another source is refused: two moves must not claim one copy.
-func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, applyIdentifier string, moved []QuarantinedTable, now time.Time) ([]QuarantinedTable, error) {
+func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, applyIdentifier, reason string, moved []QuarantinedTable, now time.Time) ([]QuarantinedTable, error) {
 	if applyIdentifier == "" {
 		return nil, errors.New("record quarantines: apply identifier is required")
+	}
+	if reason != ReasonDrop && reason != ReasonCancel {
+		return nil, fmt.Errorf("record quarantines for apply %s: unknown reason %q", applyIdentifier, reason)
 	}
 	if len(moved) == 0 {
 		return nil, nil
@@ -124,7 +128,7 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 		}
 		table.DropID = engine.NewPendingDropID()
 		if err := dbconn.ExecKillOnCancel(ctx, db, logger, insert,
-			Database, LogTable, table.QuarantineTable, table.SchemaName, table.TableName, applyIdentifier, now.UTC(), table.DropID, ReasonDrop); err != nil {
+			Database, LogTable, table.QuarantineTable, table.SchemaName, table.TableName, applyIdentifier, now.UTC(), table.DropID, reason); err != nil {
 			return nil, fmt.Errorf("record quarantine of %s.%s as %s for apply %s: %w",
 				table.SchemaName, table.TableName, table.QuarantineTable, applyIdentifier, err)
 		}
@@ -180,6 +184,16 @@ func logHasDropIdentifier(ctx context.Context, q rowQuerier) (bool, error) {
 		return false, fmt.Errorf("look up the %s column of %s.%s: %w", dropIdentifierColumn, Database, LogTable, err)
 	}
 	return found > 0, nil
+}
+
+// reasonSelect is the select-list expression for a record's reason: the
+// column when the log has it, and drop for a log created before it existed,
+// whose every record is a drop.
+func reasonSelect(hasDropID bool) string {
+	if hasDropID {
+		return reasonColumn
+	}
+	return "'" + ReasonDrop + "'"
 }
 
 // dropIdentifierSelect is the select-list expression for a record's drop
