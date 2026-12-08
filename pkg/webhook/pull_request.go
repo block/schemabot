@@ -478,6 +478,17 @@ type autoPlanDispatch struct {
 	headMoved bool
 }
 
+// autoPlanMovedDuringDiscovery is the outcome of an auto-plan that planned
+// nothing because the PR moved while it was being discovered, whichever check
+// noticed the move. A push has its own delivery, which plans the new head; a
+// base, state, or registration change leaves the delivery's head current.
+func autoPlanMovedDuringDiscovery(headMoved bool) autoPlanDispatch {
+	if headMoved {
+		return autoPlanDispatch{message: "auto-plan discarded because a new commit was pushed during discovery; the push's own delivery plans it", headMoved: true}
+	}
+	return autoPlanDispatch{message: "auto-plan discarded because the PR or its database registrations moved during discovery"}
+}
+
 // dispatchAutoPlanForPR is runAutoPlanForPR with options; see its comment.
 func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, installationID int64, source string, action string, beforeSHA string, deliveryID string, opts autoPlanOptions) (autoPlanDispatch, error) {
 	repo = storage.CanonicalKey(repo)
@@ -519,7 +530,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	if prInfo.HeadSHA != headSHA {
 		h.logger.Info("discarding auto-plan because the PR head moved past the delivery's head before discovery; the push that moved it plans the new head",
 			"repo", repo, "pr", pr, "head_sha", headSHA, "current_head_sha", prInfo.HeadSHA, "source", source, "delivery_id", deliveryID)
-		return autoPlanDispatch{message: "auto-plan discarded because the PR moved during discovery", headMoved: true}, nil
+		return autoPlanMovedDuringDiscovery(true), nil
 	}
 	if err := h.recordPRTargetObservation(ctx, repo, pr, prInfo, decision, deliveryID); err != nil {
 		h.logger.Error("auto-plan could not record PR target observation", "repo", repo, "pr", pr, "head_sha", headSHA, "source", source, "delivery_id", deliveryID, "error", err)
@@ -589,14 +600,14 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		h.logger.Info("discarding auto-plan because the PR moved while it was being discovered; the event that moved it re-plans",
 			"repo", repo, "pr", pr, "head_sha", headSHA, "base_ref", baseRef,
 			"source", source, "delivery_id", deliveryID)
-		return autoPlanDispatch{message: "auto-plan discarded because the PR moved during discovery", headMoved: moved == autoPlanHeadMoved}, nil
+		return autoPlanMovedDuringDiscovery(moved == autoPlanHeadMoved), nil
 	}
 
 	changedFiles, files := discovery.changedFiles, discovery.files
 	discovered, configs := discovery.discovered, discovery.managed
 	if policy.Limit > 0 {
 		if cacheKey != h.prPlanDiscoveryKey(repo, pr, fresh) || !fresh.IsOpen() {
-			return autoPlanDispatch{message: "auto-plan discarded because the PR or registrations moved during discovery"}, nil
+			return autoPlanMovedDuringDiscovery(false), nil
 		}
 		if cacheMiss {
 			h.prPlanDiscovery.put(cacheKey, discovery)
@@ -638,12 +649,15 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 				return nil
 			})
 		}
+		// The refusal's words ask the person who ran a command to run it
+		// again. An auto-plan has no command to run again, so it reports the
+		// move the same way as the checks above that catch it earlier.
 		if errors.Is(err, errPRSchemaMoved) {
-			return autoPlanDispatch{message: err.Error(), headMoved: errors.Is(err, errPRSchemaHeadMoved)}, nil
+			return autoPlanMovedDuringDiscovery(errors.Is(err, errPRSchemaHeadMoved)), nil
 		}
 		if errors.Is(err, errPRSchemaCapHeld) {
 			h.retireStalePlanCommentsForPR(ctx, client, repo, pr, headSHA)
-			return autoPlanDispatch{message: err.Error()}, nil
+			return autoPlanDispatch{message: userFacingError(err)}, nil
 		}
 		if err != nil {
 			return autoPlanDispatch{message: "could not evaluate the PR schema cap"}, err

@@ -54,6 +54,16 @@ func TestAuthoredErrorsReturnTheirWordsThroughWraps(t *testing.T) {
 			err:  &closedPRRefreshError{repo: "octocat/hello-world", pr: 7},
 			want: "PR #7 in octocat/hello-world is closed; SchemaBot refreshes check state only for open PRs",
 		},
+		{
+			name: "plan stopped because a commit was pushed while it ran",
+			err:  errPRSchemaHeadMoved,
+			want: "A new commit was pushed to the pull request during planning, so SchemaBot stopped. Run the command again.",
+		},
+		{
+			name: "rollback-confirm refused for a lock another pull request owns",
+			err:  rollbackConfirmRefusal("rollback lock for %s/%s belongs to %s, not %s", "orders", "mysql", "octocat/hello-world#2", "octocat/hello-world#1"),
+			want: "rollback lock for orders/mysql belongs to octocat/hello-world#2, not octocat/hello-world#1",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
