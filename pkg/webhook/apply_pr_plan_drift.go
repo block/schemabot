@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -109,6 +110,84 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 		Heading: fmt.Sprintf("The database changed since this PR's plan at %s, so the apply plans different changes", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC")),
 		Entries: capPlanDriftEntries(entries),
 	}
+}
+
+// unsafeChangesNotShown returns the unsafe changes current would run that
+// shown did not have, so a paused apply asks for --allow-unsafe again rather
+// than letting an opt-in given against shown cover them. A statement counts as
+// shown only when shown ran the same statement on the same table and shard and
+// called it unsafe for the same findings; a VSchema change, only when shown
+// recorded the same finding for the same namespace as many times.
+func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChangeData {
+	type statementKey struct{ namespace, shard, table, operation, ddl string }
+	eachUnsafeStatement := func(plan *storage.Plan, fn func(key statementKey, tc storage.TableChange)) {
+		visit := func(shard string, tc storage.TableChange) {
+			if tc.RequiresUnsafeOptIn() {
+				fn(statementKey{tc.Namespace, shard, tc.Table, strings.ToLower(tc.Operation), tc.DDL}, tc)
+			}
+		}
+		for _, tc := range plan.FlatDDLChanges() {
+			visit("", tc)
+		}
+		for _, shard := range plan.Shards {
+			for _, tc := range shard.Changes {
+				if tc.Namespace == "" {
+					tc.Namespace = shard.Namespace
+				}
+				visit(shard.Shard, tc)
+			}
+		}
+	}
+
+	shownReasons := make(map[statementKey][]string)
+	eachUnsafeStatement(shown, func(key statementKey, tc storage.TableChange) {
+		shownReasons[key] = append(shownReasons[key], tc.UnsafeReason)
+	})
+	var notShown []templates.UnsafeChangeData
+	eachUnsafeStatement(current, func(key statementKey, tc storage.TableChange) {
+		if slices.ContainsFunc(shownReasons[key], func(reason string) bool { return sameUnsafeReason(reason, tc.UnsafeReason) }) {
+			return
+		}
+		// The unsafe view of a stored statement is the plan comment's own, the
+		// reason a drop the engine gave none for included.
+		uc, _ := (&apitypes.TableChangeResponse{
+			TableName: tc.Table, DDL: tc.DDL, ChangeType: tc.Operation, IsUnsafe: true, UnsafeReason: tc.UnsafeReason,
+		}).UnsafeChange()
+		if key.shard != "" {
+			at := slices.IndexFunc(notShown, func(c templates.UnsafeChangeData) bool {
+				return len(c.Shards) > 0 && c.Table == uc.Table && c.DDL == uc.DDL && c.Reason == uc.Reason
+			})
+			if at >= 0 {
+				notShown[at].Shards = append(notShown[at].Shards, key.shard)
+				return
+			}
+		}
+		entry := templates.UnsafeChangeData{Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType}
+		if key.shard != "" {
+			entry.Shards = []string{key.shard}
+		}
+		notShown = append(notShown, entry)
+	})
+
+	type vschemaFinding struct{ namespace, reason string }
+	shownVSchema := make(map[vschemaFinding]int)
+	for _, c := range shown.UnsafeVSchemaChanges() {
+		shownVSchema[vschemaFinding{c.Namespace, c.Reason}]++
+	}
+	for _, c := range current.UnsafeVSchemaChanges() {
+		finding := vschemaFinding{c.Namespace, c.Reason}
+		if shownVSchema[finding] > 0 {
+			shownVSchema[finding]--
+			continue
+		}
+		notShown = append(notShown, templates.UnsafeChangeData{
+			Table:            c.Namespace + "/vschema.json",
+			Reason:           c.Reason,
+			ChangeType:       apitypes.VSchemaChangeType,
+			VSchemaNamespace: c.Namespace,
+		})
+	}
+	return notShown
 }
 
 // shardStatementEntries names each shard whose own statements differ between

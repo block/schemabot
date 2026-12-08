@@ -5742,6 +5742,63 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="schema-change-apply-gained-unsafe-changes"></a><strong>Schema Change Apply (Gained Unsafe Changes)</strong></summary>
+
+
+## Schema Change Apply — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+🔒 **Lock acquired by** `acme/myapp#42` at 2026-03-14 10:30:00 UTC
+
+```sql
+DROP TABLE `legacy_audit`;
+```
+
+```sql
+ALTER TABLE `users`
+    DROP COLUMN `created_by`,
+    DROP COLUMN `published_by`;
+```
+
+⚠️ **The database changed since this PR's plan at 2026-03-14 09:00 UTC, so the apply plans different changes**
+- `users` (alter) is new
+
+⚠️ **Not in the plan this PR showed**: 2 unsafe changes
+1. `users`: DROP COLUMN created_by
+2. `users`: DROP COLUMN published_by
+
+⚠️ **Issues**: 3 unsafe changes detected
+1. `legacy_audit`: DROP TABLE removes all data
+2. `users`: DROP COLUMN created_by
+3. `users`: DROP COLUMN published_by
+
+📋 **Plan**: **1** table to alter, **1** table to drop
+
+
+---
+
+**Confirmation required** — review the plan above, then confirm manually.
+
+The `--allow-unsafe` on this apply was given before the plan gained the unsafe changes listed under **Not in the plan this PR showed**, so the command below leaves it out.
+
+To confirm after reading them:
+1. Deploy application code that no longer reads from or writes to the dropped table and any dropped columns.
+2. Add `--allow-unsafe` to confirm 3 unsafe changes on `legacy_audit` and `users`:
+   ```
+   schemabot apply-confirm -e staging
+   ```
+
+🔓 To discard this plan and unlock, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="schema-change-apply-refused-by-a-change-gate"></a><strong>Schema Change Apply (Refused By A Change Gate)</strong></summary>
 
 

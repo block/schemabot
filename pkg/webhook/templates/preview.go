@@ -2758,6 +2758,46 @@ func PreviewCommentApplyPlanDowngraded() string {
 	})
 }
 
+// PreviewCommentApplyPlanGainedUnsafeChanges renders a locked apply-plan that
+// carried --allow-unsafe for a table drop the PR's plan showed and paused
+// because the plan changed since: it now also drops two columns, which the
+// comment names as new, and its apply-confirm asks for the flag again.
+func PreviewCommentApplyPlanGainedUnsafeChanges() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	dropColumns := UnsafeChangeData{
+		Table:      "users",
+		Reason:     "DROP COLUMN created_by; DROP COLUMN published_by",
+		DDL:        "ALTER TABLE `users` DROP COLUMN `created_by`, DROP COLUMN `published_by`",
+		ChangeType: "alter",
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";", dropColumns.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable, dropColumns},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The database changed since this PR's plan at 2026-03-14 09:00 UTC, so the apply plans different changes",
+			Entries: []string{"`users` (alter) is new"},
+		},
+		UnsafeChangesNotShown: []UnsafeChangeData{dropColumns},
+	})
+}
+
 // PreviewCommentApplyPlanChangeGateRefused renders the locked apply-plan of an
 // automatic apply after a change gate refused it, as the comment reads once its
 // footer is edited. The refusal itself posts as the comment below.
