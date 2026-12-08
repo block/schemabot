@@ -910,7 +910,6 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// A branch missing newer base-branch schema changes is shown first, since
 	// it says the plan below may not be the change the PR means to make.
 	writeBaseSchema(&sb, data.BaseSchema)
-	writeWhoCanApplyIfApplyOffered(&sb, data)
 	writePlanFreezesIfApplyOffered(&sb, data)
 	// Review-time deployment drift is shown before the change list — and before
 	// the no-changes short-circuit — because a non-primary deployment can drift
@@ -1108,6 +1107,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			applyCmd += fmt.Sprintf(" --tenant %s", data.Tenant)
 		}
 		writeApplyInstruction(&sb, appendFreezeOverride(applyCmd, data.Freezes), data)
+		writeWhoCanApplyIfApplyOffered(&sb, data)
 	}
 
 	return appendAgentHint(sb.String(), data.AgentHint)
@@ -1186,7 +1186,7 @@ type ApplyAuthorizationData struct {
 }
 
 // writeWhoCanApplyIfApplyOffered writes who may run the apply when the
-// comment's footer offers one.
+// footer offers one.
 func writeWhoCanApplyIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
 	if !data.OffersApply() {
 		return
@@ -1194,29 +1194,29 @@ func writeWhoCanApplyIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
 	writeWhoCanApply(sb, data.Database, data.ApplyAuthorization)
 }
 
-// writeWhoCanApply writes who may run the apply. It sits under the comment's
-// header, ahead of the DDL, so a PR author who cannot run the apply learns it
-// and whom to ask before reading the plan, not after reaching its last line.
-// Principals and the reader render as inline code rather than @-mentions: the
-// plan comment is posted on every push, and a mention would notify every
-// listed team each time.
+// writeWhoCanApply writes who may run the apply, directly under the apply
+// command it qualifies, so a PR author who cannot run that command reads it
+// and whom to ask in the same place. The principals stay a list rather than
+// joining the apply sentence, because a database can have many operator teams
+// and admins. Principals and the reader render as inline code rather than
+// @-mentions: the plan comment is posted on every push, and a mention would
+// notify every listed team each time.
 func writeWhoCanApply(sb *strings.Builder, database string, auth *ApplyAuthorizationData) {
 	if auth == nil {
 		return
 	}
 	operators, others := auth.OperatorPrincipals, auth.OtherPrincipals
 	if len(operators) == 0 && len(others) == 0 {
-		fmt.Fprintf(sb, "🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n\n", inlineCode(database))
+		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n", inlineCode(database))
 		return
 	}
-	fmt.Fprintf(sb, "🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))
+	fmt.Fprintf(sb, "\n🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))
 	if len(operators) > 0 {
 		fmt.Fprintf(sb, "- Operators: %s\n", principalList(operators))
 	}
 	if len(others) > 0 {
 		fmt.Fprintf(sb, "- Admins: %s\n", principalList(others))
 	}
-	sb.WriteString("\n")
 }
 
 // whoCanApplySentence says who can run the apply and whom to ask, worded for
@@ -5260,12 +5260,6 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 		return appendAgentHint(sb.String(), data.AgentHint)
 	}
 
-	// Who can run the applies the footer offers, ahead of every environment's
-	// DDL (see writeWhoCanApply).
-	if data.OffersApply() {
-		writeWhoCanApply(&sb, data.Database, data.ApplyAuthorization)
-	}
-
 	if multiEnvPlansRenderOnce(data) {
 		// Identical plans: render once with combined header
 		fmt.Fprintf(&sb, "### %s\n\n", capitalizeEnvNames(data.Environments))
@@ -5610,6 +5604,11 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 		}
 	case len(envsWaiting) == 0 && len(envsBehindWaiting) == 0 && len(envsWithErrors) == 0 && len(envsRefused) == 0:
 		sb.WriteString("No changes to apply.\n")
+	}
+	// Who can run the applies above, before the notices about environments
+	// that cannot apply yet.
+	if data.OffersApply() {
+		writeWhoCanApply(sb, data.Database, data.ApplyAuthorization)
 	}
 	// Each environment held by a running apply, or behind one, in promotion
 	// order, so a later environment's line follows the notice it waits on.
