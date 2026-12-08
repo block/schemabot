@@ -410,3 +410,25 @@ func TestTableProgressFromTasks_ReadsATableWhoseShardsAllWaitAsWaitingForCutover
 	assert.Equal(t, "customers", rows[1].TableName)
 	assert.Equal(t, state.Task.Running, rows[1].Status)
 }
+
+// A table whose shard rows are only partly persisted keeps its running status
+// on the PR comment: its keyspace has reported a shard the table has not, and
+// that shard may still be copying.
+func TestTableProgressFromTasks_KeepsATableRunningWhileAShardOfItsKeyspaceHasNotReported(t *testing.T) {
+	rows := tableProgressFromTasks("commerce", []*storage.Task{
+		{Namespace: "commerce_sharded", TableName: "orders", State: state.Task.Running, DDLAction: "create"},
+		{Namespace: "commerce_sharded", TableName: "customers", State: state.Task.Running, DDLAction: "alter"},
+	}, map[string][]*storage.Task{
+		shardCommentTableKey(nil, "commerce_sharded", "orders"): {
+			{Namespace: "commerce_sharded", TableName: "orders", Shard: "-80", State: state.Task.WaitingForCutover},
+		},
+		shardCommentTableKey(nil, "commerce_sharded", "customers"): {
+			{Namespace: "commerce_sharded", TableName: "customers", Shard: "-80", State: state.Task.Running},
+			{Namespace: "commerce_sharded", TableName: "customers", Shard: "80-", State: state.Task.Running},
+		},
+	})
+
+	require.Len(t, rows, 2)
+	assert.Equal(t, "orders", rows[0].TableName)
+	assert.Equal(t, state.Task.Running, rows[0].Status, "shard 80- of the keyspace has not reported for orders")
+}

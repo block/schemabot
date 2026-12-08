@@ -302,6 +302,10 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 		data.ErrorMessage = firstOperationError(data.Operations)
 	}
 
+	keyspaceShards := presentation.KeyspaceShards{}
+	for _, tbl := range result.Tables {
+		keyspaceShards.Add(progressKeyspaceKey(tbl), progressShardNames(tbl)...)
+	}
 	for _, tbl := range result.Tables {
 		tp := TableProgress{
 			TableName:  ui.TerminalSafeLine(tbl.TableName),
@@ -356,7 +360,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			})
 			copies = append(copies, presentation.ShardCopy{RowsCopied: sh.RowsCopied, RowsTotal: sh.RowsTotal, ETASeconds: sh.ETASeconds})
 		}
-		tp.Status = presentation.ShardedTableStatus(tp.Status, shardTaskStatuses(tp), tp.PlannedShards)
+		tp.Status = presentation.ShardedTableStatus(tp.Status, shardTaskStatuses(tp), keyspaceShards.ExpectedTableShards(progressKeyspaceKey(tbl), tp.PlannedShards))
 		if tp.ETASeconds == 0 {
 			// The server reports a sharded table's ETA when it has one, which
 			// the PR comment shows too. Without it, the table's ETA is the
@@ -479,4 +483,20 @@ func progressOperationRef(ref *apitypes.ProgressOperationRef) *presentation.Oper
 		return nil
 	}
 	return &presentation.OperationRef{Deployment: ui.TerminalSafeLine(ref.Deployment), OperationKey: ui.TerminalSafeLine(ref.OperationKey)}
+}
+
+// progressKeyspaceKey names the keyspace a table row runs in, scoped by its
+// deployment and target so two deployments that share a keyspace name keep
+// their shards apart.
+func progressKeyspaceKey(tbl *apitypes.TableProgressResponse) string {
+	return tbl.Deployment + "\x00" + tbl.Target + "\x00" + tbl.Keyspace
+}
+
+// progressShardNames is the name of each shard a table row lists.
+func progressShardNames(tbl *apitypes.TableProgressResponse) []string {
+	names := make([]string, len(tbl.Shards))
+	for i, sh := range tbl.Shards {
+		names[i] = sh.Shard
+	}
+	return names
 }

@@ -61,8 +61,9 @@ var pastCopyPhases = []string{
 }
 
 // ShardedTableStatus is the status a sharded table is shown in, given its
-// stored status, the status of each shard it lists, and how many shards the
-// plan put it on (0 when the plan recorded no count).
+// stored status, the status of each shard it lists, and how many shards it is
+// expected to run on (ExpectedTableShards). Zero expected shards means the
+// count is unknown, and the table keeps its stored status.
 //
 // A table's stored status follows its apply until the engine names a later
 // phase for that table. When one deploy runs several tables and holds them
@@ -73,12 +74,13 @@ var pastCopyPhases = []string{
 // has reported a state past its copy, the table reads as the least advanced
 // of those states. The stored status is left alone: control requests read
 // it, and they must act on the deploy's own state.
-func ShardedTableStatus(tableStatus string, shardStatuses []string, plannedShards int) string {
+func ShardedTableStatus(tableStatus string, shardStatuses []string, expectedShards int) string {
 	if !state.IsState(state.NormalizeTaskStatus(tableStatus), state.Task.Running) {
 		return tableStatus
 	}
-	if len(shardStatuses) == 0 || plannedShards > len(shardStatuses) {
-		// A shard that has not reported may still be copying.
+	if expectedShards == 0 || len(shardStatuses) < expectedShards {
+		// Without a known shard count, or with a shard that has not reported,
+		// a shard may still be copying.
 		return tableStatus
 	}
 	for _, s := range shardStatuses {
@@ -93,6 +95,36 @@ func ShardedTableStatus(tableStatus string, shardStatuses []string, plannedShard
 		return tableStatus
 	}
 	return rolled
+}
+
+// KeyspaceShards collects the shards each keyspace's tables list, so a table
+// can be checked against every shard its keyspace has reported. A deploy that
+// changes several tables in a keyspace runs each change on every shard of
+// that keyspace, and its shard rows are persisted one at a time, so a table
+// can list fewer shards than another table in the same keyspace.
+type KeyspaceShards map[string]map[string]bool
+
+// Add records the shards one table of the keyspace lists.
+func (k KeyspaceShards) Add(keyspace string, shards ...string) {
+	if len(shards) == 0 {
+		return
+	}
+	seen := k[keyspace]
+	if seen == nil {
+		seen = make(map[string]bool, len(shards))
+		k[keyspace] = seen
+	}
+	for _, shard := range shards {
+		seen[shard] = true
+	}
+}
+
+// ExpectedTableShards is how many shards a table of the keyspace is expected
+// to run on: the plan's count for the table, or the number of distinct shards
+// the keyspace's tables list between them when that is larger. Zero means
+// neither is known.
+func (k KeyspaceShards) ExpectedTableShards(keyspace string, plannedShards int) int {
+	return max(plannedShards, len(k[keyspace]))
 }
 
 // pastCopy reports whether a part's status says its row copy has finished:

@@ -79,3 +79,23 @@ func TestWriteProgressLeadsWithTheCopyWhenOtherTablesWaitForTheSharedCutover(t *
 	assert.Regexp(t, `\+ orders_seq: \S+ Waiting for cutover`, output)
 	assert.NotContains(t, output, "Applying...", "no table reads as applying while its shards wait")
 }
+
+// A table whose shard rows are only partly persisted keeps its running status
+// in the progress view: its keyspace has reported a shard the table has not,
+// and that shard may still be copying.
+func TestParseProgressKeepsATableRunningWhileAShardOfItsKeyspaceHasNotReported(t *testing.T) {
+	progress := sharedCutoverProgress()
+	for _, tbl := range progress.Tables {
+		if tbl.TableName == "orders" {
+			tbl.Shards = tbl.Shards[:1]
+		}
+	}
+
+	data := ParseProgressResponse(progress)
+	byName := make(map[string]TableProgress, len(data.Tables))
+	for _, tbl := range data.Tables {
+		byName[tbl.TableName] = tbl
+	}
+	assert.Equal(t, state.Task.Running, byName["orders"].Status, "shard 80- of the keyspace has not reported for orders")
+	assert.Equal(t, state.Task.WaitingForCutover, byName["orders_seq"].Status, "a keyspace's only shard has reported")
+}

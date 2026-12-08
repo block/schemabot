@@ -401,6 +401,10 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 	if len(tasks) == 0 {
 		return nil
 	}
+	keyspaceShards := presentation.KeyspaceShards{}
+	for _, t := range tasks {
+		keyspaceShards.Add(commentKeyspaceKey(t), commentShardNames(shardsByTable[shardCommentTableKey(t.ApplyOperationID, t.Namespace, t.TableName)])...)
+	}
 	out := make([]templates.TableProgressData, 0, len(tasks))
 	for _, t := range tasks {
 		ns := t.Namespace
@@ -429,7 +433,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			ErrorMessage:        t.ErrorMessage,
 			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
 		}
-		row.Status = presentation.ShardedTableStatus(row.Status, commentShardStatuses(row.Shards), row.PlannedShards)
+		row.Status = presentation.ShardedTableStatus(row.Status, commentShardStatuses(row.Shards), keyspaceShards.ExpectedTableShards(commentKeyspaceKey(t), row.PlannedShards))
 		out = append(out, rowsPerStatement(t, row)...)
 	}
 	return out
@@ -485,6 +489,22 @@ func commentShardStatuses(shards []templates.ShardProgressData) []string {
 		statuses[i] = sh.Status
 	}
 	return statuses
+}
+
+// commentKeyspaceKey names the keyspace a task runs in, scoped by its owning
+// apply operation like shardCommentTableKey, so two deployments that share a
+// keyspace name keep their shards apart.
+func commentKeyspaceKey(t *storage.Task) string {
+	return shardCommentTableKey(t.ApplyOperationID, t.Namespace, "")
+}
+
+// commentShardNames is the name of each persisted shard row of a table.
+func commentShardNames(rows []*storage.Task) []string {
+	names := make([]string, len(rows))
+	for i, r := range rows {
+		names[i] = r.Shard
+	}
+	return names
 }
 
 // shardCommentTableKey keys the per-table shard map for the PR comment. It scopes
