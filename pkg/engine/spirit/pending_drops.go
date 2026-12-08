@@ -114,9 +114,13 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 	// the table does not run, so no copy lands in pending drops that a later
 	// attempt cannot recognize as its own.
 	if applyIdentifier := e.runningApplyIdentifier(); applyIdentifier != "" {
-		if err := pendingdrops.RecordQuarantines(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now()); err != nil {
+		recorded, err := pendingdrops.RecordQuarantines(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now())
+		if err != nil {
 			return fmt.Errorf("record which apply quarantines the DROP TABLE targets before moving them: %w", err)
 		}
+		// The same destinations, each with the drop identifier its record
+		// carries.
+		moved = recorded
 	} else {
 		e.changeLogger().Debug("schema change names no apply; the quarantine is recorded in this process only and a replay in another process will not recognize the copies",
 			"database", database,
@@ -137,6 +141,7 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 			"table", table.TableName,
 			"quarantine_database", table.QuarantineSchema,
 			"quarantine_table", table.QuarantineTable,
+			"drop_id", table.DropID,
 		)
 		// Route the quarantine location to the apply log so operators can find
 		// the table for recovery without querying information_schema. The line
@@ -144,12 +149,22 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 		// name cannot be mapped back to its source on its own, and the log is
 		// keyed by table name, so this is the one place that ties `schema`.`table`
 		// to the copy that holds its rows.
-		e.emitTableLog(table.TableName,
-			fmt.Sprintf("table `%s`.`%s` quarantined as `%s`.`%s`; recoverable until the pending drops retention period expires",
-				table.SchemaName, table.TableName, table.QuarantineSchema, table.QuarantineTable))
+		e.emitTableLog(table.TableName, quarantinedLogLine(table))
 		metrics.RecordPendingDropMoved(ctx, table.SchemaName)
 	}
 	return nil
+}
+
+// quarantinedLogLine is the apply log line that tells an operator where a
+// dropped table went. It names the drop identifier when the quarantine log
+// recorded one, since that is what a restore takes.
+func quarantinedLogLine(table pendingdrops.QuarantinedTable) string {
+	if table.DropID == "" {
+		return fmt.Sprintf("table `%s`.`%s` quarantined as `%s`.`%s`; recoverable until the pending drops retention period expires",
+			table.SchemaName, table.TableName, table.QuarantineSchema, table.QuarantineTable)
+	}
+	return fmt.Sprintf("table `%s`.`%s` quarantined as `%s`.`%s` (%s); recoverable until the pending drops retention period expires",
+		table.SchemaName, table.TableName, table.QuarantineSchema, table.QuarantineTable, table.DropID)
 }
 
 // resolveOvertakenQuarantine decides what a quarantine RENAME that found a

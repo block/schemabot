@@ -139,6 +139,7 @@ func (c *LocalClient) pendingDropsCleanup() ternv1.PendingDropsCleanup {
 func pendingDropCopyProto(copied pendingdrops.Copy) *ternv1.PendingDropCopy {
 	out := &ternv1.PendingDropCopy{
 		Table:           copied.Table,
+		DropId:          copied.DropID,
 		SourceSchema:    copied.SourceSchema,
 		SourceTable:     copied.SourceTable,
 		ApplyIdentifier: copied.ApplyIdentifier,

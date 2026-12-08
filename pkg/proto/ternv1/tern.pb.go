@@ -980,7 +980,11 @@ type PendingDropCopy struct {
 	// rows is the server's estimate of the copy's row count.
 	Rows int64 `protobuf:"varint,6,opt,name=rows,proto3" json:"rows,omitempty"`
 	// bytes is the space the copy's data and indexes take on disk.
-	Bytes         int64 `protobuf:"varint,7,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	Bytes int64 `protobuf:"varint,7,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	// drop_id is the copy's drop identifier, as the quarantine log records it.
+	// It is empty when the log has no record of the copy, or recorded it before
+	// drop identifiers existed.
+	DropId        string `protobuf:"bytes,8,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1062,6 +1066,13 @@ func (x *PendingDropCopy) GetBytes() int64 {
 		return x.Bytes
 	}
 	return 0
+}
+
+func (x *PendingDropCopy) GetDropId() string {
+	if x != nil {
+		return x.DropId
+	}
+	return ""
 }
 
 // PullSchemaRequest requests a live schema export for a database route.
@@ -6668,7 +6679,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x06copies\x18\x01 \x03(\v2\x18.tern.v1.PendingDropCopyR\x06copies\x12-\n" +
 	"\x12quarantine_enabled\x18\x02 \x01(\bR\x11quarantineEnabled\x12+\n" +
 	"\x11retention_seconds\x18\x03 \x01(\x03R\x10retentionSeconds\x126\n" +
-	"\acleanup\x18\x04 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\acleanup\"\xeb\x01\n" +
+	"\acleanup\x18\x04 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\acleanup\"\x84\x02\n" +
 	"\x0fPendingDropCopy\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12%\n" +
 	"\x0equarantined_at\x18\x02 \x01(\tR\rquarantinedAt\x12#\n" +
@@ -6676,7 +6687,8 @@ const file_tern_proto_rawDesc = "" +
 	"\fsource_table\x18\x04 \x01(\tR\vsourceTable\x12)\n" +
 	"\x10apply_identifier\x18\x05 \x01(\tR\x0fapplyIdentifier\x12\x12\n" +
 	"\x04rows\x18\x06 \x01(\x03R\x04rows\x12\x14\n" +
-	"\x05bytes\x18\a \x01(\x03R\x05bytes\"\xf4\x02\n" +
+	"\x05bytes\x18\a \x01(\x03R\x05bytes\x12\x17\n" +
+	"\adrop_id\x18\b \x01(\tR\x06dropId\"\xf4\x02\n" +
 	"\x11PullSchemaRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +

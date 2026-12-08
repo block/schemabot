@@ -48,6 +48,9 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 
 func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
 	fmt.Printf("  %s\n", ui.TerminalSafeLine(copied.Table))
+	if copied.DropID != "" {
+		fmt.Printf("    ID:          %s\n", ui.TerminalSafeLine(copied.DropID))
+	}
 	if copied.SourceTable != "" {
 		fmt.Printf("    Source:      %s.%s\n", ui.TerminalSafeLine(copied.SourceSchema), ui.TerminalSafeLine(copied.SourceTable))
 		fmt.Printf("    Apply:       %s\n", ui.TerminalSafeLine(copied.ApplyID))

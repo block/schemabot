@@ -240,9 +240,9 @@ func TestCleaner_DropFailureReturnsError(t *testing.T) {
 
 	quarantinedAt := time.Now().Add(-8 * 24 * time.Hour)
 	expired := createUndroppableQuarantinedTable(t, db, "parent_table", quarantinedAt)
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", []QuarantinedTable{
+	recordQuarantines(t, db, "apply-a", []QuarantinedTable{
 		{SchemaName: "testdb", TableName: "parent_table", QuarantineSchema: Database, QuarantineTable: expired},
-	}, quarantinedAt))
+	}, quarantinedAt)
 
 	cleaner := testCleaner(t, DefaultRetention, false)
 	require.Error(t, cleaner.Run(t.Context()))

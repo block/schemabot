@@ -38,12 +38,14 @@ func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, copies, 4)
 
-	assert.Equal(t, Copy{Table: newer, QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-b"},
+	assert.Equal(t, Copy{Table: newer, DropID: recordedDropID(t, db, newer), QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-b"},
 		withoutSize(copies[0]))
+	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, copies[0].DropID, "a recorded copy carries its drop identifier")
 	assert.Equal(t, Copy{Table: unrecorded, QuarantinedAt: now.Add(-2 * time.Hour)}, withoutSize(copies[1]),
 		"a copy the log has no record of is still listed, with no source")
-	assert.Equal(t, Copy{Table: older, QuarantinedAt: now.Add(-48 * time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-a"},
+	assert.Equal(t, Copy{Table: older, DropID: recordedDropID(t, db, older), QuarantinedAt: now.Add(-48 * time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-a"},
 		withoutSize(copies[2]))
+	assert.NotEqual(t, copies[0].DropID, copies[2].DropID, "each copy has its own drop identifier")
 	assert.Equal(t, Copy{Table: "hand_made"}, withoutSize(copies[3]), "a copy whose age is unknown is listed last")
 
 	assert.Equal(t, now.Add(-time.Hour).Add(DefaultRetention), copies[0].ExpiresAt(DefaultRetention))
@@ -85,6 +87,17 @@ func createRecordedCopy(t *testing.T, db *sql.DB, name string) {
 	t.Helper()
 	_, err := db.ExecContext(t.Context(), fmt.Sprintf("CREATE TABLE `%s`.`%s` (id INT)", Database, name))
 	require.NoError(t, err, "create recorded copy")
+}
+
+// recordedDropID reads the drop identifier the quarantine log records for the
+// copy named name.
+func recordedDropID(t *testing.T, db *sql.DB, name string) string {
+	t.Helper()
+	var dropID sql.NullString
+	err := db.QueryRowContext(t.Context(),
+		fmt.Sprintf("SELECT drop_identifier FROM `%s`.`%s` WHERE quarantine_table = ?", Database, LogTable), name).Scan(&dropID)
+	require.NoError(t, err, "read the drop identifier of %s", name)
+	return dropID.String
 }
 
 func withoutSize(c Copy) Copy {
