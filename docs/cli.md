@@ -362,7 +362,7 @@ row, such as one moved in by hand, shows `not recorded`. The working table a
 cancelled schema change leaves is recorded but cannot be restored, since no
 table was dropped. Once a copy is past retention, `Expires` says whether the
 cleaner drops it, keeps it in dry-run mode, or does not reap the server at all. Pass `--json` for the same
-list in a script. The list covers MySQL databases only.
+list in a script. The list covers databases whose engine quarantines dropped tables, which today is MySQL.
 
 Restore a copy to the table it was dropped from by its drop ID. The ID finds
 the database, so only the environment is needed:

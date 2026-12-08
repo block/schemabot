@@ -125,7 +125,7 @@ func (s *Service) writeRestoreError(w http.ResponseWriter, req apitypes.PendingD
 	case errors.Is(err, tern.ErrPendingDropsUnsupported):
 		s.logger.Warn("restore pending drop rejected for a database without the quarantine", attrs...)
 		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest,
-			fmt.Sprintf("Database %s has no pending drops quarantine. Pending drops applies to MySQL databases only.", req.Database))
+			fmt.Sprintf("Database %s does not quarantine dropped tables, because its engine has no pending drops quarantine. Nothing was restored.", req.Database))
 	case errors.Is(err, tern.ErrPendingDropsUnimplemented), errors.Is(err, tern.ErrPendingDropRestoreUnimplemented):
 		s.logger.Warn("restore pending drop failed because the data plane predates it", attrs...)
 		s.writeError(w, http.StatusNotImplemented,
@@ -155,11 +155,6 @@ func (s *Service) RestorePendingDrop(ctx context.Context, req apitypes.PendingDr
 		return nil, fmt.Errorf("database %s has no targets in %s", req.Database, req.Environment)
 	}
 	databaseType := targets[0].DatabaseType
-	for _, target := range targets {
-		if target.DatabaseType != storage.DatabaseTypeMySQL {
-			return nil, fmt.Errorf("restore pending drop on %s/%s target %q of type %s: %w", req.Database, req.Environment, target.Target, target.DatabaseType, tern.ErrPendingDropsUnsupported)
-		}
-	}
 
 	holdCtx, cancel := context.WithTimeout(ctx, pendingDropRestoreHoldTimeout)
 	defer cancel()

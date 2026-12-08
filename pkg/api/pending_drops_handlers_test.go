@@ -116,7 +116,7 @@ func TestHandlePendingDropsListFailures(t *testing.T) {
 		},
 		"no quarantine": {
 			path: "/api/pending-drops/shop?environment=staging", err: tern.ErrPendingDropsUnsupported,
-			wantCode: http.StatusBadRequest, wantText: "Pending drops applies to MySQL databases only.",
+			wantCode: http.StatusBadRequest, wantText: "does not quarantine dropped tables, because its engine has no pending drops quarantine.",
 		},
 		"data plane predates the RPC": {
 			path: "/api/pending-drops/shop?environment=staging", err: tern.ErrPendingDropsUnimplemented,

@@ -7,16 +7,13 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/block/spirit/pkg/utils"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/inventory"
-	"github.com/block/schemabot/pkg/mysqlconn"
-	"github.com/block/schemabot/pkg/pendingdrops"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
-	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/targetauth"
 )
 
@@ -46,19 +43,19 @@ func RestorePendingDropWith(ctx context.Context, client Client, req *ternv1.Rest
 	return restorer.RestorePendingDrop(ctx, req)
 }
 
-// restoreRefusals maps each refusal pendingdrops.Restore returns to the value
+// restoreRefusals maps each refusal an engine's restore returns to the value
 // the response reports it as.
 var restoreRefusals = []struct {
 	err     error
 	refusal ternv1.RestorePendingDropRefusal
 }{
-	{pendingdrops.ErrCopyNotFound, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND},
-	{pendingdrops.ErrCopyNotRecorded, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_RECORDED},
-	{pendingdrops.ErrRecordChanged, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_RECORD_CHANGED},
-	{pendingdrops.ErrSourceSchemaMissing, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING},
-	{pendingdrops.ErrSourceTableExists, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS},
-	{pendingdrops.ErrCleanupRunning, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING},
-	{pendingdrops.ErrCancelledCopy, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY},
+	{engine.ErrPendingDropNotFound, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND},
+	{engine.ErrPendingDropNotRecorded, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_RECORDED},
+	{engine.ErrPendingDropRecordChanged, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_RECORD_CHANGED},
+	{engine.ErrPendingDropSourceSchemaMissing, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING},
+	{engine.ErrPendingDropSourceTableExists, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS},
+	{engine.ErrPendingDropCleanupRunning, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING},
+	{engine.ErrPendingDropCancelledCopy, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY},
 }
 
 func restoreRefusalOf(err error) (ternv1.RestorePendingDropRefusal, bool) {
@@ -70,34 +67,21 @@ func restoreRefusalOf(err error) (ternv1.RestorePendingDropRefusal, bool) {
 	return ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED, false
 }
 
-// RestorePendingDrop renames a copy in the MySQL server's pending drops
-// quarantine back to its recorded source. It takes the cleanup lock of this
-// client's database in the request's environment, the lock the cleaner takes,
-// so a cleanup pass cannot drop the copy mid-restore. The caller holds the
-// apply target, so no apply runs while it restores.
+// RestorePendingDrop restores a copy from the quarantine of the server this
+// client executes against, through its engine. The engine keeps its cleanup
+// off the copy while it restores, and the caller holds the apply target, so
+// no apply runs while it restores. An engine with no quarantine fails with
+// ErrPendingDropsUnsupported.
 func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
-	if c.config.Type != storage.DatabaseTypeMySQL {
-		return nil, fmt.Errorf("restore pending drop for database %s type %s: %w", c.config.Database, c.config.Type, ErrPendingDropsUnsupported)
-	}
 	if err := c.checkRestoreSchemaServed(req.GetSourceSchema()); err != nil {
 		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetTable(), c.config.Database, err)
 	}
-	// The restore qualifies every table it touches, so it connects without a
-	// default schema: a source schema dropped since the copy was listed is then
-	// reported as a refusal by the restore's own checks, not as a failed connect.
-	dsn, err := mysqlDSNWithDatabase(c.config.TargetDSN, "")
+	quarantine, err := c.pendingDropQuarantine("restore pending drop")
 	if err != nil {
-		return nil, fmt.Errorf("prepare connection to database %s to restore pending drop %s: %w", c.config.Database, req.GetTable(), err)
+		return nil, err
 	}
-	db, err := mysqlconn.Open(dsn)
-	if err != nil {
-		return nil, fmt.Errorf("open database %s to restore pending drop %s: %w", c.config.Database, req.GetTable(), err)
-	}
-	defer utils.CloseAndLog(db)
-	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("connect to database %s to restore pending drop %s: %w", c.config.Database, req.GetTable(), targetauth.Wrap(err))
-	}
-	result, err := pendingdrops.Restore(ctx, db, c.logger, pendingdrops.RestoreRequest{
+	result, err := quarantine.RestorePendingDrop(ctx, &engine.RestorePendingDropRequest{
+		Credentials:     c.credentials(),
 		Database:        c.config.Database,
 		Environment:     req.GetEnvironment(),
 		Table:           req.GetTable(),
@@ -114,11 +98,11 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 		return &ternv1.RestorePendingDropResponse{Refusal: refusal}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetTable(), c.config.Database, err)
+		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetTable(), c.config.Database, targetauth.Wrap(err))
 	}
 	return &ternv1.RestorePendingDropResponse{
-		Restored:      pendingDropCopyProto(result.Copy),
-		LogRecordKept: result.LogRecordKept,
+		Restored:      pendingDropCopyProto(result.Restored),
+		LogRecordKept: result.RecordKept,
 	}, nil
 }
 

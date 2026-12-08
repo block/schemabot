@@ -50,7 +50,7 @@ func (s *Service) handlePendingDropsList(w http.ResponseWriter, r *http.Request)
 	case errors.Is(err, tern.ErrPendingDropsUnsupported):
 		s.logger.Warn("list pending drops rejected for a database without the quarantine", attrs...)
 		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest,
-			fmt.Sprintf("Database %s has no pending drops quarantine. Pending drops applies to MySQL databases only.", database))
+			fmt.Sprintf("Database %s does not quarantine dropped tables, because its engine has no pending drops quarantine.", database))
 	case errors.Is(err, tern.ErrPendingDropsUnimplemented):
 		s.logger.Warn("list pending drops failed because the data plane predates it", attrs...)
 		s.writeError(w, http.StatusNotImplemented,
