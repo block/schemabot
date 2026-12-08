@@ -275,6 +275,9 @@ func snapshotPublicationTarget(ctx context.Context, client *ghclient.Installatio
 // Head coverage alone cannot prove the current target was evaluated. The scan
 // and check-suite recovery share both the target observation and the identity
 // of an already queued recovery, so concurrent signals converge on one delivery.
+// An observed delivery that no longer exists, such as one the retention purge
+// deleted, does not cover the target: the pull request is planned once more,
+// and the recovery that plans it becomes the observed delivery.
 func (h *Handler) recoveryTargetCovered(ctx context.Context, store storage.WebhookEventStore, repo string, pr int, headSHA, observation string) (bool, error) {
 	found, err := store.HasEventForHead(ctx, storage.ProviderGitHub, repo, pr, headSHA)
 	if err != nil {

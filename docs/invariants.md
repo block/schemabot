@@ -602,9 +602,11 @@ is neither one existing installs grant nor optional behind a server config key.
 
 SchemaBot deletes a row from its own storage only when the work the row records is finished and no
 reader still depends on it. Work that is still waiting, running, or retrying is never deleted, and
-neither is the newest finished row a reader treats as proof the work was done. An older finished
-row may go once a newer one proves the same thing; a reader that misses it can only do work again,
-never skip work. Deletion runs from the
+neither is the newest finished row a reader treats as proof the work was done, with one bounded
+exception: a row that proves only which base branch a pull request was last planned against may go
+on age, and the reader that misses it plans the pull request once more and keeps the row that plan
+leaves. An older finished row may go once a newer one proves the same thing; a reader that misses it
+can only do work again, never skip work. Deletion runs from the
 maintenance loop, never from a request handler, and each delete repeats its own eligibility test, so
 the rule holds even when two instances delete at once.
 
