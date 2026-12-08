@@ -401,7 +401,10 @@ func TestE2EDurableStartsFromTwoCommentsJoinOnePendingStart(t *testing.T) {
 // holds the pending start, so it is answered as already requested: the apply
 // still has one start request, with the same revision and command, and the
 // start is logged once. The operator sees one acceptance, followed by one
-// reply saying the start was already requested.
+// reply saying the start was already requested. The inbox does not stop the
+// second run here, since GitHub's Redeliver reopens a completed delivery:
+// the start request's command ID does, so a redelivery cannot record or
+// re-arm a start a second time (CO-1, CO-2).
 func TestE2EDurableStartRedeliveredWhilePendingIsAnsweredAsAlreadyRequested(t *testing.T) {
 	ctx := t.Context()
 	th := newDurableStartHarness(t, "apply_efa15678", "durable_start_redeliver_db")
