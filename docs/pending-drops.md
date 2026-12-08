@@ -116,7 +116,23 @@ to reclaim space from a quarantined `DROP TABLE`.
 
 ## Recovering a dropped table
 
-Within the retention period, restore a quarantined table by renaming it back:
+Within the retention period, restore a quarantined table by renaming it back.
+`schemabot pending-drops` lists each quarantined copy with its source table,
+the apply that moved it, and when the cleaner drops it, so start there:
+
+```console
+$ schemabot pending-drops -d app -e staging
+Pending drops for app (staging): 1 quarantined table
+
+  20260610143022123_users
+    Source:      app.users
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 22h (2026-06-17 14:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+```
+
+Without the CLI, find the copy and rename it back directly:
 
 ```sql
 -- Find the quarantined table (newest timestamp prefix wins). The filter leaves
