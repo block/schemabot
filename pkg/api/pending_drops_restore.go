@@ -156,6 +156,14 @@ func (s *Service) restorePendingDropHeld(ctx context.Context, req apitypes.Pendi
 		SourceTable:     copied.SourceTable,
 		ApplyIdentifier: copied.ApplyID,
 	})
+	if errors.Is(err, tern.ErrSourceSchemaNotServed) {
+		s.logger.Warn("target refused to restore pending drop into a schema it does not serve",
+			"database", req.Database, "environment", req.Environment, "deployment", target.Deployment, "target", target.Target,
+			"quarantine_table", copied.Table, "source_schema", copied.SourceSchema, "error", err)
+		return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusForbidden,
+			"%s came from schema %s, which target %s does not serve for %s, so SchemaBot will not restore it there.",
+			copied.Table, copied.SourceSchema, target.Target, req.Database)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("restore pending drop %s for %s/%s deployment %q target %q: %w", copied.Table, req.Database, req.Environment, target.Deployment, target.Target, err)
 	}

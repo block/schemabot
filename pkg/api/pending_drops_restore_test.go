@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // restoreApplyStore holds the apply target by running fn, records the hold,
@@ -262,6 +264,11 @@ func TestHandlePendingDropRestoreRefusals(t *testing.T) {
 			resp:       &ternv1.RestorePendingDropResponse{Refusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS},
 			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused, wantAsked: true,
 			wantMessage: "Table shop.refunds already exists, so 20261208143022123_refunds was not restored. Check whether shop.refunds holds rows you need. Then remove refunds.sql from the schema repository, apply that change, and retry.",
+		},
+		{
+			name: "the target does not serve the source schema", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			err: fmt.Errorf("restore: %w", tern.ErrSourceSchemaNotServed), wantStatus: http.StatusForbidden, wantCode: apitypes.ErrCodePendingDropRefused, wantAsked: true,
+			wantMessage: "20261208143022123_refunds came from schema shop, which target shop-eu does not serve for shop, so SchemaBot will not restore it there.",
 		},
 		{
 			name: "the target fails", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
