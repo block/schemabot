@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/state"
@@ -495,7 +497,7 @@ func RenderUnlockSuccess(database, environment, releasedBy string, applied *Unlo
 	if len(names) > 1 {
 		change = "those changes"
 	}
-	fmt.Fprintf(&sb, "\n%s %s applied %s to this database. ", glyph.Attention, holder, joinWithAnd(names))
+	fmt.Fprintf(&sb, "\n%s %s applied %s to this database. ", glyph.Attention, holder, ui.JoinWithAnd(names))
 	if applied.MergeUnknown {
 		fmt.Fprintf(&sb, "If %s has not merged, other PRs plan to undo %s until it does, so merge %s before another PR applies here.\n", it, change, it)
 	} else {

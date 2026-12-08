@@ -1883,9 +1883,21 @@ The inbox is also how SchemaBot tells whether it has already planned a pull
 request's latest commit. For each pull request the pass keeps the newest
 finished delivery that planned a commit, however old. Retention never makes a
 commit that was not planned read as planned. At worst the webhook reconciler
-plans a pull request once more, for example when the pull request goes back to
-an older commit whose delivery has aged out. The table therefore keeps about
-one row per pull request, plus every delivery newer than the window.
+plans a pull request's latest commit once more, which happens in two cases:
+
+- **The pull request was retargeted and then went quiet.** Changing a pull
+  request's base branch plans it again, but the reconciler checks the
+  retarget's delivery, not the opened or push delivery the pass keeps. Once
+  the retarget's delivery ages out, the next time the pull request shows
+  activity, such as a review comment, the reconciler plans it again.
+- **The pull request went back to an older commit**, for example after a force
+  push back, and the delivery that planned that commit has aged out.
+
+Either way the pull request is planned once more, and the delivery that runs
+that plan becomes the one the pass keeps, so the next scan finds it planned.
+If the delivery that aged out had failed for good, that failure runs once more
+and is then recorded again. The table therefore keeps about one row per pull
+request, plus every delivery newer than the window.
 
 Finished deliveries include failed ones. A delivery that failed for good is
 kept for the window like any other, then deleted, and it stops counting in the
@@ -2115,6 +2127,17 @@ driver resolves for the final DSN, so a mode weakened by the embedding
 program's connection options is reported the same way as one carried by the
 DSN, and a registered config is judged by what it verifies rather than by its
 name.
+
+A MySQL DSN can also require a post-quantum TLS key exchange with
+`requirePQTLS=true`, either in the DSN itself or as `requirePQTLS: "true"` in a
+`dsn_from` target's `params`. It needs verified TLS: an RDS endpoint gets it by
+default, and any other host needs `tls=true` or a registered config that
+verifies the server. With it set, `tls=false`, `tls=skip-verify`,
+`tls=preferred`, and `allowFallbackToPlaintext=true` are refused when the DSN
+is parsed rather than honored. A
+server that cannot complete a post-quantum exchange over TLS 1.3 refuses the
+connection with an error that wraps `mysql.ErrNoPQTLS`. Without the parameter,
+connections behave as described above.
 
 A PostgreSQL RDS DSN without an explicit `sslmode` gets `sslmode=require`
 injected, which encrypts the connection but does not by itself authenticate

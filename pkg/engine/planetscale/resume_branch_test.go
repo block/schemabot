@@ -139,7 +139,7 @@ func TestRemainingPlannedChanges(t *testing.T) {
 			branchDiff: map[string][]engine.TableChange{
 				"commerce": {{Table: "users", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE `users` ADD COLUMN `email` varchar(255), DROP COLUMN `admin`"}},
 			},
-			wantRefusal: "differ from the reviewed DDL (commerce.users)",
+			wantRefusal: "still needs changes on `commerce.users` that differ from the reviewed DDL",
 		},
 		{
 			name: "a branch with every planned table has nothing left",
@@ -191,7 +191,7 @@ func TestRemainingPlannedChanges(t *testing.T) {
 				},
 				"inventory": {{Table: "stock", Operation: ddl.StatementCreateTable, DDL: "CREATE TABLE `stock` (`id` bigint)"}},
 			},
-			wantRefusal: "commerce.users, inventory.stock",
+			wantRefusal: "on `commerce.users` and `inventory.stock`, which the plan does not change",
 		},
 	}
 	for _, tt := range tests {
@@ -202,7 +202,7 @@ func TestRemainingPlannedChanges(t *testing.T) {
 				var permanent *engine.PermanentError
 				assert.ErrorAs(t, err, &permanent, "a branch that differs outside the plan cannot be fixed by retrying")
 				assert.Contains(t, err.Error(), tt.wantRefusal)
-				assert.Contains(t, err.Error(), "refusing to run DDL outside the plan")
+				assert.Contains(t, err.Error(), "SchemaBot will not run DDL outside the plan. Plan and apply again.")
 				assert.Nil(t, got)
 				return
 			}
@@ -469,7 +469,7 @@ func TestWaitForDeployRequestPending_GivesUpAfterItsBound(t *testing.T) {
 		&ps.DeployRequest{Number: 22, DeploymentState: deployState.Pending}, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "deploy request #22 was still pending after 10ms")
+	assert.Contains(t, err.Error(), "deploy request #22 was still pending after < 1s, because PlanetScale had not finished computing its schema diff")
 }
 
 // snapshotThenAcceptClient rejects VSchema writes with PlanetScale's
@@ -527,7 +527,7 @@ func TestApplyKeyspaceChanges_SnapshotDeferralIsRetriedAndReported(t *testing.T)
 	require.Len(t, events, 3*maxRetries)
 	assert.Contains(t, events[0].Message, "Retrying keyspace commerce on branch schemabot-testdb-snap")
 	assert.Contains(t, events[0].Message, "(attempt 2)")
-	assert.Contains(t, events[0].Message, "PlanetScale is taking a schema snapshot of the branch, retrying for up to 1m more")
+	assert.Contains(t, events[0].Message, "PlanetScale is taking a schema snapshot of the branch. SchemaBot retries for up to 1m more.")
 	assert.NotContains(t, events[0].Message, "Cannot update VSchema")
 }
 
@@ -558,8 +558,8 @@ func TestApplyKeyspaceChanges_SnapshotRetryReportsTheWindowLeft(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Len(t, events, 2)
-	assert.Contains(t, events[0].Message, "retrying for up to 3s more")
-	assert.Contains(t, events[1].Message, "retrying for up to 2s more")
+	assert.Contains(t, events[0].Message, "retries for up to 3s more.")
+	assert.Contains(t, events[1].Message, "retries for up to 2s more.")
 }
 
 // scriptedVSchemaClient answers each VSchema write with the next error in its
@@ -602,9 +602,9 @@ func TestApplyKeyspaceChanges_SnapshotRejectionResetsTheTransientBudget(t *testi
 	require.NoError(t, err, "four transient failures split by a snapshot rejection are never three in a row")
 	assert.Equal(t, 6, client.calls)
 	require.Len(t, events, 5)
-	assert.Contains(t, events[0].Message, "(attempt 2): the previous attempt failed with a transient error, retrying up to 2 more times")
-	assert.Contains(t, events[1].Message, "(attempt 3): the previous attempt failed with a transient error, retrying up to 1 more time;")
-	assert.Contains(t, events[3].Message, "(attempt 5): the previous attempt failed with a transient error, retrying up to 2 more times")
+	assert.Contains(t, events[0].Message, "(attempt 2): the previous attempt hit a temporary error. SchemaBot retries up to 2 more times")
+	assert.Contains(t, events[1].Message, "(attempt 3): the previous attempt hit a temporary error. SchemaBot retries up to 1 more time. The server log has the cause.")
+	assert.Contains(t, events[3].Message, "(attempt 5): the previous attempt hit a temporary error. SchemaBot retries up to 2 more times")
 }
 
 // Transient failures in a row still fail the keyspace once the budget is spent.
