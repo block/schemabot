@@ -35,6 +35,7 @@ var plannerNonRefusingReasons = []planner.Reason{
 	planner.ReasonFastDefault,
 	planner.ReasonBinaryCoercible,
 	planner.ReasonSaferIdiom,
+	planner.ReasonNoOnlineForm,
 	planner.ReasonAppBreakingRename,
 	planner.ReasonVolatileDefault,
 	planner.ReasonGeneratedStored,
@@ -190,7 +191,7 @@ func TestPlannerRefusalReasonNamesTheNotNullColumn(t *testing.T) {
 		{
 			name:     "domain that makes it NOT NULL",
 			decision: planner.Decision{Route: planner.RouteRefuse, Reason: planner.ReasonNotNullWithoutDefault, Column: "tier", NotNullFromType: `"public"."tier_code"`},
-			want:     cause + ". " + startSentence(planner.NotNullFromTypeHelp(`"public"."tier_code"`)) + ", then plan again",
+			want:     cause + ". " + planner.NotNullFromTypeHelp(`"public"."tier_code"`) + ", then plan again",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

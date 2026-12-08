@@ -81,5 +81,5 @@ func TestEnginePlanRefusesNotNullDomainColumnWithoutDefault(t *testing.T) {
 	require.Len(t, changes, 1, "the column add is the only change, got %v", changes)
 	assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
 	assert.Equal(t, `statement for table "accounts" is refused: it adds NOT NULL column "region" with no default, but the table has rows that would hold NULL. `+
-		startSentence(planner.NotNullFromTypeHelp(`"region_code"`))+", then plan again", changes[0].ModeReason)
+		planner.NotNullFromTypeHelp(`"region_code"`)+", then plan again", changes[0].ModeReason)
 }

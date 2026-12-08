@@ -10,6 +10,7 @@ import (
 
 	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // refusalCause is one blocker of a refused statement: what blocks it, and
@@ -649,7 +650,7 @@ func plannedPolicyDropCause(d planner.Decision, policies *declaredPolicies, left
 		blocks += fmt.Sprintf("First change %s so %s no longer %s the column. ",
 			recreatableDependentsWhere(rest, policies), plural(k, "it", "they"), plural(k, "reads", "read"))
 	}
-	return refusalCause{blocks: blocks + startSentence(drop)}
+	return refusalCause{blocks: blocks + ui.CapitalizeFirst(drop)}
 }
 
 // retypeBlockedByRecreatableAndGeneratedCause gives the path past a type
@@ -748,25 +749,16 @@ func publicationsCause(kind pgstatement.OpKind, publications []string) refusalCa
 	takeOut := fmt.Sprintf("take the column out of %s column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE",
 		plural(n, "the publication's", "each publication's"))
 	if kind == pgstatement.OpDropColumn {
-		return refusalCause{blocks: blocks + ". " + startSentence(takeOut)}
+		return refusalCause{blocks: blocks + ". " + ui.CapitalizeFirst(takeOut)}
 	}
 	return refusalCause{
 		blocks: blocks + ":",
 		steps: []string{
-			sentenceCase(takeOut) + ".",
+			ui.CapitalizeFirst(takeOut) + ".",
 			"Plan and apply this change.",
 			"Put the column back. Until it is back, subscribers do not receive the column, or receive rows the row filter would have held back.",
 		},
 	}
-}
-
-// sentenceCase capitalizes a clause's first letter, so it can stand as a
-// step of its own.
-func sentenceCase(clause string) string {
-	if clause == "" {
-		return clause
-	}
-	return strings.ToUpper(clause[:1]) + clause[1:]
 }
 
 // count is "a view" for one and "3 views" for more.

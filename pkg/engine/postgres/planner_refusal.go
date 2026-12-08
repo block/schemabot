@@ -3,12 +3,8 @@ package postgres
 import (
 	"fmt"
 	"slices"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/block/pg-sprite/pkg/planner"
-	"github.com/block/pg-sprite/pkg/preflight"
 
 	"github.com/block/schemabot/pkg/engine"
 )
@@ -43,7 +39,7 @@ var plannerRefusalClauseFuncs = map[planner.Reason]func(planner.Decision) refusa
 	planner.ReasonNotNullWithoutDefault: notNullWithoutDefaultCause,
 	planner.ReasonColumnLimit: func(d planner.Decision) refusalCause {
 		return refusalCause{blocks: "it adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
-			", and a dropped column keeps its number until its table is rebuilt. " + startSentence(columnLimitFix(d.ColumnLimit))}
+			", and a dropped column keeps its number until its table is rebuilt. " + planner.ColumnLimitFix(d.ColumnLimit)}
 	},
 }
 
@@ -58,26 +54,9 @@ func notNullWithoutDefaultCause(d planner.Decision) refusalCause {
 	}
 	cause := "it adds " + column + " with no default, but the table has rows that would hold NULL"
 	if d.NotNullFromType != "" {
-		return refusalCause{blocks: cause + ". " + startSentence(planner.NotNullFromTypeHelp(d.NotNullFromType))}
+		return refusalCause{blocks: cause + ". " + planner.NotNullFromTypeHelp(d.NotNullFromType)}
 	}
 	return refusalCause{blocks: cause + ". Give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change"}
-}
-
-// columnLimitNoneFree is the state pg-sprite's column-limit help ends with
-// when the table has no column number left. The subject already says every
-// number is used, and the refusal sentence ends with the step after the fix,
-// so the fix drops it rather than put that step after a state. An exported
-// rebuild phrase in pg-sprite, apart from the help's closing state, retires
-// this trim.
-const columnLimitNoneFree = "; until then no column number is free"
-
-// columnLimitFix is pg-sprite's column-limit help without its closing state.
-func columnLimitFix(numbers *preflight.ColumnNumbers) string {
-	help := planner.ColumnLimitHelp(numbers)
-	if fix, trimmed := strings.CutSuffix(help, columnLimitNoneFree); trimmed {
-		return fix
-	}
-	return help
 }
 
 // dependentRefusalReasons are the planner reasons whose refusal names the
@@ -159,15 +138,4 @@ func plannerRefusalCauseList(decisions []planner.Decision) (causes []refusalCaus
 		}
 	}
 	return causes, ""
-}
-
-// startSentence capitalizes the first letter of clause, so a clause written
-// to follow a semicolon, such as pg-sprite's help text, can open a sentence
-// of its own.
-func startSentence(clause string) string {
-	r, size := utf8.DecodeRuneInString(clause)
-	if size == 0 {
-		return clause
-	}
-	return string(unicode.ToUpper(r)) + clause[size:]
 }
