@@ -1424,12 +1424,11 @@ func TestEngine_ExecuteAlterPhase_SparesTrafficDuringRebuild(t *testing.T) {
 		KEY tenant_pad_idx (tenant_id, pad)
 	)`)
 	require.NoError(t, err, "create the table")
-	_, err = db.ExecContext(t.Context(), "INSERT INTO direct_rebuild (tenant_id, pad) SELECT 1, REPEAT(MD5(RAND()), 7)")
-	require.NoError(t, err, "seed the first row")
-	for range 19 {
-		_, err = db.ExecContext(t.Context(), "INSERT INTO direct_rebuild (tenant_id, pad) SELECT tenant_id + 1, REPEAT(MD5(RAND()), 7) FROM direct_rebuild")
-		require.NoError(t, err, "double the table")
-	}
+	// The rebuild must outlast the bystander's transaction and still finish
+	// well inside the wait below. How long a given number of rows takes to
+	// rebuild varies by an order of magnitude between machines, so the table
+	// is grown until rebuilding it takes long enough on this one.
+	seedRebuildLastingAtLeast(t, db, tableName, 2*time.Second)
 
 	type result struct {
 		state        engine.State
@@ -1481,6 +1480,43 @@ func TestEngine_ExecuteAlterPhase_SparesTrafficDuringRebuild(t *testing.T) {
 	require.True(t, stillRebuilding, "the rebuild must outlast the bystander, without waiting on it, for this scenario")
 	require.Equal(t, engine.StateCompleted, r.state, "the apply completes: %s", r.errorMessage)
 	assert.NoError(t, commitErr, "a transaction that never blocked the statement is not killed")
+}
+
+// seedRebuildLastingAtLeast doubles the rows of tableName, whose columns are
+// those of direct_rebuild, until rebuilding the table takes at least
+// minRebuild on this machine, timing a rebuild after each doubling. It stops
+// growing the table at a cap that keeps it, and the copy a rebuild makes of
+// it, inside the test MySQL's in-memory data directory.
+func seedRebuildLastingAtLeast(t *testing.T, db *sql.DB, tableName string, minRebuild time.Duration) {
+	t.Helper()
+	const firstProbeRows, maxRows = 1 << 12, 1 << 19
+	table := sqlescape.EscapeIdentifier(tableName)
+	exec := func(query, doing string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		_, err := db.ExecContext(ctx, query)
+		require.NoError(t, err, doing)
+	}
+	exec("INSERT INTO "+table+" (tenant_id, pad) SELECT 1, REPEAT(MD5(RAND()), 7)", "seed the first row")
+	for rows := 1; ; {
+		exec("INSERT INTO "+table+" (tenant_id, pad) SELECT tenant_id + 1, REPEAT(MD5(RAND()), 7) FROM "+table, "double the table")
+		rows *= 2
+		if rows < firstProbeRows {
+			continue
+		}
+		started := time.Now()
+		exec("ALTER TABLE "+table+" ENGINE=InnoDB", "time a rebuild of the table")
+		took := time.Since(started)
+		if took >= minRebuild {
+			t.Logf("%d rows take %s to rebuild", rows, took)
+			return
+		}
+		if rows >= maxRows {
+			t.Logf("%d rows, the cap, take %s to rebuild, under the %s sought", rows, took, minRebuild)
+			return
+		}
+	}
 }
 
 // createRDSKill creates mysql.rds_kill, the procedure RDS provides for ending
