@@ -267,23 +267,42 @@ func (s *pushOnPublicationClaim) CompareAndSet(ctx context.Context, key string, 
 	return claimed, err
 }
 
-// An auto-plan that sees a push just before it publishes plans nothing for its
-// head. Its outcome, which the webhook response and a Check Run backfill
-// report, is the refusal in SchemaBot's own words with the next step, not a
-// chain of the refusals it is a case of.
-func TestAutoPlanReportsAPushDuringPlanningInItsOwnWords(t *testing.T) {
-	f := newSchemaCapTestFixture(t, 1, 1, api.PRSchemaCapConfig{Label: schemaCapTestLabel}, nil)
-	f.service.Storage().(*schemaCapTestStore).settings = &pushOnPublicationClaim{
-		SettingsStore: f.settings,
-		push:          func() { f.head.Store("pushed") },
+// An auto-plan that sees a push plans nothing for its head, and reports that
+// the same way whichever check notices it: before discovery starts, or just
+// before it publishes. Its outcome, which the webhook response and a Check
+// Run backfill report, says the push's own delivery plans the new head,
+// since an auto-plan has no command for anyone to run again.
+func TestAutoPlanReportsAPushTheSameWayWhereverItIsNoticed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(f *schemaCapTestFixture)
+	}{
+		{
+			name:  "before discovery",
+			setup: func(f *schemaCapTestFixture) { f.head.Store("pushed") },
+		},
+		{
+			name: "just before publishing",
+			setup: func(f *schemaCapTestFixture) {
+				f.service.Storage().(*schemaCapTestStore).settings = &pushOnPublicationClaim{
+					SettingsStore: f.settings,
+					push:          func() { f.head.Store("pushed") },
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSchemaCapTestFixture(t, 1, 1, api.PRSchemaCapConfig{Label: schemaCapTestLabel}, nil)
+			tc.setup(f)
+
+			dispatch, err := f.dispatchAutoPlanForPR(t.Context(), f.client, schemaCapTestRepo, 1, "head", 42,
+				"pull_request", "synchronize", "", "delivery", autoPlanOptions{})
+
+			require.NoError(t, err)
+			assert.True(t, dispatch.headMoved, "a push means the delivery's head was never planned")
+			assert.Equal(t, "auto-plan discarded because a new commit was pushed during discovery; the push's own delivery plans it", dispatch.message)
+		})
 	}
-
-	dispatch, err := f.dispatchAutoPlanForPR(t.Context(), f.client, schemaCapTestRepo, 1, "head", 42,
-		"pull_request", "synchronize", "", "delivery", autoPlanOptions{})
-
-	require.NoError(t, err)
-	assert.True(t, dispatch.headMoved, "a push means the delivery's head was never planned")
-	assert.Equal(t, "A new commit was pushed to the pull request during planning, so SchemaBot stopped. Run the command again.", dispatch.message)
 }
 
 type revokingSchemaCapPlanner struct {

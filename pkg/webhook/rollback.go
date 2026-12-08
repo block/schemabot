@@ -740,6 +740,9 @@ type rollbackConfirmRejectionError struct{ err error }
 func (e *rollbackConfirmRejectionError) Error() string { return e.err.Error() }
 func (e *rollbackConfirmRejectionError) Unwrap() error { return e.err }
 
+// rollbackConfirmRejection marks err as the command's answer. Every rejection
+// SchemaBot raises today is a rollbackConfirmRefusal; a cause that is not an
+// authored refusal still renders as the generic line, never as its own text.
 func rollbackConfirmRejection(err error) error { return &rollbackConfirmRejectionError{err: err} }
 
 // rollbackConfirmRefusalError is a rollback-confirm rejection whose words

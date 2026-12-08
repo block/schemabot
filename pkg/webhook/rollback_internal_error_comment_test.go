@@ -263,12 +263,40 @@ func TestRollbackLockFailureMessage(t *testing.T) {
 // wrapped error SchemaBot did not write shows a fixed line, never that error's
 // text.
 func TestRollbackConfirmPlanFailureMessageShowsOnlyAuthoredText(t *testing.T) {
-	refusal := rollbackConfirmRefusal("rollback plan not found: %s", "rbplan-1")
-	got := rollbackConfirmPlanFailureMessage(fmt.Errorf("resolve pinned plan: %w: %s", refusal, rollbackInternalFailureText), "staging")
-	assert.Equal(t, "rollback plan not found: rbplan-1", got)
-	assertNoInternalFailureText(t, got)
+	for _, tc := range []struct {
+		name    string
+		refusal error
+		want    string
+	}{
+		{
+			name:    "foreign lock owner",
+			refusal: rollbackConfirmRefusal("rollback lock for %s/%s belongs to %s, not %s", "orders", "mysql", "octocat/hello-world#2", "octocat/hello-world#1"),
+			want:    "rollback lock for orders/mysql belongs to octocat/hello-world#2, not octocat/hello-world#1",
+		},
+		{
+			name:    "mismatched pinned plan",
+			refusal: rollbackConfirmRefusal("rollback lock %s/%s has mismatched pinned plan: %s", "orders", "mysql", "rollback plan rbplan-1 belongs to environment production, not staging"),
+			want:    "rollback lock orders/mysql has mismatched pinned plan: rollback plan rbplan-1 belongs to environment production, not staging",
+		},
+		{
+			name:    "several pending plans",
+			refusal: rollbackConfirmRefusal("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", "staging", "staging"),
+			want:    "multiple rollback plans are pending for environment staging; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e staging`",
+		},
+		{
+			name:    "plan not found",
+			refusal: rollbackConfirmRefusal("rollback plan not found: %s", "rbplan-1"),
+			want:    "rollback plan not found: rbplan-1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rollbackConfirmPlanFailureMessage(fmt.Errorf("resolve pinned plan: %w: %s", tc.refusal, rollbackInternalFailureText), "staging")
+			assert.Equal(t, tc.want, got)
+			assertNoInternalFailureText(t, got)
+		})
+	}
 
-	got = rollbackConfirmPlanFailureMessage(rollbackConfirmRejection(errors.New(rollbackInternalFailureText)), "staging")
+	got := rollbackConfirmPlanFailureMessage(rollbackConfirmRejection(errors.New(rollbackInternalFailureText)), "staging")
 	assert.Equal(t, unexpectedFailureMessage, got)
 	assertNoInternalFailureText(t, got)
 }
