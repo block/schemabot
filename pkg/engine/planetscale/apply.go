@@ -788,16 +788,7 @@ func codeSpans(names []string) string {
 	for i, name := range names {
 		spans[i] = ui.CodeSpan(name)
 	}
-	switch len(spans) {
-	case 0:
-		return ""
-	case 1:
-		return spans[0]
-	case 2:
-		return spans[0] + " and " + spans[1]
-	default:
-		return strings.Join(spans[:len(spans)-1], ", ") + ", and " + spans[len(spans)-1]
-	}
+	return ui.JoinWithAnd(spans)
 }
 
 // transientRetryReason says how many more transient failures in a row the
