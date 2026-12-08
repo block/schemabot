@@ -743,6 +743,68 @@ func (h *Handler) postComment(repo string, pr int, installationID int64, body st
 	h.postCommentBestEffortID(repo, pr, installationID, body)
 }
 
+// errAnswerNotPosted marks a durable command whose answer, a refusal or a
+// failure no retry could fix, did not reach the PR because GitHub refused the
+// post in a way a later request may clear. The command itself produced nothing
+// to redo, so the driver's re-drive exists only to post the answer again.
+var errAnswerNotPosted = errors.New("the command's answer was not posted to the pull request")
+
+// postTerminalAnswer posts the answer that ends a command and returns the
+// disposition the command core hands its caller. It is for an answer the
+// command has nothing to add to: a refusal or a failure that re-running the
+// command would only reproduce. A core's "(false, nil)" tells the durable
+// driver the delivery is done, so a post GitHub failed to take would otherwise
+// finish the delivery with no answer on the PR (AV-7).
+//
+//   - The post landed, or the repository is listen-only and SchemaBot never
+//     writes to it: terminal, no retry.
+//   - Run synchronously, nothing re-drives the command, so a failed post is
+//     logged and the command still ends.
+//   - Run by the durable driver, a post failure GitHub may clear (a 5xx, a
+//     rate limit, a timeout, a dropped connection) is returned as a retryable
+//     error, and the re-drive runs the command again to reach the same answer.
+//   - Any other failure (the comment is rejected, the PR is gone, the App may
+//     not write) would be rejected the same way on every attempt, so the
+//     delivery ends and the log carries the identifiers to triage it.
+func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, result CommandResult, body string) (retry bool, err error) {
+	postErr := h.postCommentReportingError(repo, pr, installationID, body)
+	if postErr == nil {
+		return false, nil
+	}
+	attrs := []any{
+		"repo", repo, "pr", pr, "installation_id", installationID, "command", result.Action,
+		"delivery_id", result.DeliveryID, "command_comment_id", result.CommentID,
+	}
+	switch {
+	case errors.Is(postErr, ghclient.ErrListenOnlyRepository):
+		h.logger.Info("answer not posted: repository is listen-only", attrs...)
+		return false, nil
+	case !result.SuppressRetryComments:
+		h.logger.Error("failed to post the command's answer; nothing retries a command run synchronously",
+			append(attrs, "error", postErr)...)
+		return false, nil
+	case answerPostMayClear(postErr):
+		h.logger.Warn("the command's answer was not posted and will be posted again when the delivery is re-driven",
+			append(attrs, "error", postErr)...)
+		return true, fmt.Errorf("%w: %w", errAnswerNotPosted, postErr)
+	default:
+		h.logger.Error("GitHub rejected the command's answer and would reject it again; the delivery completes with no answer on the PR",
+			append(attrs, "error", postErr)...)
+		return false, nil
+	}
+}
+
+// answerPostMayClear reports whether GitHub refused a comment post for a
+// reason that a later attempt may not repeat: GitHub being unavailable or
+// rate limited. A rejection of the request itself is not one.
+func answerPostMayClear(err error) bool {
+	if ghclient.IsUnavailableError(err) {
+		return true
+	}
+	_, rateLimited := ghclient.PrimaryRateLimitResetAt(err)
+	return rateLimited
+}
+
 // postCommentBestEffortID is postComment for a caller that may edit the comment
 // later. It returns the posted comment's ID, or zero when the post did not
 // land, which the caller treats as nothing to edit.
