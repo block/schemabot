@@ -398,14 +398,14 @@ func TestE2EDurableStartsFromTwoCommentsJoinOnePendingStart(t *testing.T) {
 // driver records the start and acknowledges it. GitHub then redelivers that
 // comment, reusing its delivery ID, while the start is still pending, and the
 // driver runs the comment again. The comment is the same command that already
-// holds the pending start, so it is answered as already requested: the apply
-// still has one start request, with the same revision and command, and the
-// start is logged once. The operator sees one acceptance, followed by one
-// reply saying the start was already requested. The inbox does not stop the
-// second run here, since GitHub's Redeliver reopens a completed delivery:
-// the start request's command ID does, so a redelivery cannot record or
-// re-arm a start a second time (CO-1, CO-2).
-func TestE2EDurableStartRedeliveredWhilePendingIsAnsweredAsAlreadyRequested(t *testing.T) {
+// holds the pending start, and the start request records that its answer
+// landed on the PR, so the second run posts nothing: the apply still has one
+// start request, with the same revision and command, and the start is logged
+// once. The operator sees one acceptance for one comment. The inbox does not
+// stop the second run here, since GitHub's Redeliver reopens a completed
+// delivery: the start request's command ID does, so a redelivery cannot
+// record or re-arm a start a second time, or answer it twice (CO-1, CO-2).
+func TestE2EDurableStartRedeliveredWhilePendingIsAnsweredOnce(t *testing.T) {
 	ctx := t.Context()
 	th := newDurableStartHarness(t, "apply_efa15678", "durable_start_redeliver_db")
 	deliveryID := "durable-start-redelivered-comment"
@@ -428,12 +428,7 @@ func TestE2EDurableStartRedeliveredWhilePendingIsAnsweredAsAlreadyRequested(t *t
 	require.NotNil(t, reopened)
 	assert.Equal(t, storage.WebhookEventPending, reopened.State, "the redelivery is queued to run again")
 	th.drive(deliveryID)
-
-	reply := readComment(t, th.comments)
-	assert.Contains(t, reply, "Start was already requested. SchemaBot will keep the existing start request pending")
-	assert.NotContains(t, reply, "will resume this schema change")
-	assert.Contains(t, reply, "@alice")
-	assert.Empty(t, th.comments, "the redelivery is answered once")
+	assert.Empty(t, th.comments, "the PR already has this comment's answer, so the redelivery posts nothing")
 
 	after := th.startRequest()
 	assert.Equal(t, 1, th.startRequestCount(), "the redelivery records no second start request")
@@ -602,7 +597,10 @@ func assertControlCommandID(t *testing.T, req *storage.ApplyControlRequest, want
 
 // TestE2EStartCommandRecordsDurableRequest verifies that a PR comment start
 // command records durable operator intent for a stopped apply without directly
-// claiming execution from the webhook process.
+// claiming execution from the webhook process. A newer comment gets its own
+// answer, and a command that runs again while its start is pending answers the
+// PR once: not at all when its answer is already recorded, and once when it is
+// not.
 func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 	ctx := t.Context()
 	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
@@ -693,13 +691,55 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 	assert.Contains(t, secondComment, "Start was already requested")
 	assert.Contains(t, secondComment, "@bob")
 
-	// GitHub delivers alice's comment again while the start is pending. It is
-	// the same command, so it is answered as already requested and logs no
-	// second start.
-	postStartCommand(t, h, applyIdentifier, "alice")
+	// Each command's answer is recorded on the start request once it lands.
+	// The two answers are recorded by their own runs, in either order.
+	aliceCommand := storage.NewControlCommandID(applyID, 42)
+	bobCommand := storage.NewControlCommandID(applyID, 43)
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		start, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
+		if !assert.NoError(collect, err) || !assert.NotNil(collect, start) {
+			return
+		}
+		notice, _, err := decodePRNotice(start)
+		if !assert.NoError(collect, err) {
+			return
+		}
+		assert.ElementsMatch(collect, []string{aliceCommand, bobCommand}, notice.AcknowledgedCommands)
+	}, webhookIntegrationCheckRunDeadline, 20*time.Millisecond, "both start commands' answers are recorded on the start request")
+
+	// alice's comment runs again while the start is pending, as a re-drive of
+	// its delivery does. It is the same command and the PR already has its
+	// answer, so it posts nothing and logs no second start.
+	aliceStart := NewCommandParser().ParseCommand("schemabot start " + applyIdentifier + " -e staging")
+	aliceStart.CommentID = 42
+	retry, err := h.startCommandCore(ctx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Empty(t, comments, "a re-drive whose answer is already on the PR posts nothing")
+
+	// When the first run stopped after recording the start but before its
+	// answer was recorded, the re-drive answers alice once, as already
+	// requested, and records that the answer landed.
+	found, err := store.ControlRequests().UpdateMetadata(ctx, applyID, storage.ControlOperationStart, func(start *storage.ApplyControlRequest) ([]byte, error) {
+		fields := map[string]json.RawMessage{}
+		require.NoError(t, json.Unmarshal(start.Metadata, &fields))
+		delete(fields, prNoticeMetadataKey)
+		return json.Marshal(fields)
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	retry, err = h.startCommandCore(ctx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
 	thirdComment := readComment(t, comments)
 	assert.Contains(t, thirdComment, "Start was already requested")
 	assert.Contains(t, thirdComment, "@alice")
+	assert.Empty(t, comments, "the re-drive posts only one answer")
+	start, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	notice, _, err := decodePRNotice(start)
+	require.NoError(t, err)
+	assert.Equal(t, []string{aliceCommand}, notice.AcknowledgedCommands)
 
 	logs, err := store.ApplyLogs().List(ctx, storage.ApplyLogFilter{ApplyID: applyID, Limit: 20})
 	require.NoError(t, err)
@@ -716,7 +756,116 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 
 	assertReactionEventually(t, reactions)
 	assertReactionEventually(t, reactions)
-	assertReactionEventually(t, reactions)
+}
+
+// TestE2EStartAnswerIsRecordedOnlyOnceItLands: an operator starts a stopped
+// schema change from its PR, and GitHub fails the post of SchemaBot's answer.
+// The start is recorded, but its answer is not, so the command's re-drive
+// answers it. That re-drive's run is cancelled right after its answer lands,
+// and the answer is recorded anyway, so a later re-drive posts nothing.
+func TestE2EStartAnswerIsRecordedOnlyOnceItLands(t *testing.T) {
+	ctx := t.Context()
+	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
+	require.NoError(t, err)
+	require.NoError(t, schemabotDB.PingContext(ctx))
+
+	store := mysqlstore.New(schemabotDB)
+	applyIdentifier := "apply_bcdf3456"
+	database := "start_answer_recorded_db"
+	cleanupStopCommandTestRows(t, schemabotDB, applyIdentifier, database)
+	t.Cleanup(func() {
+		cleanupStopCommandTestRows(t, schemabotDB, applyIdentifier, database)
+		utils.CloseAndLog(schemabotDB)
+	})
+
+	applyID := createStopCommandApply(t, store, applyIdentifier, database)
+	storedApply, err := store.Applies().GetByApplyIdentifier(ctx, applyIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, storedApply)
+	storedApply.State = state.Apply.Stopped
+	storedApply.UpdatedAt = time.Now().UTC()
+	require.NoError(t, store.Applies().Update(ctx, storedApply))
+	storedTasks, err := store.Tasks().GetByApplyID(ctx, applyID)
+	require.NoError(t, err)
+	require.Len(t, storedTasks, 1)
+	storedTasks[0].State = state.Task.Stopped
+	storedTasks[0].UpdatedAt = time.Now().UTC()
+	require.NoError(t, store.Tasks().Update(ctx, storedTasks[0]))
+
+	// onPost decides how GitHub answers the next comment post.
+	var mu sync.Mutex
+	var onPost func(w http.ResponseWriter, body string)
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 10)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Body string `json:"body"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		mu.Lock()
+		respond := onPost
+		mu.Unlock()
+		respond(w, body.Body)
+	})
+	setOnPost := func(respond func(w http.ResponseWriter, body string)) {
+		mu.Lock()
+		defer mu.Unlock()
+		onPost = respond
+	}
+	landed := func(w http.ResponseWriter, body string) {
+		comments <- body
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+	}
+
+	service := apiServiceForStopCommandTest(t, store, database)
+	service.RegisterTernClient(database, "staging", &stopCommandTernClient{})
+	h := &Handler{
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
+	}
+	aliceStart := NewCommandParser().ParseCommand("schemabot start " + applyIdentifier + " -e staging")
+	aliceStart.CommentID = 42
+	aliceCommand := storage.NewControlCommandID(applyID, 42)
+	recordedAnswers := func() []string {
+		t.Helper()
+		start, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
+		require.NoError(t, err)
+		require.NotNil(t, start)
+		notice, _, err := decodePRNotice(start)
+		require.NoError(t, err)
+		return notice.AcknowledgedCommands
+	}
+
+	setOnPost(func(w http.ResponseWriter, _ string) { w.WriteHeader(http.StatusInternalServerError) })
+	retry, err := h.startCommandCore(ctx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	pending, err := store.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	require.NotNil(t, pending, "the start is recorded although its answer did not land")
+	assert.Empty(t, recordedAnswers(), "an answer that never landed is not recorded")
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	setOnPost(func(w http.ResponseWriter, body string) {
+		landed(w, body)
+		cancelRun()
+	})
+	retry, err = h.startCommandCore(runCtx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	answer := readComment(t, comments)
+	assert.Contains(t, answer, "Start was already requested")
+	assert.Equal(t, []string{aliceCommand}, recordedAnswers(), "an answer that landed is recorded although the run was cancelled")
+
+	setOnPost(landed)
+	retry, err = h.startCommandCore(ctx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Empty(t, comments, "a re-drive whose answer is already on the PR posts nothing")
 }
 
 // TestE2EStartAcknowledgementDelayedPastAWithdrawal: an operator starts a
@@ -790,7 +939,7 @@ func TestE2EStartAcknowledgementDelayedPastAWithdrawal(t *testing.T) {
 					return false
 				}
 				var metadata struct {
-					Notice startNotice `json:"pr_notice"`
+					Notice prNotice `json:"pr_notice"`
 				}
 				return json.Unmarshal(start.Metadata, &metadata) == nil && metadata.Notice.Withdrawn
 			}, webhookIntegrationCheckRunDeadline, 20*time.Millisecond, "the withdrawal is recorded on the start request")
