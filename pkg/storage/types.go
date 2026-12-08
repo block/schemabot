@@ -4138,4 +4138,41 @@ type WebhookEvent struct {
 	// budgets the delivery has spent. For a synthesized recovery delivery it
 	// counts the recoveries of its head after the first.
 	Reopens int
+	// CommandProgress is what the PR comment command this delivery carries
+	// recorded, through RecordCommandPlan and the comment marks, about the
+	// plan it pinned and the comment that discloses it. Nil means no plan was
+	// recorded for this delivery.
+	CommandProgress *WebhookCommandProgress
+}
+
+// WebhookCommandPlan identifies the plan a PR comment command pinned on a
+// database lock while driving one delivery. It is what a later attempt at the
+// same delivery compares with the live lock to tell whether its pin is intact.
+type WebhookCommandPlan struct {
+	// PlanID is the plan the command made.
+	PlanID string
+	// PriorPendingPlanID is the lock's pending plan pin the command found
+	// before it pinned its own plan. Empty means the command found no lock, or
+	// a lock with no plan pinned.
+	PriorPendingPlanID string
+	// LockOwner is the lock owner the command pinned the plan under.
+	LockOwner string
+}
+
+// WebhookCommandProgress is a delivery's recorded plan and the progress of
+// the comment that discloses it to the pull request. Its timestamps are for
+// display: they can be stored at a precision of one second, so two of them
+// can tie. Test whether each is set rather than comparing them.
+type WebhookCommandProgress struct {
+	WebhookCommandPlan
+	// CommentPostingAt is when the command recorded that it was about to post
+	// the plan comment. It is written before the post, so a set value with no
+	// CommentPostedAt means a post was attempted and its result is unknown:
+	// the comment may or may not be on the PR.
+	CommentPostingAt *time.Time
+	// CommentPostedAt is when the command recorded the posted plan comment.
+	CommentPostedAt *time.Time
+	// CommentID is the GitHub ID of the posted plan comment, zero until
+	// CommentPostedAt is set.
+	CommentID int64
 }
