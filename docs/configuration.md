@@ -2116,6 +2116,17 @@ program's connection options is reported the same way as one carried by the
 DSN, and a registered config is judged by what it verifies rather than by its
 name.
 
+A MySQL DSN can also require a post-quantum TLS key exchange with
+`requirePQTLS=true`, either in the DSN itself or as `requirePQTLS: "true"` in a
+`dsn_from` target's `params`. It needs verified TLS: an RDS endpoint gets it by
+default, and any other host needs `tls=true` or a registered config that
+verifies the server. With it set, `tls=false`, `tls=skip-verify`,
+`tls=preferred`, and `allowFallbackToPlaintext=true` are refused when the DSN
+is parsed rather than honored. A
+server that cannot complete a post-quantum exchange over TLS 1.3 refuses the
+connection with an error that wraps `mysql.ErrNoPQTLS`. Without the parameter,
+connections behave as described above.
+
 A PostgreSQL RDS DSN without an explicit `sslmode` gets `sslmode=require`
 injected, which encrypts the connection but does not by itself authenticate
 the server. An explicit `sslmode`, including `disable`, is honored as written.
