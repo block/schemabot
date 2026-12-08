@@ -164,9 +164,17 @@ func TestE2EDurableDispatchRecoveryDeliveryForMovedHeadPlansNothing(t *testing.T
 // so the retention purge deletes it once it ages out while keeping the opened
 // delivery. The next reconciler scan can no longer prove the current target
 // was evaluated, so it queues exactly one recovery delivery. Driving that
-// recovery records it as the observed delivery, and the scan after it finds
-// the PR covered and queues nothing more. When the retarget's plan had failed
-// for good, the recovery replays that failure exactly once and then stops.
+// recovery posts the plan again and records it as the observed delivery, and
+// the scan after it finds the PR covered and queues nothing more. When the
+// retarget's plan had failed for good, the recovery replays that failure
+// exactly once, as a failing Check Run with no plan comment, and then stops.
+// The retention window after that keeps the recovery and deletes the opened
+// delivery, so the bound holds across windows rather than only within one.
+//
+// The retarget itself is seeded, not driven: the test records the target
+// observation naming its delivery directly. The fake PR list reports the same
+// update time on every scan, so the activity that brings a quiet PR back into
+// a scan is not modelled either; each scan starts from a fresh cursor instead.
 func TestE2EReconcilerReplansOnceAfterRetentionDeletesObservedRetarget(t *testing.T) {
 	const (
 		repo     = "octocat/hello-world"
@@ -180,21 +188,28 @@ func TestE2EReconcilerReplansOnceAfterRetentionDeletesObservedRetarget(t *testin
 		retargetState string
 		config        string
 		replayState   string
+		// replayConclusion is the Check Run conclusion the recovery posts, and
+		// planComment whether it posts the plan comment as well.
+		replayConclusion string
+		planComment      bool
 	}{
 		{
-			name:          "planned retarget",
-			dbName:        "webhook_retarget_purged_planned",
-			headSHA:       "four-retargeted-head-sha",
-			retargetState: storage.WebhookEventCompleted,
-			replayState:   storage.WebhookEventCompleted,
+			name:             "planned retarget",
+			dbName:           "webhook_retarget_purged_planned",
+			headSHA:          "four-retargeted-head-sha",
+			retargetState:    storage.WebhookEventCompleted,
+			replayState:      storage.WebhookEventCompleted,
+			replayConclusion: "action_required",
+			planComment:      true,
 		},
 		{
-			name:          "dead-lettered retarget",
-			dbName:        "webhook_retarget_purged_failed",
-			headSHA:       "five-retargeted-head-sha",
-			retargetState: storage.WebhookEventFailedPermanent,
-			config:        "database: [unclosed\n",
-			replayState:   storage.WebhookEventFailedPermanent,
+			name:             "dead-lettered retarget",
+			dbName:           "webhook_retarget_purged_failed",
+			headSHA:          "five-retargeted-head-sha",
+			retargetState:    storage.WebhookEventFailedPermanent,
+			config:           "database: [unclosed\n",
+			replayState:      storage.WebhookEventFailedPermanent,
+			replayConclusion: "failure",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -304,6 +319,29 @@ func TestE2EReconcilerReplansOnceAfterRetentionDeletesObservedRetarget(t *testin
 			require.NotNil(t, claimed)
 			require.Equal(t, recoveryGUID, claimed.DeliveryID)
 			h.driveClaimedDurableWebhook(ctx, 0, store, claimed)
+			// The plan finishes after the delivery completes, so wait for what
+			// it posts before reading its outcome or tearing the test down.
+			select {
+			case cr := <-result.checkRuns:
+				assert.Equal(t, tc.replayConclusion, cr.Conclusion, "the recovery's Check Run")
+			case <-time.After(webhookIntegrationPollDeadline):
+				require.FailNow(t, "timed out waiting for the recovery's Check Run")
+			}
+			if tc.planComment {
+				select {
+				case body := <-result.comments:
+					assert.Contains(t, body, "## Schema Change Plan")
+					assert.Contains(t, body, tc.dbName)
+				case <-time.After(webhookIntegrationPollDeadline):
+					require.FailNow(t, "timed out waiting for the recovery's plan comment")
+				}
+			} else {
+				select {
+				case body := <-result.comments:
+					require.FailNow(t, fmt.Sprintf("expected no plan comment for a failure replayed from the inbox, got: %s", body))
+				case <-time.After(3 * time.Second):
+				}
+			}
 			replayed, err := store.GetByDeliveryID(ctx, storage.ProviderGitHub, recoveryGUID)
 			require.NoError(t, err)
 			require.NotNil(t, replayed)
@@ -318,6 +356,26 @@ func TestE2EReconcilerReplansOnceAfterRetentionDeletesObservedRetarget(t *testin
 			assert.Zero(t, missing, "the recovery proves the current target was evaluated")
 			assert.Zero(t, synthesized)
 			assert.Equal(t, 1, recoveryRows(), "the PR is planned once more, not once per scan")
+
+			// Another retention window later, the recovery is the newest
+			// delivery covering the head, so the purge keeps it and deletes
+			// the opened delivery it supersedes.
+			_, err = schemabotDB.ExecContext(ctx, "UPDATE webhook_events SET received_at = NOW() - INTERVAL 4 DAY")
+			require.NoError(t, err)
+			deleted, _, err = store.DeleteTerminalOlderThan(ctx, 72*time.Hour, storage.MaxWebhookEventPurgeBatch, storage.WebhookEventPurgeCursor{})
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), deleted, "only the opened delivery is purgeable")
+			kept, err = store.GetByDeliveryID(ctx, storage.ProviderGitHub, recoveryGUID)
+			require.NoError(t, err)
+			require.NotNil(t, kept, "the recovery covers the head and is the observed delivery, so the purge keeps it")
+			gone, err = store.GetByDeliveryID(ctx, storage.ProviderGitHub, "retarget-opened-delivery")
+			require.NoError(t, err)
+			assert.Nil(t, gone, "the opened delivery is superseded by the recovery")
+			scanned, missing, synthesized = scan()
+			assert.Equal(t, 1, scanned)
+			assert.Zero(t, missing, "the kept recovery still proves the current target was evaluated")
+			assert.Zero(t, synthesized)
+			assert.Equal(t, 1, recoveryRows(), "a later retention window plans the PR no more")
 		})
 	}
 }
