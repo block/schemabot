@@ -126,6 +126,7 @@ $ schemabot pending-drops -d app -e staging
 Pending drops for app (staging): 1 quarantined table
 
   20260610143022123_users
+    ID:          drop-3e9b0c7d21a4f586
     Source:      app.users
     Apply:       apply-7f3c9a21e4b05d6c
     Quarantined: 1 hour ago
@@ -162,10 +163,12 @@ A quarantined name does not record which schema the table came from, and a
 name that was shortened to fit the 64-character limit (one ending in `_<hash>`)
 does not carry the full table name either. Two records pair each copy with its
 source. The apply log writes a line of the form
-``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users`; recoverable until the pending drops retention period expires``
+``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users` (drop-3e9b0c7d21a4f586); recoverable until the pending drops retention period expires``
 for every table it quarantines. The quarantine log,
 `_pending_drops`.`schemabot_quarantine_log`, records the same pairing on the
-target itself, one row per copy with the apply that moved it. Restore reads
+target itself, one row per copy with the apply that moved it and the copy's
+drop ID. A drop ID has the same shape as an apply ID. A copy recorded before
+drop IDs existed has none, and is named by its table. Restore reads
 this record, which is why a copy without one cannot be restored.
 
 The quarantine log is written before the `RENAME`, so a row can name a copy

@@ -150,10 +150,16 @@ func checkRestorable(ctx context.Context, conn *sql.Conn, req RestoreRequest) (C
 		copied.QuarantinedAt = quarantinedAt
 	}
 
+	hasDropID, err := logHasDropIdentifier(ctx, conn)
+	if err != nil {
+		return Copy{}, err
+	}
 	var recordedSchema, recordedTable, recordedApply string
+	var recordedDropID sql.NullString
 	err = conn.QueryRowContext(ctx,
-		"SELECT source_schema, source_table, apply_identifier FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?",
-		copied.Table).Scan(&recordedSchema, &recordedTable, &recordedApply)
+		"SELECT source_schema, source_table, apply_identifier, "+dropIdentifierSelect(hasDropID)+
+			" FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?",
+		copied.Table).Scan(&recordedSchema, &recordedTable, &recordedApply, &recordedDropID)
 	if isMissingLog(err) || errors.Is(err, sql.ErrNoRows) {
 		return Copy{}, fmt.Errorf("restore %s.%s: %w", Database, copied.Table, ErrCopyNotRecorded)
 	}
@@ -161,6 +167,7 @@ func checkRestorable(ctx context.Context, conn *sql.Conn, req RestoreRequest) (C
 		return Copy{}, fmt.Errorf("read the quarantine log record of %s: %w", copied.Table, err)
 	}
 	copied.SourceSchema, copied.SourceTable, copied.ApplyIdentifier = recordedSchema, recordedTable, recordedApply
+	copied.DropID = recordedDropID.String
 	if recordedSchema != req.SourceSchema || recordedTable != req.SourceTable || recordedApply != req.ApplyIdentifier {
 		return Copy{}, fmt.Errorf("restore %s: expected the quarantine of %s.%s by apply %s, the log records %s.%s by apply %s: %w",
 			copied.Table, req.SourceSchema, req.SourceTable, req.ApplyIdentifier, recordedSchema, recordedTable, recordedApply, ErrRecordChanged)

@@ -19,13 +19,33 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
+// recordQuarantines records that applyIdentifier is moving each table in moved,
+// and returns moved with each drop identifier set.
+func recordQuarantines(t *testing.T, db *sql.DB, applyIdentifier string, moved []QuarantinedTable, now time.Time) []QuarantinedTable {
+	t.Helper()
+	recorded, err := RecordQuarantines(t.Context(), db, slog.Default(), applyIdentifier, moved, now)
+	require.NoError(t, err)
+	return recorded
+}
+
+// recordedReason reads the reason the quarantine log records for the copy
+// named name.
+func recordedReason(t *testing.T, db *sql.DB, name string) string {
+	t.Helper()
+	var reason string
+	err := db.QueryRowContext(t.Context(),
+		fmt.Sprintf("SELECT reason FROM `%s`.`%s` WHERE quarantine_table = ?", Database, LogTable), name).Scan(&reason)
+	require.NoError(t, err, "read the reason of %s", name)
+	return reason
+}
+
 // recordQuarantine records that applyIdentifier quarantined testdb.table as the
 // copy named for quarantinedAt, and returns that copy's name.
 func recordQuarantine(t *testing.T, db *sql.DB, applyIdentifier, table string, quarantinedAt time.Time) string {
 	t.Helper()
 	moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: table}}, quarantinedAt)
 	require.NoError(t, err)
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), applyIdentifier, moved, quarantinedAt))
+	recordQuarantines(t, db, applyIdentifier, moved, quarantinedAt)
 	return moved[0].QuarantineTable
 }
 
@@ -73,23 +93,75 @@ func TestQuarantineLogAcceptsARepeatAndRefusesAnotherOwner(t *testing.T) {
 	}, now)
 	require.NoError(t, err)
 
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", moved, now))
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", moved, now))
+	first := recordQuarantines(t, db, "apply-a", moved, now)
+	again := recordQuarantines(t, db, "apply-a", moved, now)
+	require.Len(t, first, 2)
+	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, first[0].DropID)
+	assert.NotEqual(t, first[0].DropID, first[1].DropID, "each copy gets its own drop identifier")
+	assert.Equal(t, first, again, "a repeat keeps the drop identifiers the first attempt minted")
 	assert.Equal(t, []string{moved[0].QuarantineTable}, recordedNames(t, db, "apply-a", "orders"))
 	assert.Equal(t, []string{moved[1].QuarantineTable}, recordedNames(t, db, "apply-a", "customers"))
 
-	err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", moved, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", moved, now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), moved[0].QuarantineTable)
 	assert.Contains(t, err.Error(), "apply-a")
 	assert.Empty(t, recordedNames(t, db, "apply-b", "orders"))
 
 	otherSource := []QuarantinedTable{{SchemaName: "testdb", TableName: "invoices", QuarantineSchema: Database, QuarantineTable: moved[0].QuarantineTable}}
-	err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", otherSource, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", otherSource, now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "testdb.orders")
 	assert.Empty(t, recordedNames(t, db, "apply-a", "invoices"))
 	assert.Equal(t, []string{moved[0].QuarantineTable}, recordedNames(t, db, "apply-a", "orders"), "the existing record is untouched")
+}
+
+// A server quarantined a table before drop identifiers existed, so its log has
+// no drop identifier column. The list and a restore still read that log, and
+// the next quarantine adds the column, gives its own copy an identifier, and
+// leaves the earlier record without one.
+func TestQuarantineLogWrittenBeforeDropIdentifiersExisted(t *testing.T) {
+	db := setupCleanerTest(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	_, err := db.ExecContext(t.Context(), "CREATE DATABASE `"+Database+"`")
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "CREATE TABLE `"+Database+"`.`"+LogTable+"` ("+
+		"`quarantine_table` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci NOT NULL, "+
+		"`source_schema` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`source_table` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`apply_identifier` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`quarantined_at` datetime(3) NOT NULL, "+
+		"PRIMARY KEY (`quarantine_table`), "+
+		"KEY `idx_apply_source` (`apply_identifier`, `source_schema`, `source_table`)"+
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
+	require.NoError(t, err, "create a quarantine log without drop identifiers")
+	earlier := TableName("testdb", "orders", now.Add(-time.Hour))
+	_, err = db.ExecContext(t.Context(), "INSERT INTO `"+Database+"`.`"+LogTable+"` VALUES (?, 'testdb', 'orders', 'apply-old', ?)", earlier, now.Add(-time.Hour))
+	require.NoError(t, err)
+	createRecordedCopy(t, db, earlier)
+
+	copies, err := List(t.Context(), db)
+	require.NoError(t, err)
+	require.Len(t, copies, 1)
+	assert.Equal(t, Copy{Table: earlier, QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-old"},
+		withoutSize(copies[0]), "a record written before drop identifiers is listed without one")
+
+	moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: "customers"}}, now)
+	require.NoError(t, err)
+	recorded := recordQuarantines(t, db, "apply-new", moved, now)
+	require.Len(t, recorded, 1)
+	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, recorded[0].DropID)
+	assert.Equal(t, recorded[0].DropID, recordedDropID(t, db, moved[0].QuarantineTable))
+	assert.Empty(t, recordedDropID(t, db, earlier), "the earlier record keeps no drop identifier")
+	assert.Equal(t, ReasonDrop, recordedReason(t, db, earlier), "a drop was the only move the log recorded before reasons existed")
+	assert.Equal(t, ReasonDrop, recordedReason(t, db, moved[0].QuarantineTable))
+
+	result, err := Restore(t.Context(), db, slog.Default(), RestoreRequest{
+		Database: "testdb", Environment: "staging", Table: earlier,
+		SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-old",
+	})
+	require.NoError(t, err, "a copy recorded before drop identifiers is restored by its table name")
+	assert.Empty(t, result.Copy.DropID)
 }
 
 // One DROP TABLE names `cafe` and `café`, two tables MySQL keeps apart. The
@@ -106,7 +178,7 @@ func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, moved[0].QuarantineTable, moved[1].QuarantineTable)
 
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", moved, now))
+	recordQuarantines(t, db, "apply-a", moved, now)
 	assert.Equal(t, []string{moved[0].QuarantineTable}, recordedNames(t, db, "apply-a", "cafe"))
 	assert.Equal(t, []string{moved[1].QuarantineTable}, recordedNames(t, db, "apply-a", "café"))
 
@@ -126,7 +198,7 @@ func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
 	assert.Contains(t, quarantinedTables(t, db), moved[1].QuarantineTable)
 
 	folded := []QuarantinedTable{{SchemaName: "testdb", TableName: "cafe", QuarantineSchema: Database, QuarantineTable: strings.ToUpper(moved[0].QuarantineTable)}}
-	err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", folded, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", folded, now)
 	require.Error(t, err, "a destination differing only by case is the recorded copy")
 	assert.Contains(t, err.Error(), "apply-a")
 }
@@ -308,10 +380,10 @@ func TestCleaner_KeepsTheQuarantineLogInStepWithTheCopies(t *testing.T) {
 			"expired, no copy":   recordQuarantine(t, db, "apply-a", "never_moved", old),
 			"fresh, no copy yet": recordQuarantine(t, db, "apply-a", "moving", now),
 		}
-		require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", []QuarantinedTable{
+		recordQuarantines(t, db, "apply-a", []QuarantinedTable{
 			{SchemaName: "testdb", TableName: "old_orders", QuarantineSchema: Database, QuarantineTable: names["expired copy"]},
 			{SchemaName: "testdb", TableName: "new_orders", QuarantineSchema: Database, QuarantineTable: names["fresh copy"]},
-		}, now))
+		}, now)
 		return db, names
 	}
 	logged := func(t *testing.T, db *sql.DB) []string {

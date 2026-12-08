@@ -29,7 +29,7 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 				Cleanup:           apitypes.PendingDropsCleanupDrops,
 				Copies: []apitypes.PendingDropCopy{
 					{
-						Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z", ExpiresAt: "2026-12-15T14:30:22Z",
+						Table: "20261208143022123_users", DropID: "drop-3e9b0c7d21a4f586", QuarantinedAt: "2026-12-08T14:30:22.123Z", ExpiresAt: "2026-12-15T14:30:22Z",
 						SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 1200, Bytes: 2 << 20,
 					},
 					{Table: "20261201090000000__orders_new", QuarantinedAt: "2026-12-01T09:00:00Z", ExpiresAt: "2026-12-08T09:00:00Z"},
@@ -39,7 +39,7 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 		})
 	})
 	assert.Contains(t, out, "Pending drops for shop (staging): 3 quarantined tables")
-	assert.Contains(t, out, "  20261208143022123_users\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
+	assert.Contains(t, out, "  20261208143022123_users\n    ID:          drop-3e9b0c7d21a4f586\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
 	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded, so it cannot be restored\n")
 	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC); the cleaner drops it on its next pass\n")
 	assert.Contains(t, out, "  hand_made\n    Source:      not recorded, so it cannot be restored\n    Quarantined: unknown\n    Expires:     never; the name has no timestamp, so the cleaner keeps it\n")

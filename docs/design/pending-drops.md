@@ -150,6 +150,7 @@ over the Tern RPC rather than guessing it from its own config.
    ▼
  apply log: table `app`.`users` quarantined as
             `_pending_drops`.`20260610143022123_users`
+            (drop-3e9b0c7d21a4f586)
 ```
 
 The name prefix is the UTC time of the drop to the millisecond. It is how the
@@ -205,6 +206,7 @@ The JSON payload (`--json`, or the API directly):
       "copies": [
         {
           "table": "20260610143022123_users",
+          "drop_id": "drop-3e9b0c7d21a4f586",
           "quarantined_at": "2026-06-10T14:30:22.123Z",
           "expires_at": "2026-06-17T14:30:22.123Z",
           "source_schema": "app",
@@ -247,23 +249,30 @@ A pending drop gets an ID in the same format as apply and task IDs: `drop-`
 followed by 16 random hex characters, from `engine.NewPendingDropID()` built on
 the same `randomIdentifierSuffix()`. Example: `drop-3e9b0c7d21a4f586`.
 
-- The quarantine log gains a `drop_identifier` column with a unique key. The
-  quarantine write adds the column to an existing log with an instant
-  `ALTER TABLE ... ADD COLUMN` before its first insert.
+- The quarantine log gains a `drop_identifier` column with a unique key, and a
+  `reason` column: `drop` for an intercepted `DROP TABLE`, `cancel` for a
+  copy a cancelled schema change left. The quarantine write adds all three to
+  an existing log in one `ALTER TABLE` before its first insert, and the
+  existing rows take the reason `drop`. The log holds a row per copy, so the statement is quick.
+  Readers check for the column first, so a log nobody has written since the
+  upgrade still lists and restores.
 - The ID is generated with the log row, before the rename, and the apply log
   line carries it.
 - Rows written before the column existed have no ID. Their copies are still
   listed and restored by table name.
 - The shadow table a cancelled schema change moves into the quarantine gets a
-  log row and an ID too, so the list can say which apply left it. Restore
-  refuses a copy whose source is a Spirit internal table
-  (`ddl.IsSpiritInternalTable`), because there is nothing to restore it to.
+  log row and an ID too, with the reason `cancel`, so the list can say which
+  apply left it. Restore refuses a `cancel` copy, because its source is the
+  schema change's own working table and there is nothing to restore it to.
+  The record says why the copy was moved, so nothing infers it from the
+  table's name.
 
-The list shows the ID as the first line of each copy, and the footer names it:
+The list shows the ID on each copy, and once restore by ID ships the footer
+names it:
 
 ```console
-  drop-3e9b0c7d21a4f586
-    Table:       _pending_drops.20260610143022123_users
+  20260610143022123_users
+    ID:          drop-3e9b0c7d21a4f586
     Source:      app.users
     ...
 

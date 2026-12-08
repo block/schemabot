@@ -338,6 +338,7 @@ $ schemabot pending-drops -d orders -e staging
 Pending drops for orders (staging): 2 quarantined tables
 
   20261208143022123_refunds
+    ID:          drop-3e9b0c7d21a4f586
     Source:      orders.refunds
     Apply:       apply-7f3c9a21e4b05d6c
     Quarantined: 1 hour ago

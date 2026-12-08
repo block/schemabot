@@ -1081,10 +1081,11 @@ func quarantineOvertakenBy(t *testing.T, db *sql.DB, dsn, lockedTables, overtaki
 // attempt of apply-overtaken moved `testdb`.`table` to quarantineTable.
 func recordEarlierCopy(t *testing.T, db *sql.DB, table, quarantineTable string) {
 	t.Helper()
-	require.NoError(t, pendingdrops.RecordQuarantines(t.Context(), db, slog.Default(), "apply-overtaken", []pendingdrops.QuarantinedTable{{
+	_, err := pendingdrops.RecordQuarantines(t.Context(), db, slog.Default(), "apply-overtaken", []pendingdrops.QuarantinedTable{{
 		SchemaName: "testdb", TableName: table,
 		QuarantineSchema: pendingdrops.Database, QuarantineTable: quarantineTable,
-	}}, time.Now()), "record the earlier attempt's copy of %s", table)
+	}}, time.Now())
+	require.NoError(t, err, "record the earlier attempt's copy of %s", table)
 }
 
 // A resume on an engine with no memory of the earlier attempt quarantines two
