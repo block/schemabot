@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/auth"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
@@ -50,19 +51,22 @@ func (s *Service) handlePendingDropRestore(w http.ResponseWriter, r *http.Reques
 		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, message)
 		return
 	}
-	if req.Database == "" {
-		database, err := s.pendingDropDatabase(r.Context(), req.Environment, req.DropID)
+	var indexed *storage.PendingDrop
+	if req.DropID != "" {
+		row, err := s.indexedPendingDrop(r.Context(), req)
 		if err != nil {
 			s.writeRestoreError(w, req, err)
 			return
 		}
-		req.Database = database
+		indexed = row
+		req.Database = storage.CanonicalKey(row.Database)
 	}
 	if !s.authorizeDirectWrite(w, r, "restore_pending_drop", req.Database, req.Environment) {
 		return
 	}
 
-	resp, err := s.RestorePendingDrop(r.Context(), req)
+	restoredBy, _ := auth.AuthenticatedSubject(r.Context())
+	resp, err := s.restorePendingDrop(r.Context(), req, indexed, restoredBy)
 	if err != nil {
 		s.writeRestoreError(w, req, err)
 		return
@@ -137,7 +141,9 @@ func (s *Service) writeRestoreError(w http.ResponseWriter, req apitypes.PendingD
 	}
 }
 
-// RestorePendingDrop restores a quarantined table of database's environment.
+// restorePendingDrop restores a quarantined table of database's environment.
+// A restore by drop ID carries the copy's index row, and only the target the
+// row names is searched. The restored copy's index row is marked restored.
 //
 // It holds the environment's apply target throughout, so no apply is created
 // or claimed until it returns, and refuses while any apply of the database in
@@ -146,7 +152,7 @@ func (s *Service) writeRestoreError(w http.ResponseWriter, req apitypes.PendingD
 // apply the record names must belong to this database and environment, so a
 // grant on one database never restores another database's table that shares
 // its server.
-func (s *Service) RestorePendingDrop(ctx context.Context, req apitypes.PendingDropRestoreRequest) (*apitypes.PendingDropRestoreResponse, error) {
+func (s *Service) restorePendingDrop(ctx context.Context, req apitypes.PendingDropRestoreRequest, indexed *storage.PendingDrop, restoredBy string) (*apitypes.PendingDropRestoreResponse, error) {
 	targets, err := s.config.ResolveDatabaseTargets(req.Database, req.Environment)
 	if err != nil {
 		return nil, fmt.Errorf("resolve targets for %s/%s: %w", req.Database, req.Environment, err)
@@ -155,6 +161,12 @@ func (s *Service) RestorePendingDrop(ctx context.Context, req apitypes.PendingDr
 		return nil, fmt.Errorf("database %s has no targets in %s", req.Database, req.Environment)
 	}
 	databaseType := targets[0].DatabaseType
+	if indexed != nil {
+		targets, err = indexedTarget(req, indexed, targets)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	holdCtx, cancel := context.WithTimeout(ctx, pendingDropRestoreHoldTimeout)
 	defer cancel()
@@ -167,7 +179,22 @@ func (s *Service) RestorePendingDrop(ctx context.Context, req apitypes.PendingDr
 	if err != nil {
 		return nil, err
 	}
+	s.markPendingDropRestored(ctx, req, resp.DropID, restoredBy)
 	return resp, nil
+}
+
+// indexedTarget returns the one target of the database that the index row
+// says holds the copy, or refuses when the config no longer routes the
+// database there.
+func indexedTarget(req apitypes.PendingDropRestoreRequest, indexed *storage.PendingDrop, targets []routing.ExecutionTarget) ([]routing.ExecutionTarget, error) {
+	for _, target := range targets {
+		if storage.CanonicalKey(target.Deployment) == storage.CanonicalKey(indexed.Deployment) && target.Target == indexed.Target {
+			return []routing.ExecutionTarget{target}, nil
+		}
+	}
+	return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+		"%s is on target %s of deployment %s, which %s/%s no longer routes to, so SchemaBot cannot reach it to restore.",
+		indexed.DropIdentifier, indexed.Target, indexed.Deployment, req.Database, req.Environment)
 }
 
 func (s *Service) restorePendingDropHeld(ctx context.Context, req apitypes.PendingDropRestoreRequest, databaseType string, targets []routing.ExecutionTarget) (*apitypes.PendingDropRestoreResponse, error) {
@@ -313,11 +340,13 @@ func restoreRequestNames(req apitypes.PendingDropRestoreRequest, copied apitypes
 
 // refuseRestoreOfOtherDatabase refuses a copy the request's database did not
 // make. The pending drops database belongs to the server, so it can hold the
-// copies of every database that shares it.
+// copies of every database that shares it. The record names the apply as the
+// executing server knows it, which in split mode is the data plane's
+// identifier, so it is mapped back the way the sweep maps it.
 func (s *Service) refuseRestoreOfOtherDatabase(ctx context.Context, req apitypes.PendingDropRestoreRequest, copied apitypes.PendingDropCopy) error {
 	apply, err := s.applyOfQuarantineRecord(ctx, copied.ApplyID)
 	if err != nil {
-		return fmt.Errorf("read apply %s that quarantined %s: %w", copied.ApplyID, copied.Table, err)
+		return fmt.Errorf("find the apply %s that quarantined %s: %w", copied.ApplyID, copied.Table, err)
 	}
 	if apply == nil {
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,

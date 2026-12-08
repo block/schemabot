@@ -80,8 +80,16 @@ func (m *memPendingDrops) move(dropID string, to storage.PendingDropState) (bool
 	return true, nil
 }
 
-func (m *memPendingDrops) MarkRestored(_ context.Context, dropID, _ string) (bool, error) {
-	return m.move(dropID, storage.PendingDropRestored)
+func (m *memPendingDrops) MarkRestored(_ context.Context, dropID, restoredBy string) (bool, error) {
+	marked, err := m.move(dropID, storage.PendingDropRestored)
+	if marked {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		now := time.Now().UTC()
+		m.rows[dropID].RestoredAt = &now
+		m.rows[dropID].RestoredBy = restoredBy
+	}
+	return marked, err
 }
 
 func (m *memPendingDrops) MarkDropped(_ context.Context, dropID string) (bool, error) {
@@ -117,7 +125,7 @@ func (s *remoteApplyOperations) ApplyIdentifierForRemoteApply(_ context.Context,
 
 type sweepStorage struct {
 	mockStorageWithApplyStores
-	drops *memPendingDrops
+	drops storage.PendingDropStore
 }
 
 func (s *sweepStorage) PendingDrops() storage.PendingDropStore { return s.drops }

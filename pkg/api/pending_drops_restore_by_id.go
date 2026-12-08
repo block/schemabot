@@ -3,94 +3,100 @@ package api
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net/http"
-	"slices"
-	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// pendingDropDatabase finds the database whose apply quarantined the copy with
-// dropID in environment, so an operator can restore by ID alone.
+// indexedPendingDrop returns the index row of the copy a restore by drop ID
+// names, so the restore knows its database and the one target that holds it.
 //
-// The pending drops database belongs to a server, not to a SchemaBot
-// database, so the copy is looked for in the quarantine of every MySQL
-// database the environment executes against. Routes with the same deployment
-// and target reach the same server, so that server is listed once. Routes
-// that differ are listed apart and count apart, even when they return the
-// same record: SchemaBot cannot prove they reach one server, so a match on
-// each is two copies and the ID is refused as ambiguous. The database comes
-// from the apply the copy's record names, never from where the copy was
-// listed, so the caller authorizes the restore against the database that owns
-// the table. Any quarantine that cannot be read fails the lookup: a partial
-// search could miss the copy, or miss a second copy with the same ID.
-func (s *Service) pendingDropDatabase(ctx context.Context, environment, dropID string) (string, error) {
-	type match struct{ table, applyID string }
-	var matches []match
-	searched := map[string]bool{}
-	databases := s.config.DatabaseConfigs()
-	for _, database := range slices.Sorted(maps.Keys(databases)) {
-		dbConfig := databases[database]
-		if dbConfig.Type != storage.DatabaseTypeMySQL {
-			continue
-		}
-		if _, ok := dbConfig.Environments[environment]; !ok {
-			continue
-		}
-		targets, err := s.config.ResolveDatabaseTargets(database, environment)
-		if err != nil {
-			return "", fmt.Errorf("resolve targets for %s/%s to find pending drop %s: %w", database, environment, dropID, err)
-		}
-		for _, target := range targets {
-			server := target.Deployment + "/" + target.Target
-			if searched[server] {
-				s.logger.Debug("quarantine already searched through another database on the same route",
-					"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target, "drop_id", dropID)
-				continue
-			}
-			listed, err := s.listTargetPendingDrops(ctx, database, environment, target)
-			if err != nil {
-				s.logger.Error("restore by drop ID failed because a quarantine could not be read; nothing was restored",
-					"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target,
-					"drop_id", dropID, "error", err)
-				return "", refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusServiceUnavailable,
-					"SchemaBot could not read the quarantine of %s/%s, so it cannot tell where %s is. Restore it by table name with -d instead.",
-					database, environment, dropID)
-			}
-			searched[server] = true
-			for _, copied := range listed.Copies {
-				if copied.DropID == dropID {
-					matches = append(matches, match{table: strings.ToLower(copied.Table), applyID: copied.ApplyID})
-				}
-			}
-		}
-	}
-	s.logger.Info("looked up pending drop by ID",
-		"environment", environment, "drop_id", dropID, "servers_searched", len(searched), "matches", len(matches))
-
-	switch len(matches) {
-	case 0:
-		return "", refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
-			"No quarantined table has ID %s in %s. Run 'schemabot pending-drops -d <database> -e %s' to list them.", dropID, environment, environment)
-	case 1:
-	default:
-		return "", refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"%d quarantined tables in %s have ID %s, so SchemaBot cannot tell which to restore. Restore one by table name with -d.", len(matches), environment, dropID)
-	}
-
-	apply, err := s.storage.Applies().GetByApplyIdentifier(ctx, matches[0].applyID)
+// The row is where SchemaBot recorded the copy, as an apply is found in
+// applies: its database comes from the apply that quarantined the copy, and
+// its target from the server that listed it. Restoring still checks the copy
+// against that server's quarantine log, which decides whether it can be
+// restored. A row that is not quarantined names a copy that left the target,
+// and is refused without asking any target.
+func (s *Service) indexedPendingDrop(ctx context.Context, req apitypes.PendingDropRestoreRequest) (*storage.PendingDrop, error) {
+	row, err := s.storage.PendingDrops().Get(ctx, req.DropID)
 	if err != nil {
-		return "", fmt.Errorf("read apply %s that quarantined pending drop %s: %w", matches[0].applyID, dropID, err)
+		return nil, fmt.Errorf("read the index row of pending drop %s: %w", req.DropID, err)
 	}
-	if apply == nil {
-		return "", refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"%s was quarantined by apply %s, which SchemaBot has no record of, so it cannot confirm which database the table belongs to.", dropID, matches[0].applyID)
+	if row == nil {
+		s.logger.Warn("restore by drop ID refused because the index has no row for the ID",
+			"environment", req.Environment, "drop_id", req.DropID)
+		return nil, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
+			"No quarantined table has ID %s in %s. Run 'schemabot pending-drops -d <database> -e %s' to list them.",
+			req.DropID, req.Environment, req.Environment)
 	}
-	if storage.CanonicalKey(apply.Environment) != environment {
-		return "", refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"%s was quarantined by apply %s in %s, not %s. Restore it with -e %s.", dropID, apply.ApplyIdentifier, apply.Environment, environment, apply.Environment)
+	database, environment := storage.CanonicalKey(row.Database), storage.CanonicalKey(row.Environment)
+	if environment != req.Environment {
+		return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"%s was quarantined in %s, not %s. Restore it with -e %s.", req.DropID, row.Environment, req.Environment, row.Environment)
 	}
-	return storage.CanonicalKey(apply.Database), nil
+	if req.Database != "" && database != req.Database {
+		return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"%s holds a table of %s, not %s. Restore it with -d %s, or pass only the drop ID.", req.DropID, row.Database, req.Database, row.Database)
+	}
+	if err := refuseRestoreOfIndexedState(row); err != nil {
+		return nil, err
+	}
+	return row, nil
+}
+
+// refuseRestoreOfIndexedState refuses a row whose copy is no longer in the
+// quarantine: it was restored, dropped after its retention, or found gone.
+func refuseRestoreOfIndexedState(row *storage.PendingDrop) error {
+	source := row.SourceSchema + "." + row.SourceTable
+	switch row.State {
+	case storage.PendingDropQuarantined:
+		return nil
+	case storage.PendingDropRestored:
+		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"%s was already restored to %s%s.", row.DropIdentifier, source, restoredByClause(row))
+	case storage.PendingDropDropped:
+		return refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
+			"%s was dropped after its retention expired, so %s cannot be restored.", row.DropIdentifier, source)
+	case storage.PendingDropMissing:
+		return refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
+			"%s is no longer in the quarantine of %s, so it cannot be restored. Run 'schemabot pending-drops -d %s -e %s' to list what is there.",
+			row.DropIdentifier, row.Target, row.Database, row.Environment)
+	default:
+		return fmt.Errorf("pending drop %s has index state %q, which this version does not know", row.DropIdentifier, row.State)
+	}
+}
+
+// restoredByClause says who restored a copy and when, for messages.
+func restoredByClause(row *storage.PendingDrop) string {
+	clause := ""
+	if row.RestoredBy != "" {
+		clause += " by " + row.RestoredBy
+	}
+	if row.RestoredAt != nil {
+		clause += " at " + row.RestoredAt.UTC().Format("2006-01-02 15:04:05 UTC")
+	}
+	return clause
+}
+
+// markPendingDropRestored moves the restored copy's index row to restored. The
+// table is already back when this runs, so a failure is logged and the restore
+// still succeeds: the sweep then finds the copy gone and marks the row missing.
+func (s *Service) markPendingDropRestored(ctx context.Context, req apitypes.PendingDropRestoreRequest, dropID, restoredBy string) {
+	attrs := []any{"database", req.Database, "environment", req.Environment, "drop_id", dropID, "restored_by", restoredBy}
+	if dropID == "" {
+		s.logger.Debug("restored copy has no drop ID, so it has no index row to mark restored", attrs...)
+		return
+	}
+	marked, err := s.storage.PendingDrops().MarkRestored(ctx, dropID, restoredBy)
+	if err != nil {
+		s.logger.Error("restored the table, but its index row could not be marked restored; the sweep will mark it missing",
+			append(attrs, "error", err)...)
+		return
+	}
+	if !marked {
+		s.logger.Warn("restored the table, but the index held no quarantined row for its drop ID", attrs...)
+		return
+	}
+	s.logger.Info("marked pending drop restored in the index", attrs...)
 }

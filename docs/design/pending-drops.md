@@ -387,19 +387,24 @@ server drives the apply. It is an index, not a second source of truth:
   every quarantine of the environment.
 - **It ties the copy to the apply that moved it on the server that drove it.**
   In split mode the target's log carries the data plane's apply ID, which the
-  control plane's storage does not hold. The sweep maps it through
-  `apply_operations.external_id`, and the row carries the control plane's.
+  control plane's storage does not hold. The sweep and the restore map it back
+  through `external_id`, which a whole-apply drive records on the apply row and
+  an operation-scoped drive on each operation row, and the row carries the
+  control plane's.
 - **The target wins.** A restore checks the target's log before it renames
   anything, and refuses when the two disagree. A missing row does not block a
   restore by name, which reads the target as it always has.
 - **A drop ID names one move**, so the first record of an ID is kept and a later
   one changes nothing. That is what lets every sweep pass record what it reads.
 
-The sweep writes the rows, so one path covers every move in both modes: a
+The sweep writes the rows, and so does every listing for the copies it shows,
+so one path covers every move in both modes: a
 `DROP TABLE`, the copy a cancel leaves, a move made by a pod that restarted
 before it reported anything, and a change someone made on the server by hand.
-A row lags its move by up to one pass. Until it exists, a restore by ID refuses
-with the command that lists the quarantine, and a restore by name works.
+A row lags its move until the next pass or the next listing, whichever comes
+first, so an ID an operator has seen always has its row. Until a row exists, a
+restore by ID refuses with the command that lists the quarantine, and a
+restore by name works.
 
 Each copy ends in one of three ways, and its index row records which:
 

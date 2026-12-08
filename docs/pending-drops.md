@@ -150,9 +150,11 @@ Restored app.users from _pending_drops.20260610143022123_users.
 Now restore users.sql in the schema repository. Without it, the next plan drops the table again.
 ```
 
-SchemaBot finds the copy in the quarantines of the environment's MySQL
-databases and restores it through the database whose apply quarantined it,
-checking that you may write to that database. A copy recorded before drop IDs
+SchemaBot looks the ID up in its index of quarantined tables, which the sweep
+and every listing keep, and restores the copy through the database whose apply
+quarantined it, checking that you may write to that database. An ID whose copy
+was already restored, dropped after its retention, or found gone is refused
+with what happened to it, and who restored it. A copy recorded before drop IDs
 existed has none, so restore it by its quarantined name with its database:
 `schemabot pending-drops restore 20260610143022123_users -d app -e staging`.
 

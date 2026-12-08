@@ -102,6 +102,10 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 		}
 		return apitypes.PendingDropsTarget{}, fmt.Errorf("list pending drops for %s/%s deployment %q target %q: %w", database, environment, target.Deployment, target.Target, err)
 	}
+	s.indexPendingDropCopies(ctx, pendingDropsServer{
+		Environment: environment, Deployment: target.Deployment, Target: target.Target,
+		DatabaseType: target.DatabaseType, Database: database, Databases: []string{database},
+	}, listed.GetCopies())
 	retention := time.Duration(listed.GetRetentionSeconds()) * time.Second
 	out := apitypes.PendingDropsTarget{
 		Deployment:        target.Deployment,
