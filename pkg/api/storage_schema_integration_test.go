@@ -863,6 +863,66 @@ func TestApplyStorageSchemaPostgres_StopsWhenItsCallerStops(t *testing.T) {
 	assert.False(t, columns["caller"])
 }
 
+// A stop that arrives while the PostgreSQL engine is building an index stops
+// the build, not only the operator's wait for it, as on MySQL (AV-13). An open
+// write transaction parks the concurrent build in its wait for writers, so the
+// stop lands inside the DDL rather than racing it. Once the convergence
+// returns, no build is left running against the storage database, and the
+// next convergence builds the index the stopped one did not finish.
+func TestApplyStorageSchemaPostgres_StopsTheSchemaChangeItStarted(t *testing.T) {
+	dsn, db := startPostgresStorage(t)
+	logger := storageSchemaTestLogger()
+	postgres := WithDialect(schema.DialectPostgres)
+	require.NoError(t, EnsureSchema(dsn, logger, postgres))
+
+	_, err := db.ExecContext(t.Context(), "DROP INDEX idx_settings_setting_key")
+	require.NoError(t, err)
+	writer, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Rollback() })
+	_, err = writer.ExecContext(t.Context(), "INSERT INTO settings (setting_key, setting_value) VALUES ('held', 'open')")
+	require.NoError(t, err)
+
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := ApplyStorageSchema(ctx, dsn, nil, logger, postgres)
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		indexes, err := postgresTableIndexes(t.Context(), db, "settings")
+		if err != nil {
+			t.Logf("poll live indexes: %v", err)
+			return false
+		}
+		return indexes["idx_settings_setting_key"].building
+	}, storageConvergenceStopDeadline, 50*time.Millisecond, "expected the convergence to start building the index")
+	stop()
+
+	select {
+	case err := <-done:
+		require.Error(t, err, "a stopped convergence is not a successful one")
+		assert.Contains(t, err.Error(), "storage schema convergence stopped")
+		assert.NotContains(t, err.Error(), "did not complete within",
+			"an operator stopping a run must not be told a budget expired")
+	case <-time.After(storageConvergenceStopDeadline):
+		t.Fatal("a stopped convergence must return rather than wait for its build")
+	}
+
+	var builds int
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT count(*) FROM pg_stat_progress_create_index WHERE relid = 'settings'::regclass").Scan(&builds))
+	assert.Zero(t, builds, "stopping the convergence must cancel the index build, not just stop waiting for it")
+
+	require.NoError(t, writer.Rollback())
+	require.NoError(t, EnsureSchema(dsn, logger, postgres))
+	indexes, err := postgresTableIndexes(t.Context(), db, "settings")
+	require.NoError(t, err)
+	assert.Equal(t, postgresLiveIndex{unique: true, valid: true}, indexes["idx_settings_setting_key"],
+		"the next convergence builds the index the stopped one did not finish")
+}
+
 // storageConvergenceStopDeadline bounds how long a stopped convergence may
 // take to return. It is generous against the stop itself and tiny against the
 // budget the run would otherwise sit on the lock for, which is the difference
