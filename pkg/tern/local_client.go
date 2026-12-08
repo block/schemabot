@@ -1795,15 +1795,23 @@ func pulledSchemaFileContent(database string, tableName string, tableDDL string)
 	return content, nil
 }
 
-// logPlanFailure logs a plan that failed at error level. A plan whose context
-// ended first was stopped, not failed: the caller that stopped it reports the
-// stop once, so each interrupted plan logs only at debug.
+// logPlanFailure logs a plan that failed at error level. A plan its caller
+// cancelled was stopped, not failed: the caller reports the stop once, so the
+// interrupted plan logs only at debug. A plan that ran out of time, or that
+// failed for its own reason after its context ended, is still logged as a
+// failure, so a target that hung the plan is named in the data plane's logs.
 func (c *LocalClient) logPlanFailure(ctx context.Context, msg string, err error) {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		c.logger.Debug(msg+": the plan stopped before the engine finished", "error", err, "context_error", ctxErr, "database", c.config.Database)
+	if planCancelled(ctx, err) {
+		c.logger.Debug(msg+": the plan was cancelled before the engine finished", "error", err, "context_error", ctx.Err(), "database", c.config.Database)
 		return
 	}
 	c.logger.Error(msg, "error", err, "database", c.config.Database)
+}
+
+// planCancelled reports whether a plan failed because its caller cancelled
+// it, as opposed to running out of time or failing on its own.
+func planCancelled(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled)
 }
 
 // Plan generates a schema change plan from declarative schema files.

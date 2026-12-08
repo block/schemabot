@@ -877,9 +877,10 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, planRolloutFailureMessage(req.Database, req.Environment, err))
 		return
 	}
-	// A member whose plan ran out of budget is reported inside the rollout
-	// rather than as an error, so the budget is checked on its own: the plan
-	// did not finish, whatever the rollout says.
+	// A budget that runs out while members are being diffed fails the rollout
+	// above. This check covers a budget that ran out after the rollout
+	// returned, so the freeze and running-apply lookups below never run on
+	// an expired plan.
 	if planBudgetExceeded(ctx) {
 		s.writePlanBudgetExceeded(w, req, ctx.Err())
 		return
