@@ -25,6 +25,7 @@ counter with `status="durable_dispatch_failed_permanent"` and `failure_reason`:
 | `invalid_config` | An auto-plan found a `schemabot.yaml` at the PR's head that does not parse or validate; the author fixes the file and pushes a commit |
 | `invalid_payload` | Stored delivery could not be decoded |
 | `unresolved_route` | Stored installation identity is permanently unresolvable |
+| `recovery_exhausted` | A reconciler or check_suite recovery delivery failed on every recovery its budget allows while the head showed a blocking SchemaBot check that does not promise a retry, or the repository publishes no checks; the reconciler stops re-planning that head. The cause was never proven permanent, so look at why the plan kept failing |
 | `other` | Any unclassified permanent processing failure |
 
 The reason is emitted only after the lease-guarded permanent-failure write
