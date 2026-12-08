@@ -523,6 +523,9 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 		// No acknowledgement is recorded: it belongs to the command's first
 		// run, and this reply promises no resume a withdrawal notice would
 		// need to follow.
+		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationStart, result, resp.Accepted) {
+			return false, nil
+		}
 		h.postStartCommandAlreadyHandled(ctx, repo, pr, installationID, requestedBy, result, resp)
 		return false, nil
 	}
@@ -562,25 +565,51 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 // answered whatever an earlier command received. A failed read answers the
 // command again, since a second answer is better than none.
 func (h *Handler) controlCommandAlreadyAnswered(ctx context.Context, apply *storage.Apply, operation storage.ControlOperation, result CommandResult) bool {
-	commandID := prControlCommandID(apply, result)
-	if commandID == "" {
+	return h.controlRequestRecordsAnswer(ctx, apply, operation, result, "pending", (*storage.ApplyControlRequest).PendingForControlCommand)
+}
+
+// settledControlCommandAlreadyAnswered reports whether a command that already
+// ran, whose request has settled, needs no reply of how its run ended: the
+// run took effect, and the settled request records that the command's answer
+// landed on the PR, so the PR already says the command was accepted and that
+// is how it ended. A run that did not take effect is answered, since the PR
+// says only that it was accepted. A failed read answers the command, as
+// controlCommandAlreadyAnswered describes.
+func (h *Handler) settledControlCommandAlreadyAnswered(ctx context.Context, apply *storage.Apply, operation storage.ControlOperation, result CommandResult, tookEffect bool) bool {
+	if !tookEffect {
+		h.logger.Debug("control command already ran and did not take effect; answering with how it ended",
+			append(apply.LogAttrs(), "operation", operation, "comment_id", result.CommentID)...)
 		return false
 	}
-	attrs := append(apply.LogAttrs(), "operation", operation, "command_id", commandID)
+	return h.controlRequestRecordsAnswer(ctx, apply, operation, result, "settled", (*storage.ApplyControlRequest).SettledByControlCommand)
+}
+
+// controlRequestRecordsAnswer reports whether the apply's request for
+// operation is in the phase inPhase checks for the command result carries,
+// and records that the command's answer landed on the PR. phase names the
+// phase in logs.
+func (h *Handler) controlRequestRecordsAnswer(ctx context.Context, apply *storage.Apply, operation storage.ControlOperation, result CommandResult, phase string, inPhase func(*storage.ApplyControlRequest, string) (bool, error)) bool {
+	commandID := prControlCommandID(apply, result)
+	if commandID == "" {
+		h.logger.Debug("PR command carries no command ID, so no recorded answer can cover it; answering it",
+			append(apply.LogAttrs(), "operation", operation, "comment_id", result.CommentID)...)
+		return false
+	}
+	attrs := append(apply.LogAttrs(), "operation", operation, "command_id", commandID, "request_phase", phase)
 	req, err := h.service.Storage().ControlRequests().GetByOperation(ctx, apply.ID, operation)
 	if err != nil {
 		h.logger.Warn("failed to read the control request to check whether the PR already has this command's answer; answering it again",
 			append(attrs, "error", err)...)
 		return false
 	}
-	pending, err := req.PendingForControlCommand(commandID)
+	matches, err := inPhase(req, commandID)
 	if err != nil {
 		h.logger.Warn("failed to read the command on the control request to check whether the PR already has this command's answer; answering it again",
 			append(attrs, "error", err)...)
 		return false
 	}
-	if !pending {
-		h.logger.Debug("control request is not pending for this command; answering it", attrs...)
+	if !matches {
+		h.logger.Debug("control request is not in this phase for this command; answering it", attrs...)
 		return false
 	}
 	notice, _, err := decodePRNotice(req)
@@ -590,10 +619,10 @@ func (h *Handler) controlCommandAlreadyAnswered(ctx context.Context, apply *stor
 		return false
 	}
 	if !slices.Contains(notice.AcknowledgedCommands, commandID) {
-		h.logger.Debug("control request is pending for this command and its answer has not landed on the PR; answering it", attrs...)
+		h.logger.Debug("control request does not record that this command's answer landed on the PR; answering it", attrs...)
 		return false
 	}
-	h.logger.Info("control command re-driven while its request is pending, and the PR already has its answer; posting nothing", attrs...)
+	h.logger.Info("control command re-driven, and the PR already has its answer; posting nothing", attrs...)
 	return true
 }
 
@@ -610,7 +639,10 @@ func answeredCommandID(apply *storage.Apply, result CommandResult, commentID int
 // postControlAcknowledgement posts body as the answer to an accepted PR control
 // command and records on the apply's request for operation that the answer
 // landed. A re-drive of a command whose answer is already on the PR posts
-// nothing (controlCommandAlreadyAnswered).
+// nothing (controlCommandAlreadyAnswered). The check, the post and the record
+// are separate steps, so this holds for runs that follow one another: two
+// runs that overlap, or a run that stops between the post and the record,
+// each answer, which is the side to fail on, since no command goes unanswered.
 func (h *Handler) postControlAcknowledgement(ctx context.Context, repo string, pr int, installationID int64, apply *storage.Apply, operation storage.ControlOperation, result CommandResult, body string) {
 	if h.controlCommandAlreadyAnswered(ctx, apply, operation, result) {
 		return
@@ -807,6 +839,9 @@ func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int
 		return outcome.retry, outcome.err
 	}
 	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationRelease, result, resp.Accepted) {
+			return false, nil
+		}
 		h.logger.Info("release PR command already ran; answering with its outcome instead of releasing again",
 			"repo", repo,
 			"pr", pr,
@@ -875,6 +910,9 @@ func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int
 		return outcome.retry, outcome.err
 	}
 	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationCutover, result, resp.Accepted) {
+			return false, nil
+		}
 		h.logger.Info("cutover PR command already ran; answering with its outcome instead of running the cutover again",
 			"repo", repo,
 			"pr", pr,
@@ -941,6 +979,9 @@ func (h *Handler) skipRevertCommandCore(parent context.Context, repo string, pr 
 		return outcome.retry, outcome.err
 	}
 	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationSkipRevert, result, resp.Accepted) {
+			return false, nil
+		}
 		h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.SkipRevert, outcome.apply, resp,
 			templates.RenderSkipRevertCommandAlreadyHandled)
 		return false, nil
@@ -983,6 +1024,9 @@ func (h *Handler) revertCommandCore(parent context.Context, repo string, pr int,
 		return outcome.retry, outcome.err
 	}
 	if resp.Status == apitypes.ControlStatusAlreadyHandled {
+		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationRevert, result, resp.Accepted) {
+			return false, nil
+		}
 		h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.Revert, outcome.apply, resp,
 			templates.RenderRevertCommandAlreadyHandled)
 		return false, nil

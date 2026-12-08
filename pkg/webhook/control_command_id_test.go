@@ -33,16 +33,20 @@ func (s *settledReleaseControlStore) GetByOperation(_ context.Context, _ int64, 
 
 // UpdateMetadata rewrites the served release request's metadata, as the store
 // does under the request's row lock.
-func (s *settledReleaseControlStore) UpdateMetadata(_ context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+func (s *settledReleaseControlStore) UpdateMetadata(ctx context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
 	if op != storage.ControlOperationRelease {
 		return false, nil
 	}
-	return updateServedRequestMetadata(s.release, update)
+	return updateServedRequestMetadata(ctx, s.release, update)
 }
 
 // updateServedRequestMetadata applies update to the one request a test store
-// serves, as ControlRequestStore.UpdateMetadata does.
-func updateServedRequestMetadata(req *storage.ApplyControlRequest, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+// serves, as ControlRequestStore.UpdateMetadata does. Like the SQL store, it
+// refuses the write when ctx is cancelled.
+func updateServedRequestMetadata(ctx context.Context, req *storage.ApplyControlRequest, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if req == nil {
 		return false, nil
 	}
@@ -169,6 +173,43 @@ func TestRunControlCommandCarriesWhenTheCommentWasPosted(t *testing.T) {
 	}
 }
 
+// A recorded answer covers a command only in the phase its check is for: the
+// pending check covers a request still pending for the command, and the
+// settled check covers one the command settled. A request in the other phase
+// that records the command's answer leaves the command to be answered.
+func TestRecordedAnswerCoversACommandOnlyInItsPhase(t *testing.T) {
+	commandID := storage.NewControlCommandID(7, 4242)
+	for _, tt := range []struct {
+		name        string
+		status      storage.ControlRequestStatus
+		wantPending bool
+		wantSettled bool
+	}{
+		{name: "pending", status: storage.ControlRequestPending, wantPending: true},
+		{name: "settled", status: storage.ControlRequestCompleted, wantSettled: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, _ := setupGitHubServer(t)
+			apply := commandIDTestApply()
+			st := &settledReleaseStorage{
+				planControlStorage: planControlStorage{applies: &planControlApplyStore{apply: apply}},
+				controls: &settledReleaseControlStore{release: &storage.ApplyControlRequest{
+					ApplyID:   7,
+					Operation: storage.ControlOperationRelease,
+					Status:    tt.status,
+					Metadata:  commandMetadata(t, commandID, true),
+				}},
+			}
+			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+			result := durableControlCommandResult()
+			result.CommentID = 4242
+
+			assert.Equal(t, tt.wantPending, h.controlCommandAlreadyAnswered(t.Context(), apply, storage.ControlOperationRelease, result))
+			assert.Equal(t, tt.wantSettled, h.settledControlCommandAlreadyAnswered(t.Context(), apply, storage.ControlOperationRelease, result, true))
+		})
+	}
+}
+
 // GitHub redelivers a release comment that SchemaBot already ran. The reply
 // names how the first run ended and never runs the release again: a release
 // that took effect needs nothing more, and one that did not names the command
@@ -179,7 +220,9 @@ func TestReleaseCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 		status     storage.ControlRequestStatus
 		errMessage string
 		applyState string
-		want       string
+		// acknowledged records that the first run's acceptance is on the PR.
+		acknowledged bool
+		want         string
 	}{
 		{
 			name:       "the release took effect and the rollout runs on",
@@ -201,6 +244,14 @@ func TestReleaseCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			want:       "it did not take effect. The rollout is still paused. To try again, comment `schemabot release apply-123 -e staging`.",
 		},
 		{
+			name:         "the release did not take effect after its acceptance was answered",
+			status:       storage.ControlRequestFailed,
+			errMessage:   "deployment eu-west is still failing",
+			applyState:   state.Apply.Paused,
+			acknowledged: true,
+			want:         "it did not take effect. The rollout is still paused. To try again, comment `schemabot release apply-123 -e staging`.",
+		},
+		{
 			name:       "the release did not take effect and the rollout was since stopped",
 			status:     storage.ControlRequestFailed,
 			applyState: state.Apply.Stopped,
@@ -213,8 +264,7 @@ func TestReleaseCommandRedeliveryAnswersWithTheFirstRun(t *testing.T) {
 			comments := recordComments(t, mux)
 			apply := commandIDTestApply()
 			apply.State = tt.applyState
-			metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(7, 4242))
-			require.NoError(t, err)
+			metadata := commandMetadata(t, storage.NewControlCommandID(7, 4242), tt.acknowledged)
 			st := &settledReleaseStorage{
 				planControlStorage: planControlStorage{applies: &planControlApplyStore{apply: apply}},
 				controls: &settledReleaseControlStore{release: &storage.ApplyControlRequest{

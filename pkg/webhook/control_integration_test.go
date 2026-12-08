@@ -515,15 +515,19 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 	assert.Contains(t, secondComment, "@bob")
 
 	// Each command's answer is recorded on the start request once it lands.
+	// The two answers are recorded by their own runs, in either order.
 	aliceCommand := storage.NewControlCommandID(applyID, 42)
 	bobCommand := storage.NewControlCommandID(applyID, 43)
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		start, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
-		if err != nil || start == nil {
-			return false
+		if !assert.NoError(collect, err) || !assert.NotNil(collect, start) {
+			return
 		}
 		notice, _, err := decodePRNotice(start)
-		return err == nil && assert.ObjectsAreEqual([]string{aliceCommand, bobCommand}, notice.AcknowledgedCommands)
+		if !assert.NoError(collect, err) {
+			return
+		}
+		assert.ElementsMatch(collect, []string{aliceCommand, bobCommand}, notice.AcknowledgedCommands)
 	}, webhookIntegrationCheckRunDeadline, 20*time.Millisecond, "both start commands' answers are recorded on the start request")
 
 	// alice's comment runs again while the start is pending, as a re-drive of
@@ -575,6 +579,116 @@ func TestE2EStartCommandRecordsDurableRequest(t *testing.T) {
 
 	assertReactionEventually(t, reactions)
 	assertReactionEventually(t, reactions)
+}
+
+// TestE2EStartAnswerIsRecordedOnlyOnceItLands: an operator starts a stopped
+// schema change from its PR, and GitHub fails the post of SchemaBot's answer.
+// The start is recorded, but its answer is not, so the command's re-drive
+// answers it. That re-drive's run is cancelled right after its answer lands,
+// and the answer is recorded anyway, so a later re-drive posts nothing.
+func TestE2EStartAnswerIsRecordedOnlyOnceItLands(t *testing.T) {
+	ctx := t.Context()
+	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
+	require.NoError(t, err)
+	require.NoError(t, schemabotDB.PingContext(ctx))
+
+	store := mysqlstore.New(schemabotDB)
+	applyIdentifier := "apply_bcdf3456"
+	database := "start_answer_recorded_db"
+	cleanupStopCommandTestRows(t, schemabotDB, applyIdentifier, database)
+	t.Cleanup(func() {
+		cleanupStopCommandTestRows(t, schemabotDB, applyIdentifier, database)
+		utils.CloseAndLog(schemabotDB)
+	})
+
+	applyID := createStopCommandApply(t, store, applyIdentifier, database)
+	storedApply, err := store.Applies().GetByApplyIdentifier(ctx, applyIdentifier)
+	require.NoError(t, err)
+	require.NotNil(t, storedApply)
+	storedApply.State = state.Apply.Stopped
+	storedApply.UpdatedAt = time.Now().UTC()
+	require.NoError(t, store.Applies().Update(ctx, storedApply))
+	storedTasks, err := store.Tasks().GetByApplyID(ctx, applyID)
+	require.NoError(t, err)
+	require.Len(t, storedTasks, 1)
+	storedTasks[0].State = state.Task.Stopped
+	storedTasks[0].UpdatedAt = time.Now().UTC()
+	require.NoError(t, store.Tasks().Update(ctx, storedTasks[0]))
+
+	// onPost decides how GitHub answers the next comment post.
+	var mu sync.Mutex
+	var onPost func(w http.ResponseWriter, body string)
+	client, mux := setupGitHubServer(t)
+	comments := make(chan string, 10)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Body string `json:"body"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		mu.Lock()
+		respond := onPost
+		mu.Unlock()
+		respond(w, body.Body)
+	})
+	setOnPost := func(respond func(w http.ResponseWriter, body string)) {
+		mu.Lock()
+		defer mu.Unlock()
+		onPost = respond
+	}
+	landed := func(w http.ResponseWriter, body string) {
+		comments <- body
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+	}
+
+	service := apiServiceForStopCommandTest(t, store, database)
+	service.RegisterTernClient(database, "staging", &stopCommandTernClient{})
+	h := &Handler{
+		insecureSkipSignatureVerification: true,
+		service:                           service,
+		ghClients:                         ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+		logger:                            testLogger(),
+	}
+	aliceStart := NewCommandParser().ParseCommand("schemabot start " + applyIdentifier + " -e staging")
+	aliceStart.CommentID = 42
+	aliceCommand := storage.NewControlCommandID(applyID, 42)
+	recordedAnswers := func() []string {
+		t.Helper()
+		start, err := store.ControlRequests().GetByOperation(ctx, applyID, storage.ControlOperationStart)
+		require.NoError(t, err)
+		require.NotNil(t, start)
+		notice, _, err := decodePRNotice(start)
+		require.NoError(t, err)
+		return notice.AcknowledgedCommands
+	}
+
+	setOnPost(func(w http.ResponseWriter, _ string) { w.WriteHeader(http.StatusInternalServerError) })
+	retry, err := h.startCommandCore(ctx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	pending, err := store.ControlRequests().GetPending(ctx, applyID, storage.ControlOperationStart)
+	require.NoError(t, err)
+	require.NotNil(t, pending, "the start is recorded although its answer did not land")
+	assert.Empty(t, recordedAnswers(), "an answer that never landed is not recorded")
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	setOnPost(func(w http.ResponseWriter, body string) {
+		landed(w, body)
+		cancelRun()
+	})
+	retry, err = h.startCommandCore(runCtx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	answer := readComment(t, comments)
+	assert.Contains(t, answer, "Start was already requested")
+	assert.Equal(t, []string{aliceCommand}, recordedAnswers(), "an answer that landed is recorded although the run was cancelled")
+
+	setOnPost(landed)
+	retry, err = h.startCommandCore(ctx, "octocat/hello-world", 1, 12345, "alice", aliceStart)
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Empty(t, comments, "a re-drive whose answer is already on the PR posts nothing")
 }
 
 // TestE2EStartAcknowledgementDelayedPastAWithdrawal: an operator starts a

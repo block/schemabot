@@ -29,11 +29,11 @@ func (s *settledRevertWindowControlStore) GetByOperation(_ context.Context, _ in
 
 // UpdateMetadata rewrites the served request's metadata, as the store does
 // under the request's row lock.
-func (s *settledRevertWindowControlStore) UpdateMetadata(_ context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+func (s *settledRevertWindowControlStore) UpdateMetadata(ctx context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
 	if op != s.request.Operation {
 		return false, nil
 	}
-	return updateServedRequestMetadata(s.request, update)
+	return updateServedRequestMetadata(ctx, s.request, update)
 }
 
 type settledRevertWindowStorage struct {
