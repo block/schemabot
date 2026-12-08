@@ -12,14 +12,18 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// enforceOpenPR rejects apply-family commands on closed PRs, merged or not.
+// enforcePRReadyToApply rejects apply-family commands on closed PRs, merged or
+// not, and on draft PRs.
 // An abandoned PR's schema changes can never merge, so applying them would
 // push schema to the target database from code with no path to the base
 // branch; a merged PR's timeline is no longer the driving surface for new
 // applies. In both cases the PR's close-time lock cleanup has already run, so
 // a lock acquired by the apply would be orphaned until a manual unlock. The
 // rejection copy distinguishes the two so the operator gets recovery guidance
-// that is actually possible (a merged PR cannot be reopened). Rollback and
+// that is actually possible (a merged PR cannot be reopened). A draft PR is
+// open, but its author has not yet said it is ready for review, so its schema
+// changes are not ready to run against a database either; the author marks it
+// ready and runs the command again. Rollback and
 // unlock stay available on PRs closed without merging: they are the recovery
 // paths for an apply that ran while the PR was open. Rollback is refused on a
 // merged PR (see enforceRollbackPRNotMerged), and unlock stays available there
@@ -28,18 +32,19 @@ import (
 // A PR fetch failure stops the command (fail closed) and is returned as an
 // error, not a block: the PR state could not be verified, so the outcome is
 // not the command's answer and a durable driver may re-drive it. blocked is
-// true only for a verified closed PR. suppressRetryComments silences the
+// true only for a PR verified closed or draft. suppressRetryComments silences the
 // evaluation-failure comment on durable attempts, where the driver retries
 // and posts the single terminal answer instead; merit blocks always comment
 // because they are the command's answer.
 //
 // This is a safety re-check, so it bypasses the request-scoped PR-info cache:
 // discovery earlier in the same delivery may have cached the PR as open, and a
-// close landing between discovery and this gate must still block the apply.
-func (h *Handler) enforceOpenPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
+// close, or a conversion to draft, landing between discovery and this gate
+// must still block the apply.
+func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
 	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
-		h.logger.Error("failed to fetch PR state for the closed-PR apply gate; stopping the command",
+		h.logger.Error("failed to fetch PR state for the closed- and draft-PR apply gate; stopping the command",
 			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "error", err)
 		// The raw error can carry internal detail (hosts, headers, newlines)
 		// that must not render in PR markdown; operators triage from the log
@@ -49,13 +54,19 @@ func (h *Handler) enforceOpenPR(ctx context.Context, client *ghclient.Installati
 		}
 		return false, fmt.Errorf("closed-PR gate fetch PR %s#%d: %w", repo, pr, err)
 	}
-	if !prInfo.IsClosed() {
-		return false, nil
+	if prInfo.IsClosed() {
+		h.logger.Info("apply command rejected: PR is closed",
+			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "merged", prInfo.Merged)
+		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, prInfo.Merged))
+		return true, nil
 	}
-	h.logger.Info("apply command rejected: PR is closed",
-		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "merged", prInfo.Merged)
-	h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, prInfo.Merged))
-	return true, nil
+	if prInfo.Draft {
+		h.logger.Info("apply command rejected: PR is a draft",
+			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy)
+		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedDraftPR(environment, requestedBy))
+		return true, nil
+	}
+	return false, nil
 }
 
 // enforceRollbackPRNotMerged refuses a rollback or rollback-confirm command
@@ -75,7 +86,7 @@ func (h *Handler) enforceOpenPR(ctx context.Context, client *ghclient.Installati
 // answer. When this PR still holds the database lock, the refusal also names
 // unlock as the way to release it (see mergedPRRollbackLockHint).
 //
-// Like enforceOpenPR, this is a safety re-check that bypasses the
+// Like enforcePRReadyToApply, this is a safety re-check that bypasses the
 // request-scoped PR-info cache, so a merge landing between discovery and this
 // gate still blocks the rollback.
 func (h *Handler) enforceRollbackPRNotMerged(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
