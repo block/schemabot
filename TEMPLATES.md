@@ -1208,8 +1208,8 @@ ALTER TABLE `orders`
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `users`: dropping primary key is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again
-- `orders`: adding foreign key constraints is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again
+- `users`: dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again.
+- `orders`: adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again.
 
 📋 **Plan**: **1** table to alter, **2** changes refused
 
