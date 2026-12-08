@@ -80,13 +80,13 @@ func (h *Handler) admitPRSchemaCommand(ctx context.Context, client *ghclient.Ins
 	// rather than relying on the command's retry.
 	discovery, err := h.cachedPRPlanDiscovery(ctx, client, key)
 	if err != nil {
-		h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, false)
+		h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, quotaResetQueuesReplan)
 		return prSchemaAdmission{}, err
 	}
 	if discovery == nil {
 		discovery, err = h.readPRPlanDiscovery(ctx, client, repo, pr, info, "schema cap", "")
 		if err != nil {
-			h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, false)
+			h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, quotaResetQueuesReplan)
 			return prSchemaAdmission{}, err
 		}
 		if len(discovery.unmanagedFiles) > 0 {

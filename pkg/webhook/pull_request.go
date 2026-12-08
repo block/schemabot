@@ -481,14 +481,22 @@ type autoPlanDispatch struct {
 // dispatchAutoPlanForPR is runAutoPlanForPR with options; see its comment.
 func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, installationID int64, source string, action string, beforeSHA string, deliveryID string, opts autoPlanOptions) (autoPlanDispatch, error) {
 	repo = storage.CanonicalKey(repo)
-	// Every discovery failure below posts through this one call, so whether
-	// the delivery's own retry lifts a quota reserve block is decided in one
-	// place. A schema exception delivery's retry stops before it clears the
-	// aggregate block when the PR is within the database limit, so its retry
-	// does not lift the block and a re-plan is queued for the reset instead.
-	retriedAtReset := durableRetryAtQuotaReset(ctx) && !opts.schemaExceptionEvent
+	// Every discovery failure below posts through this one call, so what lifts
+	// a quota reserve block is decided in one place. A schema exception
+	// delivery's retry stops before it clears the aggregate block when the PR
+	// is within the database limit, so its retry does not lift the block and a
+	// re-plan is queued for the reset instead. A caller that defers schema
+	// plans, such as a checks backfill run without planning, queues none: the
+	// re-plan would run the full plans it chose to leave to the operator.
+	recovery := quotaResetQueuesReplan
+	switch {
+	case opts.deferSchemaPlans:
+		recovery = quotaResetLeftToOperator
+	case durableRetryAtQuotaReset(ctx) && !opts.schemaExceptionEvent:
+		recovery = quotaResetRetriedByDelivery
+	}
 	postDiscoveryFailure := func(err error) bool {
-		return h.postConfigDiscoveryFailure(ctx, client, repo, pr, headSHA, err, retriedAtReset)
+		return h.postConfigDiscoveryFailure(ctx, client, repo, pr, headSHA, err, recovery)
 	}
 	// Snapshot the base ref before anything is read, so the publish-time check
 	// below covers the whole of discovery. A base that moves mid-discovery
@@ -1081,16 +1089,33 @@ func discoveryRanOutOfTime(ctx context.Context, discoveryErr error) bool {
 	return errors.Is(discoveryErr, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded)
 }
 
+// quotaResetRecovery says what lifts a stored quota reserve block once the
+// quota resets, for the caller of a discovery the reserve refused.
+type quotaResetRecovery int
+
+const (
+	// quotaResetQueuesReplan: nothing the caller runs plans the head again
+	// after the reset, so a durable re-plan of the head is queued for it.
+	quotaResetQueuesReplan quotaResetRecovery = iota
+	// quotaResetRetriedByDelivery: the caller's durable delivery runs this
+	// discovery again at the reset.
+	quotaResetRetriedByDelivery
+	// quotaResetLeftToOperator: the caller defers schema plans to an operator
+	// to keep a fleet sweep cheap, so nothing is queued and the check asks for
+	// a re-run.
+	quotaResetLeftToOperator
+)
+
 // postConfigDiscoveryFailure fails the aggregate closed for a discovery that
-// could not finish. retriedAtReset reports whether the caller's durable
-// delivery re-runs this discovery when a quota reserve refusal lifts. When it
-// does not, a durable re-plan of the head is queued for the reset instead, so
-// the stored block converges without a re-run or a push (MG-10); the check
-// asks for a re-run only when neither will happen.
+// could not finish. recovery says what lifts a quota reserve refusal's block
+// after the reset: the caller's durable delivery, a durable re-plan of the
+// head queued here, so the block converges without a re-run or a push
+// (MG-10), or the operator who deferred the plan. The check asks for a re-run
+// whenever no retry is queued.
 // It reports whether the author can see the failure: the failing check was
 // posted, or the repository publishes no checks, so no later attempt could
 // post one either.
-func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, discoveryErr error, retriedAtReset bool) bool {
+func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string, discoveryErr error, recovery quotaResetRecovery) bool {
 	// The causes stay apart because operators triage them differently: GitHub
 	// being unavailable is an outage to wait out, a discovery that ran out of
 	// the run's time points at a slow repository rather than an outage, the
@@ -1101,6 +1126,7 @@ func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclie
 	block := configDiscoveryFailedBlock
 	discoveryStatus := "error"
 	var refusal *ghclient.QuotaReservedError
+	retriedAtReset := false
 	switch {
 	case errors.Is(discoveryErr, ghclient.ErrPRFilesIncomplete):
 		// A deterministic cap is a block, not an error: reporting it as one
@@ -1116,8 +1142,14 @@ func (h *Handler) postConfigDiscoveryFailure(ctx context.Context, client *ghclie
 	case errors.As(discoveryErr, &refusal):
 		// The refusal is a deliberate hold on SchemaBot's own reads, not a
 		// discovery error; the quota reserve already counts and logs it.
-		if !retriedAtReset {
+		switch recovery {
+		case quotaResetRetriedByDelivery:
+			retriedAtReset = true
+		case quotaResetQueuesReplan:
 			retriedAtReset = h.queueQuotaResetReplan(ctx, repo, pr, headSHA, client.InstallationID(), refusal.ResetAt)
+		case quotaResetLeftToOperator:
+			h.logger.Info("no re-plan is queued for the quota reset because the caller defers schema plans to an operator; the check asks for a re-run",
+				"repo", repo, "pr", pr, "head_sha", headSHA, "reset_time", refusal.ResetAt.UTC())
 		}
 		block = githubQuotaReservedBlockFor(refusal.ResetAt, retriedAtReset)
 		discoveryStatus = "blocked"

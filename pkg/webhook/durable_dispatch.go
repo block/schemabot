@@ -1356,6 +1356,15 @@ func (h *Handler) queueQuotaResetReplan(ctx context.Context, repo string, pr int
 				append(attrs, "state", existing.State)...)
 			return false
 		}
+		if webhookEventParkedAtAttemptCap(existing, time.Now()) {
+			// No driver claims this row again until the reconciler or a
+			// redelivery recovers it, so the check must not promise a retry.
+			// Queueing it here would reopen it for an immediate claim, before
+			// the quota resets.
+			h.logger.Warn("no re-plan is queued for the quota reset because the one queued for the same reset was left in processing at the attempt cap; the check asks the author to re-run it",
+				append(attrs, "state", existing.State, "attempts", existing.Attempts, "lease_expires_at", existing.LeaseExpiresAt.UTC())...)
+			return false
+		}
 		h.logger.Info("a re-plan of the PR head is already queued for the quota reset", append(attrs, "state", existing.State)...)
 		return true
 	}
@@ -1372,6 +1381,16 @@ func (h *Handler) queueQuotaResetReplan(ctx context.Context, repo string, pr int
 	h.logger.Info("queued a re-plan of the PR head for after the quota reset",
 		append(attrs, "not_before", notBefore.UTC(), "newly_queued", inserted)...)
 	return true
+}
+
+// webhookEventParkedAtAttemptCap reports whether event is a processing row
+// whose driver's lease has expired on its final attempt. No driver claims such
+// a row again: the claim takes an expired processing row only while it is
+// under the attempt cap.
+func webhookEventParkedAtAttemptCap(event *storage.WebhookEvent, now time.Time) bool {
+	return event.State == storage.WebhookEventProcessing &&
+		event.LeaseExpiresAt != nil && !event.LeaseExpiresAt.After(now) &&
+		event.Attempts >= storage.MaxWebhookEventAttempts
 }
 
 // quotaReserveRetryAt returns when to retry a delivery the quota reserve

@@ -25,15 +25,45 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// A plan command's admission under the PR database limit reads the PR's
-// schema configs, and the GitHub quota reserve refuses those reads. The
-// aggregate fails closed with the quota wait, and the command's own retry
-// would not lift it, so a re-plan of the head is queued in the durable inbox
-// for the quota reset. Before the reset no driver can claim it. Once the reset
-// passes, a driver claims it and re-plans the head through the ordinary
-// auto-plan flow, and that plan lifts the block — with no comment and no push.
-func TestE2EQuotaReserveBlockFromAdmissionIsReplannedAfterTheReset(t *testing.T) {
-	dbName := "quota_reset_replan"
+// A discovery the GitHub quota reserve refuses, where nothing the caller runs
+// plans the head again, fails the aggregate closed with the quota wait and
+// queues a re-plan of the head in the durable inbox for the quota reset. Two
+// callers are walked through it: a plan command's admission under the PR
+// database limit, and a checks backfill run with planning. Before the reset no
+// driver can claim the re-plan. Once the reset passes, a driver claims it and
+// re-plans the head through the ordinary auto-plan flow, and that plan lifts
+// the block — with no comment and no push.
+func TestE2EQuotaReserveBlockIsReplannedAfterTheReset(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		dbName string
+		refuse func(t *testing.T, h *Handler, installClient *ghclient.InstallationClient, repo string) error
+	}{
+		{
+			name:   "plan command admission",
+			dbName: "quota_reset_replan",
+			refuse: func(t *testing.T, h *Handler, installClient *ghclient.InstallationClient, repo string) error {
+				_, err := h.admitPRSchemaCommand(t.Context(), installClient, repo, 1, prPlanDiscoveryKey{})
+				return err
+			},
+		},
+		{
+			name:   "checks backfill with planning",
+			dbName: "quota_reset_replan_backfill",
+			refuse: func(t *testing.T, h *Handler, _ *ghclient.InstallationClient, repo string) error {
+				_, err := h.BackfillPRCheckRuns(t.Context(), repo, 1, 12345, api.CheckRunBackfillOptions{Plan: true})
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testQuotaReserveBlockIsReplannedAfterTheReset(t, tc.dbName, tc.refuse)
+		})
+	}
+}
+
+func testQuotaReserveBlockIsReplannedAfterTheReset(t *testing.T, dbName string, refuse func(*testing.T, *Handler, *ghclient.InstallationClient, string) error) {
+	t.Helper()
 	svc := setupE2EService(t, dbName)
 	ctx := t.Context()
 	repo := "octocat/hello-world"
@@ -76,12 +106,11 @@ func TestE2EQuotaReserveBlockFromAdmissionIsReplannedAfterTheReset(t *testing.T)
 	pinQuotaReserveJitter(h)
 	drainWebhookWorkOnCleanup(t, h)
 
-	_, err = h.admitPRSchemaCommand(ctx, installClient, repo, 1, prPlanDiscoveryKey{})
-	require.ErrorIs(t, err, ghclient.ErrGitHubQuotaReserved)
+	require.ErrorIs(t, refuse(t, h, installClient, repo), ghclient.ErrGitHubQuotaReserved)
 
 	aggregate, err := svc.Storage().Checks().Get(ctx, repo, 1, aggregateSentinel, aggregateSentinel, aggregateSentinel)
 	require.NoError(t, err)
-	require.NotNil(t, aggregate, "the refused admission stores a failing aggregate")
+	require.NotNil(t, aggregate, "the refused discovery stores a failing aggregate")
 	assert.Equal(t, githubQuotaReservedBlock.blockingReason, aggregate.BlockingReason)
 	assert.Equal(t, checkConclusionFailure, aggregate.Conclusion)
 	assert.Contains(t, aggregate.ErrorMessage, "It will retry after the quota resets at "+quotaResetTime(resetAt)+".")
