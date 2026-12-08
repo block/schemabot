@@ -35,7 +35,6 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/engine/mysqlsize"
 	"github.com/block/schemabot/pkg/lint"
-	"github.com/block/schemabot/pkg/mysqlconn"
 	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/targetauth"
@@ -770,6 +769,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		"database", database,
 		"schema_files", len(req.SchemaFiles),
 	)
+	timings := planTimings{start: time.Now()}
 
 	// Fetch current schema from database (use database from DSN, not req.Database)
 	ignored, err := engine.NewIgnoredTables(req.IgnoreTables)
@@ -783,10 +783,33 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	if err := drops.RefuseIgnored(ignored); err != nil {
 		return nil, fmt.Errorf("plan database %s: %w", database, err)
 	}
-	current, err := e.fetchCurrentSchema(ctx, req.Credentials.DSN, database, ignored, drops)
+
+	// The direct execution policy resolves refused statements to a direct or
+	// blocked verdict below. A malformed policy fails the plan: silently
+	// treating it as disabled would record blocked verdicts the apply-time
+	// routing might not agree with.
+	verdicts, err := e.NewExecutionVerdicts(req.Credentials)
+	if err != nil {
+		return nil, err
+	}
+	// A plan reads the target over one connection pool. The schema read opens
+	// it, and the size probe, the policy bound's row estimates, the collation
+	// report's charset defaults, the drop_tables write check, and the
+	// existing-copy disclosure below reuse it, so a plan dials the target once.
+	defer verdicts.Close()
+	target := verdicts.target
+
+	connectStart := time.Now()
+	if _, err := target.get(ctx); err != nil {
+		return nil, fmt.Errorf("fetch current schema: %w", targetauth.Wrap(err))
+	}
+	timings.connect = time.Since(connectStart)
+	loadStart := time.Now()
+	current, err := e.fetchCurrentSchema(ctx, target, database, ignored, drops)
 	if err != nil {
 		return nil, fmt.Errorf("fetch current schema: %w", err)
 	}
+	timings.load = time.Since(loadStart)
 	currentSchema, lowerCaseTableNames := current.tables, current.lowerCaseTableNames
 	e.logger.Debug("fetched current schema", "database", database, "tables", len(currentSchema))
 	for i, ts := range currentSchema {
@@ -849,27 +872,15 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	// CREATE the server refuses and a DROP of the live table.
 	diffOpts := statement.NewDiffOptions()
 	diffOpts.LowerCaseTableNames = lowerCaseTableNames
+	diffStart := time.Now()
 	plan, err := lint.PlanChanges(currentSchema, desiredSchemas, diffOpts, e.linter.SpiritConfig())
 	if err != nil {
 		return nil, err
 	}
-
-	// The direct execution policy resolves refused statements to a direct or
-	// blocked verdict below. A malformed policy fails the plan: silently
-	// treating it as disabled would record blocked verdicts the apply-time
-	// routing might not agree with.
-	verdicts, err := e.NewExecutionVerdicts(req.Credentials)
-	if err != nil {
-		return nil, err
-	}
-	// The target connection opens lazily, so a plan with no changes never
-	// opens it. The size probe, the policy bound's row estimates, the
-	// collation report's charset defaults, and the existing-copy disclosure
-	// below all read the target through it.
-	defer verdicts.Close()
-	target := verdicts.target
+	timings.diff = time.Since(diffStart)
 
 	if !plan.HasChanges() {
+		e.logger.Info("plan computed", append([]any{"database", database, "table_changes", 0}, timings.logAttrs()...)...)
 		// The exemption travels on a no-changes plan too: this is exactly where
 		// a reviewer needs to tell a withheld live table from an unchanged one.
 		// A plan with nothing to apply meets no copy, so it is checked by
@@ -930,7 +941,9 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 			"database", database, "tables", createdTables)
 	}
 	probeCtx, cancelProbe := context.WithTimeout(ctx, engine.TableSizeProbeTimeout)
+	probeStart := time.Now()
 	sizeEstimates, err := e.fetchTableSizeEstimates(probeCtx, target, database, sizedTables)
+	timings.sizeProbe = time.Since(probeStart)
 	cancelProbe()
 	if err != nil {
 		e.logger.Warn("table size estimates unavailable; the plan will omit table sizes",
@@ -1008,7 +1021,10 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	// Applying this plan can meet a copy an earlier schema change left on the
 	// target and continue it or destroy it. Disclose which, so that is known
 	// before anyone confirms rather than after the copy is gone.
+	copiesStart := time.Now()
 	existingCopies, copiesChecked := e.plannedExistingCopies(ctx, target, database, changes, req.GroupedExecution)
+	timings.existingCopies = time.Since(copiesStart)
+	e.logger.Info("plan computed", append([]any{"database", database, "table_changes", len(changes)}, timings.logAttrs()...)...)
 	return &engine.PlanResult{
 		PlanID:                engine.NewPlanID(),
 		Changes:               schemaChanges,
@@ -1526,6 +1542,29 @@ func liveTableNameResolver(current []table.TableSchema, lowerCaseTableNames int)
 	}
 }
 
+// planTimings records how long each step of a plan took, so a slow plan can be
+// traced to the connection, the schema read, the diff, or the target lookups
+// that follow it from the logs alone.
+type planTimings struct {
+	start          time.Time
+	connect        time.Duration
+	load           time.Duration
+	diff           time.Duration
+	sizeProbe      time.Duration
+	existingCopies time.Duration
+}
+
+func (t planTimings) logAttrs() []any {
+	return []any{
+		"connect_ms", t.connect.Milliseconds(),
+		"load_ms", t.load.Milliseconds(),
+		"diff_ms", t.diff.Milliseconds(),
+		"size_probe_ms", t.sizeProbe.Milliseconds(),
+		"existing_copies_ms", t.existingCopies.Milliseconds(),
+		"total_ms", time.Since(t.start).Milliseconds(),
+	}
+}
+
 // liveSchema is what a plan reads from the target before diffing.
 type liveSchema struct {
 	// tables is the live schema the diff sees, with internal and archive
@@ -1563,23 +1602,21 @@ type liveSchema struct {
 // drops names tables the repository's drop_tables config asks to drop: one the
 // naming conventions would exclude is read back into the live schema, so the
 // diff proposes DROP TABLE for it like any other undeclared table.
-func (e *Engine) fetchCurrentSchema(ctx context.Context, dsn, database string, ignored engine.IgnoredTables, drops engine.DroppedTables) (*liveSchema, error) {
-	db, err := mysqlconn.Open(dsn)
+//
+// It reads through the plan's target connection, opening it if no step has
+// yet, so the lookups that follow the diff reuse the connections it dialled.
+func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, database string, ignored engine.IgnoredTables, drops engine.DroppedTables) (*liveSchema, error) {
+	// The first use of the target is its first dial, so it is where the target
+	// can refuse the session and the only error worth classifying.
+	db, err := target.get(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("open target database: %w", err)
+		return nil, targetauth.Wrap(err)
 	}
-	defer utils.CloseAndLog(db)
 	// The loader overlaps its table reads up to SchemaLoadConcurrency. The pool
-	// lives for this one load, so it is capped there and keeps its connections
-	// open between reads rather than redialling a distant target for each one.
+	// is capped there and keeps its connections open between reads rather than
+	// redialling a distant target for each one.
 	db.SetMaxOpenConns(table.SchemaLoadConcurrency)
 	db.SetMaxIdleConns(table.SchemaLoadConcurrency)
-
-	// Open only parsed the DSN; this ping is the first dial, so it is where the
-	// target can refuse the session and the only error worth classifying.
-	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("ping target database: %w", targetauth.Wrap(err))
-	}
 
 	var lowerCaseTableNames int
 	if err := db.QueryRowContext(ctx, "SELECT @@lower_case_table_names").Scan(&lowerCaseTableNames); err != nil {

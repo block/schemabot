@@ -2089,7 +2089,9 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 	planLogAttrs = append(planLogAttrs, "schema_file_count", len(schemaFiles))
 	c.logger.Info("LocalClient.PlanDiff: calling engine", planLogAttrs...)
 
+	planStart := time.Now()
 	result, err := c.planWithEngine(ctx, req, c.config.Database, schemaFiles)
+	planDuration := time.Since(planStart)
 	if err != nil {
 		c.logger.Error("plan diff failed", "error", err, "database", c.config.Database)
 		return nil, err // Error already has clear prefix (SQL syntax/usage error)
@@ -2106,6 +2108,7 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 	c.logger.Info("LocalClient.PlanDiff: plan diff response",
 		"database", c.config.Database,
 		"change_count", changeCount,
+		"plan_ms", planDuration.Milliseconds(),
 	)
 	for _, ch := range changes {
 		for _, tc := range ch.TableChanges {

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -129,6 +130,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 	ignored, ignoredErr := engine.NewIgnoredTables(req.IgnoreTables)
 
 	results := make([]DeploymentPlanDiff, len(targets))
+	start := time.Now()
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(planDeploymentDiffConcurrency)
 
@@ -189,7 +191,18 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 			}
 			results[i].DirectExecution = directExecution
 
+			diffStart := time.Now()
 			resp, err := s.planDeploymentDiff(gctx, req, target, schemaFiles, directExecution)
+			// The round trip includes the hop to the member's data plane. Set
+			// against the data plane's own plan timings, it tells a slow
+			// network from a slow target.
+			s.logger.Info("rollout member diffed",
+				"database", req.Database,
+				"environment", req.Environment,
+				"deployment", target.Deployment,
+				"target", target.Target,
+				"succeeded", err == nil,
+				"duration_ms", time.Since(diffStart).Milliseconds())
 			if _, refused := errors.AsType[*PRSchemaAdmissionError](err); refused {
 				return err
 			}
@@ -273,6 +286,12 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 	if err := g.Wait(); err != nil {
 		return nil, fmt.Errorf("plan deployment diffs for %s/%s: %w", req.Database, req.Environment, err)
 	}
+	s.logger.Info("rollout members diffed",
+		"database", req.Database,
+		"environment", req.Environment,
+		"members", len(targets),
+		"concurrency", planDeploymentDiffConcurrency,
+		"duration_ms", time.Since(start).Milliseconds())
 	return results, nil
 }
 
