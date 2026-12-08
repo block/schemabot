@@ -1327,8 +1327,12 @@ second and spend the new quota down to the reserve. For three hours after the
 event arrived that wait does not use up its retry attempts. After those three
 hours each refusal uses one of the event's five attempts, so an event the quota
 keeps refusing at every hourly reset stops being retried about eight hours
-after it arrived, and its check stays failing until the next push or check
-re-run. A read refused while one database is being planned still fails that
+after it arrived. When finding a pull request's configs is refused anywhere
+that retry does not cover, such as that last attempt, a command checked against
+the PR database limit, or a checks backfill run with planning, SchemaBot plans
+the pull request again after the reset instead, so its check does not wait for
+a push or a check re-run. A checks backfill run without planning leaves the plan
+to the operator, so its check asks for a re-run after the reset. A read refused while one database is being planned still fails that
 plan until the next push or check re-run.
 
 GitHub's own primary rate limit is handled the same way, whether or not

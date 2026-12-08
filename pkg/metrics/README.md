@@ -355,7 +355,11 @@ not a lower bound on the budget: requests made since it was read, by this
 replica or any other consumer of the installation, are not in it, across a
 reset or not. A headroom threshold should leave room for what the
 installation can spend within the export age. Repeated scrapes,
-local quota refusals and secondary cooldown waits do not refresh observation age.
+local quota refusals, secondary cooldown waits, and 401 or 5xx responses do not
+refresh observation age; during a sustained GitHub 5xx outage (including failed
+quota probes), snapshots age out past 120 seconds so `observation_age_seconds`
+climbs and `unobserved_installations` rises instead of exporting an
+unauthenticated fallback budget.
 Within one window the lowest allowance seen is kept, in any receipt order, even
 when GitHub later reports more; a later response with more remaining still
 refreshes the observation time, so an installation that is read keeps its
@@ -372,7 +376,8 @@ becomes current again still exports the depletion already seen in it, whatever
 order the responses are recorded in. The number of reset times kept per
 installation is bounded; past the bound the least recently reported is dropped.
 
-Webhook traffic refreshes a snapshot from the headers of every response, and
+Webhook traffic refreshes a snapshot from the headers of every response except a
+401 or 5xx (whose headers can describe an unauthenticated quota), and
 the server's GitHub quota probe refreshes it while there is no traffic: once a
 minute it reads `GET /rate_limit` for each installation it is responsible for.
 GitHub does not count that read against the budget it reports, and it is

@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1392,6 +1393,90 @@ func withDurableRetryAtQuotaReset(ctx context.Context) context.Context {
 func durableRetryAtQuotaReset(ctx context.Context) bool {
 	marked, _ := ctx.Value(durableRetryAtQuotaResetKey{}).(bool)
 	return marked
+}
+
+// quotaResetReplanIdentity names the re-plan queued for one PR head and one
+// quota reset, so every refusal until the same reset shares one inbox row.
+func quotaResetReplanIdentity(resetAt time.Time) string {
+	return "quota-reset\x00" + strconv.FormatInt(resetAt.Unix(), 10)
+}
+
+// queueQuotaResetReplan queues a durable auto-plan of the PR head that no
+// driver claims until the quota reset that resetAt names has passed, for a
+// discovery the quota reserve refused where no durable retry of the work
+// that ran it lifts the stored aggregate block. The queued delivery runs the
+// ordinary auto-plan flow, which lifts the block only by planning the head
+// again. It reports whether a re-plan for this head and reset is queued, so
+// the check can say SchemaBot retries rather than ask for a re-run.
+func (h *Handler) queueQuotaResetReplan(ctx context.Context, repo string, pr int, headSHA string, installationID int64, resetAt time.Time) bool {
+	attrs := []any{"repo", repo, "pr", pr, "head_sha", headSHA, "installation_id", installationID, "reset_time", resetAt.UTC()}
+	if !h.durableWebhookDispatch {
+		h.logger.Info("no re-plan is queued for the quota reset because durable webhook dispatch is off; the check asks the author to re-run it", attrs...)
+		return false
+	}
+	if !h.config().AreChecksEnabled(repo) {
+		h.logger.Info("no re-plan is queued for the quota reset because the repository publishes no checks, so no stored block waits for one", attrs...)
+		return false
+	}
+	if installationID <= 0 {
+		h.logger.Warn("no re-plan is queued for the quota reset because the GitHub installation is unknown; the check asks the author to re-run it", attrs...)
+		return false
+	}
+	store := h.webhookEventStore()
+	if store == nil {
+		h.logger.Warn("no re-plan is queued for the quota reset because webhook event storage is unavailable; the check asks the author to re-run it", attrs...)
+		return false
+	}
+	guid := synthesizedDeliveryGUID(repo, pr, headSHA, quotaResetReplanIdentity(resetAt))
+	attrs = append(attrs, "delivery_id", guid)
+	existing, err := store.GetByDeliveryID(ctx, storage.ProviderGitHub, guid)
+	if err != nil {
+		h.logger.Warn("no re-plan is queued for the quota reset because the inbox could not be read; the check asks the author to re-run it", append(attrs, "error", err)...)
+		return false
+	}
+	if existing != nil {
+		if slices.Contains(storage.WebhookEventStatesTerminal, existing.State) {
+			// The re-plan for this reset already ran. Queueing it again would
+			// reopen it for an immediate claim, before the quota resets.
+			h.logger.Warn("no re-plan is queued for the quota reset because the one queued for the same reset already ran; the check asks the author to re-run it",
+				append(attrs, "state", existing.State)...)
+			return false
+		}
+		if webhookEventParkedAtAttemptCap(existing, time.Now()) {
+			// No driver claims this row again until the reconciler or a
+			// redelivery recovers it, so the check must not promise a retry.
+			// Queueing it here would reopen it for an immediate claim, before
+			// the quota resets.
+			h.logger.Warn("no re-plan is queued for the quota reset because the one queued for the same reset was left in processing at the attempt cap; the check asks the author to re-run it",
+				append(attrs, "state", existing.State, "attempts", existing.Attempts, "lease_expires_at", existing.LeaseExpiresAt.UTC())...)
+			return false
+		}
+		h.logger.Info("a re-plan of the PR head is already queued for the quota reset", append(attrs, "state", existing.State)...)
+		return true
+	}
+	jitter := durableWebhookRetryJitter
+	if h.durableWebhookRetryJitterOverride != nil {
+		jitter = h.durableWebhookRetryJitterOverride
+	}
+	notBefore := quotaReserveRetryAt(resetAt, time.Now(), jitter)
+	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, pr, headSHA, installationID, &notBefore)
+	if err != nil {
+		h.logger.Warn("no re-plan is queued for the quota reset because the inbox write failed; the check asks the author to re-run it", append(attrs, "error", err)...)
+		return false
+	}
+	h.logger.Info("queued a re-plan of the PR head for after the quota reset",
+		append(attrs, "not_before", notBefore.UTC(), "newly_queued", inserted)...)
+	return true
+}
+
+// webhookEventParkedAtAttemptCap reports whether event is a processing row
+// whose driver's lease has expired on its final attempt. No driver claims such
+// a row again: the claim takes an expired processing row only while it is
+// under the attempt cap.
+func webhookEventParkedAtAttemptCap(event *storage.WebhookEvent, now time.Time) bool {
+	return event.State == storage.WebhookEventProcessing &&
+		event.LeaseExpiresAt != nil && !event.LeaseExpiresAt.After(now) &&
+		event.Attempts >= storage.MaxWebhookEventAttempts
 }
 
 // quotaReserveRetryAt returns when to retry a delivery the quota reserve

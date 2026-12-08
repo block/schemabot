@@ -1101,7 +1101,7 @@ func (h *Handler) publishFailedClosedCheck(ctx context.Context, check *storage.C
 // recorded as completed.
 func (h *Handler) queueCheckRunCatchUp(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, installationID int64, publishErr error) error {
 	guid := synthesizedDeliveryGUID(check.Repository, check.PullRequest, check.HeadSHA, mergeGateCatchUpIdentity(req))
-	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, check.Repository, check.PullRequest, check.HeadSHA, installationID)
+	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, check.Repository, check.PullRequest, check.HeadSHA, installationID, nil)
 	if err != nil {
 		h.logger.Error("merge gate failed a sibling's stored check state closed, but its Check Run still shows the old result and no re-plan could be queued; the Check Run stays wrong until the PR is pushed or its SchemaBot check is re-run",
 			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,

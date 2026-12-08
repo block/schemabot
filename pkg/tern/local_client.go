@@ -1251,10 +1251,12 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 		return nil, fmt.Errorf("open database %s namespace %s for schema pull: %w", c.config.Database, namespace, err)
 	}
 	defer utils.CloseAndLog(db)
-	limitPullConnections(db, pullConnectionLimit(req))
+	connectionLimit := pullConnectionLimit(req)
+	limitPullConnections(db, connectionLimit)
 
 	// Open only parsed the DSN; this ping is the first dial, so it is where the
 	// target can refuse the session and the only error worth classifying.
+	connectStart := time.Now()
 	if err := db.PingContext(ctx); err != nil {
 		if targetauth.Classify(err) == targetauth.AuthNoDatabase && c.namespaceIsRequestedDatabase() {
 			return nil, c.missingMySQLNamespaceRefusal(ctx, namespace, err)
@@ -1262,10 +1264,14 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 		return nil, fmt.Errorf("ping database %s namespace %s for schema pull: %w", c.config.Database, namespace, targetauth.Wrap(err))
 	}
 
+	connectDuration := time.Since(connectStart)
+
+	loadStart := time.Now()
 	tables, err := spirittable.LoadSchemaFromDB(ctx, db, spirittable.WithoutUnderscoreTables, spirittable.WithoutArchiveTables, spirittable.WithStrippedAutoIncrement)
 	if err != nil {
 		return nil, fmt.Errorf("load live schema for database %s namespace %s: %w", c.config.Database, namespace, err)
 	}
+	loadDuration := time.Since(loadStart)
 	sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name })
 
 	pulledTables := make(map[string]string, len(tables))
@@ -1276,15 +1282,28 @@ func (c *LocalClient) pullSchemaNamespace(ctx context.Context, req *ternv1.PullS
 		}
 		pulledTables[tbl.Name] = content
 	}
+	catalogStart := time.Now()
 	catalog, err := c.pullNamespaceCatalog(ctx, db, namespace, physical, pulledTables, req.GetCatalogDetail())
 	if err != nil {
 		return nil, err
 	}
+	catalogDuration := time.Since(catalogStart)
 
+	// Where a slow pull spent its time: opening the first connection, reading
+	// the table definitions, or reading the catalog. The pool keeps every
+	// connection it opened until the pull ends, so its open count is how many
+	// the table reads used.
+	pool := db.Stats()
 	c.logger.Info("LocalClient.PullSchema: loaded live schema",
 		"database", c.config.Database,
 		"namespace", namespace,
 		"table_count", len(tables),
+		"connect_ms", connectDuration.Milliseconds(),
+		"load_ms", loadDuration.Milliseconds(),
+		"catalog_ms", catalogDuration.Milliseconds(),
+		"max_connections", connectionLimit,
+		"connections_opened", pool.OpenConnections,
+		"connection_wait_ms", pool.WaitDuration.Milliseconds(),
 	)
 
 	return &ternv1.PullSchemaResponse{

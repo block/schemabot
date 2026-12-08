@@ -833,7 +833,10 @@ after the outcome was stored (`ReconcileTerminalApplyChecks` in `pkg/webhook/han
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
 `pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
-GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), the reconciler's
+GitHub quota reserve once the quota resets, and, where that retry would not lift the block, a
+durable re-plan of the head queued for the reset (`queueQuotaResetReplan` in
+`pkg/webhook/durable_dispatch.go`, called by `postConfigDiscoveryFailure` in
+`pkg/webhook/pull_request.go`), the reconciler's
 recovery of a head whose plan delivery ran out of attempts (`pkg/webhook/durable_reconcile.go`),
 bounded by the recovery budget the driver spends only while the head shows a failing check
 (`recoveryBudgetSpent` and `headShowsFailingCheck` in `pkg/webhook/durable_dispatch.go`), and the merge gate

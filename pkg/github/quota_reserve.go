@@ -187,9 +187,14 @@ func (t *quotaReserveTransport) settle(req *http.Request, resp *http.Response) {
 // observe records the core quota a response reports. Responses can arrive out
 // of order, so a later reset window replaces the state, the same window keeps
 // the lowest remaining count (it only falls within a window), and an earlier
-// window is ignored. A reset further out than QuotaResetHorizon is ignored as
-// a garbled header.
+// window is ignored. Responses that cannot be trusted to describe the
+// installation's quota (5xx server errors and 401 rejected credentials) are
+// ignored, and a reset further out than QuotaResetHorizon is ignored as a
+// garbled header.
 func (t *quotaReserveTransport) observe(req *http.Request, resp *http.Response) {
+	if !githubResponseCarriesTrustworthyQuota(resp) {
+		return
+	}
 	if gitHubRateLimitResource(githubRateLimitResourceFromHeaders(req, resp)) != metrics.GitHubRateLimitResourceCore {
 		return
 	}

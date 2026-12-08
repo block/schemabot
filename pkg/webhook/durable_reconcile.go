@@ -870,7 +870,7 @@ func (h *Handler) synthesizeMissingHeadDelivery(ctx context.Context, repo string
 		}
 		resynthesized = prior != nil
 	}
-	inserted, err = h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, pr, headSHA, installationID)
+	inserted, err = h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, pr, headSHA, installationID, nil)
 	return inserted, resynthesized, err
 }
 
@@ -878,8 +878,8 @@ func (h *Handler) synthesizeMissingHeadDelivery(ctx context.Context, repo string
 // under guid for a PR head, so the durable dispatcher plans that head through
 // the ordinary auto-plan flow. The resolved installation is persisted as the
 // tenant because a synthesized delivery has no payload installation to
-// resolve from.
-func (h *Handler) enqueueSynthesizedHeadDelivery(ctx context.Context, guid, repo string, pr int, headSHA string, installationID int64) (bool, error) {
+// resolve from. A non-nil notBefore keeps a new row unclaimed until then.
+func (h *Handler) enqueueSynthesizedHeadDelivery(ctx context.Context, guid, repo string, pr int, headSHA string, installationID int64, notBefore *time.Time) (bool, error) {
 	repo = storage.CanonicalKey(repo)
 	var payload pullRequestPayload
 	payload.Action = webhookReconcileSynthesizedAction
@@ -900,5 +900,6 @@ func (h *Handler) enqueueSynthesizedHeadDelivery(ctx context.Context, guid, repo
 		HeadSHA:     headSHA,
 		TenantID:    strconv.FormatInt(installationID, 10),
 		Payload:     body,
+		RetryAfter:  notBefore,
 	})
 }
