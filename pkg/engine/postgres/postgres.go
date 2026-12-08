@@ -2382,25 +2382,25 @@ func createShapeRefusalReason(cause executor.CreateShapeCause, table string, pub
 	var reason string
 	switch cause {
 	case executor.CreateShapePartitionOf:
-		reason = "declares PARTITION OF against a live parent, which SchemaBot's PostgreSQL create path does not support; create the partition outside SchemaBot or re-model the table"
+		reason = "declares PARTITION OF against a live parent, which SchemaBot's PostgreSQL create path does not support. Create the partition outside SchemaBot or re-model the table"
 	case executor.CreateShapeInherits:
-		reason = "declares INHERITS against a live parent, which SchemaBot's PostgreSQL create path does not support; create the inheritance relationship outside SchemaBot or model a standalone table"
+		reason = "declares INHERITS against a live parent, which SchemaBot's PostgreSQL create path does not support. Create the inheritance relationship outside SchemaBot or model a standalone table"
 	case executor.CreateShapeLike:
-		reason = "declares LIKE against a live source table, which SchemaBot's PostgreSQL create path does not support; declare the new table's columns and constraints explicitly"
+		reason = "declares LIKE against a live source table, which SchemaBot's PostgreSQL create path does not support. Declare the new table's columns and constraints explicitly"
 	case executor.CreateShapeOfType:
-		reason = "declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support; declare the new table's columns explicitly"
+		reason = "declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support. Declare the new table's columns explicitly"
 	case executor.CreateShapeIfNotExists:
 		reason = "declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape; remove the clause and ensure the relation name is available"
 	case executor.CreateShapeConcurrently:
-		reason = "declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support; remove CONCURRENTLY so the index can be built before the table receives traffic"
+		reason = "declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support. Remove CONCURRENTLY so the index can be built before the table receives traffic"
 	case executor.CreateShapeDuplicateName:
-		reason = "declares the same relation name more than once; give every table, index, constraint, and sequence a unique name"
+		reason = "declares the same relation name more than once. Give every table, index, constraint, and sequence a unique name"
 	case executor.CreateShapeMultipleOperations:
-		reason = "contains multiple create operations in one statement; split them into separate CREATE TABLE or CREATE INDEX statements"
+		reason = "contains multiple create operations in one statement. Split them into separate CREATE TABLE or CREATE INDEX statements"
 	case executor.CreateShapeUnsupportedKind:
-		reason = "uses a statement kind SchemaBot's PostgreSQL create path does not support; use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot"
+		reason = "uses a statement kind SchemaBot's PostgreSQL create path does not support. Use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot"
 	case executor.CreateShapePublishedWithoutKey:
-		reason = fmt.Sprintf("declares no primary key, and %s its updates or deletes, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE", publishersOf(publications))
+		reason = fmt.Sprintf("declares no primary key, and %s its updates or deletes, so each published UPDATE or DELETE on it would fail. Add a primary key to its CREATE TABLE", publishersOf(publications))
 	default:
 		return "", false
 	}
@@ -2516,9 +2516,9 @@ func foreignKeyDropRefusalReason(statement pgplan.Statement, table string) (stri
 	case verdict.CauseUndeclarableForeignKey:
 		return fmt.Sprintf("statement for table %s drops %s, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it. The plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", quoteName(table), key), nil
 	case verdict.CauseChangedForeignKey:
-		return fmt.Sprintf("statement for table %s drops %s before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key, so SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped", quoteName(table), key), nil
+		return fmt.Sprintf("statement for table %s drops %s before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key. SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped", quoteName(table), key), nil
 	case verdict.CauseColumnFirstForeignKey:
-		return fmt.Sprintf("statement for table %s drops %s in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place, so SchemaBot does not apply it. Make the column change in its own pull request, then the foreign key change", quoteName(table), key), nil
+		return fmt.Sprintf("statement for table %s drops %s in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place. SchemaBot does not apply it. Make the column change in its own pull request, then the foreign key change", quoteName(table), key), nil
 	default:
 		return fmt.Sprintf("statement for table %s drops %s, which SchemaBot does not apply. If the file changes the key, declare the changed key under a new name and plan again. Otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", quoteName(table), key),
 			&unrecognizedPlannerVocabulary{kind: "refusal_cause", value: string(statement.RefusalCause)}
@@ -2558,11 +2558,11 @@ func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) 
 			"Add the column outside SchemaBot through a separately reviewed process, then plan again", quoteName(table))
 	}
 	if fit, ok := statementTypeFit(schema, table, statement); ok {
-		return detailWithFinder(
+		return sentencesWithFinder(
 			fmt.Sprintf("statement for table %s changes column %s to %s, which fails on any existing value %s cannot hold", quoteName(table), quoteName(fit.Column), fit.Type, fit.Type),
 			fit.Finder,
-			fmt.Sprintf("; find them by checking %s for values outside the limits of %s", quoteName(fit.Column), fit.Type),
-			"; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+			fmt.Sprintf(". Find them by checking %s for values outside the limits of %s", quoteName(fit.Column), fit.Type),
+			". Change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches. You can also make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
 			presentation.MaxBlockedCauseLen)
 	}
 	return fmt.Sprintf("statement for table %s: the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. "+

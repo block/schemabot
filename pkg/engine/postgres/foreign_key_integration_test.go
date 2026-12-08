@@ -730,7 +730,7 @@ func TestEnginePlanForeignKeyChangedUnderTheSameNameOnAPartitionedTable(t *testi
 	}
 	require.NotNil(t, drop, "the old key's drop is shown for review, got %+v", plan.Changes)
 	assert.Equal(t, engine.ExecutionModeBlocked, drop.ExecutionMode)
-	assert.Equal(t, `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key, so SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped`, drop.ModeReason)
+	assert.Equal(t, `statement for table "orders" drops foreign key "orders_user_id_fkey" before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key. SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped`, drop.ModeReason)
 }
 
 // A schema file cannot declare a foreign key into another namespace that has
