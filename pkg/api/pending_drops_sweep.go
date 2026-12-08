@@ -218,36 +218,6 @@ func (s *Service) indexPendingDropCopy(ctx context.Context, srv pendingDropsServ
 	return nil
 }
 
-// applyOfQuarantineRecord returns the apply a quarantine log record names, or
-// nil when this server has no record of it. The log carries the identifier of
-// the apply on the server that executed it: this server's own when it
-// executes against the target, and the data plane's when it dispatched the
-// apply over Tern, which apply_operations.external_id maps back.
-func (s *Service) applyOfQuarantineRecord(ctx context.Context, identifier string) (*storage.Apply, error) {
-	if identifier == "" {
-		return nil, nil
-	}
-	apply, err := s.storage.Applies().GetByApplyIdentifier(ctx, identifier)
-	if err != nil {
-		return nil, fmt.Errorf("read apply %s: %w", identifier, err)
-	}
-	if apply != nil {
-		return apply, nil
-	}
-	local, err := s.storage.ApplyOperations().ApplyIdentifierForRemoteApply(ctx, identifier)
-	if err != nil {
-		return nil, fmt.Errorf("map remote apply %s: %w", identifier, err)
-	}
-	if local == "" {
-		return nil, nil
-	}
-	apply, err = s.storage.Applies().GetByApplyIdentifier(ctx, local)
-	if err != nil {
-		return nil, fmt.Errorf("read apply %s dispatched as remote apply %s: %w", local, identifier, err)
-	}
-	return apply, nil
-}
-
 // markPendingDropsMissing moves the server's quarantined index rows whose
 // copy the server no longer holds to missing. It runs only after the server
 // answered, so an unreachable server never reads as an empty quarantine.
