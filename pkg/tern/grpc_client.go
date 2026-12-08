@@ -4475,8 +4475,8 @@ func explainApplySizeRefusal(err error) error {
 	if match == nil {
 		return err
 	}
-	return fmt.Errorf("apply request is %s bytes, over the %s-byte gRPC message size limit, and resending it fails the same way; "+
-		"plan fewer namespaces at a time so each apply's schema files fit: %w", match[1], match[2], err)
+	return fmt.Errorf("apply request is %s bytes, over the %s-byte gRPC message size limit, and resending it fails the same way. %s gRPC reported: %w",
+		match[1], match[2], ApplySizeRemedy, err)
 }
 
 // ApplyDispatchReserveBytes is the room a plan-time size check leaves for the

@@ -64,8 +64,10 @@ func TestExecutePlan_RefusesPlanWhoseApplyRequestIsOverTheLimit(t *testing.T) {
 		assert.False(t, quotesRepository, "SchemaBot wrote the refusal")
 		assert.Equal(t, fmt.Sprintf(
 			"An apply of this plan would be refused: its schema files and changes come to %d bytes, and the data plane accepts at most %d bytes per apply request, %d of them kept for what the apply adds when it is sent. "+
-				"Plan fewer namespaces at a time so each apply's schema files and changes fit",
-			size, fits-1, tern.ApplyDispatchReserveBytes), text)
+				"Every apply carries the schema files of every namespace it plans, not only the ones this pull request changes. "+
+				"The gRPC server SchemaBot starts for its data plane has no setting for that limit, "+
+				"so ask whoever runs SchemaBot to host the data plane's Tern service in a gRPC server with a higher `grpc.MaxRecvMsgSize`.",
+			size, fits-1, tern.ApplyDispatchReserveBytes), text, "the refusal ends in the remedy")
 		refusal, refused := schemaRefusalText(err)
 		require.True(t, refused, "the API answers it as a refused schema")
 		assert.Equal(t, text, refusal)
