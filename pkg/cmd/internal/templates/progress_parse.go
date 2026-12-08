@@ -356,6 +356,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			})
 			copies = append(copies, presentation.ShardCopy{RowsCopied: sh.RowsCopied, RowsTotal: sh.RowsTotal, ETASeconds: sh.ETASeconds})
 		}
+		tp.Status = presentation.ShardedTableStatus(tp.Status, shardTaskStatuses(tp), tp.PlannedShards)
 		if tp.ETASeconds == 0 {
 			// The server reports a sharded table's ETA when it has one, which
 			// the PR comment shows too. Without it, the table's ETA is the

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
@@ -383,4 +384,29 @@ func TestFormatSummaryCommentKeepsAFailedSetsErrorOnItsTable(t *testing.T) {
 	assert.Contains(t, body, "**`orders`**")
 	assert.Equal(t, 1, strings.Count(body, "column kind is of a type that is not allowed here"), "the step's error reads once:\n%s", body)
 	assert.Contains(t, body, "table orders failed: column kind")
+}
+
+// One deploy holds several tables for one cutover. A table whose every shard
+// waits for that cutover reads as waiting for cutover on the PR comment, as
+// the CLI shows it, while a table still copying keeps its running status.
+func TestTableProgressFromTasks_ReadsATableWhoseShardsAllWaitAsWaitingForCutover(t *testing.T) {
+	shardRows := func(table string, shardState string) []*storage.Task {
+		return []*storage.Task{
+			{Namespace: "commerce_sharded", TableName: table, Shard: "-80", State: shardState},
+			{Namespace: "commerce_sharded", TableName: table, Shard: "80-", State: shardState},
+		}
+	}
+	rows := tableProgressFromTasks("commerce", []*storage.Task{
+		{Namespace: "commerce_sharded", TableName: "orders", State: state.Task.Running, DDLAction: "create"},
+		{Namespace: "commerce_sharded", TableName: "customers", State: state.Task.Running, DDLAction: "alter"},
+	}, map[string][]*storage.Task{
+		shardCommentTableKey(nil, "commerce_sharded", "orders"):    shardRows("orders", state.Task.WaitingForCutover),
+		shardCommentTableKey(nil, "commerce_sharded", "customers"): shardRows("customers", state.Task.Running),
+	})
+
+	require.Len(t, rows, 2)
+	assert.Equal(t, "orders", rows[0].TableName)
+	assert.Equal(t, state.Task.WaitingForCutover, rows[0].Status)
+	assert.Equal(t, "customers", rows[1].TableName)
+	assert.Equal(t, state.Task.Running, rows[1].Status)
 }

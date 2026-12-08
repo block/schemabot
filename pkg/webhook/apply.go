@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -428,6 +429,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			ErrorMessage:        t.ErrorMessage,
 			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
 		}
+		row.Status = presentation.ShardedTableStatus(row.Status, commentShardStatuses(row.Shards), row.PlannedShards)
 		out = append(out, rowsPerStatement(t, row)...)
 	}
 	return out
@@ -474,6 +476,15 @@ func shardProgressForTable(shardsByTable map[string][]*storage.Task, applyOperat
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Shard < out[j].Shard })
 	return out
+}
+
+// commentShardStatuses is the status of each shard a comment row lists.
+func commentShardStatuses(shards []templates.ShardProgressData) []string {
+	statuses := make([]string, len(shards))
+	for i, sh := range shards {
+		statuses[i] = sh.Status
+	}
+	return statuses
 }
 
 // shardCommentTableKey keys the per-table shard map for the PR comment. It scopes
