@@ -1879,9 +1879,21 @@ The inbox is also how SchemaBot tells whether it has already planned a pull
 request's latest commit. For each pull request the pass keeps the newest
 finished delivery that planned a commit, however old. Retention never makes a
 commit that was not planned read as planned. At worst the webhook reconciler
-plans a pull request once more, for example when the pull request goes back to
-an older commit whose delivery has aged out. The table therefore keeps about
-one row per pull request, plus every delivery newer than the window.
+plans a pull request's latest commit once more, which happens in two cases:
+
+- **The pull request was retargeted and then went quiet.** Changing a pull
+  request's base branch plans it again, but the reconciler checks the
+  retarget's delivery, not the opened or push delivery the pass keeps. Once
+  the retarget's delivery ages out, the next time the pull request shows
+  activity, such as a review comment, the reconciler plans it again.
+- **The pull request went back to an older commit**, for example after a force
+  push back, and the delivery that planned that commit has aged out.
+
+Either way the pull request is planned once more, and the delivery that runs
+that plan becomes the one the pass keeps, so the next scan finds it planned.
+If the delivery that aged out had failed for good, that failure runs once more
+and is then recorded again. The table therefore keeps about one row per pull
+request, plus every delivery newer than the window.
 
 Finished deliveries include failed ones. A delivery that failed for good is
 kept for the window like any other, then deleted, and it stops counting in the
