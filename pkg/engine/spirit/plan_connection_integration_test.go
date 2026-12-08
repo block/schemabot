@@ -4,11 +4,13 @@ package spirit
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync/atomic"
 	"testing"
 
 	drivermysql "github.com/block/mysql"
+	"github.com/block/spirit/pkg/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -40,24 +42,47 @@ func fetchCurrentSchemaFromDSN(t *testing.T, eng *Engine, dsn, database string) 
 
 // A plan that alters a table reads the live schema, then probes the table's
 // size, judges the ALTER against the direct execution policy, and looks for a
-// copy an earlier apply left behind. Every one of those reads goes over the
-// connection the schema read dialled, so planning a rollout member costs one
-// connection handshake to its target rather than one per step.
-func TestEngine_Plan_ReadsTheTargetOverOneConnection(t *testing.T) {
+// copy an earlier apply left behind. The schema read overlaps its table reads
+// over a pool of at most table.SchemaLoadConcurrency connections, and every
+// step after it reuses that pool, so a database with more tables than that
+// still costs no more dials than the pool holds.
+func TestEngine_Plan_ReadsTheTargetOverOnePool(t *testing.T) {
 	dsn, db := setupTestMySQL(t)
 	cleanupTables(t, db)
+
+	// More tables than the loader reads at once, so the read has to overlap
+	// and the pool fills.
+	tables := []string{"users"}
+	for i := range 2 * table.SchemaLoadConcurrency {
+		tables = append(tables, fmt.Sprintf("pool_probe_%02d", i))
+	}
 	// The other tests in this package plan the whole test database, so the
-	// table must not outlive this one.
+	// tables must not outlive this one.
 	cleanupCtx := context.WithoutCancel(t.Context())
 	t.Cleanup(func() {
-		_, err := db.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS `users`")
-		assert.NoError(t, err, "drop users table")
+		for _, name := range tables {
+			_, err := db.ExecContext(cleanupCtx, "DROP TABLE IF EXISTS `"+name+"`")
+			assert.NoError(t, err, "drop table %s", name)
+		}
 	})
 	_, err := db.ExecContext(t.Context(), `CREATE TABLE users (
 		id INT PRIMARY KEY AUTO_INCREMENT,
 		name VARCHAR(100) NOT NULL
 	)`)
-	require.NoError(t, err, "create table")
+	require.NoError(t, err, "create table users")
+	files := map[string]string{
+		"users.sql": `CREATE TABLE users (
+			id INT PRIMARY KEY AUTO_INCREMENT,
+			name VARCHAR(100) NOT NULL,
+			email VARCHAR(255) NULL
+		)`,
+	}
+	for _, name := range tables[1:] {
+		ddl := "CREATE TABLE `" + name + "` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+		_, err := db.ExecContext(t.Context(), ddl)
+		require.NoError(t, err, "create table %s", name)
+		files[name+".sql"] = ddl
+	}
 
 	cfg, err := drivermysql.ParseDSN(dsn)
 	require.NoError(t, err, "parse DSN")
@@ -65,14 +90,8 @@ func TestEngine_Plan_ReadsTheTargetOverOneConnection(t *testing.T) {
 
 	before := planDials.Load()
 	result, err := New(Config{}).Plan(t.Context(), &engine.PlanRequest{
-		Database: "testdb",
-		SchemaFiles: testSchemaFiles(map[string]string{
-			"users.sql": `CREATE TABLE users (
-				id INT PRIMARY KEY AUTO_INCREMENT,
-				name VARCHAR(100) NOT NULL,
-				email VARCHAR(255) NULL
-			)`,
-		}),
+		Database:    "testdb",
+		SchemaFiles: testSchemaFiles(files),
 		Credentials: &engine.Credentials{DSN: cfg.FormatDSN()},
 	})
 	require.NoError(t, err, "Plan()")
@@ -80,5 +99,7 @@ func TestEngine_Plan_ReadsTheTargetOverOneConnection(t *testing.T) {
 	require.Len(t, result.FlatDDL(), 1)
 	assert.True(t, containsAddColumn(result.FlatDDL()[0], "email"), "plan should add the email column: %s", result.FlatDDL()[0])
 	assert.True(t, result.ExistingCopiesChecked, "the plan should have looked for an existing copy")
-	assert.Equal(t, int64(1), planDials.Load()-before, "the plan should dial the target once")
+	dials := planDials.Load() - before
+	assert.GreaterOrEqual(t, dials, int64(1), "the plan should dial the target")
+	assert.LessOrEqual(t, dials, int64(table.SchemaLoadConcurrency), "the plan should open no more connections than its one pool holds")
 }

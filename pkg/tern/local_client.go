@@ -2093,7 +2093,7 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 	result, err := c.planWithEngine(ctx, req, c.config.Database, schemaFiles)
 	planDuration := time.Since(planStart)
 	if err != nil {
-		c.logger.Error("plan diff failed", "error", err, "database", c.config.Database)
+		c.logger.Error("plan diff failed", "error", err, "database", c.config.Database, "plan_ms", planDuration.Milliseconds())
 		return nil, err // Error already has clear prefix (SQL syntax/usage error)
 	}
 

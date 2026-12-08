@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -130,6 +131,9 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 	ignored, ignoredErr := engine.NewIgnoredTables(req.IgnoreTables)
 
 	results := make([]DeploymentPlanDiff, len(targets))
+	// diffed counts the members whose diff was sent to their data plane. The
+	// reused primary plan and members refused before their diff are left out.
+	var diffed atomic.Int64
 	start := time.Now()
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(planDeploymentDiffConcurrency)
@@ -192,6 +196,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 			results[i].DirectExecution = directExecution
 
 			diffStart := time.Now()
+			diffed.Add(1)
 			resp, err := s.planDeploymentDiff(gctx, req, target, schemaFiles, directExecution)
 			// The round trip includes the hop to the member's data plane. Set
 			// against the data plane's own plan timings, it tells a slow
@@ -201,7 +206,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 				"environment", req.Environment,
 				"deployment", target.Deployment,
 				"target", target.Target,
-				"succeeded", err == nil,
+				"rpc_succeeded", err == nil,
 				"duration_ms", time.Since(diffStart).Milliseconds())
 			if _, refused := errors.AsType[*PRSchemaAdmissionError](err); refused {
 				return err
@@ -289,7 +294,8 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 	s.logger.Info("rollout members diffed",
 		"database", req.Database,
 		"environment", req.Environment,
-		"members", len(targets),
+		"rollout_members", len(targets),
+		"members_diffed", diffed.Load(),
 		"concurrency", planDeploymentDiffConcurrency,
 		"duration_ms", time.Since(start).Milliseconds())
 	return results, nil

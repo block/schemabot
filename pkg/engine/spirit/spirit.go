@@ -792,10 +792,13 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	if err != nil {
 		return nil, err
 	}
-	// A plan reads the target over one connection pool. The schema read opens
-	// it, and the size probe, the policy bound's row estimates, the collation
-	// report's charset defaults, the drop_tables write check, and the
-	// existing-copy disclosure below reuse it, so a plan dials the target once.
+	// A plan reads the target over one connection pool. The connect below
+	// opens it with one dial, and the schema read grows it to at most
+	// table.SchemaLoadConcurrency connections for its overlapping table reads.
+	// The size probe, the policy bound's row estimates, the collation report's
+	// charset defaults, the drop_tables write check, and the existing-copy
+	// disclosure below reuse those connections, so no later step dials the
+	// target again.
 	defer verdicts.Close()
 	target := verdicts.target
 
@@ -880,7 +883,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	timings.diff = time.Since(diffStart)
 
 	if !plan.HasChanges() {
-		e.logger.Info("plan computed", append([]any{"database", database, "table_changes", 0}, timings.logAttrs()...)...)
+		e.logger.Info("plan computed", append([]any{"database", database, "table_changes", 0}, timings.noChangesLogAttrs()...)...)
 		// The exemption travels on a no-changes plan too: this is exactly where
 		// a reviewer needs to tell a withheld live table from an unchanged one.
 		// A plan with nothing to apply meets no copy, so it is checked by
@@ -1544,7 +1547,9 @@ func liveTableNameResolver(current []table.TableSchema, lowerCaseTableNames int)
 
 // planTimings records how long each step of a plan took, so a slow plan can be
 // traced to the connection, the schema read, the diff, or the target lookups
-// that follow it from the logs alone.
+// that follow it from the logs alone. connect times the first handshake only:
+// the connections the schema read adds for its overlapping table reads are
+// dialled inside load.
 type planTimings struct {
 	start          time.Time
 	connect        time.Duration
@@ -1561,6 +1566,18 @@ func (t planTimings) logAttrs() []any {
 		"diff_ms", t.diff.Milliseconds(),
 		"size_probe_ms", t.sizeProbe.Milliseconds(),
 		"existing_copies_ms", t.existingCopies.Milliseconds(),
+		"total_ms", time.Since(t.start).Milliseconds(),
+	}
+}
+
+// noChangesLogAttrs leaves out the size probe and the existing-copy check,
+// which a plan with no changes never runs, so a skipped step is not logged as
+// one that took no time.
+func (t planTimings) noChangesLogAttrs() []any {
+	return []any{
+		"connect_ms", t.connect.Milliseconds(),
+		"load_ms", t.load.Milliseconds(),
+		"diff_ms", t.diff.Milliseconds(),
 		"total_ms", time.Since(t.start).Milliseconds(),
 	}
 }
@@ -1607,7 +1624,9 @@ type liveSchema struct {
 // yet, so the lookups that follow the diff reuse the connections it dialled.
 func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, database string, ignored engine.IgnoredTables, drops engine.DroppedTables) (*liveSchema, error) {
 	// The first use of the target is its first dial, so it is where the target
-	// can refuse the session and the only error worth classifying.
+	// can refuse the session and the only error worth classifying. Plan dials
+	// before calling this, so only a caller that has not, such as a test that
+	// reads a schema on its own, reaches this error.
 	db, err := target.get(ctx)
 	if err != nil {
 		return nil, targetauth.Wrap(err)
