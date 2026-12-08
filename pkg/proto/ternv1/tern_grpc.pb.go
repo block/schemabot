@@ -24,6 +24,7 @@ const (
 	Tern_PlanDiff_FullMethodName                = "/tern.v1.Tern/PlanDiff"
 	Tern_CompareSchemaFileChange_FullMethodName = "/tern.v1.Tern/CompareSchemaFileChange"
 	Tern_ResolveNamespaces_FullMethodName       = "/tern.v1.Tern/ResolveNamespaces"
+	Tern_ListPendingDrops_FullMethodName        = "/tern.v1.Tern/ListPendingDrops"
 	Tern_Apply_FullMethodName                   = "/tern.v1.Tern/Apply"
 	Tern_Progress_FullMethodName                = "/tern.v1.Tern/Progress"
 	Tern_BatchProgress_FullMethodName           = "/tern.v1.Tern/BatchProgress"
@@ -116,6 +117,14 @@ type TernClient interface {
 	// predates this RPC returns UNIMPLEMENTED; the caller fails closed on all
 	// three.
 	ResolveNamespaces(ctx context.Context, in *ResolveNamespacesRequest, opts ...grpc.CallOption) (*ResolveNamespacesResponse, error)
+	// ListPendingDrops lists the tables held in the pending drops quarantine of
+	// the server a database's target runs on, with the source table and apply
+	// the quarantine log records for each copy.
+	//
+	// It is read-only. A target whose engine has no pending drops quarantine
+	// returns FAILED_PRECONDITION, and a data plane that predates this RPC
+	// returns UNIMPLEMENTED.
+	ListPendingDrops(ctx context.Context, in *ListPendingDropsRequest, opts ...grpc.CallOption) (*ListPendingDropsResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
 	//
@@ -306,6 +315,16 @@ func (c *ternClient) ResolveNamespaces(ctx context.Context, in *ResolveNamespace
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ResolveNamespacesResponse)
 	err := c.cc.Invoke(ctx, Tern_ResolveNamespaces_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *ternClient) ListPendingDrops(ctx context.Context, in *ListPendingDropsRequest, opts ...grpc.CallOption) (*ListPendingDropsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListPendingDropsResponse)
+	err := c.cc.Invoke(ctx, Tern_ListPendingDrops_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -528,6 +547,14 @@ type TernServer interface {
 	// predates this RPC returns UNIMPLEMENTED; the caller fails closed on all
 	// three.
 	ResolveNamespaces(context.Context, *ResolveNamespacesRequest) (*ResolveNamespacesResponse, error)
+	// ListPendingDrops lists the tables held in the pending drops quarantine of
+	// the server a database's target runs on, with the source table and apply
+	// the quarantine log records for each copy.
+	//
+	// It is read-only. A target whose engine has no pending drops quarantine
+	// returns FAILED_PRECONDITION, and a data plane that predates this RPC
+	// returns UNIMPLEMENTED.
+	ListPendingDrops(context.Context, *ListPendingDropsRequest) (*ListPendingDropsResponse, error)
 	// Apply executes a previously generated plan. Returns immediately with an
 	// apply_id; execution happens asynchronously. Use Progress to track status.
 	//
@@ -688,6 +715,9 @@ func (UnimplementedTernServer) CompareSchemaFileChange(context.Context, *Compare
 func (UnimplementedTernServer) ResolveNamespaces(context.Context, *ResolveNamespacesRequest) (*ResolveNamespacesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ResolveNamespaces not implemented")
 }
+func (UnimplementedTernServer) ListPendingDrops(context.Context, *ListPendingDropsRequest) (*ListPendingDropsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListPendingDrops not implemented")
+}
 func (UnimplementedTernServer) Apply(context.Context, *ApplyRequest) (*ApplyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Apply not implemented")
 }
@@ -836,6 +866,24 @@ func _Tern_ResolveNamespaces_Handler(srv interface{}, ctx context.Context, dec f
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(TernServer).ResolveNamespaces(ctx, req.(*ResolveNamespacesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Tern_ListPendingDrops_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListPendingDropsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TernServer).ListPendingDrops(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Tern_ListPendingDrops_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TernServer).ListPendingDrops(ctx, req.(*ListPendingDropsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1118,6 +1166,10 @@ var Tern_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ResolveNamespaces",
 			Handler:    _Tern_ResolveNamespaces_Handler,
+		},
+		{
+			MethodName: "ListPendingDrops",
+			Handler:    _Tern_ListPendingDrops_Handler,
 		},
 		{
 			MethodName: "Apply",

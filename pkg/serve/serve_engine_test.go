@@ -427,3 +427,14 @@ func TestBuildGRPCTernClientCarriesTheEnvironmentsTableOwner(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "app_owner", local.TableOwner())
 }
+
+// A resolved target reports that no cleaner reaps it, because the cleaner
+// reaps only configured targets, so the list never promises a drop that will
+// not happen.
+func TestServerEngineMetadataReportsNoCleanupForResolvedTargets(t *testing.T) {
+	enabled := true
+	config := &api.ServerConfig{PendingDrops: api.PendingDropsConfig{Enabled: &enabled}}
+	metadata, err := serverEngineMetadata(config, nil, storage.DatabaseTypeMySQL)
+	require.NoError(t, err)
+	assert.Equal(t, tern.PendingDropsCleanupOff, metadata[tern.PendingDropsCleanupMetadataKey])
+}
