@@ -28,11 +28,15 @@ func (s *pendingDropStore) Record(ctx context.Context, drop *storage.PendingDrop
 	if err := validatePendingDrop(drop); err != nil {
 		return false, err
 	}
+	database := storage.CanonicalKey(drop.Database)
+	databaseType := storage.CanonicalKey(drop.DatabaseType)
+	environment := storage.CanonicalKey(drop.Environment)
+	deployment := storage.CanonicalKey(drop.Deployment)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO pending_drops (drop_identifier, apply_id, database_name, database_type, environment, deployment, target,
 			quarantine_table, source_schema, source_table, reason, state, quarantined_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`)`,
-		drop.DropIdentifier, drop.ApplyID, drop.Database, drop.DatabaseType, drop.Environment, drop.Deployment, drop.Target,
+		drop.DropIdentifier, drop.ApplyID, database, databaseType, environment, deployment, drop.Target,
 		drop.QuarantineTable, drop.SourceSchema, drop.SourceTable, drop.Reason, storage.PendingDropQuarantined, drop.QuarantinedAt.UTC(),
 	)
 	if s.classifier.IsDuplicateKey(err) {
@@ -100,7 +104,7 @@ func (s *pendingDropStore) ListByApply(ctx context.Context, applyID int64) ([]*s
 // target in the order they were recorded.
 func (s *pendingDropStore) ListQuarantinedOnTarget(ctx context.Context, environment, deployment, target string) ([]*storage.PendingDrop, error) {
 	drops, err := s.list(ctx, `WHERE environment = ? AND deployment = ? AND target = ? AND state = ?`,
-		environment, deployment, target, storage.PendingDropQuarantined)
+		storage.CanonicalKey(environment), storage.CanonicalKey(deployment), target, storage.PendingDropQuarantined)
 	if err != nil {
 		return nil, fmt.Errorf("list quarantined pending drops on %s/%s/%s: %w", environment, deployment, target, err)
 	}

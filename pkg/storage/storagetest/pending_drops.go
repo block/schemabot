@@ -181,6 +181,29 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		assert.Equal(t, "drop-bbbbbbbbbbbbbbbb", list[0].DropIdentifier)
 	})
 
+	// Identity strings are stored folded, so a lookup finds a row whatever
+	// spelling the caller that recorded it used.
+	t.Run("RecordFoldsIdentityStrings", func(t *testing.T) {
+		ctx := t.Context()
+		drops := h.NewStorage(t).PendingDrops()
+		drop := dropped("drop-ffffffffffffffff", 41, movedAt)
+		drop.Database = "Shop"
+		drop.DatabaseType = "MySQL"
+		drop.Environment = "Staging"
+		drop.Deployment = "Primary"
+		recorded, err := drops.Record(ctx, drop)
+		require.NoError(t, err)
+		require.True(t, recorded)
+
+		list, err := drops.ListQuarantinedOnTarget(ctx, "STAGING", "primary", "shop-staging")
+		require.NoError(t, err)
+		require.Len(t, list, 1)
+		assert.Equal(t, "shop", list[0].Database)
+		assert.Equal(t, "mysql", list[0].DatabaseType)
+		assert.Equal(t, "staging", list[0].Environment)
+		assert.Equal(t, "primary", list[0].Deployment)
+	})
+
 	// A copy leaves the quarantine once. Dropping or losing a row that is
 	// no longer quarantined changes nothing, so a restored row never reads
 	// as dropped.
