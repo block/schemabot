@@ -271,7 +271,7 @@ func restoreRefusalError(refusal ternv1.RestorePendingDropRefusal, req apitypes.
 			"Schema %s, which %s came from, no longer exists. Create the schema again, then retry.", copied.SourceSchema, copied.Table)
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS:
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-			"Table %s already exists, so %s was not restored. A plan may have created it again, empty. Remove %s.sql from the schema repository and apply that change, then retry.", source, copied.Table, copied.SourceTable)
+			"Table %s already exists, so %s was not restored. Check whether %s holds rows you need. Then remove %s.sql from the schema repository, apply that change, and retry.", source, copied.Table, source, copied.SourceTable)
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 			"The pending drops cleaner is running on %s/%s. Try again in a minute.", req.Database, req.Environment)

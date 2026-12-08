@@ -191,7 +191,7 @@ func TestHandlePendingDropRestoreRefusals(t *testing.T) {
 			name: "a table holds the source name", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
 			resp:       &ternv1.RestorePendingDropResponse{Refusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS},
 			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused, wantAsked: true,
-			wantMessage: "Table shop.refunds already exists, so 20261208143022123_refunds was not restored. A plan may have created it again, empty. Remove refunds.sql from the schema repository and apply that change, then retry.",
+			wantMessage: "Table shop.refunds already exists, so 20261208143022123_refunds was not restored. Check whether shop.refunds holds rows you need. Then remove refunds.sql from the schema repository, apply that change, and retry.",
 		},
 		{
 			name: "the target fails", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
