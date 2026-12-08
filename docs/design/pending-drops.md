@@ -404,7 +404,9 @@ before it reported anything, and a change someone made on the server by hand.
 A row lags its move until the next pass or the next listing, whichever comes
 first, so an ID an operator has seen always has its row. Until a row exists, a
 restore by ID refuses with the command that lists the quarantine, and a
-restore by name works.
+restore by name works. Two routes can reach one server, so a copy is recorded
+only under a route its own database uses, and a listing through any other
+route leaves it for a listing or sweep through that one.
 
 Each copy ends in one of three ways, and its index row records which:
 
@@ -437,6 +439,10 @@ A row leaves `quarantined` when the copy does: `restored` when SchemaBot
 restores it, `dropped` when the sweep drops it, and `missing` when a server
 that answered no longer holds it, because an older SchemaBot's cleaner or
 someone on the server removed it. A server that cannot be read changes none of its rows.
+The sweep reads the rows it may mark missing before it reads the server, so a
+row a listing records meanwhile is never judged against an older read. A
+restore the target confirmed is recorded even when a sweep that read the
+server after the rename marked the row missing first.
 
 ## Restore
 

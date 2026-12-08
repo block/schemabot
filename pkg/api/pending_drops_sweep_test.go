@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -69,11 +71,11 @@ func (m *memPendingDrops) ListQuarantinedOnTarget(_ context.Context, environment
 	return out, nil
 }
 
-func (m *memPendingDrops) move(dropID string, to storage.PendingDropState) (bool, error) {
+func (m *memPendingDrops) move(dropID string, to storage.PendingDropState, from ...storage.PendingDropState) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	row, ok := m.rows[dropID]
-	if !ok || row.State != storage.PendingDropQuarantined {
+	if !ok || !slices.Contains(append(from, storage.PendingDropQuarantined), row.State) {
 		return false, nil
 	}
 	row.State = to
@@ -81,7 +83,7 @@ func (m *memPendingDrops) move(dropID string, to storage.PendingDropState) (bool
 }
 
 func (m *memPendingDrops) MarkRestored(_ context.Context, dropID, restoredBy string) (bool, error) {
-	marked, err := m.move(dropID, storage.PendingDropRestored)
+	marked, err := m.move(dropID, storage.PendingDropRestored, storage.PendingDropMissing)
 	if marked {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -139,9 +141,14 @@ type sweepTernClient struct {
 	refusals map[string]ternv1.DropPendingDropRefusal
 	dropErr  error
 	asked    []*ternv1.DropPendingDropRequest
+	// onList, when set, runs while the server is being read.
+	onList func()
 }
 
 func (c *sweepTernClient) ListPendingDrops(context.Context, *ternv1.ListPendingDropsRequest) (*ternv1.ListPendingDropsResponse, error) {
+	if c.onList != nil {
+		c.onList()
+	}
 	return c.listed, c.listErr
 }
 
@@ -190,6 +197,13 @@ func listedCopies(copies ...*ternv1.PendingDropCopy) *ternv1.ListPendingDropsRes
 // apply that dropped the tables maps it from the data plane's identifier.
 func newSweepService(t *testing.T, client *sweepTernClient) (*Service, *memPendingDrops) {
 	t.Helper()
+	return newSweepServiceRouting(t, client, "shop-eu")
+}
+
+// newSweepServiceRouting is newSweepService with shop_archive routed to
+// archiveTarget.
+func newSweepServiceRouting(t *testing.T, client *sweepTernClient, archiveTarget string) (*Service, *memPendingDrops) {
+	t.Helper()
 	drops := newMemPendingDrops()
 	applies := &restoreApplyStore{applies: []*storage.Apply{{
 		ID: 41, ApplyIdentifier: "apply-drop", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL,
@@ -210,13 +224,58 @@ func newSweepService(t *testing.T, client *sweepTernClient) (*Service, *memPendi
 			},
 			"shop_archive": {
 				Type:         storage.DatabaseTypeMySQL,
-				Environments: map[string]EnvironmentConfig{"staging": {Deployment: "dataplane", Target: "shop-eu"}},
+				Environments: map[string]EnvironmentConfig{"staging": {Deployment: "dataplane", Target: archiveTarget}},
 			},
 		},
 		TernDeployments: TernConfig{"dataplane": TernEndpoints{"staging": "localhost:9090"}},
 	}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	svc.RegisterTernClient("dataplane", "staging", client)
 	return svc, drops
+}
+
+// A listing can record a copy while the sweep reads the server, after the
+// server answered without it. The sweep judges only the rows it read before
+// the server, so that copy's row stays quarantined and restorable by ID.
+func TestSweepJudgesOnlyRowsReadBeforeTheServer(t *testing.T) {
+	ctx := t.Context()
+	client := &sweepTernClient{listed: listedCopies()}
+	svc, drops := newSweepService(t, client)
+	client.onList = func() {
+		_, err := drops.Record(ctx, &storage.PendingDrop{
+			DropIdentifier: "drop-dddddddddddddddd", ApplyID: 41, Database: "shop", DatabaseType: storage.DatabaseTypeMySQL,
+			Environment: "staging", Deployment: "dataplane", Target: "shop-eu", QuarantineTable: "q_payouts",
+			SourceSchema: "shop", SourceTable: "payouts", Reason: "drop", QuarantinedAt: time.Now(),
+		})
+		require.NoError(t, err)
+	}
+
+	svc.runPendingDropsSweepPass(ctx)
+
+	assert.Equal(t, storage.PendingDropQuarantined, drops.state(t, "drop-dddddddddddddddd"),
+		"a row recorded after the sweep read the index is not judged against that read")
+}
+
+// shop and shop_archive reach one server through two routes, and only shop's
+// route is shop's. Listing shop_archive sees shop's copy but does not index
+// it, so its row never names a route shop does not use. Listing shop then
+// indexes it under shop-eu.
+func TestListingIndexesACopyOnlyThroughItsDatabasesRoute(t *testing.T) {
+	client := &sweepTernClient{listed: listedCopies(quarantinedCopy("refunds", "drop-aaaaaaaaaaaaaaaa", time.Hour))}
+	svc, drops := newSweepServiceRouting(t, client, "shop-archive-eu")
+
+	rec := getPendingDrops(t, svc, "/api/pending-drops/shop_archive?environment=staging")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	row, err := drops.Get(t.Context(), "drop-aaaaaaaaaaaaaaaa")
+	require.NoError(t, err)
+	assert.Nil(t, row, "shop_archive's route is not shop's, so its listing does not index shop's copy")
+
+	rec = getPendingDrops(t, svc, "/api/pending-drops/shop?environment=staging")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	row, err = drops.Get(t.Context(), "drop-aaaaaaaaaaaaaaaa")
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	assert.Equal(t, "shop", row.Database)
+	assert.Equal(t, "shop-eu", row.Target)
 }
 
 // Two databases routed to the same target share its quarantine, so the

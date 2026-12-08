@@ -83,6 +83,8 @@ type restoreTernClient struct {
 	resp     *ternv1.RestorePendingDropResponse
 	err      error
 	restored []*ternv1.RestorePendingDropRequest
+	// onRestore, when set, runs after the target renames the copy back.
+	onRestore func()
 }
 
 func (c *restoreTernClient) ListPendingDrops(context.Context, *ternv1.ListPendingDropsRequest) (*ternv1.ListPendingDropsResponse, error) {
@@ -93,6 +95,9 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 	c.restored = append(c.restored, req)
 	if c.err != nil {
 		return nil, c.err
+	}
+	if c.onRestore != nil {
+		c.onRestore()
 	}
 	if c.resp != nil {
 		return c.resp, nil
@@ -603,4 +608,27 @@ func TestHandlePendingDropRestoreByIDAuthorizesTheRowsDatabase(t *testing.T) {
 		require.Len(t, client.restored, 1)
 		assert.Equal(t, "shop", client.restored[0].GetDatabase())
 	})
+}
+
+// A sweep that reads the target after the rename and before the restore
+// records it finds the copy gone and marks its row missing. The restore the
+// target confirmed still records the row restored, with who restored it.
+func TestHandlePendingDropRestoreByIDRecordsARestoreTheSweepMarkedMissing(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	drops := indexWith(t, indexedRefundsRow(), storage.PendingDropQuarantined)
+	client := &restoreTernClient{copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()}}
+	client.onRestore = func() {
+		marked, err := drops.MarkMissing(t.Context(), restoreDropID)
+		require.NoError(t, err)
+		require.True(t, marked)
+	}
+	rec := postRestoreRequestAs(t, newSharedServerRestoreService(t, restoreStorage(applies, drops, nil), client),
+		apitypes.PendingDropRestoreRequest{Environment: "staging", DropID: restoreDropID}, &auth.User{Subject: "bob@example.com"})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	row, err := drops.Get(t.Context(), restoreDropID)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	assert.Equal(t, storage.PendingDropRestored, row.State)
+	assert.Equal(t, "bob@example.com", row.RestoredBy)
 }

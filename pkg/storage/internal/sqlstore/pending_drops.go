@@ -169,8 +169,8 @@ func (s *pendingDropStore) MarkRestored(ctx context.Context, dropID, restoredBy 
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE pending_drops
 		SET state = ?, restored_at = `+now+`, restored_by = ?, updated_at = `+now+`
-		WHERE drop_identifier = ? AND state = ?`,
-		storage.PendingDropRestored, restoredBy, dropID, storage.PendingDropQuarantined)
+		WHERE drop_identifier = ? AND state IN (?, ?)`,
+		storage.PendingDropRestored, restoredBy, dropID, storage.PendingDropQuarantined, storage.PendingDropMissing)
 	if err != nil {
 		return false, fmt.Errorf("mark pending drop %s restored by %s: %w", dropID, restoredBy, err)
 	}

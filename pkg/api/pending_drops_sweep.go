@@ -123,6 +123,13 @@ func (s *Service) sweepPendingDropsServer(ctx context.Context, srv pendingDropsS
 	if err != nil {
 		return fmt.Errorf("resolve client: %w", err)
 	}
+	// The rows that can be marked missing are read before the server, so a
+	// row a listing records while the server is read is never judged against
+	// a read that came before it.
+	candidates, err := s.storage.PendingDrops().ListQuarantinedOnTarget(ctx, srv.Environment, srv.Deployment, srv.Target)
+	if err != nil {
+		return fmt.Errorf("list the index rows of the server: %w", err)
+	}
 	listed, err := tern.ListPendingDropsWith(ctx, client, &ternv1.ListPendingDropsRequest{
 		Database:    srv.Database,
 		Type:        srv.DatabaseType,
@@ -141,7 +148,7 @@ func (s *Service) sweepPendingDropsServer(ctx context.Context, srv pendingDropsS
 	}
 
 	held := s.indexPendingDropCopies(ctx, srv, listed.GetCopies())
-	if err := s.markPendingDropsMissing(ctx, srv, held); err != nil {
+	if err := s.markPendingDropsMissing(ctx, srv, candidates, held); err != nil {
 		return err
 	}
 	s.dropExpiredPendingDrops(ctx, srv, client, listed)
@@ -163,7 +170,13 @@ func (s *Service) indexPendingDropCopies(ctx context.Context, srv pendingDropsSe
 		}
 		held[dropID] = true
 		attrs := append(srv.logAttrs(), "drop_id", dropID, "table", copied.GetTable(), "quarantine_apply_id", copied.GetApplyIdentifier())
-		if err := s.indexPendingDropCopy(ctx, srv, copied); err != nil {
+		err := s.indexPendingDropCopy(ctx, srv, copied)
+		if errors.Is(err, errCopyRoutedElsewhere) {
+			s.logger.Debug("operator: not indexing a copy listed through a route its database does not use; a listing through its own route indexes it",
+				append(attrs, "reason", err)...)
+			continue
+		}
+		if err != nil {
 			s.logger.Warn("operator: pending drops sweep cannot index a copy; it is not restorable by ID until a later pass indexes it",
 				append(attrs, "error", err)...)
 		}
@@ -171,7 +184,28 @@ func (s *Service) indexPendingDropCopies(ctx context.Context, srv pendingDropsSe
 	return held
 }
 
+// errCopyRoutedElsewhere marks a copy listed through a route that its own
+// database does not use. Two routes can reach one server, and the row records
+// the route a restore by ID asks, so only the owner's route indexes the copy.
+var errCopyRoutedElsewhere = errors.New("the copy's database does not route here")
+
+// databaseRoutesTo reports whether database executes against deployment and
+// target in environment.
+func (s *Service) databaseRoutesTo(database, environment, deployment, target string) (bool, error) {
+	targets, err := s.config.ResolveDatabaseTargets(database, environment)
+	if err != nil {
+		return false, fmt.Errorf("resolve targets of %s/%s: %w", database, environment, err)
+	}
+	for _, t := range targets {
+		if t.Deployment == deployment && t.Target == target {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // indexPendingDropCopy records one copy unless its drop ID already has a row.
+// The copy is recorded only under a route its own database uses.
 func (s *Service) indexPendingDropCopy(ctx context.Context, srv pendingDropsServer, copied *ternv1.PendingDropCopy) error {
 	dropID := copied.GetDropId()
 	existing, err := s.storage.PendingDrops().Get(ctx, dropID)
@@ -190,6 +224,14 @@ func (s *Service) indexPendingDropCopy(ctx context.Context, srv pendingDropsServ
 	}
 	if storage.CanonicalKey(apply.Environment) != storage.CanonicalKey(srv.Environment) {
 		return fmt.Errorf("apply %s ran in environment %s, not %s", apply.ApplyIdentifier, apply.Environment, srv.Environment)
+	}
+	routed, err := s.databaseRoutesTo(apply.Database, srv.Environment, srv.Deployment, srv.Target)
+	if err != nil {
+		return err
+	}
+	if !routed {
+		return fmt.Errorf("apply %s ran on %s, which does not route to deployment %s target %s in %s: %w",
+			apply.ApplyIdentifier, apply.Database, srv.Deployment, srv.Target, srv.Environment, errCopyRoutedElsewhere)
 	}
 	quarantinedAt, err := time.Parse(time.RFC3339Nano, copied.GetQuarantinedAt())
 	if err != nil {
@@ -220,15 +262,12 @@ func (s *Service) indexPendingDropCopy(ctx context.Context, srv pendingDropsServ
 	return nil
 }
 
-// markPendingDropsMissing moves the server's quarantined index rows whose
-// copy the server no longer holds to missing. It runs only after the server
-// answered, so an unreachable server never reads as an empty quarantine.
-func (s *Service) markPendingDropsMissing(ctx context.Context, srv pendingDropsServer, held map[string]bool) error {
-	rows, err := s.storage.PendingDrops().ListQuarantinedOnTarget(ctx, srv.Environment, srv.Deployment, srv.Target)
-	if err != nil {
-		return fmt.Errorf("list the index rows of the server: %w", err)
-	}
-	for _, row := range rows {
+// markPendingDropsMissing moves each candidate row, read from the index before
+// the server, to missing when the server no longer holds its copy. It runs
+// only after the server answered, so an unreachable server never reads as an
+// empty quarantine.
+func (s *Service) markPendingDropsMissing(ctx context.Context, srv pendingDropsServer, candidates []*storage.PendingDrop, held map[string]bool) error {
+	for _, row := range candidates {
 		if held[row.DropIdentifier] {
 			continue
 		}

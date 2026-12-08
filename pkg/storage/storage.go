@@ -766,9 +766,12 @@ type PendingDropStore interface {
 	// execution target, in the order they were moved.
 	ListQuarantinedOnTarget(ctx context.Context, environment, deployment, target string) ([]*PendingDrop, error)
 
-	// MarkRestored records that restoredBy restored the quarantined table
-	// with dropID. It reports false, and changes nothing, when no
-	// quarantined table has the ID.
+	// MarkRestored records that restoredBy restored the table with dropID. A
+	// row the sweep marked missing is restored too: the target confirmed the
+	// rename, so the copy was there, and a sweep that read the target after
+	// the rename only saw the table back under its source name. It reports
+	// false, and changes nothing, when no quarantined or missing table has
+	// the ID.
 	MarkRestored(ctx context.Context, dropID, restoredBy string) (bool, error)
 
 	// MarkDropped records that the sweep dropped the quarantined table with

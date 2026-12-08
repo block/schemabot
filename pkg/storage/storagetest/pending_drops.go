@@ -149,6 +149,44 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		require.NotNil(t, got.RestoredAt)
 	})
 
+	// A sweep can read the target after a restore renamed the copy back and
+	// mark its row missing before the restore records it. The restore the
+	// target confirmed wins, with who restored it. A dropped row stays
+	// dropped.
+	t.Run("MarkRestoredRecordsARestoreOfARowMarkedMissing", func(t *testing.T) {
+		ctx := t.Context()
+		drops := h.NewStorage(t).PendingDrops()
+		for _, id := range []string{"drop-aaaaaaaaaaaaaaaa", "drop-bbbbbbbbbbbbbbbb"} {
+			recorded, err := drops.Record(ctx, dropped(id, 41, movedAt))
+			require.NoError(t, err)
+			require.True(t, recorded)
+		}
+		marked, err := drops.MarkMissing(ctx, "drop-aaaaaaaaaaaaaaaa")
+		require.NoError(t, err)
+		require.True(t, marked)
+		marked, err = drops.MarkDropped(ctx, "drop-bbbbbbbbbbbbbbbb")
+		require.NoError(t, err)
+		require.True(t, marked)
+
+		restored, err := drops.MarkRestored(ctx, "drop-aaaaaaaaaaaaaaaa", "octocat")
+		require.NoError(t, err)
+		assert.True(t, restored)
+		restored, err = drops.MarkRestored(ctx, "drop-bbbbbbbbbbbbbbbb", "octocat")
+		require.NoError(t, err)
+		assert.False(t, restored, "a dropped copy cannot have been restored")
+
+		got, err := drops.Get(ctx, "drop-aaaaaaaaaaaaaaaa")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, storage.PendingDropRestored, got.State)
+		assert.Equal(t, "octocat", got.RestoredBy)
+		require.NotNil(t, got.RestoredAt)
+		got, err = drops.Get(ctx, "drop-bbbbbbbbbbbbbbbb")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, storage.PendingDropDropped, got.State)
+	})
+
 	// The sweep lists what the index holds as quarantined on one server, so
 	// it can mark the rows whose copy the server no longer holds. Rows of
 	// another target, another environment, or that already left the
