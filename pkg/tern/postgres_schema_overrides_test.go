@@ -139,6 +139,10 @@ func TestPostgresPullRefusesAMissingMappedSchemaWithTheOverrideFix(t *testing.T)
 			assert.Equal(t, `namespace "svc" maps through the target's schema overrides to a schema that does not exist on the target. `+
 				`Create the mapped schema on the target, or correct the schema override for "svc" in the server config; the server log names the schema`, text)
 			assert.NotContains(t, text, "svc-database-qa", "the physical schema stays server configuration")
+			_, namesPhysical := engine.CallerMissingNamespace(err)
+			assert.False(t, namesPhysical, "no answer is built from the engine's physical schema names")
+			_, kept := errors.AsType[*engine.MissingNamespaceError](err)
+			assert.True(t, kept, "the engine's error stays in the chain")
 		})
 	}
 }
@@ -166,6 +170,9 @@ func TestPostgresPullRefusesANamespaceTheOverrideDoesNotMap(t *testing.T) {
 	assert.Nil(t, response)
 	assert.Equal(t, `namespace "svcc" is not one this target serves. Pull "svc" instead`, pullRefusalText(t, err))
 	assert.Nil(t, fake.pullRequest, "nothing is read from the target")
+	missing, ok := errors.AsType[*engine.MissingNamespaceError](err)
+	require.True(t, ok, "the refusal names the namespace as one the target does not have: %v", err)
+	assert.Equal(t, &engine.MissingNamespaceError{Namespace: "svcc", Available: []string{"svc"}}, missing)
 }
 
 // A pull refused for tables a schema file cannot describe names each table

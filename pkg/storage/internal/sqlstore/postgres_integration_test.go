@@ -1287,6 +1287,16 @@ func TestPostgresDeleteTerminalOlderThan(t *testing.T) {
 	assertDeleteTerminalOlderThan(t, NewPostgres(db), db, PostgresDialect{}, PostgresDialect{}.Rebind)
 }
 
+// A reopen that leaves the command columns set hides the earlier plan on
+// PostgreSQL too.
+func TestPostgresCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T) {
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_webhook_command_reopen")
+	applyPostgresTestSchema(t, fixtureDB)
+	clearPostgresTables(t, db)
+
+	assertCommandProgressIgnoresAPlanFromBeforeAReopen(t, NewPostgres(db), db, PostgresDialect{}.Rebind)
+}
+
 // Retention keeps the newest covering row of each pull request on PostgreSQL
 // too: the guard's correlated subquery and the delete's derived table are
 // rendered per dialect.

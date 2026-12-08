@@ -97,7 +97,7 @@ func TestRenderStopCommandAcceptedStartWithdrawn(t *testing.T) {
 	})
 	assert.Contains(t, rendered, "Stop Request Accepted")
 	assert.Contains(t, rendered, "this stop withdrew it. The schema change stays stopped; start it again to resume.")
-	assert.NotContains(t, rendered, "Tasks selected for stop")
+	assert.NotContains(t, rendered, "Tables selected for stop")
 	assert.NotContains(t, rendered, "SchemaBot will stop this schema change")
 }
 

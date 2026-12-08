@@ -280,7 +280,7 @@ func TestPlanRefusalLocatesASyntaxError(t *testing.T) {
 	problem := refusal.Problems[0]
 	assert.Equal(t, "public/a.sql", problem.File)
 	assert.Equal(t, 3, problem.Line)
-	assert.Equal(t, `The statement has a syntax error at column 13: syntax error at or near "text". Correct it in this file.`, problem.Message)
+	assert.Equal(t, `The parser stopped at column 13: syntax error at or near "text". Correct it in this file.`, problem.Message)
 	assert.Equal(t, "  name text text", problem.Statement)
 }
 
