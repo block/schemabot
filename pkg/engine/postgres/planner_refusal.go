@@ -3,10 +3,8 @@ package postgres
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/block/pg-sprite/pkg/planner"
-	"github.com/block/pg-sprite/pkg/preflight"
 
 	"github.com/block/schemabot/pkg/engine"
 )
@@ -18,16 +16,16 @@ import (
 // partition key — render through dependentObjectCauses, which lists
 // those objects, so they are not here.
 var plannerRefusalClauses = map[planner.Reason]string{
-	planner.ReasonReplicaIdentity: "it drops the index, key, or column the table's replica identity uses, which makes every UPDATE and DELETE on the table fail while a publication publishes them; " +
-		"point the table's replica identity at another index outside SchemaBot with ALTER TABLE ... REPLICA IDENTITY",
-	planner.ReasonCascadingDrop: "it drops with CASCADE, which also drops the views, policies, and foreign keys that depend on what it drops, none of which the plan shows; " +
-		"drop each dependent object as its own change, and remove CASCADE",
-	planner.ReasonUnsupportedOperation: "it uses an operation SchemaBot's PostgreSQL support has no safe way to run; " +
-		"make the change outside SchemaBot through a separately reviewed process",
-	planner.ReasonTablespaceNotFound: "it sets a partitioned table's tablespace to one the server does not have, which PostgreSQL refuses; " +
-		"create the tablespace, or name one that exists",
-	planner.ReasonTablespaceCreateDenied: "it sets a partitioned table's tablespace to one the connected role holds no CREATE privilege on, which PostgreSQL refuses; " +
-		"grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant",
+	planner.ReasonReplicaIdentity: "it drops the index, key, or column the table's replica identity uses, which makes every UPDATE and DELETE on the table fail while a publication publishes them. " +
+		"Point the table's replica identity at another index outside SchemaBot with ALTER TABLE ... REPLICA IDENTITY",
+	planner.ReasonCascadingDrop: "it drops with CASCADE, which also drops the views, policies, and foreign keys that depend on what it drops, none of which the plan shows. " +
+		"Drop each dependent object as its own change, and remove CASCADE",
+	planner.ReasonUnsupportedOperation: "it uses an operation SchemaBot's PostgreSQL support has no safe way to run. " +
+		"Make the change outside SchemaBot through a separately reviewed process",
+	planner.ReasonTablespaceNotFound: "it sets a partitioned table's tablespace to one the server does not have, which PostgreSQL refuses. " +
+		"Create the tablespace, or name one that exists",
+	planner.ReasonTablespaceCreateDenied: "it sets a partitioned table's tablespace to one the connected role holds no CREATE privilege on, which PostgreSQL refuses. " +
+		"Grant CREATE on the tablespace to the role, or name the database's default tablespace, which needs no grant",
 }
 
 // plannerRefusalClauseFuncs holds the clause for each refusing planner
@@ -41,7 +39,7 @@ var plannerRefusalClauseFuncs = map[planner.Reason]func(planner.Decision) refusa
 	planner.ReasonNotNullWithoutDefault: notNullWithoutDefaultCause,
 	planner.ReasonColumnLimit: func(d planner.Decision) refusalCause {
 		return refusalCause{blocks: "it adds a column to " + planner.ColumnLimitSubject(d.ColumnLimit) +
-			", and a dropped column keeps its number until its table is rebuilt; " + columnLimitFix(d.ColumnLimit)}
+			", and a dropped column keeps its number until its table is rebuilt. " + planner.ColumnLimitFix(d.ColumnLimit)}
 	},
 }
 
@@ -56,26 +54,9 @@ func notNullWithoutDefaultCause(d planner.Decision) refusalCause {
 	}
 	cause := "it adds " + column + " with no default, but the table has rows that would hold NULL"
 	if d.NotNullFromType != "" {
-		return refusalCause{blocks: cause + "; " + planner.NotNullFromTypeHelp(d.NotNullFromType)}
+		return refusalCause{blocks: cause + ". " + planner.NotNullFromTypeHelp(d.NotNullFromType)}
 	}
-	return refusalCause{blocks: cause + "; give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change"}
-}
-
-// columnLimitNoneFree is the state pg-sprite's column-limit help ends with
-// when the table has no column number left. The subject already says every
-// number is used, and the refusal sentence ends with the step after the fix,
-// so the fix drops it rather than put that step after a state. An exported
-// rebuild phrase in pg-sprite, apart from the help's closing state, retires
-// this trim.
-const columnLimitNoneFree = "; until then no column number is free"
-
-// columnLimitFix is pg-sprite's column-limit help without its closing state.
-func columnLimitFix(numbers *preflight.ColumnNumbers) string {
-	help := planner.ColumnLimitHelp(numbers)
-	if fix, trimmed := strings.CutSuffix(help, columnLimitNoneFree); trimmed {
-		return fix
-	}
-	return help
+	return refusalCause{blocks: cause + ". Give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change"}
 }
 
 // dependentRefusalReasons are the planner reasons whose refusal names the
