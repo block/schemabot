@@ -171,6 +171,10 @@ type Storage interface {
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
 
+	// PendingDrops returns the index of the tables SchemaBot moved into a
+	// target's pending drops database instead of dropping them.
+	PendingDrops() PendingDropStore
+
 	// WriteCutoff returns a time on the database's clock that splits row
 	// writes by their updated_at: a row whose updated_at is before the
 	// returned time was last written before WriteCutoff returned, and a write
@@ -734,6 +738,48 @@ type ArtifactReleaseStore interface {
 
 	// ListByApply returns the apply's releases, by operation.
 	ListByApply(ctx context.Context, applyID int64) ([]*ArtifactRelease, error)
+}
+
+// PendingDropStore indexes the tables SchemaBot moved into a target's pending
+// drops database, by drop ID. The target's quarantine log stays the record a
+// restore acts on, and a restore checks the target before it moves anything:
+// the index finds the target from a drop ID, and ties the table to the apply
+// that moved it on the server that drove the apply, whose apply identifier
+// the target's log may not carry.
+//
+// A drop ID names one move, so the first record of it is kept and a later
+// record of the same ID changes nothing. That is what lets the sweep record
+// every move it reads on every pass.
+type PendingDropStore interface {
+	// Record stores drop as a quarantined table. It reports false, and
+	// changes nothing, when its drop ID already has a row.
+	Record(ctx context.Context, drop *PendingDrop) (bool, error)
+
+	// Get returns the table with dropID, or nil when there is none.
+	Get(ctx context.Context, dropID string) (*PendingDrop, error)
+
+	// ListByApply returns the tables the apply moved, in the order they
+	// were moved.
+	ListByApply(ctx context.Context, applyID int64) ([]*PendingDrop, error)
+
+	// ListQuarantinedOnTarget returns the quarantined tables on one
+	// execution target, in the order they were moved.
+	ListQuarantinedOnTarget(ctx context.Context, environment, deployment, target string) ([]*PendingDrop, error)
+
+	// MarkRestored records that restoredBy restored the quarantined table
+	// with dropID. It reports false, and changes nothing, when no
+	// quarantined table has the ID.
+	MarkRestored(ctx context.Context, dropID, restoredBy string) (bool, error)
+
+	// MarkDropped records that the sweep dropped the quarantined table with
+	// dropID. It reports false, and changes nothing, when no quarantined
+	// table has the ID.
+	MarkDropped(ctx context.Context, dropID string) (bool, error)
+
+	// MarkMissing records that the target no longer holds the quarantined
+	// table with dropID. It reports false, and changes nothing, when no
+	// quarantined table has the ID.
+	MarkMissing(ctx context.Context, dropID string) (bool, error)
 }
 
 // WebhookEventStore manages durable webhook inbox rows. It is the storage
