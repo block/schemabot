@@ -398,14 +398,14 @@ func TestE2EDurableStartsFromTwoCommentsJoinOnePendingStart(t *testing.T) {
 // driver records the start and acknowledges it. GitHub then redelivers that
 // comment, reusing its delivery ID, while the start is still pending, and the
 // driver runs the comment again. The comment is the same command that already
-// holds the pending start, so it is answered as already requested: the apply
-// still has one start request, with the same revision and command, and the
-// start is logged once. The operator sees one acceptance, followed by one
-// reply saying the start was already requested. The inbox does not stop the
-// second run here, since GitHub's Redeliver reopens a completed delivery:
-// the start request's command ID does, so a redelivery cannot record or
-// re-arm a start a second time (CO-1, CO-2).
-func TestE2EDurableStartRedeliveredWhilePendingIsAnsweredAsAlreadyRequested(t *testing.T) {
+// holds the pending start, and the start request records that its answer
+// landed on the PR, so the second run posts nothing: the apply still has one
+// start request, with the same revision and command, and the start is logged
+// once. The operator sees one acceptance for one comment. The inbox does not
+// stop the second run here, since GitHub's Redeliver reopens a completed
+// delivery: the start request's command ID does, so a redelivery cannot
+// record or re-arm a start a second time, or answer it twice (CO-1, CO-2).
+func TestE2EDurableStartRedeliveredWhilePendingIsAnsweredOnce(t *testing.T) {
 	ctx := t.Context()
 	th := newDurableStartHarness(t, "apply_efa15678", "durable_start_redeliver_db")
 	deliveryID := "durable-start-redelivered-comment"
@@ -428,12 +428,7 @@ func TestE2EDurableStartRedeliveredWhilePendingIsAnsweredAsAlreadyRequested(t *t
 	require.NotNil(t, reopened)
 	assert.Equal(t, storage.WebhookEventPending, reopened.State, "the redelivery is queued to run again")
 	th.drive(deliveryID)
-
-	reply := readComment(t, th.comments)
-	assert.Contains(t, reply, "Start was already requested. SchemaBot will keep the existing start request pending")
-	assert.NotContains(t, reply, "will resume this schema change")
-	assert.Contains(t, reply, "@alice")
-	assert.Empty(t, th.comments, "the redelivery is answered once")
+	assert.Empty(t, th.comments, "the PR already has this comment's answer, so the redelivery posts nothing")
 
 	after := th.startRequest()
 	assert.Equal(t, 1, th.startRequestCount(), "the redelivery records no second start request")
