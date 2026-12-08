@@ -32,6 +32,7 @@ type prPlanDriftFixture struct {
 	result *planFlowResult
 	db     *sql.DB
 	dbName string
+	mux    *http.ServeMux
 	run    func(command, waitingFor string) string
 }
 
@@ -64,7 +65,7 @@ func newPRPlanDriftFixtureWithStorage(t *testing.T, dbName string, wrapStorage f
 	t.Cleanup(func() { utils.CloseAndLog(db) })
 	require.NoError(t, db.PingContext(t.Context()), "connect to target")
 
-	return &prPlanDriftFixture{svc: svc, result: result, db: db, dbName: dbName, run: func(command, waitingFor string) string {
+	return &prPlanDriftFixture{svc: svc, result: result, db: db, dbName: dbName, mux: mux, run: func(command, waitingFor string) string {
 		t.Helper()
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, buildWebhookRequest(t, webhookPayloadOpts{comment: command, isPR: true}, nil))
@@ -157,6 +158,36 @@ func TestE2EAutomaticApplyPausesWhenTheDatabaseChangedSinceThePRPlan(t *testing.
 	f.changeTargetOutsideSchemaBot(t)
 
 	f.requirePausedOnChangedPlan(t, f.run("schemabot apply -e staging", "the paused apply comment"))
+}
+
+// The PR shows a plan of its head that adds an index on `events`. A push then
+// moves the head without changing any schema file, so the PR keeps showing
+// that comment and no plan of the new head. The database then changes outside
+// SchemaBot. An automatic apply of the new head compares against the plan
+// behind the comment the PR still shows, and waits for apply-confirm rather
+// than running a statement nobody was shown.
+func TestE2EAutomaticApplyComparesWithThePlanCommentOfAnEarlierHead(t *testing.T) {
+	f := newPRPlanDriftFixture(t, "webhook_apply_pr_plan_carried")
+
+	planned := f.run("schemabot plan -e staging", "the PR's plan comment")
+	require.Contains(t, planned, "idx_actor_id", "the PR's plan shows the index it adds")
+	visible, err := f.svc.Storage().PlanComments().ListUnretiredForSlot(t.Context(), "octocat/hello-world", 1, f.dbName, storage.DatabaseTypeMySQL)
+	require.NoError(t, err)
+	require.NotEmpty(t, visible, "the plan comment is tracked as the PR's visible plan")
+	assert.Equal(t, "abc123", visible[len(visible)-1].HeadSHA, "the visible comment is of the head that was planned")
+
+	registerFreshBaseComparison(t, f.mux, "def789")
+	f.result.MovedHeadSHA.Store(new("def789"))
+	f.changeTargetOutsideSchemaBot(t)
+
+	f.requirePausedOnChangedPlan(t, f.run("schemabot apply -e staging", "the paused apply comment"))
+	var applyPlans int
+	for _, plan := range f.plansOfThisDatabase(t) {
+		if plan.HeadSHA == "def789" {
+			applyPlans++
+		}
+	}
+	assert.Equal(t, 1, applyPlans, "the apply planned the new head")
 }
 
 // The PR shows a plan that adds an index on `events`. The database then

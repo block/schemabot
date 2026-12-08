@@ -27,20 +27,51 @@ import (
 // the last one somebody did. It returns nil when the PR showed no such plan,
 // which leaves the apply's own comment as the first disclosure. The plan it
 // returns can lack ShownAt (see publicationUnrecorded).
+//
+// A push that changes no schema input keeps the visible plan comment of an
+// earlier head rather than posting a new one, so the PR can show no plan of
+// the current head at all. The plan behind that visible comment is then what
+// the operator saw, and it is the one compared.
 func (h *Handler) planThisPRShowedBefore(ctx context.Context, current *storage.Plan) (*storage.Plan, error) {
 	plans, err := h.service.Storage().Plans().GetByPR(ctx, current.Repository, current.PullRequest)
 	if err != nil {
 		return nil, fmt.Errorf("list plans of %s#%d: %w", current.Repository, current.PullRequest, err)
 	}
-	return lastPostedPlanOfChange(plans, current), nil
+	if shown := lastPostedPlanOfChange(plans, current); shown != nil {
+		return shown, nil
+	}
+	visible, err := h.visiblePlanComment(ctx, current.Repository, current.PullRequest, current.Database, string(current.DatabaseType))
+	if err != nil {
+		return nil, fmt.Errorf("read the plan comment %s#%d shows for database %s: %w", current.Repository, current.PullRequest, current.Database, err)
+	}
+	if visible == nil || visible.HeadSHA == "" || visible.HeadSHA == current.HeadSHA {
+		h.logger.Debug("no plan comment of an earlier head is visible to compare the apply's plan against",
+			"repo", current.Repository, "pr", current.PullRequest, "database", current.Database,
+			"database_type", current.DatabaseType, "environment", current.Environment, "head_sha", current.HeadSHA)
+		return nil, nil
+	}
+	shown := lastPostedPlanOfChangeAtHead(plans, current, visible.HeadSHA)
+	if shown != nil {
+		h.logger.Info("comparing the apply's plan with the plan behind the visible comment of an earlier head",
+			"repo", current.Repository, "pr", current.PullRequest, "database", current.Database,
+			"database_type", current.DatabaseType, "environment", current.Environment,
+			"head_sha", current.HeadSHA, "shown_head_sha", visible.HeadSHA, "shown_plan_id", shown.PlanIdentifier)
+	}
+	return shown, nil
 }
 
 // lastPostedPlanOfChange returns, of the plans, the one whose comment began
 // posting last among those showing the same change as current, or nil.
 func lastPostedPlanOfChange(plans []*storage.Plan, current *storage.Plan) *storage.Plan {
+	return lastPostedPlanOfChangeAtHead(plans, current, current.HeadSHA)
+}
+
+// lastPostedPlanOfChangeAtHead is lastPostedPlanOfChange for plans made for
+// headSHA, which may be an earlier head of the PR than current's.
+func lastPostedPlanOfChangeAtHead(plans []*storage.Plan, current *storage.Plan, headSHA string) *storage.Plan {
 	var shown *storage.Plan
 	for _, plan := range plans {
-		if !showsTheSameChangeAs(plan, current) {
+		if !showsTheSameChangeAtHead(plan, current, headSHA) {
 			continue
 		}
 		if shown == nil || postedAfter(plan, shown) {
@@ -71,10 +102,16 @@ func publicationUnrecorded(plan *storage.Plan) bool {
 // same PR, against the same database, environment and rollout member, and
 // narrowed the same way.
 func showsTheSameChangeAs(plan, current *storage.Plan) bool {
+	return showsTheSameChangeAtHead(plan, current, current.HeadSHA)
+}
+
+// showsTheSameChangeAtHead is showsTheSameChangeAs for a plan made for
+// headSHA rather than current's own head.
+func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
 		plan.PostingAt != nil &&
 		plan.ID < current.ID &&
-		plan.HeadSHA != "" && plan.HeadSHA == current.HeadSHA &&
+		plan.HeadSHA != "" && plan.HeadSHA == headSHA &&
 		plan.PrimaryPlanIdentifier == "" &&
 		plan.Database == current.Database &&
 		plan.DatabaseType == current.DatabaseType &&

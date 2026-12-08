@@ -2164,8 +2164,9 @@ each statement the confirmed plan ran to the engine's record of the objects it a
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
 (`memberWorkDifference` and `objectsChangedSinceReview` in `pkg/webhook/apply_member_work.go`,
 called from `executeApply` in `pkg/webhook/apply_execute.go`).
-An automatic apply whose plan differs from the plan the PR last showed for the same head, or
-whose earlier plans cannot be read, waits for manual confirmation against a comment that names
+An automatic apply whose plan differs from the plan the PR last showed for the same head, or,
+when the PR showed no plan of that head, from the plan behind the plan comment it still shows
+from an earlier head, or whose earlier plans cannot be read, waits for manual confirmation against a comment that names
 what changed. A plan comment's post is recorded before it is made, so a post whose outcome was
 not recorded also waits for confirmation (`planThisPRShowedBefore` and
 `planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from
