@@ -635,8 +635,8 @@ func PreviewCommentPlanBlockedOneOfSeveral() string {
 		"ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()",
 		"CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)",
 	}
-	refused := previewRefusedStatement("posts", statements[1], `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; `+
-		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
+	refused := previewRefusedStatement("posts", statements[1], `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. `+
+		"Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
 		SchemaName:   "public",
