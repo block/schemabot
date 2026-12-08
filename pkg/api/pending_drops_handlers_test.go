@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
@@ -103,6 +105,7 @@ func TestHandlePendingDropsListAnswersFromTheTargetsDeployment(t *testing.T) {
 func TestHandlePendingDropsListFailures(t *testing.T) {
 	for name, tc := range map[string]struct {
 		path     string
+		remote   bool
 		err      error
 		wantCode int
 		wantText string
@@ -119,13 +122,18 @@ func TestHandlePendingDropsListFailures(t *testing.T) {
 			path: "/api/pending-drops/shop?environment=staging", err: tern.ErrPendingDropsUnimplemented,
 			wantCode: http.StatusNotImplemented, wantText: "Upgrade it and try again.",
 		},
+		"remote data plane unreachable": {
+			path: "/api/pending-drops/shop?environment=staging", remote: true,
+			err:      grpcstatus.Error(grpccodes.Unavailable, "dial tcp 10.1.2.3:9090: connection refused"),
+			wantCode: http.StatusServiceUnavailable, wantText: apitypes.ErrCodeEngineUnavailable,
+		},
 		"list fails": {
 			path: "/api/pending-drops/shop?environment=staging", err: errors.New("dial tcp 10.1.2.3:3306: connection refused"),
 			wantCode: http.StatusInternalServerError, wantText: "See the server logs.",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rec := getPendingDrops(t, newPendingDropsService(t, &pendingDropsTernClient{err: tc.err}), tc.path)
+			rec := getPendingDrops(t, newPendingDropsService(t, &pendingDropsTernClient{mockTernClient: mockTernClient{isRemote: tc.remote}, err: tc.err}), tc.path)
 			assert.Equal(t, tc.wantCode, rec.Code)
 			assert.Contains(t, rec.Body.String(), tc.wantText)
 			assert.NotContains(t, rec.Body.String(), "10.1.2.3")

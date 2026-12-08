@@ -52,8 +52,8 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 func TestDueCleanupNote(t *testing.T) {
 	for cleanup, want := range map[string]string{
 		apitypes.PendingDropsCleanupDrops:  "; the cleaner drops it on its next pass",
-		apitypes.PendingDropsCleanupDryRun: "; the cleaner runs in dry-run mode, so it keeps the table",
-		apitypes.PendingDropsCleanupOff:    "; no cleaner reaps this server, so the table stays",
+		apitypes.PendingDropsCleanupDryRun: "; this deployment's cleanup runs in dry-run mode, so it does not drop the table",
+		apitypes.PendingDropsCleanupOff:    "; this deployment's cleanup is off, so it does not drop the table",
 		"":                                 "",
 	} {
 		assert.Equal(t, want, dueCleanupNote(cleanup), cleanup)
