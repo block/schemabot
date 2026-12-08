@@ -4264,6 +4264,77 @@ func (s *applyStore) FindTerminalWithInProgressCheck(ctx context.Context, limit 
 	return applies, nil
 }
 
+// unpublishedOutcomeLookbackHours is storage.UnpublishedOutcomeLookback in the
+// whole hours the interval literal takes.
+const unpublishedOutcomeLookbackHours = uint64(storage.UnpublishedOutcomeLookback / time.Hour)
+
+// FindTerminalWithUnpublishedCheck returns the newest apply for each target
+// whose completed stored check state still carries an outcome publish token.
+// The row is matched to its apply by target rather than by apply_id, because
+// the action-required outcomes release the row's ownership. Recency and the
+// settle floor are judged on the check row's updated_at, which the write that
+// set the token stamped. Pages walk the apply id, which a failed publish does
+// not move, so the rows that keep failing cannot take every page.
+func (s *applyStore) FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, afterApplyID int64, limit int) ([]*storage.Apply, error) {
+	settled := "TRUE"
+	var settledArgs []any
+	if settledFor > 0 {
+		settled = "c.updated_at <= " + s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, ParameterIntervalAmount(), IntervalSecond)
+		settledArgs = []any{int64(settledFor / time.Second)}
+	}
+	args := []any{checkStatusCompleted}
+	args = append(args, settledArgs...)
+	args = append(args, state.Apply.Completed, state.Apply.Failed, state.Apply.Reverted, state.Apply.Cancelled, afterApplyID, limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+applyColumnsForApplyAlias+`
+		FROM checks c
+		JOIN applies a
+		  ON a.repository = c.repository
+		 AND a.pull_request = c.pull_request
+		 AND a.environment = c.environment
+		 AND a.database_type = c.database_type
+		 AND a.database_name = c.database_name
+		WHERE c.outcome_publish_token IS NOT NULL
+		  AND c.status = ?
+		  AND c.updated_at > `+s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(unpublishedOutcomeLookbackHours), IntervalHour)+`
+		  AND `+settled+`
+		  AND a.repository != ''
+		  AND a.pull_request > 0
+		  AND a.installation_id > 0
+		  AND a.state IN (?, ?, ?, ?)
+		  AND a.id > ?
+		  AND NOT EXISTS (
+		    SELECT 1
+		    FROM applies newer
+		    WHERE newer.repository = c.repository
+		      AND newer.pull_request = c.pull_request
+		      AND newer.environment = c.environment
+		      AND newer.database_type = c.database_type
+		      AND newer.database_name = c.database_name
+		      AND newer.id > a.id
+		  )
+		ORDER BY a.id
+		LIMIT ?
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("find terminal applies after apply row %d whose stored check outcome is unpublished: %w", afterApplyID, err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var applies []*storage.Apply
+	for rows.Next() {
+		apply, err := scanApplyInto(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan terminal apply whose stored check outcome is unpublished: %w", err)
+		}
+		applies = append(applies, apply)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate terminal applies whose stored check outcome is unpublished: %w", err)
+	}
+	return applies, nil
+}
+
 // GetByPR returns all applies for a PR.
 func (s *applyStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storage.Apply, error) {
 	repo = storage.CanonicalKey(repo)

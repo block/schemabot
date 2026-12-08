@@ -356,7 +356,7 @@ func TestPlanRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 
 	body := requireComment(t, comments, "quota reserve plan comment")
 	assert.Positive(t, reserve.refused.Load(), "the plan's read of the changed files is refused by the reserve")
-	assert.Contains(t, body, "SchemaBot is holding back its remaining GitHub API quota for check runs, so the plan did not start. "+
+	assert.Contains(t, body, "SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. "+
 		"Comment the command again after the quota resets at ")
 	assert.NotContains(t, body, planControlRetryLine)
 	assert.NotContains(t, body, "/git/trees/", "the refusal's own text, which names the refused read and the quota figures, stays in the log")
@@ -415,5 +415,5 @@ func TestPlanReconciliationFailureMessageForFailuresARetryCannotClear(t *testing
 
 	refusal := &ghclient.QuotaReservedError{Operation: "fetch_file_content", Remaining: 120, Reserve: 1500, ResetAt: time.Date(2026, 11, 26, 14, 7, 30, 0, time.UTC)}
 	got = planReconciliationFailureMessage(fmt.Errorf("fetch PR files before plan: %w", refusal), "orders")
-	assert.Equal(t, "SchemaBot is holding back its remaining GitHub API quota for check runs, so the plan did not start. Comment the command again after the quota resets at 14:08 UTC.", got)
+	assert.Equal(t, "SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. Comment the command again after the quota resets at 14:08 UTC.", got)
 }

@@ -490,6 +490,16 @@ type Check struct {
 	// Empty on per-database rows.
 	AggregateRender []byte `json:"-"`
 
+	// OutcomePublishToken is set by every write that records an apply's
+	// terminal outcome on the row, in the same statement, and names that
+	// write. It stays set until an aggregate fold that started after the
+	// write either writes the GitHub Check Run that gates the row's
+	// environment or finds that SchemaBot gates nothing on the PR, and
+	// clears it with ClearOutcomePublishToken. A row that still carries one
+	// has a stored outcome no Check Run is known to show, and terminal check
+	// reconciliation publishes it again. Empty when nothing is owed.
+	OutcomePublishToken string `json:"-"`
+
 	// WriteRevision counts the writes to the row since it was inserted. Every
 	// write that updates the row raises it, including one that stores the
 	// values the row already holds, so close cleanup can tell a rewrite from
@@ -3869,7 +3879,9 @@ const (
 //     reconciler sweep terminalized a wedged row), but a later attempt could
 //     still succeed — the cause was transient or unproven. GitHub Redeliver
 //     reopens it. A synthesized row (SynthesizedWebhookDeliveryIDPrefix) has
-//     no Redeliver lever, so the reconciler re-synthesizes its head at once;
+//     no Redeliver lever, so the reconciler re-synthesizes its head at once,
+//     which reopens it and counts the reopen in Reopens, until the driver
+//     dead-letters a recovery that has been reopened too often;
 //     an organic row stops covering its head after
 //     WebhookEventFailedCoverageCoolOff, so the reconciler re-plans it even
 //     when nobody redelivers it.
@@ -4120,4 +4132,47 @@ type WebhookEvent struct {
 	// the PR: a crash, a listen-only repository, or a failed post leaves it set
 	// with no comment. Nil means no note was attempted.
 	QuotaWaitNotedAt *time.Time
+	// Reopens counts how many times a later Create of the same delivery GUID
+	// reopened this row after it had finished or been abandoned. Each reopen
+	// resets Attempts, so Reopens is the only count of how many attempt
+	// budgets the delivery has spent. For a synthesized recovery delivery it
+	// counts the recoveries of its head after the first.
+	Reopens int
+	// CommandProgress is what the PR comment command this delivery carries
+	// recorded, through RecordCommandPlan and the comment marks, about the
+	// plan it pinned and the comment that discloses it. Nil means no plan was
+	// recorded for this delivery.
+	CommandProgress *WebhookCommandProgress
+}
+
+// WebhookCommandPlan identifies the plan a PR comment command pinned on a
+// database lock while driving one delivery. It is what a later attempt at the
+// same delivery compares with the live lock to tell whether its pin is intact.
+type WebhookCommandPlan struct {
+	// PlanID is the plan the command made.
+	PlanID string
+	// PriorPendingPlanID is the lock's pending plan pin the command found
+	// before it pinned its own plan. Empty means the command found no lock, or
+	// a lock with no plan pinned.
+	PriorPendingPlanID string
+	// LockOwner is the lock owner the command pinned the plan under.
+	LockOwner string
+}
+
+// WebhookCommandProgress is a delivery's recorded plan and the progress of
+// the comment that discloses it to the pull request. Its timestamps are for
+// display: they can be stored at a precision of one second, so two of them
+// can tie. Test whether each is set rather than comparing them.
+type WebhookCommandProgress struct {
+	WebhookCommandPlan
+	// CommentPostingAt is when the command recorded that it was about to post
+	// the plan comment. It is written before the post, so a set value with no
+	// CommentPostedAt means a post was attempted and its result is unknown:
+	// the comment may or may not be on the PR.
+	CommentPostingAt *time.Time
+	// CommentPostedAt is when the command recorded the posted plan comment.
+	CommentPostedAt *time.Time
+	// CommentID is the GitHub ID of the posted plan comment, zero until
+	// CommentPostedAt is set.
+	CommentID int64
 }

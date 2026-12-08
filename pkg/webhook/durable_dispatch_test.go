@@ -134,6 +134,7 @@ func (s *recordingWebhookEventStore) Create(_ context.Context, event *storage.We
 			existing.State == storage.WebhookEventCompleted || existing.State == storage.WebhookEventSuperseded {
 			existing.State = storage.WebhookEventPending
 			existing.Attempts = 0
+			existing.Reopens++
 			existing.Payload = append([]byte(nil), event.Payload...)
 			existing.LeaseOwner = ""
 			existing.LeaseToken = ""
@@ -235,6 +236,18 @@ func (s *recordingWebhookEventStore) MarkFailedUncharged(context.Context, int64,
 
 func (s *recordingWebhookEventStore) RecordQuotaWaitNote(context.Context, int64, string) (bool, error) {
 	return false, errors.New("RecordQuotaWaitNote not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) RecordCommandPlan(context.Context, int64, string, storage.WebhookCommandPlan) error {
+	return errors.New("RecordCommandPlan not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string) error {
+	return errors.New("MarkCommandCommentPosting not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) MarkCommandCommentPosted(context.Context, int64, string, int64) error {
+	return errors.New("MarkCommandCommentPosted not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {

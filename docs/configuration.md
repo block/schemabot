@@ -1327,8 +1327,12 @@ second and spend the new quota down to the reserve. For three hours after the
 event arrived that wait does not use up its retry attempts. After those three
 hours each refusal uses one of the event's five attempts, so an event the quota
 keeps refusing at every hourly reset stops being retried about eight hours
-after it arrived, and its check stays failing until the next push or check
-re-run. A read refused while one database is being planned still fails that
+after it arrived. When finding a pull request's configs is refused anywhere
+that retry does not cover, such as that last attempt, a command checked against
+the PR database limit, or a checks backfill run with planning, SchemaBot plans
+the pull request again after the reset instead, so its check does not wait for
+a push or a check re-run. A checks backfill run without planning leaves the plan
+to the operator, so its check asks for a re-run after the reset. A read refused while one database is being planned still fails that
 plan until the next push or check re-run.
 
 GitHub's own primary rate limit is handled the same way, whether or not
@@ -1835,10 +1839,17 @@ pass that fails logs at error level and the next interval tries again. The two
 tables are purged independently, so a failure on one does not stop the other.
 
 Read a dry run's log line before turning deletion on: set `enabled: true`, let a
-pass run, and check `rows_would_delete` for each table, `webhook_events` and,
-when you set `apply_logs`, `apply_logs`. Each count has one minute to finish; a
-table whose count runs out of time logs a warning that the pass has no figure
-for it, rather than a count of zero, and the other table is still counted.
+pass run, and check `rows_would_delete` on the
+`storage retention dry run complete` line for each table, `webhook_events` and,
+when you set `apply_logs`, `apply_logs`. The figure is an estimate as of that
+pass: rows keep aging into the window, so a later pass can delete more or
+fewer. Each count has one minute to finish. A table whose count runs out of
+time logs a warning that its count is unavailable for that pass, with no
+`rows_would_delete` at all rather than a count of zero, and the other table is
+still counted. Once `dry_run: false` is set, each table's pass logs
+`storage retention pass complete` with `rows_deleted` instead, or
+`storage retention pass stopped at its batch cap` when a backlog is left for
+the next pass.
 
 ### Apply log window
 
