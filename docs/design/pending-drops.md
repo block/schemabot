@@ -350,8 +350,9 @@ return a production copy: the control plane refuses a copy whose apply ran in
 another environment. It authorizes the caller against the apply's database in
 the requested environment, holds that database's apply target, and calls
 `RestorePendingDrop` with the ID. The data plane rechecks the record under the
-cleanup lock, as it does for a restore by name. Databases that share a server
-list the same copy, which counts once. An ID found on no copy, or on more than
+cleanup lock, as it does for a restore by name. Databases routed to the same
+deployment and target reach one server, which is listed once. An ID found on
+no copy, or on more than
 one, is refused, and so is the lookup when any quarantine of the environment
 cannot be read, since a partial search could miss the copy.
 

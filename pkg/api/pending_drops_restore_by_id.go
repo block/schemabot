@@ -17,16 +17,19 @@ import (
 //
 // The pending drops database belongs to a server, not to a SchemaBot
 // database, so the copy is looked for in the quarantine of every MySQL
-// database the environment executes against. Databases that share a server
-// list the same copy, which is one match. The database comes from the apply
-// the copy's record names, never from where the copy was listed, so the
-// caller authorizes the restore against the database that owns the table.
-// Any quarantine that cannot be read fails the lookup: a partial search could
-// miss the copy, or miss a second copy with the same ID.
+// database the environment executes against. Routes with the same deployment
+// and target reach the same server, so that server is listed once. Routes
+// that differ are listed apart and count apart, even when they return the
+// same record: SchemaBot cannot prove they reach one server, so a match on
+// each is two copies and the ID is refused as ambiguous. The database comes
+// from the apply the copy's record names, never from where the copy was
+// listed, so the caller authorizes the restore against the database that owns
+// the table. Any quarantine that cannot be read fails the lookup: a partial
+// search could miss the copy, or miss a second copy with the same ID.
 func (s *Service) pendingDropDatabase(ctx context.Context, environment, dropID string) (string, error) {
 	type match struct{ table, applyID string }
 	var matches []match
-	searched := 0
+	searched := map[string]bool{}
 	databases := s.config.DatabaseConfigs()
 	for _, database := range slices.Sorted(maps.Keys(databases)) {
 		dbConfig := databases[database]
@@ -41,6 +44,12 @@ func (s *Service) pendingDropDatabase(ctx context.Context, environment, dropID s
 			return "", fmt.Errorf("resolve targets for %s/%s to find pending drop %s: %w", database, environment, dropID, err)
 		}
 		for _, target := range targets {
+			server := target.Deployment + "/" + target.Target
+			if searched[server] {
+				s.logger.Debug("quarantine already searched through another database on the same route",
+					"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target, "drop_id", dropID)
+				continue
+			}
 			listed, err := s.listTargetPendingDrops(ctx, database, environment, target)
 			if err != nil {
 				s.logger.Error("restore by drop ID failed because a quarantine could not be read; nothing was restored",
@@ -50,20 +59,16 @@ func (s *Service) pendingDropDatabase(ctx context.Context, environment, dropID s
 					"SchemaBot could not read the quarantine of %s/%s, so it cannot tell where %s is. Restore it by table name with -d instead.",
 					database, environment, dropID)
 			}
-			searched++
+			searched[server] = true
 			for _, copied := range listed.Copies {
-				if copied.DropID != dropID {
-					continue
-				}
-				found := match{table: strings.ToLower(copied.Table), applyID: copied.ApplyID}
-				if !slices.Contains(matches, found) {
-					matches = append(matches, found)
+				if copied.DropID == dropID {
+					matches = append(matches, match{table: strings.ToLower(copied.Table), applyID: copied.ApplyID})
 				}
 			}
 		}
 	}
 	s.logger.Info("looked up pending drop by ID",
-		"environment", environment, "drop_id", dropID, "targets_searched", searched, "matches", len(matches))
+		"environment", environment, "drop_id", dropID, "servers_searched", len(searched), "matches", len(matches))
 
 	switch len(matches) {
 	case 0:
