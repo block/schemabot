@@ -506,7 +506,7 @@ func writeShardKeyspaceSections(sb *strings.Builder, data ShardedApplyData, form
 	placed := make(map[string]bool, len(keyspaces))
 	for _, ks := range keyspaces {
 		placed[ks.Keyspace] = true
-		fmt.Fprintf(sb, "\n#### Keyspace %s\n\n", inlineCode(ks.Keyspace))
+		fmt.Fprintf(sb, "\n#### Keyspace %s\n\n", ui.CodeSpan(ks.Keyspace))
 		for _, t := range ks.Tables {
 			writeShardedTableLine(sb, t, budget, func() {
 				writeShardedTableDDL(sb, shardedTableDDLGroups(ks, t.Table), len(ks.Shards), formatter, budget)
@@ -722,7 +722,7 @@ func writeShardedTableLine(sb *strings.Builder, t ShardedTableStatus, budget *dd
 			}
 			phrase += fmt.Sprintf(" — applied on %d of %d shards", landed, total)
 		}
-		line := fmt.Sprintf("**%s**: %s", inlineCode(t.Table), phrase)
+		line := fmt.Sprintf("**%s**: %s", ui.CodeSpan(t.Table), phrase)
 		if status == state.Task.Completed && len(t.Shards) > 1 {
 			line += fmt.Sprintf(" (%d shards)", len(t.Shards))
 		}
@@ -761,7 +761,7 @@ func writeShardedTablePhaseProgress(sb *strings.Builder, t ShardedTableStatus, w
 		parts[i] = s.part()
 	}
 	pct := presentation.ShardedPhasePercent(parts, t.shardTotal()-len(t.Shards), t.RowsCopied, t.RowsTotal, t.RowsTotalPlanned)
-	fmt.Fprintf(sb, "**%s**: %s %d%%\n", inlineCode(t.Table), ui.ProgressBarRowCopy(pct), pct)
+	fmt.Fprintf(sb, "**%s**: %s %d%%\n", ui.CodeSpan(t.Table), ui.ProgressBarRowCopy(pct), pct)
 	writeDDL()
 	writeShardedRowsAndETA(sb, t)
 }
@@ -774,7 +774,7 @@ func writeShardedTablePhaseProgress(sb *strings.Builder, t ShardedTableStatus, w
 // renders as a floor; nothing claims to describe shards that have not started.
 func writeShardedTableCopyProgress(sb *strings.Builder, t ShardedTableStatus, writeDDL func()) {
 	r := presentation.ReadInFlightTable(shardedTableFacts(t))
-	fmt.Fprintf(sb, "**%s**: %s\n", inlineCode(t.Table), r.Headline())
+	fmt.Fprintf(sb, "**%s**: %s\n", ui.CodeSpan(t.Table), r.Headline())
 	writeDDL()
 	writeTableDetails(sb, r.Details)
 }

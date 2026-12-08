@@ -350,7 +350,7 @@ reason's mentions as code (`codeMentionTags`, `pkg/webhook/templates/fence.go`);
 fences sized past any backtick run in their content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
 table, namespace, keyspace, shard, schema path, database, check name — flattened to one line and
-delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exercised across
+delimited past any backtick run inside it (`ui.CodeSpan` in `pkg/ui/format.go`, exercised across
 its rendering surfaces by `pkg/webhook/templates/hostile_identifier_test.go`), and the prose
 escaper that writes a mention as code and a character reference as text (`escapeProse` in
 `pkg/webhook/templates/fence.go`), applied to a lint or unsafe change reason that quotes such

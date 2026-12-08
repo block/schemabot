@@ -7,7 +7,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -106,7 +105,7 @@ type storedPlanRef struct {
 // to the plan's environment so a wrapper that routes by environment reaches
 // the server that stored it.
 func (p storedPlanRef) listCommand() string {
-	return inlineCode(cliCommand(p.cliName, "list-plans "+environmentFlag(p.environment)+" "+p.id))
+	return ui.CodeSpan(cliCommand(p.cliName, "list-plans "+environmentFlag(p.environment)+" "+p.id))
 }
 
 // runVerb agrees "run" with the number of environments it follows.
@@ -349,7 +348,7 @@ func targetGroupPlanScope(members []string) (scope, note string) {
 	if len(members) <= 1 {
 		return " for this target", ""
 	}
-	return " for " + inlineCode(members[0]), "every target in this group runs the same DDL"
+	return " for " + ui.CodeSpan(members[0]), "every target in this group runs the same DDL"
 }
 
 // soleTargetGroupPlanScope is how a pointer marker qualifies the plan it names
@@ -361,7 +360,7 @@ func soleTargetGroupPlanScope(members []string, unreported int) (scope, note str
 	if len(members) == 0 {
 		return "", ""
 	}
-	scope = " for " + inlineCode(members[0])
+	scope = " for " + ui.CodeSpan(members[0])
 	switch {
 	case len(members) == 1:
 		return scope, ""
@@ -673,41 +672,18 @@ func maxBacktickRun(content string) int {
 	return longest
 }
 
-// inlineCode renders an identifier the PR author chose — a table, namespace,
-// keyspace, or check name — as a markdown code span the identifier cannot
-// break out of. Control and format characters are removed and whitespace runs
-// collapse to one space, so the name stays on one line and cannot start a
-// fence or a heading of its own; the delimiter is a backtick run longer than
-// any run inside the name, padded with a space on each side when the name
-// contains a backtick so it never touches the delimiter. An empty name renders
-// as a span holding one space rather than an unbalanced pair of backticks.
-func inlineCode(name string) string {
-	flat := flattenIdentifier(name)
-	if flat == "" {
-		// An empty span has no delimiters to balance, so a lone pair of
-		// backticks would read as an unmatched run; a single space keeps the
-		// span visible and closed.
-		flat = " "
-	}
-	delimiter := strings.Repeat("`", maxBacktickRun(flat)+1)
-	if strings.ContainsRune(flat, '`') {
-		flat = " " + flat + " "
-	}
-	return delimiter + flat + delimiter
-}
-
 // flattenIdentifier keeps an identifier the PR author chose on one line:
 // control and format characters are removed and whitespace runs, line breaks
 // included, collapse to one space.
 func flattenIdentifier(name string) string {
-	return strings.Join(strings.Fields(presentation.StripControlText(name)), " ")
+	return strings.Join(strings.Fields(ui.StripControlText(name)), " ")
 }
 
-// inlineCodeCell is inlineCode for a table cell: the cell separator is
+// inlineCodeCell is ui.CodeSpan for a table cell: the cell separator is
 // escaped, which GFM honours inside a code span, so the name cannot split the
 // row and still reads as written.
 func inlineCodeCell(name string) string {
-	return strings.ReplaceAll(inlineCode(name), "|", `\|`)
+	return strings.ReplaceAll(ui.CodeSpan(name), "|", `\|`)
 }
 
 // mentionPattern matches the body of what GitHub notifies as a user or team

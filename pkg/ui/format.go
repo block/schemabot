@@ -503,12 +503,41 @@ var (
 	quotedTokenWithSuffix  = regexp.MustCompile(`"((?:[A-Za-z0-9_$.(),']|"")+(?: (?:unsigned|signed|zerofill|precision|varying|DESC))+)"`)
 )
 
-// CodeSpan wraps content in a markdown inline code span. Content that itself
+// ansiEscapeRe matches ANSI terminal escape sequences (colors, cursor
+// movement) that some tools embed in their error output.
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+
+// StripControlText removes ANSI escape sequences and control and format
+// characters (including bidi overrides usable for visual spoofing) from
+// untrusted text, keeping newlines and tabs.
+func StripControlText(msg string) string {
+	msg = ansiEscapeRe.ReplaceAllString(msg, "")
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, msg)
+}
+
+// CodeSpan writes a name as a markdown inline code span that the name cannot
+// break out of. Control and format characters are removed and whitespace runs,
+// line breaks included, collapse to one space, so the name stays on one line
+// and cannot start a fence or a heading of its own. Content that itself
 // contains backticks (SQL fragments quote identifiers with them, doubling any
 // backtick embedded in a name) needs a delimiter run longer than the longest
-// backtick run in the content, plus padding spaces, or the span would close
-// mid-content.
+// backtick run in the content, plus a padding space on each side, or the span
+// would close mid-content. A name with nothing left renders as a span holding
+// one space, because a bare pair of backticks reads as literal text rather
+// than as an empty span.
 func CodeSpan(content string) string {
+	content = strings.Join(strings.Fields(StripControlText(content)), " ")
+	if content == "" {
+		return "` `"
+	}
 	if !strings.Contains(content, "`") {
 		return "`" + content + "`"
 	}
