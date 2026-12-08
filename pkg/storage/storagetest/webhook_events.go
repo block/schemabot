@@ -418,6 +418,47 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		assert.Nil(t, reopened.CompletedAt)
 	})
 
+	// Each reopen resets the attempt count, so the row keeps its own count of
+	// reopens. It survives every reopen and every finish, which is what lets
+	// the driver bound how many attempt budgets a delivery spends in total. A
+	// duplicate of a delivery still in flight is not a reopen and is not
+	// counted.
+	t.Run("Create_CountsEveryReopen", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		createEvent(t, store, newEvent("delivery-reopen-count"))
+		created, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-reopen-count")
+		require.NoError(t, err)
+		require.NotNil(t, created)
+		assert.Zero(t, created.Reopens, "a fresh delivery has not been reopened")
+
+		inserted, err := store.WebhookEvents().Create(ctx, newEvent("delivery-reopen-count"))
+		require.NoError(t, err)
+		require.False(t, inserted, "a duplicate of a pending delivery is deduplicated")
+
+		for reopen := 1; reopen <= 3; reopen++ {
+			claimed := claimExpecting(t, store, "delivery-reopen-count")
+			require.Equal(t, reopen-1, claimed.Reopens, "the claim carries the reopen count to the driver")
+			if reopen%2 == 0 {
+				require.NoError(t, store.WebhookEvents().MarkFailedPermanent(ctx, claimed.ID, claimed.LeaseToken, "dead-lettered"))
+			} else {
+				require.NoError(t, store.WebhookEvents().MarkFailed(ctx, claimed.ID, claimed.LeaseToken, "attempts exhausted", nil))
+			}
+
+			inserted, err := store.WebhookEvents().Create(ctx, newEvent("delivery-reopen-count"))
+			require.NoError(t, err)
+			require.True(t, inserted)
+
+			reopened, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-reopen-count")
+			require.NoError(t, err)
+			require.NotNil(t, reopened)
+			assert.Equal(t, storage.WebhookEventPending, reopened.State)
+			assert.Zero(t, reopened.Attempts, "a reopen starts a fresh attempt budget")
+			assert.Equal(t, reopen, reopened.Reopens)
+		}
+	})
+
 	t.Run("ConcurrentClaim_SingleClaimerWins", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

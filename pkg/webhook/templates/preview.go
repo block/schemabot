@@ -1918,6 +1918,19 @@ func PreviewCommentStoppedAfterStart() string {
 	})
 }
 
+// PreviewCommentStoppedAfterStartResumed renders the reply to a start that a
+// later stop refused, when a start sent after that stop has already resumed
+// the schema change: the reply says so and offers no start.
+func PreviewCommentStoppedAfterStartResumed() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Start,
+		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.",
+	})
+}
+
 // PreviewCommentMissingEnv renders the "missing -e flag" error comment.
 func PreviewCommentMissingEnv() string {
 	return RenderMissingEnv(action.Plan)

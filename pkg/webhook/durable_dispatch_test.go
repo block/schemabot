@@ -134,6 +134,7 @@ func (s *recordingWebhookEventStore) Create(_ context.Context, event *storage.We
 			existing.State == storage.WebhookEventCompleted || existing.State == storage.WebhookEventSuperseded {
 			existing.State = storage.WebhookEventPending
 			existing.Attempts = 0
+			existing.Reopens++
 			existing.Payload = append([]byte(nil), event.Payload...)
 			existing.LeaseOwner = ""
 			existing.LeaseToken = ""

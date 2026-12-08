@@ -320,7 +320,15 @@ func (h *Handler) recoveryTargetCovered(ctx context.Context, store storage.Webho
 		// records the actual target.
 		return observed == nil, nil
 	}
-	// Only work still queued or processing covers a context not yet observed.
-	// An older completed recovery cannot cover a later same-SHA return.
-	return queued.State == storage.WebhookEventPending || queued.State == storage.WebhookEventProcessing, nil
+	// Work still queued or processing covers a context not yet observed. An
+	// older completed recovery cannot cover a later same-SHA return. A
+	// dead-lettered recovery for this context covers it, as a dead letter
+	// covers its head: the driver ended its recoveries, and when that happened
+	// before the run recorded the target, reopening it here would undo that.
+	switch queued.State {
+	case storage.WebhookEventPending, storage.WebhookEventProcessing, storage.WebhookEventFailedPermanent:
+		return true, nil
+	default:
+		return false, nil
+	}
 }

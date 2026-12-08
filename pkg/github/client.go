@@ -652,6 +652,13 @@ func (ic *InstallationClient) InstallationID() int64 {
 	return ic.installationID
 }
 
+// SetInstallationIDForTest scopes a client built by NewInstallationClient to
+// an installation, as ForInstallation does, so tests of work scheduled for
+// the same installation can see which one it is.
+func (ic *InstallationClient) SetInstallationIDForTest(installationID int64) {
+	ic.installationID = installationID
+}
+
 // SetConfigDirHints provides the configured schema directories that may serve
 // a repo, used by config discovery when GitHub truncates the repository tree.
 // Production clients receive this from the parent Client (WithConfigDirHints);
@@ -777,6 +784,19 @@ func IsNotFoundError(err error) bool {
 	return false
 }
 
+// InstallationTokenStatus returns the HTTP status GitHub answered with when
+// the client could not mint the installation token a request needed, and
+// whether the error is such a failure. A 404 means the installation no
+// longer exists. A failure to reach GitHub at all carries no status and is
+// classified by IsUnavailableError instead.
+func InstallationTokenStatus(err error) (int, bool) {
+	var tokenErr *ghinstallation.HTTPError
+	if !errors.As(err, &tokenErr) || tokenErr.Response == nil {
+		return 0, false
+	}
+	return tokenErr.Response.StatusCode, true
+}
+
 // IsRejectedRequestError reports whether GitHub answered the request with a
 // client error that repeating the same request will not change: a 4xx other
 // than 404, which callers handle as "gone", and other than the statuses
@@ -870,26 +890,16 @@ func (ic *InstallationClient) readGraphQL(ctx context.Context, payload []byte, o
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := ic.client.Client().Do(req)
 	if err != nil {
-		return classifyGraphQLTransportError(err)
+		return classifyGitHubAPIError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return graphQLEndpointStatusError(resp)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decode response: %w", classifyGraphQLTransportError(err))
+		return fmt.Errorf("decode response: %w", classifyGitHubAPIError(err))
 	}
 	return nil
-}
-
-// classifyGraphQLTransportError marks a dropped connection, which surfaces as
-// an end-of-file error from the request or the body, as GitHub being
-// unavailable, and otherwise classifies the error as a REST read would.
-func classifyGraphQLTransportError(err error) error {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return &githubUnavailableError{err: err}
-	}
-	return classifyGitHubAPIError(err)
 }
 
 // IsUnavailableError returns true when the error chain contains a GitHub API
@@ -913,6 +923,11 @@ func isGitHubUnavailable(err error) bool {
 		return true
 	}
 	if isGitHubSecondaryRateLimited(err) {
+		return true
+	}
+	// A connection dropped before or during the answer surfaces as an
+	// end-of-file error from the request or the body.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 
@@ -1711,7 +1726,7 @@ func (ic *InstallationClient) fetchPRFiles(ctx context.Context, repo string, pr 
 		opts.Page = readResult.resp.NextPage
 	}
 
-	scope := ic.schemaSymlinkScope(repo)
+	scope := ic.managedConfigScope(repo)
 	if !slices.ContainsFunc(allFiles, func(file PRFile) bool { return mayBeSchemaSymlink(file, scope) }) {
 		// Every path is named like a schema input, changed by more than one
 		// line, or outside every configured schema directory, so none can be
@@ -1772,7 +1787,7 @@ func (ic *InstallationClient) FetchChangedFilesBetween(ctx context.Context, repo
 	}
 	// The comparison is linear, so base is the commit the change was made
 	// from.
-	if err := ic.markSymlinks(ctx, repo, ChangeRange{Base: base, Head: head}, files, ic.schemaSymlinkScope(repo)); err != nil {
+	if err := ic.markSymlinks(ctx, repo, ChangeRange{Base: base, Head: head}, files, ic.managedConfigScope(repo)); err != nil {
 		return nil, fmt.Errorf("find which files changed between %s and %s in %s are symlinks: %w", base, head, repo, err)
 	}
 	return files, nil
@@ -1807,21 +1822,31 @@ func (s pathScope) contains(p string) bool {
 	return !s.bounded || pathInsideAny(p, s.dirs)
 }
 
-// schemaSymlinkScope returns where a changed path can be a schema symlink in
-// repo. A schema symlink sits in a config directory or under its schema root,
-// which stays inside the config directory, and every config directory a
-// database accepts from the repo lies in one of the database's configured
-// schema directories. So when the server's directory configuration provably
-// covers every config location for the repo, a path outside those
-// directories is not a schema symlink, and its mode is never read. Without
-// such configuration every path is admitted.
-func (ic *InstallationClient) schemaSymlinkScope(repo string) pathScope {
+// rulesOutConfigsAbove reports whether no config this server manages can sit
+// at or above p: the server's directories bound every config location for the
+// repository, and p lies outside all of them. A scope with no directories rules
+// out nothing, because then no database the repository may manage names a
+// directory, and the source policy keeps every config the repository holds.
+func (s pathScope) rulesOutConfigsAbove(p string) bool {
+	return s.bounded && len(s.dirs) > 0 && !pathInsideAny(p, s.dirs)
+}
+
+// managedConfigScope returns the directories a config this server manages can
+// live in for repo. Every config directory a database accepts from the repo
+// lies in one of the database's configured schema directories, and a schema
+// symlink sits in a config directory or under its schema root, which stays
+// inside the config directory. So when the server's directory configuration
+// provably covers every config location for the repo, a path outside those
+// directories is not a schema symlink, its mode is never read, and a walk up
+// from a removed schema file there finds no config this server manages (see
+// FindConfigsForPRFiles). Without such configuration every path is admitted.
+func (ic *InstallationClient) managedConfigScope(repo string) pathScope {
 	if ic.configDirHints == nil {
 		return pathScope{}
 	}
 	dirs, exhaustive := ic.configDirHints.SchemaDirHintsForRepo(repo)
 	if !exhaustive {
-		ic.logger.Debug("a database accepts configs from the repository outside any configured schema directory, so every changed path that could be a symlink is read",
+		ic.logger.Debug("a database accepts configs from the repository outside any configured schema directory, so every changed path that could be a symlink is read and every directory above a changed schema file is probed",
 			"repo", repo, "schema_dirs", len(dirs))
 		return pathScope{}
 	}
@@ -2059,7 +2084,11 @@ func (ic *InstallationClient) nearestConfigDir(ctx context.Context, repo, ref, d
 // directory, or "" when the target could not be resolved.
 func (ic *InstallationClient) symlinkTargetIsDirectory(ctx context.Context, repo, ref, linkPath string, entry TreeEntry, levelCache map[string][]TreeEntry) (isDirectory bool, targetDir string, err error) {
 	for range maxSymlinkHops {
-		target, err := ic.FetchBlobContent(ctx, repo, entry.SHA)
+		// Links that name the same target share one blob, so a read is kept
+		// by SHA for every link in the change and for later passes.
+		target, err := ic.cachedBlobContent(ctx, repo, entry.SHA, func(ctx context.Context) (string, error) {
+			return ic.FetchBlobContent(ctx, repo, entry.SHA)
+		})
 		if err != nil {
 			return false, "", fmt.Errorf("read the target of symlink %s: %w", linkPath, err)
 		}

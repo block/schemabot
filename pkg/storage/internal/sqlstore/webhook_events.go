@@ -17,7 +17,7 @@ import (
 
 const webhookEventColumns = `id, provider, delivery_id, event, action, repository, pull_request, head_sha, tenant_id,
 	payload, state, attempts, lease_owner, lease_token, lease_expires_at, retry_after, last_error,
-	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at,
+	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at, reopens,
 	command_plan_id, command_prior_pending_plan_id, command_lock_owner,
 	command_comment_posting_at, command_comment_posted_at, command_comment_id`
 
@@ -170,11 +170,14 @@ func (s *webhookEventStore) Create(ctx context.Context, event *storage.WebhookEv
 // claimable immediately rather than re-deferred. It also clears
 // quota_wait_noted_at, so a reopened delivery that waits for the GitHub quota
 // tells the pull request again, and the command progress, so the reopened
-// delivery plans afresh rather than resuming the earlier attempt's plan.
+// delivery plans afresh rather than resuming the earlier attempt's plan. It
+// counts the reopen in reopens, the one record of how many attempt budgets the
+// delivery has spent, which the driver reads to bound the recoveries of a head
+// whose plan keeps failing.
 func (s *webhookEventStore) reopenTerminalWebhookEvent(ctx context.Context, provider, deliveryID, payload string, receivedAt time.Time) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events
-		SET state = ?, attempts = 0, payload = ?, received_at = ?,
+		SET state = ?, attempts = 0, reopens = reopens + 1, payload = ?, received_at = ?,
 			lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
 			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL,
 			`+clearWebhookCommandProgress+`, updated_at = NOW()
@@ -1075,7 +1078,7 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 		&event.ID, &event.Provider, &event.DeliveryID, &event.Event, &event.Action, &event.Repository, &event.PullRequest,
 		&event.HeadSHA, &event.TenantID, &event.Payload, &event.State, &event.Attempts,
 		&leaseOwner, &leaseToken, &leaseExpiresAt, &retryAfter, &lastError,
-		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt,
+		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt, &event.Reopens,
 		&commandPlanID, &commandPriorPendingPlanID, &commandLockOwner,
 		&commandCommentPostingAt, &commandCommentPostedAt, &commandCommentID,
 	)

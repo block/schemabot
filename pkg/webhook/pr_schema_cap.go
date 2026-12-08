@@ -18,19 +18,27 @@ import (
 )
 
 // prSchemaRefusalError is a refusal SchemaBot wrote for the person who ran the
-// plan, so a PR comment shows its words as they stand.
-type prSchemaRefusalError struct{ message string }
+// plan, so a PR comment shows its words as they stand. kind, when set, is the
+// broader refusal this one is a case of, so errors.Is matches both.
+type prSchemaRefusalError struct {
+	message string
+	kind    error
+}
 
 func (e *prSchemaRefusalError) Error() string { return e.message }
+func (e *prSchemaRefusalError) Unwrap() error { return e.kind }
 
 var (
 	errPRSchemaCapHeld = &prSchemaRefusalError{message: "SchemaBot planning is paused by the PR database limit"}
-	errPRSchemaMoved   = &prSchemaRefusalError{message: "the PR or database registrations changed during planning"}
+	errPRSchemaMoved   = &prSchemaRefusalError{message: "The pull request or its database registrations changed during planning, so SchemaBot stopped. Run the command again."}
 	// errPRSchemaHeadMoved is the errPRSchemaMoved a push causes. An auto-plan
 	// that meets it planned nothing for its head, so its delivery ends
 	// superseded rather than completed; a base, state, or registration change
 	// leaves the head the delivery carried still current.
-	errPRSchemaHeadMoved = fmt.Errorf("%w: the head commit moved", errPRSchemaMoved)
+	errPRSchemaHeadMoved = &prSchemaRefusalError{
+		message: "A new commit was pushed to the pull request during planning, so SchemaBot stopped. Run the command again.",
+		kind:    errPRSchemaMoved,
+	}
 )
 
 type prSchemaAdmission struct {
@@ -76,17 +84,17 @@ func (h *Handler) admitPRSchemaCommand(ctx context.Context, client *ghclient.Ins
 
 	// A durable apply command that fails here is retried, but its retry
 	// re-runs admission, not the auto-plan that releases a stored aggregate
-	// block, so a quota reserve refusal here asks the author to re-run the
-	// check rather than saying SchemaBot retries it.
+	// block, so a quota reserve refusal here queues a re-plan for the reset
+	// rather than relying on the command's retry.
 	discovery, err := h.cachedPRPlanDiscovery(ctx, client, key)
 	if err != nil {
-		h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, false)
+		h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, quotaResetQueuesReplan)
 		return prSchemaAdmission{}, err
 	}
 	if discovery == nil {
 		discovery, err = h.readPRPlanDiscovery(ctx, client, repo, pr, info, "schema cap", "")
 		if err != nil {
-			h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, false)
+			h.postConfigDiscoveryFailure(ctx, client, repo, pr, info.HeadSHA, err, quotaResetQueuesReplan)
 			return prSchemaAdmission{}, err
 		}
 		if len(discovery.unmanagedFiles) > 0 {

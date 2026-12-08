@@ -22,6 +22,7 @@ CREATE TABLE `webhook_events` (
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `quota_wait_noted_at` datetime DEFAULT NULL,
+  `reopens` int unsigned NOT NULL DEFAULT '0',
   `command_plan_id` varchar(255) DEFAULT NULL,
   `command_prior_pending_plan_id` varchar(255) DEFAULT NULL,
   `command_lock_owner` varchar(255) DEFAULT NULL,
