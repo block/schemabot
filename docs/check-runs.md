@@ -693,6 +693,13 @@ Which PRs get re-planned:
 - A re-plan that fails, for example because the PR's DDL no longer fits the
   new schema, blocks the PR with `schema_changed_replan_failed`. See
   [Blocking Reasons](#blocking-reasons).
+- A re-plan whose statements differ from the plan the PR shows posts a new
+  plan comment for the environment at the bottom of the PR. A PR branched
+  before the apply plans to undo it, such as dropping the columns it added,
+  and the new comment shows those statements before anyone applies. It
+  replaces the PR's earlier comment for that environment alone; a comment
+  covering several environments stays until a plan of a new commit replaces
+  it. A re-plan with the statements the PR already shows posts nothing.
 
 If GitHub is down during steps 5 and 6, the request is retried. Until the last
 attempt fails, PR 101's stored check and its Check Run keep their old result.
