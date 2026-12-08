@@ -178,9 +178,9 @@ func TestEngine_Plan_ForeignKeyTablesAboveBound(t *testing.T) {
 	changes := planForeignKeyPair(t, dsn, byteBoundPolicyMetadata(1))
 
 	assert.Equal(t, engine.ExecutionModeBlocked, changes["fk_owners"].ExecutionMode)
-	assert.Equal(t, "tables with existing foreign key constraints are not supported, "+
-		"and the schema change engine cannot make the change with native MySQL DDL either, because it changes the type of column `created_at`; "+
-		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes; raise direct_execution.max_table_bytes to change a table this size, then plan again",
+	assert.Equal(t, "tables with existing foreign key constraints are not supported"+
+		". The change also changes the type of column `created_at`, so MySQL would have to copy the table"+
+		". Direct execution only changes tables up to 1 B of data and indexes. Raise `direct_execution.max_table_bytes` and plan again.",
 		changes["fk_owners"].ModeReason)
 	for _, table := range []string{"fk_groups", "fk_standalone"} {
 		assert.Empty(t, changes[table].ExecutionMode, "table %s", table)
@@ -233,9 +233,9 @@ func TestEngine_Plan_ForeignKeyChildReorderAboveBoundBlocked(t *testing.T) {
 	change := changes["fk_owners"]
 	assert.Contains(t, change.DDL, "AFTER")
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
-	assert.Regexp(t, "^tables with existing foreign key constraints are not supported, "+
-		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `(group_id|created_at)`; "+
-		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes; raise direct_execution\\.max_table_bytes to change a table this size, then plan again$",
+	assert.Regexp(t, "^tables with existing foreign key constraints are not supported"+
+		". The change also moves column `(group_id|created_at)`, so MySQL would have to copy the table"+
+		". Direct execution only changes tables up to 1 B of data and indexes. Raise `direct_execution\\.max_table_bytes` and plan again.$",
 		change.ModeReason)
 }
 
@@ -290,9 +290,9 @@ func TestEngine_Plan_ForeignKeyChildAddColumnAtRowVersionLimitBlocked(t *testing
 	change := changes["fk_owners"]
 	assert.Contains(t, change.DDL, "ADD COLUMN `note`")
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
-	assert.Equal(t, "tables with existing foreign key constraints are not supported, "+
-		"and the schema change engine cannot make the change with native MySQL DDL either, because it adds or drops a column on a table that has used all 64 instant row versions MySQL "+version+" allows; "+
-		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes; raise direct_execution.max_table_bytes to change a table this size, then plan again",
+	assert.Equal(t, "tables with existing foreign key constraints are not supported"+
+		". The change also adds or drops a column on a table that has used all 64 instant row versions MySQL "+version+" allows, so MySQL would have to copy the table"+
+		". Direct execution only changes tables up to 1 B of data and indexes. Raise `direct_execution.max_table_bytes` and plan again.",
 		change.ModeReason)
 }
 
@@ -396,10 +396,10 @@ func TestEngine_ExecuteAlterPhase_ForeignKeyChildReorderAboveBoundRefused(t *tes
 		directPolicy{Enabled: true, MaxTableBytes: 1})
 
 	require.Equal(t, engine.StateFailed, state)
-	assert.Equal(t, `Statement on table "fk_owners" cannot run on the schema change engine or directly: `+
-		"tables with existing foreign key constraints are not supported, "+
-		"and the schema change engine cannot make the change with native MySQL DDL either, because it moves column `group_id`; "+
-		"direct execution is enabled but the table is above the configured limit of 1 B of data and indexes; raise direct_execution.max_table_bytes to change a table this size, then plan again",
+	assert.Equal(t, "The statement on table `fk_owners` cannot run on the schema change engine or directly: "+
+		"tables with existing foreign key constraints are not supported"+
+		". The change also moves column `group_id`, so MySQL would have to copy the table"+
+		". Direct execution only changes tables up to 1 B of data and indexes. Raise `direct_execution.max_table_bytes` and plan again.",
 		errorMessage)
 	assert.Equal(t, before, columnOrder(t, db, "fk_owners"), "the child is untouched")
 	assert.Equal(t, "timestamp", columnType(t, db, "fk_standalone", "created_at"), "no other table ran")
@@ -526,10 +526,9 @@ func TestEngine_ExecuteAlterPhase_LockOnForeignKeyChildFailsBusy(t *testing.T) {
 		directPolicy{Enabled: true, MaxTableBytes: 100 << 20, LockAcquisitionTimeoutSeconds: lockWaitSeconds})
 
 	require.Equal(t, engine.StateFailed, state)
-	assert.Contains(t, errorMessage, `Table "fk_groups" is busy`)
-	assert.Contains(t, errorMessage, fmt.Sprintf("Each attempt waits up to %ds, and SchemaBot makes up to %d attempts,", lockWaitSeconds, directMaxAttempts))
-	assert.Contains(t, errorMessage, `The change can also wait for the metadata locks of "fk_owners", linked to "fk_groups" by a foreign key. SchemaBot never kills a transaction holding one of those, and stops at the first attempt that waits for one.`)
-	assert.Contains(t, errorMessage, `the server log names any session on "fk_groups" that blocked the change`)
+	assert.Contains(t, errorMessage, "`fk_groups` is busy")
+	assert.Contains(t, errorMessage, fmt.Sprintf("in up to %d tries of %ds each.", directMaxAttempts, lockWaitSeconds))
+	assert.Contains(t, errorMessage, "SYSTEM_USER sessions, or sessions holding a lock on the linked table `fk_owners`. Retry when the blocker finishes.")
 	assert.NotContains(t, errorMessage, "Lock wait timeout exceeded",
 		"the driver's own words are for the server log, not the pull request")
 

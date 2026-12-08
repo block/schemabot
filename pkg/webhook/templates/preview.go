@@ -558,8 +558,8 @@ func PreviewCommentPlanBlocked() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
-			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again"),
-			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again"),
+			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported. Direct execution is off for this database. Turn on `direct_execution` in its config, then plan again."),
+			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported. Direct execution is off for this database. Turn on `direct_execution` in its config, then plan again."),
 		),
 	})
 }

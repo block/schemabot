@@ -219,7 +219,7 @@ func TestRollbackCmd_BlockedPlanRefusesBeforeLock(t *testing.T) {
 	plan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
 		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{
 			TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` DROP INDEX `idx_status`;",
-			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "direct execution is enabled but the table's size is unavailable",
+			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size.",
 		}}}}}
 	endpoint, requests, applyOptions := rollbackAPIServer(t, plan)
 	var runErr error
@@ -228,7 +228,7 @@ func TestRollbackCmd_BlockedPlanRefusesBeforeLock(t *testing.T) {
 		runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
 	}))
 	assert.EqualError(t, runErr, "nothing was rolled back, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then run the rollback again.")
-	assert.Contains(t, output, "- orders: direct execution is enabled but the table's size is unavailable")
+	assert.Contains(t, output, "- orders: dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size.")
 	assert.Contains(t, output, "DROP INDEX `idx_status`")
 	assert.Contains(t, output, presentation.RollbackBlockedChangesRemedy, "the list ends on running the rollback again")
 	assert.Contains(t, output, "Cannot roll back: 1 change the engine refuses to execute")
@@ -307,7 +307,7 @@ func TestRollbackJSONOutput(t *testing.T) {
 		blockedPlan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
 			Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{
 				TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` DROP INDEX `idx_status`;",
-				ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "direct execution is enabled but the table's size is unavailable",
+				ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size.",
 			}}}}}
 		endpoint, requests, applyOptions := rollbackAPIServer(t, blockedPlan)
 		var runErr error
@@ -317,7 +317,7 @@ func TestRollbackJSONOutput(t *testing.T) {
 		}))
 		require.Error(t, runErr)
 		assert.NotErrorIs(t, runErr, ErrSilent)
-		assert.Equal(t, "nothing was rolled back, because the engine refuses to execute 1 change. The refused change and its reason:\n- orders: direct execution is enabled but the table's size is unavailable\nMake the fix its reason names, then run the rollback again.", runErr.Error(),
+		assert.Equal(t, "nothing was rolled back, because the engine refuses to execute 1 change. The refused change and its reason:\n- orders: dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size.\nMake the fix its reason names, then run the rollback again.", runErr.Error(),
 			"the error lists each refused table itself, since no plan is printed above it")
 		assert.Empty(t, strings.TrimSpace(output), "a refused rollback prints no plan before its JSON error")
 		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())

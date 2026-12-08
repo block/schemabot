@@ -137,7 +137,7 @@ func TestEveryUserMessagerIsRegistered(t *testing.T) {
 func unlistedBlockedPlanSample() usermsg.Messager {
 	plan := planWithTablesAndEngine("mysql", &apitypes.TableChangeResponse{
 		TableName: "orders", DDL: "ALTER TABLE `orders` DROP PRIMARY KEY", ChangeType: "alter",
-		ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "direct execution is enabled but the table's size is unavailable",
+		ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size.",
 	})
 	return func() *PlanBlockedError {
 		target := &PlanBlockedError{}
