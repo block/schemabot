@@ -111,6 +111,28 @@ func TestDurableWebhookDriverDeadLettersRecoveryWhoseBudgetIsSpent(t *testing.T)
 				return []*storage.Check{passing}
 			}(),
 		},
+		"recovery budget spent but the head's aggregate is still in progress": {
+			event: func(t *testing.T) *storage.WebhookEvent {
+				return synthesizedRecoveryEvent(t, maxSynthesizedRecoveryReopens)
+			},
+			storedChecks: func() []*storage.Check {
+				inProgress := failingAggregate("head-sha")
+				inProgress.Status, inProgress.Conclusion = checkStatusInProgress, ""
+				inProgress.BlockingReason, inProgress.ErrorMessage = "", ""
+				return []*storage.Check{inProgress}
+			}(),
+		},
+		"recovery budget spent but the head's check waits for the GitHub quota and promises a retry": {
+			event: func(t *testing.T) *storage.WebhookEvent {
+				return synthesizedRecoveryEvent(t, maxSynthesizedRecoveryReopens)
+			},
+			storedChecks: func() []*storage.Check {
+				quotaWait := failingAggregate("head-sha")
+				block := githubQuotaReservedBlockFor(time.Now().Add(30*time.Minute), true)
+				quotaWait.BlockingReason, quotaWait.ErrorMessage = block.blockingReason, block.message
+				return []*storage.Check{quotaWait}
+			}(),
+		},
 		"recovery budget spent but stored check state cannot be read": {
 			event: func(t *testing.T) *storage.WebhookEvent {
 				return synthesizedRecoveryEvent(t, maxSynthesizedRecoveryReopens)
@@ -157,6 +179,79 @@ func TestDurableWebhookDriverDeadLettersRecoveryWhoseBudgetIsSpent(t *testing.T)
 				require.FailNow(t, "expected the exhausted delivery to be marked failed")
 			}
 			require.Empty(t, store.failedPermanent, "the head's recoveries must continue")
+		})
+	}
+}
+
+// A handler without stored check state cannot see a blocking check on the
+// head, so it keeps recovering the head.
+func TestRecoveryContinuesWithoutStoredCheckState(t *testing.T) {
+	h := &Handler{logger: testLogger()}
+
+	assert.False(t, h.headShowsFailingCheck(t.Context(), synthesizedRecoveryEvent(t, maxSynthesizedRecoveryReopens)))
+}
+
+// A merge gate catch-up delivery shares the recovery GUID form, and the merge
+// gate reopens it once per retry of its request. It must stay under the
+// recovery budget, or the budget would dead-letter a delivery whose job is to
+// correct a Check Run that still shows a stale result.
+func TestMergeGateCatchUpReopensStayUnderRecoveryBudget(t *testing.T) {
+	assert.Less(t, storage.MaxMergeGateAttempts-1, maxSynthesizedRecoveryReopens)
+}
+
+// A recovery whose driver died on its final attempt is marked failed by the
+// stuck-row sweep, not by the driver, so the recovery budget is also applied
+// when the reconciler would reopen it. Once the budget is spent and the head
+// shows a blocking check, the row is left failed and the head is not
+// re-planned. With budget left, or with no blocking check on the head, the row
+// is reopened as before.
+func TestRecoverySynthesisAppliesTheBudgetToARecoveryTheSweepEnded(t *testing.T) {
+	headSHA := "head-sha"
+	for name, tc := range map[string]struct {
+		reopens      int
+		storedChecks []*storage.Check
+		wantReopened bool
+	}{
+		"budget spent with a blocking check on the head": {
+			reopens:      maxSynthesizedRecoveryReopens,
+			storedChecks: []*storage.Check{failingAggregate(headSHA)},
+		},
+		"budget left": {
+			reopens:      maxSynthesizedRecoveryReopens - 1,
+			storedChecks: []*storage.Check{failingAggregate(headSHA)},
+			wantReopened: true,
+		},
+		"budget spent but no blocking check on the head": {
+			reopens:      maxSynthesizedRecoveryReopens,
+			wantReopened: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			events := newRecordingWebhookEventStore()
+			guid := synthesizedDeliveryGUID("octocat/hello-world", 7, headSHA)
+			_, err := events.Create(t.Context(), &storage.WebhookEvent{
+				Provider: storage.ProviderGitHub, DeliveryID: guid, Event: "pull_request", Action: webhookReconcileSynthesizedAction,
+				Repository: "octocat/hello-world", PullRequest: 7, HeadSHA: headSHA, TenantID: "12345",
+			})
+			require.NoError(t, err)
+			row := events.events[storage.ProviderGitHub+":"+guid]
+			row.State = storage.WebhookEventFailed
+			row.Attempts = maxDurableWebhookAttempts
+			row.Reopens = tc.reopens
+			row.LastError = webhookReconcileStuckReason
+			service := api.New(&durableWebhookTestStorage{webhookEvents: events, checks: &foldCheckStore{byPR: tc.storedChecks}}, &api.ServerConfig{}, nil, testLogger())
+			h := NewHandler(service, &fakeClientFactory{}, nil, testLogger(), WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
+
+			inserted, resynthesized, err := h.synthesizeMissingHeadDelivery(t.Context(), "octocat/hello-world", 7, headSHA, 12345)
+
+			require.NoError(t, err)
+			assert.True(t, resynthesized)
+			assert.Equal(t, tc.wantReopened, inserted)
+			want := storage.WebhookEventFailed
+			if tc.wantReopened {
+				want = storage.WebhookEventPending
+			}
+			assert.Equal(t, want, events.events[storage.ProviderGitHub+":"+guid].State)
 		})
 	}
 }

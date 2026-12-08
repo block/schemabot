@@ -869,9 +869,26 @@ func (h *Handler) synthesizeMissingHeadDelivery(ctx context.Context, repo string
 			return false, false, fmt.Errorf("check for prior synthesized delivery %s for %s#%d@%s: %w", guid, repo, pr, headSHA, err)
 		}
 		resynthesized = prior != nil
+		if prior != nil && recoveryEndedWithoutDeadLetter(prior) && h.headShowsFailingCheck(ctx, prior, "source", "recovery_synthesis") {
+			// The driver applies the recovery budget when a recovery runs out
+			// of attempts. A recovery whose driver died on its final attempt,
+			// such as one whose plan keeps killing the process, is marked
+			// failed by the stuck-row sweep instead and never reaches that
+			// check, so it is applied here, before the row would be reopened.
+			h.logger.Warn("not reopening a recovery delivery whose head failed to plan on every recovery its budget allows; the head's blocking check keeps the merge blocked until the SchemaBot check is re-run or a commit is pushed",
+				"repo", repo, "pr", pr, "head_sha", headSHA, "delivery_id", guid, "reopens", prior.Reopens, "last_error", prior.LastError)
+			return false, true, nil
+		}
 	}
 	inserted, err = h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, pr, headSHA, installationID, nil)
 	return inserted, resynthesized, err
+}
+
+// recoveryEndedWithoutDeadLetter reports whether a recovery row ended failed
+// with its recovery budget spent, so reopening it would start a recovery the
+// budget does not allow.
+func recoveryEndedWithoutDeadLetter(prior *storage.WebhookEvent) bool {
+	return prior.State == storage.WebhookEventFailed && recoveryBudgetSpent(prior)
 }
 
 // enqueueSynthesizedHeadDelivery enqueues a pull_request-equivalent inbox row

@@ -58,7 +58,10 @@ const (
 	// next starts on a later scan, so at the default reconcile interval the
 	// recoveries span several hours: long enough to outlast a GitHub outage,
 	// well short of the reconcile lookback. A new push mints a new head and a
-	// new recovery delivery, with a fresh budget.
+	// new recovery delivery, with a fresh budget. The merge gate's catch-up
+	// delivery shares the recovery GUID form and is reopened once per retry
+	// of its request, so storage.MaxMergeGateAttempts must stay below this
+	// bound or the bound would end a catch-up the merge gate still needs.
 	maxSynthesizedRecoveryReopens = 8
 
 	// quotaReserveRetryFloor is the soonest a delivery the GitHub quota
@@ -553,13 +556,13 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			}
 			markErr = store.MarkFailed(finishCtx, event.ID, event.LeaseToken, processErr.Error(), &retryAt)
 			outcome = "retrying"
-		case recoveryBudgetSpent(event) && h.headShowsFailingCheck(finishCtx, driverID, event):
+		case recoveryBudgetSpent(event) && h.headShowsFailingCheck(finishCtx, event, "driver", driverID):
 			// The head failed to plan on every recovery its budget allows.
 			// Dead-lettering covers the head, so the reconciler and check_suite
-			// recoveries stop re-planning it, and the failing check already on
-			// the head keeps the merge blocked and tells the author to re-run
-			// it or push. A re-run of the check plans the head again, and a
-			// push brings a new head with a fresh budget.
+			// recoveries stop re-planning it, and the blocking check already on
+			// the head keeps the merge blocked and says what failed. A re-run
+			// of the check plans the head again, and a push brings a new head
+			// with a fresh budget.
 			failureReason = metrics.WebhookFailureRecoveryExhausted
 			markErr = store.MarkFailedPermanent(finishCtx, event.ID, event.LeaseToken, processErr.Error())
 			outcome = "failed_permanent"
@@ -624,7 +627,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			case metrics.WebhookFailureRecoveryExhausted:
 				// The cause was never proven permanent, so it is worth an
 				// operator's look.
-				h.logger.Error("durable webhook recovery delivery is dead-lettered because its head failed to plan on every recovery its budget allows; SchemaBot stops re-planning this head until the author re-runs the SchemaBot check or pushes a commit",
+				h.logger.Error("durable webhook recovery delivery is dead-lettered because its head failed to plan on every recovery its budget allows; SchemaBot stops re-planning this head until the SchemaBot check is re-run or a commit is pushed, and the head's blocking check keeps the merge blocked",
 					append(deadLetterAttrs, "head_sha", event.HeadSHA, "reopens", event.Reopens)...)
 			default:
 				h.logger.Error("durable webhook delivery failed permanently and is dead-lettered; re-run it with GitHub Redeliver for an organic delivery, or a new head push / SchemaBot check re-run for a synthesized one",
@@ -1301,20 +1304,18 @@ func recoveryBudgetSpent(event *storage.WebhookEvent) bool {
 		event.Reopens >= maxSynthesizedRecoveryReopens
 }
 
-// headShowsFailingCheck reports whether the author can see that the
-// delivery's head is not planned, and what to do about it, so its recoveries
-// can stop. A check SchemaBot fails closed because a plan could not finish
-// names the next step, re-running the check or pushing a fix, so a failing
-// stored aggregate at the head is that signal, and it keeps the merge blocked
-// after the recoveries stop. A repository that publishes no checks has no
-// check a later recovery could post either. Without one of the two the head
-// keeps being recovered, because a dead letter would leave the author nothing
-// to act on. A failure to read stored check state reads as no failing check.
-func (h *Handler) headShowsFailingCheck(ctx context.Context, driverID int, event *storage.WebhookEvent) bool {
-	attrs := []any{
-		"driver", driverID, "delivery_id", event.DeliveryID, "repo", event.Repository,
-		"pr", event.PullRequest, "head_sha", event.HeadSHA, "reopens", event.Reopens,
-	}
+// headShowsFailingCheck reports whether the recoveries of the delivery's head
+// can stop: either the head's stored aggregate is completed and blocking, and
+// does not promise that SchemaBot retries, or the repository publishes no
+// checks, so no later recovery could post one either. A blocking aggregate
+// keeps the merge blocked after the recoveries stop, and its Check Run states
+// what failed and what moves it. A quota wait is the one block whose Check Run
+// can promise a retry, and only a recovery keeps that promise, so a head that
+// shows one keeps being recovered. A failure to read stored check state also
+// keeps the head recovering. attrs identify the caller in the logs.
+func (h *Handler) headShowsFailingCheck(ctx context.Context, event *storage.WebhookEvent, attrs ...any) bool {
+	attrs = append(attrs, "delivery_id", event.DeliveryID, "repo", event.Repository,
+		"pr", event.PullRequest, "head_sha", event.HeadSHA, "reopens", event.Reopens)
 	if h.service == nil {
 		h.logger.Warn("recovery delivery spent its recovery budget, but stored check state is unavailable, so SchemaBot keeps re-planning its head", attrs...)
 		return false
@@ -1330,16 +1331,24 @@ func (h *Handler) headShowsFailingCheck(ctx context.Context, driverID int, event
 		return false
 	}
 	for _, check := range checks {
-		if failingAggregateAtHead(check, event.HeadSHA) {
-			return true
+		if !failingAggregateAtHead(check, event.HeadSHA) {
+			continue
 		}
+		if check.BlockingReason == checkstate.BlockGitHubQuotaReserved {
+			h.logger.Info("recovery delivery spent its recovery budget, but its head's check waits for the GitHub quota and can promise a retry, so SchemaBot keeps re-planning the head",
+				attrs...)
+			return false
+		}
+		return true
 	}
-	h.logger.Warn("recovery delivery spent its recovery budget, but no failing check on its head tells the author what to do, so SchemaBot keeps re-planning the head", attrs...)
+	h.logger.Warn("recovery delivery spent its recovery budget, but its head has no completed blocking check, so SchemaBot keeps re-planning the head", attrs...)
 	return false
 }
 
 // failingAggregateAtHead reports whether a stored check row is the aggregate
-// for headSHA and finished with a conclusion that keeps the merge blocked.
+// for headSHA and finished with a conclusion that keeps the merge blocked. An
+// aggregate still in progress is not one: the plan that would finish it may be
+// the one that died.
 func failingAggregateAtHead(check *storage.Check, headSHA string) bool {
 	return checkstate.IsAggregate(check) && check.HeadSHA == headSHA &&
 		check.Status == checkStatusCompleted && !checkstate.ConclusionClearsGate(check.Conclusion)
