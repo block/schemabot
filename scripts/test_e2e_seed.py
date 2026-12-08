@@ -200,11 +200,14 @@ class E2ESeedTest(unittest.TestCase):
         )
         # Output goes to a file rather than a pipe: a seed apply the script
         # failed to stop would hold a pipe open and turn the assertion below
-        # into a hang.
+        # into a hang. The file is opened for appending because the MySQL and
+        # Vitess pairs write to it at the same time: without O_APPEND, cat's
+        # copy_file_range and a concurrent echo can land at the same offset,
+        # and one line overwrites the other.
         output = state / "output"
         self.addCleanup(stop_leftover_seeds, state)
         start = time.monotonic()
-        with output.open("w") as out:
+        with output.open("a") as out:
             proc = subprocess.run(
                 [str(SEED)],
                 cwd=self.root,

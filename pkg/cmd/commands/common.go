@@ -1006,9 +1006,11 @@ func lockReleaseOutcomeUnknown(err error) bool {
 
 // reportUnansweredLockAcquire is called when the request to take the database
 // lock failed after the server may have received it, so the lock may or may
-// not have been taken. It looks the lock up, tells the operator the one case
-// that applies, and returns the acquire failure, joined with the lookup
-// failure if there was one. The command submits nothing either way.
+// not have been taken: no answer arrived, the answer could not be read, or the
+// server answered with a server error, which does not say how far it got. It
+// looks the lock up, tells the operator the one case that applies, and returns
+// the acquire failure, joined with the lookup failure if there was one. The
+// command submits nothing either way.
 //
 // before is the lock the command saw held before it sent the acquire, or nil.
 // A lock under this owner that is that same row was not taken by this

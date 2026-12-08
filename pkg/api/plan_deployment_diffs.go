@@ -18,11 +18,15 @@ import (
 	"github.com/block/schemabot/pkg/tern"
 )
 
-// planDeploymentDiffConcurrency bounds how many deployments are diffed at once.
-// Each deployment diff runs one live-schema read against a (often remote)
-// deployment; a small cap rides out multi-deployment fan-out without opening an
-// unbounded number of concurrent connections across regions.
-const planDeploymentDiffConcurrency = 4
+// planDeploymentDiffConcurrency bounds how many rollout members are diffed at
+// once. Each diff runs one live-schema read against an often remote target, so
+// a cap keeps a wide environment's plan from opening an unbounded number of
+// concurrent connections across regions. Members are separate databases, so
+// the cap protects the data planes serving the reads rather than any one
+// target; a sharded environment of dozens of members has to be diffed inside
+// the caller's plan budget. It matches the cap a pull reads members under
+// (pullMemberConcurrency), since both read every member's live schema.
+const planDeploymentDiffConcurrency = 16
 
 // DeploymentPlanDiff is one deployment's desired-vs-live diff computed at review
 // time, or the error that prevented computing it. It is the per-deployment
