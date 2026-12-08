@@ -1604,10 +1604,10 @@ func serverEngineMetadata(config *api.ServerConfig, resolved map[string]string, 
 	} else {
 		metadata[tern.PendingDropsRetentionMetadataKey] = retention.String()
 	}
-	// The cleaner reaps only the targets configured with a local DSN, never a
-	// target this resolver returns, so a resolved target's expired copies stay
-	// whatever this server's cleanup settings say.
-	metadata[tern.PendingDropsCleanupMetadataKey] = tern.PendingDropsCleanupOff
+	// The control plane's sweep asks this server to drop a resolved target's
+	// expired copies as it does a configured target's, so both apply the same
+	// cleanup settings.
+	metadata[tern.PendingDropsCleanupMetadataKey] = config.PendingDropsCleanup()
 	// Server-level spirit overrides are defaults; a database's own metadata
 	// entry for the same key wins.
 	for key, value := range spiritMetadata {

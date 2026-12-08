@@ -132,6 +132,9 @@ func (s *Service) StartOperator(ctx context.Context) {
 		s.reaperLoop(driverCtx, stop, ArtifactReleaseRetryInterval, "artifact release retry", s.runArtifactReleasePass)
 	})
 	s.maintenanceWg.Go(func() {
+		s.reaperLoop(driverCtx, stop, PendingDropsSweepInterval, "pending drops sweep", s.runPendingDropsSweepPass)
+	})
+	s.maintenanceWg.Go(func() {
 		s.operatorHeartbeatLoop(driverCtx, stop, heartbeatEvery, server)
 	})
 	if pass, ok := s.branchReconcilePass(); ok {

@@ -780,6 +780,12 @@ type PendingDropStore interface {
 	// table with dropID. It reports false, and changes nothing, when no
 	// quarantined table has the ID.
 	MarkMissing(ctx context.Context, dropID string) (bool, error)
+
+	// Sweep runs pass while holding the pending drops sweep lock, so one
+	// instance in the fleet sweeps at a time. It returns
+	// ErrPendingDropsSweepBusy, without running pass, when another instance
+	// holds the lock.
+	Sweep(ctx context.Context, pass func(context.Context) error) error
 }
 
 // WebhookEventStore manages durable webhook inbox rows. It is the storage
@@ -1937,6 +1943,11 @@ var ErrStorageRetentionBusy = errors.New("another instance is purging old storag
 // for claiming artifact releases due a retry this pass. It is an expected
 // outcome on every instance but one, not a failure.
 var ErrArtifactReleaseRetryBusy = errors.New("another instance is claiming artifact releases due a retry")
+
+// ErrPendingDropsSweepBusy reports that another instance holds the pending
+// drops sweep lock, so this pass did no work. It is an expected outcome on
+// every instance but one, not a failure.
+var ErrPendingDropsSweepBusy = errors.New("another instance is sweeping pending drops")
 
 // ErrEndedOperationStopBusy reports that another instance holds the lock for
 // listing applies held by an ended operation this pass.

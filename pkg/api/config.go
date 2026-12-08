@@ -34,6 +34,7 @@ import (
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/secrets"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/spirit/pkg/dbconn"
 	"gopkg.in/yaml.v3"
 )
@@ -649,6 +650,21 @@ func (c *ServerConfig) PendingDropsCleanupEnabled() bool {
 		return false
 	}
 	return c.PendingDrops.CleanupEnabled == nil || *c.PendingDrops.CleanupEnabled
+}
+
+// PendingDropsCleanup returns what this server does when asked to drop an
+// expired copy on a target it executes against: drop it, log it in dry-run
+// mode, or refuse. It is the same for every such target, configured or
+// resolved, because the control plane's sweep asks about all of them.
+func (c *ServerConfig) PendingDropsCleanup() string {
+	switch {
+	case !c.PendingDropsCleanupEnabled():
+		return tern.PendingDropsCleanupOff
+	case c.PendingDrops.DryRun:
+		return tern.PendingDropsCleanupDryRun
+	default:
+		return tern.PendingDropsCleanupDrops
+	}
 }
 
 // PendingDropsRetention returns the configured retention for quarantined

@@ -8,9 +8,20 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/spirit/pkg/utils"
 )
+
+// pendingDropsSweepLockName elects the one instance that sweeps pending drops
+// at a time. Instance-wide because a pass reads every target's quarantine.
+const pendingDropsSweepLockName = "schemabot_pending_drops_sweep"
+
+var pendingDropsSweep = strandedSweep{
+	lockName: pendingDropsSweepLockName,
+	busy:     storage.ErrPendingDropsSweepBusy,
+	subject:  "pending drops",
+}
 
 const pendingDropColumns = `drop_identifier, apply_id, database_name, database_type, environment, deployment, target,
 	quarantine_table, source_schema, source_table, reason, state, quarantined_at, restored_at, restored_by,
@@ -20,7 +31,19 @@ const pendingDropColumns = `drop_identifier, apply_id, database_name, database_t
 type pendingDropStore struct {
 	db         *rebindDB
 	dialect    Dialect
+	locker     namedlock.Locker
 	classifier ErrorClassifier
+}
+
+// Sweep runs pass under the pending drops sweep election. The election saves
+// the fleet from reading every quarantine once per instance. It is not what
+// keeps a drop safe: that is the deployment's own checks under the target's
+// cleanup lock.
+func (s *pendingDropStore) Sweep(ctx context.Context, pass func(context.Context) error) error {
+	_, err := reapUnderElection(ctx, s.db, s.locker, pendingDropsSweep, func(ctx context.Context) ([]struct{}, error) {
+		return nil, pass(ctx)
+	})
+	return err
 }
 
 // Record inserts the drop ID's row. A row the ID already has is kept as it is.

@@ -241,26 +241,22 @@ func TestStartPendingDropsCleanerReportsWhyItDeclined(t *testing.T) {
 	}
 }
 
-// A data plane tells the list what its cleaner does with a target's expired
-// copies, by the same conditions that start the cleaner and pick its targets.
-func TestPendingDropsCleanupFor(t *testing.T) {
+// A server applies one cleanup mode to every target it executes against, so
+// the list reports what a drop request would get.
+func TestPendingDropsCleanup(t *testing.T) {
 	enabled, disabled := true, false
-	local := EnvironmentConfig{DSN: "user:pass@tcp(127.0.0.1:3306)/mysql_local"}
-	routed := EnvironmentConfig{Deployment: "dataplane", Target: "shop-eu"}
 	for name, tc := range map[string]struct {
 		config PendingDropsConfig
-		env    EnvironmentConfig
 		want   string
 	}{
-		"cleaner drops":            {config: PendingDropsConfig{Enabled: &enabled}, env: local, want: tern.PendingDropsCleanupDrops},
-		"cleaner in dry-run mode":  {config: PendingDropsConfig{Enabled: &enabled, DryRun: true}, env: local, want: tern.PendingDropsCleanupDryRun},
-		"cleanup off here":         {config: PendingDropsConfig{Enabled: &enabled, CleanupEnabled: &disabled}, env: local, want: tern.PendingDropsCleanupOff},
-		"quarantine off":           {config: PendingDropsConfig{}, env: local, want: tern.PendingDropsCleanupOff},
-		"target the cleaner skips": {config: PendingDropsConfig{Enabled: &enabled}, env: routed, want: tern.PendingDropsCleanupOff},
+		"drops":            {config: PendingDropsConfig{Enabled: &enabled}, want: tern.PendingDropsCleanupDrops},
+		"dry-run mode":     {config: PendingDropsConfig{Enabled: &enabled, DryRun: true}, want: tern.PendingDropsCleanupDryRun},
+		"cleanup off here": {config: PendingDropsConfig{Enabled: &enabled, CleanupEnabled: &disabled}, want: tern.PendingDropsCleanupOff},
+		"quarantine off":   {config: PendingDropsConfig{}, want: tern.PendingDropsCleanupOff},
 	} {
 		t.Run(name, func(t *testing.T) {
-			svc := New(nil, &ServerConfig{PendingDrops: tc.config}, nil, slog.New(slog.DiscardHandler))
-			assert.Equal(t, tc.want, svc.pendingDropsCleanupFor(tc.env))
+			config := &ServerConfig{PendingDrops: tc.config}
+			assert.Equal(t, tc.want, config.PendingDropsCleanup())
 		})
 	}
 }

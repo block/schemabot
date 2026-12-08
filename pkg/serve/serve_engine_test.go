@@ -428,13 +428,23 @@ func TestBuildGRPCTernClientCarriesTheEnvironmentsTableOwner(t *testing.T) {
 	assert.Equal(t, "app_owner", local.TableOwner())
 }
 
-// A resolved target reports that no cleaner reaps it, because the cleaner
-// reaps only configured targets, so the list never promises a drop that will
-// not happen.
-func TestServerEngineMetadataReportsNoCleanupForResolvedTargets(t *testing.T) {
-	enabled := true
-	config := &api.ServerConfig{PendingDrops: api.PendingDropsConfig{Enabled: &enabled}}
-	metadata, err := serverEngineMetadata(config, nil, storage.DatabaseTypeMySQL)
-	require.NoError(t, err)
-	assert.Equal(t, tern.PendingDropsCleanupOff, metadata[tern.PendingDropsCleanupMetadataKey])
+// A resolved target applies the server's cleanup settings, as a configured
+// target does, because the control plane's sweep asks this server to drop the
+// expired copies of both.
+func TestServerEngineMetadataReportsTheServersCleanupForResolvedTargets(t *testing.T) {
+	enabled, disabled := true, false
+	for name, tc := range map[string]struct {
+		config api.PendingDropsConfig
+		want   string
+	}{
+		"drops":       {config: api.PendingDropsConfig{Enabled: &enabled}, want: tern.PendingDropsCleanupDrops},
+		"dry run":     {config: api.PendingDropsConfig{Enabled: &enabled, DryRun: true}, want: tern.PendingDropsCleanupDryRun},
+		"cleanup off": {config: api.PendingDropsConfig{Enabled: &enabled, CleanupEnabled: &disabled}, want: tern.PendingDropsCleanupOff},
+	} {
+		t.Run(name, func(t *testing.T) {
+			metadata, err := serverEngineMetadata(&api.ServerConfig{PendingDrops: tc.config}, nil, storage.DatabaseTypeMySQL)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, metadata[tern.PendingDropsCleanupMetadataKey])
+		})
+	}
 }

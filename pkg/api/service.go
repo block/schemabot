@@ -1103,7 +1103,7 @@ func (s *Service) newLocalTernClient(key, database, dbType string, envConfig Env
 	} else {
 		metadata[tern.PendingDropsRetentionMetadataKey] = retention.String()
 	}
-	metadata[tern.PendingDropsCleanupMetadataKey] = s.pendingDropsCleanupFor(envConfig)
+	metadata[tern.PendingDropsCleanupMetadataKey] = s.config.PendingDropsCleanup()
 	spiritMetadata, err := s.config.SpiritMetadata()
 	if err != nil {
 		return nil, fmt.Errorf("resolve spirit config for %s: %w", key, err)

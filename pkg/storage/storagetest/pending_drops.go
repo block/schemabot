@@ -1,6 +1,8 @@
 package storagetest
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -250,6 +252,33 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		}
 	})
 
+	// One instance sweeps at a time. A second sweep while the first runs is
+	// refused without running, and the lock is free again once the first
+	// returns, whatever it returned.
+	t.Run("SweepElectsOneInstanceAtATime", func(t *testing.T) {
+		ctx := t.Context()
+		drops := h.NewStorage(t).PendingDrops()
+
+		var nestedRan bool
+		err := drops.Sweep(ctx, func(ctx context.Context) error {
+			err := drops.Sweep(ctx, func(context.Context) error {
+				nestedRan = true
+				return nil
+			})
+			assert.ErrorIs(t, err, storage.ErrPendingDropsSweepBusy)
+			return errors.New("the pass failed")
+		})
+		require.EqualError(t, err, "the pass failed", "the pass's own error is returned")
+		assert.False(t, nestedRan, "the second sweep did not run while the first held the lock")
+
+		var ran bool
+		require.NoError(t, drops.Sweep(ctx, func(context.Context) error {
+			ran = true
+			return nil
+		}))
+		assert.True(t, ran, "the lock was released after the first sweep returned")
+	})
+
 	// A storage failure is an error, never an empty answer a restore could
 	// read as "no such table".
 	t.Run("UnreachableStorageReturnsErrors", func(t *testing.T) {
@@ -269,5 +298,6 @@ func TestPendingDrops(t *testing.T, h Harness) {
 		require.Error(t, err)
 		_, err = drops.MarkMissing(ctx, "drop-3e9b0c7d21a4f586")
 		require.Error(t, err)
+		require.Error(t, drops.Sweep(ctx, func(context.Context) error { return nil }))
 	})
 }

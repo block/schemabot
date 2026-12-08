@@ -9,7 +9,6 @@ import (
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/tern"
 )
 
 // PendingDropsCleanupInterval is how often the pending drops cleaner runs a
@@ -178,23 +177,6 @@ func (s *Service) pendingDropsTargetCounts() (local, routed int) {
 		}
 	}
 	return local, routed
-}
-
-// pendingDropsCleanupFor reports what this process's cleaner does with the
-// expired copies on envConfig's target, using the same conditions that decide
-// whether the cleaner starts and which targets it reaps.
-func (s *Service) pendingDropsCleanupFor(envConfig EnvironmentConfig) string {
-	switch {
-	case !s.config.PendingDropsCleanupEnabled():
-		return tern.PendingDropsCleanupOff
-	case !envConfig.HasLocalDSN():
-		// The cleaner reaps only targets with a local DSN.
-		return tern.PendingDropsCleanupOff
-	case s.config.PendingDrops.DryRun:
-		return tern.PendingDropsCleanupDryRun
-	default:
-		return tern.PendingDropsCleanupDrops
-	}
 }
 
 // pendingDropsTargets resolves the local-mode MySQL databases the cleaner
