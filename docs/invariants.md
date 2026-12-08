@@ -2184,8 +2184,9 @@ mandatory, is checked at apply time against the current base, and cannot be waiv
 `--allow-unsafe`. Plan comments are suppressed as duplicates only when SchemaBot can prove it is
 not preserving a stale plan. *Enforced:* `assertBaseSchemaStillCurrent` on both apply entry
 points (`pkg/webhook/schema_freshness.go`, called from `pkg/webhook/apply_handlers.go`). It
-compares Git tree OIDs, stops on GitHub read uncertainty, and takes no `allowUnsafe` argument to
-waive with. A plan whose base is newer, or could not be checked, is never suppressed:
+compares Git tree OIDs, including the targets of symlinks under the schema paths
+(`SchemaPathsChangedSinceMergeBase` in `pkg/github/client.go`), stops on GitHub read
+uncertainty, and takes no `allowUnsafe` argument to waive with. A plan whose base is newer, or could not be checked, is never suppressed:
 `planCommentUpToDate` and the auto-plan publication path in `pkg/webhook/plan.go` post it in place
 of the visible comment.
 

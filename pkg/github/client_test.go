@@ -642,6 +642,7 @@ func TestSchemaPathsChangedSinceMergeBase(t *testing.T) {
 			}
 			registerRootTree("GET /repos/octocat/hello-world/git/trees/merge-base-sha", tt.mergeHasPath, tt.mergeTreeSHA)
 			registerRootTree("GET /repos/octocat/hello-world/git/trees/base-tip-sha", tt.tipHasPath, tt.tipTreeSHA)
+			registerEmptyTree(t, mux, "schema-tree")
 
 			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema"})
@@ -761,6 +762,7 @@ func TestSchemaPathsChangedSinceMergeBaseDetectsSymlinkRetarget(t *testing.T) {
 			{Path: new("production"), Type: new("blob"), Mode: new(gitSymlinkMode), SHA: new("new-link")},
 		}}))
 	})
+	registerEmptyTree(t, mux, "resolved-schema-tree")
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	changed, baseTipSHA, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"schema/base", "schema/production"})
@@ -787,12 +789,75 @@ func TestSchemaPathsChangedSinceMergeBaseUsesRootTreeSHA(t *testing.T) {
 			require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{SHA: new("same-root-tree")}))
 		})
 	}
+	registerEmptyTree(t, mux, "same-root-tree")
 
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	changed, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"."})
 
 	require.NoError(t, err)
 	assert.Empty(t, changed, "different commit SHAs with the same root tree are unchanged")
+}
+
+// An environment directory whose namespace is a symlink to a shared table
+// directory: the base branch edits a table file under the symlink's target
+// after the PR diverged. The environment directory's own tree object is the
+// same at both commits, since it holds only the unchanged link, but the plan
+// reads the target's files, so the PR is stale and the apply must be refused.
+// When the target is the same at both commits, the PR is current.
+func TestSchemaPathsChangedSinceMergeBaseFollowsNamespaceSymlink(t *testing.T) {
+	tests := []struct {
+		name          string
+		tipTablesTree string
+		wantChanged   []string
+	}{
+		{name: "base edited a table behind the namespace symlink", tipTablesTree: "tables-tree-new", wantChanged: []string{"db/staging"}},
+		{name: "table directory unchanged on base", tipTablesTree: "tables-tree-old"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, mux := setupRateLimitedTestGitHubServer(t)
+			registerBaseTipRef(t, mux, "base-tip-sha")
+			mux.HandleFunc("GET /repos/octocat/hello-world/compare/base-tip-sha...head-sha", func(w http.ResponseWriter, _ *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode(gh.CommitsComparison{
+					MergeBaseCommit: &gh.RepositoryCommit{SHA: new("merge-base-sha")},
+				}))
+			})
+			registerTree := func(sha string, entries ...*gh.TreeEntry) {
+				mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/"+sha, func(w http.ResponseWriter, _ *http.Request) {
+					require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{Entries: entries}))
+				})
+			}
+			for commit, dbTree := range map[string]string{"merge-base-sha": "db-tree-old", "base-tip-sha": "db-tree-new"} {
+				registerTree(commit, &gh.TreeEntry{Path: new("db"), Type: new("tree"), SHA: new(dbTree)})
+			}
+			registerTree("db-tree-old",
+				&gh.TreeEntry{Path: new("staging"), Type: new("tree"), SHA: new("staging-tree")},
+				&gh.TreeEntry{Path: new("tables"), Type: new("tree"), SHA: new("tables-tree-old")})
+			registerTree("db-tree-new",
+				&gh.TreeEntry{Path: new("staging"), Type: new("tree"), SHA: new("staging-tree")},
+				&gh.TreeEntry{Path: new("tables"), Type: new("tree"), SHA: new(tt.tipTablesTree)})
+			registerTree("staging-tree",
+				&gh.TreeEntry{Path: new("app_db"), Type: new("blob"), Mode: new(gitSymlinkMode), SHA: new("namespace-link")})
+			registerTree("tables-tree-old",
+				&gh.TreeEntry{Path: new("users.sql"), Type: new("blob"), Mode: new("100644"), SHA: new("users-v1")})
+			mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/namespace-link", func(w http.ResponseWriter, _ *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: new("../tables"), Encoding: new("utf-8")}))
+			})
+
+			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			changed, _, err := ic.SchemaPathsChangedSinceMergeBase(t.Context(), "octocat/hello-world", "main", "head-sha", []string{"db/staging"})
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantChanged, changed)
+		})
+	}
+}
+
+func registerEmptyTree(t *testing.T, mux *http.ServeMux, sha string) {
+	t.Helper()
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/"+sha, func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(gh.Tree{SHA: new(sha)}))
+	})
 }
 
 func setupRateLimitedTestGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux) {
