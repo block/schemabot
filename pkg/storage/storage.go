@@ -915,6 +915,14 @@ type WebhookEventStore interface {
 	// delivery runs afresh.
 	RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan WebhookCommandPlan) error
 
+	// ClearCommandPlan clears the plan and comment progress recorded on this
+	// delivery, so a later attempt finds no record and starts the command
+	// afresh. A command calls it when the recorded plan stops describing what
+	// a later attempt should resume, such as when it moves on to running the
+	// apply. It is guarded by the lease token like RecordCommandPlan and
+	// returns the same errors.
+	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
+
 	// MarkCommandCommentPosting records that the command is about to post
 	// its plan comment. The caller posts only after it returns nil, so the
 	// lease token guard is what stops an attempt another driver displaced from

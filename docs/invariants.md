@@ -324,7 +324,11 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 (`pkg/storage/internal/sqlstore/webhook_events.go`). A re-driven `rollback` resumes from the plan,
 pin and comment progress its delivery's row records, under the row's lease, rather than planning
 and pinning again (`resumeRollbackCommand` and `postPinnedRollbackPlan` in
-`pkg/webhook/rollback.go`).
+`pkg/webhook/rollback.go`). A re-driven `apply` that stopped for apply-confirm resumes the same
+way from its recorded pending confirmation, and an apply that goes on to run clears the record
+first, so its re-drive plans from the top (`resumeApplyCommand`,
+`postRecordedPendingConfirmation` and `handOverDeliveryToApply` in
+`pkg/webhook/apply_redrive.go`).
 
 ### AV-8: Untrusted text never reaches operator surfaces raw
 
@@ -2205,7 +2209,10 @@ written, so a delivery that runs late carries neither its confirmation nor its o
 pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning
 (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
-`LockStore.ClearPendingPlanID`). On the data plane, apply admission requires the opt-in for the
+`LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
+the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
+posts that comment again from storage only when storage holds everything the comment disclosed,
+releasing the pin otherwise (`storedPendingConfirmationComment`). On the data plane, apply admission requires the opt-in for the
 applying deployment's own re-planned unsafe verdicts, stamped onto the materialized plan and the
 dispatch scope, a shard dispatch attaching or creating from a stored plan row re-planned against
 its own shard and stamped with that shard's verdict, and a shard dispatch this deployment cannot

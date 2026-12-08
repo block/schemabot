@@ -717,6 +717,22 @@ func (s *webhookEventStore) RecordCommandPlan(ctx context.Context, id int64, lea
 	return s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
 }
 
+// ClearCommandPlan clears the command's plan and comment progress in one
+// statement guarded by the lease token, so a displaced attempt changes
+// nothing. A repeat with the same token that changes no value is told apart
+// from a lost lease by checkWebhookEventLeaseResult.
+func (s *webhookEventStore) ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE webhook_events
+		SET `+clearWebhookCommandProgress+`, updated_at = NOW()
+		WHERE id = ? AND lease_token = ?
+	`, id, leaseToken)
+	if err != nil {
+		return fmt.Errorf("clear command plan for webhook event %d: %w", id, err)
+	}
+	return s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
+}
+
 // MarkCommandCommentPosting sets command_comment_posting_at while the lease
 // token still matches. Each attempt overwrites it, so it dates the latest
 // attempt to post.
