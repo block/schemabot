@@ -137,16 +137,23 @@ Pending drops for app (staging): 1 quarantined table
     Size:        ~48.2k rows, ~9.4 MB
 
 To restore a table:
-  schemabot pending-drops restore <table> -d app -e staging
+  schemabot pending-drops restore <id> -e staging
 ```
 
-Restore a copy by its quarantined name:
+Restore a copy by its drop ID. The ID is enough to find the database, so only
+the environment is needed:
 
 ```console
-$ schemabot pending-drops restore 20260610143022123_users -d app -e staging
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
 Restored app.users from _pending_drops.20260610143022123_users.
 Now restore users.sql in the schema repository. Without it, the next plan drops the table again.
 ```
+
+SchemaBot finds the copy in the quarantines of the environment's MySQL
+databases and restores it through the database whose apply quarantined it,
+checking that you may write to that database. A copy recorded before drop IDs
+existed has none, so restore it by its quarantined name with its database:
+`schemabot pending-drops restore 20260610143022123_users -d app -e staging`.
 
 The restore renames the copy back to the table its quarantine log record
 names, then deletes the record. It refuses, and changes nothing, when:

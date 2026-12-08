@@ -45,20 +45,70 @@ func (s *Service) handlePendingDropRestore(w http.ResponseWriter, r *http.Reques
 	req.Database = storage.CanonicalKey(req.Database)
 	req.Environment = storage.CanonicalKey(req.Environment)
 	req.Table = strings.TrimSpace(req.Table)
-	if req.Database == "" || req.Environment == "" || req.Table == "" {
-		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "database, environment, and table are required")
+	req.DropID = strings.TrimSpace(req.DropID)
+	if message := invalidRestoreRequest(req); message != "" {
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, message)
 		return
+	}
+	if req.Database == "" {
+		database, err := s.pendingDropDatabase(r.Context(), req.Environment, req.DropID)
+		if err != nil {
+			s.writeRestoreError(w, req, err)
+			return
+		}
+		req.Database = database
 	}
 	if !s.authorizeDirectWrite(w, r, "restore_pending_drop", req.Database, req.Environment) {
 		return
 	}
 
 	resp, err := s.RestorePendingDrop(r.Context(), req)
-	if err == nil {
-		s.writeJSON(w, http.StatusOK, resp)
+	if err != nil {
+		s.writeRestoreError(w, req, err)
 		return
 	}
-	attrs := []any{"database", req.Database, "environment", req.Environment, "quarantine_table", req.Table, "error", err}
+	s.writeJSON(w, http.StatusOK, resp)
+}
+
+// invalidRestoreRequest says what is wrong with a restore request, or returns
+// "" for a valid one. A copy is named by its table or by its drop ID, and only
+// a drop ID can find its own database.
+func invalidRestoreRequest(req apitypes.PendingDropRestoreRequest) string {
+	switch {
+	case req.Environment == "":
+		return "environment is required"
+	case req.Table == "" && req.DropID == "":
+		return "name the quarantined table by its drop ID or its table name"
+	case req.Table != "" && req.DropID != "":
+		return "name the quarantined table by its drop ID or its table name, not both"
+	case req.Table != "" && req.Database == "":
+		return "database is required to restore by table name; pass the drop ID to restore without it"
+	default:
+		return ""
+	}
+}
+
+// restoreSubject names the copy a restore request asks for, for messages.
+func restoreSubject(req apitypes.PendingDropRestoreRequest) string {
+	if req.DropID != "" {
+		return req.DropID
+	}
+	return req.Table
+}
+
+// restoreScope names where a restore request looks, for messages: the
+// database's environment, or the environment alone before the database is
+// known.
+func restoreScope(req apitypes.PendingDropRestoreRequest) string {
+	if req.Database == "" {
+		return req.Environment
+	}
+	return req.Database + "/" + req.Environment
+}
+
+func (s *Service) writeRestoreError(w http.ResponseWriter, req apitypes.PendingDropRestoreRequest, err error) {
+	subject, scope := restoreSubject(req), restoreScope(req)
+	attrs := []any{"database", req.Database, "environment", req.Environment, "quarantine_table", req.Table, "drop_id", req.DropID, "error", err}
 	if refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err); ok {
 		s.logger.Warn("restore pending drop refused", attrs...)
 		s.writeErrorCode(w, refusal.status, refusal.code, refusal.message)
@@ -71,7 +121,7 @@ func (s *Service) handlePendingDropRestore(w http.ResponseWriter, r *http.Reques
 	case isRemoteDeploymentUnavailable(err):
 		s.logger.Error("restore pending drop failed because the remote deployment is unavailable", attrs...)
 		s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable,
-			fmt.Sprintf("The deployment for %s/%s is unavailable. Nothing was restored. Try again shortly.", req.Database, req.Environment))
+			fmt.Sprintf("The deployment for %s is unavailable. Nothing was restored. Try again shortly.", scope))
 	case errors.Is(err, tern.ErrPendingDropsUnsupported):
 		s.logger.Warn("restore pending drop rejected for a database without the quarantine", attrs...)
 		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest,
@@ -79,11 +129,11 @@ func (s *Service) handlePendingDropRestore(w http.ResponseWriter, r *http.Reques
 	case errors.Is(err, tern.ErrPendingDropsUnimplemented), errors.Is(err, tern.ErrPendingDropRestoreUnimplemented):
 		s.logger.Warn("restore pending drop failed because the data plane predates it", attrs...)
 		s.writeError(w, http.StatusNotImplemented,
-			fmt.Sprintf("The data plane for %s/%s runs a SchemaBot version that cannot restore pending drops. Upgrade it and try again.", req.Database, req.Environment))
+			fmt.Sprintf("The data plane for %s runs a SchemaBot version that cannot restore pending drops. Upgrade it and try again.", scope))
 	default:
 		s.logger.Error("restore pending drop failed", attrs...)
 		s.writeError(w, http.StatusInternalServerError,
-			fmt.Sprintf("Restoring %s for %s/%s failed. See the server logs, then list the quarantine to see whether the table moved.", req.Table, req.Database, req.Environment))
+			fmt.Sprintf("Restoring %s for %s failed. See the server logs, then list the quarantine to see whether the table moved.", subject, scope))
 	}
 }
 
@@ -158,6 +208,7 @@ func (s *Service) restorePendingDropHeld(ctx context.Context, req apitypes.Pendi
 		SourceSchema:    copied.SourceSchema,
 		SourceTable:     copied.SourceTable,
 		ApplyIdentifier: copied.ApplyID,
+		DropId:          copied.DropID,
 	})
 	if errors.Is(err, tern.ErrSourceSchemaNotServed) {
 		s.logger.Warn("target refused to restore pending drop into a schema it does not serve",
@@ -175,7 +226,7 @@ func (s *Service) restorePendingDropHeld(ctx context.Context, req apitypes.Pendi
 	}
 	s.logger.Info("restored pending drop",
 		"database", req.Database, "environment", req.Environment, "deployment", target.Deployment, "target", target.Target,
-		"quarantine_table", copied.Table, "source_schema", copied.SourceSchema, "source_table", copied.SourceTable,
+		"quarantine_table", copied.Table, "drop_id", copied.DropID, "source_schema", copied.SourceSchema, "source_table", copied.SourceTable,
 		"apply_id", copied.ApplyID, "log_record_kept", restored.GetLogRecordKept())
 	return &apitypes.PendingDropRestoreResponse{
 		Database:      req.Database,
@@ -183,6 +234,7 @@ func (s *Service) restorePendingDropHeld(ctx context.Context, req apitypes.Pendi
 		Deployment:    target.Deployment,
 		Target:        target.Target,
 		Table:         copied.Table,
+		DropID:        copied.DropID,
 		SourceSchema:  copied.SourceSchema,
 		SourceTable:   copied.SourceTable,
 		ApplyID:       copied.ApplyID,
@@ -198,13 +250,13 @@ func (s *Service) restorePendingDropHeld(ctx context.Context, req apitypes.Pendi
 func (s *Service) refuseRestoreWhileApplyUnsettled(ctx context.Context, req apitypes.PendingDropRestoreRequest, databaseType string) error {
 	work, err := s.storage.Applies().UnsettledWorkOnTarget(ctx, req.Database, databaseType, req.Environment)
 	if err != nil {
-		return fmt.Errorf("read unsettled applies of %s/%s to restore %s: %w", req.Database, req.Environment, req.Table, err)
+		return fmt.Errorf("read unsettled applies of %s/%s to restore %s: %w", req.Database, req.Environment, restoreSubject(req), err)
 	}
 	if work == nil {
 		return nil
 	}
 	s.logger.Info("refused to restore pending drop while an apply can still change the database",
-		"database", req.Database, "environment", req.Environment, "quarantine_table", req.Table,
+		"database", req.Database, "environment", req.Environment, "quarantine_table", req.Table, "drop_id", req.DropID,
 		"apply_id", work.ApplyIdentifier, "apply_state", work.ApplyState,
 		"operation_deployment", work.OperationDeployment, "operation_state", work.OperationState)
 	if work.OperationDeployment != "" {
@@ -229,9 +281,7 @@ func (s *Service) findPendingDrop(ctx context.Context, req apitypes.PendingDropR
 			return routing.ExecutionTarget{}, apitypes.PendingDropCopy{}, err
 		}
 		for _, copied := range listed.Copies {
-			// MySQL may fold table names, so the copy is matched as the
-			// quarantine log matches it, without regard to case.
-			if strings.EqualFold(copied.Table, req.Table) {
+			if restoreRequestNames(req, copied) {
 				foundTarget, found = target, copied
 				matches++
 			}
@@ -239,6 +289,11 @@ func (s *Service) findPendingDrop(ctx context.Context, req apitypes.PendingDropR
 	}
 	switch matches {
 	case 0:
+		if req.DropID != "" {
+			return routing.ExecutionTarget{}, apitypes.PendingDropCopy{}, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
+				"No quarantined table has ID %s for %s/%s. Run 'schemabot pending-drops -d %s -e %s' to list them.",
+				req.DropID, req.Database, req.Environment, req.Database, req.Environment)
+		}
 		return routing.ExecutionTarget{}, apitypes.PendingDropCopy{}, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
 			"No quarantined table named %s for %s/%s. Run 'schemabot pending-drops -d %s -e %s' to list them.",
 			req.Table, req.Database, req.Environment, req.Database, req.Environment)
@@ -247,8 +302,18 @@ func (s *Service) findPendingDrop(ctx context.Context, req apitypes.PendingDropR
 	default:
 		return routing.ExecutionTarget{}, apitypes.PendingDropCopy{}, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 			"%s is quarantined on %d targets of %s/%s, so SchemaBot cannot tell which copy to restore.",
-			req.Table, matches, req.Database, req.Environment)
+			restoreSubject(req), matches, req.Database, req.Environment)
 	}
+}
+
+// restoreRequestNames reports whether the request names the listed copy: by
+// its drop ID exactly, or by its table name without regard to case, since
+// MySQL may fold table names and the quarantine log matches them that way.
+func restoreRequestNames(req apitypes.PendingDropRestoreRequest, copied apitypes.PendingDropCopy) bool {
+	if req.DropID != "" {
+		return copied.DropID == req.DropID
+	}
+	return strings.EqualFold(copied.Table, req.Table)
 }
 
 // refuseRestoreOfOtherDatabase refuses a copy the request's database did not

@@ -354,23 +354,28 @@ Pending drops for orders (staging): 2 quarantined tables
     Size:        ~0 rows, ~16.4 KB
 
 To restore a table:
-  schemabot pending-drops restore <table> -d orders -e staging
+  schemabot pending-drops restore <id> -e staging
 ```
 
 `ID`, `Source` and `Apply` come from the quarantine log. A copy with no log
 row, such as one moved in by hand, shows `not recorded`. The working table a
 cancelled schema change leaves is recorded but cannot be restored, since no
-table was dropped. Once a copy is past retention, `Expires` says whether the cleaner drops it, keeps it in
-dry-run mode, or does not reap the server at all. Pass `--json` for the same
+table was dropped. Once a copy is past retention, `Expires` says whether the
+cleaner drops it, keeps it in dry-run mode, or does not reap the server at all. Pass `--json` for the same
 list in a script. The list covers MySQL databases only.
 
-Restore a copy to the table it was dropped from:
+Restore a copy to the table it was dropped from by its drop ID. The ID finds
+the database, so only the environment is needed:
 
 ```console
-$ schemabot pending-drops restore 20261208143022123_refunds -d orders -e staging
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
 Restored orders.refunds from _pending_drops.20261208143022123_refunds.
 Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
 ```
+
+A copy recorded before drop IDs existed has no ID; restore it by its
+quarantined name with `-d`, as in
+`schemabot pending-drops restore 20261208143022123_refunds -d orders -e staging`.
 
 A restore refuses while an apply of the database in that environment can still
 run, and when a table already holds the source name. [Recovering a dropped

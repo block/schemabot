@@ -85,11 +85,16 @@ type PendingDropCopy struct {
 // PendingDropRestoreRequest asks to restore one quarantined table of a
 // database's environment to the table it was dropped from.
 type PendingDropRestoreRequest struct {
-	Database    string `json:"database"`
+	// Database may be left out when DropID names the copy: the control plane
+	// finds the copy in the environment and reads the database from the apply
+	// that quarantined it.
+	Database    string `json:"database,omitempty"`
 	Environment string `json:"environment"`
 	// Table is the copy's name in the pending drops database, as the list
-	// reports it.
-	Table string `json:"table"`
+	// reports it. A request names the copy by Table or by DropID, not both.
+	Table string `json:"table,omitempty"`
+	// DropID is the copy's drop ID, as the list reports it.
+	DropID string `json:"drop_id,omitempty"`
 }
 
 // PendingDropRestoreResponse reports a completed restore.
@@ -99,6 +104,7 @@ type PendingDropRestoreResponse struct {
 	Deployment   string `json:"deployment,omitempty"`
 	Target       string `json:"target,omitempty"`
 	Table        string `json:"table"`
+	DropID       string `json:"drop_id,omitempty"`
 	SourceSchema string `json:"source_schema"`
 	SourceTable  string `json:"source_table"`
 	ApplyID      string `json:"apply_id"`

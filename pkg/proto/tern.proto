@@ -583,6 +583,10 @@ message RestorePendingDropRequest {
   string source_schema = 6;
   string source_table = 7;
   string apply_identifier = 8;
+  // drop_id is the drop ID the caller read for the copy, empty for a record
+  // written before drop IDs. When set, the restore is refused unless the
+  // record holds it.
+  string drop_id = 9;
 }
 
 // RestorePendingDropRefusal says why a restore changed nothing.

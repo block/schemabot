@@ -267,8 +267,7 @@ the same `randomIdentifierSuffix()`. Example: `drop-3e9b0c7d21a4f586`.
   The record says why the copy was moved, so nothing infers it from the
   table's name.
 
-The list shows the ID on each copy, and once restore by ID ships the footer
-names it:
+The list shows the ID on each copy, and the footer names it:
 
 ```console
   20260610143022123_users
@@ -351,8 +350,10 @@ return a production copy: the control plane refuses a copy whose apply ran in
 another environment. It authorizes the caller against the apply's database in
 the requested environment, holds that database's apply target, and calls
 `RestorePendingDrop` with the ID. The data plane rechecks the record under the
-cleanup lock, as it does for a restore by name. An ID found on no target, or on
-more than one, is refused.
+cleanup lock, as it does for a restore by name. Databases that share a server
+list the same copy, which counts once. An ID found on no copy, or on more than
+one, is refused, and so is the lookup when any quarantine of the environment
+cannot be read, since a partial search could miss the copy.
 
 A target names one server, so the control plane reads each distinct
 (deployment, target) once. When two target names reach the same server, both

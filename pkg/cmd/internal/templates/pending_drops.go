@@ -46,8 +46,35 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 		}
 	}
 
+	writeRestoreFooter(resp, database, environment)
+}
+
+// writeRestoreFooter says how to restore the listed copies: by drop ID, which
+// needs only the environment, and by table name for a copy recorded before
+// drop IDs existed. Nothing is said when no copy can be restored.
+func writeRestoreFooter(resp *apitypes.PendingDropsResponse, database, environment string) {
+	byID, byName := false, false
+	for _, target := range resp.Targets {
+		for _, copied := range target.Copies {
+			switch {
+			case copied.SourceTable == "" || copied.Reason == apitypes.PendingDropReasonCancel:
+			case copied.DropID != "":
+				byID = true
+			default:
+				byName = true
+			}
+		}
+	}
+	if !byID && !byName {
+		return
+	}
 	fmt.Println("To restore a table:")
-	fmt.Printf("  schemabot pending-drops restore <table> -d %s -e %s\n", database, environment)
+	if byID {
+		fmt.Printf("  schemabot pending-drops restore <id> -e %s\n", environment)
+	}
+	if byName {
+		fmt.Printf("  schemabot pending-drops restore <table> -d %s -e %s\n", database, environment)
+	}
 }
 
 func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {

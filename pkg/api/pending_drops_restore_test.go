@@ -98,10 +98,13 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 	return &ternv1.RestorePendingDropResponse{Restored: &ternv1.PendingDropCopy{Table: req.GetTable()}}, nil
 }
 
-const restoreCopyName = "20261208143022123_refunds"
+const (
+	restoreCopyName = "20261208143022123_refunds"
+	restoreDropID   = "drop-3e9b0c7d21a4f586"
+)
 
 func recordedRefundsCopy() *ternv1.PendingDropCopy {
-	return &ternv1.PendingDropCopy{Table: restoreCopyName, QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceSchema: "shop", SourceTable: "refunds", ApplyIdentifier: "apply-drop"}
+	return &ternv1.PendingDropCopy{Table: restoreCopyName, DropId: restoreDropID, QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceSchema: "shop", SourceTable: "refunds", ApplyIdentifier: "apply-drop"}
 }
 
 func cancelledCopy() *ternv1.PendingDropCopy {
@@ -151,11 +154,17 @@ func newRestoreServiceMapping(t *testing.T, applies *restoreApplyStore, remote m
 
 func postRestore(t *testing.T, svc *Service, table string) *httptest.ResponseRecorder {
 	t.Helper()
+	return postRestoreRequest(t, svc, apitypes.PendingDropRestoreRequest{Database: "shop", Environment: "staging", Table: table})
+}
+
+func postRestoreRequest(t *testing.T, svc *Service, req apitypes.PendingDropRestoreRequest) *httptest.ResponseRecorder {
+	t.Helper()
 	mux := http.NewServeMux()
 	svc.ConfigureRoutes(mux)
-	body := `{"database":"shop","environment":"staging","table":"` + table + `"}`
+	body, err := json.Marshal(req)
+	require.NoError(t, err)
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pending-drops/restore", strings.NewReader(body)))
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pending-drops/restore", strings.NewReader(string(body))))
 	return rec
 }
 
@@ -175,6 +184,7 @@ func TestHandlePendingDropRestoreRenamesTheRecordedCopy(t *testing.T) {
 	assert.Equal(t, "shop", got.GetSourceSchema())
 	assert.Equal(t, "refunds", got.GetSourceTable())
 	assert.Equal(t, "apply-drop", got.GetApplyIdentifier())
+	assert.Equal(t, restoreDropID, got.GetDropId(), "the target checks the record still holds the listed ID")
 	assert.Equal(t, "shop-eu", got.GetTarget())
 	assert.Equal(t, "staging", got.GetEnvironment())
 
@@ -182,7 +192,7 @@ func TestHandlePendingDropRestoreRenamesTheRecordedCopy(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.PendingDropRestoreResponse{
 		Database: "shop", Environment: "staging", Deployment: "dataplane", Target: "shop-eu",
-		Table: restoreCopyName, SourceSchema: "shop", SourceTable: "refunds", ApplyID: "apply-drop",
+		Table: restoreCopyName, DropID: restoreDropID, SourceSchema: "shop", SourceTable: "refunds", ApplyID: "apply-drop",
 	}, resp)
 }
 
@@ -311,6 +321,127 @@ func TestHandlePendingDropRestoreRefusals(t *testing.T) {
 			}
 			assert.Equal(t, tc.wantAsked, len(client.restored) > 0, "whether the target was asked to restore")
 			assert.NotContains(t, rec.Body.String(), "10.0.0.7", "a raw target error never reaches the caller")
+		})
+	}
+}
+
+// newSharedServerRestoreService configures two MySQL databases whose staging
+// targets share one server, and a PostgreSQL database that has no quarantine,
+// so a lookup by drop ID sees the same copy through both MySQL databases.
+func newSharedServerRestoreService(t *testing.T, applies *restoreApplyStore, client *restoreTernClient) *Service {
+	t.Helper()
+	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies}, &ServerConfig{
+		Databases: map[string]DatabaseConfig{
+			"shop": {
+				Type:         storage.DatabaseTypeMySQL,
+				Environments: map[string]EnvironmentConfig{"staging": {Deployment: "dataplane", Target: "shop-eu"}},
+			},
+			"shop_archive": {
+				Type:         storage.DatabaseTypeMySQL,
+				Environments: map[string]EnvironmentConfig{"staging": {Deployment: "dataplane", Target: "shop-archive-eu"}},
+			},
+			"ledger": {
+				Type:         storage.DatabaseTypePostgres,
+				Environments: map[string]EnvironmentConfig{"staging": {Deployment: "dataplane", Target: "ledger-eu"}},
+			},
+		},
+		TernDeployments: TernConfig{"dataplane": TernEndpoints{"staging": "localhost:9090"}},
+	}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.RegisterTernClient("dataplane", "staging", client)
+	return svc
+}
+
+// An operator restores a table by the drop ID the list showed, naming only the
+// environment. SchemaBot finds the copy, takes the database from the apply
+// that quarantined it, and restores it there as if the database were named.
+func TestHandlePendingDropRestoreByIDFindsTheDatabase(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	client := &restoreTernClient{copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()}}
+	rec := postRestoreRequest(t, newSharedServerRestoreService(t, applies, client),
+		apitypes.PendingDropRestoreRequest{Environment: "staging", DropID: restoreDropID})
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	assert.Equal(t, []string{"shop/mysql/staging"}, applies.held, "the restore holds the target of the apply's database")
+	require.Len(t, client.restored, 1)
+	got := client.restored[0]
+	assert.Equal(t, "shop", got.GetDatabase())
+	assert.Equal(t, "shop-eu", got.GetTarget())
+	assert.Equal(t, restoreCopyName, got.GetTable())
+	assert.Equal(t, restoreDropID, got.GetDropId())
+
+	var resp apitypes.PendingDropRestoreResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "shop", resp.Database)
+	assert.Equal(t, restoreDropID, resp.DropID)
+}
+
+// A restore by ID refuses, and asks no target to rename anything, when the ID
+// does not name exactly one copy whose apply SchemaBot knows in the
+// environment, or when the request does not name a copy properly.
+func TestHandlePendingDropRestoreByIDRefusals(t *testing.T) {
+	otherCopy := recordedRefundsCopy()
+	otherCopy.Table = "20261208150000000_refunds"
+	otherEnvironment := completedDropApply()
+	otherEnvironment.Environment = "production"
+
+	cases := []struct {
+		name        string
+		req         apitypes.PendingDropRestoreRequest
+		applies     []*storage.Apply
+		copies      []*ternv1.PendingDropCopy
+		wantStatus  int
+		wantMessage string
+	}{
+		{
+			name: "no copy has the ID", req: apitypes.PendingDropRestoreRequest{Environment: "staging", DropID: "drop-0000000000000000"},
+			applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			wantStatus:  http.StatusNotFound,
+			wantMessage: "No quarantined table has ID drop-0000000000000000 in staging. Run 'schemabot pending-drops -d <database> -e staging' to list them.",
+		},
+		{
+			name: "two copies have the ID", req: apitypes.PendingDropRestoreRequest{Environment: "staging", DropID: restoreDropID},
+			applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy(), otherCopy},
+			wantStatus:  http.StatusConflict,
+			wantMessage: "2 quarantined tables in staging have ID drop-3e9b0c7d21a4f586, so SchemaBot cannot tell which to restore. Restore one by table name with -d.",
+		},
+		{
+			name: "SchemaBot has no record of the apply", req: apitypes.PendingDropRestoreRequest{Environment: "staging", DropID: restoreDropID},
+			copies:      []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			wantStatus:  http.StatusConflict,
+			wantMessage: "drop-3e9b0c7d21a4f586 was quarantined by apply apply-drop, which SchemaBot has no record of, so it cannot confirm which database the table belongs to.",
+		},
+		{
+			name: "the apply ran in another environment", req: apitypes.PendingDropRestoreRequest{Environment: "staging", DropID: restoreDropID},
+			applies: []*storage.Apply{otherEnvironment}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			wantStatus:  http.StatusConflict,
+			wantMessage: "drop-3e9b0c7d21a4f586 was quarantined by apply apply-drop in production, not staging. Restore it with -e production.",
+		},
+		{
+			name: "the copy is named twice", req: apitypes.PendingDropRestoreRequest{Database: "shop", Environment: "staging", Table: restoreCopyName, DropID: restoreDropID},
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: "name the quarantined table by its drop ID or its table name, not both",
+		},
+		{
+			name: "a table name without its database", req: apitypes.PendingDropRestoreRequest{Environment: "staging", Table: restoreCopyName},
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: "database is required to restore by table name; pass the drop ID to restore without it",
+		},
+		{
+			name: "no copy named", req: apitypes.PendingDropRestoreRequest{Environment: "staging"},
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: "name the quarantined table by its drop ID or its table name",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &restoreTernClient{copies: tc.copies}
+			rec := postRestoreRequest(t, newSharedServerRestoreService(t, &restoreApplyStore{applies: tc.applies}, client), tc.req)
+			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+
+			var errResp apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errResp))
+			assert.Equal(t, tc.wantMessage, errResp.Error)
+			assert.Empty(t, client.restored, "no target is asked to restore")
 		})
 	}
 }
