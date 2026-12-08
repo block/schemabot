@@ -172,16 +172,17 @@ const environmentDenial = `on database "payments" is not allowed in environment 
 // environmentScopeFixtures is a request body, against production payments
 // work, for every write-tier route that authorizes on an environment.
 var environmentScopeFixtures = map[string]string{
-	"POST /api/plan":          `{"database":"payments","environment":"production","type":"mysql","schema_files":{"default":{"files":{"t.sql":"CREATE TABLE t (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)"}}}}`,
-	"POST /api/apply":         `{"plan_id":"plan-1","environment":"production"}`,
-	"POST /api/cutover":       `{"apply_id":"apply-1","environment":"production"}`,
-	"POST /api/stop":          `{"apply_id":"apply-1","environment":"production"}`,
-	"POST /api/cancel":        `{"apply_id":"apply-1","environment":"production"}`,
-	"POST /api/start":         `{"apply_id":"apply-1","environment":"production"}`,
-	"POST /api/release":       `{"apply_id":"apply-1","environment":"production"}`,
-	"POST /api/revert":        `{"apply_id":"apply-1","environment":"production"}`,
-	"POST /api/skip-revert":   `{"apply_id":"apply-1","environment":"production"}`,
-	"POST /api/rollback/plan": `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/plan":                  `{"database":"payments","environment":"production","type":"mysql","schema_files":{"default":{"files":{"t.sql":"CREATE TABLE t (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)"}}}}`,
+	"POST /api/apply":                 `{"plan_id":"plan-1","environment":"production"}`,
+	"POST /api/cutover":               `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/stop":                  `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/cancel":                `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/start":                 `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/release":               `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/revert":                `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/skip-revert":           `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/rollback/plan":         `{"apply_id":"apply-1","environment":"production"}`,
+	"POST /api/pending-drops/restore": `{"database":"payments","environment":"production","table":"20261208143022123_refunds"}`,
 }
 
 // An operator grant can be limited to some environments, and the middleware
@@ -275,7 +276,8 @@ func TestStoredProductionWorkRejectsBodyNamingGrantedEnvironment(t *testing.T) {
 		"POST /api/rollback/plan": {controlBody, applyMismatch},
 	}
 	exempt := map[string]string{
-		"POST /api/plan": "a plan creates new work: the body's environment is the only one, so there is nothing stored to contradict",
+		"POST /api/plan":                  "a plan creates new work: the body's environment is the only one, so there is nothing stored to contradict",
+		"POST /api/pending-drops/restore": "a restore names its database and environment, and is refused unless the apply recorded for the copy belongs to both",
 	}
 
 	for route := range environmentScopeFixtures {

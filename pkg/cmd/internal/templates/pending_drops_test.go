@@ -40,10 +40,11 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 	})
 	assert.Contains(t, out, "Pending drops for shop (staging): 3 quarantined tables")
 	assert.Contains(t, out, "  20261208143022123_users\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
-	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded\n")
+	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded, so it cannot be restored\n")
 	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC); the cleaner drops it on its next pass\n")
-	assert.Contains(t, out, "  hand_made\n    Source:      not recorded\n    Quarantined: unknown\n    Expires:     never; the name has no timestamp, so the cleaner leaves it for you to drop\n")
+	assert.Contains(t, out, "  hand_made\n    Source:      not recorded, so it cannot be restored\n    Quarantined: unknown\n    Expires:     never; the name has no timestamp, so the cleaner keeps it\n")
 	assert.NotContains(t, out, "RENAME TABLE", "the list never asks for a hand-run rename")
+	assert.Contains(t, out, "\nTo restore a table:\n  schemabot pending-drops restore <table> -d shop -e staging\n")
 	assert.NotContains(t, out, "Target ", "a single target is not labelled")
 }
 
@@ -81,4 +82,17 @@ func TestWritePendingDropsLabelsEachTarget(t *testing.T) {
 	assert.Contains(t, out, "Target eu/shop-eu\n\n  hand_made\n")
 	assert.Contains(t, out, "Target us/shop-us\n\n  Pending drops is off on target us/shop-us, so DROP TABLE runs as written.")
 	assert.Contains(t, out, "  No quarantined tables.\n")
+}
+
+// After a restore, the operator learns which table came back and that its
+// schema file must come back too, or the next plan drops it again.
+func TestWritePendingDropRestored(t *testing.T) {
+	resp := &apitypes.PendingDropRestoreResponse{Database: "shop", Environment: "staging", Table: "20261208143022123_refunds", SourceSchema: "shop", SourceTable: "refunds", ApplyID: "apply_abc"}
+	out := captureStdout(t, func() { WritePendingDropRestored(resp) })
+	assert.Equal(t, "Restored shop.refunds from _pending_drops.20261208143022123_refunds.\n"+
+		"Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.\n", out)
+
+	resp.LogRecordKept = true
+	out = captureStdout(t, func() { WritePendingDropRestored(resp) })
+	assert.Contains(t, out, "The quarantine log still records the copy. The cleaner deletes that record after retention.\n")
 }

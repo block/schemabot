@@ -1,0 +1,222 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/apitypes"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// restoreApplyStore holds the apply target by running fn, records the hold,
+// and answers the apply reads a restore makes.
+type restoreApplyStore struct {
+	storage.ApplyStore
+	applies []*storage.Apply
+	held    []string
+}
+
+func (s *restoreApplyStore) WithTargetHeld(ctx context.Context, database, dbType, environment string, fn func(context.Context) error) error {
+	s.held = append(s.held, database+"/"+dbType+"/"+environment)
+	return fn(ctx)
+}
+
+func (s *restoreApplyStore) GetByDatabase(_ context.Context, database, dbType, environment string) ([]*storage.Apply, error) {
+	var out []*storage.Apply
+	for _, apply := range s.applies {
+		if apply.Database == database && apply.DatabaseType == dbType && apply.Environment == environment {
+			out = append(out, apply)
+		}
+	}
+	return out, nil
+}
+
+func (s *restoreApplyStore) GetByApplyIdentifier(_ context.Context, applyIdentifier string) (*storage.Apply, error) {
+	for _, apply := range s.applies {
+		if apply.ApplyIdentifier == applyIdentifier {
+			return apply, nil
+		}
+	}
+	return nil, nil
+}
+
+// restoreTernClient lists a fixed quarantine and answers restores with a fixed
+// response or error, recording what it was asked to restore.
+type restoreTernClient struct {
+	mockTernClient
+	copies   []*ternv1.PendingDropCopy
+	resp     *ternv1.RestorePendingDropResponse
+	err      error
+	restored []*ternv1.RestorePendingDropRequest
+}
+
+func (c *restoreTernClient) ListPendingDrops(context.Context, *ternv1.ListPendingDropsRequest) (*ternv1.ListPendingDropsResponse, error) {
+	return &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: c.copies}, nil
+}
+
+func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
+	c.restored = append(c.restored, req)
+	if c.err != nil {
+		return nil, c.err
+	}
+	if c.resp != nil {
+		return c.resp, nil
+	}
+	return &ternv1.RestorePendingDropResponse{Restored: &ternv1.PendingDropCopy{Table: req.GetTable()}}, nil
+}
+
+const restoreCopyName = "20261208143022123_refunds"
+
+func recordedRefundsCopy() *ternv1.PendingDropCopy {
+	return &ternv1.PendingDropCopy{Table: restoreCopyName, QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceSchema: "shop", SourceTable: "refunds", ApplyIdentifier: "apply-drop"}
+}
+
+func completedDropApply() *storage.Apply {
+	return &storage.Apply{ApplyIdentifier: "apply-drop", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Completed}
+}
+
+func newRestoreService(t *testing.T, applies *restoreApplyStore, client *restoreTernClient) *Service {
+	t.Helper()
+	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies}, &ServerConfig{
+		Databases: map[string]DatabaseConfig{
+			"shop": {
+				Type: storage.DatabaseTypeMySQL,
+				Environments: map[string]EnvironmentConfig{
+					"staging": {Deployment: "dataplane", Target: "shop-eu"},
+				},
+			},
+		},
+		TernDeployments: TernConfig{"dataplane": TernEndpoints{"staging": "localhost:9090"}},
+	}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.RegisterTernClient("dataplane", "staging", client)
+	return svc
+}
+
+func postRestore(t *testing.T, svc *Service, table string) *httptest.ResponseRecorder {
+	t.Helper()
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+	body := `{"database":"shop","environment":"staging","table":"` + table + `"}`
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/pending-drops/restore", strings.NewReader(body)))
+	return rec
+}
+
+// An operator restores a dropped table. The restore holds the environment's
+// apply target, and the target is asked to rename the copy back to exactly the
+// source and apply its quarantine log record named when it was listed.
+func TestHandlePendingDropRestoreRenamesTheRecordedCopy(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	client := &restoreTernClient{copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()}}
+	rec := postRestore(t, newRestoreService(t, applies, client), restoreCopyName)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	assert.Equal(t, []string{"shop/mysql/staging"}, applies.held, "the restore holds the apply target")
+	require.Len(t, client.restored, 1)
+	got := client.restored[0]
+	assert.Equal(t, restoreCopyName, got.GetTable())
+	assert.Equal(t, "shop", got.GetSourceSchema())
+	assert.Equal(t, "refunds", got.GetSourceTable())
+	assert.Equal(t, "apply-drop", got.GetApplyIdentifier())
+	assert.Equal(t, "shop-eu", got.GetTarget())
+	assert.Equal(t, "staging", got.GetEnvironment())
+
+	var resp apitypes.PendingDropRestoreResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.PendingDropRestoreResponse{
+		Database: "shop", Environment: "staging", Deployment: "dataplane", Target: "shop-eu",
+		Table: restoreCopyName, SourceSchema: "shop", SourceTable: "refunds", ApplyID: "apply-drop",
+	}, resp)
+}
+
+// A restore refuses, and asks the target for nothing, whenever renaming the
+// copy back could be undone by an apply, could restore another database's
+// table, or has no recorded source to restore to. A refusal from the target
+// itself is reported with what to do next.
+func TestHandlePendingDropRestoreRefusals(t *testing.T) {
+	otherDatabase := &storage.Apply{ApplyIdentifier: "apply-drop", Database: "billing", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Completed}
+	running := &storage.Apply{ApplyIdentifier: "apply-running", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Running}
+	unrecorded := &ternv1.PendingDropCopy{Table: restoreCopyName}
+
+	cases := []struct {
+		name        string
+		applies     []*storage.Apply
+		copies      []*ternv1.PendingDropCopy
+		resp        *ternv1.RestorePendingDropResponse
+		err         error
+		table       string
+		wantStatus  int
+		wantCode    string
+		wantMessage string
+		wantAsked   bool
+	}{
+		{
+			name: "an apply can still run", applies: []*storage.Apply{completedDropApply(), running}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodeActiveApplyExists,
+			wantMessage: "Apply apply-running is running on shop/staging. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for the apply to finish or cancel it, then try again.",
+		},
+		{
+			name: "no such copy", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()}, table: "20261208143022123_missing",
+			wantStatus: http.StatusNotFound, wantCode: apitypes.ErrCodeNotFound,
+			wantMessage: "No quarantined table named 20261208143022123_missing for shop/staging. Run 'schemabot pending-drops -d shop -e staging' to list them.",
+		},
+		{
+			name: "the copy has no record", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{unrecorded},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused,
+			wantMessage: "20261208143022123_refunds has no quarantine log record, so SchemaBot does not know which table it came from and cannot restore it.",
+		},
+		{
+			name: "another database's apply made the copy", applies: []*storage.Apply{otherDatabase}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused,
+			wantMessage: "20261208143022123_refunds was quarantined by apply apply-drop on billing/staging, not shop/staging. Restore it through billing.",
+		},
+		{
+			name: "SchemaBot has no record of the apply", copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused,
+			wantMessage: "20261208143022123_refunds was quarantined by apply apply-drop, which SchemaBot has no record of, so it cannot confirm which database the table belongs to.",
+		},
+		{
+			name: "a table holds the source name", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			resp:       &ternv1.RestorePendingDropResponse{Refusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused, wantAsked: true,
+			wantMessage: "Table shop.refunds already exists, so 20261208143022123_refunds was not restored. A plan may have created it again, empty. Remove refunds.sql from the schema repository and apply that change, then retry.",
+		},
+		{
+			name: "the target fails", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			err: errors.New("dial tcp 10.0.0.7:3306: connection refused"), wantStatus: http.StatusInternalServerError, wantAsked: true,
+			wantMessage: "Restoring 20261208143022123_refunds for shop/staging failed. See the server logs, then list the quarantine to see whether the table moved.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &restoreTernClient{copies: tc.copies, resp: tc.resp, err: tc.err}
+			table := tc.table
+			if table == "" {
+				table = restoreCopyName
+			}
+			rec := postRestore(t, newRestoreService(t, &restoreApplyStore{applies: tc.applies}, client), table)
+			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+
+			var errResp apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errResp))
+			assert.Equal(t, tc.wantMessage, errResp.Error)
+			if tc.wantCode != "" {
+				assert.Equal(t, tc.wantCode, errResp.ErrorCode)
+			}
+			assert.Equal(t, tc.wantAsked, len(client.restored) > 0, "whether the target was asked to restore")
+			assert.NotContains(t, rec.Body.String(), "10.0.0.7", "a raw target error never reaches the caller")
+		})
+	}
+}

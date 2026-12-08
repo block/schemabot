@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -44,6 +45,9 @@ func WritePendingDrops(resp *apitypes.PendingDropsResponse) {
 			writePendingDropCopy(copied, target.Cleanup)
 		}
 	}
+
+	fmt.Println("To restore a table:")
+	fmt.Printf("  schemabot pending-drops restore <table> -d %s -e %s\n", database, environment)
 }
 
 func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
@@ -52,7 +56,7 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
 		fmt.Printf("    Source:      %s.%s\n", ui.TerminalSafeLine(copied.SourceSchema), ui.TerminalSafeLine(copied.SourceTable))
 		fmt.Printf("    Apply:       %s\n", ui.TerminalSafeLine(copied.ApplyID))
 	} else {
-		fmt.Println("    Source:      not recorded")
+		fmt.Println("    Source:      not recorded, so it cannot be restored")
 	}
 	quarantinedAt, quarantinedOK := parsePendingDropTime(copied.QuarantinedAt)
 	if quarantinedOK {
@@ -63,7 +67,7 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
 	expiresAt, expiresOK := parsePendingDropTime(copied.ExpiresAt)
 	switch {
 	case !quarantinedOK:
-		fmt.Println("    Expires:     never; the name has no timestamp, so the cleaner leaves it for you to drop")
+		fmt.Println("    Expires:     never; the name has no timestamp, so the cleaner keeps it")
 	case !expiresOK:
 		fmt.Println("    Expires:     unknown")
 	case !expiresAt.After(ui.NowFunc()):
@@ -118,5 +122,16 @@ func dueCleanupNote(cleanup string) string {
 		return "; this deployment's cleanup is off, so it does not drop the table"
 	default:
 		return ""
+	}
+}
+
+// WritePendingDropRestored reports a restored table and the schema file change
+// that keeps the next plan from dropping it again.
+func WritePendingDropRestored(resp *apitypes.PendingDropRestoreResponse) {
+	source := ui.TerminalSafeLine(resp.SourceSchema + "." + resp.SourceTable)
+	fmt.Printf("Restored %s from %s.%s.\n", source, pendingdrops.Database, ui.TerminalSafeLine(resp.Table))
+	fmt.Printf("Now restore %s.sql in the schema repository. Without it, the next plan drops the table again.\n", ui.TerminalSafeLine(resp.SourceTable))
+	if resp.LogRecordKept {
+		fmt.Println("The quarantine log still records the copy. The cleaner deletes that record after retention.")
 	}
 }
