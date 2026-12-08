@@ -1175,17 +1175,17 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata, renameMetadata)
 			if unrecordedDrop && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed. Make the change outside SchemaBot", quoteName(table))
 				stepEncoded = false
 			}
 			if unrecordedAdoption && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %s makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepReason = fmt.Sprintf("statement for table %s makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed. Make the change outside SchemaBot", quoteName(table))
 				stepEncoded = false
 			}
 			if unrecordedValidation && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %s validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepReason = fmt.Sprintf("statement for table %s validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed. Make the change outside SchemaBot", quoteName(table))
 				stepEncoded = false
 			}
 			// Verdict reasons quote the table name, a planner-sourced
@@ -2423,7 +2423,7 @@ func publishersOf(publications []string) string {
 
 // rebuildWithoutIntegerKeyReason is the sentence for a change that needs a
 // table rebuild on a table without an integer primary key.
-const rebuildWithoutIntegerKeyReason = "has to rebuild the table, which needs an integer primary key the table does not have, and SchemaBot's PostgreSQL support does not run table rebuilds yet; make the change outside SchemaBot"
+const rebuildWithoutIntegerKeyReason = "has to rebuild the table, which needs an integer primary key the table does not have. SchemaBot's PostgreSQL support does not run table rebuilds yet, so make the change outside SchemaBot"
 
 // rewriteRequiredReason renders the planner's typed guidance for a statement
 // that must not run as written, in SchemaBot's words, naming what the
@@ -2442,29 +2442,29 @@ func rewriteRequiredReason(guidance suggest.Guidance, table string) (string, boo
 	var reason string
 	switch guidance {
 	case suggest.GuidanceSplitStatement:
-		reason = "combines several changes that each need their own safer form; make one of the changes in the schema file, apply it, then make the next"
+		reason = "combines several changes that each need their own safer form. Make one of the changes in the schema file and apply it, then make the next"
 	case suggest.GuidanceAddColumnThenConstraint:
-		reason = "adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change"
+		reason = "adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change"
 	case suggest.GuidancePrevalidatedCheck:
-		reason = "attaches a partition, which scans it while the parent table is locked; outside SchemaBot, add a CHECK constraint to the partition that matches its bound as NOT VALID and commit it, then validate it in its own transaction and re-plan, and drop that CHECK once the partition is attached"
+		reason = "attaches a partition, which scans it while the parent table is locked. Outside SchemaBot, add a CHECK constraint to the partition that matches its bound as NOT VALID and commit it. Then validate it in its own transaction and plan again. Drop that CHECK once the partition is attached"
 	case suggest.GuidanceNotNullScaffold:
-		reason = "sets NOT NULL, which scans the table while it is locked; outside SchemaBot, add a CHECK (column IS NOT NULL) constraint as NOT VALID and commit it, then validate it in its own transaction and re-plan"
+		reason = "sets NOT NULL, which scans the table while it is locked. Outside SchemaBot, add a CHECK (column IS NOT NULL) constraint as NOT VALID and commit it. Then validate it in its own transaction and plan again"
 	case suggest.GuidanceNameConstraintThenValidate:
-		reason = "adds a constraint, which checks every row while the table is locked; outside SchemaBot, add the constraint with a name as NOT VALID and commit it, then validate it in its own transaction and re-plan"
+		reason = "adds a constraint, which checks every row while the table is locked. Outside SchemaBot, add the constraint with a name as NOT VALID and commit it. Then validate it in its own transaction and plan again"
 	case suggest.GuidanceUniqueIndexThenConstraint:
-		reason = "adds a primary key or unique constraint, which builds its index while the table is locked; outside SchemaBot, build a unique index on the same columns with CREATE UNIQUE INDEX CONCURRENTLY, keeping the statement's INCLUDE, NULLS NOT DISTINCT, WITH (...) and TABLESPACE, and attach it with ADD CONSTRAINT ... USING INDEX, keeping any DEFERRABLE and INITIALLY DEFERRED, then re-plan"
+		reason = "adds a primary key or unique constraint, which builds its index while the table is locked. Outside SchemaBot, build a unique index on the same columns with CREATE UNIQUE INDEX CONCURRENTLY, keeping the statement's INCLUDE, NULLS NOT DISTINCT, WITH (...) and TABLESPACE. Attach it with ADD CONSTRAINT ... USING INDEX, keeping any DEFERRABLE and INITIALLY DEFERRED, then plan again"
 	case suggest.GuidanceExpandContractColumn:
-		reason = "renames a column, which breaks running application code that still uses the old name; add the new column, have the application write to both and backfill it, switch reads to the new column, then drop the old column as its own change"
+		reason = "renames a column, which breaks running application code that still uses the old name. Add the new column, have the application write to both and backfill it, and switch reads to the new column. Then drop the old column as its own change"
 	case suggest.GuidanceCoordinatedTableRename:
-		reason = "renames a table, which breaks running application code that still uses the old name; run the rename outside SchemaBot together with the application deploy that uses the new name, or keep the old name readable through a view until every instance has moved, then re-plan"
+		reason = "renames a table, which breaks running application code that still uses the old name. Run the rename outside SchemaBot together with the application deploy that uses the new name, or keep the old name readable through a view until every instance has moved. Then plan again"
 	case suggest.GuidanceCoordinatedConstraintRename:
-		reason = "renames an index that backs a constraint, which also renames the constraint and breaks application code that still names the old one; run the rename outside SchemaBot together with the application deploy that stops using the old constraint name, then re-plan"
+		reason = "renames an index that backs a constraint, which also renames the constraint and breaks application code that still names the old one. Run the rename outside SchemaBot together with the application deploy that stops using the old constraint name, then plan again"
 	case suggest.GuidanceAlterColumnTypeInPlace:
 		// The planner does not attach this code to a statement it refuses to
 		// run as written; pg-sprite's own run path carries it on its
 		// destructive-change refusal. The case keeps the mapping complete
 		// for the day the planner attaches it here.
-		reason = "drops a column and adds it back, which discards every value the column holds; change the column's type in place with ALTER COLUMN ... TYPE ... USING ..., which converts its values"
+		reason = "drops a column and adds it back, which discards every value the column holds. Change the column's type in place with ALTER COLUMN ... TYPE ... USING ..., which converts its values"
 	case suggest.GuidanceAddIntegerPrimaryKey:
 		// The planner does not attach this code to a statement; pg-sprite's
 		// own run path carries it on its refusal of a table rebuild on a
@@ -2615,11 +2615,11 @@ func generatedExpressionRefusalReason(table, serverVersion string, dropAndAdd bo
 		} else {
 			slog.Warn("server version unreadable; generated column refusal names no version", "table", table, "server_version", serverVersion)
 		}
-		change = fmt.Sprintf("run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; %s has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares", server)
+		change = fmt.Sprintf("run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file. %s has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table. That drops the column's indexes and constraints too, and it fails while a view, policy, trigger, rule or another table's foreign key depends on the column. The next plan adds back the indexes and constraints the file declares", server)
 	} else if !ok {
 		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy", "table", table, "server_version", serverVersion)
 	}
-	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s", quoteName(table), change)
+	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it. To keep the live expression, declare it in the schema file and plan again. To change it, declare the live expression so the rest of the plan applies first, then %s", quoteName(table), change)
 }
 
 // serverMajorVersion reads the major version from a server_version string
