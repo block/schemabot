@@ -87,7 +87,7 @@ Four consequences worth holding onto:
   an index over a table with a long history being the usual one. `--timeout`
   lowers that ceiling for a run that should fail fast and cannot raise it,
   because the lock a convergence holds for its whole budget is what a booting
-  pod waits on. Work too slow even for an hour is
+  pod waits on. On MySQL, work too slow even for an hour is
   [created by hand](#pre-creating-indexes-on-a-long-lived-database) instead.
 - **A converged storage costs one diff.** Steps 1 and 2 run without the lock, so
   the overwhelmingly common case, a pod booting against storage that already
@@ -109,12 +109,12 @@ does with each kind of drift depends on the dialect:
   ────────────────────────────────────────────────────────────────────────────
   a table it is missing           creates it        creates it
   a column it is missing          adds it           adds it, or stops the boot
-  an index it is missing          builds it         builds it
-  a column defined differently    alters it         does not see it
+  an index it is missing          builds it         builds it concurrently
+  a column defined differently    alters it         keeps it, logs it
   a table it does not declare     keeps it, warns   keeps it
-  a column it does not declare    keeps it, warns   keeps it
-  an index it does not declare    keeps it, warns   keeps it
-  an index it cannot use          does not arise    stops the boot
+  a column it does not declare    keeps it, warns   keeps it, logs it
+  an index it does not declare    keeps it, warns   keeps it, logs it
+  an index left by a failed build does not arise    rebuilds it
   ────────────────────────────────────────────────────────────────────────────
 ```
 
@@ -138,33 +138,27 @@ automatic](#what-is-never-automatic) covers which statements get refused.
 proportion to the rows in it, on every pod, inside the boot's budget (see
 [Pre-creating indexes](#pre-creating-indexes-on-a-long-lived-database)).
 
-**PostgreSQL stops the boot rather than make a change that locks a table for as
-long as the change takes.** A new column does that when it is `NOT NULL` with no
-`DEFAULT`, generated, an identity or `serial` column, `UNIQUE`, or a foreign key with a
-`DEFAULT`. So does a `DEFAULT` that might call a volatile function. The defaults
-that converge are a constant, a SQL value function such as `CURRENT_TIMESTAMP`,
-one of `pg_catalog.now()`, `pg_catalog.transaction_timestamp()`, and
-`pg_catalog.statement_timestamp()`, and a cast of any of these. A time value
-converges only on a built-in date, time, timestamp, or text column, and only
-cast to one of those types, because a conversion to any other type may run a
-volatile function. Write `now()` with its `pg_catalog.` prefix, because the bare
-name is looked up through `search_path`, and a `search_path` that lists
-`pg_catalog` after another schema could reach a user function of the same name
-there. One error names every change in that state, and none of them
-converge until all are resolved.
+**PostgreSQL plans and runs storage changes through the same PostgreSQL engine
+that runs schema changes on the databases SchemaBot manages.** The engine builds
+a new index with `CREATE INDEX CONCURRENTLY`, so writes to the table go on while
+it builds, and it adds a column only when that takes no long lock. A change the
+engine would not run online stops the boot instead, with the engine's own reason
+and what to do about it: for example, a `NOT NULL` column with no `DEFAULT` on a
+table that already has rows. One error names every change in that state, and
+none of them converge until all are resolved.
 
-An index PostgreSQL cannot use stops the boot as well, and the error says
-whether the build is still running or failed part way. A running build needs
-nothing from you: the pod starts once it finishes. A failed one has to be
-dropped, so the next boot recreates it, or reindexed by hand. If the storage
-role cannot see other roles' sessions, confirm from a privileged one first.
+An index left invalid by a build that failed part way is rebuilt by the next
+boot. If the rows break a unique index, the rebuild fails, and the error gives
+the query that lists the repeated keys; once those rows are fixed, the next boot
+builds it. An index that another session is still building stops the boot until
+that build finishes. A unique index that exists as a non-unique one also stops
+the boot, because only an operator can remove the rows that repeat its key.
 
-**PostgreSQL removes nothing**, which makes rolling back to an earlier binary
-safe: what a newer binary added stays where it is, so
-`allow_destructive_schema_changes` has no effect there. It compares no column
-definitions either, so a type, length, or nullability change to an existing
-column has to be made by hand. A boot that fails part way leaves nothing half
-applied.
+**PostgreSQL removes and alters nothing**, which makes rolling back to an
+earlier binary safe: what a newer binary added stays where it is, so
+`allow_destructive_schema_changes` has no effect there. A change the engine
+plans to an existing column or index is logged and left alone, so a type,
+length, or nullability change to an existing column has to be made by hand.
 
 ## What is never automatic
 
@@ -666,9 +660,11 @@ starting.
    minutes, so a build a boot could not have finished is exactly what this step
    is for. Expect the bootstrap lock to be held throughout — pods booting in
    that window will not come up, which is why this belongs ahead of a roll
-   rather than during one. A build too slow even for the hour has to be created
-   by hand instead; see [Pre-creating indexes on a long-lived
-   database](#pre-creating-indexes-on-a-long-lived-database).
+   rather than during one. On MySQL, a build too slow even for the hour has to
+   be created by hand instead; see [Pre-creating indexes on a long-lived
+   database](#pre-creating-indexes-on-a-long-lived-database). On PostgreSQL the
+   build does not block writes, so `storage apply` can run with the fleet
+   serving.
 
 3. **On MySQL, if you converged ahead of the roll, re-check right before it.** A
    table, column, or index you created early survives a boot of the current
@@ -710,46 +706,37 @@ contending for, and the pod starts on its next backoff. Two failures look
 similar in the logs and are not:
 
 - **The convergence is refusing something.** The plan names it: a destructive
-  statement, or a PostgreSQL column shape needing manual remediation. Nothing
-  clears on its own, so resolve the named item.
+  statement, or a PostgreSQL change the engine will not run online, with the
+  engine's reason. Nothing clears on its own, so resolve the named item.
 - **The convergence is not finishing in the budget.** The plan names DDL that is
   legal but slow, typically an index over a table with a long history. `storage
   apply` runs the same DDL under an hour rather than five minutes, so try it
   first: this is the case that budget exists for, and one run from a terminal
   clears the boot. Hold the roll while it runs, since it keeps the bootstrap
-  lock throughout and pods booting behind it will not come up. If an hour is
-  not enough either, build the index by hand, outside the bootstrap, and the
-  pod then finds nothing to do; the statements are in [Pre-creating indexes on
-  a long-lived database](#pre-creating-indexes-on-a-long-lived-database).
+  lock throughout and pods booting behind it will not come up. On MySQL, if an
+  hour is not enough either, build the index by hand, outside the bootstrap,
+  and the pod then finds nothing to do; the statements are in [Pre-creating
+  indexes on a long-lived database](#pre-creating-indexes-on-a-long-lived-database).
 
 ## Pre-creating indexes on a long-lived database
 
-An index declared after a database was bootstrapped converges on the next
-startup, inside the boot's five-minute budget: on MySQL as a startup `ALTER`
-that copies the table, on PostgreSQL as a plain `CREATE INDEX` that holds a
-`SHARE` lock and blocks writes for the whole build. On `applies` those writes
-include the heartbeat each running apply's driver writes to keep its claim, so
-every apply in flight goes without a heartbeat until the build ends. Where the
-storage tables carry a long history, create the index by hand before rolling
-out, and the startup diff finds it present and skips the build. Use `CREATE
-INDEX CONCURRENTLY` on PostgreSQL, and finish the build before rolling, since a
-pod that starts while it is still running fails closed until it completes.
+On MySQL, an index declared after a database was bootstrapped converges on the
+next startup as a startup `ALTER` that copies the table, inside the boot's
+five-minute budget, on every pod in the roll. Where the storage tables carry a
+long history, create the index by hand before rolling out, and the startup diff
+finds it present and skips the build.
+
+PostgreSQL needs nothing by hand. The boot builds a missing index with `CREATE
+INDEX CONCURRENTLY`, so writes go on while it builds. A build that cannot finish
+inside the boot's budget is one to run ahead of the roll with `storage apply`
+(see [Deploying a release that changes the storage
+schema](#deploying-a-release-that-changes-the-storage-schema)), which has an
+hour and does not block writes either.
 
 `storage plan` names whichever indexes this database actually needs; the five
-below are the ones a long-lived database is most likely to be missing. Each is
-declared in both dialect directories under a different name, because PostgreSQL
-index names are schema-wide while MySQL's are scoped to the table, so run the
-statements for the dialect your storage runs:
+below are the ones a long-lived MySQL database is most likely to be missing:
 
 ```sql
--- PostgreSQL
-CREATE INDEX CONCURRENTLY idx_plans_created_at ON plans (created_at);
-CREATE INDEX CONCURRENTLY idx_apply_operations_created_id ON apply_operations (created_at, id);
-CREATE INDEX CONCURRENTLY idx_apply_operations_external_id ON apply_operations (external_id);
-CREATE INDEX CONCURRENTLY idx_webhook_events_created_id ON webhook_events (created_at, id);
-CREATE INDEX CONCURRENTLY idx_applies_database_environment_created_id ON applies (database_name, environment, created_at, id);
-
--- MySQL
 ALTER TABLE `plans` ADD INDEX `idx_created_at` (`created_at`);
 ALTER TABLE `apply_operations` ADD INDEX `idx_created_id` (`created_at`, `id`);
 ALTER TABLE `apply_operations` ADD INDEX `idx_external_id` (`external_id`);
@@ -763,23 +750,9 @@ before taking one row. Without the `external_id` index, naming the schema change
 that holds a database, behind a refused apply, scans the whole operation history
 for one remote identifier. Without the `applies` index, asking for a database's
 logs without naming an apply either sorts every apply of that database or reads
-every newer apply of other databases before reaching its newest one. On MySQL,
+every newer apply of other databases before reaching its newest one.
 `apply_operations` and `webhook_events` both grow without bound, and
 `webhook_events` has no retention sweep, so that is where to start.
-
-PostgreSQL has one more index to build on a long-lived database:
-`idx_webhook_events_provider_repo_pr_id`, which replaces
-`idx_webhook_events_provider_repo_pr` (see [Retired indexes](#retired-indexes)).
-The first boot of the release that declares it builds it with a plain `CREATE
-INDEX`, which blocks writes to `webhook_events`, and so new webhook deliveries,
-for the whole build. Build it by hand before rolling out:
-
-```sql
-CREATE INDEX CONCURRENTLY idx_webhook_events_provider_repo_pr_id ON webhook_events (provider, repository, pull_request, id);
-```
-
-MySQL needs nothing for it. Its `idx_provider_repo_pr` already holds the id,
-because InnoDB ends every secondary index with the primary key.
 
 ## Retiring a column
 
@@ -894,10 +867,8 @@ of the same pull request reads only that pull request's newer rows instead of
 every row it has. MySQL keeps `idx_provider_repo_pr` as it is, because InnoDB
 already ends it with the id.
 
-- **PostgreSQL** builds the new index on the first boot of this release (build
-  it by hand first on a long-lived database, as in
-  [Pre-creating indexes on a long-lived database](#pre-creating-indexes-on-a-long-lived-database))
-  and keeps the old one until you drop it. Convergence there is additive-only,
+- **PostgreSQL** builds the new index on the first boot of a release that
+  declares it and keeps the old one until you drop it. Convergence there is additive-only,
   so the old index stays and keeps costing a little on every write, though
   every read it served is served by the new one. Drop it once every pod runs
   this release: a pod on an earlier release still declares it, and its next

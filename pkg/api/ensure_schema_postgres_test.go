@@ -4,15 +4,12 @@ import (
 	"io"
 	"log/slog"
 	"testing"
-	"time"
-
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/schema"
 )
@@ -101,34 +98,136 @@ func TestPostgresCreateTableColumns_EmbeddedFiles(t *testing.T) {
 	}
 }
 
-// The manual-remediation gate must name every problem across every table in
-// one error, so an operator fixes them all in one pass instead of one per
-// startup attempt. An all-automatic drift set passes the gate untouched.
-func TestPostgresManualRemediation(t *testing.T) {
+// The bootstrap runs a planned statement only when it adds what the storage
+// files declare. Everything that changes, replaces, or removes an existing
+// object is left alone with a reason, so an older binary rolled back over a
+// newer schema, and a live object whose definition drifted, are both
+// tolerated rather than rebuilt.
+func TestPostgresStorageDisposition(t *testing.T) {
 	t.Parallel()
 
-	tables := []string{"applies", "settings"}
-	automatic := postgresSchemaDrift{
-		"applies": {{operation: "add_column", object: "caller", ddl: "ALTER TABLE applies ADD COLUMN caller text"}},
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+	declared := map[string]postgresTableExpectations{
+		"settings": {indexes: []postgresIndexExpectation{{name: "idx_settings_setting_key", unique: true}}},
 	}
-	require.NoError(t, postgresManualRemediation(tables, automatic))
 
-	mixed := postgresSchemaDrift{
-		"applies": {
-			{operation: "add_column", object: "caller", ddl: "ALTER TABLE applies ADD COLUMN caller text"},
-			{operation: "add_column", object: "lock_id", manualReason: "definition is NOT NULL without a DEFAULT; add it manually or ship the column with a DEFAULT"},
+	cases := []struct {
+		name      string
+		change    engine.TableChange
+		operation string
+		runs      bool
+		reason    string
+	}{
+		{
+			name:      "a missing table is created",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementCreateTable, DDL: "CREATE TABLE public.settings (id bigint)"},
+			operation: postgresOpCreateTable,
+			runs:      true,
 		},
-		"settings": {
-			{operation: "add_column", object: "setting_value", manualReason: "definition is NOT NULL without a DEFAULT; add it manually or ship the column with a DEFAULT"},
-			{operation: "create_index", object: "idx_settings_setting_key", manualReason: "live state is non-unique where the embedded schema requires a unique index; replace it manually"},
+		{
+			name:      "a missing column is added",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.settings ADD COLUMN setting_value text DEFAULT ''"},
+			operation: postgresOpAddColumn,
+			runs:      true,
+		},
+		{
+			name:      "a declared index is built",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementCreateIndex, DDL: "CREATE UNIQUE INDEX CONCURRENTLY idx_settings_setting_key ON public.settings USING btree (setting_key)"},
+			operation: postgresOpCreateIndex,
+			runs:      true,
+		},
+		{
+			name:      "the build half of an index replacement is left alone",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementCreateIndex, DDL: "CREATE UNIQUE INDEX CONCURRENTLY idx_settings_setting_key_new ON public.settings USING btree (setting_key)"},
+			operation: postgresOpCreateIndex,
+			reason:    `builds index "idx_settings_setting_key_new", which no storage schema file declares`,
+		},
+		{
+			name:      "the rename half of an index replacement is left alone",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementAlterTable, DDL: "ALTER INDEX public.idx_settings_setting_key_new RENAME TO idx_settings_setting_key"},
+			operation: ddl.StatementAlterTable.String(),
+			reason:    "changes or removes an object that already exists",
+		},
+		{
+			name:      "a changed column default is left alone",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.settings ALTER COLUMN updated_at SET DEFAULT current_timestamp"},
+			operation: ddl.StatementAlterTable.String(),
+			reason:    "changes or removes an object that already exists",
+		},
+		{
+			name:      "a column added with a constraint of its own is left alone",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.settings ADD COLUMN owner bigint CONSTRAINT settings_owner_key UNIQUE"},
+			operation: ddl.StatementAlterTable.String(),
+			reason:    "changes or removes an object that already exists",
+		},
+		{
+			name:      "an index the files no longer declare is kept",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementDropIndex, DDL: "DROP INDEX CONCURRENTLY public.idx_settings_retired"},
+			operation: ddl.StatementDropIndex.String(),
+			reason:    "removes an object the storage schema files no longer declare",
 		},
 	}
-	err := postgresManualRemediation(tables, mixed)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			operation, reason, err := postgresStorageDisposition(parser, declared, tc.change)
+			require.NoError(t, err)
+			assert.Equal(t, tc.operation, operation)
+			if tc.runs {
+				assert.Empty(t, reason)
+				return
+			}
+			assert.Contains(t, reason, tc.reason)
+		})
+	}
+}
+
+// A statement the bootstrap would run but the engine refuses, and a file the
+// engine could not plan, both block the convergence and are named together in
+// one error, so an operator fixes them all in one restart. A statement the
+// bootstrap leaves alone never blocks it, however the engine marked it.
+func TestPostgresStorageConvergenceRefusal(t *testing.T) {
+	t.Parallel()
+
+	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+	plan := &postgresStorageConvergence{}
+	sc := engine.SchemaChange{Namespace: "public"}
+	changes := []engine.TableChange{
+		{Table: "settings", Operation: ddl.StatementCreateTable, DDL: "CREATE TABLE public.settings (id bigint)"},
+		{
+			Table: "applies", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.applies ADD COLUMN lock_id bigint NOT NULL",
+			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: `statement for table "applies" is refused: it adds NOT NULL column "lock_id" with no default`,
+		},
+		{Table: "locks", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: `schema file "locks.sql" declares a trigger`},
+		{
+			Table: "applies", Operation: ddl.StatementDropTable, DDL: "DROP TABLE public.retired",
+			IsUnsafe: true, ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "the table holds rows",
+		},
+	}
+	for _, change := range changes {
+		require.NoError(t, plan.sort(parser, nil, sc, change))
+	}
+
+	require.Len(t, plan.steps, 1)
+	assert.Equal(t, "settings", plan.steps[0].TableChanges[0].Table)
+	require.Len(t, plan.outstanding, 1)
+	assert.Equal(t, postgresOpCreateTable, plan.outstanding[0].Operation)
+	require.Len(t, plan.withheld, 1)
+	assert.Equal(t, "DROP TABLE public.retired", plan.withheld[0].DDL)
+
+	err = plan.refusal(postgresStorageTarget{database: "schemabot", schema: "public"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `storage table "applies" is missing column "lock_id"`)
-	assert.Contains(t, err.Error(), `storage table "settings" is missing column "setting_value"`)
-	assert.Contains(t, err.Error(), "add it manually or ship the column with a DEFAULT")
-	assert.Contains(t, err.Error(), `storage table "settings" has index "idx_settings_setting_key" whose live state is non-unique`)
+	assert.Contains(t, err.Error(), `storage schema on database "schemabot" cannot converge without an operator`)
+	assert.Contains(t, err.Error(), `adds NOT NULL column "lock_id" with no default`)
+	assert.Contains(t, err.Error(), `schema file "locks.sql" declares a trigger`)
+	assert.NotContains(t, err.Error(), "the table holds rows")
+
+	runs := plan.runs()
+	require.Len(t, runs, 1)
+	require.NotNil(t, runs[0].resume)
+	assert.Equal(t, "storage-schema-1-settings", runs[0].resume.MigrationContext)
 }
 
 // A live index satisfies an expectation only when PostgreSQL can use it: an
@@ -147,16 +246,17 @@ func TestPostgresLiveIndexManualReason(t *testing.T) {
 	assert.Empty(t, postgresLiveIndexManualReason(nonUnique, postgresLiveIndex{unique: false, valid: true}))
 	assert.Empty(t, postgresLiveIndexManualReason(nonUnique, postgresLiveIndex{unique: true, valid: true}))
 
-	assert.Contains(t, postgresLiveIndexManualReason(unique, postgresLiveIndex{unique: false, valid: true}), "live state is non-unique")
+	assert.Equal(t, "not unique where the storage schema requires a unique index",
+		postgresLiveIndexManualReason(unique, postgresLiveIndex{unique: false, valid: true}))
 	failedBuild := postgresLiveIndexManualReason(unique, postgresLiveIndex{unique: true, valid: false})
-	assert.Contains(t, failedBuild, "live state is invalid and no CREATE INDEX CONCURRENTLY is visible building it")
-	assert.Contains(t, failedBuild, "DROP INDEX it so startup recreates it")
-	assert.Contains(t, postgresLiveIndexManualReason(nonUnique, postgresLiveIndex{unique: false, valid: false}), "live state is invalid and no CREATE INDEX CONCURRENTLY is visible building it")
+	assert.Contains(t, failedBuild, "invalid, and no build is visible building it")
+	assert.Contains(t, failedBuild, "Restart SchemaBot so startup rebuilds it")
+	assert.Contains(t, postgresLiveIndexManualReason(nonUnique, postgresLiveIndex{unique: false, valid: false}), "invalid, and no build is visible building it")
 
 	inFlight := postgresLiveIndexManualReason(unique, postgresLiveIndex{unique: true, valid: false, building: true})
-	assert.Contains(t, inFlight, "live state is invalid because a CREATE INDEX CONCURRENTLY is still building it")
-	assert.Contains(t, inFlight, "startup succeeds once that build completes")
-	assert.NotContains(t, inFlight, "DROP INDEX")
+	assert.Contains(t, inFlight, "invalid because a CREATE INDEX CONCURRENTLY is still building it")
+	assert.Contains(t, inFlight, "Startup succeeds once that build finishes")
+	assert.NotContains(t, inFlight, "Restart")
 }
 
 // The expectations parser fails closed on schema-file statements the additive
@@ -255,127 +355,4 @@ func TestPostgresExpectationsFor_EmbeddedFiles(t *testing.T) {
 		require.NoError(t, err, "table %s", table)
 		assert.NotEmpty(t, expected.columns, "table %s", table)
 	}
-}
-
-// The bootstrap DDL budget is derived from the convergence's own ceiling, and
-// that derivation is what makes it safe: it can only end a statement the
-// overall deadline was going to end anyway. If it ever crept above the overall
-// deadline it would stop bounding anything; if it were set independently it
-// could start failing statements that converge today. Both shipped ceilings are
-// checked, because the two paths no longer share one.
-func TestPostgresBootstrapDDLBudgetStaysUnderItsCeiling(t *testing.T) {
-	t.Parallel()
-
-	for name, ceiling := range map[string]time.Duration{
-		"boot":     EnsureSchemaTimeout,
-		"operator": apitypes.DefaultStorageApplyTimeout,
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			budget := postgresBootstrapDDLBudget(ceiling)
-			assert.Positive(t, budget)
-			assert.Less(t, budget, ceiling,
-				"the DDL budget must expire before the overall deadline so the failure names a budget")
-			assert.Greater(t, budget, DefaultPostgresStatementTimeout,
-				"bootstrap DDL must get a longer budget than an ordinary storage query")
-		})
-	}
-}
-
-// A caller may name any whole-second budget up to the maximum, so the
-// derivation has to stay strictly under every one of them, not only the two
-// that ship. A budget at or above its ceiling stops bounding anything: the
-// convergence's own deadline fires first and the failure names a context
-// instead of a statement_timeout. The sweep starts at the shortest ceiling
-// EnsureSchema admits, is cheap and closed-form, and so covers the whole range
-// rather than sampling the edges.
-func TestPostgresBootstrapDDLBudgetStaysUnderEveryAdmissibleCeiling(t *testing.T) {
-	t.Parallel()
-
-	for ceiling := MinConvergenceTimeout; ceiling <= apitypes.MaxStorageApplyTimeout; ceiling += time.Second {
-		budget := postgresBootstrapDDLBudget(ceiling)
-		if !assert.Less(t, budget, ceiling, "ceiling %s", ceiling) {
-			return
-		}
-		if !assert.GreaterOrEqual(t, budget.Milliseconds(), int64(1), "ceiling %s", ceiling) {
-			return
-		}
-	}
-}
-
-// A budget of 0 disables statement_timeout rather than making it strict, so
-// the derivation must never reach one however far the bootstrap ceiling is
-// shortened. Below the margin the budget can no longer keep its floor without
-// crossing the ceiling, so it takes half the ceiling instead. The shipped
-// ceilings sit far above the margin, so this branch is only exercised at
-// ceilings nobody ships — which is exactly why it is worth pinning here
-// instead of trusting it on inspection.
-func TestPostgresBootstrapDDLBudgetNeverDerivesADisabledBudget(t *testing.T) {
-	t.Parallel()
-
-	const margin = postgresBootstrapDDLTimeoutMargin
-	const floor = postgresBootstrapDDLFloor
-
-	for _, tc := range []struct {
-		name    string
-		ceiling time.Duration
-		want    time.Duration
-	}{
-		{name: "a roomy ceiling keeps the margin below it", ceiling: 5 * time.Minute, want: 5*time.Minute - margin},
-		{name: "a ceiling just above the margin still subtracts", ceiling: margin + 10*time.Second, want: 10 * time.Second},
-		{name: "a ceiling exactly the floor above the margin keeps the floor", ceiling: margin + floor, want: floor},
-		// Between the margin and the margin plus the floor, the subtraction
-		// is positive but shorter than the floor, and the floor wins — this
-		// is the one range where the two branches disagree.
-		{name: "a ceiling less than the floor above the margin keeps the floor", ceiling: margin + 3*time.Second, want: floor},
-		{name: "a ceiling at the margin would derive a disable", ceiling: margin, want: floor},
-		{name: "a ceiling under the margin would derive a negative", ceiling: 12 * time.Second, want: floor},
-		{name: "a ceiling at the floor halves rather than matching it", ceiling: floor, want: floor / 2},
-		{name: "the shortest admissible ceiling stays under itself", ceiling: MinConvergenceTimeout, want: MinConvergenceTimeout / 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := postgresBootstrapDDLBudget(tc.ceiling)
-			assert.Equal(t, tc.want, got)
-			assert.Positive(t, got, "a derived budget of 0 or less disables statement_timeout")
-		})
-	}
-}
-
-// 57014 is raised both by statement_timeout expiring and by an operator's
-// pg_cancel_backend, so elapsed time is what tells them apart: a cancellation
-// that arrives before the budget could have fired came from outside SchemaBot.
-// Getting this backwards would tell an operator to look for an external cause
-// during their own timeout, and vice versa.
-func TestPostgresStatementTimeoutError(t *testing.T) {
-	t.Parallel()
-
-	cancelled := &pgconn.PgError{Code: postgresQueryCanceled, Message: "canceling statement due to statement timeout"}
-
-	t.Run("exhausting the budget names the budget", func(t *testing.T) {
-		t.Parallel()
-		err := postgresStatementTimeoutError(cancelled, 30*time.Second, 30*time.Second)
-		assert.ErrorContains(t, err, "exhausting its 30s statement_timeout")
-		assert.ErrorIs(t, err, cancelled)
-	})
-
-	t.Run("cancelled early points outside SchemaBot", func(t *testing.T) {
-		t.Parallel()
-		err := postgresStatementTimeoutError(cancelled, 30*time.Second, time.Second)
-		assert.ErrorContains(t, err, "something outside SchemaBot cancelled it")
-		assert.ErrorIs(t, err, cancelled)
-	})
-
-	t.Run("a disabled budget cannot have fired early", func(t *testing.T) {
-		t.Parallel()
-		err := postgresStatementTimeoutError(cancelled, 0, time.Second)
-		assert.ErrorContains(t, err, "exhausting its 0s statement_timeout")
-	})
-
-	t.Run("another error passes through untouched", func(t *testing.T) {
-		t.Parallel()
-		other := &pgconn.PgError{Code: "55P03", Message: "lock not available"}
-		assert.Equal(t, other, postgresStatementTimeoutError(other, 30*time.Second, time.Second))
-	})
 }

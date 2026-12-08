@@ -650,7 +650,7 @@ func TestApplyStorageSchemaPostgres_ConvergesASuppliedSchema(t *testing.T) {
 	postgres := WithDialect(schema.DialectPostgres)
 
 	desired, err := StorageSchemaFromFiles("the schema files of release v1.4.0", map[string]string{
-		"locks.sql": `CREATE TABLE IF NOT EXISTS "locks" (
+		"locks.sql": `CREATE TABLE "locks" (
 	"name" TEXT PRIMARY KEY,
 	"owner" TEXT NOT NULL
 )`,
@@ -1003,11 +1003,10 @@ func TestApplyStorageSchemaMySQL_ReportsTheEnginesOwnPerTableVocabulary(t *testi
 		"a table copy of this size is observed mid-copy, under the engine's name for that phase")
 }
 
-// The PostgreSQL convergence has no engine polling behind it, so it reports
-// what it does know: which table it is about to converge, and how much of the
-// drift set is behind it. That is the answer an operator waiting on a long
-// CREATE INDEX is after, and it is the honest one — each table runs in one
-// transaction, so there is no partial state to report.
+// The PostgreSQL convergence reports the engine's own progress for the
+// statement in flight, restated over the whole convergence: which table it is
+// converging, and how much of the plan is behind it. That is the answer an
+// operator waiting on a long index build is after.
 func TestApplyStorageSchemaPostgres_ReportsProgressToAWatchingCaller(t *testing.T) {
 	dsn, _ := startPostgresStorage(t)
 	logger := storageSchemaTestLogger()
@@ -1022,9 +1021,11 @@ func TestApplyStorageSchemaPostgres_ReportsProgressToAWatchingCaller(t *testing.
 	require.NotEmpty(t, observed)
 	named := make(map[string]bool)
 	for _, p := range observed {
-		require.Len(t, p.Tables, 1, "a PostgreSQL observation is about the one table in flight")
-		named[p.Tables[0].Table] = true
-		assert.Contains(t, []string{postgresConvergenceRunning, postgresConvergenceComplete}, p.State)
+		require.NotEmpty(t, p.Tables, "a PostgreSQL observation names the table in flight")
+		for _, table := range p.Tables {
+			named[table.Table] = true
+		}
+		assert.NotEmpty(t, p.State)
 	}
 	tables, _, err := readEmbeddedPostgresSchemaFiles()
 	require.NoError(t, err)

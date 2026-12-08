@@ -242,7 +242,7 @@ func TestReleaseStoppedConvergence_ReportsWhenTheReleaseStalls(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		releaseStoppedConvergence(stopped, canceller, closedPortDSN, 50*time.Millisecond, slog.New(slog.DiscardHandler))
+		releaseStoppedConvergence(stopped, canceller, closedPortDSN, nil, 50*time.Millisecond, slog.New(slog.DiscardHandler))
 	}()
 
 	select {
@@ -282,7 +282,7 @@ func TestReleaseStoppedConvergence_RunsOnALiveContext(t *testing.T) {
 	stopped, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	releaseStoppedConvergence(stopped, canceller, closedPortDSN, time.Second, slog.New(slog.DiscardHandler))
+	releaseStoppedConvergence(stopped, canceller, closedPortDSN, nil, time.Second, slog.New(slog.DiscardHandler))
 
 	require.NotNil(t, canceller.ctx, "the engine must be asked to release the schema change")
 	assert.NoError(t, canceller.ctx.Err(), "the release must not run on the context that just ended")
@@ -298,7 +298,7 @@ func TestReleaseStoppedConvergence_AcceptsAChangeThatAlreadyFinished(t *testing.
 	logs := &strings.Builder{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	releaseStoppedConvergence(t.Context(), canceller, closedPortDSN, time.Second, logger)
+	releaseStoppedConvergence(t.Context(), canceller, closedPortDSN, nil, time.Second, logger)
 
 	assert.Contains(t, logs.String(), "completed before the stop reached it")
 	assert.NotContains(t, logs.String(), "level=WARN",

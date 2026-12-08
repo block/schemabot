@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strconv"
 	"testing"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -43,11 +41,6 @@ func requireStorageTables(t *testing.T, db *sql.DB) {
 			"storage table %q missing after bootstrap", table)
 	}
 }
-
-// bootDDLBudget is the per-statement DDL budget a boot derives, which is what
-// these tests exercise: the budget follows the convergence's own ceiling, and a
-// boot's ceiling is EnsureSchemaTimeout.
-var bootDDLBudget = postgresBootstrapDDLBudget(EnsureSchemaTimeout)
 
 // A fresh PostgreSQL storage database bootstraps to the full storage schema:
 // every embedded schema file's table exists afterwards, so the server can
@@ -208,8 +201,10 @@ func TestEnsureSchemaPostgres_AllowsExtraColumn(t *testing.T) {
 	assert.Contains(t, indexes, "idx_settings_future_value")
 }
 
-// Startup recreates a missing non-unique index from the schema file's own
-// CREATE INDEX statement.
+// Startup rebuilds a missing index on an existing table with CREATE INDEX
+// CONCURRENTLY, through the schema change engine, so the build never blocks
+// the writes of the pods still serving and nobody has to create it by hand
+// before a rollout.
 func TestEnsureSchemaPostgres_ConvergesMissingNonUniqueIndex(t *testing.T) {
 	ctx := t.Context()
 	dsn, db := startPostgresStorage(t)
@@ -225,10 +220,10 @@ func TestEnsureSchemaPostgres_ConvergesMissingNonUniqueIndex(t *testing.T) {
 	indexes, err := postgresTableIndexes(ctx, db, "apply_logs")
 	require.NoError(t, err)
 	assert.Contains(t, indexes, "idx_apply_logs_task_id")
-	assert.Contains(t, logs.String(), "CREATE INDEX idx_apply_logs_task_id ON apply_logs (task_id)")
+	assert.Contains(t, logs.String(), "CREATE INDEX CONCURRENTLY idx_apply_logs_task_id ON public.apply_logs")
 }
 
-// Startup recreates a missing unique index transactionally before accepting
+// Startup recreates a missing unique index, concurrently, before accepting
 // traffic that depends on its write constraint.
 func TestEnsureSchemaPostgres_ConvergesMissingUniqueIndex(t *testing.T) {
 	ctx := t.Context()
@@ -245,43 +240,28 @@ func TestEnsureSchemaPostgres_ConvergesMissingUniqueIndex(t *testing.T) {
 	assert.Equal(t, postgresLiveIndex{unique: true, valid: true}, indexes["idx_settings_setting_key"])
 }
 
-// A table is not converged in one transaction, and what a stopped convergence
-// tells the operator depends on that. A table's column changes commit
-// together, then each of its indexes commits on its own, so a run that ends
-// part-way through a table leaves the batches that already committed in place
-// and rolls back only the one in flight.
-//
-// The message an operator reads has to say that, because the alternative sends
-// them to a half-converged table believing it untouched. Here the third batch
-// fails outright, which ends the table's convergence the same way a stop does
-// and without depending on where a cancellation happens to land.
-func TestApplyPostgresTableChanges_EarlierBatchesOfAStoppedTableStayCommitted(t *testing.T) {
+// Startup refuses to add a NOT NULL column with no default to a table that
+// holds rows, because the rows already there would hold NULL. The error is the
+// engine's own, and it names the safe way to ship the column.
+func TestEnsureSchemaPostgres_RejectsMissingNotNullColumnWithoutDefault(t *testing.T) {
 	ctx := t.Context()
 	dsn, db := startPostgresStorage(t)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
 	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
-
-	err := applyPostgresTableChanges(ctx, db, "apply_logs", []postgresSchemaChange{
-		{operation: postgresOpAddColumn, object: "stop_probe", ddl: "ALTER TABLE apply_logs ADD COLUMN stop_probe TEXT"},
-		{operation: postgresOpCreateIndex, object: "idx_apply_logs_stop_probe", ddl: "CREATE INDEX idx_apply_logs_stop_probe ON apply_logs (stop_probe)"},
-		{operation: postgresOpCreateIndex, object: "idx_apply_logs_absent", ddl: "CREATE INDEX idx_apply_logs_absent ON apply_logs (column_that_does_not_exist)"},
-	}, logger, bootDDLBudget)
-	require.Error(t, err)
-
-	assert.True(t, testutil.PostgresColumnExists(t, db, "public", "apply_logs", "stop_probe"),
-		"the column batch committed before the failure and is still applied")
-	indexes, err := postgresTableIndexes(ctx, db, "apply_logs")
+	seedSettingsRow(t, db)
+	_, err := db.ExecContext(ctx, "ALTER TABLE settings DROP COLUMN setting_value")
 	require.NoError(t, err)
-	assert.Contains(t, indexes, "idx_apply_logs_stop_probe",
-		"an index that committed in its own transaction survives a later batch failing")
-	assert.NotContains(t, indexes, "idx_apply_logs_absent",
-		"the batch in flight rolled back whole")
+
+	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
+	require.ErrorContains(t, err, `storage schema on database "schemabot" cannot converge without an operator`)
+	require.ErrorContains(t, err, `adds NOT NULL column "setting_value" with no default, but the table has rows that would hold NULL`)
+	require.ErrorContains(t, err, "Give the column a default")
 }
 
-// Startup refuses automatic convergence when the desired missing column is
-// NOT NULL without a DEFAULT and gives the operator a safe remediation.
-func TestEnsureSchemaPostgres_RejectsMissingNotNullColumnWithoutDefault(t *testing.T) {
+// The same column on a table with no rows is safe to add, so startup adds it:
+// there is no row that could hold NULL.
+func TestEnsureSchemaPostgres_AddsNotNullColumnToAnEmptyTable(t *testing.T) {
 	ctx := t.Context()
 	dsn, db := startPostgresStorage(t)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -290,9 +270,16 @@ func TestEnsureSchemaPostgres_RejectsMissingNotNullColumnWithoutDefault(t *testi
 	_, err := db.ExecContext(ctx, "ALTER TABLE settings DROP COLUMN setting_value")
 	require.NoError(t, err)
 
-	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
-	require.ErrorContains(t, err, `storage table "settings" is missing column "setting_value" whose definition is NOT NULL without a DEFAULT`)
-	require.ErrorContains(t, err, "add it manually or ship the column with a DEFAULT")
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+	assert.True(t, testutil.PostgresColumnExists(t, db, "public", "settings", "setting_value"))
+}
+
+// seedSettingsRow gives the settings table a row, so a change that is only
+// safe on an empty table is refused.
+func seedSettingsRow(t *testing.T, db *sql.DB) {
+	t.Helper()
+	_, err := db.ExecContext(t.Context(), "INSERT INTO settings (setting_key, setting_value) VALUES ('seeded', 'row')")
+	require.NoError(t, err)
 }
 
 // A change that needs manual remediation aborts the whole convergence before
@@ -305,6 +292,7 @@ func TestEnsureSchemaPostgres_ManualRemediationBlocksAllDDL(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
 	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+	seedSettingsRow(t, db)
 	// "applies" sorts before "settings": without the whole-set gate its
 	// automatic change would commit before the settings failure surfaced.
 	_, err := db.ExecContext(ctx, "ALTER TABLE applies DROP COLUMN caller")
@@ -313,17 +301,17 @@ func TestEnsureSchemaPostgres_ManualRemediationBlocksAllDDL(t *testing.T) {
 	require.NoError(t, err)
 
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
-	require.ErrorContains(t, err, `storage table "settings" is missing column "setting_value"`)
+	require.ErrorContains(t, err, `adds NOT NULL column "setting_value" with no default`)
 
 	columns, err := postgresTableColumns(ctx, db, "applies")
 	require.NoError(t, err)
 	assert.False(t, columns["caller"], "no DDL may run when any change needs manual remediation")
 }
 
-// A live non-unique index under a name the embedded schema requires to be
-// unique cannot be converged automatically — CREATE UNIQUE INDEX would
-// collide by name — so startup fails closed with a manual remediation rather
-// than silently accepting the weaker index. The problem goes through the same
+// A live non-unique index under a name the storage schema requires to be
+// unique is not converged automatically — making it unique fails while rows
+// repeat its key, and which rows to keep is the operator's call — so startup
+// fails closed rather than silently accepting the weaker index. The problem goes through the same
 // whole-set gate as column remediation: automatic drift elsewhere stays
 // untouched, and every manual problem is named in the one error.
 func TestEnsureSchemaPostgres_RejectsNonUniqueIndexWhereUniqueRequired(t *testing.T) {
@@ -340,13 +328,14 @@ func TestEnsureSchemaPostgres_RejectsNonUniqueIndexWhereUniqueRequired(t *testin
 	// automatic index change would commit before the settings failure surfaced.
 	_, err = db.ExecContext(ctx, "DROP INDEX idx_apply_logs_task_id")
 	require.NoError(t, err)
+	seedSettingsRow(t, db)
 	_, err = db.ExecContext(ctx, "ALTER TABLE settings DROP COLUMN setting_value")
 	require.NoError(t, err)
 
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
-	require.ErrorContains(t, err, `storage table "settings" has index "idx_settings_setting_key" whose live state is non-unique where the embedded schema requires a unique index`)
-	require.ErrorContains(t, err, "replace it manually")
-	require.ErrorContains(t, err, `storage table "settings" is missing column "setting_value"`)
+	require.ErrorContains(t, err, `storage table "settings" has index "idx_settings_setting_key", which is not unique where the storage schema requires a unique index`)
+	require.ErrorContains(t, err, "drop the index so startup rebuilds it as unique")
+	require.ErrorContains(t, err, `adds NOT NULL column "setting_value" with no default`)
 
 	indexes, err := postgresTableIndexes(ctx, db, "apply_logs")
 	require.NoError(t, err)
@@ -365,10 +354,11 @@ func TestEnsureSchemaPostgres_RefusesManualRemediationWithoutWaitingForLock(t *t
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
 	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+	seedSettingsRow(t, db)
 	_, err := db.ExecContext(ctx, "ALTER TABLE settings DROP COLUMN setting_value")
 	require.NoError(t, err)
 	// An automatic change alongside the manual one proves the refusal logs
-	// the whole drift set, not only the problem it names.
+	// the whole plan, not only the problem it names.
 	_, err = db.ExecContext(ctx, "ALTER TABLE applies DROP COLUMN caller")
 	require.NoError(t, err)
 
@@ -387,15 +377,16 @@ func TestEnsureSchemaPostgres_RefusesManualRemediationWithoutWaitingForLock(t *t
 	}()
 	select {
 	case err := <-done:
-		require.ErrorContains(t, err, `storage table "settings" is missing column "setting_value"`)
+		require.ErrorContains(t, err, `adds NOT NULL column "setting_value" with no default`)
 		require.NotContains(t, err.Error(), "advisory lock")
 	case <-time.After(30 * time.Second):
 		t.Fatal("bootstrap did not refuse manual remediation while the advisory lock was held")
 	}
 
-	assert.Contains(t, logs.String(), "schema change detected (pre-lock)")
-	assert.Contains(t, logs.String(), "ALTER TABLE settings ADD COLUMN setting_value")
-	assert.Contains(t, logs.String(), "ALTER TABLE applies ADD COLUMN caller")
+	assert.Contains(t, logs.String(), "storage schema change needs an operator")
+	assert.Contains(t, logs.String(), "ALTER TABLE public.settings ADD COLUMN setting_value")
+	assert.Contains(t, logs.String(), "storage schema change planned")
+	assert.Contains(t, logs.String(), "ALTER TABLE public.applies ADD COLUMN caller")
 	assert.NotContains(t, logs.String(), "acquiring EnsureSchema advisory lock")
 	columns, err := postgresTableColumns(ctx, db, "applies")
 	require.NoError(t, err)
@@ -404,10 +395,11 @@ func TestEnsureSchemaPostgres_RefusesManualRemediationWithoutWaitingForLock(t *t
 
 // A CREATE INDEX CONCURRENTLY that fails part-way leaves an invalid index
 // under the expected name. PostgreSQL never uses it for reads and it may not
-// cover every row, so startup must not read it as converged: it fails closed
-// naming the index and the remediation, and does not attempt a CREATE INDEX
-// that would only collide with the invalid one.
-func TestEnsureSchemaPostgres_RejectsInvalidIndex(t *testing.T) {
+// cover every row, so startup does not read it as converged: it rebuilds it.
+// While the rows still repeat the key, the rebuild fails, and the error names
+// the index and the query that lists the repeated keys. Once those rows are
+// gone, the next start builds a valid unique index with no hand-run step.
+func TestEnsureSchemaPostgres_RebuildsInvalidIndex(t *testing.T) {
 	ctx := t.Context()
 	dsn, db := startPostgresStorage(t)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -426,20 +418,26 @@ func TestEnsureSchemaPostgres_RejectsInvalidIndex(t *testing.T) {
 	require.Equal(t, postgresLiveIndex{unique: true, valid: false}, indexes["idx_settings_setting_key"])
 
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
-	require.ErrorContains(t, err, `storage table "settings" has index "idx_settings_setting_key" whose live state is invalid and no CREATE INDEX CONCURRENTLY is visible building it`)
-	require.ErrorContains(t, err, "DROP INDEX it so startup recreates it")
+	require.ErrorContains(t, err, `storage schema change to table "settings" failed`)
+	require.ErrorContains(t, err, `index "public"."idx_settings_setting_key" was not built: rows duplicate its key`)
+	require.ErrorContains(t, err, "SELECT setting_key, count(*) FROM ONLY public.settings")
+
+	_, err = db.ExecContext(ctx, "DELETE FROM settings WHERE setting_key = 'dup' AND setting_value = 'b'")
+	require.NoError(t, err)
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
 
 	indexes, err = postgresTableIndexes(ctx, db, "settings")
 	require.NoError(t, err)
-	assert.Equal(t, postgresLiveIndex{unique: true, valid: false}, indexes["idx_settings_setting_key"], "startup must leave the invalid index for the operator")
+	assert.Equal(t, postgresLiveIndex{unique: true, valid: true}, indexes["idx_settings_setting_key"],
+		"startup must rebuild the invalid index once the rows no longer repeat its key")
 }
 
-// While an operator pre-creates an expected index with CREATE INDEX
+// While another session builds an expected index with CREATE INDEX
 // CONCURRENTLY, the index sits invalid under its name until the build ends.
-// Startup still fails closed — the planner cannot use it yet — but the error
-// says a build is in progress and that no operator action is needed, instead
-// of prescribing the failed-build recovery; once the build completes, the
-// next startup converges with no DDL of its own.
+// Startup fails closed rather than drop a build that is still running, and
+// the error says the build is in progress and to wait for it rather than
+// prescribe a recovery. Once the build completes, the next startup converges
+// with no DDL of its own.
 func TestEnsureSchemaPostgres_ReportsIndexBuildInProgress(t *testing.T) {
 	ctx := t.Context()
 	dsn, db := startPostgresStorage(t)
@@ -471,8 +469,8 @@ func TestEnsureSchemaPostgres_ReportsIndexBuildInProgress(t *testing.T) {
 	}, 30*time.Second, 50*time.Millisecond, "concurrent build never became visible as in progress")
 
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
-	require.ErrorContains(t, err, `storage table "settings" has index "idx_settings_setting_key" whose live state is invalid because a CREATE INDEX CONCURRENTLY is still building it`)
-	require.ErrorContains(t, err, "startup succeeds once that build completes")
+	require.ErrorContains(t, err, `an invalid index "public"."idx_settings_setting_key" occupies the name and backend`)
+	require.ErrorContains(t, err, "is still building it; wait for that build to finish or fail, then retry")
 	require.NotContains(t, err.Error(), "DROP INDEX")
 
 	require.NoError(t, writer.Commit())
@@ -512,7 +510,7 @@ func TestVerifyPostgresSchemaShape_ReportsUnsatisfiedIndexes(t *testing.T) {
 	_, err = db.ExecContext(ctx, "CREATE INDEX idx_settings_setting_key ON settings (setting_key)")
 	require.NoError(t, err)
 	err = verifyPostgresSchemaShape(ctx, db, tables, files)
-	require.ErrorContains(t, err, `storage table "settings" has expected indexes that are missing, invalid, or mismatched: idx_settings_setting_key (live state is non-unique where the embedded schema requires a unique index`)
+	require.ErrorContains(t, err, `storage table "settings" has expected indexes that are missing, invalid, or mismatched: idx_settings_setting_key (not unique where the storage schema requires a unique index`)
 
 	_, err = db.ExecContext(ctx, "DROP INDEX idx_settings_setting_key")
 	require.NoError(t, err)
@@ -521,7 +519,7 @@ func TestVerifyPostgresSchemaShape_ReportsUnsatisfiedIndexes(t *testing.T) {
 	_, err = db.ExecContext(ctx, "CREATE UNIQUE INDEX CONCURRENTLY idx_settings_setting_key ON settings (setting_key)")
 	require.Error(t, err)
 	err = verifyPostgresSchemaShape(ctx, db, tables, files)
-	require.ErrorContains(t, err, `storage table "settings" has expected indexes that are missing, invalid, or mismatched: idx_settings_setting_key (live state is invalid and no CREATE INDEX CONCURRENTLY is visible building it`)
+	require.ErrorContains(t, err, `storage table "settings" has expected indexes that are missing, invalid, or mismatched: idx_settings_setting_key (invalid, and no build is visible building it`)
 }
 
 // A storage database missing a subset of tables converges back to the full
@@ -677,169 +675,4 @@ func TestEnsureSchemaPostgres_HostileTimeoutDoesNotTruncateLockWait(t *testing.T
 	require.NoError(t, g.Wait())
 
 	requireStorageTables(t, db)
-}
-
-// A genuine statement timeout is reported as one. When a bootstrap statement
-// exhausts the budget in force, the error names the timeout and the budget
-// instead of surfacing a bare failure, so an operator sees the cause from the
-// message alone rather than having to recognize SQLSTATE 57014.
-func TestEnsureSchemaPostgres_StatementTimeoutIsClassified(t *testing.T) {
-	dsn, _ := startPostgresStorage(t)
-
-	db, err := postgresconn.Open(dsn, postgresconn.WithStatementTimeout(100*time.Millisecond))
-	require.NoError(t, err)
-	t.Cleanup(func() { utils.CloseAndLog(db) })
-	require.NoError(t, db.PingContext(t.Context()))
-
-	const budget = 100 * time.Millisecond
-	start := time.Now()
-	_, execErr := db.ExecContext(t.Context(), "SELECT pg_sleep(5)")
-	require.Error(t, execErr)
-
-	classified := postgresStatementTimeoutError(execErr, budget, time.Since(start))
-	assert.ErrorContains(t, classified, "statement timed out")
-	assert.ErrorContains(t, classified, budget.String())
-	// The server's own error is still reachable for anyone matching on it.
-	var pgErr *pgconn.PgError
-	require.ErrorAs(t, classified, &pgErr)
-	assert.Equal(t, "57014", pgErr.Code)
-}
-
-// A convergence DDL statement cancelled with SQLSTATE 57014 reports the budget
-// it ran under, both in the returned error and in the log. The log is the half
-// that matters most: a bootstrap failure crashloops the pod before it serves
-// anything, so the structured budget and elapsed fields are the only artifact
-// left to say whether the statement exhausted SchemaBot's own budget or was
-// cut short by something outside it.
-func TestExecPostgresChanges_ClassifiesCancelledStatement(t *testing.T) {
-	dsn, _ := startPostgresStorage(t)
-
-	db, err := postgresconn.Open(dsn, postgresconn.WithStatementTimeout(DefaultPostgresStatementTimeout))
-	require.NoError(t, err)
-	t.Cleanup(func() { utils.CloseAndLog(db) })
-	require.NoError(t, db.PingContext(t.Context()))
-
-	var logs bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-
-	// The convergence raises statement_timeout to its own budget before
-	// running a change, so a statement is only cancelled once something
-	// tightens it again — which is what a role- or database-level value
-	// imposed outside SchemaBot does. Reproduce that from inside the change.
-	changes := []postgresSchemaChange{{
-		operation: postgresOpCreateTable,
-		object:    "cancelled_change",
-		ddl:       "SET statement_timeout = '50ms'; SELECT pg_sleep(5);",
-	}}
-
-	execErr := execPostgresChanges(t.Context(), db, "cancelled_change", changes, logger, bootDDLBudget)
-	require.Error(t, execErr)
-
-	// The rendered error names the budget the convergence set, so an operator
-	// can compare it against how long the statement actually ran.
-	assert.ErrorContains(t, execErr, bootDDLBudget.String())
-	var pgErr *pgconn.PgError
-	require.ErrorAs(t, execErr, &pgErr, "the server's own error must stay reachable")
-	assert.Equal(t, "57014", pgErr.Code)
-
-	assert.Contains(t, logs.String(), "storage schema change failed")
-	assert.Contains(t, logs.String(), `"statement_timeout":`)
-	assert.Contains(t, logs.String(), `"elapsed":`)
-}
-
-// A cancellation that arrives before the budget could have fired did not come
-// from the budget. An operator's pg_cancel_backend raises the same SQLSTATE as
-// statement_timeout, so reporting it as budget exhaustion would send triage
-// after the wrong cause; elapsed time separates them.
-func TestEnsureSchemaPostgres_ExternalCancelIsNotReportedAsTimeout(t *testing.T) {
-	dsn, admin := startPostgresStorage(t)
-
-	db, err := postgresconn.Open(dsn, postgresconn.WithStatementTimeout(0))
-	require.NoError(t, err)
-	t.Cleanup(func() { utils.CloseAndLog(db) })
-
-	// Pin one session so the cancel targets the sleeping backend.
-	conn, err := db.Conn(t.Context())
-	require.NoError(t, err)
-	t.Cleanup(func() { utils.CloseAndLog(conn) })
-	var pid int
-	require.NoError(t, conn.QueryRowContext(t.Context(), "SELECT pg_backend_pid()").Scan(&pid))
-
-	// Run the sleep on the pinned session and cancel it from the test
-	// goroutine, which is the only one that may assert. The sleeper reports
-	// only its error and how long it ran.
-	type sleepResult struct {
-		err     error
-		elapsed time.Duration
-	}
-	slept := make(chan sleepResult, 1)
-	go func() {
-		start := time.Now()
-		_, err := conn.ExecContext(t.Context(), "SELECT pg_sleep(10)")
-		slept <- sleepResult{err: err, elapsed: time.Since(start)}
-	}()
-
-	// Cancel only once the backend is actually running the sleep: signalling
-	// an idle backend succeeds without cancelling anything, and the sleep
-	// would then run to completion.
-	require.Eventually(t, func() bool {
-		var cancelled bool
-		err := admin.QueryRowContext(t.Context(), `
-			SELECT pg_cancel_backend(pid)
-			FROM pg_stat_activity
-			WHERE pid = $1 AND state = 'active' AND query LIKE '%pg_sleep(10)%'`, pid).Scan(&cancelled)
-		return err == nil && cancelled
-	}, 15*time.Second, 50*time.Millisecond, "backend never started the sleep")
-
-	var res sleepResult
-	select {
-	case res = <-slept:
-	case <-time.After(15 * time.Second):
-		require.Fail(t, "cancelled statement did not return")
-	}
-	require.Error(t, res.err)
-
-	// A budget far larger than the elapsed time: the cancel cannot be the
-	// budget firing, and the message must say so.
-	classified := postgresStatementTimeoutError(res.err, time.Hour, res.elapsed)
-	assert.ErrorContains(t, classified, "something outside SchemaBot cancelled it")
-	assert.NotContains(t, classified.Error(), "statement timed out")
-}
-
-// Convergence DDL runs under its own raised budget, not the connection's
-// ordinary query budget. An index build legitimately takes far longer than a
-// catalog read, so a bootstrap that executed DDL under the query budget would
-// cancel healthy work. The probe runs as real convergence DDL and records the
-// budget the server had in force while executing it; pg_settings reports the
-// value in its base unit (milliseconds), so the assertion is exact rather than
-// dependent on how PostgreSQL formats units.
-func TestExecPostgresChanges_RaisesStatementTimeoutForDDL(t *testing.T) {
-	dsn, admin := startPostgresStorage(t)
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
-
-	// A deliberately small session budget, so the value observed inside the
-	// transaction can only come from the DDL raise.
-	db, err := postgresconn.Open(dsn, postgresconn.WithStatementTimeout(time.Second))
-	require.NoError(t, err)
-	t.Cleanup(func() { utils.CloseAndLog(db) })
-	require.NoError(t, db.PingContext(t.Context()))
-
-	probe := postgresSchemaChange{
-		operation: postgresOpCreateTable,
-		object:    "ddl_budget_probe",
-		ddl: `CREATE TABLE ddl_budget_probe AS
-		      SELECT setting AS observed FROM pg_settings WHERE name = 'statement_timeout'`,
-	}
-	require.NoError(t, execPostgresChanges(t.Context(), db, "ddl_budget_probe", []postgresSchemaChange{probe}, logger, bootDDLBudget))
-
-	var observed string
-	require.NoError(t, admin.QueryRowContext(t.Context(), "SELECT observed FROM ddl_budget_probe").Scan(&observed))
-	assert.Equal(t, strconv.FormatInt(bootDDLBudget.Milliseconds(), 10), observed)
-
-	// The raise is transaction-local: the pooled connection goes back to its
-	// ordinary query budget rather than carrying the DDL budget into later use.
-	var after string
-	require.NoError(t, db.QueryRowContext(t.Context(),
-		"SELECT setting FROM pg_settings WHERE name = 'statement_timeout'").Scan(&after))
-	assert.Equal(t, "1000", after)
 }
