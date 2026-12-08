@@ -4160,7 +4160,9 @@ type WebhookCommandPlan struct {
 }
 
 // WebhookCommandProgress is a delivery's recorded plan and the progress of
-// the comment that discloses it to the pull request.
+// the comment that discloses it to the pull request. Its timestamps are for
+// display: they can be stored at a precision of one second, so two of them
+// can tie. Test whether each is set rather than comparing them.
 type WebhookCommandProgress struct {
 	WebhookCommandPlan
 	// CommentPostingAt is when the command recorded that it was about to post

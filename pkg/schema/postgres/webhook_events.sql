@@ -26,6 +26,7 @@ CREATE TABLE webhook_events (
   command_plan_id varchar(255) DEFAULT NULL,
   command_prior_pending_plan_id varchar(255) DEFAULT NULL,
   command_lock_owner varchar(255) DEFAULT NULL,
+  command_plan_received_at timestamp DEFAULT NULL,
   command_comment_posting_at timestamp DEFAULT NULL,
   command_comment_posted_at timestamp DEFAULT NULL,
   command_comment_id bigint DEFAULT NULL,

@@ -926,25 +926,33 @@ type WebhookEventStore interface {
 	// pinning and before posting the plan comment. FindNext and
 	// GetByDeliveryID return what was recorded as the event's
 	// CommandProgress, so a later attempt at the delivery can compare it with
-	// the live lock instead of planning again. The write is guarded by the
-	// lease token: it returns ErrWebhookEventLeaseLost when the token is
-	// stale, leaving the row unchanged, and ErrWebhookEventNotFound when the
-	// row is gone. A Redeliver reopen clears the record, since the reopened
-	// delivery runs afresh.
+	// the live lock instead of planning again. The record is a hint to check
+	// against the live lock, not proof the pin still holds. The write is
+	// guarded by the lease token: it returns ErrWebhookEventLeaseLost when the
+	// token is stale, leaving the row unchanged, and ErrWebhookEventNotFound
+	// when the row is gone. The record belongs to the delivery's current
+	// receipt: after a Redeliver reopen it is no longer returned, since the
+	// reopened delivery runs afresh, even when the pod that reopened it left
+	// the record on the row.
 	RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan WebhookCommandPlan) error
 
 	// MarkCommandCommentPosting records that the command is about to post
-	// its plan comment. The caller posts only after it returns nil, so the
-	// lease token guard is what stops an attempt another driver displaced from
-	// posting: it returns ErrWebhookEventLeaseLost when the token is stale,
-	// leaving the row unchanged, and ErrWebhookEventNotFound when the row is
-	// gone. The record precedes the post, so it means a post was attempted,
-	// not that a comment reached the PR.
+	// its plan comment. The caller posts only after it returns nil. The
+	// lease token guard stops an attempt from posting once another driver has
+	// claimed the delivery, but it narrows the window for a double post rather
+	// than closing it: an attempt whose lease expired before anyone reclaimed
+	// the delivery still passes the guard, and an attempt that loses its lease
+	// after the guard still posts. It returns ErrWebhookEventLeaseLost when
+	// the token is stale, ErrWebhookCommandPlanNotRecorded when no plan is
+	// recorded for the delivery's current receipt, leaving the row unchanged
+	// in both cases, and ErrWebhookEventNotFound when the row is gone. The
+	// record precedes the post, so it means a post was attempted, not that a
+	// comment reached the PR.
 	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
-	// command posted. It is guarded by the lease token like
-	// MarkCommandCommentPosting and returns the same errors.
+	// command posted. It is guarded like MarkCommandCommentPosting and
+	// returns the same errors.
 	MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error
 
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the

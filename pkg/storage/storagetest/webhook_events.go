@@ -821,6 +821,12 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		createEvent(t, store, newEvent("delivery-command-progress"))
 		first := claimExpecting(t, store, "delivery-command-progress")
 		assert.Nil(t, first.CommandProgress, "a fresh delivery has recorded no plan")
+		require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken), storage.ErrWebhookCommandPlanNotRecorded,
+			"a comment cannot be marked before its plan is recorded")
+		require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 4242), storage.ErrWebhookCommandPlanNotRecorded)
+		unmarked, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
+		require.NoError(t, err)
+		assert.Nil(t, unmarked.CommandProgress, "the refused marks left nothing on the row")
 
 		require.NoError(t, events.RecordCommandPlan(ctx, first.ID, first.LeaseToken, rollbackPlan))
 		loaded, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
@@ -869,6 +875,8 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.True(t, inserted, "Redeliver reopens the completed delivery")
 		reopened := claimExpecting(t, store, "delivery-command-progress")
 		assert.Nil(t, reopened.CommandProgress, "the reopen clears the recorded plan and comment progress")
+		require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken), storage.ErrWebhookCommandPlanNotRecorded,
+			"the reopened delivery records a plan before it marks a comment")
 
 		require.Error(t, events.RecordCommandPlan(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandPlan{LockOwner: "block/example#123"}),
 			"a plan ID is required")
