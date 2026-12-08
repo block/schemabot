@@ -279,13 +279,13 @@ func TestHandlePendingDropRestoreRefusals(t *testing.T) {
 		{
 			name: "the listed copy is what a cancelled change left", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{cancelledCopy()},
 			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused,
-			wantMessage: "20261208143022123_refunds holds the unfinished work of cancelled apply apply-drop, not a dropped table, so there is no table to restore it to. The cleaner drops it when its retention expires.",
+			wantMessage: "20261208143022123_refunds holds the unfinished work of cancelled apply apply-drop, not a dropped table, so there is no table to restore it to. Run 'schemabot pending-drops -d shop -e staging' to see when its retention expires and whether this deployment's cleanup drops it.",
 		},
 		{
 			name: "the target's record says a cancelled change left it", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
 			resp:       &ternv1.RestorePendingDropResponse{Refusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY},
 			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused, wantAsked: true,
-			wantMessage: "20261208143022123_refunds holds the unfinished work of cancelled apply apply-drop, not a dropped table, so there is no table to restore it to. The cleaner drops it when its retention expires.",
+			wantMessage: "20261208143022123_refunds holds the unfinished work of cancelled apply apply-drop, not a dropped table, so there is no table to restore it to. Run 'schemabot pending-drops -d shop -e staging' to see when its retention expires and whether this deployment's cleanup drops it.",
 		},
 		{
 			name: "the target fails", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},

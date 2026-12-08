@@ -142,7 +142,7 @@ func (s *Service) restorePendingDropHeld(ctx context.Context, req apitypes.Pendi
 		return nil, err
 	}
 	if copied.Reason == apitypes.PendingDropReasonCancel {
-		return nil, refuseRestoreOfCancelledCopy(copied)
+		return nil, refuseRestoreOfCancelledCopy(req, copied)
 	}
 
 	client, err := s.ternClientContext(ctx, target.Deployment, req.Environment)
@@ -321,7 +321,7 @@ func restoreRefusalError(refusal ternv1.RestorePendingDropRefusal, req apitypes.
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 			"Table %s already exists, so %s was not restored. Check whether %s holds rows you need. Then remove %s.sql from the schema repository, apply that change, and retry.", source, copied.Table, source, copied.SourceTable)
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY:
-		return refuseRestoreOfCancelledCopy(copied)
+		return refuseRestoreOfCancelledCopy(req, copied)
 	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
 		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
 			"The pending drops cleaner is running on %s/%s. Try again in a minute.", req.Database, req.Environment)
@@ -333,8 +333,11 @@ func restoreRefusalError(refusal ternv1.RestorePendingDropRefusal, req apitypes.
 // refuseRestoreOfCancelledCopy refuses a copy a cancelled schema change left.
 // Its source is the change's working table, not a table anyone dropped, so
 // there is nothing to put it back as. The control plane refuses on the listed
-// reason, and the target refuses again on its own record.
-func refuseRestoreOfCancelledCopy(copied apitypes.PendingDropCopy) error {
+// reason, and the target refuses again on its own record. Whether the copy is
+// ever dropped depends on the cleanup of the deployment that holds it, which
+// the listing reports, so the operator is sent there.
+func refuseRestoreOfCancelledCopy(req apitypes.PendingDropRestoreRequest, copied apitypes.PendingDropCopy) error {
 	return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
-		"%s holds the unfinished work of cancelled apply %s, not a dropped table, so there is no table to restore it to. The cleaner drops it when its retention expires.", copied.Table, copied.ApplyID)
+		"%s holds the unfinished work of cancelled apply %s, not a dropped table, so there is no table to restore it to. Run 'schemabot pending-drops -d %s -e %s' to see when its retention expires and whether this deployment's cleanup drops it.",
+		copied.Table, copied.ApplyID, req.Database, req.Environment)
 }
