@@ -437,7 +437,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, apply *storage.Apply, pinned *storage.Lock, acquiredByCommand bool, planID, body string) (bool, error) {
 	delivery := result.Delivery
 	if delivery != nil {
-		if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken); err != nil {
+		if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandCommentPendingConfirmation); err != nil {
 			if isWebhookEventLeaseGone(err) {
 				// The attempt that holds the delivery now resumes from the
 				// recorded pin, so the pin stays and this attempt posts

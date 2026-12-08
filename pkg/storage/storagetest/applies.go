@@ -90,6 +90,105 @@ func TestApplies(t *testing.T, h Harness) {
 		require.NoError(t, err)
 	})
 
+	// An apply created against a lock's pending plan pin records that pin, so
+	// a later attempt of the command that pinned the plan can ask whether it
+	// already created its apply. Each create path records it; the lookup
+	// finds only applies made on that lock against that pin, and never an
+	// apply created without an expected pin.
+	t.Run("GetByLockAndPendingPlan_FindsAppliesCreatedAgainstThePin", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		const owner = "org/repo#124"
+		acquire := func(database, pin, observed string) *storage.Lock {
+			t.Helper()
+			require.NoError(t, store.Locks().AcquireIfPendingPlanID(ctx, &storage.Lock{
+				DatabaseName:  database,
+				DatabaseType:  storage.DatabaseTypeMySQL,
+				Repository:    "org/repo",
+				PullRequest:   124,
+				Owner:         owner,
+				PendingPlanID: pin,
+			}, observed))
+			lock, err := store.Locks().Get(ctx, database, storage.DatabaseTypeMySQL)
+			require.NoError(t, err)
+			require.NotNil(t, lock)
+			return lock
+		}
+		pinnedApply := func(id, database, environment, pin string) *storage.Apply {
+			return &storage.Apply{
+				ApplyIdentifier:       id,
+				ExpectedLockOwner:     owner,
+				ExpectedPendingPlanID: pin,
+				PlanID:                30,
+				Database:              database,
+				DatabaseType:          storage.DatabaseTypeMySQL,
+				Repository:            "org/repo",
+				PullRequest:           124,
+				Environment:           environment,
+				Deployment:            "default",
+				Engine:                storage.EngineSpirit,
+				State:                 state.Apply.Pending,
+			}
+		}
+		identifiers := func(applies []*storage.Apply) []string {
+			ids := make([]string, 0, len(applies))
+			for _, apply := range applies {
+				ids = append(ids, apply.ApplyIdentifier)
+			}
+			return ids
+		}
+
+		ordersLock := acquire("pin_lookup_orders", "plan-p1", "")
+		_, err := store.Applies().Create(ctx, pinnedApply("apply_pin_p1", "pin_lookup_orders", "staging", "plan-p1"))
+		require.NoError(t, err)
+		_, err = store.Applies().Create(ctx, &storage.Apply{
+			ApplyIdentifier: "apply_no_pin",
+			LockID:          ordersLock.ID,
+			PlanID:          31,
+			Database:        "pin_lookup_orders",
+			DatabaseType:    storage.DatabaseTypeMySQL,
+			Repository:      "org/repo",
+			PullRequest:     124,
+			Environment:     "sandbox",
+			Deployment:      "default",
+			Engine:          storage.EngineSpirit,
+			State:           state.Apply.Pending,
+		})
+		require.NoError(t, err)
+
+		acquire("pin_lookup_orders", "plan-p2", "plan-p1")
+		_, err = store.Applies().CreateWithTasks(ctx, pinnedApply("apply_pin_p2", "pin_lookup_orders", "production", "plan-p2"), nil)
+		require.NoError(t, err)
+
+		usersLock := acquire("pin_lookup_users", "plan-p1", "")
+		require.NotEqual(t, ordersLock.ID, usersLock.ID)
+		_, err = store.Applies().Create(ctx, pinnedApply("apply_users_p1", "pin_lookup_users", "staging", "plan-p1"))
+		require.NoError(t, err)
+
+		found, err := store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_pin_p1"}, identifiers(found),
+			"the lock's apply against plan-p1, not its unpinned apply, its plan-p2 apply, or another lock's plan-p1 apply")
+		require.Len(t, found, 1)
+		assert.Equal(t, ordersLock.ID, found[0].LockID)
+		assert.Equal(t, "pin_lookup_orders", found[0].Database)
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p2")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_pin_p2"}, identifiers(found), "CreateWithTasks records the pin too")
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, usersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_users_p1"}, identifiers(found))
+
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p3")
+		require.NoError(t, err)
+		assert.Empty(t, found, "no apply was created against a pin the lock never held")
+
+		_, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "")
+		require.Error(t, err, "no apply records an empty pin, so the lookup refuses one")
+	})
+
 	t.Run("IdentityKeys_AreCaseInsensitive", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -2449,6 +2548,10 @@ func TestApplies(t *testing.T, h Harness) {
 		},
 		"GetByLock_DBError": func(t *testing.T, store storage.ApplyStore) error {
 			_, err := store.GetByLock(t.Context(), 1)
+			return err
+		},
+		"GetByLockAndPendingPlan_DBError": func(t *testing.T, store storage.ApplyStore) error {
+			_, err := store.GetByLockAndPendingPlan(t.Context(), 1, "plan-p1")
 			return err
 		},
 		"GetByDatabase_DBError": func(t *testing.T, store storage.ApplyStore) error {

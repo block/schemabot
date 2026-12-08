@@ -28,6 +28,8 @@ CREATE TABLE webhook_events (
   command_comment_posting_at timestamp DEFAULT NULL,
   command_comment_posted_at timestamp DEFAULT NULL,
   command_comment_id bigint DEFAULT NULL,
+  command_comment_kind varchar(50) DEFAULT NULL,
+  command_handed_over_at timestamp DEFAULT NULL,
   PRIMARY KEY (id)
 );
 CREATE UNIQUE INDEX idx_webhook_events_provider_delivery ON webhook_events (provider, delivery_id);

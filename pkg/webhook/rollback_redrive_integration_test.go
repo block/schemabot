@@ -60,8 +60,8 @@ func (s *rollbackRedriveEvents) RecordCommandPlan(ctx context.Context, id int64,
 	return nil
 }
 
-func (s *rollbackRedriveEvents) MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error {
-	if err := s.WebhookEventStore.MarkCommandCommentPosting(ctx, id, leaseToken); err != nil {
+func (s *rollbackRedriveEvents) MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string, kind storage.WebhookCommandCommentKind) error {
+	if err := s.WebhookEventStore.MarkCommandCommentPosting(ctx, id, leaseToken, kind); err != nil {
 		return err
 	}
 	if s.stopAfterPostingMark {

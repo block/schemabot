@@ -245,12 +245,16 @@ func (s *recordingWebhookEventStore) ClearCommandPlan(context.Context, int64, st
 	return errors.New("ClearCommandPlan not implemented by recordingWebhookEventStore")
 }
 
-func (s *recordingWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string) error {
+func (s *recordingWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string, storage.WebhookCommandCommentKind) error {
 	return errors.New("MarkCommandCommentPosting not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) MarkCommandCommentPosted(context.Context, int64, string, int64) error {
 	return errors.New("MarkCommandCommentPosted not implemented by recordingWebhookEventStore")
+}
+
+func (s *recordingWebhookEventStore) MarkCommandHandedOver(context.Context, int64, string) error {
+	return errors.New("MarkCommandHandedOver not implemented by recordingWebhookEventStore")
 }
 
 func (s *recordingWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
