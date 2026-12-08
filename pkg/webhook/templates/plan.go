@@ -1438,7 +1438,7 @@ func unsafeChangeTables(changes []UnsafeChangeData, databaseType string) string 
 		hidden := len(names) - unsafeConsentTablesShown
 		names = append(names[:unsafeConsentTablesShown:unsafeConsentTablesShown], fmt.Sprintf("%d more", hidden))
 	}
-	return joinWithAnd(names)
+	return ui.JoinWithAnd(names)
 }
 
 func unsafeConsentName(c UnsafeChangeData) string {
@@ -1504,7 +1504,7 @@ func writeAttributedChanges(sb *strings.Builder, changes []AttributedChangeData)
 			fmt.Fprintf(sb, "- %s: changed by %s, which is still open\n", inlineCode(table), refs[0])
 			continue
 		}
-		fmt.Fprintf(sb, "- %s: changed by %s, which are still open\n", inlineCode(table), joinWithAnd(refs))
+		fmt.Fprintf(sb, "- %s: changed by %s, which are still open\n", inlineCode(table), ui.JoinWithAnd(refs))
 	}
 	sb.WriteString("\nA plan diffs this PR's schema files against the live database, so what another PR applied before merging reads here as something to remove. If that is not what you intend, merge that PR, or bring this PR's schema files up to date with it, then re-plan.\n\n")
 }
@@ -4368,7 +4368,7 @@ func (n *unsafeAttribution) noteFor(c UnsafeChangeData, finding string) string {
 	if len(refs) == 1 {
 		return "changed by open PR " + refs[0]
 	}
-	return "changed by open PRs " + joinWithAnd(refs)
+	return "changed by open PRs " + ui.JoinWithAnd(refs)
 }
 
 // carriesNote reports whether any finding of a change carries an attribution

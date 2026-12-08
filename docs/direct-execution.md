@@ -157,7 +157,7 @@ admits it, for example:
 > `feed_items`: tables with existing foreign key constraints are not supported.
 > The schema change engine can't run it as native MySQL DDL either, because it moves column `type`.
 > Direct execution only changes tables up to 100.0 MiB of data and indexes.
-> Raise `direct_execution.max_table_bytes` and plan again.
+> Raise `direct_execution.max_table_bytes` to change a table this size, then plan again.
 
 Only a table with a foreign key of its own is blocked, because only its own
 statement could drop that key, and that statement is the one the copy would

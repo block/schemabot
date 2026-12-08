@@ -397,7 +397,7 @@ func TestEngine_Plan_DirectBlockedAboveByteBound(t *testing.T) {
 
 	changes := planPKReshape(t, dsn, byteBoundPolicyMetadata(1<<10), "direct_bytes_mid", "direct_bytes_big")
 
-	const wantSuffix = ". Direct execution only changes tables up to 1.0 KiB of data and indexes. Raise `direct_execution.max_table_bytes` and plan again."
+	const wantSuffix = ". Direct execution only changes tables up to 1.0 KiB of data and indexes. Raise `direct_execution.max_table_bytes` to change a table this size, then plan again."
 	for table, change := range changes {
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode, "%s is above the byte bound", table)
 		assert.Contains(t, change.ModeReason, "dropping primary key is not supported", table)
@@ -1076,6 +1076,8 @@ func TestEngine_ExecuteAlterPhase_ExplicitTableLockFailsBusy(t *testing.T) {
 	assert.Contains(t, errorMessage, fmt.Sprintf("in up to %d tries of %ds each.", directMaxAttempts, lockWaitSeconds))
 	assert.Contains(t, errorMessage, "but not LOCK TABLES sessions, transactions too large to roll back, or sessions it isn't permitted to end.",
 		"a KILL the target denies lands on this same message, so it names the session no grant routing checks can end")
+	assert.Contains(t, errorMessage, "Only a user with `SYSTEM_USER` can end a session of a `SYSTEM_USER` account.",
+		"a SYSTEM_USER session is the one blocker a grant can clear, so the message names the grant")
 	assert.Contains(t, errorMessage, "Retry when the blocker finishes. The server log names it.")
 	assert.NotContains(t, errorMessage, "Lock wait timeout exceeded",
 		"the driver's own words are for the server log, not the pull request")

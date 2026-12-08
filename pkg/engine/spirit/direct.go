@@ -231,13 +231,13 @@ const blockedSizeUnknownReason = ". Direct execution is on, but SchemaBot could 
 // blockedPolicyDisabledReason is the mode-reason suffix when the policy turns
 // direct execution off, which leaves the engine's refusal standing. It names
 // the setting that would run the statement as native MySQL DDL.
-const blockedPolicyDisabledReason = ". Direct execution is off for this database. Turn on `direct_execution` in its config, then plan again."
+const blockedPolicyDisabledReason = ". Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."
 
 // blockedSizeLimitReason is the mode-reason suffix of a statement on a table
 // above the policy's bound: the configured limit, then the setting that admits
 // a table that size, the way the PostgreSQL engine names its table size limit.
 func blockedSizeLimitReason(limit, bound string) string {
-	return ". Direct execution only changes tables up to " + limit + ". Raise `direct_execution." + bound + "` and plan again."
+	return ". Direct execution only changes tables up to " + limit + ". Raise `direct_execution." + bound + "` to change a table this size, then plan again."
 }
 
 // blockedForceKillUnavailableReason is the mode-reason suffix when the target
@@ -1076,7 +1076,7 @@ func (e *Engine) executeDirectStatements(ctx context.Context, target *lazyTarget
 // wait for and whose holders SchemaBot never kills, because the kill is
 // scoped to the altered table.
 func busyTableMessage(table string, lockWaitSeconds int64, attempts int, linked []string) string {
-	lead := fmt.Sprintf("%s is busy, so the change couldn't get its metadata lock in up to %d tries of %ds each. SchemaBot kills blocking transactions between tries, but not LOCK TABLES sessions, transactions too large to roll back, or sessions it isn't permitted to end.",
+	lead := fmt.Sprintf("%s is busy, so the change couldn't get its metadata lock in up to %d tries of %ds each. SchemaBot kills blocking transactions between tries, but not LOCK TABLES sessions, transactions too large to roll back, or sessions it isn't permitted to end. Only a user with `SYSTEM_USER` can end a session of a `SYSTEM_USER` account.",
 		ui.CodeSpan(table), attempts, lockWaitSeconds)
 	if len(linked) == 0 {
 		return lead + " Retry when the blocker finishes. The server log names it."
@@ -1086,28 +1086,7 @@ func busyTableMessage(table string, lockWaitSeconds int64, attempts int, linked 
 		spans[i] = ui.CodeSpan(name)
 	}
 	return lead + fmt.Sprintf(" It also never kills sessions holding a lock on the linked %s %s. Retry when the blocker finishes. The server log names any blocker on %s. For a linked table, check its metadata locks in `performance_schema.metadata_locks`.",
-		pluralTables(len(linked)), joinWithAnd(spans), ui.CodeSpan(table))
-}
-
-// pluralTables is "table" or "tables" for n linked tables.
-func pluralTables(n int) string {
-	if n == 1 {
-		return "table"
-	}
-	return "tables"
-}
-
-// joinWithAnd joins names as English prose: "a", "a and b", "a, b, and c".
-func joinWithAnd(names []string) string {
-	switch len(names) {
-	case 0:
-		return ""
-	case 1:
-		return names[0]
-	case 2:
-		return names[0] + " and " + names[1]
-	}
-	return strings.Join(names[:len(names)-1], ", ") + ", and " + names[len(names)-1]
+		ui.Pluralize("table", len(linked)), ui.JoinWithAnd(spans), ui.CodeSpan(table))
 }
 
 // foreignKeyLinkedTables returns the tables joined to table by a foreign key in
