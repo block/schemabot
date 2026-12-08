@@ -235,7 +235,7 @@ func TestEngine_Plan_ForeignKeyChildReorderAboveBoundBlocked(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	assert.Regexp(t, "^tables with existing foreign key constraints are not supported"+
 		". The schema change engine can't run it as native MySQL DDL either, because it moves column `(group_id|created_at)`"+
-		". Direct execution only changes tables up to 1 B of data and indexes. Raise `direct_execution\\.max_table_bytes` and plan again.$",
+		". Direct execution only changes tables up to 1 B of data and indexes. Raise `direct_execution\\.max_table_bytes` to change a table this size, then plan again\\.$",
 		change.ModeReason)
 }
 
