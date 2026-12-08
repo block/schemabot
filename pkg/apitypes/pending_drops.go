@@ -33,11 +33,11 @@ type PendingDropsTarget struct {
 const (
 	// PendingDropsCleanupDrops means the cleaner drops expired copies.
 	PendingDropsCleanupDrops = "drops"
-	// PendingDropsCleanupDryRun means the cleaner logs expired copies and
-	// keeps them.
+	// PendingDropsCleanupDryRun means the reporting deployment's cleanup logs
+	// expired copies and does not drop them.
 	PendingDropsCleanupDryRun = "dry_run"
-	// PendingDropsCleanupOff means no cleaner of the deployment reaps the
-	// target, so expired copies stay.
+	// PendingDropsCleanupOff means the reporting deployment's cleanup is off,
+	// so it does not drop expired copies.
 	PendingDropsCleanupOff = "off"
 )
 

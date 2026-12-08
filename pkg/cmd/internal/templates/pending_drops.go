@@ -106,16 +106,16 @@ func targetSuffix(resp *apitypes.PendingDropsResponse, target apitypes.PendingDr
 	return ""
 }
 
-// dueCleanupNote says what happens to a copy whose retention has expired,
-// given what the deployment's cleaner does.
+// dueCleanupNote says what the reporting deployment does with a copy whose
+// retention has expired. It speaks only for that deployment.
 func dueCleanupNote(cleanup string) string {
 	switch cleanup {
 	case apitypes.PendingDropsCleanupDrops:
 		return "; the cleaner drops it on its next pass"
 	case apitypes.PendingDropsCleanupDryRun:
-		return "; the cleaner runs in dry-run mode, so it keeps the table"
+		return "; this deployment's cleanup runs in dry-run mode, so it does not drop the table"
 	case apitypes.PendingDropsCleanupOff:
-		return "; no cleaner reaps this server, so the table stays"
+		return "; this deployment's cleanup is off, so it does not drop the table"
 	default:
 		return ""
 	}

@@ -7,6 +7,9 @@ import (
 	"net/http"
 	"time"
 
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
@@ -94,6 +97,9 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 		Target:      target.Target,
 	})
 	if err != nil {
+		if client.IsRemote() && grpcstatus.Code(err) == grpccodes.Unavailable {
+			return apitypes.PendingDropsTarget{}, &RemoteDeploymentUnavailableError{Deployment: target.Deployment, Target: target.Target, Err: err}
+		}
 		return apitypes.PendingDropsTarget{}, fmt.Errorf("list pending drops for %s/%s deployment %q target %q: %w", database, environment, target.Deployment, target.Target, err)
 	}
 	retention := time.Duration(listed.GetRetentionSeconds()) * time.Second
