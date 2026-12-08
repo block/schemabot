@@ -558,8 +558,8 @@ func PreviewCommentPlanBlocked() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
-			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again"),
-			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again"),
+			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
+			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
 		),
 	})
 }
@@ -1915,6 +1915,19 @@ func PreviewCommentStoppedAfterStart() string {
 		Environment: "staging",
 		CommandName: action.Start,
 		ErrorDetail: "A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging` again.",
+	})
+}
+
+// PreviewCommentStoppedAfterStartResumed renders the reply to a start that a
+// later stop refused, when a start sent after that stop has already resumed
+// the schema change: the reply says so and offers no start.
+func PreviewCommentStoppedAfterStartResumed() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Start,
+		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.",
 	})
 }
 

@@ -19,6 +19,7 @@ CREATE TABLE `checks` (
   `plan_refused` tinyint(1) NOT NULL DEFAULT '0',
   `planned_through_request_id` bigint NOT NULL DEFAULT '0',
   `aggregate_render` json DEFAULT NULL,
+  `outcome_publish_token` varchar(64) DEFAULT NULL,
   `write_revision` bigint NOT NULL DEFAULT '0',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -28,5 +29,6 @@ CREATE TABLE `checks` (
   KEY `idx_env_db` (`environment`,`database_type`,`database_name`),
   KEY `idx_repo_pr` (`repository`,`pull_request`),
   KEY `idx_check_run` (`check_run_id`),
-  KEY `idx_apply_id` (`apply_id`)
+  KEY `idx_apply_id` (`apply_id`),
+  KEY `idx_outcome_publish_token` (`outcome_publish_token`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci

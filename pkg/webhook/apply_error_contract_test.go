@@ -243,8 +243,9 @@ func TestApplyCommandCorePRChangesCheckFailureHidesTheCause(t *testing.T) {
 }
 
 // prFileCapApplyLine is the comment line an apply or apply-confirm on a pull
-// request past GitHub's changed-file cap gets.
-const prFileCapApplyLine = "SchemaBot cannot apply this pull request. " +
+// request past GitHub's changed-file cap gets, the same line as every other
+// command.
+const prFileCapApplyLine = "SchemaBot could not complete this command. " +
 	"This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. " +
 	"Running the command again returns the same list. " +
 	"Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
@@ -358,7 +359,7 @@ func TestApplyCommandCoreRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 	_, refused := errors.AsType[*ghclient.QuotaReservedError](err)
 	require.True(t, refused, "the apply's read of the changed files is refused by the reserve: %v", err)
 	body := requireComment(t, comments, "quota reserve apply comment")
-	assert.Regexp(t, `SchemaBot is holding back its remaining GitHub API quota for check runs, so the apply did not start\. `+
+	assert.Regexp(t, `SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs\. `+
 		`Comment the command again after the quota resets at \d{2}:\d{2} UTC\.`, body)
 	assert.NotContains(t, body, planControlRetryLine)
 	assert.NotContains(t, body, "/git/trees/")

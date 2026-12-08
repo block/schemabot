@@ -1,11 +1,16 @@
 package api
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
@@ -94,6 +99,36 @@ func TestPullNamespaces(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// A caller that closes the request mid-plan is recognized whether the planner
+// returned an in-process cancellation or a remote data plane's cancelled gRPC
+// status. A cancellation the request did not cause, or a real failure on a
+// cancelled request, is still a failure the handler reports.
+func TestCallerAbandonedRequest(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	live := t.Context()
+
+	cases := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{"in-process cancellation, caller left", cancelled, fmt.Errorf("plan diff: %w", context.Canceled), true},
+		{"remote gRPC cancellation, caller left", cancelled, grpcstatus.Error(grpccodes.Canceled, "context canceled"), true},
+		{"wrapped remote gRPC cancellation, caller left", cancelled, fmt.Errorf("plan: %w", grpcstatus.Error(grpccodes.Canceled, "context canceled")), true},
+		{"cancellation the request did not cause", live, context.Canceled, false},
+		{"real failure, caller left", cancelled, errors.New("table not found"), false},
+		{"remote failure, caller left", cancelled, grpcstatus.Error(grpccodes.Internal, "boom"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, callerAbandonedRequest(tc.ctx, tc.err))
+			assert.Equal(t, tc.want, planStopped(tc.ctx, tc.err))
 		})
 	}
 }

@@ -1105,7 +1105,7 @@ func (e *failingReclaimEngine) ReclaimCancelledResumeState(ctx context.Context, 
 	e.deadline, e.hasDeadline = ctx.Deadline()
 	return &engine.ReclaimResumeStateResult{
 			Kept:       []string{"branch schemabot-testdb-1a2b"},
-			KeptReason: "the delete failed; delete it by hand to reclaim branch quota",
+			KeptReason: "the delete failed. Delete it by hand to reclaim branch quota.",
 		},
 		errors.New("delete branch schemabot-testdb-1a2b of the cancelled apply on testdb: planetscale unavailable")
 }
@@ -1155,7 +1155,7 @@ func TestLocalClient_FailedReclaimDoesNotHoldBackTheCancel(t *testing.T) {
 	for _, log := range logs.logs {
 		messages = append(messages, log.Message)
 	}
-	assert.Contains(t, messages, "Left in place because the delete failed; delete it by hand to reclaim branch quota: branch schemabot-testdb-1a2b")
+	assert.Contains(t, messages, "Left branch schemabot-testdb-1a2b in place, because the delete failed. Delete it by hand to reclaim branch quota.")
 }
 
 // A PlanetScale apply is cancelled before its deploy request exists, and its
@@ -1778,7 +1778,7 @@ func TestLocalClient_PendingControlResolvesSettledEngineFailure(t *testing.T) {
 			process: func(t *testing.T, client *LocalClient, apply *storage.Apply) (bool, error) {
 				return client.processPendingStopControlRequest(t.Context(), apply)
 			},
-			reason: "stop rejected: the schema change on database testdb failed before the stop arrived; the failure stands, plan and apply again to retry",
+			reason: "Stop rejected: the schema change on database `testdb` had already failed. Plan and apply again to retry.",
 		},
 		{
 			name:      "cancel",
@@ -1787,7 +1787,7 @@ func TestLocalClient_PendingControlResolvesSettledEngineFailure(t *testing.T) {
 			process: func(t *testing.T, client *LocalClient, apply *storage.Apply) (bool, error) {
 				return client.processPendingCancelControlRequest(t.Context(), apply)
 			},
-			reason: "cancel rejected: the schema change on database testdb failed before the cancel arrived; the failure stands, plan and apply again to retry",
+			reason: "Cancel rejected: the schema change on database `testdb` had already failed. Plan and apply again to retry.",
 		},
 	}
 	for _, tc := range tests {
@@ -1893,7 +1893,7 @@ func TestLocalClient_PendingCancelKeepsProviderSettledFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resolved)
 	assert.Equal(t, storage.ControlRequestFailed, resolved.Status)
-	assert.Equal(t, "cancel rejected: the provider reports the schema change on database testdb already failed with no retry path; the failure stands and a cancel cannot replace it",
+	assert.Equal(t, "Cancel rejected: the provider reports that the schema change on database `testdb` had already failed with no retry path. The failure stands.",
 		resolved.ErrorMessage, "the failed request must name the settled failure")
 }
 
@@ -2358,7 +2358,7 @@ func TestLocalClient_PendingCancelKeepsAPostgresUnknownCommitOutcome(t *testing.
 		Status:      storage.ControlRequestPending,
 		RequestedBy: "cli:alice",
 	}}}
-	const reason = `cancel rejected: the PostgreSQL schema change for apply "task-add-column" failed before the cancel took effect: whether the statement for "users" committed is unknown; inspect the target catalog before re-running`
+	const reason = "Cancel rejected: the schema change for apply `task-add-column` had already failed: " + `whether the statement for "users" committed is unknown; inspect the target catalog before re-running`
 	eng := &controlCaptureEngine{cancelErr: engine.NewSettledOutcomeError("%s", reason)}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{running, queued}, controlRequests, eng)
 
@@ -2402,7 +2402,7 @@ func TestLocalClient_PendingCancelTakesEffectWhenTheRunningStepFailsRetryably(t 
 		RequestedBy: "cli:alice",
 	}}}
 	eng := &controlCaptureEngine{
-		cancelErr:      engine.NewSettledOutcomeError(`cancel rejected: the PostgreSQL schema change for apply "task-validate" failed before the cancel took effect: execution exceeded its lock budget (3s)`),
+		cancelErr:      engine.NewSettledOutcomeError("Cancel rejected: the schema change for apply `task-validate` had already failed: execution exceeded its lock budget (3s)"),
 		progressResult: &engine.ProgressResult{State: engine.StateFailed, Retryable: true, ErrorMessage: "execution exceeded its lock budget (3s)"},
 	}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{validate, setNotNull}, controlRequests, eng)
@@ -2440,7 +2440,7 @@ func TestLocalClient_PendingCancelStaysPendingWhenTheFailureCannotBeRead(t *test
 		RequestedBy: "cli:alice",
 	}}}
 	eng := &controlCaptureEngine{
-		cancelErr:   engine.NewSettledOutcomeError("cancel rejected: the PostgreSQL schema change failed before the cancel took effect"),
+		cancelErr:   engine.NewSettledOutcomeError("Cancel rejected: the schema change for apply `task-validate` had already failed. Plan and apply again to retry."),
 		progressErr: errors.New("connection reset"),
 	}
 	client := newPostgresControlTestClientWithEngine(apply, []*storage.Task{validate}, controlRequests, eng)
