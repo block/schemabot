@@ -430,8 +430,8 @@ Each copy ends in one of three ways, and its index row records which:
 
 A row leaves `quarantined` when the copy does: `restored` when SchemaBot
 restores it, `dropped` when the sweep drops it, and `missing` when a server
-that answered no longer holds it, because the shipped cleaner or someone on the
-server removed it. A server that cannot be read changes none of its rows.
+that answered no longer holds it, because an older SchemaBot's cleaner or
+someone on the server removed it. A server that cannot be read changes none of its rows.
 
 ## Restore
 
@@ -627,14 +627,18 @@ One pass, with the branches that keep a failure from dropping anything:
 The sweep reads each distinct (environment, deployment, target) once, not once
 per database, because the quarantine belongs to the server. Databases the
 control plane's config routes anywhere are covered, including targets a data
-plane resolves at request time, which the shipped cleaner never reached. A
+plane resolves at request time, which a cleaner on the data plane never reached. A
 server that cannot be listed is logged with its identifiers and skipped for the
 pass, and its index rows are left as they are, so an outage never reads as an
 empty quarantine.
 
+The sweep asks a deployment to drop only when the cleanup mode it reported is
+`drops` or `dry_run`. One in dry-run mode logs each copy it is asked about and
+refuses it, so a dry run shows what a live one would drop.
+
 `DropPendingDrop` names a copy by its table and drop ID. The ID is empty for a
 copy recorded before IDs existed, or not recorded at all, so those are reaped
-as the shipped cleaner reaps them. The deployment runs every check under the
+by their age alone. The deployment runs every check under the
 cleanup lock, then drops the copy and deletes its log record. Otherwise it
 refuses and changes nothing:
 
@@ -648,19 +652,18 @@ refuses and changes nothing:
 | No restore or other drop holds the cleanup lock | `CLEANUP_RUNNING` |
 
 A drop also deletes the log records of copies that are gone and past
-retention, such as a record whose rename never landed, as the shipped cleaner
-does.
+retention, such as a record whose rename never landed.
 
 The cleanup lock is one server lock, `schemabot_pending_drops`, which every
 drop and every restore takes, whichever database it came through. `GET_LOCK` is
 scoped to the MySQL server, so a fixed name is a server lock. Each also takes
-the per-database lock the shipped cleaner takes, until no deployment runs that
-cleaner.
+the per-database lock that SchemaBot versions from before the sweep take, so a
+rollout that runs both versions still serializes them.
 
 ## Decision: sweep from the control plane
 
-The shipped cleaner is a goroutine on every process that serves targets, and it
-reaps only targets configured with a DSN. The sweep replaces it.
+Before the sweep, a cleaner goroutine on every process that served targets
+reaped only the targets configured with a DSN. The sweep replaces it.
 
 - **It reaches every target.** The control plane knows every database and the
   target each runs on. A data plane that resolves targets at request time knows
@@ -674,10 +677,11 @@ reaps only targets configured with a DSN. The sweep replaces it.
 - **Every failure delays a drop.** A control-plane outage, an unreachable data
   plane, or a data plane that predates `DropPendingDrop` drops nothing, and the
   quarantine grows until a pass reaches it. Disk is the cost, never a table.
-- **The cleaner goes last.** The data plane keeps its cleaner goroutine until a
-  later layer removes it, so a data plane upgraded before its control plane
-  still reaps its DSN targets. When both run, they serialize on the
-  per-database lock, and the second finds the copy gone.
+- **Every mode sweeps.** Every SchemaBot process runs the sweep from its
+  operator loop. A bundled deployment sweeps and drops through its local
+  client. A data plane sweeps the targets its own config names, so one upgraded
+  before its control plane still reaps its DSN targets. Two drops of one copy
+  serialize on the cleanup lock, and the second finds the copy gone.
 
 A skewed clock shows how either side only delays a drop. The retention is 7
 days, the control plane's clock runs 2 hours ahead of the target's, and the
@@ -716,8 +720,7 @@ render plans a target that holds copies in `_pending_drops` and asserts that no
   honored). Upheld: the list and restore never drop a copy, a restore refuses
   rather than overwrites, and a copy without a timestamp is still never dropped.
   The sweep extends the enforcement to resolver targets. The entry's *Enforced:*
-  line moves from the cleaner to the sweep and the deployment's checks under the
-  cleanup lock.
+  line names the deployment's checks under the cleanup lock.
 - **AZ-1** (the server decides where a change runs). Upheld: a request names a
   database and an environment, or an environment and a drop ID. The server
   resolves the targets. The restore-by-ID path derives the database from the

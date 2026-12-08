@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/block/schemabot/pkg/metrics"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -68,6 +69,7 @@ func (s *Service) sweepPendingDrops(ctx context.Context) error {
 		}
 		if err := s.sweepPendingDropsServer(ctx, srv); err != nil {
 			failed++
+			metrics.RecordPendingDropsCleanupError(ctx, srv.Database, srv.Environment, "target_error")
 			s.logger.Error("operator: cannot sweep pending drops on a server; its copies and index rows stay as they are until a later pass",
 				append(srv.logAttrs(), "error", err)...)
 		}
@@ -248,9 +250,10 @@ func (s *Service) markPendingDropsMissing(ctx context.Context, srv pendingDropsS
 // dropExpiredPendingDrops asks the deployment to drop each copy past the
 // retention it reported. The deployment rechecks the copy and its own policy
 // before it drops anything, so a copy picked from a stale list or a skewed
-// clock is refused and kept. Each copy is its own outcome.
+// clock is refused and kept. Each copy is its own outcome. A deployment in
+// dry-run mode is asked too, so it logs each copy it would drop.
 func (s *Service) dropExpiredPendingDrops(ctx context.Context, srv pendingDropsServer, client tern.Client, listed *ternv1.ListPendingDropsResponse) {
-	if listed.GetCleanup() != ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS {
+	if !asksForDrops(listed.GetCleanup()) {
 		s.logger.Debug("operator: pending drops sweep is not asking for drops, because the deployment does not drop expired copies",
 			append(srv.logAttrs(), "cleanup", pendingDropsCleanupName(listed.GetCleanup()))...)
 		return
@@ -265,13 +268,29 @@ func (s *Service) dropExpiredPendingDrops(ctx context.Context, srv pendingDropsS
 		attrs := append(srv.logAttrs(), "table", copied.GetTable(), "drop_id", copied.GetDropId())
 		quarantinedAt, err := time.Parse(time.RFC3339Nano, copied.GetQuarantinedAt())
 		if err != nil {
-			s.logger.Debug("operator: pending drops sweep keeps a copy without a readable quarantine time", append(attrs, "error", err)...)
+			// Cleanup never drops a copy whose age it cannot tell, so this one
+			// stays until someone inspects it and removes it by hand.
+			metrics.RecordPendingDropsCleanupSkipped(ctx, srv.Database, srv.Environment)
+			s.logger.Warn("operator: pending drops sweep never drops a copy whose name carries no quarantine time; inspect it and remove it by hand", append(attrs, "error", err)...)
 			continue
 		}
 		if now.Before(quarantinedAt.Add(retention)) {
 			continue
 		}
 		s.dropExpiredPendingDrop(ctx, srv, client, copied, attrs)
+	}
+}
+
+// asksForDrops reports whether the sweep asks a deployment with this cleanup
+// mode to drop its expired copies: one that drops them, and one in dry-run mode
+// that logs each copy it is asked about and keeps it.
+func asksForDrops(cleanup ternv1.PendingDropsCleanup) bool {
+	switch cleanup {
+	case ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS,
+		ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -327,8 +346,9 @@ func (s *Service) logDropRefusal(refusal ternv1.DropPendingDropRefusal, attrs []
 		s.logger.Info("operator: the deployment kept a copy that is not yet past its own retention; the sweep asks again on the next pass", attrs...)
 	case ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
 		s.logger.Info("operator: the deployment kept an expired copy while a restore or another drop held its cleanup lock; the sweep asks again on the next pass", attrs...)
-	case ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF,
-		ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN:
+	case ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN:
+		s.logger.Info("operator: the deployment runs pending drops cleanup in dry-run mode, so it kept an expired copy it would otherwise drop", attrs...)
+	case ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF:
 		s.logger.Info("operator: the deployment's cleanup settings kept an expired copy", attrs...)
 	default:
 		s.logger.Warn("operator: the deployment refused to drop an expired copy; it is kept", attrs...)

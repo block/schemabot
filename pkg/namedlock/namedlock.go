@@ -11,8 +11,8 @@
 // the owning *sql.DB.
 //
 // Engine selection is per-target, not per-process: a single server can serve
-// multiple engines and the pending-drops cleaner iterates heterogeneous targets
-// in one pass. Implementations are therefore supplied as injected dependencies
+// multiple engines, and one caller can take locks on targets of different
+// engines. Implementations are therefore supplied as injected dependencies
 // chosen per target (a struct field or parameter), never as package-level
 // bindings; a caller without a locker for its target fails closed rather than
 // assuming MySQL semantics.

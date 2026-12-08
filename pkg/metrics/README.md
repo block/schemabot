@@ -125,10 +125,10 @@ available, such as `repository`, `github_app`, and `installation_id`.
 | `schemabot.storage_schema.destructive_refusals_total` | Counter | table, operation, environment | Destructive storage-schema DDL statements the startup bootstrap (`EnsureSchema`) refused to execute. A refused statement does not run at all, so this counts statements the storage schema is still missing. A nonzero rate means a starting binary's embedded schema no longer declares a table, column, index, or constraint that exists in the storage database — expected briefly from older pods during a rolling deploy or rollback. `environment` is always `unknown`: the bootstrap precedes any schema change environment |
 | `schemabot.drop_table.already_absent_total` | Counter | database, environment | DROP TABLE targets that were already absent when the apply reached them |
 | `schemabot.pending_drops.tables_moved_total` | Counter | database, environment | Dropped tables quarantined into the pending drops database |
-| `schemabot.pending_drops.cleanup_dropped_total` | Counter | database, environment | Expired quarantined tables permanently dropped by the cleaner |
-| `schemabot.pending_drops.cleanup_skipped_total` | Counter | database, environment | Quarantined tables skipped by the cleaner due to unparseable names |
-| `schemabot.pending_drops.cleanup_lock_skipped_total` | Counter | database, environment | Cleanup target passes skipped because another instance held the per-target advisory lock |
-| `schemabot.pending_drops.cleanup_errors_total` | Counter | database, environment, reason | Pending drops cleanup failures (retried on the next pass) |
+| `schemabot.pending_drops.cleanup_dropped_total` | Counter | database, environment | Expired quarantined tables permanently dropped, counted by the deployment that dropped them |
+| `schemabot.pending_drops.cleanup_skipped_total` | Counter | database, environment | Quarantined tables the sweep never drops because their names carry no timestamp |
+| `schemabot.pending_drops.cleanup_lock_skipped_total` | Counter | database, environment | Drops refused because a restore or another drop held the cleanup lock |
+| `schemabot.pending_drops.cleanup_errors_total` | Counter | database, environment, reason | Pending drops cleanup failures by reason (`target_error`, `drop_error`, `log_error`), retried on the next sweep |
 
 > **Deprecated aliases:** the `schemabot.scheduler.*` series (`resumed_total`, `resume_failures_total`, `claim_failures_total`, `claim_duration_seconds`) is still emitted alongside the `schemabot.operator.*` series for one release so dashboards and alerts can migrate. The scheduler-named series will be removed afterward.
 

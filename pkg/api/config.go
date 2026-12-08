@@ -231,11 +231,11 @@ type ServerConfig struct {
 
 	// PendingDrops configures the pending drops quarantine for MySQL/Spirit
 	// databases. When enabled, DROP TABLE statements rename the table into the
-	// _pending_drops database instead of dropping it, and the background cleaner
-	// removes it once the retention period expires. The quarantine is off by
-	// default: enable it only on a deployment whose cleaner can reach its own
-	// targets, because a quarantine no cleaner reaps grows on the target server
-	// forever.
+	// _pending_drops database instead of dropping it, and the pending drops
+	// sweep asks this deployment to drop it once the retention period expires.
+	// The quarantine is off by default: enable it only with cleanup on, here or
+	// on another deployment that executes against the same targets, because a
+	// quarantine nothing reaps grows on the target server forever.
 	PendingDrops PendingDropsConfig `yaml:"pending_drops,omitempty"`
 
 	// BranchReconcile configures the reaper pass that finds PlanetScale
@@ -371,18 +371,19 @@ type PendingDropsConfig struct {
 	// executes as written.
 	Enabled *bool `yaml:"enabled"`
 
-	// CleanupEnabled controls whether this server process starts the background
-	// cleaner. Defaults to true when the quarantine is enabled. Set this to false
-	// on frequently redeployed executors when another deployment owns cleanup.
+	// CleanupEnabled controls whether this deployment drops expired copies from
+	// the targets it executes against when the sweep asks. Defaults to true when
+	// the quarantine is enabled. Set this to false only when another deployment
+	// that executes against the same targets reaps them.
 	CleanupEnabled *bool `yaml:"cleanup_enabled"`
 
-	// Retention is how long quarantined tables are kept before the cleaner
+	// Retention is how long quarantined tables are kept before this deployment
 	// drops them permanently, as a Go duration string (e.g. "168h").
 	// Defaults to 7 days.
 	Retention string `yaml:"retention,omitempty"`
 
-	// DryRun makes the cleaner log the tables it would drop without dropping
-	// them. The quarantine itself is unaffected.
+	// DryRun makes this deployment log each expired copy the sweep asks it to
+	// drop, and keep it. The quarantine itself is unaffected.
 	DryRun bool `yaml:"dry_run,omitempty"`
 }
 
@@ -634,7 +635,7 @@ func (c SupportChannelConfig) Enabled() bool {
 // Quarantine and reaping are one feature, and a deployment gets both or
 // neither. Defaulting the quarantine on made every deployment rename dropped
 // tables into a schema on the target server, while reaping them required a
-// cleaner reaching that same server, so a deployment that quarantined but could
+// drop reaching that same server, so a deployment that quarantined but could
 // not reap accumulated tables on its targets with nothing scheduled to remove
 // them. Off by default keeps the two halves from being enabled independently:
 // turning the quarantine on is a deliberate statement that this deployment
@@ -643,8 +644,8 @@ func (c *ServerConfig) PendingDropsEnabled() bool {
 	return c.PendingDrops.Enabled != nil && *c.PendingDrops.Enabled
 }
 
-// PendingDropsCleanupEnabled reports whether this process should run the
-// pending drops cleaner. The cleaner never runs when the quarantine is disabled.
+// PendingDropsCleanupEnabled reports whether this deployment drops expired
+// copies when the sweep asks. It never does when the quarantine is disabled.
 func (c *ServerConfig) PendingDropsCleanupEnabled() bool {
 	if !c.PendingDropsEnabled() {
 		return false

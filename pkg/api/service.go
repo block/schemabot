@@ -334,11 +334,6 @@ type Service struct {
 	stuckPendingCancel context.CancelFunc
 	stuckPendingWg     sync.WaitGroup
 
-	// Pending drops cleaner loop management.
-	pendingDropsMu     sync.Mutex
-	pendingDropsCancel context.CancelFunc
-	pendingDropsWg     sync.WaitGroup
-
 	// OnApplyRecovered is called after the operator claims an apply and before
 	// ResumeApply starts the engine/poller. Set by the webhook handler to attach
 	// an observer for PR comments.

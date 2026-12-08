@@ -51,7 +51,7 @@ func TestMoveTablesQuarantinesEveryTableUnderItsOwnName(t *testing.T) {
 		// A cancelled schema change on a 44-character table preserves both
 		// `_<t>_new` and `_<t>_old`; both are 49 characters, so both used to be
 		// cut to the same 46 and collide in one RENAME.
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		long := strings.Repeat("t", 44)
 		names := []string{"_" + long + "_new", "_" + long + "_old"}
 		moves := make([]TableMove, 0, len(names))
@@ -70,7 +70,7 @@ func TestMoveTablesQuarantinesEveryTableUnderItsOwnName(t *testing.T) {
 	})
 
 	t.Run("same table name dropped from two schemas", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		createSourceTable(t, db, "testdb", "users", 1)
 		createSourceTable(t, db, "testdb_2", "users", 2)
 		t.Cleanup(func() {
@@ -93,7 +93,7 @@ func TestMoveTablesQuarantinesEveryTableUnderItsOwnName(t *testing.T) {
 		// 40 two-byte characters fit MySQL's 64-character limit after the
 		// 18-character prefix, so the name must move unshortened rather than
 		// be cut by bytes.
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		name := strings.Repeat("é", 40)
 		createSourceTable(t, db, "testdb", name, 3)
 

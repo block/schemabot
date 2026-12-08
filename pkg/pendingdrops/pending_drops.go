@@ -3,8 +3,7 @@
 //
 // Instead of executing DROP TABLE, the Spirit engine renames the table into a
 // _pending_drops database with a timestamp prefix. The table keeps its data and
-// can be recovered with a manual RENAME TABLE until the cleaner removes it
-// after the retention period.
+// can be restored until cleanup drops it after the retention period.
 package pendingdrops
 
 import (
@@ -21,7 +20,7 @@ const (
 	Database = "_pending_drops"
 
 	// DefaultRetention is how long quarantined tables are kept before the
-	// cleaner drops them permanently.
+	// cleanup drops them permanently.
 	DefaultRetention = 7 * 24 * time.Hour
 
 	// tableNameLengthLimit is MySQL's maximum table name length.
@@ -45,7 +44,7 @@ const (
 
 // TableName returns the quarantine table name for a dropped table, capped at
 // MySQL's 64-character limit. The timestamp prefix is UTC and records when the
-// table was quarantined so the cleaner can compute its age from the name alone.
+// table was quarantined so cleanup can compute its age from the name alone.
 // ParseTimestamp reads the prefix back as UTC, so both sides agree on the
 // instant regardless of the server's local time zone.
 //
@@ -94,7 +93,7 @@ func disambiguatedTableName(prefix, schemaName, tableName string, attempt int) s
 
 // ParseTimestamp extracts the quarantine time from a table name produced by
 // TableName. It returns false for names that do not carry a valid timestamp
-// prefix; the cleaner must never drop those tables because their age is
+// prefix; cleanup must never drop those tables because their age is
 // unknown.
 func ParseTimestamp(name string) (time.Time, bool) {
 	if len(name) < timestampLen {

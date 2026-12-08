@@ -286,8 +286,22 @@ func TestSweepKeepsWhatTheDeploymentKeeps(t *testing.T) {
 		assert.Equal(t, storage.PendingDropQuarantined, drops.state(t, "drop-aaaaaaaaaaaaaaaa"))
 	})
 
+	// A deployment in dry-run mode is still asked, so it logs each copy it
+	// would drop, and it refuses every one.
+	t.Run("dry run", func(t *testing.T) {
+		listed := listedCopies(expired)
+		listed.Cleanup = ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN
+		client := &sweepTernClient{
+			listed:   listed,
+			refusals: map[string]ternv1.DropPendingDropRefusal{"q_refunds": ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN},
+		}
+		svc, drops := newSweepService(t, client)
+		svc.runPendingDropsSweepPass(t.Context())
+		assert.Equal(t, []string{"q_refunds"}, client.askedTables())
+		assert.Equal(t, storage.PendingDropQuarantined, drops.state(t, "drop-aaaaaaaaaaaaaaaa"))
+	})
+
 	for name, cleanup := range map[string]ternv1.PendingDropsCleanup{
-		"dry run":     ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN,
 		"cleanup off": ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_OFF,
 		"unreported":  ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_UNSPECIFIED,
 	} {

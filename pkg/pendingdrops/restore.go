@@ -15,7 +15,7 @@ import (
 // unsafe or impossible, so nothing was changed when one is returned.
 var (
 	// ErrCopyNotFound means the pending drops database holds no table by
-	// that name: it was dropped by the cleaner, restored already, or never
+	// that name: it was dropped by cleanup, restored already, or never
 	// existed.
 	ErrCopyNotFound = errors.New("no such table in the pending drops database")
 	// ErrCopyNotRecorded means the quarantine log has no record of the copy,
@@ -32,7 +32,7 @@ var (
 	// ErrCancelledCopy means the copy is what a cancelled schema change left,
 	// not a dropped table, so there is no table to restore it to.
 	ErrCancelledCopy = errors.New("the copy is what a cancelled schema change left")
-	// ErrCleanupRunning means a drop, a restore, or a cleaner pass held the
+	// ErrCleanupRunning means a drop or a restore held the
 	// cleanup lock for the whole wait.
 	ErrCleanupRunning = errors.New("a pending drops cleanup pass is running")
 )
@@ -43,7 +43,7 @@ var (
 // it saw.
 type RestoreRequest struct {
 	// Database and Environment are the SchemaBot database and environment
-	// the request came through, which scope the cleaner's per-database lock.
+	// the request came through, which scope the per-database cleanup lock.
 	Database    string
 	Environment string
 	// Table is the copy's name in the pending drops database.
@@ -64,8 +64,8 @@ type RestoreResult struct {
 	// Copy is the copy as it was before the rename.
 	Copy Copy
 	// LogRecordKept is true when the rename landed but the quarantine log
-	// record could not be deleted. The table is restored; the cleaner deletes
-	// the record once it is past retention.
+	// record could not be deleted. The table is restored; a later drop on the
+	// server deletes the record once it is past retention.
 	LogRecordKept bool
 }
 
@@ -114,7 +114,7 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 
 	result := &RestoreResult{Copy: copied}
 	if _, err := conn.ExecContext(ctx, "DELETE FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?", copied.Table); err != nil {
-		logger.Warn("pending drops: restored a table but could not delete its quarantine log record; the cleaner deletes it after retention",
+		logger.Warn("pending drops: restored a table but could not delete its quarantine log record; a later drop on the server deletes it after retention",
 			"database", req.Database,
 			"environment", req.Environment,
 			"quarantine_table", copied.Table,

@@ -2,7 +2,9 @@ package pendingdrops
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"time"
@@ -22,22 +24,22 @@ const ServerLockName = "schemabot_pending_drops"
 var cleanupLockWait = 10 * time.Second
 
 // cleanupLocks are the advisory locks a drop or restore holds on its pinned
-// connection. Besides the server lock it takes the per-database lock the
-// cleaner goroutine takes, so a drop or restore also serializes with a
-// deployment that still runs that cleaner.
+// connection. Besides the server lock it takes a per-database lock, which is
+// the lock a SchemaBot version that reaps from a background cleaner takes, so a
+// drop or restore also serializes with that version while a rollout replaces it.
 type cleanupLocks struct {
 	conn   *sql.Conn
 	locker namedlock.Locker
 	held   []string
 }
 
-// acquireCleanupLocks takes the server lock, then the database's cleaner lock,
+// acquireCleanupLocks takes the server lock, then the database's lock,
 // always in that order so two holders never wait on each other. It fails with
 // ErrCleanupRunning when either stays held for the whole wait, releasing any it
 // took.
 func acquireCleanupLocks(ctx context.Context, logger *slog.Logger, conn *sql.Conn, database, environment string) (*cleanupLocks, error) {
 	locks := &cleanupLocks{conn: conn, locker: namedlock.MySQL{}}
-	for _, name := range []string{ServerLockName, targetLockName(Target{Database: database, Environment: environment})} {
+	for _, name := range []string{ServerLockName, targetLockName(database, environment)} {
 		acquired, err := locks.locker.Acquire(ctx, conn, name, cleanupLockWait)
 		if err != nil {
 			locks.release(ctx, logger, database, environment)
@@ -72,4 +74,16 @@ func (l *cleanupLocks) release(ctx context.Context, logger *slog.Logger, databas
 		}
 	}
 	l.held = nil
+}
+
+const (
+	lockNamePrefix = "schemabot_pending_drops_"
+	lockHashLen    = 16
+)
+
+// targetLockName is the per-database cleanup lock. It hashes the database and
+// environment so any name fits MySQL's lock name limit.
+func targetLockName(database, environment string) string {
+	sum := sha256.Sum256([]byte(database + "\x00" + environment))
+	return lockNamePrefix + hex.EncodeToString(sum[:])[:lockHashLen]
 }

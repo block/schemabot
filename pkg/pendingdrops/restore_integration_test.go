@@ -61,7 +61,7 @@ func logRecordExists(t *testing.T, db *sql.DB, quarantineTable string) bool {
 // back under its own name with its rows, and its quarantine log record goes,
 // so the quarantine no longer lists it.
 func TestRestoreRenamesTheCopyBackWithItsRows(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupPendingDropsTest(t)
 	req := quarantineTestTable(t, db, "restore_orders")
 
 	result, err := Restore(t.Context(), db, slog.Default(), req)
@@ -86,7 +86,7 @@ func TestRestoreRenamesTheCopyBackWithItsRows(t *testing.T) {
 // would be unsafe or would not give the operator the table they asked for.
 func TestRestoreRefusals(t *testing.T) {
 	t.Run("a table already holds the source name", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		req := quarantineTestTable(t, db, "restore_users")
 		_, err := db.ExecContext(t.Context(), "CREATE TABLE `testdb`.`restore_users` (id INT PRIMARY KEY)")
 		require.NoError(t, err, "a plan re-created the table empty")
@@ -98,7 +98,7 @@ func TestRestoreRefusals(t *testing.T) {
 	})
 
 	t.Run("the copy is not in the quarantine", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		req := quarantineTestTable(t, db, "restore_gone")
 		_, err := db.ExecContext(t.Context(), fmt.Sprintf("DROP TABLE `%s`.`%s`", Database, req.Table))
 		require.NoError(t, err, "the cleaner dropped the copy")
@@ -109,7 +109,7 @@ func TestRestoreRefusals(t *testing.T) {
 	})
 
 	t.Run("the copy has no record", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		name := createQuarantinedTable(t, db, "_restore_new", time.Now().UTC())
 
 		_, err := Restore(t.Context(), db, slog.Default(), RestoreRequest{
@@ -120,7 +120,7 @@ func TestRestoreRefusals(t *testing.T) {
 	})
 
 	t.Run("the record names another source", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		req := quarantineTestTable(t, db, "restore_items")
 		req.SourceTable = "restore_other"
 
@@ -131,7 +131,7 @@ func TestRestoreRefusals(t *testing.T) {
 	})
 
 	t.Run("the copy is what a cancelled schema change left", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		_, err := db.ExecContext(t.Context(), "CREATE TABLE `testdb`.`_restore_cancel_new` (id INT PRIMARY KEY)")
 		require.NoError(t, err)
 		now := time.Now().UTC()
@@ -158,7 +158,7 @@ func TestRestoreRefusals(t *testing.T) {
 	})
 
 	t.Run("the record holds another drop ID", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		req := quarantineTestTable(t, db, "restore_reissued")
 		req.DropID = "drop-0000000000000000"
 
@@ -169,7 +169,7 @@ func TestRestoreRefusals(t *testing.T) {
 	})
 
 	t.Run("the source schema is gone", func(t *testing.T) {
-		db := setupCleanerTest(t)
+		db := setupPendingDropsTest(t)
 		_, err := db.ExecContext(t.Context(), "CREATE DATABASE IF NOT EXISTS `restore_gone_schema`")
 		require.NoError(t, err)
 		now := time.Now().UTC()
@@ -193,7 +193,7 @@ func TestRestoreRefusals(t *testing.T) {
 	for _, held := range cleanupLockHolders() {
 		t.Run(held.name, func(t *testing.T) {
 			shortenCleanupLockWait(t)
-			db := setupCleanerTest(t)
+			db := setupPendingDropsTest(t)
 			req := quarantineTestTable(t, db, "restore_locked")
 			holdLock(t, db, held.lockName(req.Database, req.Environment))
 

@@ -570,8 +570,8 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		defer stopGRPCServer(grpcServer, srv.logger, grpcDrainTimeout)
 	}
 
-	// Start background loops (operator, health monitor, pending-drops cleaner,
-	// terminal outcome reconciliation). Server.Close stops them.
+	// Start background loops (operator, health monitor, terminal outcome
+	// reconciliation). Server.Close stops them.
 	srv.Start(backgroundCtx)
 
 	server := &http.Server{
@@ -1306,13 +1306,13 @@ func (s *Server) MetricsHandler() http.Handler {
 }
 
 // Start launches the server's background work: the operator driver pool
-// (dispatches queued applies and recovers stale ones), the merge gate
-// processor (re-plans sibling PR checks after a target's schema changes), the
-// remote-deployment health monitor, the webhook inbox monitor (emits
-// durable-inbox depth/backlog metrics), the startup target probe, the GitHub
-// quota probe (keeps each App installation's budget observed while no
-// deliveries arrive), and the pending-drops cleaner — all of which run until
-// ctx is canceled or Close is called. It also kicks off a one-shot terminal
+// (dispatches queued applies, recovers stale ones, and sweeps pending drops),
+// the merge gate processor (re-plans sibling PR checks after a target's schema
+// changes), the remote-deployment health monitor, the webhook inbox monitor
+// (emits durable-inbox depth/backlog metrics), the startup target probe, and
+// the GitHub quota probe (keeps each App installation's budget observed while
+// no deliveries arrive), all of which run until ctx is canceled or Close is
+// called. It also kicks off a one-shot terminal
 // outcome reconciliation that, once started, runs independently of ctx (it
 // repairs interrupted terminal comments and checks and must not be cut short
 // by a request context) until Close bounds it; it runs before the operator so
@@ -1341,7 +1341,6 @@ func (s *Server) Start(ctx context.Context) {
 	s.svc.StartWebhookInboxMonitor(ctx)
 	s.svc.StartFreezeMonitor(ctx)
 	s.svc.StartOperatorStuckPendingMonitor(ctx)
-	s.svc.StartPendingDropsCleaner(ctx)
 }
 
 // startTargetProbe launches the startup target probe on its own goroutine
@@ -1388,8 +1387,8 @@ func (s *Server) stopTargetProbe() {
 }
 
 // Close releases the resources the Server owns and returns all cleanup errors
-// encountered, joined together. It stops the startup target probe, the
-// pending-drops cleaner, and the merge gate processor, stops the
+// encountered, joined together. It stops the startup target probe and the
+// merge gate processor, stops the
 // operator (before closing the gRPC client it built, see below), shuts down
 // telemetry (best-effort: flush failures are logged, not returned), closes
 // that gRPC fallback client, and closes the service. svc.Close
@@ -1409,7 +1408,6 @@ func (s *Server) stopTargetProbe() {
 func (s *Server) Close() error {
 	s.stopTargetProbe()
 	s.webhook.stopQuotaProbes()
-	s.svc.StopPendingDropsCleaner()
 	if s.webhook.stopMergeGateProcessor != nil {
 		s.webhook.stopMergeGateProcessor()
 	}

@@ -110,7 +110,7 @@ func (e *Engine) releaseArtifacts(ctx context.Context, db *sql.DB, database stri
 	}
 
 	if e.disablePendingDrops {
-		// The quarantine and the cleaner that empties it are enabled by the
+		// The quarantine and the cleanup that empties it are enabled by the
 		// same deployment setting, so preserving a copy where the quarantine is
 		// off would move it into a database nothing ever sweeps rather than
 		// keep it recoverable. Discard it instead, matching what the deployment

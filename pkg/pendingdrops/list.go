@@ -24,7 +24,7 @@ type Copy struct {
 	// of.
 	Reason string
 	// QuarantinedAt is when the copy was made, read from its name's timestamp
-	// prefix. It is zero for a name without one, which the cleaner never drops.
+	// prefix. It is zero for a name without one, which cleanup never drops.
 	QuarantinedAt time.Time
 	// SourceSchema and SourceTable name the table the copy was made from, and
 	// ApplyIdentifier the apply that made it, as the quarantine log records
@@ -38,8 +38,8 @@ type Copy struct {
 	Bytes int64
 }
 
-// ExpiresAt is when the cleaner drops the copy under retention. It is zero for
-// a copy whose name carries no timestamp, which the cleaner never drops, and
+// ExpiresAt is when cleanup may drop the copy under retention. It is zero for
+// a copy whose name carries no timestamp, which cleanup never drops, and
 // for an unknown retention.
 func (c Copy) ExpiresAt(retention time.Duration) time.Time {
 	if c.QuarantinedAt.IsZero() || retention <= 0 {

@@ -22,18 +22,16 @@ import (
 const monitorDrainTimeout = 5 * time.Second
 
 // drainMonitor waits for a cancelled monitor loop to return, naming the monitor
-// in the log if it does not, and reports whether it returned.
+// in the log if it does not.
 //
-// Callers must not announce that the monitor stopped without checking: past the
-// bound the loop is still running, and an operator reading that it stopped is
-// reading the opposite of what is true at the one moment the distinction
-// matters.
-func (s *Service) drainMonitor(wg *sync.WaitGroup, monitor string) bool {
+// Callers must not announce that the monitor stopped: past the bound the loop
+// is still running, and an operator reading that it stopped is reading the
+// opposite of what is true at the one moment the distinction matters.
+func (s *Service) drainMonitor(wg *sync.WaitGroup, monitor string) {
 	if drain.Wait(wg, monitorDrainTimeout) {
-		return true
+		return
 	}
 	s.logger.Warn("background monitor did not return within the shutdown drain; the close continues without it and its next pass runs in whichever process starts next",
 		"monitor", monitor,
 		"drain_timeout", monitorDrainTimeout)
-	return false
 }

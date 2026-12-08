@@ -21,7 +21,7 @@ import (
 // pending_drops key that turns the quarantine on.
 const PendingDropsRetentionMetadataKey = "pending_drops_retention"
 
-// PendingDropsCleanupMetadataKey carries what the deployment's cleaner does
+// PendingDropsCleanupMetadataKey carries what the deployment's cleanup does
 // with this target's expired copies, as one of the PendingDropsCleanup values.
 const PendingDropsCleanupMetadataKey = "pending_drops_cleanup"
 
@@ -101,7 +101,7 @@ func (c *LocalClient) pendingDropQuarantine(action string) (engine.PendingDropQu
 	return quarantine, nil
 }
 
-// pendingDropsRetention returns the retention the deployment's cleaner applies,
+// pendingDropsRetention returns the retention the deployment's cleanup applies,
 // or zero when the client's metadata does not carry a valid one.
 func (c *LocalClient) pendingDropsRetention() time.Duration {
 	raw, ok := c.config.Metadata[PendingDropsRetentionMetadataKey]
@@ -118,7 +118,7 @@ func (c *LocalClient) pendingDropsRetention() time.Duration {
 	return retention
 }
 
-// pendingDropsCleanup returns what the deployment's cleaner does with this
+// pendingDropsCleanup returns what the deployment's cleanup does with this
 // target's expired copies, or UNSPECIFIED when the metadata does not say.
 func (c *LocalClient) pendingDropsCleanup() ternv1.PendingDropsCleanup {
 	raw, ok := c.config.Metadata[PendingDropsCleanupMetadataKey]

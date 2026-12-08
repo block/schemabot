@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,12 +20,12 @@ import (
 	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/engine/spirit"
 	"github.com/block/schemabot/pkg/inventory"
-	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // TestServerConfig_OnFailure verifies the rollout-continuation resolver: it
@@ -6067,32 +6065,24 @@ func TestCLINameConfig(t *testing.T) {
 	}
 }
 
-func TestPendingDropsTargetsResolveEachPass(t *testing.T) {
-	dsnPath := filepath.Join(t.TempDir(), "target.dsn")
-	cfg := &ServerConfig{
-		Databases: map[string]DatabaseConfig{
-			"mydb": {
-				Type: storage.DatabaseTypeMySQL,
-				Environments: map[string]EnvironmentConfig{
-					"staging": {DSN: "file:" + dsnPath},
-				},
-			},
-		},
+// A server applies one cleanup mode to every target it executes against, so
+// the list reports what a drop request would get.
+func TestPendingDropsCleanup(t *testing.T) {
+	enabled, disabled := true, false
+	for name, tc := range map[string]struct {
+		config PendingDropsConfig
+		want   string
+	}{
+		"drops":            {config: PendingDropsConfig{Enabled: &enabled}, want: tern.PendingDropsCleanupDrops},
+		"dry-run mode":     {config: PendingDropsConfig{Enabled: &enabled, DryRun: true}, want: tern.PendingDropsCleanupDryRun},
+		"cleanup off here": {config: PendingDropsConfig{Enabled: &enabled, CleanupEnabled: &disabled}, want: tern.PendingDropsCleanupOff},
+		"quarantine off":   {config: PendingDropsConfig{}, want: tern.PendingDropsCleanupOff},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := &ServerConfig{PendingDrops: tc.config}
+			assert.Equal(t, tc.want, config.PendingDropsCleanup())
+		})
 	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := New(nil, cfg, nil, logger)
-
-	targets, unresolved := svc.pendingDropsTargets(t.Context())
-	assert.Empty(t, targets)
-	assert.Equal(t, 1, unresolved)
-
-	dsn := "root:testpassword@tcp(127.0.0.1:3306)/testdb?timeout=1s"
-	require.NoError(t, os.WriteFile(dsnPath, []byte(dsn), 0o600))
-
-	targets, unresolved = svc.pendingDropsTargets(t.Context())
-	require.Len(t, targets, 1)
-	assert.Equal(t, 0, unresolved)
-	assert.Equal(t, pendingdrops.Target{Database: "mydb", Environment: "staging", DSN: dsn, Locker: namedlock.MySQL{}}, targets[0])
 }
 
 func TestSchemaDirHintsForRepo(t *testing.T) {

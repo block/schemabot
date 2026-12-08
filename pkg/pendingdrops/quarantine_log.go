@@ -18,7 +18,7 @@ import (
 )
 
 // LogTable is the table in the pending drops database that records which apply
-// quarantined each table. Its name carries no timestamp prefix, so the cleaner
+// quarantined each table. Its name carries no timestamp prefix, so cleanup
 // never mistakes it for a quarantined table.
 const LogTable = "schemabot_quarantine_log"
 
@@ -92,8 +92,8 @@ type rowQuerier interface {
 // Record before the RENAME, not after it returns: a RENAME a stopped schema
 // change abandoned can still land on the server, and a record written only on
 // success would leave that copy unexplained. A record whose RENAME never landed
-// names a copy that does not exist, which every reader checks for, and the
-// cleaner removes it once the copy's retention has passed.
+// names a copy that does not exist, which every reader checks for, and a
+// later drop on the server removes it once the copy's retention has passed.
 //
 // Recording the same destinations again is accepted when each existing record
 // names the same apply and source, so a caller that retries after an ambiguous
@@ -282,8 +282,8 @@ func isMissingLog(err error) bool {
 	return mysqlerr.Is(err, erBadDB, mysqlerr.NoSuchTable)
 }
 
-// expiredLogRecords returns the log records the cleaner may delete, given the
-// pending drops tables still present after the pass (see prunableLogRecords).
+// expiredLogRecords returns the log records a drop may delete, given the
+// pending drops tables still present after it (see prunableLogRecords).
 func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, cutoff time.Time) ([]string, error) {
 	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"`")
 	if err != nil {

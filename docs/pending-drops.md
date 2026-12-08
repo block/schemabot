@@ -18,20 +18,20 @@ Dropping a table destroys data instantly and irreversibly. SchemaBot's pending
 drops quarantine makes `DROP TABLE` recoverable: instead of dropping the table,
 the Spirit engine renames it into a `_pending_drops` database on the same MySQL
 server. The table keeps all of its data and can be restored with
-`schemabot pending-drops restore` until a background cleaner permanently drops
+`schemabot pending-drops restore` until SchemaBot's cleanup permanently drops
 it after the retention period (7 days by default).
 
 **Pending drops is opt-in and off by default.** With no `pending_drops` block,
 `DROP TABLE` executes as written and the table is gone, recoverable only from
 the target's own backups.
 
-Enable it only on a deployment whose cleaner can reach the targets it executes
-against. The quarantine and the cleaner are two halves of one feature: the
-quarantine writes tables into `_pending_drops` on the target server, and only
-the cleaner removes them. A deployment that quarantines without reaping leaves
-tables on its targets that nothing will ever delete, which costs the target
-owner disk indefinitely and is worse than the direct drop it replaced. See
-[Cleanup coordination](#cleanup-coordination) for which deployments can reap.
+Enable it only with cleanup on. The quarantine and cleanup are two halves of
+one feature: the quarantine writes tables into `_pending_drops` on the target
+server, and only cleanup removes them. A deployment that quarantines without
+reaping leaves tables on its targets that nothing will ever delete, which costs
+the target owner disk indefinitely and is worse than the direct drop it
+replaced. See [Cleanup coordination](#cleanup-coordination) for where cleanup
+runs.
 
 Pending drops applies to MySQL databases executed by the Spirit engine. Vitess
 online DDL has its own native table lifecycle that holds dropped tables before
@@ -49,7 +49,7 @@ plan: DROP TABLE `users`   RENAME TABLE `app`.`users`
  --allow-unsafe)                    │
                                     │  ... retention period (default 7 days) ...
                                     ▼
-                     cleaner: DROP TABLE `_pending_drops`.
+                     cleanup: DROP TABLE `_pending_drops`.
                               `20260610143022123_users`
 ```
 
@@ -68,10 +68,11 @@ plan: DROP TABLE `users`   RENAME TABLE `app`.`users`
    regardless of table size. The apply log records the quarantine table name.
 3. **Retention** — the table sits in `_pending_drops` with its data intact.
    Nothing reads or writes it.
-4. **Cleanup** — a background cleaner in the SchemaBot server periodically
-   drops quarantined tables whose timestamp prefix is older than the retention
-   period. Tables whose names do not carry a valid timestamp prefix are never
-   auto-dropped, because their age is unknown.
+4. **Cleanup** — every 15 minutes the pending drops sweep asks the deployment
+   that executes against each server to drop the quarantined tables whose
+   timestamp prefix is older than the retention period. Tables whose names do
+   not carry a valid timestamp prefix are never auto-dropped, because their age
+   is unknown.
 
 **A resumed schema change does not quarantine a table twice.** Before resuming,
 SchemaBot plans again against the live schema. A table an earlier attempt moved
@@ -121,8 +122,8 @@ to reclaim space from a quarantined `DROP TABLE`.
 
 Within the retention period, restore a quarantined table with
 `schemabot pending-drops restore`. `schemabot pending-drops` lists each
-quarantined copy with its source table, the apply that moved it, and when the
-cleaner drops it, so start there:
+quarantined copy with its source table, the apply that moved it, and when
+cleanup drops it, so start there:
 
 ```console
 $ schemabot pending-drops -d app -e staging
@@ -186,31 +187,61 @@ that does not exist when the rename never landed; the list leaves such rows
 out. A resumed DROP phase reads this log, so an attempt of the same apply on
 another server, or after a restart, recognizes a table it already quarantined
 instead of reporting the drop as lost. Leave the log in place: it is
-SchemaBot's durable record of which apply made each copy, the cleaner never
-drops it, and the cleaner deletes a row on its own once that row's copy is gone
-and past retention. `schemabot pending-drops restore` deletes the row of the
+SchemaBot's durable record of which apply made each copy, cleanup never drops
+it, and every drop deletes the rows of copies that are gone and past
+retention. `schemabot pending-drops restore` deletes the row of the
 copy it restores.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty
 > table**. Restore the quarantined table first, then restore its `.sql` file.
 
-After the retention period the cleaner drops the table permanently and the data
+After the retention period cleanup drops the table permanently and the data
 is unrecoverable (outside of database backups).
 
 ## Cleanup coordination
 
-Every SchemaBot instance with `pending_drops.cleanup_enabled: true` runs the
-cleaner, but passes are serialized per target with a MySQL advisory lock
-(`GET_LOCK`), so concurrent instances never clean the same database at the same
-time. The cleaner only inspects local-mode MySQL databases — environments
-configured with a `dsn`. For databases routed to a remote deployment over gRPC,
-the control-plane process does not have the target DSN and cannot clean that
-target. Cleanup runs only if the remote deployment is also a SchemaBot server
-with the target configured as local-mode MySQL and `cleanup_enabled: true`.
+Cleanup has two halves, and the deployment that executes against a target
+always has the last word.
 
-A failed target or a failed `DROP` is logged, counted, and retried on the next
-pass; one bad target never blocks cleanup for the others.
+```diagram
+ every SchemaBot process, every 15 minutes
+ one instance at a time, elected in SchemaBot storage
+ ┌────────────────────────────────────────────────┐
+ │ sweep                                          │
+ │   list each server's quarantine                │
+ │   record each copy in the pending drops index  │
+ │   pick the copies past the reported retention  │
+ └───────────────────────┬────────────────────────┘
+                         │ DropPendingDrop, one copy at a time
+                         │ (in process when bundled, gRPC when split)
+                         ▼
+ the deployment that executes against the target
+ ┌────────────────────────────────────────────────┐
+ │ drop                                           │
+ │   refuse unless its own cleanup is on          │
+ │   take the server's cleanup lock               │
+ │   recheck the copy's age by its own retention  │
+ │   DROP TABLE, then delete its log record       │
+ └────────────────────────────────────────────────┘
+```
+
+- **The sweep** runs on every SchemaBot process, bundled and split alike. One
+  instance wins each pass, elected through SchemaBot's own storage. It reads
+  every server the config routes a database to, once per server.
+- **The drop** runs on the deployment that executes against the server, under
+  that deployment's own `pending_drops` settings. It rechecks the copy under the
+  server's cleanup lock, so a copy picked from a stale list or by a skewed clock
+  is refused and kept. The sweep can only delay a drop, never bring one forward.
+
+In bundled mode one process does both through its local client. In split mode
+the control plane sweeps over gRPC and the data plane drops. A data plane also
+sweeps the targets its own config names. Two drops of one copy serialize on the
+cleanup lock, and the second finds nothing to drop.
+
+A server that cannot be listed, or a `DROP` that fails, is logged, counted, and
+retried on the next pass. One bad server never blocks cleanup for the others. A
+data plane too old to answer the sweep keeps its copies until it is upgraded.
 
 ## Configuration
 
@@ -223,14 +254,15 @@ pending_drops:
 ```
 
 `enabled: true` is the whole opt-in: it turns on both the quarantine and this
-process's cleaner. Leaving the block out entirely executes `DROP TABLE`
+deployment's cleanup. Leaving the block out entirely executes `DROP TABLE`
 directly.
 
-Set `cleanup_enabled: false` on frequently redeployed executors when a stable
-operator deployment owns cleanup. Quarantine remains active as long as
-`enabled` is true, so use this only when another deployment reaps the same
-targets. Set `dry_run: true` to keep quarantine active while making the cleaner
-log the expired tables it would drop without permanently dropping them.
+These settings belong to the deployment that executes against the target,
+because that deployment decides every drop. Set `cleanup_enabled: false` to
+make it refuse every drop while the quarantine stays active. Use this only when
+another deployment that executes against the same targets keeps cleanup on.
+Set `dry_run: true` to make it log each expired copy the sweep asks it to drop,
+and keep the copy.
 
 See [Configuration](configuration.md#pending-drops) for field semantics.
 
@@ -240,27 +272,37 @@ See [Configuration](configuration.md#pending-drops) for field semantics.
 | --- | --- |
 | `schemabot.drop_table.already_absent_total` | DROP TABLE targets that were already absent when the apply reached them, by database and environment. Expected after a stopped apply resumes, because the DROP phase replays from its first statement. Outside that, the schema files and the target have diverged. |
 | `schemabot.pending_drops.tables_moved_total` | Tables quarantined instead of dropped, by database and environment. |
-| `schemabot.pending_drops.cleanup_dropped_total` | Expired quarantined tables permanently dropped by the cleaner. |
-| `schemabot.pending_drops.cleanup_skipped_total` | Quarantined tables skipped because their names carry no valid timestamp prefix. A sustained nonzero rate means tables are accumulating that an operator must inspect and remove manually. |
-| `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the per-target advisory lock. |
-| `schemabot.pending_drops.cleanup_errors_total` | Cleanup failures by reason (`dsn_resolution_error`, `locker_missing`, `target_error`, `drop_error`, or `log_error`, a quarantine log read or prune that failed). Failed work retries on the next pass, but `locker_missing` is a producer wiring bug that fails every pass until fixed. |
+| `schemabot.pending_drops.cleanup_dropped_total` | Expired quarantined tables permanently dropped, counted by the deployment that dropped them. |
+| `schemabot.pending_drops.cleanup_skipped_total` | Quarantined tables the sweep never drops because their names carry no valid timestamp prefix, counted on every pass. A sustained nonzero rate means tables are accumulating that an operator must inspect and remove manually. |
+| `schemabot.pending_drops.cleanup_lock_skipped_total` | Drops refused because a restore or another drop held the cleanup lock. The sweep asks again on its next pass. |
+| `schemabot.pending_drops.cleanup_errors_total` | Cleanup failures by reason: `target_error` (a server the sweep could not read), `drop_error` (a `DROP` that failed), or `log_error` (a dropped copy whose quarantine log record could not be deleted; a later drop deletes it). Failed work retries on the next pass. |
 
 The apply log for a schema change that drops a table records the quarantine
 database and table name, so operators can locate the table for recovery without
 querying `information_schema`.
 
-### Why a process is not reaping
+### Why an expired copy stays
 
-A process that quarantines without reaping is what leaves tables on a target
-forever, so each way the cleaner can decline to start logs its own line at
-startup, naming the consequence:
+`schemabot pending-drops` shows, for each copy past retention, whether its
+deployment drops it, keeps it in dry-run mode, or does not reap the server at
+all. When a copy stays longer than that says it should, the sweep's log names
+the reason:
 
-| Startup log says | Meaning |
+| Log says | Meaning |
 | --- | --- |
-| the quarantine is disabled | Expected. `DROP TABLE` executes as written. Note that disabling the quarantine disables its cleaner too, so tables quarantined before it was turned off stay on the target until someone removes them. |
-| no local MySQL database targets are configured | Expected for a control plane. Every target is routed to the deployment that executes against it and reaps it. The line carries `routed_mysql_targets`, which separates this from a process with no MySQL topology at all. |
-| cleanup is disabled for this process | Safe only while another deployment reaps the same targets. |
-| retention is invalid | Config bug. Logged at error, and blocks reaping until it is fixed. |
+| the deployment runs pending drops cleanup in dry-run mode | `dry_run: true` on the deployment that executes against the target. It also logs each copy it would drop. |
+| the deployment's cleanup settings kept an expired copy | The deployment's cleanup was turned off after the sweep read it. |
+| the deployment kept a copy that is not yet past its own retention | The deployment's clock or retention puts the copy's expiry later than the sweep's. It is dropped on a later pass. |
+| the deployment kept an expired copy while a restore or another drop held its cleanup lock | Another drop or a restore was running on the server. The sweep asks again on its next pass. |
+| never drops a copy whose name carries no quarantine time | The table was not made by the quarantine, or was renamed by hand. Inspect it and remove it yourself. |
+| predates listing pending drops, or predates dropping pending drops | The data plane is too old to answer the sweep. Upgrade it. Its copies stay until then. |
+| not asking for drops, because the deployment reported no retention | A config bug on that deployment. Fix its retention. |
+
+A deployment with the quarantine off or `cleanup_enabled: false` is not asked at
+all, and the list says no deployment reaps the server. That is safe only while
+another deployment that executes against the same targets reaps them. Tables
+quarantined before the quarantine was turned off stay until someone removes
+them.
 
 ## Limitations
 
@@ -269,9 +311,9 @@ startup, naming the consequence:
   first or disable pending drops for that change.
 - **Foreign keys**: MySQL updates foreign key constraints to follow a renamed
   table, so quarantining a parent table succeeds and any child tables that
-  still reference it now point at the quarantined copy. The cleaner's final
-  `DROP` fails with a foreign key error while those references remain — the
-  failure is logged, counted in `cleanup_errors_total`, and retried each pass
+  still reference it now point at the quarantined copy. The final `DROP` fails
+  with a foreign key error while those references remain — the failure is
+  logged, counted in `cleanup_errors_total`, and retried each pass
   until an operator removes the referencing constraints. Plans that drop a
   parent table should drop the referencing tables or constraints in the same
   change.
@@ -283,6 +325,6 @@ startup, naming the consequence:
 
 ## Design
 
-How listing, restore, and the cleaner work in bundled and split mode, and the
+How listing, restore, and cleanup work in bundled and split mode, and the
 decisions still to build, are in
 [design/pending-drops.md](design/pending-drops.md).

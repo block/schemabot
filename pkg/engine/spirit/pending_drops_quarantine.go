@@ -44,7 +44,7 @@ func (e *Engine) ListPendingDrops(ctx context.Context, creds *engine.Credentials
 }
 
 // RestorePendingDrop renames a copy back to the table its quarantine log
-// record names, under the cleanup lock the cleaner takes.
+// record names, under the cleanup lock every drop takes.
 func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePendingDropRequest) (*engine.RestorePendingDropResult, error) {
 	if req == nil {
 		return nil, fmt.Errorf("restore pending drop request is required")

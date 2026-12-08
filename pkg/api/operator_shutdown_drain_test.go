@@ -125,38 +125,3 @@ func TestStopOperatorBringsDrivesDownWhenOnlyAReaperIsStuck(t *testing.T) {
 		"the drivers returned; only the reaper did not")
 	assert.NotContains(t, output, "abandoned an apply whose driver did not return")
 }
-
-// Past its bound a monitor loop is still running, so a caller must not announce
-// that it stopped. An operator reading that a cleaner stopped, while it is in
-// fact still executing against a database that has stopped answering, is reading
-// the opposite of what is true at the one moment the distinction matters.
-func TestStopPendingDropsCleanerDoesNotReportStoppedWhenItOutlastsItsDrain(t *testing.T) {
-	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
-
-	var logs bytes.Buffer
-	svc.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-
-	// The running cleaner is set up directly rather than through
-	// StartPendingDropsCleaner, whose own preconditions — the quarantine being
-	// on, and a local target to reap — decide whether the loop starts and say
-	// nothing about how its stop reports. This is the state that start leaves
-	// behind: a cancel to call, and a loop in the group to wait for.
-	_, cancel := context.WithCancel(t.Context())
-	svc.pendingDropsCancel = cancel
-
-	stuck := make(chan struct{})
-	t.Cleanup(func() { close(stuck) })
-	svc.pendingDropsWg.Go(func() { <-stuck })
-
-	start := time.Now()
-	svc.StopPendingDropsCleaner()
-	elapsed := time.Since(start)
-
-	assert.GreaterOrEqual(t, elapsed, monitorDrainTimeout, "the cleaner gets its full drain before being abandoned")
-	assert.Less(t, elapsed, monitorDrainTimeout+5*time.Second, "stopping returns on the drain rather than on the cleaner")
-
-	output := logs.String()
-	assert.Contains(t, output, "background monitor did not return within the shutdown drain")
-	assert.Contains(t, output, "pending_drops_cleaner")
-	assert.NotContains(t, output, "pending drops cleaner stopped")
-}

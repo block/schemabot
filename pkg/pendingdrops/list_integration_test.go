@@ -19,7 +19,7 @@ import (
 // never arrived, and still shows a copy the log has no record of, last when
 // its age is unknown.
 func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupPendingDropsTest(t)
 
 	copies, err := List(t.Context(), db)
 	require.NoError(t, err)
@@ -58,7 +58,7 @@ func TestListPairsCopiesWithTheirRecordedSource(t *testing.T) {
 // reporting an empty quarantine, so the operator does not conclude a dropped
 // table is gone.
 func TestListFailsWhenTheAccountCannotReadThePendingDropsDatabase(t *testing.T) {
-	db := setupCleanerTest(t)
+	db := setupPendingDropsTest(t)
 	createRecordedCopy(t, db, recordQuarantine(t, db, "apply-a", "orders", time.Now().UTC()))
 
 	for _, stmt := range []string{

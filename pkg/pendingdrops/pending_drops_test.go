@@ -255,10 +255,10 @@ func TestParseTimestampRejectsInvalidNames(t *testing.T) {
 }
 
 func TestTargetLockNameIncludesTargetIdentity(t *testing.T) {
-	base := targetLockName(Target{Database: "orders", Environment: "staging"})
-	same := targetLockName(Target{Database: "orders", Environment: "staging"})
-	differentDatabase := targetLockName(Target{Database: "customers", Environment: "staging"})
-	differentEnvironment := targetLockName(Target{Database: "orders", Environment: "production"})
+	base := targetLockName("orders", "staging")
+	same := targetLockName("orders", "staging")
+	differentDatabase := targetLockName("customers", "staging")
+	differentEnvironment := targetLockName("orders", "production")
 
 	assert.Equal(t, same, base)
 	assert.NotEqual(t, differentDatabase, base)

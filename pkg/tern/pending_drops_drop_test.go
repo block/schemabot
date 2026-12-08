@@ -10,6 +10,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
@@ -108,6 +112,84 @@ func TestLocalClientDropPendingDropAppliesItsOwnPolicy(t *testing.T) {
 		_, err := client.DropPendingDrop(t.Context(), dropRequest)
 		require.ErrorIs(t, err, ErrPendingDropsUnsupported)
 	})
+}
+
+// cleanupCounts swaps in a manual meter provider for the test and returns a
+// function that reads the pending drops cleanup counters, keyed by name and,
+// for the error counter, by name and reason.
+func cleanupCounts(t *testing.T) func() map[string]int64 {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previous := otel.GetMeterProvider()
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		require.NoError(t, provider.Shutdown(context.WithoutCancel(t.Context())))
+	})
+	return func() map[string]int64 {
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(t.Context(), &rm))
+		counts := map[string]int64{}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				sum, ok := m.Data.(metricdata.Sum[int64])
+				if !ok {
+					continue
+				}
+				for _, dp := range sum.DataPoints {
+					key := m.Name
+					if reason, ok := dp.Attributes.Value(attribute.Key("reason")); ok {
+						key += "/" + reason.AsString()
+					}
+					counts[key] += dp.Value
+				}
+			}
+		}
+		return counts
+	}
+}
+
+// The deployment that runs a drop counts its outcome, so a dashboard shows
+// what was dropped, what a held lock put off, and what failed on whichever
+// process executes against the target.
+func TestLocalClientDropPendingDropCountsItsOutcome(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dropErr    error
+		recordKept bool
+		wantErr    bool
+		want       map[string]int64
+	}{
+		"dropped": {want: map[string]int64{
+			"schemabot.pending_drops.cleanup_dropped_total": 1,
+		}},
+		"dropped with its log record kept": {recordKept: true, want: map[string]int64{
+			"schemabot.pending_drops.cleanup_dropped_total":          1,
+			"schemabot.pending_drops.cleanup_errors_total/log_error": 1,
+		}},
+		"the cleanup lock is held": {dropErr: fmt.Errorf("drop %s: %w", dropRequest.Table, engine.ErrPendingDropCleanupRunning), want: map[string]int64{
+			"schemabot.pending_drops.cleanup_lock_skipped_total": 1,
+		}},
+		"the drop fails": {dropErr: errors.New("cannot drop a table a foreign key references"), wantErr: true, want: map[string]int64{
+			"schemabot.pending_drops.cleanup_errors_total/drop_error": 1,
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			counts := cleanupCounts(t)
+			client, eng := droppingTestClient(map[string]string{
+				PendingDropsCleanupMetadataKey: PendingDropsCleanupDrops, PendingDropsRetentionMetadataKey: "168h",
+			})
+			eng.dropErr = tc.dropErr
+			eng.recordKept = tc.recordKept
+			_, err := client.DropPendingDrop(t.Context(), dropRequest)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, counts())
+		})
+	}
 }
 
 // A control plane drops a copy on a data plane over gRPC. A refusal arrives as

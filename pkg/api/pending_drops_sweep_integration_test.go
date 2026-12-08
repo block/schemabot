@@ -77,7 +77,7 @@ func TestPendingDropsSweepInBundledMode(t *testing.T) {
 				Environments: map[string]EnvironmentConfig{"staging": {DSN: target.DSN}},
 			},
 		},
-		PendingDrops: PendingDropsConfig{Enabled: &pendingDropsEnabled, Retention: "24h"},
+		PendingDrops: PendingDropsConfig{Enabled: new(true), Retention: "24h"},
 	}, nil, logger)
 
 	svc.runPendingDropsSweepPass(ctx)

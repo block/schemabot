@@ -1376,7 +1376,7 @@ installation, App, remaining quota, reserve, and reset time.
 For MySQL databases executed by the Spirit engine, `DROP TABLE` statements can
 be quarantined instead of executed: the table is renamed into a
 `_pending_drops` database on the target server with a timestamp prefix, and the
-data stays recoverable until a background cleaner permanently drops it after
+data stays recoverable until SchemaBot's cleanup permanently drops it after
 the retention period. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
 
@@ -1391,22 +1391,20 @@ pending_drops:
   dry_run: false         # default: false — set true to log instead of dropping
 ```
 
-Set `enabled: true` only on a deployment whose cleaner can reach its own
-targets: the quarantine leaves tables on the target server that only the
-cleaner removes, so enabling one without the other grows the target's disk with
-nothing scheduled to reclaim it. Set `cleanup_enabled: false` to keep
-quarantining drops while this server process does not run the background
-cleaner; use that for frequently redeployed executors when a stable operator
-deployment owns cleanup for the same targets.
-`dry_run: true` keeps the quarantine active but makes the cleaner log the tables
-it would drop without dropping them, which is useful when previewing a retention
-change.
+Every SchemaBot process runs the pending drops sweep, which asks the
+deployment that executes against each target to drop the copies past
+retention. That deployment's own `pending_drops` settings decide every drop, so
+set them where the target is executed: on the data plane in split mode, and on
+the one process in bundled mode.
 
-The cleaner only runs against local-mode MySQL databases (environments with a
-`dsn`). For databases routed to a remote deployment over gRPC, the control-plane
-process has no target DSN and cannot clean that target. Cleanup runs only if the
-remote deployment is also a SchemaBot server with the target configured as
-local-mode MySQL and `cleanup_enabled: true`.
+Keep cleanup on wherever `enabled: true`: the quarantine leaves tables on the
+target server that only cleanup removes, so enabling one without the other
+grows the target's disk with nothing to reclaim it. Set `cleanup_enabled: false`
+to keep quarantining drops while this deployment refuses to drop them; use that
+only when another deployment that executes against the same targets keeps
+cleanup on. `dry_run: true` keeps the quarantine active but makes this
+deployment log each expired copy the sweep asks it to drop, and keep it, which
+is useful when previewing a retention change.
 
 ## Direct Execution
 

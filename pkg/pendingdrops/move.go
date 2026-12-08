@@ -35,8 +35,7 @@ type QuarantinedTable struct {
 // _pending_drops database when missing. Returns the quarantine table name.
 //
 // RENAME TABLE is atomic and metadata-only, so the move is fast regardless of
-// table size and the data is preserved until the cleaner's retention period
-// expires.
+// table size and the data is preserved until the retention period expires.
 func MoveTable(ctx context.Context, db *sql.DB, logger *slog.Logger, schemaName, tableName string, now time.Time) (string, error) {
 	moved, err := MoveTables(ctx, db, logger, []TableMove{{SchemaName: schemaName, TableName: tableName}}, now)
 	if err != nil {

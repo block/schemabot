@@ -253,7 +253,7 @@ data the column already holds before applying it.
 
 For MySQL/Spirit databases, an applied `DROP TABLE` can additionally be
 quarantined instead of executed: the table is renamed into a `_pending_drops`
-database and stays recoverable until a background cleaner drops it after the
+database and stays recoverable until SchemaBot's cleanup drops it after the
 retention period. The quarantine is opt-in per deployment and off by default.
 See [Pending Drops](pending-drops.md).
 

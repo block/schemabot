@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/inventory"
+	"github.com/block/schemabot/pkg/metrics"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/targetauth"
 )
@@ -95,10 +96,18 @@ func (c *LocalClient) DropPendingDrop(ctx context.Context, req *ternv1.DropPendi
 	})
 	if refusal, refused := dropRefusalOf(err); refused {
 		c.logger.Info("refused to drop pending drop", append(attrs, "refusal", refusal.String(), "reason", err)...)
+		if refusal == ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING {
+			metrics.RecordPendingDropsCleanupLockSkipped(ctx, c.config.Database, req.GetEnvironment())
+		}
 		return &ternv1.DropPendingDropResponse{Refusal: refusal}, nil
 	}
 	if err != nil {
+		metrics.RecordPendingDropsCleanupError(ctx, c.config.Database, req.GetEnvironment(), "drop_error")
 		return nil, fmt.Errorf("drop pending drop %s for database %s: %w", req.GetTable(), c.config.Database, targetauth.Wrap(err))
+	}
+	metrics.RecordPendingDropsCleanupDropped(ctx, c.config.Database, req.GetEnvironment())
+	if result.RecordKept {
+		metrics.RecordPendingDropsCleanupError(ctx, c.config.Database, req.GetEnvironment(), "log_error")
 	}
 	return &ternv1.DropPendingDropResponse{
 		Dropped:       pendingDropCopyProto(result.Dropped),

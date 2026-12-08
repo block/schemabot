@@ -1474,8 +1474,8 @@ each believing it holds the lock. *Enforced:* the session affinity probe
 (`verifyStorageSessionAffinity`, `pkg/api/ensure_schema_postgres.go`); the release-answer
 warnings on every advisory lock caller (`releaseEnsureSchemaLock`, `pkg/api/ensure_schema.go`;
 `releaseLockConn`, `pkg/storage/internal/sqlstore/lock_release.go`, shared by the apply target
-lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `releaseCleanupLock`,
-`pkg/pendingdrops/cleaner.go`); for the target table lock, pg-sprite's own proof on the lock's
+lock's `releaseApplyTargetLockConn` and the reaper's `reapUnderElection`; `cleanupLocks.release`,
+`pkg/pendingdrops/cleanup_lock.go`); for the target table lock, pg-sprite's own proof on the lock's
 dedicated session, confirmed from the work pool before any DDL (`lockApplyTable` and
 `confirmApplyTableLock`, `pkg/engine/postgres/table_lock.go`).
 
@@ -2317,13 +2317,16 @@ drops is enabled in server config, a `DROP TABLE` executes and the data is gone,
 exactly why the consent gate rather than the recovery window is the protection you can count
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
 rename into `_pending_drops` carrying a UTC timestamp prefix, a table without a valid timestamp
-prefix is never auto-dropped because its age cannot be established, and cleanup passes are
-serialized per target under an advisory lock.
+prefix is never auto-dropped because its age cannot be established, and every drop and restore
+of a copy holds the server's cleanup lock, under which a drop rechecks the copy's age against its
+own deployment's retention.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)) on Spirit,
-gated on `PendingDropsEnabled()` (`pkg/api/config.go`); the table lifecycle native to Vitess
-online DDL on PlanetScale.
+gated on `PendingDropsEnabled()` (`pkg/api/config.go`), with every drop rechecked under the
+cleanup lock (`pendingdrops.Drop`, `pkg/pendingdrops/drop.go`; `acquireCleanupLocks`,
+`pkg/pendingdrops/cleanup_lock.go`); the table lifecycle native to Vitess online DDL on
+PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error
 

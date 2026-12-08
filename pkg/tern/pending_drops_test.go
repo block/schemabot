@@ -165,6 +165,8 @@ type quarantineEngine struct {
 	restored *engine.RestorePendingDropRequest
 	dropped  *engine.DropPendingDropRequest
 	dropErr  error
+	// recordKept makes a drop report that the copy's log record was kept.
+	recordKept bool
 }
 
 func (e *quarantineEngine) DropPendingDrop(_ context.Context, req *engine.DropPendingDropRequest) (*engine.DropPendingDropResult, error) {
@@ -172,7 +174,7 @@ func (e *quarantineEngine) DropPendingDrop(_ context.Context, req *engine.DropPe
 	if e.dropErr != nil {
 		return nil, e.dropErr
 	}
-	return &engine.DropPendingDropResult{Dropped: engine.PendingDrop{Table: req.Table, DropID: req.DropID, SourceSchema: "shop", SourceTable: "refunds"}}, nil
+	return &engine.DropPendingDropResult{Dropped: engine.PendingDrop{Table: req.Table, DropID: req.DropID, SourceSchema: "shop", SourceTable: "refunds"}, RecordKept: e.recordKept}, nil
 }
 
 func (e *quarantineEngine) ListPendingDrops(_ context.Context, creds *engine.Credentials) ([]engine.PendingDrop, error) {

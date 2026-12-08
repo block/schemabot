@@ -29,7 +29,7 @@ var dropNow = time.Now
 // read for it.
 type DropRequest struct {
 	// Database and Environment are the SchemaBot database and environment the
-	// request came through, which scope the cleaner's per-database lock.
+	// request came through, which scope the per-database cleanup lock.
 	Database    string
 	Environment string
 	// Table is the copy's name in the pending drops database.
@@ -196,4 +196,29 @@ func pruneGoneRecords(ctx context.Context, conn *sql.Conn, cutoff time.Time) (in
 		pruned++
 	}
 	return pruned, nil
+}
+
+// listPendingDropTables returns every table in the pending drops database, the
+// quarantine log included.
+func listPendingDropTables(ctx context.Context, conn *sql.Conn) ([]string, error) {
+	rows, err := conn.QueryContext(ctx,
+		"SELECT table_name FROM information_schema.tables WHERE table_schema = ?",
+		Database)
+	if err != nil {
+		return nil, fmt.Errorf("query information_schema.tables: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan table name: %w", err)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate table names: %w", err)
+	}
+	return tables, nil
 }
