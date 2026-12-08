@@ -6,19 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/utils"
-
-	"github.com/block/schemabot/pkg/namedlock"
 )
-
-// restoreLockWait is how long a restore waits for a cleanup pass on the same
-// database and environment to finish before refusing. A pass is a few
-// metadata statements, so waiting longer means the cleaner is stuck rather
-// than busy. Tests shorten it.
-var restoreLockWait = 10 * time.Second
 
 // Restore refusals. Each is a state of the target that makes the rename
 // unsafe or impossible, so nothing was changed when one is returned.
@@ -41,8 +32,8 @@ var (
 	// ErrCancelledCopy means the copy is what a cancelled schema change left,
 	// not a dropped table, so there is no table to restore it to.
 	ErrCancelledCopy = errors.New("the copy is what a cancelled schema change left")
-	// ErrCleanupRunning means a cleanup pass held the database's cleanup lock
-	// for the whole wait.
+	// ErrCleanupRunning means a drop, a restore, or a cleaner pass held the
+	// cleanup lock for the whole wait.
 	ErrCleanupRunning = errors.New("a pending drops cleanup pass is running")
 )
 
@@ -52,7 +43,7 @@ var (
 // it saw.
 type RestoreRequest struct {
 	// Database and Environment are the SchemaBot database and environment
-	// whose cleanup lock the restore takes.
+	// the request came through, which scope the cleaner's per-database lock.
 	Database    string
 	Environment string
 	// Table is the copy's name in the pending drops database.
@@ -79,9 +70,9 @@ type RestoreResult struct {
 }
 
 // Restore renames a quarantined copy back to the table the quarantine log
-// records it came from, and deletes the record. It holds the database's
-// cleanup lock throughout, so a cleanup pass cannot drop the copy between the
-// checks and the rename, and it refuses, changing nothing, when the copy is
+// records it came from, and deletes the record. It holds the cleanup lock
+// throughout, so a drop cannot remove the copy between the checks and the
+// rename, and it refuses, changing nothing, when the copy is
 // missing or unrecorded, its record is not the one expected, the source schema
 // is gone, or a table already holds the source name.
 //
@@ -95,16 +86,11 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 	}
 	defer utils.CloseAndLog(conn)
 
-	locker := namedlock.MySQL{}
-	lockName := targetLockName(Target{Database: req.Database, Environment: req.Environment})
-	acquired, err := locker.Acquire(ctx, conn, lockName, restoreLockWait)
+	locks, err := acquireCleanupLocks(ctx, logger, conn, req.Database, req.Environment)
 	if err != nil {
-		return nil, fmt.Errorf("acquire pending drops cleanup lock %s to restore %s: %w", lockName, req.Table, err)
+		return nil, fmt.Errorf("restore %s: %w", req.Table, err)
 	}
-	if !acquired {
-		return nil, fmt.Errorf("restore %s after waiting %s for the cleanup lock %s: %w", req.Table, restoreLockWait, lockName, ErrCleanupRunning)
-	}
-	defer releaseRestoreLock(ctx, logger, conn, locker, lockName, req)
+	defer locks.release(ctx, logger, req.Database, req.Environment)
 
 	copied, err := checkRestorable(ctx, conn, req)
 	if err != nil {
@@ -206,20 +192,4 @@ func checkRestorable(ctx context.Context, conn *sql.Conn, req RestoreRequest) (C
 		return Copy{}, fmt.Errorf("restore %s to %s.%s: %w", copied.Table, req.SourceSchema, req.SourceTable, ErrSourceTableExists)
 	}
 	return copied, nil
-}
-
-func releaseRestoreLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, req RestoreRequest) {
-	// Release on a context that outlives a cancelled request, so the lock is
-	// not left held on a pooled session.
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreLockWait)
-	defer cancel()
-	released, err := locker.Release(releaseCtx, conn, lockName)
-	switch {
-	case err != nil:
-		logger.Warn("pending drops: could not release the cleanup lock after a restore; it is freed when the connection closes",
-			"database", req.Database, "environment", req.Environment, "lock_name", lockName, "error", err)
-	case !released:
-		logger.Warn("pending drops: the cleanup lock was not held at release after a restore",
-			"database", req.Database, "environment", req.Environment, "lock_name", lockName)
-	}
 }

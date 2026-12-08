@@ -135,6 +135,22 @@ service Tern {
     };
   }
 
+  // DropPendingDrop permanently drops a copy in the pending drops quarantine
+  // whose retention has passed, and deletes its quarantine log record.
+  //
+  // The caller picks the copies that are due. The deployment checks again
+  // with its own retention, clock, and cleanup policy, and with the log, so a
+  // stale or mistaken request can only delay a drop. A refusal changes nothing
+  // and is reported in the response, not as an error. A target whose engine
+  // has no pending drops quarantine returns FAILED_PRECONDITION, and a data
+  // plane that predates this RPC returns UNIMPLEMENTED.
+  rpc DropPendingDrop(DropPendingDropRequest) returns (DropPendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/drop"
+      body: "*"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -617,6 +633,57 @@ message RestorePendingDropResponse {
   PendingDropCopy restored = 2;
   // log_record_kept is true when the table was restored but its quarantine
   // log record could not be deleted. The cleaner deletes it after retention.
+  bool log_record_kept = 3;
+}
+
+// DropPendingDropRequest names an expired copy to drop and the drop ID the
+// caller read for it.
+message DropPendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to drop on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // table is the copy's name in the pending drops database.
+  string table = 5;
+  // drop_id is the drop ID the caller read for the copy, empty for a copy
+  // recorded before drop IDs or not recorded at all. The drop is refused
+  // unless the log records the same.
+  string drop_id = 6;
+}
+
+// DropPendingDropRefusal says why a drop changed nothing.
+enum DropPendingDropRefusal {
+  // The drop was not refused.
+  DROP_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // The pending drops database holds no table by that name.
+  DROP_PENDING_DROP_REFUSAL_COPY_NOT_FOUND = 1;
+  // The quarantine log records another drop ID for the copy.
+  DROP_PENDING_DROP_REFUSAL_RECORD_CHANGED = 2;
+  // The copy's name carries no quarantine time, so its age is unknown.
+  DROP_PENDING_DROP_REFUSAL_AGE_UNKNOWN = 3;
+  // The copy is younger than the deployment's retention.
+  DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED = 4;
+  // The deployment does not reap this target.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_OFF = 5;
+  // The deployment's cleanup runs in dry-run mode, so it logs the copy and
+  // keeps it.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_DRY_RUN = 6;
+  // A restore or another drop held the cleanup lock for the whole wait.
+  DROP_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 7;
+}
+
+// DropPendingDropResponse reports a drop or the refusal that stopped it.
+message DropPendingDropResponse {
+  // refusal is set when nothing changed.
+  DropPendingDropRefusal refusal = 1;
+  // dropped is the copy as it was before the drop, when the drop ran.
+  PendingDropCopy dropped = 2;
+  // log_record_kept is true when the copy was dropped but its quarantine log
+  // record could not be deleted. A later drop on the server deletes it.
   bool log_record_kept = 3;
 }
 

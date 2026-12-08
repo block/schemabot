@@ -1,6 +1,6 @@
 // pending_drops_quarantine.go implements engine.PendingDropQuarantine: the
-// list and restore of the tables Spirit moved into the server's pending drops
-// database.
+// list, restore, and drop of the tables Spirit moved into the server's pending
+// drops database.
 package spirit
 
 import (
@@ -78,14 +78,44 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 		DropID:          req.DropID,
 	})
 	if err != nil {
-		return nil, restoreRefusal(err)
+		return nil, quarantineRefusal(err)
 	}
 	return &engine.RestorePendingDropResult{Restored: pendingDrop(result.Copy), RecordKept: result.LogRecordKept}, nil
 }
 
-// restoreRefusals maps each refusal pendingdrops.Restore returns to the engine
-// refusal that says the same thing.
-var restoreRefusals = []struct {
+// DropPendingDrop drops an expired copy and its quarantine log record, under
+// the cleanup lock a restore takes.
+func (e *Engine) DropPendingDrop(ctx context.Context, req *engine.DropPendingDropRequest) (*engine.DropPendingDropResult, error) {
+	if req == nil {
+		return nil, fmt.Errorf("drop pending drop request is required")
+	}
+	if req.Credentials == nil || req.Credentials.DSN == "" {
+		return nil, fmt.Errorf("DSN credentials required to drop pending drop %s", req.Table)
+	}
+	db, err := mysqlconn.Open(req.Credentials.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("open database %s to drop pending drop %s: %w", req.Database, req.Table, err)
+	}
+	defer utils.CloseAndLog(db)
+	if err := db.PingContext(ctx); err != nil {
+		return nil, fmt.Errorf("connect to database %s to drop pending drop %s: %w", req.Database, req.Table, err)
+	}
+	result, err := pendingdrops.Drop(ctx, db, e.logger, pendingdrops.DropRequest{
+		Database:    req.Database,
+		Environment: req.Environment,
+		Table:       req.Table,
+		DropID:      req.DropID,
+		Retention:   req.Retention,
+	})
+	if err != nil {
+		return nil, quarantineRefusal(err)
+	}
+	return &engine.DropPendingDropResult{Dropped: pendingDrop(result.Copy), RecordKept: result.LogRecordKept}, nil
+}
+
+// quarantineRefusals maps each refusal pendingdrops.Restore and
+// pendingdrops.Drop return to the engine refusal that says the same thing.
+var quarantineRefusals = []struct {
 	cause, refusal error
 }{
 	{pendingdrops.ErrCopyNotFound, engine.ErrPendingDropNotFound},
@@ -95,12 +125,14 @@ var restoreRefusals = []struct {
 	{pendingdrops.ErrSourceTableExists, engine.ErrPendingDropSourceTableExists},
 	{pendingdrops.ErrCancelledCopy, engine.ErrPendingDropCancelledCopy},
 	{pendingdrops.ErrCleanupRunning, engine.ErrPendingDropCleanupRunning},
+	{pendingdrops.ErrCopyAgeUnknown, engine.ErrPendingDropAgeUnknown},
+	{pendingdrops.ErrCopyNotExpired, engine.ErrPendingDropNotExpired},
 }
 
-// restoreRefusal wraps a refusal in its engine refusal, keeping the cause, and
-// returns any other error as it is.
-func restoreRefusal(err error) error {
-	for _, r := range restoreRefusals {
+// quarantineRefusal wraps a refusal in its engine refusal, keeping the cause,
+// and returns any other error as it is.
+func quarantineRefusal(err error) error {
+	for _, r := range quarantineRefusals {
 		if errors.Is(err, r.cause) {
 			return fmt.Errorf("%w: %w", r.refusal, err)
 		}
