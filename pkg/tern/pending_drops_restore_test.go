@@ -55,6 +55,12 @@ func TestGRPCClientRestorePendingDrop(t *testing.T) {
 		require.ErrorIs(t, err, ErrPendingDropRestoreUnimplemented)
 		assert.NotErrorIs(t, err, ErrPendingDropsUnsupported)
 	})
+	t.Run("a schema the target does not serve", func(t *testing.T) {
+		client := newRetryTestClient(t, NewServer(&pendingDropRestoringClient{err: ErrSourceSchemaNotServed}, logger))
+		_, err := client.RestorePendingDrop(t.Context(), req)
+		require.ErrorIs(t, err, ErrSourceSchemaNotServed)
+		assert.NotErrorIs(t, err, ErrPendingDropsUnsupported)
+	})
 	t.Run("a failed restore is asked once", func(t *testing.T) {
 		answering := &pendingDropRestoringClient{err: errors.New("rename timed out")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
@@ -89,4 +95,28 @@ func TestLocalClientRestorePendingDropRefusesOtherTypes(t *testing.T) {
 			require.ErrorIs(t, err, ErrPendingDropsUnsupported)
 		})
 	}
+}
+
+// With schema overrides configured, a restore writes only into a schema the
+// overrides serve. A copy whose log records another schema on the same server
+// is refused before the target is reached, however the log reads.
+func TestLocalClientRestorePendingDropChecksTheSchemaOverrides(t *testing.T) {
+	// Nothing listens on port 1, so a restore that gets past the check fails to
+	// connect instead.
+	client := newResolveTestClient(storage.DatabaseTypeMySQL, "root@tcp(127.0.0.1:1)/", map[string]string{"shop": "shop_eu"})
+	restore := func(sourceSchema string) error {
+		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{
+			Database: "shop", Environment: "staging", Table: "20261208143022123_users", SourceSchema: sourceSchema, SourceTable: "users",
+		})
+		return err
+	}
+
+	err := restore("shop_us")
+	require.ErrorIs(t, err, ErrSourceSchemaNotServed)
+	assert.ErrorContains(t, err, `schema "shop_us" is not one of the schemas [shop_eu] this target serves`)
+
+	err = restore("shop_eu")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrSourceSchemaNotServed)
+	assert.ErrorContains(t, err, "connect to database shop to restore pending drop")
 }
