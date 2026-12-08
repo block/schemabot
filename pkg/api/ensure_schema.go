@@ -1118,9 +1118,87 @@ func (r storageConvergenceRun) convergenceState(runState engine.State) engine.St
 // corrupt anything — the next boot's stale-table cleanup reclaims it — but it
 // would sit on the storage database until then, holding disk and shadowing a
 // table name the next convergence wants to use.
+//
+// It returns only once the engine reports that nothing of the run is still
+// executing. An engine can decline a cancel for a statement it cannot
+// interrupt safely, and it runs that statement on a context of its own, so
+// returning straight after the cancel would let the caller release the
+// bootstrap lock while the statement is still changing the storage database
+// (AV-11, AV-13).
 func stopConvergence(ctx context.Context, eng engine.Engine, dsn string, resume *engine.ResumeState, budget time.Duration, ddlCount int, logger *slog.Logger) error {
 	releaseStoppedConvergence(ctx, eng, dsn, resume, storageConvergenceReleaseBudget, logger)
+	waitForStoppedRun(ctx, eng, dsn, resume, storageConvergenceStopWaitBudget, logger)
 	return convergenceStopReason(ctx, budget, ddlCount, logger)
+}
+
+// convergenceProgressReader is what the wait after a stop needs from the
+// schema change engine: whether the stopped run is still executing.
+type convergenceProgressReader interface {
+	Progress(ctx context.Context, req *engine.ProgressRequest) (*engine.ProgressResult, error)
+}
+
+// storageConvergenceStopWaitBudget bounds the wait for a stopped run to end.
+// A statement the engine declines to cancel runs under the engine's own lock
+// and statement timeouts and its retries, so on a target that answers it ends
+// well inside this bound. The bound is for a target that has stopped
+// answering, where waiting longer would not end the statement either.
+const storageConvergenceStopWaitBudget = 5 * time.Minute
+
+// waitForStoppedRun polls the engine until the stopped run is over: a
+// terminal state, or the idle answer that says the engine runs nothing for
+// it. The polls run on a context the stop cannot cancel, because the wait is
+// work caused by that context ending.
+//
+// A bound that expires is logged as an error, and the stop is still reported:
+// the caller is shutting down or giving up, and the lock goes with this
+// process either way.
+func waitForStoppedRun(ctx context.Context, eng convergenceProgressReader, dsn string, resume *engine.ResumeState, budget time.Duration, logger *slog.Logger) {
+	waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	defer cancel()
+
+	delay := storageConvergenceFirstPollDelay
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	waiting := false
+	for {
+		progress, err := eng.Progress(waitCtx, &engine.ProgressRequest{
+			Database:    storageSchemaNamespace,
+			Credentials: &engine.Credentials{DSN: dsn},
+			ResumeState: resume,
+		})
+		switch {
+		case err != nil:
+			logger.Warn("could not read whether the stopped storage schema change is still running; reading again",
+				"database", storageSchemaNamespace, "error", err)
+		case stoppedRunIsOver(progress.State):
+			if waiting {
+				logger.Info("the stopped storage schema change has ended; releasing the bootstrap lock",
+					"database", storageSchemaNamespace, "state", progress.State)
+			}
+			return
+		case !waiting:
+			waiting = true
+			logger.Info("the engine is finishing a storage schema statement it cannot interrupt; holding the bootstrap lock until it ends",
+				"database", storageSchemaNamespace, "state", progress.State, "wait_budget", budget)
+		}
+
+		select {
+		case <-waitCtx.Done():
+			logger.Error("the stopped storage schema change was still running when the wait for it ran out; the bootstrap lock is released with it still running",
+				"database", storageSchemaNamespace, "wait_budget", budget)
+			return
+		case <-timer.C:
+		}
+		delay = nextStorageConvergencePollDelay(delay)
+		timer.Reset(delay)
+	}
+}
+
+// stoppedRunIsOver reports whether a stopped run has nothing left executing:
+// it reached a terminal state, or the engine answers that it runs nothing for
+// it, which is what an engine that has dropped the run's record says.
+func stoppedRunIsOver(state engine.State) bool {
+	return state.IsTerminal() || state == engine.StatePending
 }
 
 // convergenceCanceller is the one thing a stop needs from the schema change

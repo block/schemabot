@@ -145,7 +145,15 @@ it builds, and it adds a column only when that takes no long lock. A change the
 engine would not run online stops the boot instead, with the engine's own reason
 and what to do about it: for example, a `NOT NULL` column with no `DEFAULT` on a
 table that already has rows. One error names every change in that state, and
-none of them converge until all are resolved.
+none of them converge until all are resolved. A constraint added to an existing
+table, such as the foreign key of a new column, is in that state too: validating
+it reads the whole table and fails on rows that already break it.
+
+A boot plans through the engine only when the live storage differs from the
+files. The engine builds the files in a scratch schema to plan them, so a boot
+with work to do needs `CREATE` on the storage database. A boot whose storage
+already matches needs only what it always did. If the storage role lacks the
+grant, the boot stops before running any DDL and names the `GRANT` to run.
 
 An index left invalid by a build that failed part way is rebuilt by the next
 boot. If the rows break a unique index, the rebuild fails, and the error gives

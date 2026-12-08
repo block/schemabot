@@ -5,8 +5,10 @@ import (
 	"log/slog"
 	"testing"
 
+	pgproto "github.com/pganalyze/pg_query_go/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	pgquery "github.com/wasilibs/go-pgquery"
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
@@ -117,6 +119,7 @@ func TestPostgresStorageDisposition(t *testing.T) {
 		change    engine.TableChange
 		operation string
 		runs      bool
+		manual    bool
 		reason    string
 	}{
 		{
@@ -156,8 +159,29 @@ func TestPostgresStorageDisposition(t *testing.T) {
 			reason:    "changes or removes an object that already exists",
 		},
 		{
-			name:      "a column added with a constraint of its own is left alone",
+			name:      "a column added with a constraint of its own is the operator's",
 			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.settings ADD COLUMN owner bigint CONSTRAINT settings_owner_key UNIQUE"},
+			operation: ddl.StatementAlterTable.String(),
+			manual:    true,
+			reason:    `adds a constraint to storage table "settings", which startup never does on its own`,
+		},
+		{
+			name:      "a foreign key added to an existing table is the operator's",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.settings ADD CONSTRAINT settings_owner_fkey FOREIGN KEY (owner) REFERENCES public.owners (id) NOT VALID"},
+			operation: ddl.StatementAlterTable.String(),
+			manual:    true,
+			reason:    `adds a constraint to storage table "settings"`,
+		},
+		{
+			name:      "validating a foreign key is the operator's",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.settings VALIDATE CONSTRAINT settings_owner_fkey"},
+			operation: ddl.StatementAlterTable.String(),
+			manual:    true,
+			reason:    `adds a constraint to storage table "settings"`,
+		},
+		{
+			name:      "a constraint the files no longer declare is kept",
+			change:    engine.TableChange{Table: "settings", Operation: ddl.StatementAlterTable, DDL: "ALTER TABLE public.settings DROP CONSTRAINT settings_owner_fkey"},
 			operation: ddl.StatementAlterTable.String(),
 			reason:    "changes or removes an object that already exists",
 		},
@@ -171,14 +195,20 @@ func TestPostgresStorageDisposition(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			operation, reason, err := postgresStorageDisposition(parser, declared, tc.change)
+			disposition, err := postgresStorageDisposition(parser, declared, tc.change)
 			require.NoError(t, err)
-			assert.Equal(t, tc.operation, operation)
-			if tc.runs {
-				assert.Empty(t, reason)
-				return
+			assert.Equal(t, tc.operation, disposition.operation)
+			switch {
+			case tc.runs:
+				assert.Empty(t, disposition.withheldReason)
+				assert.Empty(t, disposition.manualReason)
+			case tc.manual:
+				assert.Empty(t, disposition.withheldReason)
+				assert.Contains(t, disposition.manualReason, tc.reason)
+			default:
+				assert.Empty(t, disposition.manualReason)
+				assert.Contains(t, disposition.withheldReason, tc.reason)
 			}
-			assert.Contains(t, reason, tc.reason)
 		})
 	}
 }
@@ -354,5 +384,51 @@ func TestPostgresExpectationsFor_EmbeddedFiles(t *testing.T) {
 		expected, err := postgresExpectationsFor(parser, table, files[table])
 		require.NoError(t, err, "table %s", table)
 		assert.NotEmpty(t, expected.columns, "table %s", table)
+	}
+}
+
+// The bootstrap skips the engine's plan when the live shape satisfies every
+// storage file, and the shape check reads tables, columns, and indexes, not
+// constraints. A storage file that declared a foreign key, a check, a unique
+// constraint, or an exclusion constraint would let a boot that lacks it pass
+// that check. Before adding one, teach verifyPostgresSchemaShape to check it.
+func TestPostgresStorageFilesDeclareOnlyPrimaryKeys(t *testing.T) {
+	t.Parallel()
+	tables, files, err := readEmbeddedPostgresSchemaFiles()
+	require.NoError(t, err)
+
+	tracked := map[pgproto.ConstrType]bool{
+		pgproto.ConstrType_CONSTR_PRIMARY:   true,
+		pgproto.ConstrType_CONSTR_NOTNULL:   true,
+		pgproto.ConstrType_CONSTR_NULL:      true,
+		pgproto.ConstrType_CONSTR_DEFAULT:   true,
+		pgproto.ConstrType_CONSTR_IDENTITY:  true,
+		pgproto.ConstrType_CONSTR_GENERATED: true,
+	}
+	for _, table := range tables {
+		tree, err := pgquery.Parse(files[table])
+		require.NoError(t, err, "parse the storage file for table %q", table)
+		for _, raw := range tree.GetStmts() {
+			create := raw.GetStmt().GetCreateStmt()
+			if create == nil {
+				continue
+			}
+			for _, element := range create.GetTableElts() {
+				var constraints []*pgproto.Node
+				if column := element.GetColumnDef(); column != nil {
+					constraints = column.GetConstraints()
+				} else {
+					constraints = []*pgproto.Node{element}
+				}
+				for _, node := range constraints {
+					c := node.GetConstraint()
+					if c == nil {
+						continue
+					}
+					assert.True(t, tracked[c.GetContype()],
+						"storage table %q declares a %s constraint, which the shape check cannot see", table, c.GetContype())
+				}
+			}
+		}
 	}
 }

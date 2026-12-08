@@ -1790,6 +1790,10 @@ storage:
   schema_dsn: "env:SCHEMABOT_SCHEMA_DSN" # DDL on the storage database
 ```
 
+On PostgreSQL, the schema user also needs `CREATE` on the storage database
+whenever a release changes the storage schema. SchemaBot plans those changes
+in a scratch schema that it creates and drops.
+
 `schema_dsn` is used only to read and converge the storage schema: at startup,
 through the storage schema API, and by the `schemabot storage` commands. The
 pool never dials it. It accepts the same `env:` and `file:` references as

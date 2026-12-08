@@ -407,6 +407,18 @@ func planPostgresStorageSchema(ctx context.Context, dsn string, desired *Storage
 		return nil, err
 	}
 
+	// Storage that already matches its files is reported as converged without
+	// the engine's plan, as a boot treats it, so the report needs no privilege
+	// the boot does not (see ensurePostgresSchema).
+	shapeErr := verifyPostgresSchemaShape(ctx, db, tables, files)
+	if shapeErr == nil {
+		slog.Debug("storage schema matches its files; reporting it converged without planning",
+			"database", target.database)
+		return report, nil
+	}
+	slog.Debug("storage schema differs from its files; planning the convergence",
+		"database", target.database, "difference", shapeErr)
+
 	// The same plan a boot sorts, so the report says what a boot would run.
 	// Statements a boot leaves alone are not reported: they are drift the
 	// bootstrap tolerates by design, not work outstanding.

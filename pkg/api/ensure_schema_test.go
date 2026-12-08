@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -303,6 +304,63 @@ func TestReleaseStoppedConvergence_AcceptsAChangeThatAlreadyFinished(t *testing.
 	assert.Contains(t, logs.String(), "completed before the stop reached it")
 	assert.NotContains(t, logs.String(), "level=WARN",
 		"a change that finished on its own leaves nothing behind to warn about")
+}
+
+// scriptedProgress answers each progress poll with the next state it was
+// given, and repeats the last one once the script runs out.
+type scriptedProgress struct {
+	mu     sync.Mutex
+	states []engine.State
+	polls  int
+}
+
+func (s *scriptedProgress) Progress(context.Context, *engine.ProgressRequest) (*engine.ProgressResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.states[min(s.polls, len(s.states)-1)]
+	s.polls++
+	return &engine.ProgressResult{State: state}, nil
+}
+
+func (s *scriptedProgress) pollCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.polls
+}
+
+// A stop holds the bootstrap lock until the engine says the run has ended.
+// An engine declines to cancel a statement it cannot interrupt and finishes it
+// on a context of its own, so a stop that returned straight after the cancel
+// would let another pod converge the same tables while that statement was
+// still running.
+func TestWaitForStoppedRun_WaitsUntilTheRunEnds(t *testing.T) {
+	t.Parallel()
+	for _, final := range []engine.State{engine.StateCompleted, engine.StateCancelled, engine.StatePending} {
+		t.Run(string(final), func(t *testing.T) {
+			t.Parallel()
+			progress := &scriptedProgress{states: []engine.State{engine.StateRunning, engine.StateRunning, final}}
+			stopped, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			waitForStoppedRun(stopped, progress, closedPortDSN, nil, 10*time.Second, slog.New(slog.DiscardHandler))
+
+			assert.Equal(t, 3, progress.pollCount(), "the wait must keep polling while the run is still running and stop at the first poll that says it ended")
+		})
+	}
+}
+
+// A run that never ends does not keep the stop from returning forever: the
+// wait is bounded, and a wait that runs out says so at error level.
+func TestWaitForStoppedRun_ReportsARunThatOutlastsTheWait(t *testing.T) {
+	t.Parallel()
+	progress := &scriptedProgress{states: []engine.State{engine.StateRunning}}
+	logs := &strings.Builder{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+
+	waitForStoppedRun(t.Context(), progress, closedPortDSN, nil, 100*time.Millisecond, logger)
+
+	assert.Contains(t, logs.String(), "level=ERROR")
+	assert.Contains(t, logs.String(), "was still running when the wait for it ran out")
 }
 
 // A convergence hands the engine one table at a time. The engine attempts

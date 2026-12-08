@@ -94,10 +94,26 @@ func ensurePostgresSchema(parent context.Context, dsn string, logger *slog.Logge
 		return err
 	}
 
+	// A storage schema whose live shape already satisfies every file has
+	// nothing the bootstrap would run: each statement it runs adds a table, a
+	// column, or an index that this check finds missing or unusable. Skipping
+	// the engine's plan here keeps a converged boot to the privileges it
+	// always needed, since planning builds the files in a scratch schema and
+	// that needs CREATE on the storage database. The check sees no
+	// constraints, which TestPostgresStorageFilesDeclareOnlyPrimaryKeys holds
+	// the storage files to.
+	shapeErr := verifyPostgresSchemaShape(ctx, db, tables, files)
+	if shapeErr == nil {
+		logger.Info("storage schema up-to-date", "database", target.database)
+		return nil
+	}
+	logger.Info("storage schema differs from its files; planning the convergence",
+		"database", target.database, "difference", shapeErr)
+
 	eng := postgresengine.New()
 
-	// Fast path: plan without a lock. This is the common case and avoids
-	// advisory-lock overhead when the schema is already converged.
+	// Plan without a lock. When another pod converged the schema first, this
+	// finds nothing to do and never waits for the advisory lock.
 	plan, err := planPostgresStorageConvergence(ctx, eng, db, dsn, target, tables, files)
 	if err != nil {
 		return err
@@ -251,7 +267,7 @@ func planPostgresStorageConvergence(ctx context.Context, eng *postgresengine.Eng
 		Database:     target.database,
 		DatabaseType: string(schema.DialectPostgres),
 		SchemaFiles:  schema.SchemaFiles{target.schema: &schema.Namespace{Files: namespaceFiles}},
-		IgnoreTables: undeclared,
+		IgnoreTables: withholdableFromPlanner(undeclared, tables),
 		Credentials:  &engine.Credentials{DSN: dsn},
 	})
 	if err != nil {
@@ -287,14 +303,17 @@ func (p *postgresStorageConvergence) sort(parser ddl.StatementParser, declared m
 		p.manual = append(p.manual, StorageSchemaStatement{Table: tc.Table, Reason: tc.ModeReason})
 		return nil
 	}
-	operation, heldReason, err := postgresStorageDisposition(parser, declared, tc)
+	disposition, err := postgresStorageDisposition(parser, declared, tc)
 	if err != nil {
 		return err
 	}
-	statement := StorageSchemaStatement{Table: tc.Table, Operation: operation, DDL: tc.DDL}
+	statement := StorageSchemaStatement{Table: tc.Table, Operation: disposition.operation, DDL: tc.DDL}
 	switch {
-	case heldReason != "":
-		statement.Reason = heldReason
+	case disposition.manualReason != "":
+		statement.Reason = disposition.manualReason
+		p.manual = append(p.manual, statement)
+	case disposition.withheldReason != "":
+		statement.Reason = disposition.withheldReason
 		p.withheld = append(p.withheld, statement)
 	case tc.IsUnsafe:
 		// No additive statement is unsafe, so one marked unsafe is something
@@ -315,34 +334,64 @@ func (p *postgresStorageConvergence) sort(parser ddl.StatementParser, declared m
 	return nil
 }
 
-// postgresStorageDisposition decides whether the bootstrap runs a planned
-// statement. It runs a statement only when the statement adds what the files
-// declare, and returns the report's name for it. For any other statement it
-// returns why the bootstrap leaves it alone.
-func postgresStorageDisposition(parser ddl.StatementParser, declared map[string]postgresTableExpectations, tc engine.TableChange) (operation, heldReason string, err error) {
+// postgresStatementDisposition is what the bootstrap does with one planned
+// statement: run it, leave it alone, or refuse the whole convergence until an
+// operator makes the change.
+type postgresStatementDisposition struct {
+	// operation is the report's name for the statement.
+	operation string
+	// withheldReason, when set, is why the bootstrap leaves the statement
+	// alone by design.
+	withheldReason string
+	// manualReason, when set, is why only an operator can make the change.
+	// Any such statement fails the convergence before a statement runs.
+	manualReason string
+}
+
+// postgresStorageDisposition decides what the bootstrap does with a planned
+// statement. It runs a statement only when the statement adds a table, a
+// column, or an index the files declare. A statement that adds a constraint
+// to an existing table is the operator's to run: validating it scans the
+// table, and it can fail on rows that already break it. Any other statement
+// changes or removes an existing object, which the bootstrap leaves alone.
+func postgresStorageDisposition(parser ddl.StatementParser, declared map[string]postgresTableExpectations, tc engine.TableChange) (postgresStatementDisposition, error) {
 	switch tc.Operation {
 	case ddl.StatementCreateTable:
-		return postgresOpCreateTable, "", nil
+		return postgresStatementDisposition{operation: postgresOpCreateTable}, nil
 	case ddl.StatementCreateIndex:
 		name, table, _, err := parser.CreateIndex(tc.DDL)
 		if err != nil {
-			return "", "", fmt.Errorf("read the index a planned storage statement builds on table %q: %w", tc.Table, err)
+			return postgresStatementDisposition{}, fmt.Errorf("read the index a planned storage statement builds on table %q: %w", tc.Table, err)
 		}
-		if declaresIndex(declared[table], name) {
-			return postgresOpCreateIndex, "", nil
+		disposition := postgresStatementDisposition{operation: postgresOpCreateIndex}
+		if !declaresIndex(declared[table], name) {
+			disposition.withheldReason = fmt.Sprintf("builds index %q, which no storage schema file declares: the engine plans it to replace a live index whose definition differs, and the bootstrap never replaces an index", name)
 		}
-		return postgresOpCreateIndex, fmt.Sprintf("builds index %q, which no storage schema file declares: the engine plans it to replace a live index whose definition differs, and the bootstrap never replaces an index", name), nil
+		return disposition, nil
 	case ddl.StatementAlterTable:
 		changes, err := parser.ObjectChanges(tc.DDL)
 		if err != nil {
-			return "", "", fmt.Errorf("read what a planned storage statement changes on table %q: %w", tc.Table, err)
+			return postgresStatementDisposition{}, fmt.Errorf("read what a planned storage statement changes on table %q: %w", tc.Table, err)
 		}
-		if onlyAddsColumns(changes) {
-			return postgresOpAddColumn, "", nil
+		switch {
+		case onlyAddsColumns(changes):
+			return postgresStatementDisposition{operation: postgresOpAddColumn}, nil
+		case addsConstraints(changes):
+			return postgresStatementDisposition{
+				operation:    tc.Operation.String(),
+				manualReason: fmt.Sprintf("adds a constraint to storage table %q, which startup never does on its own. Run `%s` on the storage database, then restart", tc.Table, tc.DDL),
+			}, nil
+		default:
+			return postgresStatementDisposition{
+				operation:      tc.Operation.String(),
+				withheldReason: "changes or removes an object that already exists, and the bootstrap only adds what the storage schema files declare",
+			}, nil
 		}
-		return tc.Operation.String(), "changes or removes an object that already exists, and the bootstrap only adds what the storage schema files declare", nil
 	default:
-		return tc.Operation.String(), "removes an object the storage schema files no longer declare, which the bootstrap leaves for the binaries that still read it", nil
+		return postgresStatementDisposition{
+			operation:      tc.Operation.String(),
+			withheldReason: "removes an object the storage schema files no longer declare, which the bootstrap leaves for the binaries that still read it",
+		}, nil
 	}
 }
 
@@ -371,6 +420,37 @@ func onlyAddsColumns(changes ddl.ObjectChanges) bool {
 		}
 	}
 	return true
+}
+
+// addsConstraints reports whether a statement adds or validates a constraint
+// and drops or changes nothing: the additive work onlyAddsColumns leaves out,
+// such as the ADD CONSTRAINT and VALIDATE CONSTRAINT steps of a new foreign
+// key column.
+func addsConstraints(changes ddl.ObjectChanges) bool {
+	if len(changes.Dropped) > 0 {
+		return false
+	}
+	// Validating a constraint also records the table as changed. Any other
+	// change to the table, or to an object on it, is not additive.
+	tableChanges := 0
+	for _, object := range changes.Modified {
+		if object.Kind != ddl.ObjectTable {
+			return false
+		}
+		tableChanges++
+	}
+	if tableChanges > len(changes.Validated) {
+		return false
+	}
+	if len(changes.Validated) > 0 || len(changes.Unnamed) > 0 {
+		return true
+	}
+	for _, object := range changes.Added {
+		if object.Kind == ddl.ObjectConstraint {
+			return true
+		}
+	}
+	return false
 }
 
 // nonUniquePostgresIndexes lists the declared unique indexes whose live copy
@@ -470,6 +550,29 @@ func (p *postgresStorageConvergence) runs() []storageConvergenceRun {
 		})
 	}
 	return runs
+}
+
+// withholdableFromPlanner lists the undeclared tables the planner can be told
+// to leave alone by name. The planner reads its ignore list as a repository's
+// ignore_tables config: an entry in slashes is a pattern, and an entry whose
+// case-folded name matches a declared table is refused as a contradiction. A
+// live table spelled like either, such as public."Settings" beside the storage
+// table settings, is a distinct table all the same. It stays off the list, so
+// the planner proposes dropping it, and the bootstrap leaves that drop alone
+// as it leaves every drop (AV-9).
+func withholdableFromPlanner(undeclared, declared []string) []string {
+	folded := make(map[string]bool, len(declared))
+	for _, table := range declared {
+		folded[schema.CaseFoldKey(table)] = true
+	}
+	withheld := make([]string, 0, len(undeclared))
+	for _, table := range undeclared {
+		if schema.IsIgnoreTablePattern(table) || folded[schema.CaseFoldKey(table)] {
+			continue
+		}
+		withheld = append(withheld, table)
+	}
+	return withheld
 }
 
 // undeclaredPostgresTables lists the live tables in the storage schema that no

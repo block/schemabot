@@ -7,15 +7,18 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/schema"
@@ -199,6 +202,105 @@ func TestEnsureSchemaPostgres_AllowsExtraColumn(t *testing.T) {
 	indexes, err := postgresTableIndexes(ctx, db, "settings")
 	require.NoError(t, err)
 	assert.Contains(t, indexes, "idx_settings_future_value")
+}
+
+// A table beside the storage tables whose name differs from one of them only
+// in case, such as "Settings" next to settings, is a distinct table that the
+// storage files do not declare. Startup and the storage plan both leave it
+// alone, and neither treats it as a contradiction of the storage table it
+// resembles.
+func TestEnsureSchemaPostgres_LeavesAMixedCaseNamesakeTableAlone(t *testing.T) {
+	ctx := t.Context()
+	dsn, db := startPostgresStorage(t)
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+	_, err := db.ExecContext(ctx, `CREATE TABLE "Settings" (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `ALTER TABLE settings DROP COLUMN updated_at`)
+	require.NoError(t, err)
+
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+	columns, err := postgresTableColumns(ctx, db, "settings")
+	require.NoError(t, err)
+	assert.True(t, columns["updated_at"], "startup must still converge the storage table beside its namesake")
+	assert.True(t, testutil.PostgresTableExists(t, db, "public", "Settings"), "startup must never drop a table the storage files do not declare")
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+}
+
+// A storage role that owns its tables and may create in its schema, but holds
+// no CREATE on the database, starts as it always has once its storage is
+// converged: a converged boot never plans through the engine, whose planning
+// builds the files in a scratch schema. When a release has storage work to
+// do, startup fails before any DDL with the GRANT that lets it plan, and once
+// that is granted the same startup converges the storage.
+func TestEnsureSchemaPostgres_StorageRoleWithoutCreateOnTheDatabase(t *testing.T) {
+	ctx := t.Context()
+	dsn, db := startPostgresStorage(t)
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+
+	var database string
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT current_database()").Scan(&database))
+	_, err := db.ExecContext(ctx, `
+		CREATE ROLE storage_owner LOGIN PASSWORD 'storage_owner';
+		GRANT USAGE, CREATE ON SCHEMA public TO storage_owner;
+		REVOKE CREATE ON DATABASE `+pgx.Identifier{database}.Sanitize()+` FROM PUBLIC`)
+	require.NoError(t, err)
+	tables, _, err := readEmbeddedPostgresSchemaFiles()
+	require.NoError(t, err)
+	for _, table := range tables {
+		_, err := db.ExecContext(ctx, "ALTER TABLE "+pgx.Identifier{table}.Sanitize()+" OWNER TO storage_owner")
+		require.NoError(t, err)
+	}
+	ownerDSN, err := url.Parse(dsn)
+	require.NoError(t, err)
+	ownerDSN.User = url.UserPassword("storage_owner", "storage_owner")
+
+	require.NoError(t, EnsureSchema(ownerDSN.String(), logger, WithDialect(schema.DialectPostgres)),
+		"a converged boot needs no privilege beyond owning the storage tables")
+
+	_, err = db.ExecContext(ctx, "DROP INDEX idx_settings_setting_key")
+	require.NoError(t, err)
+	err = EnsureSchema(ownerDSN.String(), logger, WithDialect(schema.DialectPostgres))
+	require.ErrorContains(t, err, fmt.Sprintf("run `GRANT CREATE ON DATABASE %q TO \"storage_owner\"`", database))
+	indexes, err := postgresTableIndexes(ctx, db, "settings")
+	require.NoError(t, err)
+	assert.NotContains(t, indexes, "idx_settings_setting_key", "a refused plan runs no DDL")
+
+	_, err = db.ExecContext(ctx, "GRANT CREATE ON DATABASE "+pgx.Identifier{database}.Sanitize()+" TO storage_owner")
+	require.NoError(t, err)
+	require.NoError(t, EnsureSchema(ownerDSN.String(), logger, WithDialect(schema.DialectPostgres)))
+	indexes, err = postgresTableIndexes(ctx, db, "settings")
+	require.NoError(t, err)
+	assert.Equal(t, postgresLiveIndex{unique: true, valid: true}, indexes["idx_settings_setting_key"])
+}
+
+// A storage file that gives an existing table a new foreign key column plans
+// as an added column plus the constraint's own steps. The column alone would
+// leave the table without the key while startup reported success, so the
+// constraint is named as the operator's work and nothing in the plan runs.
+func TestPlanPostgresStorageConvergence_RefusesAForeignKeyOnAnExistingTable(t *testing.T) {
+	ctx := t.Context()
+	dsn, db := startPostgresStorage(t)
+	_, err := db.ExecContext(ctx, `
+		CREATE TABLE owners (id bigint PRIMARY KEY);
+		CREATE TABLE pets (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+	files := map[string]string{
+		"owners": "CREATE TABLE owners (\n  id bigint NOT NULL,\n  PRIMARY KEY (id)\n);\n",
+		"pets":   "CREATE TABLE pets (\n  id bigint NOT NULL,\n  owner_id bigint,\n  PRIMARY KEY (id),\n  CONSTRAINT pets_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES owners (id)\n);\n",
+	}
+	target, err := readPostgresStorageTarget(ctx, db)
+	require.NoError(t, err)
+
+	plan, err := planPostgresStorageConvergence(ctx, postgresengine.New(), db, dsn, target, []string{"owners", "pets"}, files)
+	require.NoError(t, err)
+
+	refusal := plan.refusal(target)
+	require.Error(t, refusal, "a constraint startup will not add must stop the convergence before any statement runs")
+	assert.Contains(t, refusal.Error(), `adds a constraint to storage table "pets", which startup never does on its own`)
+	assert.Contains(t, refusal.Error(), "pets_owner_id_fkey")
 }
 
 // Startup rebuilds a missing index on an existing table with CREATE INDEX
