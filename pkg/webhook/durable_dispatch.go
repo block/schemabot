@@ -7,11 +7,13 @@ import (
 	"math/rand/v2"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/checkstate"
 	"github.com/block/schemabot/pkg/drain"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
@@ -43,6 +45,24 @@ const (
 	// driver records a retryable failure as terminal on the same attempt at
 	// which FindNext would stop handing the delivery out.
 	maxDurableWebhookAttempts = storage.MaxWebhookEventAttempts
+
+	// maxSynthesizedRecoveryReopens bounds how often a recovery delivery the
+	// reconciler or a check_suite recovery synthesized for a head is reopened
+	// after it ran out of attempts. Each reopen gives the head a fresh attempt
+	// budget, so without a bound a head whose plan keeps failing is re-planned
+	// on every scan that reaches it. Once a recovery reopened this many times
+	// runs out of attempts again, the driver dead-letters it, which covers the
+	// head, provided a failing check tells the author what to do instead.
+	// Counting the first recovery, a head gets one more recovery than this
+	// bound. Each one spends the retry backoff of a full attempt budget and the
+	// next starts on a later scan, so at the default reconcile interval the
+	// recoveries span several hours: long enough to outlast a GitHub outage,
+	// well short of the reconcile lookback. A new push mints a new head and a
+	// new recovery delivery, with a fresh budget. The merge gate's catch-up
+	// delivery shares the recovery GUID form and is reopened once per retry
+	// of its request, so storage.MaxMergeGateAttempts must stay below this
+	// bound or the bound would end a catch-up the merge gate still needs.
+	maxSynthesizedRecoveryReopens = 8
 
 	// quotaReserveRetryFloor is the soonest a delivery the GitHub quota
 	// reserve refused is retried. It applies when the reported reset has
@@ -536,6 +556,16 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			}
 			markErr = store.MarkFailed(finishCtx, event.ID, event.LeaseToken, processErr.Error(), &retryAt)
 			outcome = "retrying"
+		case recoveryBudgetSpent(event) && h.headShowsFailingCheck(finishCtx, event, "driver", driverID):
+			// The head failed to plan on every recovery its budget allows.
+			// Dead-lettering covers the head, so the reconciler and check_suite
+			// recoveries stop re-planning it, and the blocking check already on
+			// the head keeps the merge blocked and says what failed. A re-run
+			// of the check plans the head again, and a push brings a new head
+			// with a fresh budget.
+			failureReason = metrics.WebhookFailureRecoveryExhausted
+			markErr = store.MarkFailedPermanent(finishCtx, event.ID, event.LeaseToken, processErr.Error())
+			outcome = "failed_permanent"
 		default:
 			h.logger.Error("durable webhook delivery exhausted its retry budget and is now terminal",
 				"driver", driverID, "delivery_id", event.DeliveryID, "event", event.Event,
@@ -594,6 +624,11 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 				// corrects it, not an operator retry.
 				h.logger.Warn("durable webhook delivery is dead-lettered because a schemabot.yaml at the pull request's head is not valid; the author fixes the file and pushes a commit",
 					append(deadLetterAttrs, "head_sha", event.HeadSHA)...)
+			case metrics.WebhookFailureRecoveryExhausted:
+				// The cause was never proven permanent, so it is worth an
+				// operator's look.
+				h.logger.Error("durable webhook recovery delivery is dead-lettered because its head failed to plan on every recovery its budget allows; SchemaBot stops re-planning this head until the SchemaBot check is re-run or a commit is pushed, and the head's blocking check keeps the merge blocked",
+					append(deadLetterAttrs, "head_sha", event.HeadSHA, "reopens", event.Reopens)...)
 			default:
 				h.logger.Error("durable webhook delivery failed permanently and is dead-lettered; re-run it with GitHub Redeliver for an organic delivery, or a new head push / SchemaBot check re-run for a synthesized one",
 					deadLetterAttrs...)
@@ -1258,6 +1293,67 @@ func autoPlanFailureIsPermanent(err error) bool {
 	}
 }
 
+// recoveryBudgetSpent reports whether a delivery is a synthesized recovery of
+// a head that has already been reopened as often as
+// maxSynthesizedRecoveryReopens allows, so running out of attempts now ends
+// the recoveries of its head. An organic delivery is reopened only by an
+// operator's GitHub Redeliver, which is never bounded.
+func recoveryBudgetSpent(event *storage.WebhookEvent) bool {
+	return event.Event == "pull_request" &&
+		strings.HasPrefix(event.DeliveryID, storage.SynthesizedWebhookDeliveryIDPrefix) &&
+		event.Reopens >= maxSynthesizedRecoveryReopens
+}
+
+// headShowsFailingCheck reports whether the recoveries of the delivery's head
+// can stop: either the head's stored aggregate is completed and blocking, and
+// does not promise that SchemaBot retries, or the repository publishes no
+// checks, so no later recovery could post one either. A blocking aggregate
+// keeps the merge blocked after the recoveries stop, and its Check Run states
+// what failed and what moves it. A quota wait is the one block whose Check Run
+// can promise a retry, and only a recovery keeps that promise, so a head that
+// shows one keeps being recovered. A failure to read stored check state also
+// keeps the head recovering. attrs identify the caller in the logs.
+func (h *Handler) headShowsFailingCheck(ctx context.Context, event *storage.WebhookEvent, attrs ...any) bool {
+	attrs = append(attrs, "delivery_id", event.DeliveryID, "repo", event.Repository,
+		"pr", event.PullRequest, "head_sha", event.HeadSHA, "reopens", event.Reopens)
+	if h.service == nil {
+		h.logger.Warn("recovery delivery spent its recovery budget, but stored check state is unavailable, so SchemaBot keeps re-planning its head", attrs...)
+		return false
+	}
+	if !h.config().AreChecksEnabled(event.Repository) {
+		// The dead letter that follows logs the end of the recoveries.
+		return true
+	}
+	checks, err := h.service.Storage().Checks().GetByPR(ctx, event.Repository, event.PullRequest)
+	if err != nil {
+		h.logger.Warn("recovery delivery spent its recovery budget, but its head's stored check state could not be read, so SchemaBot keeps re-planning the head",
+			append(attrs, "error", err)...)
+		return false
+	}
+	for _, check := range checks {
+		if !failingAggregateAtHead(check, event.HeadSHA) {
+			continue
+		}
+		if check.BlockingReason == checkstate.BlockGitHubQuotaReserved {
+			h.logger.Info("recovery delivery spent its recovery budget, but its head's check waits for the GitHub quota and can promise a retry, so SchemaBot keeps re-planning the head",
+				attrs...)
+			return false
+		}
+		return true
+	}
+	h.logger.Warn("recovery delivery spent its recovery budget, but its head has no completed blocking check, so SchemaBot keeps re-planning the head", attrs...)
+	return false
+}
+
+// failingAggregateAtHead reports whether a stored check row is the aggregate
+// for headSHA and finished with a conclusion that keeps the merge blocked. An
+// aggregate still in progress is not one: the plan that would finish it may be
+// the one that died.
+func failingAggregateAtHead(check *storage.Check, headSHA string) bool {
+	return checkstate.IsAggregate(check) && check.HeadSHA == headSHA &&
+		check.Status == checkStatusCompleted && !checkstate.ConclusionClearsGate(check.Conclusion)
+}
+
 // refusalIsUncharged reports whether a refusal by the quota reserve or by
 // GitHub's primary rate limit is retried without spending an attempt: it is,
 // while the delivery is within unchargedRefusalWindow of being received. A delivery
@@ -1306,6 +1402,90 @@ func withDurableRetryAtQuotaReset(ctx context.Context) context.Context {
 func durableRetryAtQuotaReset(ctx context.Context) bool {
 	marked, _ := ctx.Value(durableRetryAtQuotaResetKey{}).(bool)
 	return marked
+}
+
+// quotaResetReplanIdentity names the re-plan queued for one PR head and one
+// quota reset, so every refusal until the same reset shares one inbox row.
+func quotaResetReplanIdentity(resetAt time.Time) string {
+	return "quota-reset\x00" + strconv.FormatInt(resetAt.Unix(), 10)
+}
+
+// queueQuotaResetReplan queues a durable auto-plan of the PR head that no
+// driver claims until the quota reset that resetAt names has passed, for a
+// discovery the quota reserve refused where no durable retry of the work
+// that ran it lifts the stored aggregate block. The queued delivery runs the
+// ordinary auto-plan flow, which lifts the block only by planning the head
+// again. It reports whether a re-plan for this head and reset is queued, so
+// the check can say SchemaBot retries rather than ask for a re-run.
+func (h *Handler) queueQuotaResetReplan(ctx context.Context, repo string, pr int, headSHA string, installationID int64, resetAt time.Time) bool {
+	attrs := []any{"repo", repo, "pr", pr, "head_sha", headSHA, "installation_id", installationID, "reset_time", resetAt.UTC()}
+	if !h.durableWebhookDispatch {
+		h.logger.Info("no re-plan is queued for the quota reset because durable webhook dispatch is off; the check asks the author to re-run it", attrs...)
+		return false
+	}
+	if !h.config().AreChecksEnabled(repo) {
+		h.logger.Info("no re-plan is queued for the quota reset because the repository publishes no checks, so no stored block waits for one", attrs...)
+		return false
+	}
+	if installationID <= 0 {
+		h.logger.Warn("no re-plan is queued for the quota reset because the GitHub installation is unknown; the check asks the author to re-run it", attrs...)
+		return false
+	}
+	store := h.webhookEventStore()
+	if store == nil {
+		h.logger.Warn("no re-plan is queued for the quota reset because webhook event storage is unavailable; the check asks the author to re-run it", attrs...)
+		return false
+	}
+	guid := synthesizedDeliveryGUID(repo, pr, headSHA, quotaResetReplanIdentity(resetAt))
+	attrs = append(attrs, "delivery_id", guid)
+	existing, err := store.GetByDeliveryID(ctx, storage.ProviderGitHub, guid)
+	if err != nil {
+		h.logger.Warn("no re-plan is queued for the quota reset because the inbox could not be read; the check asks the author to re-run it", append(attrs, "error", err)...)
+		return false
+	}
+	if existing != nil {
+		if slices.Contains(storage.WebhookEventStatesTerminal, existing.State) {
+			// The re-plan for this reset already ran. Queueing it again would
+			// reopen it for an immediate claim, before the quota resets.
+			h.logger.Warn("no re-plan is queued for the quota reset because the one queued for the same reset already ran; the check asks the author to re-run it",
+				append(attrs, "state", existing.State)...)
+			return false
+		}
+		if webhookEventParkedAtAttemptCap(existing, time.Now()) {
+			// No driver claims this row again until the reconciler or a
+			// redelivery recovers it, so the check must not promise a retry.
+			// Queueing it here would reopen it for an immediate claim, before
+			// the quota resets.
+			h.logger.Warn("no re-plan is queued for the quota reset because the one queued for the same reset was left in processing at the attempt cap; the check asks the author to re-run it",
+				append(attrs, "state", existing.State, "attempts", existing.Attempts, "lease_expires_at", existing.LeaseExpiresAt.UTC())...)
+			return false
+		}
+		h.logger.Info("a re-plan of the PR head is already queued for the quota reset", append(attrs, "state", existing.State)...)
+		return true
+	}
+	jitter := durableWebhookRetryJitter
+	if h.durableWebhookRetryJitterOverride != nil {
+		jitter = h.durableWebhookRetryJitterOverride
+	}
+	notBefore := quotaReserveRetryAt(resetAt, time.Now(), jitter)
+	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, pr, headSHA, installationID, &notBefore)
+	if err != nil {
+		h.logger.Warn("no re-plan is queued for the quota reset because the inbox write failed; the check asks the author to re-run it", append(attrs, "error", err)...)
+		return false
+	}
+	h.logger.Info("queued a re-plan of the PR head for after the quota reset",
+		append(attrs, "not_before", notBefore.UTC(), "newly_queued", inserted)...)
+	return true
+}
+
+// webhookEventParkedAtAttemptCap reports whether event is a processing row
+// whose driver's lease has expired on its final attempt. No driver claims such
+// a row again: the claim takes an expired processing row only while it is
+// under the attempt cap.
+func webhookEventParkedAtAttemptCap(event *storage.WebhookEvent, now time.Time) bool {
+	return event.State == storage.WebhookEventProcessing &&
+		event.LeaseExpiresAt != nil && !event.LeaseExpiresAt.After(now) &&
+		event.Attempts >= storage.MaxWebhookEventAttempts
 }
 
 // quotaReserveRetryAt returns when to retry a delivery the quota reserve

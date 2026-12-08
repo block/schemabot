@@ -1920,7 +1920,11 @@ const (
 	WebhookFailureInvalidConfig   WebhookFailureReason = "invalid_config"
 	WebhookFailureInvalidPayload  WebhookFailureReason = "invalid_payload"
 	WebhookFailureUnresolvedRoute WebhookFailureReason = "unresolved_route"
-	WebhookFailureOther           WebhookFailureReason = "other"
+	// WebhookFailureRecoveryExhausted is a reconciler recovery delivery whose
+	// head failed to plan on every recovery its budget allows. The cause was
+	// never proven permanent, so it is worth an operator's look.
+	WebhookFailureRecoveryExhausted WebhookFailureReason = "recovery_exhausted"
+	WebhookFailureOther             WebhookFailureReason = "other"
 )
 
 // RecordWebhookPermanentFailure records the existing permanent-failure event
@@ -1929,7 +1933,8 @@ const (
 // in logs, not additional metric dimensions.
 func RecordWebhookPermanentFailure(ctx context.Context, appName, eventType, action, repo string, reason WebhookFailureReason) {
 	switch reason {
-	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
+	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute,
+		WebhookFailureRecoveryExhausted:
 	default:
 		reason = WebhookFailureOther
 	}

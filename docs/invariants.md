@@ -819,6 +819,11 @@ exception. It converges by the PR's next plan: a re-run, a push, or a later appl
 left for it. SchemaBot does not retry it on its own, because that
 retry would spend the GitHub requests the bound exists to cap.
 
+A head whose plan keeps failing is the third exception. SchemaBot re-plans it on its own a bounded
+number of times, and stops only while a blocking check on the head keeps the merge blocked and does
+not promise that SchemaBot retries, or when the repository publishes no checks. After that it
+converges by the PR's next plan, for the same reason.
+
 *Enforced:* stale-check reconciliation (`pkg/webhook/check_records.go`), aggregate re-evaluation
 (`pkg/webhook/check_aggregate.go`, `pkg/webhook/checks_backfill.go`), the re-plan a settled
 apply owes a PR whose head moved past the commit its check names (`pkg/webhook/handler.go`),
@@ -829,7 +834,15 @@ after the outcome was stored (`ReconcileTerminalApplyChecks` in `pkg/webhook/han
 the plan that settles the rows a database left on earlier commits under an old type, and removes
 those it left in an environment it no longer has, which no later plan would store again (`settleLeftBehindChecks` in
 `pkg/webhook/pull_request.go`), the durable delivery retry that re-runs a plan refused by the
-GitHub quota reserve once the quota resets (`pkg/webhook/durable_dispatch.go`), and the merge gate
+GitHub quota reserve once the quota resets, and, where that retry would not lift the block, a
+durable re-plan of the head queued for the reset (`queueQuotaResetReplan` in
+`pkg/webhook/durable_dispatch.go`, called by `postConfigDiscoveryFailure` in
+`pkg/webhook/pull_request.go`), the reconciler's
+recovery of a head whose plan delivery ran out of attempts (`pkg/webhook/durable_reconcile.go`),
+bounded by the recovery budget spent only while the head shows a blocking check
+(`recoveryBudgetSpent` and `headShowsFailingCheck` in `pkg/webhook/durable_dispatch.go`, checked
+by the driver and by `synthesizeMissingHeadDelivery` in `pkg/webhook/durable_reconcile.go`), and
+held by the dead letter covering the head (`recoveryTargetCovered` in `pkg/webhook/pr_target.go`), and the merge gate
 request that publishes a completed apply's outcome on every environment's aggregate of the PR that
 ran it, retried under the request's attempt budget (`pkg/webhook/merge_gate_originating.go`).
 A concurrent stale publication can leave an obsolete blocker without arming these retries;
@@ -2164,13 +2177,15 @@ each statement the confirmed plan ran to the engine's record of the objects it a
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
 (`memberWorkDifference` and `objectsChangedSinceReview` in `pkg/webhook/apply_member_work.go`,
 called from `executeApply` in `pkg/webhook/apply_execute.go`).
-An automatic apply whose plan differs from the plan the PR last showed for the same head, or
-whose earlier plans cannot be read, waits for manual confirmation against a comment that names
-what changed. A plan comment's post is recorded before it is made, so a post whose outcome was
-not recorded also waits for confirmation (`planThisPRShowedBefore` and
-`planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from
-`applyCommandCore` in `pkg/webhook/apply_handlers.go`; `publishPlans` in
-`pkg/webhook/plan_comment_retire.go`).
+An automatic apply whose plan differs from the plan the PR last showed, or whose earlier plans
+cannot be read, waits for manual confirmation against a comment that names what changed. The plan
+the PR showed is the last one posted for the same head or, when the PR showed none of that head,
+the one behind the newest plan comment it still shows for the environment from an earlier head.
+A plan comment's post is recorded before it is made, so a post whose outcome was not recorded,
+or a plan the PR showed that no tracked comment accounts for, also waits for confirmation
+(`planThisPRShowedBefore`, `visiblePlanCommentCovering` and `planChangedSincePRPlanCause` in
+`pkg/webhook/apply_pr_plan_drift.go`, called from `applyCommandCore` in
+`pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the
@@ -2184,7 +2199,9 @@ mandatory, is checked at apply time against the current base, and cannot be waiv
 `--allow-unsafe`. Plan comments are suppressed as duplicates only when SchemaBot can prove it is
 not preserving a stale plan. *Enforced:* `assertBaseSchemaStillCurrent` on both apply entry
 points (`pkg/webhook/schema_freshness.go`, called from `pkg/webhook/apply_handlers.go`). It
-compares Git tree OIDs, stops on GitHub read uncertainty, and takes no `allowUnsafe` argument to
+compares Git tree OIDs of the schema paths and of the targets of the symlinks discovery reads
+through, taken at the head as well as the base (`SchemaPathsChangedSinceMergeBase` in
+`pkg/github/client.go`), stops on GitHub read uncertainty, and takes no `allowUnsafe` argument to
 waive with. A plan whose base is newer, or could not be checked, is never suppressed:
 `planCommentUpToDate` and the auto-plan publication path in `pkg/webhook/plan.go` post it in place
 of the visible comment.

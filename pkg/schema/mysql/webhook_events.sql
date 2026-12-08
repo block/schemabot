@@ -22,6 +22,7 @@ CREATE TABLE `webhook_events` (
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `quota_wait_noted_at` datetime DEFAULT NULL,
+  `reopens` int unsigned NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   UNIQUE KEY `idx_provider_delivery` (`provider`,`delivery_id`),
   KEY `idx_claimable` (`state`,`retry_after`,`lease_expires_at`,`created_at`),
