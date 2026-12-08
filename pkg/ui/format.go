@@ -408,6 +408,16 @@ func CapitalizeFirst(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
+// JoinWithAnd joins items as English prose: "a", "a and b", "a, b and c".
+// Every list a reader sees goes through it, so one message never lists names
+// in two styles.
+func JoinWithAnd(items []string) string {
+	if len(items) <= 1 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+}
+
 // Pluralize returns singular+"s" when count != 1.
 func Pluralize(singular string, count int) string {
 	if count == 1 {

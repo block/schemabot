@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/presentation"
@@ -2368,7 +2370,7 @@ func (c *LocalClient) resolveFailedEngineCancel(ctx context.Context, eng engine.
 		c.logger.Warn("engine cancel failed and the provider reports the schema change already failed with no retry path; the cancel is refused so the failure stands",
 			append(task.LogAttrs(), "engine_state", string(progress.State), "error", cancelErr)...)
 		return fmt.Errorf("cancel engine for task %s: %w", task.TaskIdentifier,
-			engine.NewSettledOutcomeError("cancel rejected: the provider reports the schema change on database %s already failed with no retry path; the failure stands and a cancel cannot replace it", c.config.Database))
+			engine.NewSettledOutcomeError("Cancel rejected: the provider reports that the schema change on database %s had already failed with no retry path. The failure stands.", ui.CodeSpan(c.config.Database)))
 	}
 	if engineProgressShowsLiveWork(eng, progress) {
 		engineState := ""

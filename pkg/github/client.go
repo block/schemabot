@@ -2167,6 +2167,17 @@ func (ic *InstallationClient) directoryLinkDeclaresNamespace(ctx context.Context
 // object IDs keeps the guard scoped to schema inputs: commits elsewhere in a
 // busy repository do not make the PR stale.
 //
+// A path's object does not cover the content it names through a symlink, so
+// the symlinks discovery reads through are followed as well: the path itself
+// when it is a symlink, and each symlink directly inside the schema root it
+// names, which discovery reads as a namespace. Those links are taken from the
+// base tip and from headSHA, because discovery reads the head and a pull
+// request can add or repoint a link, and each link's target is compared
+// between the merge base and the base tip by the same rule. A path is
+// reported changed when its own object or any of its links' targets changed,
+// even when another path shares that target. Discovery skips the symlinks
+// inside a namespace directory, so they are not followed.
+//
 // The base branch is identified by ref, never by the PR object's base SHA:
 // GitHub snapshots pull.base.sha when the PR is created and does not advance
 // it as the base branch moves, so the snapshot typically equals the merge base
@@ -2177,7 +2188,9 @@ func (ic *InstallationClient) directoryLinkDeclaresNamespace(ctx context.Context
 //
 // A read that fails on one path still returns the paths already found
 // changed, beside the error: a path proven changed makes the branch stale
-// whatever the paths after it would have shown.
+// whatever the paths after it would have shown. A path that runs through a
+// symlink, a link discovery reads that points outside the repository, and
+// more distinct links than maxSchemaSymlinkReads are errors too.
 func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Context, repo, baseRef, headSHA string, schemaPaths []string) (changed []string, baseTipSHA string, err error) {
 	baseTipSHA, err = ic.branchTipSHA(ctx, repo, baseRef)
 	if err != nil {
@@ -2188,22 +2201,193 @@ func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Conte
 		return nil, baseTipSHA, err
 	}
 
-	levelCache := make(map[string][]TreeEntry)
+	follow := &schemaSymlinkFollower{
+		ic: ic, repo: repo, mergeBaseSHA: mergeBaseSHA, baseTipSHA: baseTipSHA, headSHA: headSHA,
+		levelCache: make(map[string][]TreeEntry), symlinkText: make(map[string]string),
+	}
 	for _, schemaPath := range schemaPaths {
-		mergeBaseObjectSHA, mergeBaseObjectType, mergeBaseFound, err := ic.resolveGitObjectSHA(ctx, repo, mergeBaseSHA, schemaPath, levelCache)
+		mergeBase, err := follow.sideAt(ctx, mergeBaseSHA, schemaPath)
 		if err != nil {
 			return changed, baseTipSHA, fmt.Errorf("resolve schema path %s at merge base %s: %w", schemaPath, mergeBaseSHA, err)
 		}
-		baseObjectSHA, baseObjectType, baseFound, err := ic.resolveGitObjectSHA(ctx, repo, baseTipSHA, schemaPath, levelCache)
+		baseTip, err := follow.sideAt(ctx, baseTipSHA, schemaPath)
 		if err != nil {
 			return changed, baseTipSHA, fmt.Errorf("resolve schema path %s at base tip %s: %w", schemaPath, baseTipSHA, err)
 		}
-
-		if mergeBaseFound != baseFound || (mergeBaseFound && (mergeBaseObjectSHA != baseObjectSHA || mergeBaseObjectType != baseObjectType)) {
+		if !sameGitObject(mergeBase, baseTip) {
+			changed = append(changed, schemaPath)
+			continue
+		}
+		targetChanged, err := follow.linkTargetsChanged(ctx, schemaPath, baseTip)
+		if err != nil {
+			return changed, baseTipSHA, fmt.Errorf("follow symlinks of schema path %s: %w", schemaPath, err)
+		}
+		if targetChanged {
 			changed = append(changed, schemaPath)
 		}
 	}
 	return changed, baseTipSHA, nil
+}
+
+// schemaSymlinkFollower compares the targets of the symlinks discovery reads
+// for a schema path between the merge base and the base tip, for
+// SchemaPathsChangedSinceMergeBase. Its caches are shared by every schema
+// path of one comparison, so a tree level or link read for one path is not
+// read again for another.
+type schemaSymlinkFollower struct {
+	ic                                *InstallationClient
+	repo                              string
+	mergeBaseSHA, baseTipSHA, headSHA string
+	levelCache                        map[string][]TreeEntry
+	// symlinkText caches each symlink's target text by blob SHA; its size is
+	// the number of distinct symlinks read, bounded by maxSchemaSymlinkReads.
+	symlinkText map[string]string
+}
+
+// sideAt resolves p at ref. A path that runs through a file or symlink is an
+// error, as in the review gate's comparer: the content it names lies beyond
+// that link, so it can be proved neither absent nor unchanged.
+func (f *schemaSymlinkFollower) sideAt(ctx context.Context, ref, p string) (gitSide, error) {
+	entry, found, err := f.ic.resolveGitTreeEntry(ctx, f.repo, ref, p, f.levelCache)
+	if err != nil {
+		return gitSide{}, err
+	}
+	return gitSide{entry: entry, found: found}, nil
+}
+
+// linkTargetsChanged reports whether the target of any link discovery reads
+// for schemaPath, at the base tip or at the head, differs between the merge
+// base and the base tip. baseTip is schemaPath at the base tip, which the
+// caller has found identical at the merge base.
+func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPath string, baseTip gitSide) (bool, error) {
+	head, err := f.sideAt(ctx, f.headSHA, schemaPath)
+	if err != nil {
+		return false, fmt.Errorf("resolve at head %s: %w", f.headSHA, err)
+	}
+	// Targets are compared once per schema path, so a path whose links share
+	// a target with another path's is still reported changed itself.
+	compared := make(map[string]bool)
+	for _, side := range []struct {
+		ref   string
+		entry gitSide
+	}{{f.baseTipSHA, baseTip}, {f.headSHA, head}} {
+		if !side.entry.found {
+			f.ic.logger.Debug("base schema freshness: schema path is absent at this commit, so it has no symlinks to follow there",
+				"repo", f.repo, "schema_path", schemaPath, "commit", side.ref)
+			continue
+		}
+		links, err := f.discoveredLinks(ctx, side.ref, schemaPath, side.entry.entry)
+		if err != nil {
+			return false, fmt.Errorf("list symlinks at %s: %w", side.ref, err)
+		}
+		for _, link := range links {
+			target, err := f.symlinkTarget(ctx, link)
+			if err != nil {
+				return false, err
+			}
+			if compared[target] {
+				continue
+			}
+			compared[target] = true
+			targetChanged, err := f.targetChanged(ctx, link.Path, target)
+			if err != nil {
+				return false, err
+			}
+			if targetChanged {
+				f.ic.logger.Info("base schema freshness: symlink target changed on base branch",
+					"repo", f.repo, "schema_path", schemaPath, "symlink", link.Path, "symlink_commit", side.ref,
+					"target", target, "merge_base_sha", f.mergeBaseSHA, "base_tip_sha", f.baseTipSHA, "head_sha", f.headSHA)
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// discoveredLinks returns the symlinks schema discovery reads through for
+// schemaPath at ref, whose entry there is entry: the path itself when it is a
+// symlink to the schema root, and the symlinks directly inside the schema
+// root, which discovery reads as namespaces.
+func (f *schemaSymlinkFollower) discoveredLinks(ctx context.Context, ref, schemaPath string, entry TreeEntry) ([]TreeEntry, error) {
+	switch {
+	case entry.Type == "tree":
+		return f.directSymlinks(ctx, schemaPath, entry.SHA)
+	case entry.Mode == gitSymlinkMode:
+		link := TreeEntry{Path: schemaPath, Mode: entry.Mode, Type: entry.Type, SHA: entry.SHA}
+		root, err := f.symlinkTarget(ctx, link)
+		if err != nil {
+			return nil, err
+		}
+		rootSide, err := f.sideAt(ctx, ref, root)
+		if err != nil {
+			return nil, fmt.Errorf("resolve symlink %s target %s: %w", schemaPath, root, err)
+		}
+		if !rootSide.found || rootSide.entry.Type != "tree" {
+			f.ic.logger.Debug("base schema freshness: schema path symlink does not name a directory at this commit, so only its own target is compared",
+				"repo", f.repo, "schema_path", schemaPath, "target", root, "commit", ref, "target_found", rootSide.found)
+			return []TreeEntry{link}, nil
+		}
+		namespaces, err := f.directSymlinks(ctx, root, rootSide.entry.SHA)
+		if err != nil {
+			return nil, err
+		}
+		return append([]TreeEntry{link}, namespaces...), nil
+	default:
+		return nil, nil
+	}
+}
+
+// directSymlinks lists the symlinks directly inside the tree treeSHA at dir
+// with one shallow, cached tree read.
+func (f *schemaSymlinkFollower) directSymlinks(ctx context.Context, dir, treeSHA string) ([]TreeEntry, error) {
+	entries, err := f.ic.treeLevel(ctx, f.repo, treeSHA, f.levelCache)
+	if err != nil {
+		return nil, fmt.Errorf("list %s in repo %s: %w", dir, f.repo, err)
+	}
+	var links []TreeEntry
+	for _, entry := range entries {
+		if entry.Mode == gitSymlinkMode {
+			entry.Path = path.Join(dir, entry.Path)
+			links = append(links, entry)
+		}
+	}
+	return links, nil
+}
+
+// targetChanged reports whether target, the target of the symlink at
+// linkPath, has a different Git object at the base tip than at the merge
+// base.
+func (f *schemaSymlinkFollower) targetChanged(ctx context.Context, linkPath, target string) (bool, error) {
+	mergeBase, err := f.sideAt(ctx, f.mergeBaseSHA, target)
+	if err != nil {
+		return false, fmt.Errorf("resolve symlink %s target %s at merge base %s: %w", linkPath, target, f.mergeBaseSHA, err)
+	}
+	baseTip, err := f.sideAt(ctx, f.baseTipSHA, target)
+	if err != nil {
+		return false, fmt.Errorf("resolve symlink %s target %s at base tip %s: %w", linkPath, target, f.baseTipSHA, err)
+	}
+	return !sameGitObject(mergeBase, baseTip), nil
+}
+
+// symlinkTarget returns link's repo-relative target, reading its text once
+// per distinct blob within maxSchemaSymlinkReads, through the installation's
+// blob cache.
+func (f *schemaSymlinkFollower) symlinkTarget(ctx context.Context, link TreeEntry) (string, error) {
+	text, ok := f.symlinkText[link.SHA]
+	if !ok {
+		if len(f.symlinkText) >= maxSchemaSymlinkReads {
+			return "", fmt.Errorf("schema paths in repo %s hold more than the %d distinct symlinks a comparison reads", f.repo, maxSchemaSymlinkReads)
+		}
+		var err error
+		text, err = f.ic.cachedBlobContent(ctx, f.repo, link.SHA, func(ctx context.Context) (string, error) {
+			return f.ic.FetchBlobContent(ctx, f.repo, link.SHA)
+		})
+		if err != nil {
+			return "", fmt.Errorf("read symlink %s in repo %s: %w", link.Path, f.repo, err)
+		}
+		f.symlinkText[link.SHA] = text
+	}
+	return symlinkTargetPath(f.repo, link.Path, text)
 }
 
 // maxSchemaSymlinkReads bounds how many distinct symlinks a schema change

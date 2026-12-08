@@ -2285,7 +2285,7 @@ Staging
 📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
-  - users: dropping primary key is not supported; direct execution is enabled but SchemaBot lacks a grant it needs to end sessions blocking the statement: grant its database user SELECT on performance_schema, PROCESS, and CONNECTION_ADMIN (or SUPER), then plan again
+  - users: dropping primary key is not supported. Direct execution is on, but SchemaBot cannot end sessions that block the statement. Grant its database user `SELECT` on `performance_schema`, `PROCESS`, and either `CONNECTION_ADMIN` (or `SUPER`) or, on RDS, `EXECUTE` on `mysql.rds_kill`. Then plan again.
 
 Error: nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.
 ```

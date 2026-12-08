@@ -443,6 +443,38 @@ func (e *UnreadableAnswerError) Unwrap() error {
 	return e.Err
 }
 
+// ServerFailureError means the server answered a request with a server error,
+// a 5xx. The answer says the request failed, not whether it changed anything
+// first: a gateway in front of the server can answer 502, 503 or 504 after the
+// server did the work, and the server answers 500 for a storage error that can
+// follow a write that committed. So when the request changes something, such
+// as taking a lock, the message carries the same warning a ResponseReadError
+// does. A 4xx is the server refusing the request before it changed anything,
+// and stays a plain APIError.
+type ServerFailureError struct {
+	Method string
+	Path   string
+	Err    *APIError
+}
+
+func (e *ServerFailureError) Error() string {
+	msg := e.Err.Error()
+	if warning := e.effect().warning(); warning != "" {
+		msg += "\n" + warning
+	}
+	return msg
+}
+
+// effect returns what the request may have left behind on the server, which
+// answered that it failed without saying how far it got.
+func (e *ServerFailureError) effect() requestEffect {
+	return effectOf(e.Method, e.Path)
+}
+
+func (e *ServerFailureError) Unwrap() error {
+	return e.Err
+}
+
 // doSendBody sends a request with a JSON body and checks for success.
 // Used for POST/DELETE operations that don't need to parse the response.
 func doSendBody(endpoint, method, path string, body any) error {
@@ -712,21 +744,32 @@ func (e *ConnectionError) effect() requestEffect {
 // ServerMayHaveActed reports whether err is the failure of a request that
 // changes something and that the server may have received: the connection
 // failed after some of the request could have been sent, the answer was cut
-// off, or the server answered with success in a body the client could not
-// decode. These are the failures whose message says the server may already
-// have acted. It is false when the server answered with an error or a readable
-// success, when the request never reached it, and when the request only reads.
+// off, the server answered with success in a body the client could not decode,
+// or a lock acquire got a server error. These are the failures whose message
+// says the server may already have acted. It is false when the server answered
+// with a refusal or a readable success, when the request never reached it, and
+// when the request only reads.
 func ServerMayHaveActed(err error) bool {
+	return failureEffect(err).changes
+}
+
+// failureEffect returns what the failed request that err reports may have left
+// behind on the server, or the zero effect when err is none of the failures
+// that carry one.
+func failureEffect(err error) requestEffect {
 	if connErr, ok := errors.AsType[*ConnectionError](err); ok {
-		return connErr.effect().changes
+		return connErr.effect()
 	}
 	if readErr, ok := errors.AsType[*ResponseReadError](err); ok {
-		return readErr.effect().changes
+		return readErr.effect()
 	}
 	if answerErr, ok := errors.AsType[*UnreadableAnswerError](err); ok {
-		return answerErr.effect().changes
+		return answerErr.effect()
 	}
-	return false
+	if failureErr, ok := errors.AsType[*ServerFailureError](err); ok {
+		return failureErr.effect()
+	}
+	return readsOnly
 }
 
 // WithoutCheckAdvice returns err with the line that tells the operator to
@@ -743,14 +786,7 @@ type checkedRequestError struct{ err error }
 
 func (e checkedRequestError) Error() string {
 	msg := e.err.Error()
-	var warning string
-	if connErr, ok := errors.AsType[*ConnectionError](e.err); ok {
-		warning = connErr.effect().warning()
-	} else if readErr, ok := errors.AsType[*ResponseReadError](e.err); ok {
-		warning = readErr.effect().warning()
-	} else if answerErr, ok := errors.AsType[*UnreadableAnswerError](e.err); ok {
-		warning = answerErr.effect().warning()
-	}
+	warning := failureEffect(e.err).warning()
 	if warning == "" {
 		return msg
 	}

@@ -602,9 +602,11 @@ is neither one existing installs grant nor optional behind a server config key.
 
 SchemaBot deletes a row from its own storage only when the work the row records is finished and no
 reader still depends on it. Work that is still waiting, running, or retrying is never deleted, and
-neither is the newest finished row a reader treats as proof the work was done. An older finished
-row may go once a newer one proves the same thing; a reader that misses it can only do work again,
-never skip work. Deletion runs from the
+neither is the newest finished row a reader treats as proof the work was done, with one bounded
+exception: a row that proves only which base branch a pull request was last planned against may go
+on age, and the reader that misses it plans the pull request once more and keeps the row that plan
+leaves. An older finished row may go once a newer one proves the same thing; a reader that misses it
+can only do work again, never skip work. Deletion runs from the
 maintenance loop, never from a request handler, and each delete repeats its own eligibility test, so
 the rule holds even when two instances delete at once.
 
@@ -2199,7 +2201,9 @@ mandatory, is checked at apply time against the current base, and cannot be waiv
 `--allow-unsafe`. Plan comments are suppressed as duplicates only when SchemaBot can prove it is
 not preserving a stale plan. *Enforced:* `assertBaseSchemaStillCurrent` on both apply entry
 points (`pkg/webhook/schema_freshness.go`, called from `pkg/webhook/apply_handlers.go`). It
-compares Git tree OIDs, stops on GitHub read uncertainty, and takes no `allowUnsafe` argument to
+compares Git tree OIDs of the schema paths and of the targets of the symlinks discovery reads
+through, taken at the head as well as the base (`SchemaPathsChangedSinceMergeBase` in
+`pkg/github/client.go`), stops on GitHub read uncertainty, and takes no `allowUnsafe` argument to
 waive with. A plan whose base is newer, or could not be checked, is never suppressed:
 `planCommentUpToDate` and the auto-plan publication path in `pkg/webhook/plan.go` post it in place
 of the visible comment.

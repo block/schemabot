@@ -130,7 +130,7 @@ func (d SchemaErrorData) DeploymentSubject() string {
 	case d.Deployment != "":
 		return "The " + flattenIdentifier(d.Deployment) + " SchemaBot deployment"
 	case len(d.DeploymentEnvironments) > 0:
-		return "The SchemaBot deployment serving " + joinWithAnd(inlineCodeList(d.DeploymentEnvironments))
+		return "The SchemaBot deployment serving " + ui.JoinWithAnd(inlineCodeList(d.DeploymentEnvironments))
 	default:
 		return "This SchemaBot deployment"
 	}
@@ -142,7 +142,7 @@ func (d SchemaErrorData) DeploymentSubjectLower() string {
 	case d.Deployment != "":
 		return "the " + flattenIdentifier(d.Deployment) + " SchemaBot deployment"
 	case len(d.DeploymentEnvironments) > 0:
-		return "the SchemaBot deployment serving " + joinWithAnd(inlineCodeList(d.DeploymentEnvironments))
+		return "the SchemaBot deployment serving " + ui.JoinWithAnd(inlineCodeList(d.DeploymentEnvironments))
 	default:
 		return "this SchemaBot deployment"
 	}
@@ -609,7 +609,7 @@ func RenderUnmanagedSchemaPlanNote(environments []string, configs []UnmanagedSch
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s This PR also changes schema under paths SchemaBot does not manage in %s, so this plan does not cover them:\n\n",
-		glyph.Info, joinWithAnd(inlineCodeList(environments)))
+		glyph.Info, ui.JoinWithAnd(inlineCodeList(environments)))
 	for _, cfg := range configs {
 		fmt.Fprintf(&sb, "- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
 	}

@@ -81,15 +81,7 @@ func sameEnvironmentDDLNote(environments []string) string {
 	for _, env := range environments {
 		matching = append(matching, flattenIdentifier(env))
 	}
-	return joinWithAnd(matching) + " " + runVerb(len(matching)) + " the same DDL"
-}
-
-// joinWithAnd joins items as prose: "a", "a and b", "a, b and c".
-func joinWithAnd(items []string) string {
-	if len(items) <= 1 {
-		return strings.Join(items, "")
-	}
-	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+	return ui.JoinWithAnd(matching) + " " + runVerb(len(matching)) + " the same DDL"
 }
 
 // storedPlanRef names a stored plan the way the CLI reaches it: the tool name
