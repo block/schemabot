@@ -375,12 +375,12 @@ func TestRenderPlanComment_BlockedForeignKeyRebuild(t *testing.T) {
 		}},
 		BlockedChanges: []BlockedChangeData{{
 			Table: "feed_items",
-			Reason: "tables with existing foreign key constraints are not supported. The change also moves column `type`, so MySQL would have to copy the table. " +
+			Reason: "tables with existing foreign key constraints are not supported. The schema change engine can't run it as native MySQL DDL either, because it moves column `type`. " +
 				"Direct execution only changes tables up to 100.0 MiB of data and indexes. Raise `direct_execution.max_table_bytes` and plan again.",
 		}},
 	})
 
 	assert.Contains(t, out, "`feed_items`: tables with existing foreign key constraints are not supported. "+
-		"The change also moves column `type`, so MySQL would have to copy the table. "+
+		"The schema change engine can't run it as native MySQL DDL either, because it moves column `type`. "+
 		"Direct execution only changes tables up to 100.0 MiB of data and indexes. Raise `direct_execution.max_table_bytes` and plan again.")
 }

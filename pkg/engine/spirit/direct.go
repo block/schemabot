@@ -757,7 +757,7 @@ func (e *Engine) judgeStatement(ctx context.Context, logger *slog.Logger, target
 	if !requires {
 		return statementVerdict{reason: reason, kind: kind, decision: decision}, nil
 	}
-	restated := fmt.Sprintf("%s. The change also %s, so MySQL would have to copy the table", reason, copyReason)
+	restated := fmt.Sprintf("%s. The schema change engine can't run it as native MySQL DDL either, because it %s", reason, copyReason)
 	decision, err = decision.restateRefusal(reason, restated)
 	if err != nil {
 		return statementVerdict{}, fmt.Errorf("judge statement on table %q in database %q: %w", table, database, err)
@@ -1008,7 +1008,7 @@ func (e *Engine) executeDirectStatements(ctx context.Context, target *lazyTarget
 		logger.Info("executing statement directly as native MySQL DDL",
 			"database", database, "table", ds.table, "reason", ds.reason, "estimated_rows", ds.rows, "estimated_bytes", ds.bytes,
 			"lock_wait_timeout_seconds", lockWaitSeconds, "max_attempts", forceExecConfig.MaxRetries)
-		e.emitTableLog(ds.table, "Running as native MySQL DDL, so writes to the table wait until it finishes. A session holding the metadata lock is killed after a short wait, and the statement is retried. If the lock is held by a session SchemaBot never kills, the apply fails as busy.")
+		e.emitTableLog(ds.table, "Running as native MySQL DDL, so writes to the table wait until it finishes. A session holding the metadata lock is killed after a short wait, and the statement is retried. If the lock is held by a session SchemaBot can't end, the apply fails as busy.")
 		// The ALTER is spliced in with %r so ForceExec's format string never
 		// interprets it: a literal % in a comment or default value stays as
 		// written.
@@ -1073,19 +1073,20 @@ func (e *Engine) executeDirectStatements(ctx context.Context, target *lazyTarget
 // busyTableMessage is the operator message for a direct statement that could
 // not acquire its metadata locks within its attempts. linked names the tables
 // joined to table by a foreign key, whose metadata locks the statement may also
-// wait for and whose holders SchemaBot never kills.
+// wait for and whose holders SchemaBot never kills, because the kill is
+// scoped to the altered table.
 func busyTableMessage(table string, lockWaitSeconds int64, attempts int, linked []string) string {
-	lead := fmt.Sprintf("%s is busy, so the change couldn't get its metadata lock in up to %d tries of %ds each. SchemaBot kills blocking transactions between tries, but never kills LOCK TABLES sessions, transactions too large to roll back, ",
+	lead := fmt.Sprintf("%s is busy, so the change couldn't get its metadata lock in up to %d tries of %ds each. SchemaBot kills blocking transactions between tries, but not LOCK TABLES sessions, transactions too large to roll back, or sessions it isn't permitted to end.",
 		ui.CodeSpan(table), attempts, lockWaitSeconds)
 	if len(linked) == 0 {
-		return lead + "or SYSTEM_USER sessions. Retry when the blocker finishes. The server log names it."
+		return lead + " Retry when the blocker finishes. The server log names it."
 	}
 	spans := make([]string, len(linked))
 	for i, name := range linked {
 		spans[i] = ui.CodeSpan(name)
 	}
-	return lead + fmt.Sprintf("SYSTEM_USER sessions, or sessions holding a lock on the linked %s %s. Retry when the blocker finishes. The server log names it.",
-		pluralTables(len(linked)), joinWithAnd(spans))
+	return lead + fmt.Sprintf(" It also never kills sessions holding a lock on the linked %s %s. Retry when the blocker finishes. The server log names any blocker on %s. For a linked table, check its metadata locks in `performance_schema.metadata_locks`.",
+		pluralTables(len(linked)), joinWithAnd(spans), ui.CodeSpan(table))
 }
 
 // pluralTables is "table" or "tables" for n linked tables.

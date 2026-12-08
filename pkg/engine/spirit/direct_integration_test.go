@@ -881,7 +881,7 @@ func TestEngine_ExecuteAlterPhase_PolicyOffFailsFast(t *testing.T) {
 
 	assert.Equal(t, engine.StateFailed, finalState)
 	assert.Contains(t, errorMessage, "direct_off")
-	assert.Contains(t, errorMessage, "direct execution is not enabled")
+	assert.Contains(t, errorMessage, "direct execution is off for this database")
 
 	assert.Equal(t, []string{"id"}, pkColumns(t, database, "direct_off"), "the target is untouched")
 }
@@ -1074,7 +1074,7 @@ func TestEngine_ExecuteAlterPhase_ExplicitTableLockFailsBusy(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, state)
 	assert.Contains(t, errorMessage, "`direct_locked` is busy")
 	assert.Contains(t, errorMessage, fmt.Sprintf("in up to %d tries of %ds each.", directMaxAttempts, lockWaitSeconds))
-	assert.Contains(t, errorMessage, "never kills LOCK TABLES sessions, transactions too large to roll back, or SYSTEM_USER sessions.",
+	assert.Contains(t, errorMessage, "but not LOCK TABLES sessions, transactions too large to roll back, or sessions it isn't permitted to end.",
 		"a KILL the target denies lands on this same message, so it names the session no grant routing checks can end")
 	assert.Contains(t, errorMessage, "Retry when the blocker finishes. The server log names it.")
 	assert.NotContains(t, errorMessage, "Lock wait timeout exceeded",
@@ -1240,8 +1240,8 @@ func TestEngine_RouteAlterStatements_UnreadableTableBlocked(t *testing.T) {
 	// carries none of the target's answer.
 	operatorMsg, marked := engine.OperatorMessageOf(err)
 	require.True(t, marked, "the routing failure is not safe to render: %v", err)
-	assert.Contains(t, operatorMsg, "could not read the current definition of table \"direct_missing\"")
-	assert.Contains(t, operatorMsg, "see the server logs")
+	assert.Contains(t, operatorMsg, "could not read the current definition of table `direct_missing`")
+	assert.Contains(t, operatorMsg, "See the server logs for the cause.")
 	assert.NotContains(t, operatorMsg, "SHOW CREATE TABLE", "the raw query and driver error belong in the logs")
 	assert.NotContains(t, operatorMsg, "Error 1146", "the raw query and driver error belong in the logs")
 
