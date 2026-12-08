@@ -2255,7 +2255,7 @@ const UnpublishedOutcomeLookback = 24 * time.Hour
 
 // PlanCommentStore tracks plan comments posted on PRs so a newer plan comment
 // for the same database can retire the ones it supersedes — minimizing a
-// comment whose head an apply owns, deleting one no apply acted on. Rows exist
+// comment an apply acted on, deleting one no apply acted on. Rows exist
 // only for comments actually posted; minimized_at and deleted_at are set only
 // after the corresponding GitHub call succeeded, so an unretired row is always
 // retried by the next supersede.
