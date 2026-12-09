@@ -1983,8 +1983,13 @@ when they read differently (`TestInFlightTableReadsTheSameOnEverySurface` in
 `pkg/cmd/internal/templates`), with `TestEnginesListsEveryEngineConstant` in `pkg/storage` keeping
 that list complete. Its sharded counterpart (`TestShardedInFlightTableReadsTheSameOnEverySurface`)
 covers a table copying across shards in the CLI, the sharded apply comment, and the apply status
-comment. These tests prove the surfaces read the same facts alike; which facts an engine reports is
-pinned by that engine's own progress tests.
+comment. A sharded table's status, when every shard it is known to run on has finished its copy, is
+read once too (`ShardedTableStatuses` in `pkg/presentation/task_rollup.go`), and
+`TestSharedCutoverTableReadsTheSameInTheCLIAndThePRComment` renders one progress response through
+the CLI and the apply status comment, while
+`TestSharedCutoverTableReadsTheSameFromStoredTasksAndFromProgress` in `pkg/webhook` holds the comment
+built from stored tasks to the same reading. These tests prove the surfaces read the same facts alike;
+which facts an engine reports is pinned by that engine's own progress tests.
 
 ### UX-9: A sharded apply's failed shards read the same on every surface
 
