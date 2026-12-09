@@ -13806,9 +13806,6 @@ To stop this schema change:
        ALTER TABLE `orders`
            MODIFY COLUMN `source` varchar(32) DEFAULT NULL;
 
-       • Targets: 1 (1 waiting for cutover)
-           ● payments-003: waiting for cutover
-
 To run the cutover for prod/payments-001:
   schemabot cutover apply-multi-a1b2c3d4 -e production
 

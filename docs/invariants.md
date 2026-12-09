@@ -1988,8 +1988,10 @@ read once too (`ShardedTableStatuses` in `pkg/presentation/task_rollup.go`), and
 `TestSharedCutoverTableReadsTheSameInTheCLIAndThePRComment` renders one progress response through
 the CLI and the apply status comment, while
 `TestSharedCutoverTableReadsTheSameFromStoredTasksAndFromProgress` in `pkg/webhook` holds the comment
-built from stored tasks to the same reading. These tests prove the surfaces read the same facts alike;
-which facts an engine reports is pinned by that engine's own progress tests.
+built from stored tasks to the same reading. A table on one shard or one target lists none under it
+on either surface (`ListsEachPart` in `pkg/presentation/part_listing.go`, pinned by
+`TestATableOnOneShardListsNoShardsOnEverySurface`). These tests prove the surfaces read the same
+facts alike; which facts an engine reports is pinned by that engine's own progress tests.
 
 ### UX-9: A sharded apply's failed shards read the same on every surface
 

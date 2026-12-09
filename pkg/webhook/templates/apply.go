@@ -1339,7 +1339,7 @@ func renderShardSummary(sb *strings.Builder, table TableProgressData, runningWor
 // (presentation.PendingWord), in the count and on their lines alike, and
 // runningWord names the members working on it (presentation.RunningWord).
 func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []ShardProgressData, pendingWord, runningWord string, budget *ddlBlockBudget) {
-	if len(members) <= 1 {
+	if !presentation.ListsEachPart(len(members)) {
 		return
 	}
 	part := func(i int) presentation.Part {
