@@ -182,3 +182,37 @@ func (s *Service) dataPlaneDriverCapClaimOptions() []storage.OperationClaimOptio
 	})
 	return []storage.OperationClaimOption{storage.CapDeploymentDrivers(caps...)}
 }
+
+// OperationsAtOnceFor is how many of an apply's operations run at once in
+// environment, given how many of them each deployment runs. This server's
+// max_drivers_per_apply bounds the apply as a whole, and a remote deployment
+// that reported a lower cap runs at most that many of its own operations at
+// once, so a status that states the limit names the one the apply is actually
+// held to rather than this server's alone.
+func (s *Service) OperationsAtOnceFor(environment string, operationsByDeployment map[string]int) int {
+	serverCap := s.config.OperationsAtOnce()
+	if len(operationsByDeployment) == 0 {
+		return serverCap
+	}
+	s.dataPlaneDriverCapsMu.Lock()
+	defer s.dataPlaneDriverCapsMu.Unlock()
+	total := 0
+	for deployment, operations := range operationsByDeployment {
+		running := operations
+		if reported := s.dataPlaneDriverCaps[deploymentCapKey{deployment: deployment, environment: environment}]; reported > 0 && reported < running {
+			running = reported
+		}
+		total += running
+	}
+	return min(serverCap, total)
+}
+
+// OperationsAtOnceForApply is OperationsAtOnceFor over the apply's own
+// operation rows.
+func (s *Service) OperationsAtOnceForApply(apply *storage.Apply, ops []*storage.ApplyOperation) int {
+	operationsByDeployment := make(map[string]int, len(ops))
+	for _, op := range ops {
+		operationsByDeployment[op.Deployment]++
+	}
+	return s.OperationsAtOnceFor(apply.Environment, operationsByDeployment)
+}

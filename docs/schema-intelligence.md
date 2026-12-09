@@ -1209,7 +1209,9 @@ several operations when a rollout goes table by table.
 A sharded apply lists one operation per shard and table it changes, plus each
 keyspace's finalizer, and the response sets `sharded: true`. An apply that
 runs more than one operation, sharded or across several targets, also carries
-`max_operations_at_once`: how many of its operations the server runs at once.
+`max_operations_at_once`: how many of its operations run at once. That is the
+server's `max_drivers_per_apply`, lowered where a deployment's data plane runs
+fewer of one apply's operations at once.
 While the apply runs, the CLI and the PR comment state it beside the counts
 while more operations are running or queued for a slot than that, as "3
 queued (1 at a time)", so the queued operations read as waiting their turn.

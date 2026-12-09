@@ -116,3 +116,34 @@ func TestDataPlaneDriverCapRefreshIsBoundedAsAWhole(t *testing.T) {
 	assert.Equal(t, []storage.DeploymentDriverCap{{Deployment: "west", Environment: "staging", MaxDriversPerApply: 32}},
 		storage.BuildOperationClaimFilter(svc.dataPlaneDriverCapClaimOptions()...).DeploymentDriverCaps)
 }
+
+// A sharded apply of 128 shard operations on a deployment whose data plane
+// runs 16 of an apply's operations at once reads "16 at a time", not the
+// control plane's 32. A rollout across deployments adds up what each one runs
+// at once, and the server's own cap still bounds the whole apply. A deployment
+// that has not reported a cap is bounded by the server's cap alone.
+func TestOperationsAtOnceNamesTheCapTheDataPlaneHoldsTheApplyTo(t *testing.T) {
+	cfg := testServerConfig()
+	cfg.MaxDriversPerApply = 32
+	svc := New(&mockStorageWithApplyStores{}, cfg, map[string]tern.Client{},
+		slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+	svc.storeDataPlaneDriverCap(deploymentCapKey{deployment: "east", environment: "staging"}, 16)
+	svc.storeDataPlaneDriverCap(deploymentCapKey{deployment: "west", environment: "staging"}, 8)
+
+	shards := make([]*storage.ApplyOperation, 128)
+	for i := range shards {
+		shards[i] = &storage.ApplyOperation{Deployment: "east"}
+	}
+	apply := &storage.Apply{Environment: "staging"}
+	assert.Equal(t, 16, svc.OperationsAtOnceForApply(apply, shards), "the data plane's lower cap bounds a sharded apply")
+	assert.Equal(t, 32, svc.OperationsAtOnceForApply(&storage.Apply{Environment: "production"}, shards),
+		"a cap reported for staging does not bound the same deployment in production")
+
+	assert.Equal(t, 24, svc.OperationsAtOnceFor("staging", map[string]int{"east": 40, "west": 40}),
+		"a rollout runs what each deployment runs at once, added up")
+	assert.Equal(t, 19, svc.OperationsAtOnceFor("staging", map[string]int{"east": 40, "west": 3}),
+		"a deployment with fewer operations than its cap runs all of them")
+	assert.Equal(t, 32, svc.OperationsAtOnceFor("staging", map[string]int{"east": 40, "north": 40}),
+		"the server's cap bounds the apply as a whole")
+	assert.Equal(t, 32, svc.OperationsAtOnceFor("staging", nil), "no deployments leaves the server's cap")
+}
