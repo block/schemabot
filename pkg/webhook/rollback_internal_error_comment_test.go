@@ -301,20 +301,17 @@ func TestRollbackConfirmPlanFailureMessageShowsOnlyAuthoredText(t *testing.T) {
 	assertNoInternalFailureText(t, got)
 }
 
-// pinLockTakenStore takes the command's lock on the first Acquire and reports
-// the lock held by someone else on the second, which pins the rollback plan.
+// pinLockTakenStore takes the command's lock and reports the lock held by
+// someone else on the conditional acquire that pins the rollback plan.
 type pinLockTakenStore struct {
 	*rollbackTestLockStore
 }
 
-func (s *pinLockTakenStore) Acquire(ctx context.Context, lock *storage.Lock) error {
-	if err := s.rollbackTestLockStore.Acquire(ctx, lock); err != nil {
+func (s *pinLockTakenStore) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observed string) error {
+	if err := s.rollbackTestLockStore.AcquireIfPendingPlanID(ctx, lock, observed); err != nil {
 		return err
 	}
-	if s.acquireCalls > 1 {
-		return storage.ErrLockHeld
-	}
-	return nil
+	return storage.ErrLockHeld
 }
 
 // planStoringPlanStore accepts the rollback plan the engine generated.
