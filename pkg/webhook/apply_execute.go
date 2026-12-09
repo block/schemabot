@@ -63,8 +63,12 @@ func (h *Handler) executeApply(
 	database := schemaResult.Database
 	dbType := schemaResult.Type
 	actionName := action.ApplyConfirm
+	// automaticDelivery is the durable delivery an automatic apply records a
+	// stop for confirmation on, so a re-drive resumes the confirmation.
+	var automaticDelivery *storage.WebhookEvent
 	if storedPlan != nil {
 		actionName = action.Apply
+		automaticDelivery = result.Delivery
 	}
 
 	// A refused automatic apply has no pending confirmation to resume.
@@ -304,7 +308,8 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"posted_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				cause, rolloutPreview, runsMemberWork); err != nil {
+				cause, rolloutPreview, runsMemberWork,
+				automaticDelivery, expectedPendingPlanID); err != nil {
 				h.logger.Error("failed to post the comment showing the targets' changed plans, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -443,7 +448,8 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables_with_changed_objects", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				planDriftCause(planResp, storedPlan, changedTables), rolloutPreview, runsMemberWork); err != nil {
+				planDriftCause(planResp, storedPlan, changedTables), rolloutPreview, runsMemberWork,
+				automaticDelivery, expectedPendingPlanID); err != nil {
 				h.logger.Error("failed to post the DDL-drift downgrade comment, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "error", err)
@@ -459,7 +465,8 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork); err != nil {
+				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork,
+				automaticDelivery, expectedPendingPlanID); err != nil {
 				h.logger.Error("failed to post the comment showing the changed objects, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -493,7 +500,8 @@ func (h *Handler) executeApply(
 				"environment", environment, "action", actionName,
 				"plan_id", planResp.PlanID, "disclosed_plan_id", disclosedPlan.PlanIdentifier, "newly_direct", len(newlyDirect))
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork); err != nil {
+				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork,
+				automaticDelivery, expectedPendingPlanID); err != nil {
 				h.logger.Error("failed to post the comment disclosing the newly-direct changes, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -530,7 +538,8 @@ func (h *Handler) executeApply(
 		// lands must leave no consent behind: the next attempt stops and asks
 		// again rather than dispatching over a disclosure nobody read.
 		if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-			nil, rolloutPreview, runsMemberWork); err != nil {
+			nil, rolloutPreview, runsMemberWork,
+			automaticDelivery, expectedPendingPlanID); err != nil {
 			h.logger.Error("failed to post the comment disclosing the discard, so no consent was recorded",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -1162,11 +1171,18 @@ func deploymentDeferredCutoverCapacityMessage(refused *api.DeferredCutoverCapaci
 // It reports whether the comment landed, so a caller that records what the
 // comment disclosed can decline to record it when the operator was shown
 // nothing.
+//
+// delivery is the durable delivery of an automatic apply, nil on apply-confirm
+// and on a delivery that is not durable. On it the re-plan is recorded, with
+// postedPlanID as the pin it replaces, and the post is marked before it is
+// made, so a re-drive after the re-pin resumes this comment as a pending
+// confirmation, and an attempt another driver displaced posts nothing.
 func (h *Handler) postAutoConfirmDowngrade(
 	ctx context.Context, client *ghclient.InstallationClient,
 	repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
 	planResp *apitypes.PlanResponse, environment string, result CommandResult, requestedBy string,
 	cause *templates.PausedApplyCauseData, rolloutPreview *templates.DeploymentDriftData, runsMemberWork bool,
+	delivery *storage.WebhookEvent, postedPlanID string,
 ) error {
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
@@ -1185,7 +1201,26 @@ func (h *Handler) postAutoConfirmDowngrade(
 	// A confirmation of this comment covers the other targets' work only if
 	// the comment renders their plans.
 	commentData.DeploymentDrift = rolloutPreview
-	return h.postCommentReportingError(repo, pr, installationID, templates.RenderPlanComment(commentData))
+	body := templates.RenderPlanComment(commentData)
+	if delivery == nil {
+		return h.postCommentReportingError(repo, pr, installationID, body)
+	}
+	if err := h.recordDowngradedConfirmation(ctx, repo, pr, delivery, postedPlanID, planResp.PlanID); err != nil {
+		return err
+	}
+	commentID, err := h.postCommentReportingID(repo, pr, installationID, body)
+	if err != nil {
+		return err
+	}
+	if err := h.webhookEventStore().MarkCommandCommentPosted(ctx, delivery.ID, delivery.LeaseToken, commentID); err != nil {
+		// The comment is on the PR and asks for apply-confirm, so the pin
+		// still moves onto its plan. A re-drive reads the post as unconfirmed
+		// and posts the confirmation again.
+		h.logger.Error("downgrade comment posted, but recording it on the delivery failed; a re-drive of this delivery posts the confirmation again",
+			"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment,
+			"plan_id", planResp.PlanID, "posted_plan_id", postedPlanID, "delivery_id", delivery.DeliveryID, "comment_id", commentID, "error", err)
+	}
+	return nil
 }
 
 // moveConfirmationToShownReplan moves the pending confirmation onto the

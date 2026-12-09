@@ -1,7 +1,9 @@
 //go:build integration
 
-// Re-drives of a durable apply delivery that stopped for apply-confirm resume
-// from what the earlier attempt recorded instead of planning again.
+// Re-drives of a durable apply delivery resume from what the earlier attempt
+// recorded instead of planning again: a delivery that stopped for apply-confirm
+// resumes its pending confirmation, and an automatic apply that may not have
+// started asks for apply-confirm rather than running on its own.
 
 package webhook
 
@@ -29,20 +31,30 @@ import (
 
 const pendingConfirmationFooter = "**Confirmation required**"
 
-// applyRedriveEvents is rollbackRedriveEvents with one more hook:
-// beforeClearPlan, when set, runs once before a recorded plan is cleared, so a
-// test can displace the attempt at the moment it hands over to the apply.
+// applyRedriveEvents is rollbackRedriveEvents with hooks on the hand-over of
+// an automatic apply: beforeHandOver, when set, runs once before the hand-over
+// is recorded, so a test can displace the attempt or change the target at that
+// moment; stopAfterHandOver records the hand-over and then reports the lease
+// lost, as an attempt that stops before the apply is stored leaves it.
 type applyRedriveEvents struct {
 	*rollbackRedriveEvents
-	beforeClearPlan func(ctx context.Context)
+	beforeHandOver    func(ctx context.Context)
+	stopAfterHandOver bool
 }
 
-func (s *applyRedriveEvents) ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error {
-	if hook := s.beforeClearPlan; hook != nil {
-		s.beforeClearPlan = nil
+func (s *applyRedriveEvents) MarkCommandHandedOver(ctx context.Context, id int64, leaseToken string) error {
+	if hook := s.beforeHandOver; hook != nil {
+		s.beforeHandOver = nil
 		hook(ctx)
 	}
-	return s.rollbackRedriveEvents.ClearCommandPlan(ctx, id, leaseToken)
+	if err := s.rollbackRedriveEvents.MarkCommandHandedOver(ctx, id, leaseToken); err != nil {
+		return err
+	}
+	if s.stopAfterHandOver {
+		s.stopAfterHandOver = false
+		return storage.ErrWebhookEventLeaseLost
+	}
+	return nil
 }
 
 type applyRedriveStorage struct {
@@ -363,41 +375,309 @@ func TestE2EApplyAttemptWithAStaleLeaseCannotPostThePendingConfirmation(t *testi
 	assert.Equal(t, plans, f.storedPlans(t), "the attempt that resumes plans nothing")
 }
 
-// An automatic apply hands its delivery over to running the apply, and the
-// driver is displaced at that moment. The displaced attempt runs nothing,
-// posts nothing and releases its pin. The attempt that holds the delivery
-// finds no recorded plan, so it plans from the top and runs the apply, and
-// leaves no record behind for a later attempt to resume.
-func TestE2EAutomaticApplyRedrivePlansAgain(t *testing.T) {
-	f := newApplyRedriveFixture(t, "webhook_apply_redrive_automatic")
+const automaticApplyFooter = "**Applying now**"
+
+// automaticApplyComments counts the comments announcing an automatic apply
+// that GitHub accepted.
+func (f *applyRedriveFixture) automaticApplyComments() int {
+	f.result.postedMu.Lock()
+	defer f.result.postedMu.Unlock()
+	n := 0
+	for _, c := range f.result.postedComments {
+		if strings.Contains(c.Body, automaticApplyFooter) {
+			n++
+		}
+	}
+	return n
+}
+
+// applies returns the applies stored for the fixture's database.
+func (f *applyRedriveFixture) applies(t *testing.T) []*storage.Apply {
+	t.Helper()
+	all, err := f.svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
+	require.NoError(t, err)
+	var mine []*storage.Apply
+	for _, a := range all {
+		if a.Database == f.dbName {
+			mine = append(mine, a)
+		}
+	}
+	return mine
+}
+
+// interruptedHeading is the heading of the pending confirmation a re-drive
+// posts in place of an automatic apply that never started.
+const interruptedHeading = "This automatic apply was interrupted before it started and did not run, so it now waits for `schemabot apply-confirm -e staging`"
+
+// firstAutomaticAttemptStopsAfterHandOver runs an automatic apply that
+// announces itself and records its hand-over, and then stops before the apply
+// is stored, as a restart at that moment leaves it.
+func (f *applyRedriveFixture) firstAutomaticAttemptStopsAfterHandOver(t *testing.T) *storage.WebhookEvent {
+	t.Helper()
+	f.showPlan(t)
+	f.events.stopAfterHandOver = true
+	first := f.claim(t)
+	retry, err := f.apply(t, first)
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	require.True(t, retry)
+	require.Equal(t, 1, f.automaticApplyComments(), "the first attempt announces the apply")
+	requireNoApplies(t, f.svc, f.dbName)
+	progress := f.progress(t)
+	require.NotNil(t, progress, "the automatic apply records its pinned plan")
+	require.Equal(t, storage.WebhookCommandCommentAutomaticApply, progress.CommentKind)
+	require.NotNil(t, progress.CommentPostedAt, "the announcement is recorded as posted")
+	require.NotNil(t, progress.HandedOverAt, "the hand-over is recorded")
+	return first
+}
+
+// requireConvertedConfirmation checks that a re-drive posted the pinned
+// plan's pending confirmation in place of the interrupted automatic apply,
+// once, ran nothing, and left the pin as it was.
+func (f *applyRedriveFixture) requireConvertedConfirmation(t *testing.T, planID string) {
+	t.Helper()
+	body := awaitCommentContaining(t, f.result, pendingConfirmationFooter)
+	assert.Contains(t, body, interruptedHeading)
+	assert.Contains(t, body, "idx_actor_id", "the comment shows the statement apply-confirm would run")
+	assert.Equal(t, 1, f.pendingConfirmations(), "the pending confirmation is posted once")
+	requireNoApplies(t, f.svc, f.dbName)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, planID, lock.PendingPlanID, "the re-drive leaves the pin as it is")
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	assert.Equal(t, storage.WebhookCommandCommentPendingConfirmation, progress.CommentKind, "the re-drive records the confirmation it posted")
+	assert.NotNil(t, progress.CommentPostedAt)
+}
+
+// An automatic apply announces itself, and its driver is displaced just
+// before it records the hand-over to the apply. The displaced attempt runs
+// nothing. The attempt that holds the delivery finds no apply stored against
+// the pin, so it does not run the apply on its own: it posts the pinned plan
+// as a pending confirmation that says the automatic apply never started.
+func TestE2EAutomaticApplyDisplacedBeforeHandOverAsksForConfirmation(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_displaced")
 	f.showPlan(t)
 	first := f.claim(t)
 	var second *storage.WebhookEvent
-	f.events.beforeClearPlan = func(context.Context) { second = f.redrive(t, first) }
+	f.events.beforeHandOver = func(context.Context) { second = f.redrive(t, first) }
 
 	retry, err := f.apply(t, first)
 	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
 	assert.True(t, retry)
 	requireNoApplies(t, f.svc, f.dbName)
-	assert.Nil(t, f.lock(t), "the displaced attempt releases the pin it took")
 	require.NotNil(t, second)
-	assert.Nil(t, second.CommandProgress, "an automatic apply records no plan to resume")
+	require.NotNil(t, second.CommandProgress, "the new claim reads the plan the displaced attempt recorded")
+	assert.Equal(t, storage.WebhookCommandCommentAutomaticApply, second.CommandProgress.CommentKind)
+	assert.Nil(t, second.CommandProgress.HandedOverAt, "the displaced attempt never handed over")
+	pinned := f.lock(t)
+	require.NotNil(t, pinned, "the displaced attempt leaves its pin for the attempt that resumes it")
+	assert.Equal(t, second.CommandProgress.PlanID, pinned.PendingPlanID)
 	plans := f.storedPlans(t)
 
 	retry, err = f.apply(t, second)
 	require.NoError(t, err)
 	assert.False(t, retry)
-	assert.Greater(t, f.storedPlans(t), plans, "the attempt that holds the delivery plans again")
-	applies, err := f.svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
+	f.requireConvertedConfirmation(t, second.CommandProgress.PlanID)
+	assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
+	assert.Equal(t, 1, f.automaticApplyComments(), "the re-drive does not announce the apply again")
+}
+
+// An automatic apply records its hand-over, and the server restarts before
+// the apply is stored. The re-drive cannot find an apply against the pin, so
+// it posts the pinned plan as a pending confirmation rather than applying
+// this late on its own.
+func TestE2EAutomaticApplyRestartAfterHandOverAsksForConfirmation(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_handed_over")
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	progress := f.progress(t)
+	plans := f.storedPlans(t)
+
+	retry, err := f.apply(t, f.redrive(t, first))
 	require.NoError(t, err)
-	var started *storage.Apply
-	for _, a := range applies {
-		if a.Database == f.dbName {
-			started = a
-		}
+	assert.False(t, retry)
+	f.requireConvertedConfirmation(t, progress.PlanID)
+	assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
+}
+
+// The operator confirms the pending confirmation a re-drive posted in place
+// of an interrupted automatic apply. The confirm runs the apply exactly once,
+// and a later re-drive of the apply delivery leaves it alone.
+func TestE2EAutomaticApplyConfirmedAfterTheRedriveRunsOnce(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_confirmed")
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	progress := f.progress(t)
+	second := f.redrive(t, first)
+	retry, err := f.apply(t, second)
+	require.NoError(t, err)
+	require.False(t, retry)
+	f.requireConvertedConfirmation(t, progress.PlanID)
+
+	retry, err = f.h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "testuser", CommandResult{
+		Action:                action.ApplyConfirm,
+		Environment:           "staging",
+		SuppressRetryComments: true,
+	})
+	require.NoError(t, err)
+	require.False(t, retry)
+	applies := f.applies(t)
+	require.Len(t, applies, 1, "apply-confirm runs the apply once")
+	awaitApplyState(t, f.svc, applies[0].ID, state.Apply.Completed)
+
+	retry, err = f.apply(t, f.redrive(t, second))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Len(t, f.applies(t), 1, "the re-drive runs no second apply")
+	assert.Equal(t, 1, f.pendingConfirmations(), "the re-drive posts nothing")
+}
+
+// An automatic apply runs and its apply is stored, and the delivery is
+// re-driven before it was marked complete. The re-drive finds the apply
+// stored against the pin and completes silently: the apply's own comments
+// answer the PR.
+func TestE2EAutomaticApplyRedriveAfterTheApplyIsStoredCompletesSilently(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_stored")
+	f.showPlan(t)
+	first := f.claim(t)
+	retry, err := f.apply(t, first)
+	require.NoError(t, err)
+	require.False(t, retry)
+	applies := f.applies(t)
+	require.Len(t, applies, 1)
+	awaitApplyState(t, f.svc, applies[0].ID, state.Apply.Completed)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	require.NotNil(t, progress.HandedOverAt)
+	plans := f.storedPlans(t)
+
+	retry, err = f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Len(t, f.applies(t), 1, "the re-drive runs no second apply")
+	assert.Zero(t, f.pendingConfirmations(), "the re-drive asks for no confirmation")
+	assert.Equal(t, 1, f.automaticApplyComments(), "the re-drive does not announce the apply again")
+	assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
+}
+
+// An automatic apply stops before its apply is stored, and its pending
+// confirmation cannot be rebuilt from storage because the pin records a
+// disclosure storage does not keep. The re-drive neither runs the apply nor
+// plans again: it releases its own pin, clears the record, and tells the PR
+// the plan is out of date, so the operator applies again.
+func TestE2EAutomaticApplyRedriveThatCannotRebuildItsConfirmationAnswersOutOfDate(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_unrebuildable")
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	progress := f.progress(t)
+	require.NoError(t, f.svc.Storage().Locks().AcquireIfPendingPlanID(t.Context(), &storage.Lock{
+		DatabaseName: f.dbName, DatabaseType: "mysql", Owner: "octocat/hello-world#1",
+		Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: progress.PlanID,
+		DisclosedCopies: []storage.DisclosedCopy{{Namespace: f.dbName, Tables: []string{"events"}, Statement: "ALTER TABLE `events` ADD INDEX `idx_actor_id` (`actor_id`)"}},
+	}, progress.PlanID))
+	plans := f.storedPlans(t)
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry, "the re-drive is not retried, since a retry would plan from the top")
+
+	body := awaitCommentContaining(t, f.result, "no longer the pending confirmation")
+	assert.Contains(t, body, f.outOfDateMessage())
+	requireNoApplies(t, f.svc, f.dbName)
+	assert.Nil(t, f.lock(t), "the re-drive releases its own pin and pins nothing")
+	assert.Nil(t, f.progress(t), "the re-drive clears the record")
+	assert.Zero(t, f.pendingConfirmations(), "the re-drive posts no confirmation")
+	assert.Equal(t, 1, f.automaticApplyComments(), "the re-drive does not announce the apply again")
+	assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
+}
+
+// A newer command on the same PR pins its own plan after an automatic apply
+// stopped before its apply was stored. The re-drive leaves the newer pin
+// alone and answers that its own plan is out of date.
+func TestE2EAutomaticApplyRedriveAfterANewerPinAnswersOutOfDate(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_newer_pin")
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	require.NoError(t, f.svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+		DatabaseName: f.dbName, DatabaseType: "mysql", Owner: "octocat/hello-world#1",
+		Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: "plan-newer-apply",
+	}))
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := awaitCommentContaining(t, f.result, "no longer the pending confirmation")
+	assert.Contains(t, body, f.outOfDateMessage())
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, "plan-newer-apply", lock.PendingPlanID, "the newer pin is left as it is")
+	assert.Zero(t, f.pendingConfirmations(), "the re-drive posts no confirmation")
+	requireNoApplies(t, f.svc, f.dbName)
+}
+
+// The target changes after an automatic apply pinned its plan and before the
+// apply's re-plan, so the apply stops for apply-confirm on the re-plan and
+// moves the pin onto it. A re-drive of the delivery resumes that pending
+// confirmation: it was posted, so the re-drive posts nothing and runs nothing.
+func TestE2EAutomaticApplyDowngradedOnTheReplanResumesAsAConfirmation(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_downgraded")
+	f.showPlan(t)
+	first := f.claim(t)
+	f.events.beforeHandOver = func(ctx context.Context) {
+		_, err := f.target.ExecContext(ctx, "ALTER TABLE `events` MODIFY COLUMN `actor_id` bigint unsigned NOT NULL COMMENT 'who acted'")
+		require.NoError(t, err, "change the target outside SchemaBot")
 	}
-	require.NotNil(t, started, "the attempt that holds the delivery runs the apply")
-	awaitApplyState(t, f.svc, started.ID, state.Apply.Completed)
-	assert.Nil(t, f.progress(t), "the hand-over leaves no record for a later attempt to resume")
-	assert.Zero(t, f.pendingConfirmations(), "the automatic apply never asked for confirmation")
+
+	retry, err := f.apply(t, first)
+	require.NoError(t, err)
+	require.False(t, retry)
+	body := awaitCommentContaining(t, f.result, pendingConfirmationFooter)
+	assert.Contains(t, body, "MODIFY COLUMN `actor_id`", "the downgrade comment shows the re-plan")
+	requireNoApplies(t, f.svc, f.dbName)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	assert.Equal(t, storage.WebhookCommandCommentPendingConfirmation, progress.CommentKind)
+	assert.NotNil(t, progress.CommentPostedAt)
+	require.NotEmpty(t, progress.PriorPendingPlanID, "the record names the pin the confirmation moved from")
+	assert.NotEqual(t, progress.PriorPendingPlanID, progress.PlanID)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, progress.PlanID, lock.PendingPlanID, "the pin moved onto the re-plan the delivery recorded")
+
+	retry, err = f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.Equal(t, 1, f.pendingConfirmations(), "the re-drive posts nothing")
+	requireNoApplies(t, f.svc, f.dbName)
+	after := f.progress(t)
+	require.NotNil(t, after)
+	assert.Equal(t, progress.PlanID, after.PlanID, "the re-drive keeps the recorded re-plan")
+	lock = f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, progress.PlanID, lock.PendingPlanID, "the re-drive leaves the pin as it is")
+}
+
+// A delivery recorded by a release that did not record which comment it was
+// posting is re-driven. The re-drive cannot tell whether the PR shows a
+// confirmation or an announced apply, so it fails closed: with no apply
+// stored against the pin, it posts the pinned plan as a pending confirmation
+// and runs nothing.
+func TestE2EApplyRedriveOfARecordWithNoCommentKindAsksForConfirmation(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_no_kind")
+	first := f.firstAttemptPauses(t)
+	_, err := f.schemabot.ExecContext(t.Context(), "UPDATE webhook_events SET command_comment_kind = NULL WHERE delivery_id = ?", f.deliveryID)
+	require.NoError(t, err)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	require.Empty(t, progress.CommentKind)
+	require.NotNil(t, progress.CommentPostingAt)
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := awaitCommentContaining(t, f.result, "could not tell which comment about this plan reached the PR")
+	assert.Contains(t, body, pendingConfirmationFooter)
+	assert.Equal(t, 2, f.pendingConfirmations(), "the re-drive posts the confirmation again")
+	requireNoApplies(t, f.svc, f.dbName)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, progress.PlanID, lock.PendingPlanID, "the re-drive leaves the pin as it is")
 }
