@@ -327,9 +327,7 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// A change every target in the group carries needs no names beside it: the
 	// group heading already lists them.
 	for gi := range groups {
-		if sharesNamespace(groups[gi].MemberNamespaces) {
-			groups[gi].MemberNamespaces = nil
-		}
+		groups[gi].MemberNamespaces = api.GroupMemberNamespaces(groups[gi].MemberNamespaces)
 		qualifyModeTables(groups[gi].BlockedChanges)
 		qualifyModeTables(groups[gi].DirectChanges)
 		members := len(groups[gi].Members)
@@ -360,17 +358,6 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 		}
 	})
 	return groups
-}
-
-// sharesNamespace reports whether every member of a group runs its plan under
-// the same namespace, so the group's changes name each member's own.
-func sharesNamespace(namespaces []string) bool {
-	for _, ns := range namespaces {
-		if ns != namespaces[0] {
-			return false
-		}
-	}
-	return true
 }
 
 // targetTableSizes lists every rollout target's size estimate for each table

@@ -264,3 +264,21 @@ func TestChangeSetWorkFingerprint_KeepsNamesAcrossSeveralNamespaces(t *testing.T
 	require.NoError(t, err)
 	assert.NotEqual(t, forward, swapped)
 }
+
+// A change set whose sole namespace is left out does not key the same as one
+// that names no namespace at all: only change sets that each had their own
+// namespace left out share a work key.
+func TestChangeSetWorkFingerprint_LeftOutNamespaceDiffersFromNone(t *testing.T) {
+	under := func(namespace string) ChangeSet {
+		change := protoAlterUsersEmail()
+		change.Namespace = namespace
+		return ChangeSet{Changes: []*ternv1.SchemaChange{{Namespace: namespace, TableChanges: []*ternv1.TableChange{change}}}}
+	}
+	named, namespace, err := ChangeSetWorkFingerprint(schema.DialectMySQL, under("shop_1_production"))
+	require.NoError(t, err)
+	require.Equal(t, "shop_1_production", namespace)
+	unnamed, namespace, err := ChangeSetWorkFingerprint(schema.DialectMySQL, under(""))
+	require.NoError(t, err)
+	require.Empty(t, namespace)
+	assert.NotEqual(t, named, unnamed)
+}

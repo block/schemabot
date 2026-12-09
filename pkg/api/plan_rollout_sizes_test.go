@@ -42,7 +42,7 @@ func TestPlanRolloutResponse_ListsEachMembersOwnTableSizes(t *testing.T) {
 		},
 	}
 
-	resp := planRolloutResponse(rollup)
+	resp := PlanRolloutResponse(rollup)
 
 	require.Len(t, resp.Groups, 1, "both planned members run the same work")
 	assert.Equal(t, []string{"prod/orders-001", "prod/orders-002"}, resp.Groups[0].Members)
@@ -66,7 +66,7 @@ func TestPlanRolloutResponse_LeavesDivergedMemberOutOfTableSizes(t *testing.T) {
 		},
 	}
 
-	resp := planRolloutResponse(rollup)
+	resp := PlanRolloutResponse(rollup)
 
 	require.Len(t, resp.Attention, 1)
 	assert.Equal(t, "prod/orders-002", resp.Attention[0].Member)

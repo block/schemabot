@@ -137,7 +137,8 @@ func soleNamespace(ms driftChangeMultiset, vschema, finalize map[string]bool) st
 }
 
 // digestChangeSet hashes a change set's multiset, VSchema set, and finalize
-// set. Every record naming elide is hashed as if it named no namespace.
+// set. Every record naming elide is hashed as if it named no namespace, and
+// the digest records that a namespace was left out.
 func digestChangeSet(ms driftChangeMultiset, vschema, finalize map[string]bool, elide string) string {
 	name := func(ns string) string {
 		if elide != "" && ns == elide {
@@ -161,6 +162,13 @@ func digestChangeSet(ms driftChangeMultiset, vschema, finalize map[string]bool, 
 	// reports it as a difference, so it has to split a group the same way.
 	for ns := range finalize {
 		lines = append(lines, "f"+fingerprintRecord(name(ns)))
+	}
+	// A change set whose sole namespace was left out hashes its records as if
+	// they named no namespace, which is also how a change set that really names
+	// none hashes them. The marker keeps the two apart: only change sets that
+	// each had their own namespace left out share a key.
+	if elide != "" {
+		lines = append(lines, "e")
 	}
 	sort.Strings(lines)
 

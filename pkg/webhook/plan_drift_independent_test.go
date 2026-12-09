@@ -790,3 +790,95 @@ func TestReviewDriftComment_SchemaQualifiedRefusalMergesIntoTheGroup(t *testing.
 	assert.Equal(t, []string{"commerce/shop-002"}, groups[0].BlockedChanges[0].Targets)
 	assert.NotContains(t, out, "shop_2.orders", "the group shows its own statement only:\n%s", out)
 }
+
+// twoSchemaPostgresDiff builds one PostgreSQL member's diff that adds the
+// same column to `orders` in both the `app` and `audit` schemas, refusing the
+// `audit` statement when refuseAudit is set.
+func twoSchemaPostgresDiff(target string, refuseAudit bool) api.DeploymentPlanDiff {
+	change := func(schemaName string, refused bool) *ternv1.SchemaChange {
+		tc := &ternv1.TableChange{
+			TableName:  "orders",
+			Namespace:  schemaName,
+			Ddl:        "ALTER TABLE " + schemaName + ".orders ADD COLUMN c integer",
+			ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+		}
+		if refused {
+			tc.ExecutionMode = engine.ExecutionModeBlocked
+		}
+		return &ternv1.SchemaChange{Namespace: schemaName, TableChanges: []*ternv1.TableChange{tc}}
+	}
+	return api.DeploymentPlanDiff{
+		DatabaseType: storage.DatabaseTypePostgres,
+		Deployment:   "commerce",
+		Target:       target,
+		Changes:      []*ternv1.SchemaChange{change("app", false), change("audit", refuseAudit)},
+	}
+}
+
+// A PostgreSQL plan that changes a table of one name in two schemas runs two
+// statements that differ only in their schema. A later target's refusal of
+// the `audit` statement marks the group's `audit` statement refused, never
+// the `app` one, so the disclosure names the schema that refuses it.
+func TestReviewDriftComment_RefusalStaysInItsOwnSchema(t *testing.T) {
+	diffs := []api.DeploymentPlanDiff{
+		twoSchemaPostgresDiff("shop-001", false),
+		twoSchemaPostgresDiff("shop-002", true),
+	}
+
+	rollup, _ := renderDriftComment(t, diffs, api.PlanIndependent)
+	require.True(t, rollup.Clean)
+
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1)
+	refused := map[string]map[string]bool{}
+	for _, ks := range groups[0].Changes {
+		refused[ks.Keyspace] = ks.Refused
+	}
+	assert.Empty(t, refused["app"], "the app statement is not refused anywhere")
+	assert.Equal(t, map[string]bool{"ALTER TABLE audit.orders ADD COLUMN c integer": true}, refused["audit"])
+	require.Len(t, groups[0].BlockedChanges, 1)
+	assert.Equal(t, "audit", groups[0].BlockedChanges[0].Namespace)
+	assert.Equal(t, "orders", groups[0].BlockedChanges[0].Table)
+	assert.Equal(t, []string{"commerce/shop-002"}, groups[0].BlockedChanges[0].Targets)
+}
+
+// The CLI's rollout plan and the PR comment group the same rollup the same
+// way: the same groups, in the same order, with the same members, and a
+// per-target schema table on the same groups. Members whose execution
+// verdicts differ are left out: the CLI shows one verdict per group and keeps
+// them apart, while the comment discloses each verdict under the targets it
+// holds for.
+func TestRolloutGroupsAgreeAcrossCLIAndComment(t *testing.T) {
+	email := "ALTER TABLE `orders` ADD COLUMN `email` varchar(255)"
+	cases := map[string][]api.DeploymentPlanDiff{
+		"own schemas": {
+			schemaMemberDiff("orders-001", "orders_1_production", email, false),
+			schemaMemberDiff("orders-002", "orders_2_production", email, false),
+		},
+		"one schema name": {
+			schemaMemberDiff("orders-001", "orders", email, false),
+			schemaMemberDiff("orders-002", "orders", email, false),
+		},
+		"schema-qualified PostgreSQL": {
+			postgresSchemaMemberDiff("shop-001", "shop_1", false),
+			postgresSchemaMemberDiff("shop-002", "shop_2", false),
+		},
+		"different DDL": {
+			schemaMemberDiff("orders-001", "orders_1_production", email, false),
+			schemaMemberDiff("orders-002", "orders_2_production", "ALTER TABLE `orders` ADD COLUMN `phone` varchar(32)", false),
+		},
+	}
+	for name, diffs := range cases {
+		t.Run(name, func(t *testing.T) {
+			rollup, err := api.RollupDeploymentDiffs(diffs, driftMembers(diffs), api.PlanIndependent)
+			require.NoError(t, err)
+			cli := api.PlanRolloutResponse(rollup)
+			comment := deploymentPlanGroups(rollup)
+			require.Len(t, comment, len(cli.Groups))
+			for i, g := range cli.Groups {
+				assert.Equal(t, g.Members, comment[i].Members, "group %d members", i)
+				assert.Equal(t, g.MemberNamespaces, comment[i].MemberNamespaces, "group %d schema table", i)
+			}
+		})
+	}
+}
