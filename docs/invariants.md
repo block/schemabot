@@ -351,7 +351,7 @@ reason's mentions as code (`codeMentionTags`, `pkg/webhook/templates/fence.go`);
 fences sized past any backtick run in their content, DDL fences drawing on a budget shared across the comment, and the code span that holds
 an identifier read from the PR's schema files, its `schemabot.yaml`, or a command's `-d` flag —
 table, namespace, keyspace, shard, schema path, database, check name — flattened to one line and
-delimited past any backtick run inside it (`pkg/webhook/templates/fence.go`, exercised across
+delimited past any backtick run inside it (`ui.CodeSpan` in `pkg/ui/format.go`, exercised across
 its rendering surfaces by `pkg/webhook/templates/hostile_identifier_test.go`), and the prose
 escaper that writes a mention as code and a character reference as text (`escapeProse` in
 `pkg/webhook/templates/fence.go`), applied to a lint or unsafe change reason that quotes such
@@ -568,6 +568,10 @@ repository; and `TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`
 one-line edits outside its schema directory and requires the same GitHub requests, with the diff
 served, refused as too large, and naming pure renames. It covers an auto-plan when the PR opens and
 when a push lands, a plan command, and a plan command in a repository whose tree GitHub truncates.
+The merge gate's re-plan of another open PR decides from stored plans whether to post a plan
+comment (`replanChangedShownPlan` in `pkg/webhook/merge_gate_plan_comment.go`);
+`pkg/webhook/merge_gate_plan_comment_integration_test.go` pins the requests a comment adds and
+requires an unchanged re-plan to send none.
 
 ### AV-16: Applies that wait on a person never wait on each other
 
@@ -2233,7 +2237,9 @@ through, taken at the head as well as the base (`SchemaPathsChangedSinceMergeBas
 `pkg/github/client.go`), stops on GitHub read uncertainty, and takes no `allowUnsafe` argument to
 waive with. A plan whose base is newer, or could not be checked, is never suppressed:
 `planCommentUpToDate` and the auto-plan publication path in `pkg/webhook/plan.go` post it in place
-of the visible comment.
+of the visible comment. The merge gate's re-plan of another PR posts in place of the visible
+comment when its changes differ from the plan behind it, or when SchemaBot cannot tell which plan
+that is (`postPlanCommentWhenReplanChanged` in `pkg/webhook/merge_gate_plan_comment.go`).
 
 ### RV-3: Consent is explicit, specific, and re-checked
 

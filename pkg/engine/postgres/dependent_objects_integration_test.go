@@ -62,7 +62,7 @@ func TestEngineApplyDropOfAColumnAPublicationNames(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.False(t, outcomes[0].Retryable, "the reviewed plan no longer matches the target, so a retry meets the same refusal")
-	assert.Equal(t, `the object the planned drop on "orders" removes changed after planning; re-plan against the current schema`, outcomes[0].ErrorMessage)
+	assert.Equal(t, `the object the planned drop on "orders" removes changed after planning. Re-plan against the current schema`, outcomes[0].ErrorMessage)
 
 	var columns int
 	require.NoError(t, db.QueryRowContext(t.Context(),

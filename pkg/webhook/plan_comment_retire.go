@@ -33,6 +33,12 @@ type planCommentSlot struct {
 	// PlanIDs names the stored plans the comment renders, which are recorded
 	// as shown once the comment posts.
 	PlanIDs []string
+	// UnlessNewerPlanThan, when set, is the stored plan the comment renders,
+	// and the comment posts only while no plan of the same database and
+	// environment stored after it has begun posting its own comment. A plan
+	// that a newer one made obsolete then never posts last and retires the
+	// newer comment (see newerPlanBeganPosting).
+	UnlessNewerPlanThan *storage.Plan
 }
 
 // environmentScope canonicalizes the slot's environments (sorted,
@@ -71,6 +77,7 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 		return
 	}
 
+	verifyStart := time.Now()
 	info, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
 		h.logger.Error("could not verify plan comment target", "repo", repo, "pr", pr, "error", err)
@@ -104,18 +111,48 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 		h.postComment(repo, pr, installationID, body)
 		return
 	}
+	if slot.UnlessNewerPlanThan != nil && h.newerPlanBeganPosting(ctx, slot.UnlessNewerPlanThan) {
+		return
+	}
+
+	verifyMS := time.Since(verifyStart).Milliseconds()
 
 	var nodeID string
+	var postedBytes int
+	var fitMS, createMS int64
+	var postAttempted bool
+	publishStart := time.Now()
 	commentID, err := h.publishPlans(ctx, slot.PlanIDs, func() (int64, error) {
-		id, node, postErr := client.CreateIssueComment(ctx, repo, pr, h.renderPRComment(repo, pr, slot.soleEnvironment(), body))
+		postAttempted = true
+		fitStart := time.Now()
+		fitted := h.renderPRComment(repo, pr, slot.soleEnvironment(), body)
+		fitMS, postedBytes = time.Since(fitStart).Milliseconds(), len(fitted)
+		createStart := time.Now()
+		id, node, postErr := client.CreateIssueComment(ctx, repo, pr, fitted)
+		createMS = time.Since(createStart).Milliseconds()
 		nodeID = node
 		return id, postErr
 	}, "repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType, "head_sha", slot.HeadSHA)
+	publishMS := time.Since(publishStart).Milliseconds()
 	if err != nil {
-		h.logger.Error("failed to post plan comment",
-			"repo", repo, "pr", pr, "installation_id", installationID, "error", err)
+		attrs := []any{"repo", repo, "pr", pr, "installation_id", installationID,
+			"rendered_bytes", len(body), "post_attempted", postAttempted, "verify_ms", verifyMS}
+		if postAttempted {
+			// Only a post that ran has fit and create timings; a zero would
+			// otherwise read as a fast GitHub call.
+			attrs = append(attrs, "posted_bytes", postedBytes, "fit_ms", fitMS, "create_ms", createMS)
+		}
+		h.logger.Error("failed to post plan comment", append(attrs, "publish_ms", publishMS, "error", err)...)
 		return
 	}
+	// verify_ms is the PR re-read that proves the head current plus the check
+	// that the PR's target is still eligible, fit_ms the check against
+	// GitHub's size cap, create_ms the GitHub call itself, and publish_ms all
+	// of publishing, including recording the plans as posted.
+	h.logger.Info("plan comment posted",
+		"repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType,
+		"head_sha", slot.HeadSHA, "comment_id", commentID, "rendered_bytes", len(body), "posted_bytes", postedBytes,
+		"verify_ms", verifyMS, "fit_ms", fitMS, "create_ms", createMS, "publish_ms", publishMS)
 
 	posted := &storage.PlanComment{
 		Repository:       repo,

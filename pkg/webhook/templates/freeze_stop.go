@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // maxStoppedByFreezeReason bounds the freeze reason a stopped comment quotes.
@@ -21,7 +22,7 @@ func StoppedByFreezeNote(freeze *apitypes.FreezeStopRef) string {
 	if freeze == nil || freeze.ID == "" {
 		return ""
 	}
-	note := "Stopped by freeze " + inlineCode(freeze.ID)
+	note := "Stopped by freeze " + ui.CodeSpan(freeze.ID)
 	if reason := RedactedReason(freeze.Reason, maxStoppedByFreezeReason); reason != "" {
 		note += " (" + markdownReason(reason) + ")"
 	}
