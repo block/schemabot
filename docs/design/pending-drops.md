@@ -78,14 +78,14 @@ uses the table loses those writes, as it would without pending drops.
 In split mode, with two data planes and three databases on two servers:
 
 ```
- ┌─────────┐  HTTP  ┌─────────────────────────────┐      ┌─────────────────────┐
- │ CLI     ├───────►│ control plane               ├─────►│ SchemaBot storage   │
- └─────────┘        │                             │      │                     │
-                    │ pending drops API           │      │ applies             │
-                    │ pending drop drivers        │      │ apply_operations    │
-                    └──────────────┬──────────────┘      │ pending_drops       │
-                                   │                     │ pending_drop_copies │
-                                   │                     └─────────────────────┘
+ ┌─────────┐  HTTP  ┌─────────────────────────────┐      ┌──────────────────────┐
+ │ CLI     ├───────►│ control plane               ├─────►│ SchemaBot storage    │
+ └─────────┘        │                             │      │                      │
+                    │ pending drops API           │      │ applies              │
+                    │ pending drop drivers        │      │ apply_operations     │
+                    └──────────────┬──────────────┘      │ pending_drops        │
+                                   │                     │ pending_drop_targets │
+                                   │                     └──────────────────────┘
                                    │ Tern RPC: ListPendingDrops,
                                    │ RestorePendingDrop, DropPendingDrop
                                    │
@@ -106,7 +106,7 @@ In split mode, with two data planes and three databases on two servers:
 
 - **The CLI** talks only to the control plane's HTTP API.
 - **The control plane** decides who may list or restore what, and when a copy
-  is due. Its storage holds every pending drop and its copies, next to
+  is due. Its storage holds every pending drop and its targets, next to
   `applies`. Its drivers claim a drop under a lease, the way they claim an
   apply, and run each restore, confirmation, and expiry drop to the end.
 - **A data plane** is the only process that connects to a target. It runs every
@@ -404,7 +404,7 @@ drop and finishes the step. Two tables hold it, in the shape of `applies` and
  └──────────────────────────────┬──────────────────────────────┘
                                 │ one row per target
                                 ▼
- pending_drop_copies
+ pending_drop_targets
  ┌─────────────────────────────────────────────────────────────┐
  │ deployment        default                                   │
  │ target            app-staging                               │
@@ -420,9 +420,9 @@ drop and finishes the step. Two tables hold it, in the shape of `applies` and
 **The rows are written before the drop.** The ID is derived from the apply and
 the table, so the control plane knows every drop ID before anything runs. The
 transaction that creates an apply, its tasks, and its operations also writes a
-`pending_drops` row for each `DROP TABLE` task, and an `expected` copy for each
-target the apply runs on. A drop on 100 shards is one `pending_drops` row and
-100 copies. This is the rule the target log already follows, a record before
+`pending_drops` row for each `DROP TABLE` task, and an `expected` row in
+`pending_drop_targets` for each target the apply runs on. A drop on 100 shards
+is one `pending_drops` row and 100 target rows. This is the rule the target log already follows, a record before
 the rename, applied to SchemaBot's storage: no pod roll can leave a copy that
 SchemaBot has no row for.
 
@@ -432,7 +432,7 @@ no live lease is on it:
 
 | Claimable when | The driver |
 |---|---|
-| Its apply has settled and a copy is still `expected` | asks each such target for its copy, and records `quarantined` with the copy's name and time, or `never_moved` |
+| Its apply has settled and a target row is still `expected` | asks each such target for its copy, and records `quarantined` with the copy's name and time, or `never_moved` |
 | `request` is `restore` | restores every `quarantined` copy, then clears the request |
 | A `quarantined` copy is past its retention and no restore is requested | drops it through `DropPendingDrop` |
 
@@ -442,7 +442,7 @@ that need work, as the operator's claim query finds applies, and it is the
 only way a driver gets one.
 
 ```
-                    apply created: the drop row and its copies, one transaction
+                    apply created: the drop row and its targets, one transaction
                                    │
                                    ▼
              ┌───────────────────────────────────────────┐
@@ -646,7 +646,7 @@ with `Source: not recorded, so it cannot be restored`.
 A database whose environment lists several targets, such as one per shard, runs
 one apply across all of them. Each target is its own server, with its own
 `_pending_drops` and its own log, so a `DROP TABLE` in that apply leaves one copy
-on each, and storage holds one copy row for each. The apply below drops `orders`
+on each, and `pending_drop_targets` holds one row for each. The apply below drops `orders`
 from `app` in staging, which runs on 100 shards:
 
 ```
@@ -662,7 +662,7 @@ from `app` in staging, which runs on 100 shards:
  └────────────────┘ └────────────────┘ └────────────────┘ └────────────────┘
 
  pending_drops: one row, drop-3e9b0c7d21a4f586
- pending_drop_copies: 100 rows, one per shard
+ pending_drop_targets: 100 rows, one per shard
 ```
 
 - **One ID, one entry, one restore.** Every shard's log row carries the same
@@ -784,7 +784,7 @@ busy. `COPY_NOT_FOUND` marks the copy `missing`.
 
 The quarantine belongs to the server, but a copy belongs to the database that
 dropped it, and two deployments can reach one server with different retention.
-A copy row names the deployment and target its own apply ran on, so the
+A target row names the deployment and target its own apply ran on, so the
 retention and cleanup mode that govern it are always that deployment's.
 
 `PrunePendingDropRecords` deletes the log rows of copies that are restored,
@@ -803,7 +803,7 @@ A copy can sit in `_pending_drops` with no row in storage: one moved before the
 tables existed, one from a data plane older than them, or one someone moved by
 hand. A reconcile pass finds them. Once a day, one control-plane instance,
 elected by an advisory lock in storage, lists each distinct (environment,
-deployment, target) once and records a drop and a `quarantined` copy for each
+deployment, target) once and records a drop and a `quarantined` target row for each
 copy whose log names an apply SchemaBot knows. From then on the drivers handle
 it like any other. A copy with no log record, or whose apply SchemaBot does not
 know, is never dropped automatically: no deployment's retention is known to
@@ -910,7 +910,7 @@ render plans a target that holds copies in `_pending_drops` and asserts that no
 - **OW-1, OW-2, OW-6** (every drive runs under a claim, writes carry the
   current token, and there is one way to claim work). Extended: a pending drop
   is claimed by a claim query with `FOR UPDATE SKIP LOCKED` and a lease, every
-  write to it and its copies carries the lease token, and the claim query's
+  write to it and its targets carries the lease token, and the claim query's
   arms are the only way a driver gets one. The *Enforced:* lines gain the
   pending drop store.
 - **OW-10** (only drivers and elected reapers write to the target). Upheld: every
@@ -927,7 +927,7 @@ render plans a target that holds copies in `_pending_drops` and asserts that no
 - **AZ-2** (authorization fails closed at every tier). Upheld: listing is a
   read, restoring is a write, and a copy whose apply SchemaBot cannot find is
   refused rather than authorized against a guessed database.
-- **New, in the OW family:** a pending drop's copies change only under the
+- **New, in the OW family:** a pending drop's target rows change only under the
   lease of the drop that owns them, and a drop's rows are written in the same
   transaction as the apply that will drop the table. Added to
   `docs/invariants.md` by the layer that builds the tables.
@@ -943,7 +943,7 @@ Each layer is a draft PR under about a thousand lines, stacked with `gh stack`:
 4. Drop IDs, derived on the control plane and carried to every target.
 5. The `RestorePendingDrop` Tern RPC, with its check-only mode, marking the log
    row restored.
-6. The `pending_drops` and `pending_drop_copies` tables, written with the
+6. The `pending_drops` and `pending_drop_targets` tables, written with the
    apply, with the claim query, the lease, and the new invariant.
 7. The confirm arm: a driver records each copy once its apply settles.
 8. `POST /api/pending-drops/restore` and `schemabot pending-drops restore`, as
