@@ -321,10 +321,8 @@ drained on shutdown so a rolling deploy loses nothing. A row that proves unproce
 terminated visibly rather than retried forever or dropped in silence. *Enforced:* the durable
 webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` and
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
-(`pkg/storage/internal/sqlstore/webhook_events.go`). A re-driven `rollback` resumes from the plan,
-pin and comment progress its delivery's row records, under the row's lease, rather than planning
-and pinning again (`resumeRollbackCommand` and `postPinnedRollbackPlan` in
-`pkg/webhook/rollback.go`).
+(`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
+(`resumeRollbackCommand`, `pkg/webhook/rollback.go`).
 
 ### AV-8: Untrusted text never reaches operator surfaces raw
 
@@ -1033,10 +1031,9 @@ write that moves a failed apply to an active state (ST-1); a start on a stopped 
 operation holds a failed task is refused with that failure (`failedTaskRefusingStart`,
 `pkg/tern/local_control_resume.go`); and a rollback-confirm whose pinned rollback plan already
 produced an apply names that apply instead of storing another (`answerRollbackAlreadyConfirmed`,
-`pkg/webhook/rollback.go`). A re-driven rollback command never pins again, so it cannot replace the
-pin a confirm ran from (`resumeRollbackCommand` in `pkg/webhook/rollback.go`), and a rollback
-command's pin replaces only the pin it read before planning (`rollbackCommandCore`, over the
-conditional `LockStore.AcquireIfPendingPlanID`); storage refuses a second apply from a pinned rollback plan in the
+`pkg/webhook/rollback.go`); a rollback command never replaces a pin it did not read
+(`rollbackCommandCore` and `resumeRollbackCommand`, `pkg/webhook/rollback.go`); storage refuses
+a second apply from a pinned rollback plan in the
 transaction that creates it, so two concurrent confirms store one apply between them
 (`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
 An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
