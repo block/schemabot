@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
 	"github.com/block/spirit/pkg/utils"
@@ -20,9 +19,8 @@ import (
 )
 
 // releaseTestCleanup empties the target and the quarantine after the test. A
-// release deliberately leaves the live table behind and may leave preserved
-// copies in the quarantine, and the tests that plan against this database
-// expect to find only what they created themselves.
+// release deliberately leaves the live table behind, and the tests that plan
+// against this database expect to find only what they created themselves.
 func releaseTestCleanup(t *testing.T, db *sql.DB, tables ...string) {
 	t.Helper()
 	dropTablesOnCleanup(t, db, tables...)
@@ -34,8 +32,7 @@ func releaseTestCleanup(t *testing.T, db *sql.DB, tables ...string) {
 	})
 }
 
-// seedArtifact creates an artifact table with the given number of rows so a
-// test can tell a preserved copy from an empty stand-in.
+// seedArtifact creates an artifact table with the given number of rows.
 func seedArtifact(t *testing.T, db *sql.DB, name string, rows int) {
 	t.Helper()
 	_, err := db.ExecContext(t.Context(),
@@ -45,16 +42,6 @@ func seedArtifact(t *testing.T, db *sql.DB, name string, rows int) {
 		_, err := db.ExecContext(t.Context(), fmt.Sprintf("INSERT INTO %s VALUES ()", sqlescape.EscapeIdentifier(name)))
 		require.NoError(t, err, "seed artifact %s", name)
 	}
-}
-
-// quarantinedRowCount returns the number of rows in a quarantined table.
-func quarantinedRowCount(t *testing.T, db *sql.DB, name string) int {
-	t.Helper()
-	var count int
-	require.NoError(t, db.QueryRowContext(t.Context(),
-		fmt.Sprintf("SELECT COUNT(*) FROM %s.%s", sqlescape.EscapeIdentifier(pendingdrops.Database), sqlescape.EscapeIdentifier(name)),
-	).Scan(&count), "count rows in quarantined %s", name)
-	return count
 }
 
 // tablesIn returns every table in a schema, so a test can assert on what a
@@ -87,11 +74,11 @@ func quarantineDatabaseExists(t *testing.T, db *sql.DB) bool {
 	return count > 0
 }
 
-// Cancelling a schema change that stopped before cutover leaves only the shadow
-// table it was copying into. Those rows are preserved in the quarantine so the
-// work stays recoverable, the checkpoints describing a copy that no longer
-// exists are dropped, and the user's live table is untouched.
-func TestEngine_ReleaseCancelledArtifacts_PreCutoverPreservesCopy(t *testing.T) {
+// Cancelling a schema change that stopped before cutover leaves the shadow
+// table it was copying into and the checkpoints describing the copy. The live
+// table still holds every row, so the shadow table is dropped outright with the
+// checkpoints, the space is free at once, and nothing goes to the quarantine.
+func TestEngine_ReleaseCancelledArtifacts_PreCutoverDropsCopy(t *testing.T) {
 	dsn, db := setupTestMySQL(t)
 	cleanupTables(t, db)
 	cleanupPendingDropsDB(t, db)
@@ -114,35 +101,24 @@ func TestEngine_ReleaseCancelledArtifacts_PreCutoverPreservesCopy(t *testing.T) 
 	require.NotNil(t, result)
 
 	assert.True(t, tableExists(t, db, baseTable), "the live table must be left alone")
-	assert.False(t, tableExists(t, db, utils.NewTableName(baseTable)), "the shadow table must leave the target")
-
-	require.Len(t, result.Preserved, 1, "only the shadow table holds rows before cutover")
-	assert.Equal(t, "testdb."+utils.NewTableName(baseTable), result.Preserved[0].Source)
-
-	quarantined := listQuarantinedTables(t, db)
-	require.Len(t, quarantined, 1)
-	assert.Contains(t, quarantined[0], utils.NewTableName(baseTable))
-	assert.Equal(t, pendingdrops.Database+"."+quarantined[0], result.Preserved[0].Destination)
-	quarantinedAt, ok := pendingdrops.ParseTimestamp(quarantined[0])
-	require.True(t, ok, "quarantined name %q must carry a parseable timestamp", quarantined[0])
-	assert.WithinDuration(t, time.Now(), quarantinedAt, time.Minute)
-	assert.Equal(t, 7, quarantinedRowCount(t, db, quarantined[0]), "the copied rows must survive")
-
 	assert.ElementsMatch(t, []string{
+		"testdb." + utils.NewTableName(baseTable),
 		"testdb." + utils.CheckpointTableName(baseTable),
 		"testdb." + sharedCheckpointTable,
 		"testdb." + deferredCutoverSentinelTable,
 	}, result.Discarded)
 	for _, qualified := range result.Discarded {
 		name := strings.TrimPrefix(qualified, "testdb.")
-		assert.False(t, tableExists(t, db, name), "metadata artifact should be dropped: %s", qualified)
+		assert.False(t, tableExists(t, db, name), "artifact should be dropped: %s", qualified)
 	}
+	assert.False(t, quarantineDatabaseExists(t, db), "a cancelled copy is dropped, not quarantined")
 }
 
-// A schema change cancelled after its tables were swapped leaves both the
-// shadow table and the original it replaced. Both hold rows, so both are
-// preserved in the same move.
-func TestEngine_ReleaseCancelledArtifacts_PostCutoverPreservesBothCopies(t *testing.T) {
+// In an apply of several tables, a table whose cutover completed before another
+// table was cancelled can leave the original it swapped out. The release drops
+// it outright with the shadow table, the way every completed cutover drops its
+// original.
+func TestEngine_ReleaseCancelledArtifacts_PostCutoverDropsBothTables(t *testing.T) {
 	dsn, db := setupTestMySQL(t)
 	cleanupTables(t, db)
 	cleanupPendingDropsDB(t, db)
@@ -162,94 +138,13 @@ func TestEngine_ReleaseCancelledArtifacts_PostCutoverPreservesBothCopies(t *test
 	require.NoError(t, err, "ReleaseCancelledArtifacts()")
 
 	assert.True(t, tableExists(t, db, baseTable), "the live table must be left alone")
-	require.Len(t, result.Preserved, 2)
-	assert.ElementsMatch(t, []string{
+	assert.Equal(t, []string{
 		"testdb." + utils.NewTableName(baseTable),
 		"testdb." + utils.OldTableName(baseTable),
-	}, []string{result.Preserved[0].Source, result.Preserved[1].Source})
-
-	quarantined := listQuarantinedTables(t, db)
-	require.Len(t, quarantined, 2)
-	rowCounts := map[string]int{}
-	for _, name := range quarantined {
-		rowCounts[name] = quarantinedRowCount(t, db, name)
-	}
-	assert.ElementsMatch(t, []int{5, 9}, []int{rowCounts[quarantined[0]], rowCounts[quarantined[1]]},
-		"both copies keep their rows")
-}
-
-// Spirit's `_<table>_new` and `_<table>_old` names for a 44-character table
-// are both 49 characters. Shortened to fit MySQL's 64-character limit behind
-// the timestamp prefix, the two used to become the same quarantine name, and
-// MySQL refused the RENAME that would have preserved them, so a cancelled
-// post-cutover change on such a table could never be released. Each copy now
-// gets its own name and keeps its rows.
-func TestEngine_ReleaseCancelledArtifacts_PostCutoverLongNamesGetDistinctCopies(t *testing.T) {
-	dsn, db := setupTestMySQL(t)
-	cleanupTables(t, db)
-	cleanupPendingDropsDB(t, db)
-
-	baseTable := strings.Repeat("t", 44)
-	releaseTestCleanup(t, db, baseTable)
-	seedArtifact(t, db, baseTable, 2)
-	seedArtifact(t, db, utils.NewTableName(baseTable), 5)
-	seedArtifact(t, db, utils.OldTableName(baseTable), 9)
-
-	eng := New(Config{})
-	result, err := eng.ReleaseCancelledArtifacts(t.Context(), &engine.ReleaseArtifactsRequest{
-		Database:    "testdb",
-		Tables:      []string{baseTable},
-		Credentials: &engine.Credentials{DSN: dsn},
-	})
-	require.NoError(t, err, "ReleaseCancelledArtifacts()")
-
-	assert.True(t, tableExists(t, db, baseTable), "the live table must be left alone")
-	require.Len(t, result.Preserved, 2)
-	assert.NotEqual(t, result.Preserved[0].Destination, result.Preserved[1].Destination,
-		"each copy must be quarantined under its own name")
-
-	quarantined := listQuarantinedTables(t, db)
-	require.Len(t, quarantined, 2)
-	rowCounts := map[string]int{}
-	for _, name := range quarantined {
-		rowCounts[name] = quarantinedRowCount(t, db, name)
-	}
-	assert.ElementsMatch(t, []int{5, 9}, []int{rowCounts[quarantined[0]], rowCounts[quarantined[1]]},
-		"both copies keep their rows")
-}
-
-// A deployment that runs no quarantine also runs no cleaner to empty one, so
-// preserving a copy there would strand it in a database nothing ever sweeps.
-// The copy is dropped outright instead, the same disposal the deployment chose
-// for tables an operator asked to delete.
-func TestEngine_ReleaseCancelledArtifacts_QuarantineDisabledDropsCopy(t *testing.T) {
-	dsn, db := setupTestMySQL(t)
-	cleanupTables(t, db)
-	cleanupPendingDropsDB(t, db)
-
-	const baseTable = "shipments"
-	releaseTestCleanup(t, db, baseTable)
-	seedArtifact(t, db, baseTable, 1)
-	seedArtifact(t, db, utils.NewTableName(baseTable), 4)
-	seedArtifact(t, db, utils.CheckpointTableName(baseTable), 1)
-
-	eng := New(Config{DisablePendingDrops: true})
-	result, err := eng.ReleaseCancelledArtifacts(t.Context(), &engine.ReleaseArtifactsRequest{
-		Database:    "testdb",
-		Tables:      []string{baseTable},
-		Credentials: &engine.Credentials{DSN: dsn},
-	})
-	require.NoError(t, err, "ReleaseCancelledArtifacts()")
-
-	assert.True(t, tableExists(t, db, baseTable), "the live table must be left alone")
-	assert.False(t, tableExists(t, db, utils.NewTableName(baseTable)), "the shadow table must be dropped")
-	assert.Empty(t, result.Preserved, "nothing is preserved where the quarantine is off")
-	assert.ElementsMatch(t, []string{
-		"testdb." + utils.NewTableName(baseTable),
-		"testdb." + utils.CheckpointTableName(baseTable),
 	}, result.Discarded)
-	assert.False(t, quarantineDatabaseExists(t, db),
-		"no quarantine database should be created when the quarantine is disabled")
+	assert.False(t, tableExists(t, db, utils.NewTableName(baseTable)), "the shadow table must be dropped")
+	assert.False(t, tableExists(t, db, utils.OldTableName(baseTable)), "the swapped-out original must be dropped")
+	assert.False(t, quarantineDatabaseExists(t, db), "a cancelled copy is dropped, not quarantined")
 }
 
 // Releasing a target that carries no artifacts succeeds and touches nothing, so
@@ -273,7 +168,6 @@ func TestEngine_ReleaseCancelledArtifacts_NothingToRelease(t *testing.T) {
 	require.NoError(t, err, "ReleaseCancelledArtifacts()")
 
 	assert.True(t, tableExists(t, db, baseTable), "the live table must be left alone")
-	assert.Empty(t, result.Preserved)
 	assert.Empty(t, result.Discarded)
 	assert.False(t, quarantineDatabaseExists(t, db),
 		"a release with nothing to preserve must not create the quarantine database")
@@ -305,9 +199,8 @@ func TestEngine_ReleaseCancelledArtifacts_LeavesUnnamedTablesAlone(t *testing.T)
 	})
 	require.NoError(t, err, "ReleaseCancelledArtifacts()")
 
-	require.Len(t, result.Preserved, 1, "only the named table's copy is reclaimed")
-	assert.Equal(t, "testdb."+utils.NewTableName(named), result.Preserved[0].Source)
-	assert.Empty(t, result.Discarded, "the named table left no metadata behind")
+	assert.Equal(t, []string{"testdb." + utils.NewTableName(named)}, result.Discarded,
+		"only the named table's copy is reclaimed")
 
 	for _, survivor := range []string{
 		named,
@@ -319,10 +212,6 @@ func TestEngine_ReleaseCancelledArtifacts_LeavesUnnamedTablesAlone(t *testing.T)
 		assert.True(t, tableExists(t, db, survivor),
 			"a release must not reach %s: it was not named", survivor)
 	}
-
-	quarantined := listQuarantinedTables(t, db)
-	require.Len(t, quarantined, 1, "only the named table's copy is quarantined")
-	assert.Contains(t, quarantined[0], utils.NewTableName(named))
 }
 
 // A release leaves the schema exactly as it found it apart from the artifacts
@@ -465,9 +354,8 @@ func TestEngine_ReleaseCancelledArtifacts_StaysInItsOwnSchema(t *testing.T) {
 		"the target schema's own sentinel is reclaimed")
 }
 
-// A caller that names the same table twice reclaims its artifacts once. The
-// quarantine move is a single atomic RENAME, so a source repeated within it
-// would fail the whole release and leave every artifact on the target.
+// A caller that names the same table twice reclaims its artifacts once, and
+// the release reports each dropped table once.
 func TestEngine_ReleaseCancelledArtifacts_RepeatedTableReleasedOnce(t *testing.T) {
 	dsn, db := setupTestMySQL(t)
 	cleanupTables(t, db)
@@ -488,16 +376,13 @@ func TestEngine_ReleaseCancelledArtifacts_RepeatedTableReleasedOnce(t *testing.T
 	require.NoError(t, err, "ReleaseCancelledArtifacts()")
 	require.NotNil(t, result)
 
-	require.Len(t, result.Preserved, 1, "the copy must be preserved exactly once")
-	assert.Equal(t, "testdb."+utils.NewTableName(baseTable), result.Preserved[0].Source)
-	assert.Equal(t, []string{"testdb." + utils.CheckpointTableName(baseTable)}, result.Discarded)
+	assert.Equal(t, []string{
+		"testdb." + utils.NewTableName(baseTable),
+		"testdb." + utils.CheckpointTableName(baseTable),
+	}, result.Discarded)
 
 	assert.True(t, tableExists(t, db, baseTable), "the live table must be left alone")
-	assert.False(t, tableExists(t, db, utils.NewTableName(baseTable)), "the shadow table must leave the target")
-
-	quarantined := listQuarantinedTables(t, db)
-	require.Len(t, quarantined, 1)
-	assert.Equal(t, 5, quarantinedRowCount(t, db, quarantined[0]), "the copied rows must survive")
+	assert.False(t, tableExists(t, db, utils.NewTableName(baseTable)), "the shadow table must be dropped")
 }
 
 // The schema-scoped artifacts are shared by every schema change in the schema,
@@ -552,9 +437,10 @@ func TestEngine_ReleaseCancelledArtifacts_RetainsSharedMetadataWhileTheSchemaIsB
 
 	// Retention is scoped to what another schema change could own. Everything
 	// derived from the cancelled change's own tables is still reclaimed.
-	assert.Equal(t, []string{"testdb." + utils.CheckpointTableName(cancelled)}, result.Discarded)
-	require.Len(t, result.Preserved, 1)
-	assert.Equal(t, "testdb."+utils.NewTableName(cancelled), result.Preserved[0].Source)
+	assert.Equal(t, []string{
+		"testdb." + utils.NewTableName(cancelled),
+		"testdb." + utils.CheckpointTableName(cancelled),
+	}, result.Discarded)
 
 	for _, name := range []string{utils.NewTableName(live), utils.CheckpointTableName(live)} {
 		_, err := db.ExecContext(t.Context(), fmt.Sprintf("DROP TABLE %s", sqlescape.EscapeIdentifier(name)))
@@ -588,44 +474,9 @@ func pinArtifact(t *testing.T, db *sql.DB, artifact string) {
 	dropTablesOnCleanup(t, db, holder)
 }
 
-// A release that fails after moving the copy into the quarantine still reports
-// where the copy went. Reporting only the error would tell an operator the copy
-// was left in place, and they would look for it where it no longer is.
-func TestEngine_ReleaseCancelledArtifacts_FailureAfterPreservingReportsTheCopy(t *testing.T) {
-	dsn, db := setupTestMySQL(t)
-	cleanupTables(t, db)
-	cleanupPendingDropsDB(t, db)
-
-	const baseTable = "invoices"
-	checkpoint := utils.CheckpointTableName(baseTable)
-	releaseTestCleanup(t, db, baseTable, checkpoint)
-	seedArtifact(t, db, baseTable, 1)
-	seedArtifact(t, db, utils.NewTableName(baseTable), 5)
-	seedArtifact(t, db, checkpoint, 1)
-	pinArtifact(t, db, checkpoint)
-
-	eng := New(Config{})
-	result, err := eng.ReleaseCancelledArtifacts(t.Context(), &engine.ReleaseArtifactsRequest{
-		Database:    "testdb",
-		Tables:      []string{baseTable},
-		Credentials: &engine.Credentials{DSN: dsn},
-	})
-	require.Error(t, err, "dropping the pinned checkpoint must fail the release")
-	assert.Contains(t, err.Error(), "testdb."+checkpoint, "the error must name the artifact it could not drop")
-	require.NotNil(t, result, "a release that moved the copy must say so alongside its error")
-
-	quarantined := listQuarantinedTables(t, db)
-	require.Len(t, quarantined, 1, "the copy must have reached the quarantine before the failure")
-	require.Len(t, result.Preserved, 1)
-	assert.Equal(t, "testdb."+utils.NewTableName(baseTable), result.Preserved[0].Source)
-	assert.Equal(t, pendingdrops.Database+"."+quarantined[0], result.Preserved[0].Destination)
-	assert.Equal(t, 5, quarantinedRowCount(t, db, quarantined[0]), "the copied rows must survive")
-	assert.Empty(t, result.Discarded, "the only table it tried to drop was the pinned one")
-	assert.True(t, tableExists(t, db, checkpoint), "the pinned checkpoint must still be on the target")
-}
-
-// Where the quarantine is off, a release that fails part-way still reports the
-// tables it had already dropped, since they are gone either way.
+// A release that fails part-way still reports the tables it had already
+// dropped, since they are gone either way. Reporting only the error would tell
+// an operator the shadow table was left in place.
 func TestEngine_ReleaseCancelledArtifacts_FailureAfterDroppingReportsTheDrops(t *testing.T) {
 	dsn, db := setupTestMySQL(t)
 	cleanupTables(t, db)
@@ -639,17 +490,17 @@ func TestEngine_ReleaseCancelledArtifacts_FailureAfterDroppingReportsTheDrops(t 
 	seedArtifact(t, db, checkpoint, 1)
 	pinArtifact(t, db, checkpoint)
 
-	eng := New(Config{DisablePendingDrops: true})
+	eng := New(Config{})
 	result, err := eng.ReleaseCancelledArtifacts(t.Context(), &engine.ReleaseArtifactsRequest{
 		Database:    "testdb",
 		Tables:      []string{baseTable},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
 	require.Error(t, err, "dropping the pinned checkpoint must fail the release")
+	assert.Contains(t, err.Error(), "testdb."+checkpoint, "the error must name the artifact it could not drop")
 	require.NotNil(t, result, "a release that dropped tables must say so alongside its error")
 
 	assert.False(t, tableExists(t, db, utils.NewTableName(baseTable)), "the shadow table was dropped before the failure")
 	assert.Equal(t, []string{"testdb." + utils.NewTableName(baseTable)}, result.Discarded)
-	assert.Empty(t, result.Preserved)
 	assert.True(t, tableExists(t, db, checkpoint), "the pinned checkpoint must still be on the target")
 }
