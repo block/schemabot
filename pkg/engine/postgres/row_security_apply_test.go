@@ -193,6 +193,23 @@ func TestDeniedCommands(t *testing.T) {
 	}
 }
 
+// A change that takes access away carries two findings: review the
+// replacement, and what the lost access does to the application. The plan
+// shows each on its own line.
+func TestRowSecurityUnsafeReasonListsTheDenialAsItsOwnFinding(t *testing.T) {
+	owners := schemadiff.RowSecurity{Enabled: true, Policies: []schemadiff.Policy{{Name: "owners", Command: schemadiff.PolicyAll, Permissive: true}}}
+	editors := schemadiff.RowSecurity{Enabled: true, Policies: []schemadiff.Policy{
+		{Name: "readers", Command: schemadiff.PolicySelect, Permissive: true},
+		{Name: "writers", Command: schemadiff.PolicyInsert, Permissive: true},
+		{Name: "editors", Command: schemadiff.PolicyUpdate, Permissive: true}}}
+	assert.Equal(t, []string{
+		"Row security changes alter who can access rows, so review the complete policy and settings replacement",
+		"after this change no permissive policy grants DELETE, so every role subject to row security changes no rows with its deletes: if the application runs it, declare a permissive policy for it in the same file",
+	}, ui.LintReasons(rowSecurityUnsafeReason(owners, editors)))
+	assert.Equal(t, []string{"Row security changes alter who can access rows, so review the complete policy and settings replacement"},
+		ui.LintReasons(rowSecurityUnsafeReason(owners, owners)), "a change that takes nothing away is one finding")
+}
+
 // The warning names only what the change takes away: a table that already
 // grants only SELECT is not warned again on every policy edit, while
 // dropping its policy for ALL leaves writes denied, which it names.

@@ -2446,11 +2446,11 @@ func rewriteRequiredReason(guidance suggest.Guidance, table string) (string, boo
 	case suggest.GuidanceAddColumnThenConstraint:
 		reason = "adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change"
 	case suggest.GuidancePrevalidatedCheck:
-		reason = "attaches a partition, which scans it while the parent table is locked. Outside SchemaBot, add a CHECK constraint to the partition that matches its bound as NOT VALID and commit it. Then validate it in its own transaction and plan again. Drop that CHECK once the partition is attached"
+		reason = "attaches a partition, which scans it while the parent table is locked. Outside SchemaBot, add a `CHECK` constraint to the partition that matches its bound as `NOT VALID` and commit it. Then validate it in its own transaction and plan again. Drop that `CHECK` once the partition is attached"
 	case suggest.GuidanceNotNullScaffold:
-		reason = "sets NOT NULL, which scans the table while it is locked. Outside SchemaBot, add a CHECK (column IS NOT NULL) constraint as NOT VALID and commit it. Then validate it in its own transaction and plan again"
+		reason = "sets `NOT NULL`, which scans the table while it is locked. Outside SchemaBot, add a `CHECK (column IS NOT NULL)` constraint as `NOT VALID` and commit it. Then validate it in its own transaction and plan again"
 	case suggest.GuidanceNameConstraintThenValidate:
-		reason = "adds a constraint, which checks every row while the table is locked. Outside SchemaBot, add the constraint with a name as NOT VALID and commit it. Then validate it in its own transaction and plan again"
+		reason = "adds a constraint, which checks every row while the table is locked. Outside SchemaBot, add the constraint with a name as `NOT VALID` and commit it. Then validate it in its own transaction and plan again"
 	case suggest.GuidanceUniqueIndexThenConstraint:
 		reason = "adds a primary key or unique constraint, which builds its index while the table is locked. Outside SchemaBot, build a unique index on the same columns with CREATE UNIQUE INDEX CONCURRENTLY, keeping the statement's INCLUDE, NULLS NOT DISTINCT, WITH (...) and TABLESPACE. Attach it with ADD CONSTRAINT ... USING INDEX, keeping any DEFERRABLE and INITIALLY DEFERRED, then plan again"
 	case suggest.GuidanceExpandContractColumn:

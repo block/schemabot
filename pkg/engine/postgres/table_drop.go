@@ -19,7 +19,6 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/schema"
-	"github.com/block/schemabot/pkg/ui"
 )
 
 // reviewedTableDropMetadataKey is the engine.TableChange.Metadata key under
@@ -87,7 +86,7 @@ func planTableDrops(namespace string, models map[string]schemadiff.Model, refuse
 	for name, reasons := range blocked {
 		causes := slices.Clone(reasons)
 		if !hierarchy[name] {
-			causes[0] = undeclaredTablePreamble(namespace, name) + ". " + ui.CapitalizeFirst(causes[0])
+			causes[0] = undeclaredTablePreamble(namespace, name) + nextSentence(causes[0])
 		}
 		plan.blocked[name] = causes
 	}

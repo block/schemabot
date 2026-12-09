@@ -337,7 +337,7 @@ func TestClassifyRefusal(t *testing.T) {
 				nameValidationBound(&executor.BudgetError{Cause: executor.CauseStatement, Budget: 36 * time.Hour}, "orders_user_id_fkey", 36*time.Hour)),
 			wantReason: "validation-bound-exceeded",
 			wantDetail: []string{
-				`constraint "orders_user_id_fkey" ran past postgres.validate_max_duration (36h0m0s). It stays NOT VALID and checks new writes only`,
+				"constraint \"orders_user_id_fkey\" ran past postgres.validate_max_duration (36h0m0s). It stays `NOT VALID` and checks new writes only",
 				"Raise postgres.validate_max_duration and re-run",
 			},
 			wantNotDetail: []string{"statement budget", replanRemedy},
@@ -2633,7 +2633,7 @@ func TestCancelOfAValidationNamesItsBound(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, engine.IsUnsupportedOperation(err))
 	assert.True(t, engine.DeclinesRunningStepOnly(err), "the decline speaks for the running validation, so a queued step can still be cancelled")
-	assert.Equal(t, "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint NOT VALID if the scan runs out of time", err.Error())
+	assert.Equal(t, "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1d, and leaves the constraint `NOT VALID` if the scan runs out of time", err.Error())
 	assert.Equal(t, engine.StateRunning, pollProgress(t, eng, key).State, "a refused cancel leaves the validation running")
 
 	ctx, cancel := context.WithTimeout(t.Context(), backgroundApplyDeadline)

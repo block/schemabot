@@ -2215,7 +2215,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// Setting the column NOT NULL would validate the constraint under
 		// ACCESS EXCLUSIVE; validating it first takes a weaker lock.
 		return &refusal{reason: "attach-partition-not-null-not-valid",
-			cause:  fmt.Sprintf("a NOT VALID not-null constraint on the table to attach to %s would be validated under an exclusive lock", quotedTable(table)),
+			cause:  fmt.Sprintf("a `NOT VALID` not-null constraint on the table to attach to %s would be validated under an exclusive lock", quotedTable(table)),
 			remedy: "validate the constraint on the table, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionColumnRowType:
 		return &refusal{reason: "attach-partition-column-row-type",
@@ -3993,7 +3993,7 @@ type validationBoundError struct {
 // that follows it fit inside the status listing's kept width and the listing
 // still says what to do.
 func (e *validationBoundError) Error() string {
-	return fmt.Sprintf("constraint %s ran past %s (%s). It stays NOT VALID and checks new writes only",
+	return fmt.Sprintf("constraint %s ran past %s (%s). It stays `NOT VALID` and checks new writes only",
 		boundedQuote(e.constraint, quotedTableWidth), validationBoundOption, e.bound)
 }
 

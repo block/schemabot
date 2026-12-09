@@ -17,7 +17,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/schemabot/pkg/engine"
-	"github.com/block/schemabot/pkg/ui"
 )
 
 // Table-only definitions use the ordinary planner. Managed RLS definitions
@@ -112,7 +111,7 @@ func plannerRefusal(namespace, filename, object string, err error) error {
 		// worded here.
 		message := fmt.Sprintf("the database role SchemaBot connects as lacks a grant planning needs. Run `%s`, then plan again", privilegeErr.Grant)
 		if privilegeErr.Hint != "" {
-			message += ". " + ui.CapitalizeFirst(privilegeErr.Hint)
+			message += nextSentence(privilegeErr.Hint)
 		}
 		return &engine.PlanRefusedError{Err: &engine.OperatorMessage{Message: message, Err: err}}
 	}
