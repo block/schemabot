@@ -1597,7 +1597,8 @@ in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or ski
 arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
 a start, release or cutover command that finds an earlier request of its kind pending, a release
 only while the rollout is still paused, is recorded on it without re-arming it, even when that
-request has settled since (`joinPendingControlCommand`, `joinPendingCutoverCommand`)),
+request has settled since (`joinPendingControlCommand`, `joinPendingCutoverCommand`, which record it
+through `RecordCommandOnObserved` in `pkg/storage/internal/sqlstore/control_requests.go`)),
 and the cutover admission gate, which refuses a request against an apply already in a terminal
 state instead of recording it (`cutoverRequestReadiness`, `pkg/api/control_handlers.go`).
 

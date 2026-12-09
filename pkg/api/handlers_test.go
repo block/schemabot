@@ -615,19 +615,74 @@ type memoryControlRequestStore struct {
 func (s *memoryControlRequestStore) RequestPending(_ context.Context, req *storage.ApplyControlRequest) (*storage.ApplyControlRequest, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, existing := range s.requests {
-		if existing.ApplyID == req.ApplyID && existing.Operation == req.Operation {
-			if existing.Status == storage.ControlRequestPending {
-				return cloneControlRequest(existing), true, nil
-			}
-			existing.Status = storage.ControlRequestPending
-			existing.RequestedBy = req.RequestedBy
-			existing.ErrorMessage = ""
-			existing.Metadata = append(existing.Metadata[:0], req.Metadata...)
-			existing.CompletedAt = nil
-			existing.Revision++
+	return s.requestPendingLocked(req, "")
+}
+
+// RequestPendingCommand records req for the command it carries under the SQL
+// store's rules: a settled request that carries the command stays settled, a
+// command that finds its request pending joins it when it is the latest to
+// reach it, and a command that re-arms a settled request is recorded on it.
+func (s *memoryControlRequestStore) RequestPendingCommand(_ context.Context, req *storage.ApplyControlRequest) (*storage.ApplyControlRequest, bool, error) {
+	commandID, err := req.ControlCommandID()
+	if err != nil {
+		return nil, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing := s.latestLocked(req.ApplyID, req.Operation); existing != nil && existing.Status != storage.ControlRequestPending {
+		settled, err := existing.SettledByControlCommand(commandID)
+		if err != nil {
+			return nil, false, err
+		}
+		if settled {
 			return cloneControlRequest(existing), false, nil
 		}
+	}
+	return s.requestPendingLocked(req, commandID)
+}
+
+func (s *memoryControlRequestStore) latestLocked(applyID int64, operation storage.ControlOperation) *storage.ApplyControlRequest {
+	for _, req := range slices.Backward(s.requests) {
+		if req.ApplyID == applyID && req.Operation == operation {
+			return req
+		}
+	}
+	return nil
+}
+
+// requestPendingLocked records req as the SQL store does. A pending request is
+// returned as it stands, after recording commandID on it when commandID joins
+// it. Re-arming a settled request records req's metadata, except that a re-arm
+// naming no command (commandID empty) carries forward the command the settled
+// request already holds, so a later re-send of that command still finds the
+// request settled.
+func (s *memoryControlRequestStore) requestPendingLocked(req *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, bool, error) {
+	if existing := s.latestLocked(req.ApplyID, req.Operation); existing != nil {
+		if existing.Status == storage.ControlRequestPending {
+			if err := joinCommandLocked(existing, req, commandID); err != nil {
+				return nil, false, err
+			}
+			return cloneControlRequest(existing), true, nil
+		}
+		metadata := req.Metadata
+		if commandID == "" {
+			recorded, err := existing.ControlCommandID()
+			if err != nil {
+				return nil, false, err
+			}
+			if recorded != "" {
+				if metadata, err = storage.WithControlCommandID(metadata, recorded); err != nil {
+					return nil, false, err
+				}
+			}
+		}
+		existing.Status = storage.ControlRequestPending
+		existing.RequestedBy = req.RequestedBy
+		existing.ErrorMessage = ""
+		existing.Metadata = append([]byte(nil), metadata...)
+		existing.CompletedAt = nil
+		existing.Revision++
+		return cloneControlRequest(existing), false, nil
 	}
 	s.nextID++
 	stored := cloneControlRequest(req)
@@ -636,21 +691,62 @@ func (s *memoryControlRequestStore) RequestPending(_ context.Context, req *stora
 	return cloneControlRequest(stored), false, nil
 }
 
-func (s *memoryControlRequestStore) RequestPendingCommand(ctx context.Context, req *storage.ApplyControlRequest) (*storage.ApplyControlRequest, bool, error) {
-	commandID, err := req.ControlCommandID()
+// joinCommandLocked records commandID on the pending request existing when it
+// is the latest command to reach it. A cutover command that asks for other
+// operations than the pending request is bound to is not joining it.
+func joinCommandLocked(existing, req *storage.ApplyControlRequest, commandID string) error {
+	if commandID == "" {
+		return nil
+	}
+	pendingFor, err := existing.CutoverOperationIDs()
 	if err != nil {
-		return nil, false, err
+		return err
 	}
-	existing, err := s.GetByOperation(ctx, req.ApplyID, req.Operation)
+	requestedFor, err := req.CutoverOperationIDs()
 	if err != nil {
-		return nil, false, err
+		return err
 	}
-	if settled, err := existing.SettledByControlCommand(commandID); err != nil {
-		return nil, false, err
-	} else if settled {
-		return existing, false, nil
+	if !slices.Equal(pendingFor, requestedFor) {
+		return nil
 	}
-	return s.RequestPending(ctx, req)
+	take, err := existing.TakesControlCommand(commandID)
+	if err != nil || !take {
+		return err
+	}
+	metadata, err := storage.WithControlCommandID(existing.Metadata, commandID)
+	if err != nil {
+		return err
+	}
+	existing.Metadata = metadata
+	return nil
+}
+
+// RecordCommandOnObserved follows the SQL store: a request re-armed since the
+// caller read it is left alone, and otherwise the command is recorded on it
+// when it is the latest to reach it, in whatever status the request has now.
+func (s *memoryControlRequestStore) RecordCommandOnObserved(_ context.Context, applyID int64, operation storage.ControlOperation, observed int64, commandID string) (storage.CommandRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	req := s.latestLocked(applyID, operation)
+	if req == nil {
+		return storage.CommandRecord{Outcome: storage.CommandRequestMissing}, nil
+	}
+	if req.Revision != observed {
+		return storage.CommandRecord{Outcome: storage.CommandRevisionMoved, Request: cloneControlRequest(req)}, nil
+	}
+	take, err := req.TakesControlCommand(commandID)
+	if err != nil {
+		return storage.CommandRecord{}, err
+	}
+	if !take {
+		return storage.CommandRecord{Outcome: storage.CommandKept, Request: cloneControlRequest(req)}, nil
+	}
+	metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
+	if err != nil {
+		return storage.CommandRecord{}, err
+	}
+	req.Metadata = metadata
+	return storage.CommandRecord{Outcome: storage.CommandRecorded, Request: cloneControlRequest(req)}, nil
 }
 
 func (s *memoryControlRequestStore) RequestPendingSuperseding(ctx context.Context, req *storage.ApplyControlRequest, superseded storage.ControlOperation) (*storage.ApplyControlRequest, bool, error) {

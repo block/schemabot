@@ -1363,45 +1363,24 @@ func (s *Service) joinPendingCutoverCommand(ctx context.Context, controlStore st
 	if commandID == "" {
 		return nil, nil
 	}
-	var current *storage.ApplyControlRequest
-	recorded := false
-	found, err := controlStore.UpdateMetadata(ctx, apply.ID, storage.ControlOperationCutover, func(req *storage.ApplyControlRequest) ([]byte, error) {
-		// UpdateMetadata reruns this on a lock retry, so decide afresh each run.
-		current, recorded = req, false
-		if req.Revision != observed {
-			return nil, nil
-		}
-		take, err := req.TakesControlCommand(commandID)
-		if err != nil {
-			return nil, err
-		}
-		if !take {
-			return nil, nil
-		}
-		metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
-		if err != nil {
-			return nil, err
-		}
-		recorded = true
-		return metadata, nil
-	})
+	record, err := controlStore.RecordCommandOnObserved(ctx, apply.ID, storage.ControlOperationCutover, observed, commandID)
 	if err != nil {
 		return nil, fmt.Errorf("record command %s on the pending cutover control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
 	}
 	attrs := append(apply.LogAttrs(), "command_id", commandID, "observed_revision", observed)
 	switch {
-	case !found:
+	case record.Outcome == storage.CommandRequestMissing:
 		s.logger.Warn("pending cutover control request disappeared before this command could join it; answering as already requested without recording the command", attrs...)
 		return nil, nil
-	case current.Revision != observed:
+	case record.Outcome == storage.CommandRevisionMoved:
 		s.logger.Info("cutover control request was re-armed by a later cutover since this command read it; the command is not recorded on it",
-			append(attrs, "revision", current.Revision)...)
+			append(attrs, "revision", record.Request.Revision)...)
 		return nil, nil
-	case current.Status != storage.ControlRequestPending:
+	case record.Request.Status != storage.ControlRequestPending:
 		s.logger.Warn("cutover control request settled between this command's read and its join; answering the command with that outcome as already handled",
-			append(attrs, "status", current.Status, "recorded", recorded)...)
-		return current, nil
-	case recorded:
+			append(attrs, "status", record.Request.Status, "recorded", record.Outcome == storage.CommandRecorded)...)
+		return record.Request, nil
+	case record.Outcome == storage.CommandRecorded:
 		s.logger.Info("cutover command joined the pending cutover control request", attrs...)
 	default:
 		s.logger.Info("cutover command not recorded on the pending cutover control request: it carries the same, an earlier, or an unordered command", attrs...)
@@ -3423,44 +3402,24 @@ func (s *Service) joinPendingControlCommand(ctx context.Context, apply *storage.
 	if controlStore == nil {
 		return nil, fmt.Errorf("control request store is not available")
 	}
-	var current *storage.ApplyControlRequest
-	recorded := false
-	found, err := controlStore.UpdateMetadata(ctx, apply.ID, op, func(req *storage.ApplyControlRequest) ([]byte, error) {
-		current, recorded = req, false
-		if req.Revision != observed {
-			return nil, nil
-		}
-		take, err := req.TakesControlCommand(commandID)
-		if err != nil {
-			return nil, err
-		}
-		if !take {
-			return nil, nil
-		}
-		metadata, err := storage.WithControlCommandID(req.Metadata, commandID)
-		if err != nil {
-			return nil, err
-		}
-		recorded = true
-		return metadata, nil
-	})
+	record, err := controlStore.RecordCommandOnObserved(ctx, apply.ID, op, observed, commandID)
 	if err != nil {
 		return nil, fmt.Errorf("record command %s on the %s control request for apply %s: %w", commandID, op, apply.ApplyIdentifier, err)
 	}
 	attrs := append(apply.LogAttrs(), "operation", op, "command_id", commandID, "observed_revision", observed)
 	switch {
-	case !found:
+	case record.Outcome == storage.CommandRequestMissing:
 		s.logger.Warn("control request disappeared before this command could join it; a re-send of the command is handled as a new command", attrs...)
 		return nil, nil
-	case current.Revision != observed:
+	case record.Outcome == storage.CommandRevisionMoved:
 		s.logger.Info("control request was re-armed by a later request since this command read it; the command is not recorded on it",
-			append(attrs, "revision", current.Revision)...)
+			append(attrs, "revision", record.Request.Revision)...)
 		return nil, nil
-	case current.Status != storage.ControlRequestPending:
+	case record.Request.Status != storage.ControlRequestPending:
 		s.logger.Warn("control request settled between this command's read and its join; answering the command with that outcome as already handled",
-			append(attrs, "status", current.Status, "recorded", recorded)...)
-		return current, nil
-	case recorded:
+			append(attrs, "status", record.Request.Status, "recorded", record.Outcome == storage.CommandRecorded)...)
+		return record.Request, nil
+	case record.Outcome == storage.CommandRecorded:
 		s.logger.Info("control command joined the pending control request", attrs...)
 	default:
 		s.logger.Info("control command not recorded on the pending control request: it carries the same, an earlier, or an unordered command", attrs...)
