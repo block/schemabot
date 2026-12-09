@@ -47,7 +47,7 @@ func lockHolderData(database, dbType string, lock *client.LockInfo) templates.Lo
 // could not be held to the lock it was given for.
 func errLockTakeoverUnidentified(database, dbType string, lock *client.LockInfo, notDone, instead string) error {
 	return fmt.Errorf("the lock on %s (%s) is held by %s, and this SchemaBot server does not report lock IDs, "+
-		"so the lock released could not be checked against the one you approve; %s. Add -y to %s without asking, "+
+		"so the lock released could not be checked against the one you approve, and %s. Add -y to %s without asking, "+
 		"or upgrade the server", database, dbType, ui.TerminalSafeLine(lock.Owner), notDone, instead)
 }
 

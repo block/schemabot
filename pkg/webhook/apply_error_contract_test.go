@@ -248,7 +248,7 @@ func TestApplyCommandCorePRChangesCheckFailureHidesTheCause(t *testing.T) {
 const prFileCapApplyLine = "SchemaBot could not complete this command. " +
 	"This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. " +
 	"Running the command again returns the same list. " +
-	"Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
+	"Split this pull request so GitHub reports the full changed-file list. If it carries schema changes, move them into their own smaller pull request."
 
 // applyCommandCores runs each apply command's core with the same arguments.
 var applyCommandCores = []struct {
@@ -479,7 +479,7 @@ func TestApplyConfirmCommandCoreMissingPlanIsTerminalAndKeepsPendingLock(t *test
 	body := requireComment(t, comments, "unverifiable-plan apply-confirm comment")
 	assert.Contains(t, body, "Apply-confirm Refused — Staging")
 	assert.Contains(t, body, "could not verify which environment")
-	assert.Contains(t, body, "nothing was applied")
+	assert.Contains(t, body, "Nothing was applied")
 	assert.Contains(t, body, "To replace that confirmation with a fresh plan and apply it in one step")
 	assert.Contains(t, body, "```\nschemabot apply -e staging\n```")
 	assert.Contains(t, body, "_Requested by @hubot_")

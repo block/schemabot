@@ -290,7 +290,7 @@ func TestForcedTakeoverIsRefusedWhenTheServerReportsNoLockID(t *testing.T) {
 		out, err := runUnlockCmd(endpoint, true)
 		require.Error(t, err)
 		assert.Equal(t, "the lock on orders (mysql) is held by octo-org/orders#7, and this SchemaBot server does not report lock IDs, "+
-			"so the lock released could not be checked against the one you approve; it was not released. "+
+			"so the lock released could not be checked against the one you approve, and it was not released. "+
 			"Add -y to release it without asking, or upgrade the server", err.Error())
 		assert.NotContains(t, out, unlockTakeoverPrompt)
 		assert.Empty(t, srv.releases)
@@ -303,7 +303,7 @@ func TestForcedTakeoverIsRefusedWhenTheServerReportsNoLockID(t *testing.T) {
 		out, err := srv.run(t, endpoint, false)
 		require.Error(t, err)
 		assert.Equal(t, "the lock on testdb (mysql) is held by cli:alice@build-host, and this SchemaBot server does not report lock IDs, "+
-			"so the lock released could not be checked against the one you approve; nothing was applied. "+
+			"so the lock released could not be checked against the one you approve, and nothing was applied. "+
 			"Add -y to take it over without asking, or upgrade the server", err.Error())
 		assert.NotContains(t, out, "Do you want to apply")
 		assert.Empty(t, srv.releases)

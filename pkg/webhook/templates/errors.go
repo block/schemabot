@@ -398,7 +398,7 @@ This PR changes schema under the following path(s), which SchemaBot is not confi
 {{end}}
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
-If SchemaBot should manage them, ask a SchemaBot operator to add the directory to the database's ` + "`allowed_dirs`" + ` in the server config; otherwise remove these schema changes from this PR.`
+If SchemaBot should manage them, ask a SchemaBot operator to add the directory to the database's ` + "`allowed_dirs`" + ` in the server config. Otherwise, remove these schema changes from this PR.`
 
 const multipleConfigsTemplate = "## " + glyph.Attention + ` Multiple Databases Detected
 

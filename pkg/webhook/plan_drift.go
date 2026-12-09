@@ -122,7 +122,7 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 // deployment whose diff could not be computed. The raw error is untrusted for
 // PR markdown (it can carry internal hostnames, IPs, or DSN fragments) and is
 // logged server-side instead.
-const erroredDriftDetail = "diff failed; see server logs"
+const erroredDriftDetail = "diff failed (see the server logs)"
 
 // reviewDriftPreview builds the PR-preview rendering data for a computed
 // rollup, carrying each target's table sizes when the rollup is clean so the

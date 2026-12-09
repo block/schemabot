@@ -313,15 +313,15 @@ func TestStoppedAfterStartReplyReadsTheApplyNow(t *testing.T) {
 		},
 		"resumed by a later start": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Running},
-			want:  refused + " Apply `apply-123` is now `running`; the PR progress comment shows where it is.",
+			want:  refused + " Apply `apply-123` is now `running`. The PR progress comment shows where it is.",
 		},
 		"finished": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Completed},
-			want:  refused + " Apply `apply-123` is now `completed`; the PR progress comment shows how it ended.",
+			want:  refused + " Apply `apply-123` is now `completed`. The PR progress comment shows how it ended.",
 		},
 		"superseded while stopped": {
 			apply: &storage.Apply{ApplyIdentifier: "apply-123", State: state.Apply.Stopped, SupersededBy: "apply-456"},
-			want:  refused + " Apply `apply-123` is now `stopped`; the PR progress comment shows where it is.",
+			want:  refused + " Apply `apply-123` is now `stopped`. The PR progress comment shows where it is.",
 		},
 		"unreadable": {
 			err:  errors.New(rawInfrastructureError),

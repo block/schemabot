@@ -2046,6 +2046,15 @@ from `retireSupersededPlanCommentRows`, which every plan comment sweep goes thro
 (`pkg/webhook/plan_comment_retire.go`), and the scenarios in
 `pkg/webhook/plan_comment_retire_integration_test.go`.
 
+### UX-12: A previewed message says one thing per sentence
+
+Every PR comment, check summary, and CLI message that SchemaBot previews states each fact and each
+next step as its own sentence, never as clauses joined by a semicolon. A semicolon separates the
+items of a list only. Text another program wrote, such as a database server's error, is shown as
+that program wrote it. *Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolonChains` in
+`pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
+current with the renderers.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned

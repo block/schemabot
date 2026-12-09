@@ -209,7 +209,7 @@ func TestNarrowedApplyBlocksCheckUntilWholeEnvironmentPlan(t *testing.T) {
 	assert.Equal(t, narrowedApplyBlock.blockingReason, completed.BlockingReason)
 	assert.True(t, completed.HasChanges, "nothing shows the other targets have the change")
 	assert.Zero(t, completed.ApplyID, "ownership is released so a plan of the whole environment can lift the block")
-	assert.Equal(t, "`prod/payments-002` applied; apply the rest of the environment to finish", completed.ChangeSummary,
+	assert.Equal(t, "`prod/payments-002` applied. Apply the rest of the environment to finish", completed.ChangeSummary,
 		"the check names the target the rollout last reached")
 
 	// A plan of the whole environment that finds every target at the desired

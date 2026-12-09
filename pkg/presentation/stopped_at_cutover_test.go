@@ -34,7 +34,7 @@ func TestDerive_StoppedAtCutoverNamesTheFailure(t *testing.T) {
 	for _, i := range []int{0, 2} {
 		d := got.Deployments[i]
 		assert.Equal(t, StateStoppedAtCutover, d.Presentation, d.Name)
-		assert.Equal(t, "stopped at cutover — us failed; copy saved", d.Label, d.Name)
+		assert.Equal(t, "stopped at cutover — copy saved after us failed", d.Label, d.Name)
 		assert.Equal(t, "⏹️", d.Emoji, d.Name)
 		assert.Equal(t, "us", d.EndedBy, d.Name)
 	}
@@ -126,7 +126,7 @@ func TestDeriveShards_StoppedAtCutoverNamesTheFailedShard(t *testing.T) {
 	for _, s := range shards {
 		labels = append(labels, s.Label)
 	}
-	assert.Equal(t, "stopped at cutover — -40 failed; copy saved", shards[1].Label)
+	assert.Equal(t, "stopped at cutover — copy saved after -40 failed", shards[1].Label)
 	assert.Equal(t, "-40", shards[2].EndedBy)
 	assert.Equal(t, "1 failed, 2 stopped at cutover", ShardCounts(labels))
 }

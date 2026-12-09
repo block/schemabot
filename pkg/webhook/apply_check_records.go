@@ -98,7 +98,7 @@ func narrowedApplyCheckSummary(target string) string {
 // narrowed to one target completes, so a reviewer reading the check sees which
 // target the rollout last reached.
 func narrowedApplyCompletedSummary(target string) string {
-	return sanitizeSummaryCell(fmt.Sprintf("`%s` applied; apply the rest of the environment to finish", target))
+	return sanitizeSummaryCell(fmt.Sprintf("`%s` applied. Apply the rest of the environment to finish", target))
 }
 
 // narrowedTargetName names the rollout member a narrowed plan or apply was

@@ -61,7 +61,7 @@ func TestNarrowedApplyCheckSummaryNamesTheTarget(t *testing.T) {
 
 	assert.Equal(t, "rolling out `shop-002` alone; apply the rest of the environment to finish",
 		narrowedApplyCheckSummary(h.narrowedTargetName("shop-002/shop", "shop", "production")))
-	assert.Equal(t, "`shop-002` applied; apply the rest of the environment to finish",
+	assert.Equal(t, "`shop-002` applied. Apply the rest of the environment to finish",
 		narrowedApplyCompletedSummary(h.narrowedTargetName("shop-002/shop", "shop", "production")))
 	assert.Equal(t, "region-a/shop-002", h.narrowedTargetName("region-a/shop-002", "shop", "staging"),
 		"a deployment addressing several targets is qualified with the target")

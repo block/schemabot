@@ -2311,7 +2311,7 @@ carries it gets no size line. A change the engine refuses carries
      ~ orders
        ALTER TABLE public.orders
            ADD COLUMN note text;
-       ℹ️ Changes the catalog only; no table rewrite.
+       ℹ️ Changes the catalog only. The table is not rewritten.
 ```
 
 A table change can also carry `notes`: facts about running it that its DDL

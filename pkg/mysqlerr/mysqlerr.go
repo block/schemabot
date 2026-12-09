@@ -86,7 +86,7 @@ const ConnectionLost = "The connection to the target was lost while the schema c
 // change was running, so it is neither Unreachable nor a failure the target
 // described — the budget that ran out is SchemaBot's or the engine's, and the
 // log names which one.
-const Timeout = "The schema change ran out of time before it finished; see the server logs for the step that timed out."
+const Timeout = "The schema change ran out of time before it finished. See the server logs for the step that timed out."
 
 // reasons maps a MySQL error code to SchemaBot's account of what it means for a
 // schema change and what to do next. Row-copy failures dominate: the DDL is

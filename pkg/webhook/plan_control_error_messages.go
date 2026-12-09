@@ -153,9 +153,9 @@ func stoppedAfterStartMessage(applyID, environment, tenant, applyState string, s
 	case applyState == "":
 		return fmt.Sprintf("%s The PR progress comment shows where apply %s is.", refused, ui.CodeSpan(applyID))
 	case state.IsState(applyState, state.SettledApplyStates...):
-		return fmt.Sprintf("%s Apply %s is now %s; the PR progress comment shows how it ended.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
+		return fmt.Sprintf("%s Apply %s is now %s. The PR progress comment shows how it ended.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
 	default:
-		return fmt.Sprintf("%s Apply %s is now %s; the PR progress comment shows where it is.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
+		return fmt.Sprintf("%s Apply %s is now %s. The PR progress comment shows where it is.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
 	}
 }
 

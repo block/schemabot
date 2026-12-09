@@ -236,7 +236,7 @@ func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
 		{
 			name: "pull request past GitHub's changed-file cap",
 			err:  ghclient.ErrPRFilesIncomplete,
-			want: "SchemaBot could not complete this command. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. Running the command again returns the same list. Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request.",
+			want: "SchemaBot could not complete this command. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. Running the command again returns the same list. Split this pull request so GitHub reports the full changed-file list. If it carries schema changes, move them into their own smaller pull request.",
 		},
 		{
 			name: "truncated listing of a discovered config's schema files",
