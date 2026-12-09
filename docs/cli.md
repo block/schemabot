@@ -1632,7 +1632,7 @@ bar returns to blue):
 
 **Cancelled** (sequential mode — earlier table failed, this one never ran):
 ```
-  products: ⊘ Cancelled (not started)
+  products: ⏭️ Not run
             ALTER TABLE `products`
                 ADD COLUMN `weight` decimal(10,2)
 ```

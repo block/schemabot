@@ -208,6 +208,107 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 	}
 }
 
+// unsafeChangesNotShown returns the unsafe changes current would run that
+// shown did not have, so a paused apply asks for --allow-unsafe again rather
+// than letting an opt-in given against shown cover them. A statement counts as
+// shown only when shown ran the same statement on the same table and shard,
+// against the same objects as the engine recorded them, and called it unsafe
+// for the same findings; a VSchema change, only when shown recorded the same
+// finding for the same namespace as many times. Each plan is read the way its
+// comment lists unsafe changes: per shard in a namespace with an unsafe
+// per-shard change, whose namespace-level entries only represent those
+// shards, and from the namespace-level entries everywhere else.
+func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChangeData {
+	type statementKey struct{ namespace, shard, table, operation, ddl string }
+	eachUnsafeStatement := func(plan *storage.Plan, fn func(key statementKey, tc storage.TableChange)) {
+		type shardChange struct {
+			shard string
+			tc    storage.TableChange
+		}
+		shardView := make(map[string]bool)
+		var shardChanges []shardChange
+		for _, shard := range plan.Shards {
+			for _, tc := range shard.Changes {
+				if tc.Namespace == "" {
+					tc.Namespace = shard.Namespace
+				}
+				if tc.RequiresUnsafeOptIn() {
+					shardView[tc.Namespace] = true
+				}
+				shardChanges = append(shardChanges, shardChange{shard.Shard, tc})
+			}
+		}
+		visit := func(shard string, tc storage.TableChange) {
+			if tc.RequiresUnsafeOptIn() {
+				fn(statementKey{tc.Namespace, shard, tc.Table, strings.ToLower(tc.Operation), tc.DDL}, tc)
+			}
+		}
+		for _, tc := range plan.FlatDDLChanges() {
+			if !shardView[tc.Namespace] {
+				visit("", tc)
+			}
+		}
+		for _, c := range shardChanges {
+			if shardView[c.tc.Namespace] {
+				visit(c.shard, c.tc)
+			}
+		}
+	}
+
+	shownAs := make(map[statementKey][]storage.TableChange)
+	eachUnsafeStatement(shown, func(key statementKey, tc storage.TableChange) {
+		shownAs[key] = append(shownAs[key], tc)
+	})
+	sameConsent := func(current storage.TableChange) func(storage.TableChange) bool {
+		return func(shown storage.TableChange) bool {
+			return sameUnsafeReason(shown.UnsafeReason, current.UnsafeReason) && maps.Equal(shown.Metadata, current.Metadata)
+		}
+	}
+	var notShown []templates.UnsafeChangeData
+	eachUnsafeStatement(current, func(key statementKey, tc storage.TableChange) {
+		if slices.ContainsFunc(shownAs[key], sameConsent(tc)) {
+			return
+		}
+		// The reason is the plan comment's own, the one for a drop the engine
+		// gave none for included.
+		reason := tc.UnsafeOptInReason()
+		if key.shard != "" {
+			at := slices.IndexFunc(notShown, func(c templates.UnsafeChangeData) bool {
+				return len(c.Shards) > 0 && c.Table == tc.Table && c.DDL == tc.DDL && c.Reason == reason
+			})
+			if at >= 0 {
+				notShown[at].Shards = append(notShown[at].Shards, key.shard)
+				return
+			}
+		}
+		entry := templates.UnsafeChangeData{Table: tc.Table, Reason: reason, DDL: tc.DDL, ChangeType: tc.Operation}
+		if key.shard != "" {
+			entry.Shards = []string{key.shard}
+		}
+		notShown = append(notShown, entry)
+	})
+
+	type vschemaFinding struct{ namespace, reason string }
+	shownVSchema := make(map[vschemaFinding]int)
+	for _, c := range shown.UnsafeVSchemaChanges() {
+		shownVSchema[vschemaFinding{c.Namespace, c.Reason}]++
+	}
+	for _, c := range current.UnsafeVSchemaChanges() {
+		finding := vschemaFinding{c.Namespace, c.Reason}
+		if shownVSchema[finding] > 0 {
+			shownVSchema[finding]--
+			continue
+		}
+		notShown = append(notShown, templates.UnsafeChangeData{
+			Table:            c.Namespace + "/vschema.json",
+			Reason:           c.Reason,
+			ChangeType:       apitypes.VSchemaChangeType,
+			VSchemaNamespace: c.Namespace,
+		})
+	}
+	return notShown
+}
+
 // shardStatementEntries names each shard whose own statements differ between
 // the two plans, including a shard only one of them has.
 func shardStatementEntries(was, is *storage.Plan) []string {

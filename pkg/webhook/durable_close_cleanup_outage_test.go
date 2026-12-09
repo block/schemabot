@@ -121,17 +121,18 @@ func TestDurablePRClosedChargesARejectedLiveRead(t *testing.T) {
 	require.Len(t, store.failed, 1)
 }
 
-// GitHub answers 404 for the closed PR: the PR or its repository is gone, so
-// the PR can never reopen there. Cleanup proceeds as for a closed PR, releases
-// the lock, deletes the PR's plan check state, and completes the delivery.
-func TestDurablePRClosedCleansUpWhenGitHubNoLongerHasThePR(t *testing.T) {
+// GitHub answers 404 for the closed PR. A 404 is also GitHub's answer for a
+// PR the App can no longer read, which may have reopened, so cleanup releases
+// no lock, deletes no plan check state, and spends an attempt as for any other
+// rejected read.
+func TestDurablePRClosedRetainsStateWhenGitHubAnswersNotFound(t *testing.T) {
 	store, lockStore, checkStore := driveDurableCloseAgainstGitHub(t, time.Minute, "", http.StatusNotFound)
 
-	assert.Equal(t, []string{"orders"}, lockStore.released)
-	assert.Equal(t, 1, checkStore.deleteCalls)
-	require.Len(t, store.completed, 1)
-	require.Empty(t, store.failed)
-	require.Empty(t, store.failedUncharged)
+	assert.Empty(t, lockStore.releasedRows, "no lock is released on a 404")
+	assert.Equal(t, 0, checkStore.deleteCalls, "no plan check state is deleted on a 404")
+	require.Empty(t, store.completed)
+	require.Empty(t, store.failedUncharged, "a 404 is not an outage")
+	require.Len(t, store.failed, 1)
 }
 
 // installationTokenError is how a request reaches the caller when GitHub
@@ -148,18 +149,17 @@ func installationTokenError(status int) error {
 }
 
 // The classifier that decides whether a failed live read of a closed PR means
-// the PR is gone, GitHub is unavailable, or neither.
+// GitHub is unavailable. No failed read authorizes cleanup.
 func TestClosedPRLiveReadClassification(t *testing.T) {
 	notFound := &gh.ErrorResponse{Response: &http.Response{StatusCode: http.StatusNotFound}, Message: "Not Found"}
 	forbidden := &gh.ErrorResponse{Response: &http.Response{StatusCode: http.StatusForbidden}, Message: "Resource not accessible by integration"}
 	tests := []struct {
 		name        string
 		err         error
-		gone        bool
 		unavailable bool
 	}{
-		{name: "pull request or repository not found", err: notFound, gone: true},
-		{name: "installation not found", err: installationTokenError(http.StatusNotFound), gone: true},
+		{name: "pull request or repository not found", err: notFound},
+		{name: "installation not found", err: installationTokenError(http.StatusNotFound)},
 		{name: "installation token 503", err: installationTokenError(http.StatusServiceUnavailable), unavailable: true},
 		{name: "installation token 429", err: installationTokenError(http.StatusTooManyRequests), unavailable: true},
 		{name: "installation suspended", err: installationTokenError(http.StatusForbidden)},
@@ -174,8 +174,6 @@ func TestClosedPRLiveReadClassification(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gone, _ := closedPRIsGone(tc.err)
-			assert.Equal(t, tc.gone, gone, "gone")
 			wrapped := fmt.Errorf("verify PR still closed: %w", &closedPRLiveReadError{repo: "octocat/hello-world", pr: 1, err: tc.err})
 			assert.Equal(t, tc.unavailable, closeCleanupGitHubUnavailable(wrapped), "unavailable")
 		})
