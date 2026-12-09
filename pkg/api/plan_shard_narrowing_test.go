@@ -2,6 +2,7 @@ package api
 
 import (
 	"log/slog"
+	"net/http"
 	"os"
 	"testing"
 
@@ -117,7 +118,7 @@ func TestCreateStoredApplyRefusesShardNarrowingOfAPlanWithoutShards(t *testing.T
 
 	var refusal *ShardNarrowingError
 	require.ErrorAs(t, err, &refusal)
-	assert.Equal(t, "Plan `plan-1` is narrowed to shard `-40`, but an apply of it would not run shard by shard, so it cannot run on those shards alone. Plan it again.", refusal.Reason)
+	assert.Equal(t, "This plan of `testdb` changes a namespace that is not split into shards, so it cannot be narrowed to shard `-40`.", refusal.Reason)
 	assert.Empty(t, applies.operations, "nothing is stored for a refused apply")
 }
 
@@ -223,4 +224,81 @@ func TestPlanContentFromStorageCarriesTheShardNarrowing(t *testing.T) {
 
 	assert.Equal(t, []string{"-40"}, resp.NarrowedToShards)
 	assert.Empty(t, PlanContentFromStorage(canaryShardedPlan()).NarrowedToShards)
+}
+
+// A data plane sharing the control plane's storage stores the plan row before
+// the control plane judges the narrowing, so a row naming every changing
+// shard can be found by its identifier even though its plan was refused.
+// Apply creation holds the row to the plan's rules and refuses it, since an
+// apply of it would run every shard and hold back the finalizer.
+func TestCreateStoredApplyRefusesAStoredRowNarrowedToEveryChangingShard(t *testing.T) {
+	applies := &capturingApplyStore{}
+	tasks := &capturingTaskStore{}
+	applies.taskStore = tasks
+	plan := canaryShardedPlan()
+	plan.NarrowedToShards = []string{"-40", "40-80", "80-"}
+	svc := canaryShardedService(plan, applies, tasks)
+
+	_, _, err := svc.createStoredApply(t.Context(), plan, ApplyRequest{Environment: "staging"}, nil, "apply-every-named-shard")
+
+	var refusal *ShardNarrowingError
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, "This plan of `testdb` changes only shards `-40`, `40-80`, `80-`, so narrowing it to them leaves no shard for later. Plan it without naming shards.", refusal.Reason)
+	assert.Empty(t, applies.operations, "nothing is stored for a refused apply")
+}
+
+// A stored row narrowed to a shard its plan does not change is refused at
+// apply creation the way its plan was.
+func TestCreateStoredApplyRefusesAStoredRowNarrowedToAnUnchangedShard(t *testing.T) {
+	applies := &capturingApplyStore{}
+	tasks := &capturingTaskStore{}
+	applies.taskStore = tasks
+	plan := canaryShardedPlan()
+	plan.NarrowedToShards = []string{"c0-"}
+	svc := canaryShardedService(plan, applies, tasks)
+
+	_, _, err := svc.createStoredApply(t.Context(), plan, ApplyRequest{Environment: "staging"}, nil, "apply-unchanged-shard")
+
+	var refusal *ShardNarrowingError
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, "This plan of `testdb` does not change shard `c0-`. Name only shards the plan changes.", refusal.Reason)
+	assert.Empty(t, applies.operations)
+}
+
+// An apply over HTTP of a pull request's plan narrowed to shards is refused:
+// only the pull request comment blocks the pull request's check before the
+// apply runs, and a plan with no pull request has no check to block.
+func TestRefuseHTTPApplyOfPullRequestShardNarrowing(t *testing.T) {
+	plan := canaryShardedPlan()
+	plan.NarrowedToShards = []string{"-40"}
+	plan.Repository = "octo/app"
+	plan.PullRequest = 42
+
+	err := refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{viaHTTP: true})
+	var refusal *ShardNarrowingError
+	require.ErrorAs(t, err, &refusal)
+	assert.Equal(t, "Plan `plan-1` is narrowed to shard `-40` and belongs to pull request #42 in `octo/app`. Apply it with a comment on the pull request, which keeps the pull request's check blocked until every shard has the change.", refusal.Reason)
+
+	assert.NoError(t, refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{}), "the pull request comment applies in process")
+
+	withoutPR := canaryShardedPlan()
+	withoutPR.NarrowedToShards = []string{"-40"}
+	assert.NoError(t, refuseHTTPApplyOfPullRequestShardNarrowing(withoutPR, ApplyRequest{viaHTTP: true}), "a plan with no pull request has no check")
+
+	plan.NarrowedToShards = nil
+	assert.NoError(t, refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{viaHTTP: true}), "a plan of every shard")
+}
+
+// A rollback re-plans the replaced schema against every shard, so an apply
+// narrowed to some shards is never rolled back.
+func TestRefuseShardNarrowedRollback(t *testing.T) {
+	apply := &storage.Apply{ApplyIdentifier: "apply-canary"}
+	apply.SetOptions(storage.ApplyOptions{NarrowedToShards: []string{"-40"}})
+
+	err := refuseShardNarrowedRollback(apply)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
+	assert.Equal(t, "Apply `apply-canary` changed only shard `-40`, so it cannot be rolled back. Undo the change in the schema files, then plan and apply it to the same shards.", err.Error())
+
+	assert.NoError(t, refuseShardNarrowedRollback(&storage.Apply{ApplyIdentifier: "apply-every-shard"}))
 }

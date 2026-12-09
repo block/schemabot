@@ -3357,6 +3357,26 @@ func NormalizeShardNarrowing(shards []string) []string {
 	return slices.Compact(normalized)
 }
 
+// ShardsOutsideChanges reports how a shard narrowing falls outside the shards
+// a plan changes: the named shards the plan does not change, and whether the
+// narrowing names every shard the plan does change, which leaves none for
+// later. A shard changes when it carries changes of its own.
+func ShardsOutsideChanges(shards []ShardPlan, narrowing []string) (unchanged []string, namesEvery bool) {
+	changing := make(map[string]bool)
+	for _, shard := range shards {
+		if len(shard.Changes) > 0 {
+			changing[shard.Shard] = true
+		}
+	}
+	named := NormalizeShardNarrowing(narrowing)
+	for _, name := range named {
+		if !changing[name] {
+			unchanged = append(unchanged, name)
+		}
+	}
+	return unchanged, len(named) > 0 && len(named)-len(unchanged) == len(changing)
+}
+
 // ParseApplyOptions parses the JSON options into ApplyOptions.
 // Returns empty options if parsing fails or options is nil/empty.
 func ParseApplyOptions(data []byte) ApplyOptions {

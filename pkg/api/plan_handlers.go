@@ -2921,6 +2921,22 @@ func (s *Service) createStoredApply(
 		return nil, 0, err
 	}
 	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
+	// The stored row is held to the rules its plan was: a data plane that
+	// shares this storage records the row before the control plane judges the
+	// narrowing, so a refused plan can still be found by its identifier.
+	if err := refuseShardNarrowingOfPlan(plan, applyOpts.NarrowedToShards); err != nil {
+		s.logger.Warn("apply refused: an apply could not run the plan on the shards it is narrowed to",
+			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", req.Environment,
+			"narrowed_to_shards", applyOpts.NarrowedToShards, "error", err)
+		return nil, 0, err
+	}
+	if err := refuseHTTPApplyOfPullRequestShardNarrowing(plan, req); err != nil {
+		s.logger.Warn("apply refused: a pull request's plan narrowed to shards is applied from the pull request, which blocks its check first",
+			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", req.Environment,
+			"repository", plan.Repository, "pull_request", plan.PullRequest,
+			"narrowed_to_shards", applyOpts.NarrowedToShards)
+		return nil, 0, err
+	}
 	// A pinned rollback is recorded so its later start or cutover passes the
 	// change gates as its creation did.
 	applyOpts.PinnedRollback = isPinnedRollback(plan, req)
@@ -4249,6 +4265,11 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 	}
 	if !state.IsState(apply.State, state.Apply.Completed) {
 		return nil, controlConflictf("apply %s is in state %q. Only completed applies can be rolled back", apply.ApplyIdentifier, apply.State)
+	}
+	if err := refuseShardNarrowedRollback(apply); err != nil {
+		s.logger.Warn("rollback refused: the apply changed only some shards, and a rollback would run on every shard",
+			append(apply.LogAttrs(), "narrowed_to_shards", apply.GetOptions().NarrowedToShards)...)
+		return nil, err
 	}
 	plan, err := s.storage.Plans().GetByID(ctx, apply.PlanID)
 	if err != nil {

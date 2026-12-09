@@ -47,11 +47,8 @@ func refuseShardNarrowingOfRollout(req PlanRequest, targets []routing.ExecutionT
 // refuseUnrunnableShardNarrowing refuses a plan narrowed to shards that the
 // engine that planned it could not apply to those shards alone. The engine
 // must say it applies a plan to some shards first, since an engine or a data
-// plane that does not would run the apply on every shard. Every named shard
-// must be one the plan changes, and at least one changing shard must be left
-// out, since a narrowing to all of them holds back the namespace finalizer
-// for no shard. And the plan must be one an apply fans out per shard, since
-// only then does an apply have a shard to leave out.
+// plane that does not would run the apply on every shard. The plan itself is
+// then held to refuseShardNarrowingOfPlan.
 func refuseUnrunnableShardNarrowing(req PlanRequest, resp *ternv1.PlanResponse, plan *storage.Plan) error {
 	shards := storage.NormalizeShardNarrowing(req.Shards)
 	if len(shards) == 0 {
@@ -62,32 +59,36 @@ func refuseUnrunnableShardNarrowing(req PlanRequest, resp *ternv1.PlanResponse, 
 			"The engine that plans %s in %s applies a schema change to every shard together, so the plan cannot be narrowed to %s.",
 			ui.CodeSpan(req.Database), ui.CodeSpan(req.Environment), ui.ShardList(shards))}
 	}
+	return refuseShardNarrowingOfPlan(plan, shards)
+}
+
+// refuseShardNarrowingOfPlan refuses a narrowing an apply of the plan could
+// not run on the named shards alone. The plan must be one an apply fans out
+// per shard, since only then does an apply have a shard to leave out. Every
+// named shard must be one the plan changes, and at least one changing shard
+// must be left out, since a narrowing to all of them holds back the namespace
+// finalizer for no shard. Plan creation and apply creation both ask it, so a
+// plan row stored before its plan was refused is never applied.
+func refuseShardNarrowingOfPlan(plan *storage.Plan, shards []string) error {
+	shards = storage.NormalizeShardNarrowing(shards)
+	if len(shards) == 0 {
+		return nil
+	}
 	if operationShapeOf(plan, applyTaskChanges(plan)) != operationShapeSharded {
 		return &ShardNarrowingError{Reason: fmt.Sprintf(
 			"This plan of %s changes a namespace that is not split into shards, so it cannot be narrowed to %s.",
-			ui.CodeSpan(req.Database), ui.ShardList(shards))}
+			ui.CodeSpan(plan.Database), ui.ShardList(shards))}
 	}
-	changing := make(map[string]bool)
-	for _, namespaceShards := range changingShardsByNamespace(plan.Shards) {
-		for _, shard := range namespaceShards {
-			changing[shard.Shard] = true
-		}
-	}
-	var unchanged []string
-	for _, shard := range shards {
-		if !changing[shard] {
-			unchanged = append(unchanged, shard)
-		}
-	}
+	unchanged, namesEvery := storage.ShardsOutsideChanges(plan.Shards, shards)
 	if len(unchanged) > 0 {
 		return &ShardNarrowingError{Reason: fmt.Sprintf(
 			"This plan of %s does not change %s. Name only shards the plan changes.",
-			ui.CodeSpan(req.Database), ui.ShardList(unchanged))}
+			ui.CodeSpan(plan.Database), ui.ShardList(unchanged))}
 	}
-	if len(shards) == len(changing) {
+	if namesEvery {
 		return &ShardNarrowingError{Reason: fmt.Sprintf(
 			"This plan of %s changes only %s, so narrowing it to them leaves no shard for later. Plan it without naming shards.",
-			ui.CodeSpan(req.Database), ui.ShardList(shards))}
+			ui.CodeSpan(plan.Database), ui.ShardList(shards))}
 	}
 	return nil
 }
@@ -131,6 +132,32 @@ func refuseShardNarrowingOutsideShape(plan *storage.Plan, shards []string, shape
 	return &ShardNarrowingError{Reason: fmt.Sprintf(
 		"Plan %s is narrowed to %s, but an apply of it would not run shard by shard, so it cannot run on those shards alone. Plan it again.",
 		ui.CodeSpan(plan.PlanIdentifier), ui.ShardList(shards))}
+}
+
+// refuseHTTPApplyOfPullRequestShardNarrowing refuses an apply over HTTP of a
+// pull request's plan narrowed to shards. An apply of some shards must block
+// the pull request's check before it runs, since its success leaves the other
+// shards without the change (MG-12), and the pull request comment is the path
+// that stores that block. A plan with no pull request has no check to block.
+func refuseHTTPApplyOfPullRequestShardNarrowing(plan *storage.Plan, req ApplyRequest) error {
+	if !req.viaHTTP || len(plan.NarrowedToShards) == 0 || plan.Repository == "" || plan.PullRequest <= 0 {
+		return nil
+	}
+	return &ShardNarrowingError{Reason: fmt.Sprintf(
+		"Plan %s is narrowed to %s and belongs to pull request #%d in %s. Apply it with a comment on the pull request, which keeps the pull request's check blocked until every shard has the change.",
+		ui.CodeSpan(plan.PlanIdentifier), ui.ShardList(plan.NarrowedToShards), plan.PullRequest, ui.CodeSpan(plan.Repository))}
+}
+
+// refuseShardNarrowedRollback refuses a rollback of an apply narrowed to some
+// shards. A rollback plans the schema the apply replaced against every shard,
+// so it would also run on the shards the apply never changed.
+func refuseShardNarrowedRollback(apply *storage.Apply) error {
+	shards := apply.GetOptions().NarrowedToShards
+	if len(shards) == 0 {
+		return nil
+	}
+	return controlConflictf("Apply %s changed only %s, so it cannot be rolled back. Undo the change in the schema files, then plan and apply it to the same shards.",
+		ui.CodeSpan(apply.ApplyIdentifier), ui.ShardList(shards))
 }
 
 // shardsNamed keeps, in each namespace, only the changing shards a narrowing
