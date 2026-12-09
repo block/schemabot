@@ -37,7 +37,7 @@ func previewShardStatuses(applyState string, ops []presentation.Operation) []Sha
 		out = append(out, ShardStatus{
 			Shard: d.Shard, Emoji: d.Emoji, Label: d.Label, State: d.State, Error: d.Error,
 			StoppedAtCutover: d.Presentation == presentation.StateStoppedAtCutover, EndedBy: d.EndedBy,
-			Landed: d.Landed, CompetesForSlot: d.Presentation.CompetesForSlot(),
+			Landed: d.Landed, CompetesForSlot: d.Presentation.CompetesForSlot(), Presentation: d.Presentation,
 		})
 	}
 	return out

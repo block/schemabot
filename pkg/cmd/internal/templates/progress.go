@@ -102,6 +102,14 @@ func WriteProgress(data ProgressData) {
 		}
 	}
 	colorFn := stateColorFunc(data.State)
+	// One shard waiting to retry does not stop the others, so a sharded apply
+	// with work still under way reads as running, with the retries beside it.
+	if data.Sharded {
+		if label := PartlyRetryingState(data.State, data.Operations, data.Tables, data.Released); label != "" {
+			displayState = label
+			colorFn = stateColorFunc(state.Apply.Running)
+		}
+	}
 
 	var rows []BoxRow
 
