@@ -627,9 +627,11 @@ func (s *controlRequestStore) recordStopInEffectTx(ctx context.Context, tx *rebi
 // keepLaterStopSentAt returns the metadata a stop request is re-armed with,
 // carrying over the sent time the existing request records when it is later
 // than the arriving stop's, so a stop delivered late never moves the record
-// back and lets through a start sent between the two stops (CO-4).
+// back and lets through a start sent between the two stops (CO-4). A failed
+// stop never took effect and refuses no start (RefusesStartSentAt), so its
+// sent time is not carried into the stop that re-arms it.
 func keepLaterStopSentAt(existing *storage.ApplyControlRequest, metadata []byte) ([]byte, error) {
-	if existing == nil || existing.Operation != storage.ControlOperationStop {
+	if existing == nil || existing.Operation != storage.ControlOperationStop || existing.Status == storage.ControlRequestFailed {
 		return metadata, nil
 	}
 	recorded, found, err := existing.StopSentAt()

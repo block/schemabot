@@ -293,7 +293,7 @@ func TestE2EApplyRedriveAfterANewerPinAnswersOutOfDate(t *testing.T) {
 func TestE2EApplyRedriveAfterAnUnfinishedPostPostsThePendingConfirmationOnce(t *testing.T) {
 	f := newApplyRedriveFixture(t, "webhook_apply_redrive_unposted")
 	f.pause(t)
-	f.events.stopAfterPostingMark = true
+	f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
 	first := f.claim(t)
 	retry, err := f.apply(t, first)
 	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)

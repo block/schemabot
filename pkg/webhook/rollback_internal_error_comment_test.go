@@ -47,7 +47,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "apply lookup failure comment")
-		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -62,7 +62,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "lock status failure comment")
-		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -77,7 +77,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "lock acquire failure comment")
-		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -96,7 +96,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "source apply check failure comment")
-		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -161,7 +161,7 @@ func TestRollbackFailureLineKeepsDatabaseInOneCodeSpan(t *testing.T) {
 			require.Error(t, err)
 			assert.True(t, retry)
 			body := requireComment(t, comments, "lock status failure comment")
-			assert.Contains(t, body, "SchemaBot could not check the lock for "+tc.span+", so the rollback did not start. "+rollbackRetryAdvice)
+			assert.Contains(t, body, "SchemaBot could not check the lock for "+tc.span+", so the rollback did not start. "+rerunAdvice)
 		})
 	}
 }
@@ -238,7 +238,7 @@ func TestRollbackCommentsKeepRefusalsReadable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "pending rollback read failure comment")
-		assert.Contains(t, body, "SchemaBot could not read the pending rollback for this pull request in `staging`, so nothing was confirmed and nothing ran. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not read the pending rollback for this pull request in `staging`, so nothing was confirmed and nothing ran. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 }
@@ -250,12 +250,55 @@ func TestRollbackLockFailureMessage(t *testing.T) {
 	step := "save the rollback plan on the lock for `orders`"
 
 	assert.Equal(t,
-		"SchemaBot could not save the rollback plan on the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice,
+		"SchemaBot could not save the rollback plan on the lock for `orders`, so the rollback did not start. "+rerunAdvice,
 		rollbackLockFailureMessage(errors.New(rollbackInternalFailureText), "orders", step))
 	assert.Equal(t,
 		"Someone else took the lock for `orders` while this command ran, so the rollback did not start. "+
 			"Run the command again to see who holds it.",
 		rollbackLockFailureMessage(storage.ErrLockHeld, "orders", step))
+}
+
+// A rollback-confirm rejection shows only the words SchemaBot wrote for it. A
+// refusal keeps its words however a caller wrapped it, and a rejection whose
+// wrapped error SchemaBot did not write shows a fixed line, never that error's
+// text.
+func TestRollbackConfirmPlanFailureMessageShowsOnlyAuthoredText(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal error
+		want    string
+	}{
+		{
+			name:    "foreign lock owner",
+			refusal: rollbackConfirmRefusal("rollback lock for %s/%s belongs to %s, not %s", "orders", "mysql", "octocat/hello-world#2", "octocat/hello-world#1"),
+			want:    "rollback lock for orders/mysql belongs to octocat/hello-world#2, not octocat/hello-world#1",
+		},
+		{
+			name:    "mismatched pinned plan",
+			refusal: rollbackConfirmRefusal("rollback lock %s/%s has mismatched pinned plan: %s", "orders", "mysql", "rollback plan rbplan-1 belongs to environment production, not staging"),
+			want:    "rollback lock orders/mysql has mismatched pinned plan: rollback plan rbplan-1 belongs to environment production, not staging",
+		},
+		{
+			name:    "several pending plans",
+			refusal: rollbackConfirmRefusal("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", "staging", "staging"),
+			want:    "multiple rollback plans are pending for environment staging; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e staging`",
+		},
+		{
+			name:    "plan not found",
+			refusal: rollbackConfirmRefusal("rollback plan not found: %s", "rbplan-1"),
+			want:    "rollback plan not found: rbplan-1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rollbackConfirmPlanFailureMessage(fmt.Errorf("resolve pinned plan: %w: %s", tc.refusal, rollbackInternalFailureText), "staging")
+			assert.Equal(t, tc.want, got)
+			assertNoInternalFailureText(t, got)
+		})
+	}
+
+	got := rollbackConfirmPlanFailureMessage(rollbackConfirmRejection(errors.New(rollbackInternalFailureText)), "staging")
+	assert.Equal(t, unexpectedFailureMessage, got)
+	assertNoInternalFailureText(t, got)
 }
 
 // pinLockTakenStore takes the command's lock and reports the lock held by
@@ -317,13 +360,13 @@ func TestRollbackPlanPinLockTakenIsTerminal(t *testing.T) {
 // step and the rerun advice, and the command stays retryable.
 func TestRollbackLockAcquireStorageFailureMessage(t *testing.T) {
 	assert.Equal(t,
-		"SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice,
+		"SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rerunAdvice,
 		rollbackLockFailureMessage(errors.New(rollbackInternalFailureText), "orders", "take the lock for `orders`"))
 }
 
 // A remote deployment the rollback plan request could not reach is named by the
 // parts of it the error carries, and never with empty backticks.
-func TestRemoteDeploymentUnavailableForRollbackMessage(t *testing.T) {
+func TestRemoteUnavailableNotStartedMessageForRollback(t *testing.T) {
 	const retry = " healthy; if it fails again, the SchemaBot server logs have the cause."
 
 	for name, tc := range map[string]struct {
@@ -347,7 +390,7 @@ func TestRemoteDeploymentUnavailableForRollbackMessage(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := remoteDeploymentUnavailableForRollbackMessage(tc.err)
+			got := remoteUnavailableNotStartedMessage(tc.err, "rollback")
 			assert.Equal(t, tc.want, got)
 			assert.NotContains(t, got, "``")
 		})

@@ -44,9 +44,9 @@ func TestEnginePlanNarrowingTypeChangeNamesTheValuesThatDoNotFit(t *testing.T) {
 	change := changes[0]
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
 	finder := "SELECT * FROM public.orders WHERE length(rtrim(status::text, ' ')) > 4 LIMIT 20"
-	assert.Equal(t, "statement for table \"orders\" changes column \"status\" to varchar(4), which fails on any existing value varchar(4) cannot hold; "+
-		"list them with `"+finder+"`; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, "+
-		"or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet", change.ModeReason)
+	assert.Equal(t, "statement for table \"orders\" changes column \"status\" to varchar(4), which fails on any existing value varchar(4) cannot hold. "+
+		"List them with `"+finder+"`. Change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches. "+
+		"You can also make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet", change.ModeReason)
 
 	rows, err := db.QueryContext(t.Context(), "SELECT id FROM ("+finder+") AS f ORDER BY id")
 	require.NoError(t, err)

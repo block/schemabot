@@ -176,7 +176,7 @@ func TestCancel_AlreadyClosedDeployRequest(t *testing.T) {
 
 			require.Error(t, err)
 			assert.True(t, engine.IsAlreadyCompleted(err), "a completed deploy request must type the rejection so the caller reconciles instead of retrying")
-			assert.Contains(t, err.Error(), "cancel deploy request #121 rejected: the deploy request completed before the cancel arrived")
+			assert.Contains(t, err.Error(), "Cancel rejected: deploy request #121 on database `mydb` had already completed.")
 			assert.Contains(t, err.Error(), completedState)
 			assert.Contains(t, err.Error(), "The deploy request is closed.")
 		})
@@ -193,7 +193,7 @@ func TestCancel_AlreadyClosedDeployRequest(t *testing.T) {
 
 			require.Error(t, err)
 			assert.True(t, engine.IsSettledOutcome(err), "a failed deploy request must type the rejection so the failure stands instead of reading as cancelled")
-			assert.Contains(t, err.Error(), "cancel rejected: deploy request #121 on database")
+			assert.Contains(t, err.Error(), "Cancel rejected: deploy request #121 on database `mydb` had already failed.")
 			assert.NotContains(t, err.Error(), "The deploy request is closed.", "the provider's rejection text stays in the log, out of the operator-facing reason")
 		})
 	}

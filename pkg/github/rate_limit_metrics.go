@@ -58,7 +58,7 @@ func NewMetricsTransport(base http.RoundTripper, installationID int64, appSlug f
 
 func newGitHubMetricsTransport(base http.RoundTripper, installationID int64, appSlug func() string) http.RoundTripper {
 	if base == nil {
-		base = http.DefaultTransport
+		base = githubTransport
 	}
 	return &githubMetricsTransport{
 		base:           base,
@@ -135,6 +135,10 @@ func recordGitHubResponseHeaders(ctx context.Context, req *http.Request, resp *h
 		Status:         gitHubResponseStatus(resp, metricCtx.operation),
 	})
 
+	if !githubResponseCarriesTrustworthyQuota(resp) {
+		return
+	}
+
 	limit, hasLimit := parseGitHubRateLimitHeader(resp.Header, headerRateLimitLimit)
 	remaining, hasRemaining := parseGitHubRateLimitHeader(resp.Header, headerRateLimitRemaining)
 	if !hasLimit || !hasRemaining {
@@ -159,6 +163,19 @@ func recordGitHubResponseHeaders(ctx context.Context, req *http.Request, resp *h
 		ObservedAt:     observedAt,
 		ResetAt:        time.Unix(reset, 0),
 	})
+}
+
+// githubResponseCarriesTrustworthyQuota reports whether resp's X-RateLimit-*
+// headers can be trusted to describe the caller's authenticated quota. Server
+// errors (5xx) and rejected credentials (401) can come from an edge or
+// pre-authentication path carrying GitHub's unauthenticated IP-bucket headers
+// (for example limit 60, remaining 60), which would overwrite the
+// installation's quota snapshot or pin the quota reserve to an unrelated reset
+// window.
+func githubResponseCarriesTrustworthyQuota(resp *http.Response) bool {
+	return resp != nil &&
+		resp.StatusCode != http.StatusUnauthorized &&
+		resp.StatusCode < http.StatusInternalServerError
 }
 
 func parseGitHubRateLimitHeader(header http.Header, key string) (int64, bool) {

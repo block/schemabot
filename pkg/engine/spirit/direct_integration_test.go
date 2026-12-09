@@ -211,7 +211,7 @@ func TestEngine_Plan_DirectBlockedAboveBound(t *testing.T) {
 	require.Len(t, changes, 1)
 	assert.Equal(t, "blocked", changes[0].ExecutionMode, "a table above the bound stays blocked")
 	assert.Contains(t, changes[0].ModeReason, "dropping primary key is not supported")
-	assert.Contains(t, changes[0].ModeReason, "above the configured limit of 10")
+	assert.Contains(t, changes[0].ModeReason, "Direct execution only changes tables up to 10 rows.")
 }
 
 // A malformed direct execution policy fails the plan instead of silently
@@ -264,7 +264,7 @@ func TestResolveRefusedMode_UnreachableTargetBlocks(t *testing.T) {
 	decision := eng.resolveRefusedMode(ctx, target, policy, "absent", "users", "dropping primary key is not supported")
 	assert.Equal(t, engine.ExecutionModeBlocked, decision.mode)
 	assert.Contains(t, decision.modeReason, "dropping primary key is not supported")
-	assert.Contains(t, decision.modeReason, "size is unavailable")
+	assert.Contains(t, decision.modeReason, "SchemaBot could not read the table's size")
 }
 
 // The size gate fails closed on every input it cannot measure: a table
@@ -397,7 +397,7 @@ func TestEngine_Plan_DirectBlockedAboveByteBound(t *testing.T) {
 
 	changes := planPKReshape(t, dsn, byteBoundPolicyMetadata(1<<10), "direct_bytes_mid", "direct_bytes_big")
 
-	const wantSuffix = "; direct execution is enabled but the table is above the configured limit of 1.0 KiB of data and indexes; raise direct_execution.max_table_bytes to change a table this size, then plan again"
+	const wantSuffix = ". Direct execution only changes tables up to 1.0 KiB of data and indexes. Raise `direct_execution.max_table_bytes` to change a table this size, then plan again."
 	for table, change := range changes {
 		assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode, "%s is above the byte bound", table)
 		assert.Contains(t, change.ModeReason, "dropping primary key is not supported", table)
@@ -459,7 +459,7 @@ func TestEngine_ExecuteAlterPhase_AboveByteBoundFailsFast(t *testing.T) {
 		directPolicy{Enabled: true, MaxTableBytes: 1 << 10})
 
 	assert.Equal(t, engine.StateFailed, state)
-	assert.Contains(t, errorMessage, "above the configured limit of 1.0 KiB of data and indexes")
+	assert.Contains(t, errorMessage, "Direct execution only changes tables up to 1.0 KiB of data and indexes")
 	assert.Equal(t, []string{"id"}, pkColumns(t, "testdb", "direct_bytes_grew"), "the target is untouched")
 }
 
@@ -482,7 +482,7 @@ func TestEngine_ResolveRefusedMode_UnknownSizeBlockedWithByteBound(t *testing.T)
 		database, "direct_bytes_missing", "dropping primary key is not supported")
 	assert.Equal(t, engine.ExecutionModeBlocked, decision.mode)
 	assert.Equal(t, "blocked_size_unknown", decision.outcome)
-	assert.Equal(t, "dropping primary key is not supported; direct execution is enabled but the table's size is unavailable: plan again", decision.modeReason)
+	assert.Equal(t, "dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size. Plan again.", decision.modeReason)
 }
 
 // A row-bound policy blocks when the exact row count fails, even though the
@@ -525,7 +525,7 @@ func TestEngine_ResolveRefusedMode_FailedRowCountBlocks(t *testing.T) {
 		database, "direct_count_denied", "dropping primary key is not supported")
 	assert.Equal(t, engine.ExecutionModeBlocked, decision.mode)
 	assert.Equal(t, "blocked_size_unknown", decision.outcome)
-	assert.Equal(t, "dropping primary key is not supported; direct execution is enabled but the table's size is unavailable: plan again", decision.modeReason)
+	assert.Equal(t, "dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size. Plan again.", decision.modeReason)
 
 	approved := eng.resolveRefusedMode(t.Context(), target,
 		directPolicy{Enabled: true, MaxTableBytes: 100 << 20},
@@ -881,7 +881,7 @@ func TestEngine_ExecuteAlterPhase_PolicyOffFailsFast(t *testing.T) {
 
 	assert.Equal(t, engine.StateFailed, finalState)
 	assert.Contains(t, errorMessage, "direct_off")
-	assert.Contains(t, errorMessage, "direct execution is not enabled")
+	assert.Contains(t, errorMessage, "direct execution is off for this database")
 
 	assert.Equal(t, []string{"id"}, pkColumns(t, database, "direct_off"), "the target is untouched")
 }
@@ -938,7 +938,7 @@ func TestEngine_ExecuteAlterPhase_AboveBoundFailsFast(t *testing.T) {
 	eng.mu.Unlock()
 
 	assert.Equal(t, engine.StateFailed, finalState)
-	assert.Contains(t, errorMessage, "above the configured limit of 10")
+	assert.Contains(t, errorMessage, "Direct execution only changes tables up to 10 rows.")
 	assert.Equal(t, []string{"id"}, pkColumns(t, database, "direct_grew"), "the target is untouched")
 }
 
@@ -956,6 +956,10 @@ func directReshapeTable(t *testing.T, db *sql.DB, name string) {
 	_, err = db.ExecContext(t.Context(), fmt.Sprintf("INSERT INTO %s (tenant_id) VALUES (1), (2), (3)", sqlescape.EscapeIdentifier(name)))
 	require.NoError(t, err, "insert into %s", name)
 }
+
+// directStatementDeadline bounds one statement these tests run against the
+// test MySQL, a direct apply included.
+const directStatementDeadline = 30 * time.Second
 
 // runDirectReshape drives an apply whose only statement reshapes table's
 // primary key under an enabled direct execution policy with the given lock
@@ -980,7 +984,7 @@ func runDirectReshape(t *testing.T, dsn, tableName string, lockWaitSeconds, maxT
 	}
 	eng.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), directStatementDeadline)
 	defer cancel()
 	stmt := fmt.Sprintf("ALTER TABLE %s DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", sqlescape.EscapeIdentifier(tableName))
 	eng.executeSchemaChange(ctx, host, username, password, database, []string{stmt}, false,
@@ -1072,12 +1076,13 @@ func TestEngine_ExecuteAlterPhase_ExplicitTableLockFailsBusy(t *testing.T) {
 	state, errorMessage := runDirectReshape(t, dsn, "direct_locked", lockWaitSeconds, 100000)
 
 	assert.Equal(t, engine.StateFailed, state)
-	assert.Contains(t, errorMessage, `Table "direct_locked" is busy`)
-	assert.Contains(t, errorMessage, fmt.Sprintf("Each attempt waits up to %ds, and SchemaBot makes up to %d attempts,", lockWaitSeconds, directMaxAttempts))
-	assert.Contains(t, errorMessage, "It stops after the first attempt that meets a session it will not or cannot kill: a session holding an explicit LOCK TABLES")
-	assert.Contains(t, errorMessage, "a session of a SYSTEM_USER account, which only a user that also has SYSTEM_USER may kill",
+	assert.Contains(t, errorMessage, "`direct_locked` is busy")
+	assert.Contains(t, errorMessage, fmt.Sprintf("in up to %d tries of %ds each.", directMaxAttempts, lockWaitSeconds))
+	assert.Contains(t, errorMessage, "but not LOCK TABLES sessions, transactions too large to roll back, or sessions it isn't permitted to end.",
 		"a KILL the target denies lands on this same message, so it names the session no grant routing checks can end")
-	assert.Contains(t, errorMessage, "Retry when those sessions have finished")
+	assert.Contains(t, errorMessage, "Only a user with `SYSTEM_USER` can end a session of a `SYSTEM_USER` account.",
+		"a SYSTEM_USER session is the one blocker a grant can clear, so the message names the grant")
+	assert.Contains(t, errorMessage, "Retry when the blocker finishes. The server log names it.")
 	assert.NotContains(t, errorMessage, "Lock wait timeout exceeded",
 		"the driver's own words are for the server log, not the pull request")
 
@@ -1241,8 +1246,8 @@ func TestEngine_RouteAlterStatements_UnreadableTableBlocked(t *testing.T) {
 	// carries none of the target's answer.
 	operatorMsg, marked := engine.OperatorMessageOf(err)
 	require.True(t, marked, "the routing failure is not safe to render: %v", err)
-	assert.Contains(t, operatorMsg, "could not read the current definition of table \"direct_missing\"")
-	assert.Contains(t, operatorMsg, "see the server logs")
+	assert.Contains(t, operatorMsg, "could not read the current definition of table `direct_missing`")
+	assert.Contains(t, operatorMsg, "See the server logs for the cause.")
 	assert.NotContains(t, operatorMsg, "SHOW CREATE TABLE", "the raw query and driver error belong in the logs")
 	assert.NotContains(t, operatorMsg, "Error 1146", "the raw query and driver error belong in the logs")
 
@@ -1273,7 +1278,7 @@ func TestEngine_ResolveRefusedMode_UnknownSizeBlocked(t *testing.T) {
 	assert.Equal(t, engine.ExecutionModeBlocked, decision.mode)
 	assert.Equal(t, "blocked_size_unknown", decision.outcome)
 	assert.Contains(t, decision.modeReason, "dropping primary key is not supported")
-	assert.Contains(t, decision.modeReason, "size is unavailable")
+	assert.Contains(t, decision.modeReason, "SchemaBot could not read the table's size")
 }
 
 // An engine that plans a schema change itself and drives this engine against
@@ -1423,12 +1428,15 @@ func TestEngine_ExecuteAlterPhase_SparesTrafficDuringRebuild(t *testing.T) {
 		KEY tenant_pad_idx (tenant_id, pad)
 	)`)
 	require.NoError(t, err, "create the table")
-	_, err = db.ExecContext(t.Context(), "INSERT INTO direct_rebuild (tenant_id, pad) SELECT 1, REPEAT(MD5(RAND()), 7)")
-	require.NoError(t, err, "seed the first row")
-	for range 19 {
-		_, err = db.ExecContext(t.Context(), "INSERT INTO direct_rebuild (tenant_id, pad) SELECT tenant_id + 1, REPEAT(MD5(RAND()), 7) FROM direct_rebuild")
-		require.NoError(t, err, "double the table")
-	}
+	// The bystander holds its transaction across the statement's kill delay.
+	const bystanderHold = 1200 * time.Millisecond
+	// The rebuild must outlast the bystander's transaction and still finish
+	// well inside the wait below. How long a given number of rows takes to
+	// rebuild varies by an order of magnitude between machines, so the table
+	// is grown until rebuilding it takes long enough on this one. Aiming above
+	// the hold leaves room for the rebuild under test to run faster than the
+	// timed one, since the two run at different moments.
+	seedRebuildLastingAtLeast(t, db, tableName, 2*time.Second, bystanderHold)
 
 	type result struct {
 		state        engine.State
@@ -1467,19 +1475,62 @@ func TestEngine_ExecuteAlterPhase_SparesTrafficDuringRebuild(t *testing.T) {
 	require.NoError(t, bystander.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM direct_rebuild WHERE id = 1").Scan(&rows))
 	// Hold the transaction across the kill delay, then commit while the
 	// rebuild is still running.
-	time.Sleep(1200 * time.Millisecond)
+	time.Sleep(bystanderHold)
 	stillRebuilding := alterState() == "altering table"
 	commitErr := bystander.Commit()
 
 	var r result
 	select {
 	case r = <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(directStatementDeadline):
 		require.FailNow(t, "the direct apply did not finish")
 	}
 	require.True(t, stillRebuilding, "the rebuild must outlast the bystander, without waiting on it, for this scenario")
 	require.Equal(t, engine.StateCompleted, r.state, "the apply completes: %s", r.errorMessage)
 	assert.NoError(t, commitErr, "a transaction that never blocked the statement is not killed")
+}
+
+// seedRebuildLastingAtLeast doubles the rows of tableName, whose columns are
+// those of direct_rebuild, until rebuilding the table takes at least
+// minRebuild on this machine, timing a rebuild after each doubling. The timed
+// rebuild is ENGINE=InnoDB rather than the statement under test: both copy
+// every row and rebuild every index, so they take about as long. It stops
+// growing the table at a cap that keeps it, and the copy a rebuild makes of
+// it, inside the test MySQL's in-memory data directory, and fails the test
+// there if the rebuild still takes no longer than mustOutlast, since the
+// scenario cannot hold on such a machine.
+func seedRebuildLastingAtLeast(t *testing.T, db *sql.DB, tableName string, minRebuild, mustOutlast time.Duration) {
+	t.Helper()
+	const firstProbeRows, maxRows = 1 << 12, 1 << 19
+	table := sqlescape.EscapeIdentifier(tableName)
+	exec := func(query, doing string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), directStatementDeadline)
+		defer cancel()
+		_, err := db.ExecContext(ctx, query)
+		require.NoError(t, err, doing)
+	}
+	exec("INSERT INTO "+table+" (tenant_id, pad) SELECT 1, REPEAT(MD5(RAND()), 7)", "seed the first row")
+	for rows := 1; ; {
+		exec("INSERT INTO "+table+" (tenant_id, pad) SELECT tenant_id + 1, REPEAT(MD5(RAND()), 7) FROM "+table, "double the table")
+		rows *= 2
+		if rows < firstProbeRows {
+			continue
+		}
+		started := time.Now()
+		exec("ALTER TABLE "+table+" ENGINE=InnoDB", "time a rebuild of the table")
+		took := time.Since(started)
+		if took >= minRebuild {
+			t.Logf("%d rows take %s to rebuild", rows, took)
+			return
+		}
+		if rows >= maxRows {
+			require.Greater(t, took, mustOutlast,
+				"%d rows, the most the in-memory data directory holds, rebuild in %s, too fast to outlast %s; this machine needs a slower rebuild per row", rows, took, mustOutlast)
+			t.Logf("%d rows, the cap, take %s to rebuild, under the %s sought", rows, took, minRebuild)
+			return
+		}
+	}
 }
 
 // createRDSKill creates mysql.rds_kill, the procedure RDS provides for ending

@@ -156,6 +156,67 @@ func TestWebhookEventStore_DeleteTerminalOlderThan(t *testing.T) {
 	assertDeleteTerminalOlderThan(t, NewMySQL(testDB), testDB, MySQLDialect{}, func(query string) string { return query })
 }
 
+// During a rolling deploy, a Redeliver can reach a pod whose reopen does not
+// know the command columns and leaves an earlier run's plan and comment marks
+// on the row. The reopened delivery must still run afresh: its claim reads no
+// recorded plan, it cannot mark a comment until it records a plan of its own,
+// and the plan it records reads back with no comment progress.
+func TestWebhookEventStore_CommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T) {
+	clearTables(t)
+	assertCommandProgressIgnoresAPlanFromBeforeAReopen(t, NewMySQL(testDB), testDB, func(query string) string { return query })
+}
+
+// assertCommandProgressIgnoresAPlanFromBeforeAReopen reopens the row with the
+// reopen statement of a binary that predates the command columns, which is
+// raw SQL, so each dialect suite runs it; rebind adapts its placeholders.
+func assertCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T, store storage.Storage, db *sql.DB, rebind func(string) string) {
+	t.Helper()
+	ctx := t.Context()
+	events := store.WebhookEvents()
+	const deliveryID = "delivery-reopened-by-older-pod"
+	_, err := events.Create(ctx, &storage.WebhookEvent{
+		DeliveryID: deliveryID, Event: "issue_comment", Action: "created", Repository: "block/example",
+		PullRequest: 123, Payload: []byte(`{}`), ReceivedAt: time.Now().UTC().Add(-time.Hour),
+	})
+	require.NoError(t, err)
+	first, err := events.FindNext(ctx, "driver-a", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	earlierPlan := storage.WebhookCommandPlan{PlanID: "plan-p1", LockOwner: "block/example#123"}
+	require.NoError(t, events.RecordCommandPlan(ctx, first.ID, first.LeaseToken, earlierPlan))
+	require.NoError(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken))
+	require.NoError(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 4242))
+	require.NoError(t, events.MarkCompleted(ctx, first.ID, first.LeaseToken))
+
+	_, err = db.ExecContext(ctx, rebind(`UPDATE webhook_events
+		SET state = ?, attempts = 0, received_at = ?, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL
+		WHERE delivery_id = ?`), storage.WebhookEventPending, time.Now().UTC(), deliveryID)
+	require.NoError(t, err)
+	var leftPlanID sql.NullString
+	require.NoError(t, db.QueryRowContext(ctx, rebind(`SELECT command_plan_id FROM webhook_events WHERE delivery_id = ?`), deliveryID).Scan(&leftPlanID))
+	require.Equal(t, "plan-p1", leftPlanID.String, "the older reopen left the earlier plan on the row")
+
+	reopened, err := events.FindNext(ctx, "driver-b", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, reopened)
+	assert.Nil(t, reopened.CommandProgress, "the claim reads no plan from before the reopen")
+	require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken), storage.ErrWebhookCommandPlanNotRecorded,
+		"the earlier plan does not let the reopened delivery mark a comment")
+	require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, reopened.ID, reopened.LeaseToken, 5151), storage.ErrWebhookCommandPlanNotRecorded)
+
+	freshPlan := storage.WebhookCommandPlan{PlanID: "plan-p2", PriorPendingPlanID: "plan-p1", LockOwner: "block/example#123"}
+	require.NoError(t, events.RecordCommandPlan(ctx, reopened.ID, reopened.LeaseToken, freshPlan))
+	loaded, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, deliveryID)
+	require.NoError(t, err)
+	require.NotNil(t, loaded.CommandProgress)
+	assert.Equal(t, freshPlan, loaded.CommandProgress.WebhookCommandPlan)
+	assert.Nil(t, loaded.CommandProgress.CommentPostingAt, "the fresh plan has no comment yet")
+	assert.Nil(t, loaded.CommandProgress.CommentPostedAt)
+	assert.Zero(t, loaded.CommandProgress.CommentID)
+	require.NoError(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken))
+}
+
 // assertDeleteTerminalOlderThan ages rows on the database clock and checks
 // which survive a purge. The aging statement is rendered SQL, so each dialect
 // suite runs it; rebind adapts that raw statement's placeholders.

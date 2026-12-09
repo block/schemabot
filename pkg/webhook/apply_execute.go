@@ -63,8 +63,12 @@ func (h *Handler) executeApply(
 	database := schemaResult.Database
 	dbType := schemaResult.Type
 	actionName := action.ApplyConfirm
+	// The plan the apply's --allow-unsafe was given against is disclosedPlan,
+	// as a stop for confirmation words it.
+	consentGivenOn := templates.UnsafeConsentGivenOnConfirmedPlan
 	if storedPlan != nil {
 		actionName = action.Apply
+		consentGivenOn = templates.UnsafeConsentGivenOnStartedPlan
 	}
 
 	// A refused automatic apply has no pending confirmation to resume.
@@ -304,7 +308,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"posted_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				cause, rolloutPreview, runsMemberWork); err != nil {
+				cause, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment showing the targets' changed plans, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -443,7 +447,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables_with_changed_objects", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				planDriftCause(planResp, storedPlan, changedTables), rolloutPreview, runsMemberWork); err != nil {
+				planDriftCause(planResp, storedPlan, changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the DDL-drift downgrade comment, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "error", err)
@@ -459,7 +463,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork); err != nil {
+				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment showing the changed objects, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -493,7 +497,7 @@ func (h *Handler) executeApply(
 				"environment", environment, "action", actionName,
 				"plan_id", planResp.PlanID, "disclosed_plan_id", disclosedPlan.PlanIdentifier, "newly_direct", len(newlyDirect))
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork); err != nil {
+				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment disclosing the newly-direct changes, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -530,7 +534,7 @@ func (h *Handler) executeApply(
 		// lands must leave no consent behind: the next attempt stops and asks
 		// again rather than dispatching over a disclosure nobody read.
 		if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-			nil, rolloutPreview, runsMemberWork); err != nil {
+			nil, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 			h.logger.Error("failed to post the comment disclosing the discard, so no consent was recorded",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -1152,7 +1156,10 @@ func deploymentDeferredCutoverCapacityMessage(refused *api.DeferredCutoverCapaci
 // postAutoConfirmDowngrade posts the locked plan comment that pauses an
 // automatic apply for manual confirmation. It carries the original command's
 // flags and the lock owner so the coached apply-confirm command re-issues the
-// operator's full intent and the comment shows who holds the lock.
+// operator's full intent and the comment shows who holds the lock. The one
+// exception is --allow-unsafe, which it carries only when the re-plan's unsafe
+// changes were all on consentPlan, the plan the flag was given against, worded
+// on the comment as consentGivenOn (see compareUnsafeConsent).
 //
 // The re-plan this downgrade acts on is the first time an automatic apply sees
 // the live database, so it is also the first time it can see a destructive
@@ -1167,6 +1174,7 @@ func (h *Handler) postAutoConfirmDowngrade(
 	repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
 	planResp *apitypes.PlanResponse, environment string, result CommandResult, requestedBy string,
 	cause *templates.PausedApplyCauseData, rolloutPreview *templates.DeploymentDriftData, runsMemberWork bool,
+	consentPlan *storage.Plan, consentGivenOn string,
 ) error {
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
@@ -1182,10 +1190,52 @@ func (h *Handler) postAutoConfirmDowngrade(
 	commentData.SkipRevert = result.SkipRevert
 	commentData.PendingManualConfirmation = true
 	commentData.PausedApplyCause = cause
+	h.compareUnsafeConsent(ctx, &commentData, repo, pr, planResp, environment, consentPlan, consentGivenOn)
 	// A confirmation of this comment covers the other targets' work only if
 	// the comment renders their plans.
 	commentData.DeploymentDrift = rolloutPreview
 	return h.postCommentReportingError(repo, pr, installationID, templates.RenderPlanComment(commentData))
+}
+
+// compareUnsafeConsent compares the unsafe changes of the re-plan a stop for
+// confirmation shows with those of consentPlan, the plan the apply's
+// --allow-unsafe was given against, and records the result on the comment, so
+// its apply-confirm carries the flag only when the re-plan has no unsafe
+// change consentPlan lacked. When the comparison cannot be made the comment
+// records none, and its apply-confirm leaves the flag out.
+func (h *Handler) compareUnsafeConsent(ctx context.Context, commentData *templates.PlanCommentData, repo string, pr int,
+	planResp *apitypes.PlanResponse, environment string, consentPlan *storage.Plan, consentGivenOn string,
+) {
+	if !commentData.AllowUnsafe {
+		h.logger.Debug("stop for confirmation has no --allow-unsafe to carry, so its unsafe changes are not compared",
+			"repo", repo, "pr", pr, "environment", environment, "plan_id", planResp.PlanID)
+		return
+	}
+	if consentPlan == nil {
+		h.logger.Info("stop for confirmation leaves --allow-unsafe out of its apply-confirm: there is no plan the flag was given against to compare the re-plan with",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID)
+		return
+	}
+	current, err := h.service.Storage().Plans().Get(ctx, planResp.PlanID)
+	if err != nil {
+		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: could not load the re-plan to compare its unsafe changes with the plan the flag was given against",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier, "error", err)
+		return
+	}
+	if current == nil {
+		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: the re-plan was not stored, so its unsafe changes cannot be compared with the plan the flag was given against",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier)
+		return
+	}
+	commentData.UnsafeConsentComparedWith = consentGivenOn
+	commentData.UnsafeChangesNotShown = unsafeChangesNotShown(consentPlan, current)
+	h.logger.Info("stop for confirmation compared the re-plan's unsafe changes with the plan --allow-unsafe was given against",
+		"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+		"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier,
+		"unsafe_changes_not_shown", len(commentData.UnsafeChangesNotShown))
 }
 
 // moveConfirmationToShownReplan moves the pending confirmation onto the

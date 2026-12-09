@@ -107,7 +107,9 @@ func TestPlanCommentScopedDatabasePrecedesTenant(t *testing.T) {
 
 // The locked plan footer's apply-confirm command repeats every option the apply
 // was requested with, after the target and tenant, so the operator confirms
-// the plan they were shown rather than a default one.
+// the plan they were shown rather than a default one. --allow-unsafe is among
+// them once a comparison proved the plan has no unsafe change the plan the
+// flag was given against lacked.
 func TestLockedPlanCommentConfirmCommandCarriesApplyOptions(t *testing.T) {
 	data := planWithChanges()
 	data.ScopedDatabase = "orders"
@@ -115,6 +117,7 @@ func TestLockedPlanCommentConfirmCommandCarriesApplyOptions(t *testing.T) {
 	data.IsLocked = true
 	data.PendingManualConfirmation = true
 	data.AllowUnsafe = true
+	data.UnsafeConsentComparedWith = UnsafeConsentGivenOnPRPlan
 	data.DeferCutover = true
 	data.SkipRevert = true
 

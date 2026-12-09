@@ -171,6 +171,15 @@ type Storage interface {
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
 
+	// WriteCutoff returns a time on the database's clock that splits row
+	// writes by their updated_at: a row whose updated_at is before the
+	// returned time was last written before WriteCutoff returned, and a write
+	// that starts after it returns stamps updated_at at or after it. Where
+	// writes stamp updated_at more coarsely than the clock, it waits for the
+	// clock to reach the next stamp value, so it can take up to one stamp
+	// interval.
+	WriteCutoff(ctx context.Context) (time.Time, error)
+
 	// Ping verifies the database connection is alive.
 	Ping(ctx context.Context) error
 
@@ -402,6 +411,15 @@ type CheckStore interface {
 	// decision. Returns false when the task evidence is absent or a newer apply
 	// exists for the target.
 	MarkCancelledApplyFailed(ctx context.Context, check *Check, apply *Apply) (bool, error)
+
+	// ClearOutcomePublishToken records that the apply outcome the row's
+	// OutcomePublishToken names is owed no further publish: the GitHub Check
+	// Run shows it, or nothing gates the PR on it. It clears the token
+	// only while the row still carries the one given, so an outcome written
+	// after the caller read the row stays owed. Stored check state is
+	// otherwise unchanged, updated_at included. Returns true when the token
+	// was cleared.
+	ClearOutcomePublishToken(ctx context.Context, check *Check, token string) (bool, error)
 
 	// Get returns stored check state by its unique key (PR + env + database), or nil if not found.
 	Get(ctx context.Context, repo string, pr int, environment, dbType, database string) (*Check, error)
@@ -908,11 +926,14 @@ type WebhookEventStore interface {
 	// pinning and before posting the plan comment. FindNext and
 	// GetByDeliveryID return what was recorded as the event's
 	// CommandProgress, so a later attempt at the delivery can compare it with
-	// the live lock instead of planning again. The write is guarded by the
-	// lease token: it returns ErrWebhookEventLeaseLost when the token is
-	// stale, leaving the row unchanged, and ErrWebhookEventNotFound when the
-	// row is gone. A Redeliver reopen clears the record, since the reopened
-	// delivery runs afresh.
+	// the live lock instead of planning again. The record is a hint to check
+	// against the live lock, not proof the pin still holds. The write is
+	// guarded by the lease token: it returns ErrWebhookEventLeaseLost when the
+	// token is stale, leaving the row unchanged, and ErrWebhookEventNotFound
+	// when the row is gone. The record belongs to the delivery's current
+	// receipt: after a Redeliver reopen it is no longer returned, since the
+	// reopened delivery runs afresh, even when the pod that reopened it left
+	// the record on the row.
 	RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan WebhookCommandPlan) error
 
 	// ClearCommandPlan clears the plan and comment progress recorded on this
@@ -924,17 +945,22 @@ type WebhookEventStore interface {
 	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkCommandCommentPosting records that the command is about to post
-	// its plan comment. The caller posts only after it returns nil, so the
-	// lease token guard is what stops an attempt another driver displaced from
-	// posting: it returns ErrWebhookEventLeaseLost when the token is stale,
-	// leaving the row unchanged, and ErrWebhookEventNotFound when the row is
-	// gone. The record precedes the post, so it means a post was attempted,
-	// not that a comment reached the PR.
+	// its plan comment. The caller posts only after it returns nil. The
+	// lease token guard stops an attempt from posting once another driver has
+	// claimed the delivery, but it narrows the window for a double post rather
+	// than closing it: an attempt whose lease expired before anyone reclaimed
+	// the delivery still passes the guard, and an attempt that loses its lease
+	// after the guard still posts. It returns ErrWebhookEventLeaseLost when
+	// the token is stale, ErrWebhookCommandPlanNotRecorded when no plan is
+	// recorded for the delivery's current receipt, leaving the row unchanged
+	// in both cases, and ErrWebhookEventNotFound when the row is gone. The
+	// record precedes the post, so it means a post was attempted, not that a
+	// comment reached the PR.
 	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
-	// command posted. It is guarded by the lease token like
-	// MarkCommandCommentPosting and returns the same errors.
+	// command posted. It is guarded like MarkCommandCommentPosting and
+	// returns the same errors.
 	MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error
 
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the
@@ -1762,6 +1788,20 @@ type ApplyStore interface {
 	// recently updated first.
 	FindTerminalWithInProgressCheck(ctx context.Context, limit int) ([]*Apply, error)
 
+	// FindTerminalWithUnpublishedCheck returns GitHub-backed applies in a
+	// terminal state (stopped excluded) that are the newest apply for a
+	// target whose completed stored check state still carries an
+	// OutcomePublishToken: the outcome is stored, but no aggregate fold is
+	// known to have published it on the GitHub Check Run. A row qualifies
+	// once it has gone unchanged for settledFor, so a publisher still
+	// delivering the outcome is not raced, and only within
+	// UnpublishedOutcomeLookback of that write. Zero settledFor disables the
+	// floor. Returns at most limit applies with an ID above afterApplyID, in
+	// ID order, so a caller that passes the last ID of a full page and zero
+	// after a short one gives every owed row a turn, however many keep
+	// failing to publish. Zero afterApplyID starts from the first.
+	FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, afterApplyID int64, limit int) ([]*Apply, error)
+
 	// GetByPR returns all applies for a PR.
 	GetByPR(ctx context.Context, repo string, pr int) ([]*Apply, error)
 
@@ -2248,9 +2288,17 @@ const SummaryClaimStaleAfter = 2 * time.Minute
 // during a long GitHub outage still be posted once GitHub recovers.
 const MissingSummaryLookback = 24 * time.Hour
 
+// UnpublishedOutcomeLookback is how long after its outcome was stored a check
+// whose GitHub Check Run never showed that outcome stays eligible for terminal
+// check reconciliation. The window lets the outcome publish once a long GitHub
+// outage ends. Past it the Check Run keeps what it last showed, which for a
+// finished apply is still "in progress" and still blocks merge, until the next
+// fold of the PR's aggregate.
+const UnpublishedOutcomeLookback = 24 * time.Hour
+
 // PlanCommentStore tracks plan comments posted on PRs so a newer plan comment
 // for the same database can retire the ones it supersedes — minimizing a
-// comment whose head an apply owns, deleting one no apply acted on. Rows exist
+// comment an apply acted on, deleting one no apply acted on. Rows exist
 // only for comments actually posted; minimized_at and deleted_at are set only
 // after the corresponding GitHub call succeeded, so an unretired row is always
 // retried by the next supersede.
@@ -2267,6 +2315,13 @@ type PlanCommentStore interface {
 	// ascending. The caller decides which of them a newly posted comment
 	// supersedes.
 	ListUnretiredForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
+
+	// ListForSlot returns every comment recorded for a (repository,
+	// pull_request, database) slot, minimized and deleted ones included,
+	// ordered by id ascending. A caller reconstructing which comment the PR
+	// showed at an earlier moment needs the comments retired since, with the
+	// times they were retired.
+	ListForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
 
 	// ListUnretiredForRepoPR returns the comments neither minimized nor
 	// deleted for a whole pull request, across every database, ordered by id

@@ -294,7 +294,7 @@ func (s *Service) handlePullSchema(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	resp, err := s.ExecutePullSchema(ctx, req)
 	if err != nil {
-		if callerAbandonedPull(r.Context(), err) {
+		if callerAbandonedRequest(r.Context(), err) {
 			s.logger.Warn("pull schema abandoned: the caller closed the request before the pull finished",
 				"database", req.Database, "environment", req.Environment, "error", err)
 			return
@@ -791,6 +791,11 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	primaryPlan, resp, err := s.ExecutePlanProto(ctx, req)
 	if err != nil {
+		if callerAbandonedRequest(r.Context(), err) {
+			s.logger.Warn("plan abandoned: the caller closed the request before the plan finished",
+				"database", req.Database, "environment", req.Environment, "repository", req.Repository, "error", err)
+			return
+		}
 		if planBudgetExceeded(ctx) {
 			s.writePlanBudgetExceeded(w, req, err)
 			return
@@ -856,6 +861,11 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 	// error says which step failed.
 	rollout, err := s.planRollout(ctx, req, primaryPlan, resp)
 	if err != nil {
+		if callerAbandonedRequest(r.Context(), err) {
+			s.logger.Warn("plan abandoned: the caller closed the request before the rollout's members were planned",
+				"database", req.Database, "environment", req.Environment, "repository", req.Repository, "plan_id", resp.PlanID, "error", err)
+			return
+		}
 		if planBudgetExceeded(ctx) {
 			s.writePlanBudgetExceeded(w, req, err)
 			return
@@ -867,9 +877,10 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, planRolloutFailureMessage(req.Database, req.Environment, err))
 		return
 	}
-	// A member whose plan ran out of budget is reported inside the rollout
-	// rather than as an error, so the budget is checked on its own: the plan
-	// did not finish, whatever the rollout says.
+	// A budget that runs out while members are being diffed fails the rollout
+	// above. This check covers a budget that ran out after the rollout
+	// returned, so the freeze and running-apply lookups below never run on
+	// an expired plan.
 	if planBudgetExceeded(ctx) {
 		s.writePlanBudgetExceeded(w, req, ctx.Err())
 		return
@@ -1147,9 +1158,12 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 			"is_remote", client.IsRemote(),
 			"error", err,
 		}
-		if isPlanRefusal(err) {
+		switch {
+		case isPlanRefusal(err):
 			s.logger.Warn("ExecutePlan: engine refused the plan; it plans once the change the refusal names is made to the schema files or the target", planFailureAttrs...)
-		} else {
+		case planStopped(ctx, err):
+			s.logger.Debug("ExecutePlan: client.Plan ended because the plan stopped; its caller reports the stop", planFailureAttrs...)
+		default:
 			s.logger.Error("ExecutePlan: client.Plan failed", planFailureAttrs...)
 		}
 		if client.IsRemote() && grpcstatus.Code(err) == grpccodes.Unavailable {
@@ -1316,7 +1330,7 @@ func (s *Service) normalizeExecutionVerdict(tc *ternv1.TableChange, database, de
 	)
 	// The quoted verdict is planner output, so the reason is neutralized like
 	// any other cause an engine composes from text it did not write.
-	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize; the change is blocked because SchemaBot cannot determine how the statement would run; ask your SchemaBot operators to upgrade SchemaBot", tc.ExecutionMode))
+	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize. The change is blocked because SchemaBot cannot tell how the statement would run. Ask whoever runs SchemaBot to upgrade it", tc.ExecutionMode))
 	tc.ExecutionMode = engine.ExecutionModeBlocked
 }
 
@@ -2148,12 +2162,26 @@ func isPlainPullIdentifier(name string) bool {
 	return !strings.ContainsFunc(name, func(r rune) bool { return r == '`' || !strconv.IsPrint(r) })
 }
 
-// callerAbandonedPull reports whether a failed pull ended because the caller
-// closed the request. The request context is the signal: an error that merely
-// wraps context.Canceled can come from a sibling read the pull cancelled itself
-// after a genuine failure, which must still be logged as that failure.
-func callerAbandonedPull(requestCtx context.Context, err error) bool {
-	return errors.Is(err, context.Canceled) && errors.Is(requestCtx.Err(), context.Canceled)
+// callerAbandonedRequest reports whether a failed pull or plan ended because
+// the caller closed the request. The request context is the signal: an error
+// that merely wraps context.Canceled can come from a sibling read the request
+// cancelled itself after a genuine failure, which must still be logged as that
+// failure. There is no one left to answer, so the handler writes nothing.
+func callerAbandonedRequest(requestCtx context.Context, err error) bool {
+	return isCancellation(err) && errors.Is(requestCtx.Err(), context.Canceled)
+}
+
+// planStopped reports whether a plan failed because its own context was
+// cancelled, not because planning went wrong.
+func planStopped(ctx context.Context, err error) bool {
+	return isCancellation(err) && errors.Is(ctx.Err(), context.Canceled)
+}
+
+// isCancellation reports whether err is a cancellation, in-process or from a
+// remote data plane. A cancelled gRPC call returns a codes.Canceled status,
+// which does not wrap context.Canceled.
+func isCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || grpcstatus.Code(err) == grpccodes.Canceled
 }
 
 // pullBudgetExceededMessage is the 504 body of a pull that did not finish

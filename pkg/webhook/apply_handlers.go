@@ -396,7 +396,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Error("plan execution failed", "repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment, "error", err)
 		if isTransientRemotePlanError(err) {
 			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyRemoteUnavailableMessage(err))
+				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, remoteUnavailableNotStartedMessage(err, "apply"))
 			}
 			return true, fmt.Errorf("apply command plan %s#%d: %w", repo, pr, err)
 		}
@@ -739,6 +739,16 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// plan whose comment began posting but was never recorded as posted.
 	shown, shownErr := h.planThisPRShowedBefore(ctx, storedPlan)
 	switch {
+	case errors.Is(shownErr, errShownPlanCommentUntracked):
+		h.logger.Warn("automatic apply downgraded: this PR showed a plan of an earlier head that no tracked plan comment accounts for, so which plan the PR shows is unknown",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", planResp.PlanID, "head_sha", storedPlan.HeadSHA, "error", shownErr)
+		commentData.PendingManualConfirmation = true
+		commentData.PausedApplyCause = &templates.PausedApplyCauseData{
+			Heading: "SchemaBot could not confirm which plan this PR showed last",
+		}
+		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+			commentData, "PR plan comment untracked")
 	case shownErr != nil:
 		h.logger.Warn("automatic apply downgraded: could not read the plans this PR was shown",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
@@ -760,11 +770,20 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan publication unrecorded")
 	case shown != nil && prPlanChanged(shown, storedPlan):
+		// The apply's --allow-unsafe was given against the plan the PR showed,
+		// so it does not consent to an unsafe change that plan did not have:
+		// the comment names each one and its apply-confirm asks for the flag
+		// again. This is the one pause here that can make the comparison;
+		// every other one leaves the flag out (see withholdsUnsafeConsent).
+		notShown := unsafeChangesNotShown(shown, storedPlan)
 		h.logger.Info("automatic apply downgraded: the database changed since the plan this PR showed",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA)
+			"plan_id", planResp.PlanID, "shown_plan_id", shown.PlanIdentifier, "head_sha", storedPlan.HeadSHA,
+			"unsafe_changes_not_shown", len(notShown))
 		commentData.PendingManualConfirmation = true
 		commentData.PausedApplyCause = planChangedSincePRPlanCause(shown, storedPlan)
+		commentData.UnsafeConsentComparedWith = templates.UnsafeConsentGivenOnPRPlan
+		commentData.UnsafeChangesNotShown = notShown
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan drift")
 	case shown == nil:

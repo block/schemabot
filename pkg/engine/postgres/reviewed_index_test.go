@@ -55,7 +55,7 @@ func TestTableChangesRecordsTheReviewedAdoption(t *testing.T) {
 	unrecorded := plan(nil)
 	assert.Empty(t, unrecorded.Metadata)
 	assert.Equal(t, engine.ExecutionModeBlocked, unrecorded.ExecutionMode)
-	assert.Equal(t, `statement for table "orders" makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed; make the change outside SchemaBot`, unrecorded.ModeReason)
+	assert.Equal(t, `statement for table "orders" makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed. Make the change outside SchemaBot`, unrecorded.ModeReason)
 
 	other := schemadiff.IndexAdoption{Index: "orders_other_idx", Def: index.Def}
 	mismatched := plan(&other)

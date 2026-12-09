@@ -134,10 +134,21 @@ func (h *Handler) deploymentEnvironmentScope(environment string) []string {
 	return config.AllowedEnvironments
 }
 
+// rerunAdvice ends every fixed PR comment line for an internal failure whose
+// cause may clear on a later attempt. The cause goes to the server log with
+// its identifiers and is never rendered on the PR.
+const rerunAdvice = "Run the command again; if it fails again, the SchemaBot server logs have the cause."
+
+// storageNotConfiguredMessage is the PR comment line for a command this server
+// cannot run because it has no storage configured. That is a setup problem
+// that running the command again cannot clear, so the line asks for the setup
+// instead.
+const storageNotConfiguredMessage = "This SchemaBot server has no storage configured, so it cannot run this command. Ask a SchemaBot operator to configure its storage."
+
 // dropTablesCheckFailedMessage is the PR comment line for a plan refused
 // because SchemaBot could not read whether an apply still needs a table the
 // config lists under drop_tables.
-const dropTablesCheckFailedMessage = "SchemaBot could not check whether an apply that may still resume needs a table listed under `drop_tables`, so the plan was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause."
+const dropTablesCheckFailedMessage = "SchemaBot could not check whether an apply that may still resume needs a table listed under `drop_tables`, so the plan was refused. " + rerunAdvice
 
 // unexpectedFailureMessage is the PR comment line for a failure whose text
 // SchemaBot did not write, such as a storage, driver, GitHub client, or engine
@@ -152,6 +163,11 @@ const unexpectedFailureMessage = "SchemaBot could not complete the command. " + 
 func userFacingError(err error) string {
 	if message, ok := userFacingConfigNotAuthorizedError(err); ok {
 		return message
+	}
+	// A server with no storage cannot run the command however often it is
+	// run again, so the line asks for the setup.
+	if errors.Is(err, errStorageNotConfigured) {
+		return storageNotConfiguredMessage
 	}
 	// The cause is a storage failure the server logs with its identifiers.
 	if _, ok := errors.AsType[*api.DropTablesCheckError](err); ok {
@@ -183,20 +199,37 @@ func userFacingError(err error) string {
 			return line
 		}
 	}
-	if message, ok := userFacingConfigDiscoveryError(err); ok {
+	if message, ok := userFacingGitHubReadError(err); ok {
 		return message
 	}
 	return unexpectedFailureMessage
 }
 
-// userFacingConfigDiscoveryError is the line for a schemabot.yaml discovery
-// failure. These sentinels carry no text of their own to publish, so each has a
-// line SchemaBot wrote that says what the author can do.
-func userFacingConfigDiscoveryError(err error) (string, bool) {
+// userFacingGitHubReadError is the line for a failed read of the repository
+// that the author can act on: a schemabot.yaml discovery failure, a listing
+// GitHub capped or truncated, or a read held back by the quota reserve. These
+// errors carry no text of their own to publish, and a wrap around them can
+// carry paths and refs, so each has a line SchemaBot wrote that says what the
+// author can do.
+func userFacingGitHubReadError(err error) (string, bool) {
+	if refusal, ok := errors.AsType[*ghclient.QuotaReservedError](err); ok {
+		return quotaReservedCommandMessage(refusal.ResetAt), true
+	}
 	switch {
+	case errors.Is(err, ghclient.ErrPRFilesIncomplete):
+		return prFileCapCommandMessage, true
+	// ErrConfigDiscoveryTruncated wraps ErrGitTreeTruncated, so it is matched
+	// first.
 	case errors.Is(err, ghclient.ErrConfigDiscoveryTruncated):
 		return "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. " +
 			"Ask a SchemaBot operator to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.", true
+	case errors.Is(err, ghclient.ErrGitTreeTruncated):
+		return "GitHub returned a truncated file listing, so SchemaBot could not read every schema file for this database. Running the command again returns the same listing. " +
+			"Move the database's `schemabot.yaml` and `.sql` files into a directory that holds nothing else, then push a commit.", true
+	case errors.Is(err, ghclient.ErrDirListingCapped):
+		return "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. " +
+			"Keep `schemabot.yaml`, the `.sql` files, and their subdirectories there, move everything else out, then push a commit. " +
+			"If the schema files alone fill the listing, no commit can fix it; ask a SchemaBot operator.", true
 	case errors.Is(err, ghclient.ErrNoConfig):
 		return "No `schemabot.yaml` configuration file was found in this repository. " +
 			"Add one in the directory that holds the `.sql` files declaring your tables, or use `-d` to name a database that already has one.", true
@@ -244,7 +277,7 @@ func namespaceResolutionFailedMessage(err *api.NamespaceResolutionError) string 
 			", because that deployment's data plane cannot resolve namespaces for this database's engine. Running the command again will not help; the SchemaBot server logs have the cause."
 	}
 	return "SchemaBot could not check which schemas " + database + " shares with other databases on " + where +
-		", so the command was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause."
+		", so the command was refused. " + rerunAdvice
 }
 
 func userFacingConfigNotAuthorizedError(err error) (string, bool) {
@@ -261,7 +294,27 @@ func userFacingConfigNotAuthorizedError(err error) (string, bool) {
 // addresses. The caller logs that error with its identifiers.
 func userFacingRemoteUnavailableError(deployment, target string) string {
 	service, healthy := remoteServiceName(deployment, target)
-	return "SchemaBot could not reach the " + service + ". Run the command again once " + healthy + " is healthy; if it fails again, the SchemaBot server logs have the cause."
+	return "SchemaBot could not reach the " + service + ". " + rerunOnceHealthyAdvice(healthy)
+}
+
+// remoteUnavailableNotStartedMessage is the PR comment line for an apply or a
+// rollback whose plan could not reach a remote deployment. operation names
+// what did not start. The deployment and target come from the typed error when
+// it carries them; the transport error text stays in the server log.
+func remoteUnavailableNotStartedMessage(err error, operation string) string {
+	var deployment, target string
+	if remoteErr, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](err); ok {
+		deployment, target = remoteErr.Deployment, remoteErr.Target
+	}
+	service, healthy := remoteServiceName(deployment, target)
+	return "SchemaBot could not reach the " + service + ", so the " + operation + " did not start. " + rerunOnceHealthyAdvice(healthy)
+}
+
+// rerunOnceHealthyAdvice is rerunAdvice for a failure to reach a remote data
+// plane, which a rerun clears only once that data plane is healthy again.
+// healthy is how the sentence refers back to it.
+func rerunOnceHealthyAdvice(healthy string) string {
+	return "Run the command again once " + healthy + " is healthy; if it fails again, the SchemaBot server logs have the cause."
 }
 
 // remoteServiceName names the remote data plane SchemaBot tried to reach, as
