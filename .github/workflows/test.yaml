@@ -246,7 +246,12 @@ jobs:
           # daemon, so it keeps an uncontended runner; fold it back into
           # per-package once its wall clock has settled well below the other
           # shards' for a stretch of main runs.
+          #
+          # Its PostgreSQL storage tests plan every convergence through the
+          # PostgreSQL engine, which on its own takes most of Go's per-binary
+          # timeout, so they run on a runner of their own, split by test name.
           - shard: pkg/api
+          - shard: pkg/api-postgres
           # The engine packages and their subpackages. PostgreSQL (with the
           # Supabase image only it needs), Spirit and PlanetScale are the
           # heaviest binaries after the shards above, so they get their own
@@ -326,8 +331,20 @@ jobs:
             ["./integration"]='^github\.com/block/schemabot/integration(/|$)'
             ["tern-webhook"]='^github\.com/block/schemabot/pkg/(tern|webhook)$'
             ["pkg/api"]='^github\.com/block/schemabot/pkg/api$'
+            ["pkg/api-postgres"]='^github\.com/block/schemabot/pkg/api$'
             ["pkg/engine"]='^github\.com/block/schemabot/pkg/engine(/|$)'
           )
+          # The two pkg/api shards select the same package and divide its
+          # tests by name: one runs the tests -run matches, the other skips
+          # exactly those, so each test runs in exactly one of them. A pattern
+          # with no slash matches only top-level test names, so a subtest is
+          # never split from its parent.
+          pkg_api_postgres_tests='Postgres|PostgreSQL'
+          declare -A test_filters=(
+            ["pkg/api"]="-skip=$pkg_api_postgres_tests"
+            ["pkg/api-postgres"]="-run=$pkg_api_postgres_tests"
+          )
+          test_filter="${test_filters[$SHARD]:-}"
           if [ "$SHARD" = "per-package" ]; then
             match="-vE"
             selector="($(IFS='|'; echo "${selectors[*]}"))"
@@ -362,8 +379,11 @@ jobs:
           # name and this file's grep expressions.
           echo "::group::shard '$SHARD' runs $(echo "$pkgs" | wc -l | tr -d ' ') packages"
           echo "$pkgs" | sed 's|^github.com/block/schemabot|.|'
+          if [ -n "$test_filter" ]; then
+            echo "with test filter $test_filter"
+          fi
           echo "::endgroup::"
-          go test -tags=integration -timeout=8m -count=1 -p=2 $pkgs
+          go test -tags=integration -timeout=8m -count=1 -p=2 $test_filter $pkgs
 
   localscale-matrix:
     name: "LocalScale Matrix"
