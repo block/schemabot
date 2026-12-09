@@ -705,8 +705,18 @@ func (c *GRPCClient) logApplyStateTransition(ctx context.Context, apply *storage
 
 func (c *GRPCClient) logTaskStateTransition(ctx context.Context, applyID int64, task *storage.Task, message, oldState string) {
 	taskID := task.ID
-	c.logApplyEvent(ctx, applyID, &taskID, storage.LogLevelInfo, storage.LogEventStateTransition,
+	level := storage.LogLevelInfo
+	if taskFailedOrRetrying(task) {
+		level = storage.LogLevelWarn
+	}
+	c.logApplyEvent(ctx, applyID, &taskID, level, storage.LogEventStateTransition,
 		message, oldState, task.State)
+}
+
+// taskFailedOrRetrying reports whether a task's state is a failure, whether it
+// stopped there or SchemaBot retries it.
+func taskFailedOrRetrying(task *storage.Task) bool {
+	return state.IsState(task.State, state.Task.Failed, state.Task.FailedRetryable)
 }
 
 // remoteTaskStateChangeMessage names the table and, on a sharded target, the
@@ -714,10 +724,16 @@ func (c *GRPCClient) logTaskStateTransition(ctx context.Context, applyID int64, 
 // the apply's log. The old and new states are carried on the log entry itself
 // and rendered beside the message, so the message does not repeat them.
 func remoteTaskStateChangeMessage(task *storage.Task) string {
-	if task.Shard == "" {
-		return fmt.Sprintf("Remote task %s changed state", task.TableName)
+	message := fmt.Sprintf("Remote task %s changed state", task.TableName)
+	if task.Shard != "" {
+		message = fmt.Sprintf("Remote task %s on shard %s changed state", task.TableName, task.Shard)
 	}
-	return fmt.Sprintf("Remote task %s on shard %s changed state", task.TableName, task.Shard)
+	// A task that fails or waits to retry says why, so an operator reading
+	// the apply's log learns the cause without the data plane's server logs.
+	if taskFailedOrRetrying(task) && task.ErrorMessage != "" {
+		message += ": " + task.ErrorMessage
+	}
+	return message
 }
 
 // logApplyWarning records a warning that changes no state, so the entry

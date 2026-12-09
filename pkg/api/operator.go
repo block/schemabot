@@ -4271,6 +4271,17 @@ func firstOperationMessageInState(ops []*storage.ApplyOperation, opState, outcom
 	return ""
 }
 
+// derivedStateLogMessage is the apply log line for a projected state
+// transition. A failed apply, or one paused for a retry, names its cause, so
+// an operator reading the apply's log learns why without server logs.
+func derivedStateLogMessage(operationCount int, derived, errorMessage string) string {
+	message := fmt.Sprintf("Apply state derived from its %d operation row(s): %s", operationCount, derived)
+	if errorMessage != "" && state.IsState(derived, state.Apply.Failed, state.Apply.FailedRetryable) {
+		message += ". Cause: " + errorMessage
+	}
+	return message
+}
+
 // Outcome words firstOperationMessageInState puts between the operation's
 // location and its own message when the projection names the parent's reason.
 const (
@@ -4718,7 +4729,7 @@ func (s *Service) updateApplyStateFromOperations(ctx context.Context, driverID i
 			Level:     storage.LogLevelInfo,
 			EventType: storage.LogEventStateTransition,
 			Source:    storage.LogSourceSchemaBot,
-			Message:   fmt.Sprintf("Apply state derived from its %d operation row(s): %s", len(ops), derived),
+			Message:   derivedStateLogMessage(len(ops), derived, errorMessage),
 			OldState:  apply.State,
 			NewState:  derived,
 			CreatedAt: s.clock.Now(),
