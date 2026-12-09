@@ -9,6 +9,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
+	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // sharedCutoverProgress is one deploy across two keyspaces, held for one
@@ -98,4 +99,60 @@ func TestParseProgressKeepsATableRunningWhileAShardOfItsKeyspaceHasNotReported(t
 	}
 	assert.Equal(t, state.Task.Running, byName["orders"].Status, "shard 80- of the keyspace has not reported for orders")
 	assert.Equal(t, state.Task.WaitingForCutover, byName["orders_seq"].Status, "a keyspace's only shard has reported")
+}
+
+// One deploy holds `orders` and `customers` for one cutover, and the progress
+// response reaches the CLI and the PR comment alike. Each surface reads
+// `orders` the same way: waiting for cutover once every shard of its keyspace
+// is known to have reported a finished copy, and still running while a shard
+// is missing, whether no table has reported it or only a sibling table has
+// (UX-8).
+func TestSharedCutoverTableReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
+	waiting := &apitypes.ShardProgressResponse{Shard: "-80", Status: state.Task.WaitingForCutover, RowsCopied: 500, RowsTotal: 500}
+	waitingHigh := &apitypes.ShardProgressResponse{Shard: "80-", Status: state.Task.WaitingForCutover, RowsCopied: 500, RowsTotal: 500}
+	copying := func(shard string) *apitypes.ShardProgressResponse {
+		return &apitypes.ShardProgressResponse{Shard: shard, Status: state.Task.Running, RowsCopied: 100, RowsTotal: 1000}
+	}
+	cases := []struct {
+		name           string
+		orders         []*apitypes.ShardProgressResponse
+		customers      []*apitypes.ShardProgressResponse
+		waitsOnCutover bool
+	}{
+		{name: "every shard of the keyspace waits", orders: []*apitypes.ShardProgressResponse{waiting, waitingHigh}, waitsOnCutover: true},
+		{name: "a shard no table has reported", orders: []*apitypes.ShardProgressResponse{waiting}},
+		{
+			name:      "a shard only a sibling table has reported",
+			orders:    []*apitypes.ShardProgressResponse{waiting},
+			customers: []*apitypes.ShardProgressResponse{copying("-80"), copying("80-")},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tables := []*apitypes.TableProgressResponse{{
+				TableName: "orders", Keyspace: "commerce_sharded", DDL: "ALTER TABLE orders ADD COLUMN note text", ChangeType: "alter",
+				Status: state.Task.Running, RowsCopied: 1000, RowsTotal: 1000, Shards: tc.orders,
+			}}
+			if tc.customers != nil {
+				tables = append(tables, &apitypes.TableProgressResponse{
+					TableName: "customers", Keyspace: "commerce_sharded", DDL: "ALTER TABLE customers ADD COLUMN tier text", ChangeType: "alter",
+					Status: state.Task.Running, RowsCopied: 200, RowsTotal: 2000, Shards: tc.customers,
+				})
+			}
+			progress := &apitypes.ProgressResponse{
+				ApplyID: "apply-shared-cutover", Database: "commerce", DatabaseType: "vitess", Environment: "staging",
+				State: state.Apply.Running, Tables: tables,
+			}
+
+			cliHeadline, _ := cliInFlightReading(t, captureStdout(t, func() { WriteProgress(ParseProgressResponse(progress)) }))
+			prHeadline, _ := shardedPRInFlightReading(t, webhooktemplates.RenderApplyStatusComment(webhooktemplates.ApplyStatusFromProgress(progress, "octocat")))
+
+			assert.Equal(t, withoutBar(cliHeadline), withoutBar(prHeadline), "the PR comment reads orders as the CLI does")
+			if tc.waitsOnCutover {
+				assert.Contains(t, cliHeadline, "Waiting for cutover")
+			} else {
+				assert.NotContains(t, cliHeadline, "Waiting for cutover")
+			}
+		})
+	}
 }

@@ -401,12 +401,9 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 	if len(tasks) == 0 {
 		return nil
 	}
-	keyspaceShards := presentation.KeyspaceShards{}
-	for _, t := range tasks {
-		keyspaceShards.Add(commentKeyspaceKey(t), commentShardNames(shardsByTable[shardCommentTableKey(t.ApplyOperationID, t.Namespace, t.TableName)])...)
-	}
+	shownStatuses := presentation.ShardedTableStatuses(commentShardedRows(tasks, shardsByTable))
 	out := make([]templates.TableProgressData, 0, len(tasks))
-	for _, t := range tasks {
+	for i, t := range tasks {
 		ns := t.Namespace
 		if ns == "" {
 			ns = databaseFallback
@@ -415,7 +412,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Namespace:           ns,
 			TableName:           t.TableName,
 			DDL:                 t.DDL,
-			Status:              string(t.State),
+			Status:              shownStatuses[i],
 			RowsCopied:          t.RowsCopied,
 			RowsTotal:           t.RowsTotal,
 			EstimatedBytes:      t.EstimatedBytes,
@@ -433,7 +430,6 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			ErrorMessage:        t.ErrorMessage,
 			Shards:              shardProgressForTable(shardsByTable, t.ApplyOperationID, t.Namespace, t.TableName),
 		}
-		row.Status = presentation.ShardedTableStatus(row.Status, commentShardStatuses(row.Shards), keyspaceShards.ExpectedTableShards(commentKeyspaceKey(t), row.PlannedShards))
 		out = append(out, rowsPerStatement(t, row)...)
 	}
 	return out
@@ -482,29 +478,28 @@ func shardProgressForTable(shardsByTable map[string][]*storage.Task, applyOperat
 	return out
 }
 
-// commentShardStatuses is the status of each shard a comment row lists.
-func commentShardStatuses(shards []templates.ShardProgressData) []string {
-	statuses := make([]string, len(shards))
-	for i, sh := range shards {
-		statuses[i] = sh.Status
+// commentShardedRows is each task as presentation.ShardedTableStatuses reads
+// it, with its persisted shard rows, scoped by its apply operation and
+// namespace like shardCommentTableKey so two deployments that share a
+// keyspace name keep their shards apart. The comment's rows carry no plan
+// shard count, so the keyspace's listed shards decide whether every shard is
+// known to have reported.
+func commentShardedRows(tasks []*storage.Task, shardsByTable map[string][]*storage.Task) []presentation.ShardedTableRow {
+	rows := make([]presentation.ShardedTableRow, len(tasks))
+	for i, t := range tasks {
+		shards := shardsByTable[shardCommentTableKey(t.ApplyOperationID, t.Namespace, t.TableName)]
+		row := presentation.ShardedTableRow{
+			Scope:         shardCommentTableKey(t.ApplyOperationID, t.Namespace, ""),
+			Status:        string(t.State),
+			ShardNames:    make([]string, len(shards)),
+			ShardStatuses: make([]string, len(shards)),
+		}
+		for j, sh := range shards {
+			row.ShardNames[j], row.ShardStatuses[j] = sh.Shard, string(sh.State)
+		}
+		rows[i] = row
 	}
-	return statuses
-}
-
-// commentKeyspaceKey names the keyspace a task runs in, scoped by its owning
-// apply operation like shardCommentTableKey, so two deployments that share a
-// keyspace name keep their shards apart.
-func commentKeyspaceKey(t *storage.Task) string {
-	return shardCommentTableKey(t.ApplyOperationID, t.Namespace, "")
-}
-
-// commentShardNames is the name of each persisted shard row of a table.
-func commentShardNames(rows []*storage.Task) []string {
-	names := make([]string, len(rows))
-	for i, r := range rows {
-		names[i] = r.Shard
-	}
-	return names
+	return rows
 }
 
 // shardCommentTableKey keys the per-table shard map for the PR comment. It scopes

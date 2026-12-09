@@ -35,24 +35,53 @@ func TestShardedTableStatusReadsAFinishedCopyAsItsShards(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, ShardedTableStatus(tc.tableStatus, tc.shards, tc.expectedShards))
+			assert.Equal(t, tc.want, shardedTableStatus(tc.tableStatus, tc.shards, tc.expectedShards))
 		})
 	}
 }
 
-// A table's expected shard count is the larger of the plan's count and the
-// shards its keyspace's tables list between them, so a table whose own shard
-// rows are only partly persisted is checked against every shard its keyspace
-// has reported.
-func TestKeyspaceShardsExpectsEveryShardItsKeyspaceListed(t *testing.T) {
-	shards := KeyspaceShards{}
-	shards.Add("commerce_sharded", "-80", "80-")
-	shards.Add("commerce_sharded", "-80")
-	shards.Add("commerce", "-")
-	shards.Add("lookup")
-
-	assert.Equal(t, 2, shards.ExpectedTableShards("commerce_sharded", 0))
-	assert.Equal(t, 4, shards.ExpectedTableShards("commerce_sharded", 4), "the plan's larger count wins")
-	assert.Equal(t, 1, shards.ExpectedTableShards("commerce", 0))
-	assert.Equal(t, 0, shards.ExpectedTableShards("lookup", 0), "a keyspace with no shard rows has no known count")
+// A table reads as its shards only when every shard it runs on is known to
+// have reported: by the plan's count, or by its keyspace's listed shards
+// covering the keyspace's whole key range. A shard no table has reported
+// leaves a gap in that range, so the table keeps its stored status.
+func TestShardedTableStatusesNeedEveryShardOfTheKeyspace(t *testing.T) {
+	waiting, copying := state.Task.WaitingForCutover, state.Task.Running
+	row := func(scope string, planned int, shards ...string) ShardedTableRow {
+		r := ShardedTableRow{Scope: scope, Status: copying, PlannedShards: planned}
+		for _, shard := range shards {
+			r.ShardNames = append(r.ShardNames, shard)
+			r.ShardStatuses = append(r.ShardStatuses, waiting)
+		}
+		return r
+	}
+	cases := []struct {
+		name string
+		rows []ShardedTableRow
+		want []string
+	}{
+		{"the shards cover the key range", []ShardedTableRow{row("ks", 0, "-80", "80-")}, []string{waiting}},
+		{"a keyspace with one shard", []ShardedTableRow{row("ks", 0, "-")}, []string{waiting}},
+		{"finer shards cover the key range", []ShardedTableRow{row("ks", 0, "c0-", "-40", "80-c0", "40-80")}, []string{waiting}},
+		{"a shard no table has reported", []ShardedTableRow{row("ks", 0, "-80")}, []string{copying}},
+		{"a shard in the middle missing", []ShardedTableRow{row("ks", 0, "-40", "80-")}, []string{copying}},
+		{"overlapping shards", []ShardedTableRow{row("ks", 0, "-80", "40-")}, []string{copying}},
+		{"a shard name that is not a key range", []ShardedTableRow{row("ks", 0, "main")}, []string{copying}},
+		{"the plan counts more shards than reported", []ShardedTableRow{row("ks", 4, "-80", "80-")}, []string{copying}},
+		{"the plan's count, without key ranges", []ShardedTableRow{row("ks", 2, "a", "b")}, []string{waiting}},
+		{
+			"a table that lists fewer shards than its keyspace",
+			[]ShardedTableRow{row("ks", 0, "-80"), row("ks", 0, "-80", "80-")},
+			[]string{copying, waiting},
+		},
+		{
+			"keyspaces scoped apart",
+			[]ShardedTableRow{row("a/ks", 0, "-80"), row("b/ks", 0, "80-")},
+			[]string{copying, copying},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ShardedTableStatuses(tc.rows))
+		})
+	}
 }
