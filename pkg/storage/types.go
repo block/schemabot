@@ -3596,8 +3596,8 @@ type ApplyComment struct {
 // PlanComment tracks a plan comment posted on a PR so a newer plan comment for
 // the same database can retire it on GitHub. Rows are written only when a
 // comment is actually posted — a plan whose comment was suppressed leaves no
-// row. Retirement takes one of two forms: a comment whose head an apply owns
-// is minimized (collapsed in the PR timeline but still expandable as the
+// row. Retirement takes one of two forms: a comment an apply acted on is
+// minimized (collapsed in the PR timeline but still expandable as the
 // record of what was planned for that apply), while a comment no apply ever
 // acted on is deleted from the timeline entirely. The row itself is never
 // deleted, so the identifiers of a deleted comment remain available for
@@ -3662,7 +3662,9 @@ type PlanComment struct {
 	// fully visible on the PR.
 	DeletedAt *time.Time
 
-	// CreatedAt is when the comment was posted.
+	// CreatedAt is when the comment's row was recorded, just after GitHub
+	// published the comment, so the comment can have been on the PR a little
+	// earlier.
 	CreatedAt time.Time
 
 	// UpdatedAt is when this record last changed.
@@ -4138,4 +4140,41 @@ type WebhookEvent struct {
 	// budgets the delivery has spent. For a synthesized recovery delivery it
 	// counts the recoveries of its head after the first.
 	Reopens int
+	// CommandProgress is what the PR comment command this delivery carries
+	// recorded, through RecordCommandPlan and the comment marks, about the
+	// plan it pinned and the comment that discloses it. Nil means no plan was
+	// recorded for this delivery.
+	CommandProgress *WebhookCommandProgress
+}
+
+// WebhookCommandPlan identifies the plan a PR comment command pinned on a
+// database lock while driving one delivery. It is what a later attempt at the
+// same delivery compares with the live lock to tell whether its pin is intact.
+type WebhookCommandPlan struct {
+	// PlanID is the plan the command made.
+	PlanID string
+	// PriorPendingPlanID is the lock's pending plan pin the command found
+	// before it pinned its own plan. Empty means the command found no lock, or
+	// a lock with no plan pinned.
+	PriorPendingPlanID string
+	// LockOwner is the lock owner the command pinned the plan under.
+	LockOwner string
+}
+
+// WebhookCommandProgress is a delivery's recorded plan and the progress of
+// the comment that discloses it to the pull request. Its timestamps are for
+// display: they can be stored at a precision of one second, so two of them
+// can tie. Test whether each is set rather than comparing them.
+type WebhookCommandProgress struct {
+	WebhookCommandPlan
+	// CommentPostingAt is when the command recorded that it was about to post
+	// the plan comment. It is written before the post, so a set value with no
+	// CommentPostedAt means a post was attempted and its result is unknown:
+	// the comment may or may not be on the PR.
+	CommentPostingAt *time.Time
+	// CommentPostedAt is when the command recorded the posted plan comment.
+	CommentPostedAt *time.Time
+	// CommentID is the GitHub ID of the posted plan comment, zero until
+	// CommentPostedAt is set.
+	CommentID int64
 }

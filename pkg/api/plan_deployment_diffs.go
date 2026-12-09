@@ -7,6 +7,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -133,6 +135,15 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 	ignored, ignoredErr := engine.NewIgnoredTables(req.IgnoreTables)
 
 	results := make([]DeploymentPlanDiff, len(targets))
+	// diffed counts the members whose diff was sent to their data plane. The
+	// reused primary plan and members refused before their diff are left out.
+	var diffed atomic.Int64
+	start := time.Now()
+	// finished counts the members whose plan is complete, whether it
+	// succeeded or failed: the reused primary plan, every member that failed
+	// before its diff could run, and every diff that came back before the
+	// plan stopped.
+	var finished atomic.Int64
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(planDeploymentDiffConcurrency)
 
@@ -160,6 +171,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 			if len(primaryPlan.Errors) > 0 {
 				results[i].Err = fmt.Errorf("primary target's plan reported errors: %v", primaryPlan.Errors)
 			}
+			finished.Add(1)
 			continue
 		}
 
@@ -173,11 +185,25 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 				"error", err)
 			metrics.RecordDeploymentDiff(ctx, req.Database, target.Deployment, req.Environment, "errored")
 			results[i].Err = err
+			finished.Add(1)
 			continue
 		}
 		results[i].SchemaFiles = schemaFiles
 
 		g.Go(func() error {
+			// A member queued behind the cap does not start once the plan has
+			// stopped. The stop is reported once, by the caller, rather than
+			// as a failure of every member it left unplanned.
+			if err := gctx.Err(); err != nil {
+				s.logger.Debug("plan deployment diff not started because the plan already stopped",
+					"database", req.Database,
+					"environment", req.Environment,
+					"deployment", target.Deployment,
+					"target", target.Target,
+					"context_error", err)
+				results[i].Err = fmt.Errorf("plan diff of rollout member %s not started: %w", target.MemberID(), err)
+				return nil
+			}
 			directExecution, err := s.config.DirectExecutionPolicyFor(req.Database, req.Environment, target.DatabaseType)
 			if err != nil {
 				policyErr := fmt.Errorf("resolve direct_execution policy for database %q environment %q: %w", req.Database, req.Environment, err)
@@ -189,13 +215,44 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 					"error", policyErr)
 				metrics.RecordDeploymentDiff(gctx, req.Database, target.Deployment, req.Environment, "errored")
 				results[i].Err = policyErr
+				finished.Add(1)
 				return nil
 			}
 			results[i].DirectExecution = directExecution
 
+			diffStart := time.Now()
+			diffed.Add(1)
 			resp, err := s.planDeploymentDiff(gctx, req, target, schemaFiles, directExecution)
+			// The round trip includes the hop to the member's data plane. Set
+			// against the data plane's own plan timings, it tells a slow
+			// network from a slow target.
+			s.logger.Info("rollout member diffed",
+				"database", req.Database,
+				"environment", req.Environment,
+				"deployment", target.Deployment,
+				"target", target.Target,
+				"rpc_succeeded", err == nil,
+				"duration_ms", time.Since(diffStart).Milliseconds())
+			if diffReturnedBeforeStop(gctx, err) {
+				finished.Add(1)
+			}
 			if _, refused := errors.AsType[*PRSchemaAdmissionError](err); refused {
 				return err
+			}
+			// Only a cancellation is a stop. A member still running when the
+			// plan's budget ran out hung on its data plane, so it is logged
+			// and counted as an errored diff below, which is how an operator
+			// finds the deployment that held the plan up.
+			if planStopped(gctx, err) {
+				s.logger.Debug("plan deployment diff ended because the plan stopped",
+					"database", req.Database,
+					"environment", req.Environment,
+					"deployment", target.Deployment,
+					"target", target.Target,
+					"context_error", gctx.Err(),
+					"error", err)
+				results[i].Err = err
+				return nil
 			}
 			if err != nil {
 				PlanFailureLog(s.logger, err)("plan deployment diff failed; deployment will block the review rollup",
@@ -273,11 +330,33 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 	}
 
 	// Deployment failures are captured per result, so Wait only returns non-nil
-	// if the parent context was cancelled.
+	// for a member the PR schema admission refused.
 	if err := g.Wait(); err != nil {
 		return nil, fmt.Errorf("plan deployment diffs for %s/%s: %w", req.Database, req.Environment, err)
 	}
+	// A plan that stopped part-way, because its caller left or its budget ran
+	// out, has no rollup to report: the members it did not finish would read
+	// as failures of their own. It fails as a whole, once.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("plan deployment diffs for %s/%s stopped with %d of %d rollout members finished: %w",
+			req.Database, req.Environment, finished.Load(), len(targets), err)
+	}
+	s.logger.Info("rollout members diffed",
+		"database", req.Database,
+		"environment", req.Environment,
+		"rollout_members", len(targets),
+		"members_diffed", diffed.Load(),
+		"concurrency", planDeploymentDiffConcurrency,
+		"duration_ms", time.Since(start).Milliseconds())
 	return results, nil
+}
+
+// diffReturnedBeforeStop reports whether a member's diff came back on its own
+// rather than because the plan stopped: it returned a result, or it failed
+// while the plan was still running. A plan that stops part-way counts these
+// to say how far it got.
+func diffReturnedBeforeStop(ctx context.Context, err error) bool {
+	return err == nil || ctx.Err() == nil
 }
 
 // planDeploymentDiff runs the non-persisting PlanDiff RPC against a single

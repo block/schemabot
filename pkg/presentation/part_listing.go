@@ -334,6 +334,14 @@ func TargetCoverage(done, running, queued, failed, retrying int, runningWord, pe
 	return " · " + strings.Join(parts, ", ")
 }
 
+// ListsEachPart reports whether a table spanning n parts lists them under its
+// line. A table on one part, such as an unsharded keyspace's only shard,
+// already says on its own line what that part's line would say, so it lists
+// none.
+func ListsEachPart(n int) bool {
+	return n > 1
+}
+
 // PartListLine is one line of a table's part listing: the part at index Part,
 // or, when Summary is set, a count of parts the listing does not name.
 type PartListLine struct {

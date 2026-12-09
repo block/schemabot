@@ -1795,6 +1795,25 @@ func pulledSchemaFileContent(database string, tableName string, tableDDL string)
 	return content, nil
 }
 
+// logPlanFailure logs a plan that failed at error level. A plan its caller
+// cancelled was stopped, not failed: the caller reports the stop once, so the
+// interrupted plan logs only at debug. A plan that ran out of time, or that
+// failed for its own reason after its context ended, is still logged as a
+// failure, so a target that hung the plan is named in the data plane's logs.
+func (c *LocalClient) logPlanFailure(ctx context.Context, msg string, err error, attrs ...any) {
+	if planCancelled(ctx, err) {
+		c.logger.Debug(msg+": the plan was cancelled before the engine finished", append([]any{"error", err, "context_error", ctx.Err(), "database", c.config.Database}, attrs...)...)
+		return
+	}
+	c.logger.Error(msg, append([]any{"error", err, "database", c.config.Database}, attrs...)...)
+}
+
+// planCancelled reports whether a plan failed because its caller cancelled
+// it, as opposed to running out of time or failing on its own.
+func planCancelled(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled)
+}
+
 // Plan generates a schema change plan from declarative schema files.
 func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv1.PlanResponse, error) {
 	if c.getEngine() == nil {
@@ -1814,7 +1833,7 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 
 	result, err := c.planWithEngine(ctx, req, c.config.Database, schemaFiles)
 	if err != nil {
-		c.logger.Error("plan failed", "error", err, "database", c.config.Database)
+		c.logPlanFailure(ctx, "plan failed", err)
 		return nil, err // Error already has clear prefix (SQL syntax/usage error)
 	}
 
@@ -2089,9 +2108,11 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 	planLogAttrs = append(planLogAttrs, "schema_file_count", len(schemaFiles))
 	c.logger.Info("LocalClient.PlanDiff: calling engine", planLogAttrs...)
 
+	planStart := time.Now()
 	result, err := c.planWithEngine(ctx, req, c.config.Database, schemaFiles)
+	planDuration := time.Since(planStart)
 	if err != nil {
-		c.logger.Error("plan diff failed", "error", err, "database", c.config.Database)
+		c.logPlanFailure(ctx, "plan diff failed", err, "plan_ms", planDuration.Milliseconds())
 		return nil, err // Error already has clear prefix (SQL syntax/usage error)
 	}
 
@@ -2106,6 +2127,7 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 	c.logger.Info("LocalClient.PlanDiff: plan diff response",
 		"database", c.config.Database,
 		"change_count", changeCount,
+		"plan_ms", planDuration.Milliseconds(),
 	)
 	for _, ch := range changes {
 		for _, tc := range ch.TableChanges {

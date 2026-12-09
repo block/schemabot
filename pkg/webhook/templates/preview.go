@@ -558,8 +558,8 @@ func PreviewCommentPlanBlocked() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
-			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again"),
-			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported; ask your SchemaBot operators to turn on direct_execution, which runs it directly, then plan again"),
+			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
+			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
 		),
 	})
 }
@@ -614,7 +614,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ALTER COLUMN email TYPE citext", engine.JoinBlockedCauses([]string{
-			engine.BlockedCauseWithSteps(`statement for table "users" is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:`, []string{
+			engine.BlockedCauseWithSteps(`statement for table "users" is refused: it changes the type of a column that view "public"."user_emails" reads. Outside SchemaBot, in one transaction:`, []string{
 				"Drop the view.",
 				"Change the column.",
 				"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
@@ -635,8 +635,8 @@ func PreviewCommentPlanBlockedOneOfSeveral() string {
 		"ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()",
 		"CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)",
 	}
-	refused := previewRefusedStatement("posts", statements[1], `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; `+
-		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
+	refused := previewRefusedStatement("posts", statements[1], `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. `+
+		"Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
 		SchemaName:   "public",
@@ -1050,7 +1050,7 @@ func PreviewCommentApplyBlockedRejected() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ADD COLUMN order_ref text UNIQUE", engine.JoinBlockedCauses([]string{
-			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
+			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change`,
 			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
@@ -2769,6 +2769,79 @@ func PreviewCommentApplyPlanDowngraded() string {
 				"`products` (alter) is new",
 				"`shipments` (create) is no longer planned",
 			},
+		},
+	})
+}
+
+// PreviewCommentApplyPlanGainedUnsafeChanges renders a locked apply-plan that
+// carried --allow-unsafe for a table drop the PR's plan showed and paused
+// because the plan changed since: it now also drops two columns, which the
+// comment names as new, and its apply-confirm asks for the flag again.
+func PreviewCommentApplyPlanGainedUnsafeChanges() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	dropColumns := UnsafeChangeData{
+		Table:      "users",
+		Reason:     "DROP COLUMN created_by; DROP COLUMN published_by",
+		DDL:        "ALTER TABLE `users` DROP COLUMN `created_by`, DROP COLUMN `published_by`",
+		ChangeType: "alter",
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";", dropColumns.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable, dropColumns},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The database changed since this PR's plan at 2026-03-14 09:00 UTC, so the apply plans different changes",
+			Entries: []string{"`users` (alter) is new"},
+		},
+		UnsafeConsentComparedWith: UnsafeConsentGivenOnPRPlan,
+		UnsafeChangesNotShown:     []UnsafeChangeData{dropColumns},
+	})
+}
+
+// PreviewCommentApplyPlanUnsafeConsentUnchecked renders a locked apply-plan
+// that carried --allow-unsafe for a table drop and paused because the plan the
+// PR showed could not be read, so SchemaBot could not check its unsafe changes
+// against that plan: its apply-confirm leaves the flag out.
+func PreviewCommentApplyPlanUnsafeConsentUnchecked() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The plan this PR showed before this apply could not be read",
 		},
 	})
 }

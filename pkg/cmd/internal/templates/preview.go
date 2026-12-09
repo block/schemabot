@@ -173,6 +173,8 @@ const (
 	PreviewCommentApplyPlanOptions             PreviewType = "comment_apply_plan_options"              // Locked apply-plan with options
 	PreviewCommentApplyPlanUnsafe              PreviewType = "comment_apply_plan_unsafe"               // Locked apply-plan with unsafe warning
 	PreviewCommentApplyPlanDowngraded          PreviewType = "comment_apply_plan_downgraded"           // Locked apply-plan downgraded to manual confirmation
+	PreviewCommentApplyPlanGainedUnsafe        PreviewType = "comment_apply_plan_gained_unsafe"        // Locked apply-plan paused on a plan that gained unsafe changes
+	PreviewCommentApplyPlanUnsafeUnchecked     PreviewType = "comment_apply_plan_unsafe_unchecked"     // Locked apply-plan paused without comparing its unsafe changes
 	PreviewCommentApplyPlanChangeGateRefused   PreviewType = "comment_apply_plan_change_gate_refused"  // Locked apply-plan edited after a change gate refused the apply
 	PreviewCommentApplyPlanRefusalUnposted     PreviewType = "comment_apply_plan_refusal_unposted"     // Same, when the refusal comment did not post
 	PreviewCommentApplyProgress                PreviewType = "comment_apply_progress"                  // Apply in progress (1 done, 1 running, 1 pending)

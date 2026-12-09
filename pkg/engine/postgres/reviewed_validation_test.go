@@ -57,7 +57,7 @@ func TestTableChangesRecordsTheReviewedValidation(t *testing.T) {
 	unrecorded := plan(statement(nil))
 	assert.Empty(t, unrecorded.Metadata)
 	assert.Equal(t, engine.ExecutionModeBlocked, unrecorded.ExecutionMode)
-	assert.Equal(t, `statement for table "orders" validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed; make the change outside SchemaBot`, unrecorded.ModeReason)
+	assert.Equal(t, `statement for table "orders" validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed. Make the change outside SchemaBot`, unrecorded.ModeReason)
 }
 
 // An apply refuses a validation record it cannot read, and carries a readable

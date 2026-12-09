@@ -187,11 +187,21 @@ func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 // owner still learns how to find the rows; an empty fallback leaves the cause
 // and fix to name them.
 func detailWithFinder(cause, finder, fallback, fix string, budget int) string {
+	return detailWithFinderClause(cause, "; list them with `"+finder+"`", finder, fallback, fix, budget)
+}
+
+// sentencesWithFinder is detailWithFinder for a detail written as sentences,
+// such as a plan refusal reason: the finder clause is a sentence of its own,
+// and fallback and fix each start one.
+func sentencesWithFinder(cause, finder, fallback, fix string, budget int) string {
+	return detailWithFinderClause(cause, ". List them with `"+finder+"`", finder, fallback, fix, budget)
+}
+
+func detailWithFinderClause(cause, clause, finder, fallback, fix string, budget int) string {
 	plain := sanitizeReasonText(cause + fallback + fix)
 	if finder == "" || strings.Contains(finder, "`") {
 		return plain
 	}
-	clause := "; list them with `" + finder + "`"
 	full := sanitizeReasonText(cause + clause + fix)
 	if len([]rune(full)) > budget || !strings.Contains(presentation.RedactError(full, budget), clause) {
 		slog.Debug("finder query left out of the row fault detail: it does not reach the surfaces intact", "finder", finder)

@@ -920,6 +920,41 @@ type WebhookEventStore interface {
 	// the record, since the reopened delivery runs afresh.
 	RecordQuotaWaitNote(ctx context.Context, id int64, leaseToken string) (bool, error)
 
+	// RecordCommandPlan records the plan a PR comment command pinned on a
+	// lock while driving this delivery, and clears any comment progress, since
+	// a newly recorded plan has no comment yet. The caller records it after
+	// pinning and before posting the plan comment. FindNext and
+	// GetByDeliveryID return what was recorded as the event's
+	// CommandProgress, so a later attempt at the delivery can compare it with
+	// the live lock instead of planning again. The record is a hint to check
+	// against the live lock, not proof the pin still holds. The write is
+	// guarded by the lease token: it returns ErrWebhookEventLeaseLost when the
+	// token is stale, leaving the row unchanged, and ErrWebhookEventNotFound
+	// when the row is gone. The record belongs to the delivery's current
+	// receipt: after a Redeliver reopen it is no longer returned, since the
+	// reopened delivery runs afresh, even when the pod that reopened it left
+	// the record on the row.
+	RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan WebhookCommandPlan) error
+
+	// MarkCommandCommentPosting records that the command is about to post
+	// its plan comment. The caller posts only after it returns nil. The
+	// lease token guard stops an attempt from posting once another driver has
+	// claimed the delivery, but it narrows the window for a double post rather
+	// than closing it: an attempt whose lease expired before anyone reclaimed
+	// the delivery still passes the guard, and an attempt that loses its lease
+	// after the guard still posts. It returns ErrWebhookEventLeaseLost when
+	// the token is stale, ErrWebhookCommandPlanNotRecorded when no plan is
+	// recorded for the delivery's current receipt, leaving the row unchanged
+	// in both cases, and ErrWebhookEventNotFound when the row is gone. The
+	// record precedes the post, so it means a post was attempted, not that a
+	// comment reached the PR.
+	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error
+
+	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
+	// command posted. It is guarded like MarkCommandCommentPosting and
+	// returns the same errors.
+	MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error
+
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the
 	// delivery can never succeed for its head, so no retry, reconciler
 	// synthesis, or attempt-budget reset may revive it. The row counts as head
@@ -2255,7 +2290,7 @@ const UnpublishedOutcomeLookback = 24 * time.Hour
 
 // PlanCommentStore tracks plan comments posted on PRs so a newer plan comment
 // for the same database can retire the ones it supersedes — minimizing a
-// comment whose head an apply owns, deleting one no apply acted on. Rows exist
+// comment an apply acted on, deleting one no apply acted on. Rows exist
 // only for comments actually posted; minimized_at and deleted_at are set only
 // after the corresponding GitHub call succeeded, so an unretired row is always
 // retried by the next supersede.
@@ -2272,6 +2307,13 @@ type PlanCommentStore interface {
 	// ascending. The caller decides which of them a newly posted comment
 	// supersedes.
 	ListUnretiredForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
+
+	// ListForSlot returns every comment recorded for a (repository,
+	// pull_request, database) slot, minimized and deleted ones included,
+	// ordered by id ascending. A caller reconstructing which comment the PR
+	// showed at an earlier moment needs the comments retired since, with the
+	// times they were retired.
+	ListForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
 
 	// ListUnretiredForRepoPR returns the comments neither minimized nor
 	// deleted for a whole pull request, across every database, ordered by id

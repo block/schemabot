@@ -673,6 +673,8 @@ must be lowercase. The server refuses to start otherwise.
 
 In gRPC mode, `target` is an opaque identifier understood by the remote Tern service. SchemaBot stores the resolved `target` and `deployment` on each plan, then reuses that stored route during apply. Callers do not send target or deployment in plan/apply requests.
 
+An apply request carries the schema files of every namespace the plan covers and the plan's changes, and the Tern gRPC server accepts at most 16 MiB per request. A plan whose apply request would not fit is refused while it is under review, with its size and the limit, so nobody approves an apply that cannot start. This release has no setting for the limit: raising it is a change to SchemaBot itself.
+
 The example above is a single SchemaBot deployment that owns both environments. In environment-isolated deployments, each SchemaBot config should contain only the targets for the environments that instance owns. Use `allowed_environments` to scope each instance.
 
 ## Multi-Deployment Environments
@@ -1790,6 +1792,13 @@ storage:
   schema_dsn: "env:SCHEMABOT_SCHEMA_DSN" # DDL on the storage database
 ```
 
+On PostgreSQL, the schema user also needs `CREATE` on the storage database
+whenever the live storage differs from the storage schema files: after an
+upgrade that changes them, and also after an index was dropped by hand or left
+invalid by a failed build. SchemaBot plans the convergence in a scratch schema
+that it creates and drops. Grant it permanently rather than only for upgrades,
+or a plain restart can fail.
+
 `schema_dsn` is used only to read and converge the storage schema: at startup,
 through the storage schema API, and by the `schemabot storage` commands. The
 pool never dials it. It accepts the same `env:` and `file:` references as
@@ -1883,9 +1892,21 @@ The inbox is also how SchemaBot tells whether it has already planned a pull
 request's latest commit. For each pull request the pass keeps the newest
 finished delivery that planned a commit, however old. Retention never makes a
 commit that was not planned read as planned. At worst the webhook reconciler
-plans a pull request once more, for example when the pull request goes back to
-an older commit whose delivery has aged out. The table therefore keeps about
-one row per pull request, plus every delivery newer than the window.
+plans a pull request's latest commit once more, which happens in two cases:
+
+- **The pull request was retargeted and then went quiet.** Changing a pull
+  request's base branch plans it again, but the reconciler checks the
+  retarget's delivery, not the opened or push delivery the pass keeps. Once
+  the retarget's delivery ages out, the next time the pull request shows
+  activity, such as a review comment, the reconciler plans it again.
+- **The pull request went back to an older commit**, for example after a force
+  push back, and the delivery that planned that commit has aged out.
+
+Either way the pull request is planned once more, and the delivery that runs
+that plan becomes the one the pass keeps, so the next scan finds it planned.
+If the delivery that aged out had failed for good, that failure runs once more
+and is then recorded again. The table therefore keeps about one row per pull
+request, plus every delivery newer than the window.
 
 Finished deliveries include failed ones. A delivery that failed for good is
 kept for the window like any other, then deleted, and it stops counting in the
@@ -2115,6 +2136,17 @@ driver resolves for the final DSN, so a mode weakened by the embedding
 program's connection options is reported the same way as one carried by the
 DSN, and a registered config is judged by what it verifies rather than by its
 name.
+
+A MySQL DSN can also require a post-quantum TLS key exchange with
+`requirePQTLS=true`, either in the DSN itself or as `requirePQTLS: "true"` in a
+`dsn_from` target's `params`. It needs verified TLS: an RDS endpoint gets it by
+default, and any other host needs `tls=true` or a registered config that
+verifies the server. With it set, `tls=false`, `tls=skip-verify`,
+`tls=preferred`, and `allowFallbackToPlaintext=true` are refused when the DSN
+is parsed rather than honored. A
+server that cannot complete a post-quantum exchange over TLS 1.3 refuses the
+connection with an error that wraps `mysql.ErrNoPQTLS`. Without the parameter,
+connections behave as described above.
 
 A PostgreSQL RDS DSN without an explicit `sslmode` gets `sslmode=require`
 injected, which encrypts the connection but does not by itself authenticate
@@ -3151,9 +3183,12 @@ replacement; the current commit's own plan answers instead.
 By default, a superseded plan comment no apply ever acted on is deleted from
 the PR timeline outright — its DDL never ran and is reproducible from the
 commit it was rendered at, so on a busy PR the comment is pure noise. A
-superseded comment whose commit produced an apply is minimized (collapsed as
+superseded comment an apply acted on is minimized (collapsed as
 **Outdated**) rather than deleted, keeping the record of what ran expandable
-on the PR.
+on the PR. An apply acts on a comment when it runs from the comment's commit,
+or when it runs at a later commit while that comment was still the plan the
+PR showed for the apply's environment, as happens after a push that changes
+no schema file.
 
 A server can opt out to a minimize-based policy instead, which applies to
 every repository it manages:
@@ -3163,12 +3198,12 @@ delete_unactioned_plan_comments: false
 ```
 
 Under this policy, a superseded comment is minimized and stays expandable on
-GitHub — with one safety hold: a plan comment whose commit produced an apply is
-never minimized, even after new pushes. That comment is the record of what
+GitHub — with one safety hold: a plan comment an apply acted on is never
+minimized, even after new pushes. That comment is the record of what
 actually ran against the database, and it stays visible until an operator
 reconciles the apply.
 
-Unactioned means exactly that: no apply ran from the comment's commit. It says
+Unactioned means exactly that: no apply acted on the comment. It says
 nothing about human engagement — a comment people reacted to or linked
 elsewhere is still deleted if its plan never became an apply. And unlike
 minimizing, deletion is irreversible: the comment's reactions are lost, any

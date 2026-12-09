@@ -485,6 +485,22 @@ type PlanCommentData struct {
 	// signal that the apply is proceeding.
 	PausedApplyCause *PausedApplyCauseData
 
+	// UnsafeConsentComparedWith names the plan the apply's --allow-unsafe was
+	// given against, as the comment words it (one of the UnsafeConsentGivenOn
+	// phrases), when SchemaBot compared this paused plan's unsafe changes with
+	// that plan's. Empty when no comparison could be made. A paused comment
+	// carries the flag on its apply-confirm only when the comparison was made
+	// and found no unsafe change that plan lacked; every other paused comment
+	// leaves the flag out for the reader to add once they have read the unsafe
+	// changes.
+	UnsafeConsentComparedWith string
+
+	// UnsafeChangesNotShown are the unsafe changes a paused apply would run
+	// that the plan named by UnsafeConsentComparedWith did not have. The
+	// apply's --allow-unsafe was given against that plan, so it does not cover
+	// them: the comment names them, and its apply-confirm leaves the flag out.
+	UnsafeChangesNotShown []UnsafeChangeData
+
 	// RefusedByChangeGate marks the locked comment of an automatic apply that a
 	// change gate refused after the comment was posted. The comment announced an
 	// apply that never ran, so it is edited to say so: the footer no longer
@@ -776,12 +792,49 @@ func (d PlanCommentData) applyingWithoutConfirmation() bool {
 // disclosesUnsafeChanges reports whether this comment lists the plan's unsafe
 // changes: wherever the reader still decides whether they run. The plan
 // comment lists them for review, and a paused comment lists what its
-// apply-confirm consents to, since that command carries --allow-unsafe forward
-// and a plan can turn unsafe after the opt-in. The comment of an apply already
+// apply-confirm consents to, since a plan can turn unsafe after the opt-in
+// (see reasksUnsafeConsent). The comment of an apply already
 // running leaves them out: the operator consented to them on the plan comment,
 // and the DDL on this comment is the record of what the apply runs.
 func (d PlanCommentData) disclosesUnsafeChanges() bool {
 	return !d.applyingWithoutConfirmation()
+}
+
+// The plans a paused comment's UnsafeConsentComparedWith can name: the plan
+// an apply's --allow-unsafe was given against.
+const (
+	UnsafeConsentGivenOnPRPlan        = "the plan this PR showed"
+	UnsafeConsentGivenOnStartedPlan   = "the plan this apply was started from"
+	UnsafeConsentGivenOnConfirmedPlan = "the plan this confirmation was given against"
+)
+
+// unsafeConsentProven reports whether a comparison showed that this plan has
+// no unsafe change the plan the apply's --allow-unsafe was given against
+// lacked.
+func (d PlanCommentData) unsafeConsentProven() bool {
+	return d.UnsafeConsentComparedWith != "" && len(d.UnsafeChangesNotShown) == 0
+}
+
+// withholdsUnsafeConsent reports whether this paused comment leaves out of
+// its apply-confirm the --allow-unsafe the apply carried. An opt-in covers
+// only the unsafe changes of the plan it was given against, so it is carried
+// only when a comparison proved the paused plan has no other; a pause that
+// could not make the comparison fails closed and leaves the flag out.
+func (d PlanCommentData) withholdsUnsafeConsent() bool {
+	return d.IsLocked && d.PendingManualConfirmation && d.AllowUnsafe && !d.unsafeConsentProven()
+}
+
+// reasksUnsafeConsent reports whether this paused comment asks for
+// --allow-unsafe again: it withholds the flag the apply carried, and its plan
+// has unsafe changes for the reader to consent to. The apply-confirm it offers
+// leaves the flag out, as every retry of a consent does, and the reader types
+// it after reading them.
+func (d PlanCommentData) reasksUnsafeConsent() bool {
+	if !d.withholdsUnsafeConsent() {
+		return false
+	}
+	_, disclosed := disclosedUnsafeConsent(d)
+	return disclosed || len(d.UnsafeChangesNotShown) > 0
 }
 
 // directNotesDeferCutover reports whether the direct disclosure says
@@ -922,7 +975,6 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	if data.PlanChangedCause != nil {
 		writePausedApplyCause(&sb, data.PlanChangedCause)
 	}
-	writeWhoCanApplyIfApplyOffered(&sb, data)
 	writePlanFreezesIfApplyOffered(&sb, data)
 	// Review-time deployment drift is shown before the change list — and before
 	// the no-changes short-circuit — because a non-primary deployment can drift
@@ -937,6 +989,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		if data.PausedApplyCause != nil {
 			writePausedApplyCause(&sb, data.PausedApplyCause)
 		}
+		writeUnsafeChangesNotShown(&sb, data)
 		writeTargetPlans(&sb, data, budget, false)
 		summary.summarizeRollout(data)
 	}
@@ -1033,6 +1086,9 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	if data.PausedApplyCause != nil && !targetPlans {
 		writePausedApplyCause(&sb, data.PausedApplyCause)
 	}
+	if !targetPlans {
+		writeUnsafeChangesNotShown(&sb, data)
+	}
 
 	// Unsafe changes warning — shown where the reader still decides whether
 	// they run (see disclosesUnsafeChanges). Target plans disclose them under
@@ -1088,7 +1144,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	case data.IsLocked:
 		applyConfirmCmd := scopedApplyCommand("schemabot apply-confirm", data.Environment, data.ScopedDatabase, ApplyCommandOptions{
 			Tenant:       data.Tenant,
-			AllowUnsafe:  data.AllowUnsafe,
+			AllowUnsafe:  data.AllowUnsafe && !data.withholdsUnsafeConsent(),
 			DeferCutover: data.DeferCutover && !data.NoCutoverToDefer,
 			SkipRevert:   data.SkipRevert,
 		})
@@ -1098,8 +1154,12 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			// The same sentence on every paused comment, whatever paused it.
 			// The cause is a disclosure above, so the footer is only ever the
 			// decision the reader is being asked for.
-			sb.WriteString("**Confirmation required** — review the plan above, then confirm manually:\n")
-			fmt.Fprintf(&sb, "```\n%s\n```\n", applyConfirmCmd)
+			if data.reasksUnsafeConsent() {
+				writeUnsafeReconsentConfirmation(&sb, data, applyConfirmCmd)
+			} else {
+				sb.WriteString("**Confirmation required** — review the plan above, then confirm manually:\n")
+				fmt.Fprintf(&sb, "```\n%s\n```\n", applyConfirmCmd)
+			}
 			sb.WriteString("\n🔓 To discard this plan and unlock, comment:\n")
 			unlockCmd := AppendTenantFlag(appendDatabaseFlag("schemabot unlock", data.ScopedDatabase), data.Tenant)
 			fmt.Fprintf(&sb, "```\n%s\n```\n", unlockCmd)
@@ -1120,6 +1180,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			applyCmd += fmt.Sprintf(" --tenant %s", data.Tenant)
 		}
 		writeApplyInstruction(&sb, appendFreezeOverride(applyCmd, data.Freezes), data)
+		writeWhoCanApplyIfApplyOffered(&sb, data)
 	}
 
 	return appendAgentHint(sb.String(), data.AgentHint)
@@ -1140,6 +1201,26 @@ func (d PlanCommentData) OffersApply() bool {
 // withholds its apply. Only then does the comment show who can run it.
 func (d MultiEnvPlanCommentData) OffersApply() bool {
 	return len(sortMultiEnvApplies(d).withChanges) > 0
+}
+
+// writeUnsafeReconsentConfirmation writes the confirmation a paused comment
+// asks for when it withholds the apply's --allow-unsafe: its plan gained
+// unsafe changes the plan the flag was given against did not have, or
+// SchemaBot could not compare the two. The copyable apply-confirm leaves the
+// flag out: the reader types it again, in the words every apply instruction
+// uses, which count every unsafe change the flag consents to.
+func writeUnsafeReconsentConfirmation(sb *strings.Builder, data PlanCommentData, applyConfirmCmd string) {
+	sb.WriteString("**Confirmation required** — review the plan above, then confirm manually.\n\n")
+	if len(data.UnsafeChangesNotShown) > 0 {
+		fmt.Fprintf(sb, "The `--allow-unsafe` on this apply was given before the plan gained the unsafe changes listed under **%s**, so the command below leaves it out.\n\n", unsafeChangesNotShownHeading(data))
+	} else {
+		sb.WriteString("SchemaBot could not check this plan's unsafe changes against the plan the `--allow-unsafe` on this apply was given for, so the command below leaves it out.\n\n")
+	}
+	consent, ok := disclosedUnsafeConsent(data)
+	if !ok {
+		consent = newUnsafeConsent(data.UnsafeChangesNotShown, data.DatabaseType, data.IsMySQL, !unsafeCountCoversEveryTarget(data.DeploymentDrift))
+	}
+	writeUnsafeConsentCommand(sb, "To confirm after reading them", consent, applyConfirmCmd)
 }
 
 // writeMemberApplyRefusal writes, in place of the apply instruction, why a PR
@@ -1198,7 +1279,7 @@ type ApplyAuthorizationData struct {
 }
 
 // writeWhoCanApplyIfApplyOffered writes who may run the apply when the
-// comment's footer offers one.
+// footer offers one.
 func writeWhoCanApplyIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
 	if !data.OffersApply() {
 		return
@@ -1206,29 +1287,29 @@ func writeWhoCanApplyIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
 	writeWhoCanApply(sb, data.Database, data.ApplyAuthorization)
 }
 
-// writeWhoCanApply writes who may run the apply. It sits under the comment's
-// header, ahead of the DDL, so a PR author who cannot run the apply learns it
-// and whom to ask before reading the plan, not after reaching its last line.
-// Principals and the reader render as inline code rather than @-mentions: the
-// plan comment is posted on every push, and a mention would notify every
-// listed team each time.
+// writeWhoCanApply writes who may run the apply, directly under the apply
+// command it qualifies, so a PR author who cannot run that command reads it
+// and whom to ask in the same place. The principals stay a list rather than
+// joining the apply sentence, because a database can have many operator teams
+// and admins. Principals and the reader render as inline code rather than
+// @-mentions: the plan comment is posted on every push, and a mention would
+// notify every listed team each time.
 func writeWhoCanApply(sb *strings.Builder, database string, auth *ApplyAuthorizationData) {
 	if auth == nil {
 		return
 	}
 	operators, others := auth.OperatorPrincipals, auth.OtherPrincipals
 	if len(operators) == 0 && len(others) == 0 {
-		fmt.Fprintf(sb, "🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n\n", inlineCode(database))
+		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n", inlineCode(database))
 		return
 	}
-	fmt.Fprintf(sb, "🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))
+	fmt.Fprintf(sb, "\n🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))
 	if len(operators) > 0 {
 		fmt.Fprintf(sb, "- Operators: %s\n", principalList(operators))
 	}
 	if len(others) > 0 {
 		fmt.Fprintf(sb, "- Admins: %s\n", principalList(others))
 	}
-	sb.WriteString("\n")
 }
 
 // whoCanApplySentence says who can run the apply and whom to ask, worded for
@@ -1354,8 +1435,13 @@ func retryUnsafeConsent(data PlanCommentData) (unsafeConsent, bool) {
 // make a destructive drop safe ahead of it. The unsafe warning then leaves
 // the steps to the footer. A comment whose footer offers no such apply — one
 // paused for confirmation, refused, queued behind a refused environment, or
-// waiting on a running apply — keeps them as tips beneath the warning.
+// waiting on a running apply — keeps them as tips beneath the warning. A
+// paused comment that asks for --allow-unsafe again offers its apply-confirm
+// with the consent, so it carries them.
 func (d PlanCommentData) applyInstructionCarriesDropSteps() bool {
+	if d.reasksUnsafeConsent() {
+		return true
+	}
 	if d.IsLocked || d.MemberApplyRefusal != "" || d.applyWithheld || d.waitingOnRunningApply() {
 		return false
 	}
@@ -1450,7 +1536,7 @@ func unsafeChangeTables(changes []UnsafeChangeData, databaseType string) string 
 		hidden := len(names) - unsafeConsentTablesShown
 		names = append(names[:unsafeConsentTablesShown:unsafeConsentTablesShown], fmt.Sprintf("%d more", hidden))
 	}
-	return joinWithAnd(names)
+	return ui.JoinWithAnd(names)
 }
 
 func unsafeConsentName(c UnsafeChangeData) string {
@@ -1516,7 +1602,7 @@ func writeAttributedChanges(sb *strings.Builder, changes []AttributedChangeData)
 			fmt.Fprintf(sb, "- %s: changed by %s, which is still open\n", inlineCode(table), refs[0])
 			continue
 		}
-		fmt.Fprintf(sb, "- %s: changed by %s, which are still open\n", inlineCode(table), joinWithAnd(refs))
+		fmt.Fprintf(sb, "- %s: changed by %s, which are still open\n", inlineCode(table), ui.JoinWithAnd(refs))
 	}
 	sb.WriteString("\nA plan diffs this PR's schema files against the live database, so what another PR applied before merging reads here as something to remove. If that is not what you intend, merge that PR, or bring this PR's schema files up to date with it, then re-plan.\n\n")
 }
@@ -4078,6 +4164,27 @@ func writePausedApplyCause(sb *strings.Builder, cause *PausedApplyCauseData) {
 	sb.WriteString("\n")
 }
 
+// writeUnsafeChangesNotShown names, on a paused comment that asks for
+// --allow-unsafe again, the unsafe changes the plan the flag was given against
+// did not have, so the reader sees which ones the apply's opt-in never covered
+// before typing the flag for them.
+func writeUnsafeChangesNotShown(sb *strings.Builder, data PlanCommentData) {
+	if !data.reasksUnsafeConsent() || len(data.UnsafeChangesNotShown) == 0 {
+		return
+	}
+	drops, rest := splitDestructiveDrops(data.UnsafeChangesNotShown, data.DatabaseType)
+	n := countUnsafeFindings(data.UnsafeChangesNotShown)
+	fmt.Fprintf(sb, "%s **%s**: %d unsafe %s\n", glyph.Attention, unsafeChangesNotShownHeading(data), n, pluralize("change", n))
+	writeUnsafeFindingList(sb, drops, rest, nil)
+	sb.WriteString("\n")
+}
+
+// unsafeChangesNotShownHeading names the section that lists the unsafe
+// changes the plan the apply's --allow-unsafe was given against did not have.
+func unsafeChangesNotShownHeading(data PlanCommentData) string {
+	return "Not in " + data.UnsafeConsentComparedWith
+}
+
 // writeDirectChanges writes the section for statements the direct execution
 // policy routes to native DDL, naming each table and the planner's reason
 // (the table's measured size). The footer says what running them does to the
@@ -4380,7 +4487,7 @@ func (n *unsafeAttribution) noteFor(c UnsafeChangeData, finding string) string {
 	if len(refs) == 1 {
 		return "changed by open PR " + refs[0]
 	}
-	return "changed by open PRs " + joinWithAnd(refs)
+	return "changed by open PRs " + ui.JoinWithAnd(refs)
 }
 
 // carriesNote reports whether any finding of a change carries an attribution
@@ -5272,12 +5379,6 @@ func renderMultiEnvPlanComment(data MultiEnvPlanCommentData, budget *ddlBlockBud
 		return appendAgentHint(sb.String(), data.AgentHint)
 	}
 
-	// Who can run the applies the footer offers, ahead of every environment's
-	// DDL (see writeWhoCanApply).
-	if data.OffersApply() {
-		writeWhoCanApply(&sb, data.Database, data.ApplyAuthorization)
-	}
-
 	if multiEnvPlansRenderOnce(data) {
 		// Identical plans: render once with combined header
 		fmt.Fprintf(&sb, "### %s\n\n", capitalizeEnvNames(data.Environments))
@@ -5622,6 +5723,11 @@ func writeMultiEnvFooter(sb *strings.Builder, data MultiEnvPlanCommentData) {
 		}
 	case len(envsWaiting) == 0 && len(envsBehindWaiting) == 0 && len(envsWithErrors) == 0 && len(envsRefused) == 0:
 		sb.WriteString("No changes to apply.\n")
+	}
+	// Who can run the applies above, before the notices about environments
+	// that cannot apply yet.
+	if data.OffersApply() {
+		writeWhoCanApply(sb, data.Database, data.ApplyAuthorization)
 	}
 	// Each environment held by a running apply, or behind one, in promotion
 	// order, so a later environment's line follows the notice it waits on.
