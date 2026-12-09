@@ -272,9 +272,9 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// establishes that, in a package of its own — a later caller that groups a
 	// rollup that did not pass has to key the members itself.
 	byPlan := make(map[string]int, len(rollup.Entries))
-	// groupNamespaces is the namespace each group's first member runs its plan
-	// under, which the group's Changes name.
-	var groupNamespaces []string
+	// groupFirst is each group's first member, whose plan the group's Changes
+	// show.
+	var groupFirst []api.DeploymentRollupEntry
 	for i, e := range rollup.Entries {
 		// A group renders its first member's catalog-only labels and notes, so
 		// members whose labels or notes differ are kept apart.
@@ -288,14 +288,14 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 			})
 			at = len(groups) - 1
 			byPlan[key] = at
-			groupNamespaces = append(groupNamespaces, e.WorkNamespace)
+			groupFirst = append(groupFirst, e)
 		}
 		groups[at].MemberNamespaces = append(groups[at].MemberNamespaces, e.WorkNamespace)
 		// The merges below match a member's refusals, verdicts, and findings
-		// to the group's by namespace and table, and a member grouped under a
-		// schema of its own names that schema, so it is read under the
-		// group's first.
-		e = e.InNamespace(groupNamespaces[at])
+		// to the group's by namespace, table, and statement, and a member
+		// grouped under a schema of its own names that schema, in its DDL
+		// too, so it is read in the words of the group's first member.
+		e = e.InGroupOf(groupFirst[at])
 		if ok {
 			// The group renders its first member's DDL, and a later member
 			// can refuse a statement the first runs, so the summary counts

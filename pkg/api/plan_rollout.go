@@ -222,9 +222,9 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		MultiTarget: IsMultiTargetRollout(members),
 	}
 	byPlan := make(map[string]*apitypes.PlanMemberGroupResponse, len(rollup.Entries))
-	// groupNamespace is the namespace each group's first member runs its plan
-	// under, which the group's Changes name.
-	groupNamespace := make(map[*apitypes.PlanMemberGroupResponse]string, len(rollup.Entries))
+	// groupFirst is each group's first member, whose plan the group's Changes
+	// show.
+	groupFirst := make(map[*apitypes.PlanMemberGroupResponse]DeploymentRollupEntry, len(rollup.Entries))
 	var lint rolloutLintMerge
 	for i, e := range rollup.Entries {
 		switch e.Class {
@@ -246,7 +246,7 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 			plan := planResponseFromProto(&ternv1.PlanResponse{Changes: e.ChangeSet.Changes, Shards: e.ChangeSet.Shards})
 			group = &apitypes.PlanMemberGroupResponse{Primary: i == 0, Changes: plan.Changes, Shards: plan.Shards}
 			byPlan[key] = group
-			groupNamespace[group] = e.WorkNamespace
+			groupFirst[group] = e
 			resp.Groups = append(resp.Groups, group)
 		}
 		group.Members = append(group.Members, names[i])
@@ -254,8 +254,8 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		resp.TableSizes = append(resp.TableSizes, memberTableSizes(names[i], e, logAttrs...)...)
 		// A finding names the namespace it was raised in, and a member grouped
 		// under a schema of its own raised it in that schema, so it is read
-		// under the group's before the findings merge.
-		lint.add(names[i], e.InNamespace(groupNamespace[group]))
+		// in the group's first member's words before the findings merge.
+		lint.add(names[i], e.InGroupOf(groupFirst[group]))
 	}
 	for _, g := range resp.Groups {
 		if !membersShareNamespace(g.MemberNamespaces) {
@@ -557,10 +557,10 @@ func ChangeLabelsKey(e DeploymentRollupEntry) string {
 	record := func(namespace, shard string, changes []*ternv1.TableChange) {
 		for _, tc := range changes {
 			if apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()) {
-				labeled = append(labeled, strings.Join([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), tc.GetDdl()}, "\x00"))
+				labeled = append(labeled, strings.Join([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), e.statementKey(tc.GetDdl())}, "\x00"))
 			}
 			if len(tc.GetNotes()) > 0 {
-				labeled = append(labeled, strings.Join(append([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), tc.GetDdl(), "notes"}, tc.GetNotes()...), "\x00"))
+				labeled = append(labeled, strings.Join(append([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), e.statementKey(tc.GetDdl()), "notes"}, tc.GetNotes()...), "\x00"))
 			}
 		}
 	}
@@ -585,22 +585,54 @@ func (e DeploymentRollupEntry) groupedNamespace(namespace string) string {
 	return namespace
 }
 
-// InNamespace returns the entry as it reads with its sole namespace renamed to
-// namespace: its change set and its lint findings name namespace wherever they
-// named WorkNamespace. A display group merges each member's refusals, verdicts,
-// and findings into its first member's by namespace and table, so a member
-// grouped under a namespace of its own is read under the first member's before
-// it is merged. The entry itself is not changed: its messages are cloned.
-func (e DeploymentRollupEntry) InNamespace(namespace string) DeploymentRollupEntry {
-	from := e.WorkNamespace
-	if from == "" || from == namespace {
+// statementKey is how a grouping key names one of the entry's statements: by
+// the identity its work fingerprint keys it by, so members that write the same
+// statement under schemas of their own key it the same. A statement with no
+// recorded identity is named by its text.
+func (e DeploymentRollupEntry) statementKey(ddl string) string {
+	if identity, ok := e.StatementIdentities[ddl]; ok {
+		return identity
+	}
+	return ddl
+}
+
+// InGroupOf returns the entry as it reads in the display group that first
+// heads: its sole namespace is renamed to first's, and each statement is
+// written as first writes the statement with the same identity. A display
+// group merges each member's refusals, verdicts, and findings into its first
+// member's by namespace, table, and statement, so a member grouped under a
+// schema of its own is read in first's words before it is merged. A statement
+// first does not plan keeps its own text, and the merge then shows it apart.
+// The entry itself is not changed: its messages are cloned.
+func (e DeploymentRollupEntry) InGroupOf(first DeploymentRollupEntry) DeploymentRollupEntry {
+	if len(e.StatementIdentities) == 0 {
 		return e
 	}
+	from, to := e.WorkNamespace, first.WorkNamespace
+	written := make(map[string]string, len(first.StatementIdentities))
+	for ddl, identity := range first.StatementIdentities {
+		if _, ok := written[identity]; !ok {
+			written[identity] = ddl
+		}
+	}
 	rename := func(ns string) string {
-		if ns == from {
-			return namespace
+		if from != "" && to != "" && ns == from {
+			return to
 		}
 		return ns
+	}
+	rewrite := func(ddl string) string {
+		identity, ok := e.StatementIdentities[ddl]
+		if !ok {
+			return ddl
+		}
+		if theirs, ok := written[identity]; ok {
+			return theirs
+		}
+		slog.Warn("display group member plans a statement its group's first member does not; the statement is shown apart",
+			"database_type", e.DatabaseType, "deployment", e.Deployment, "target", e.Target,
+			"group_deployment", first.Deployment, "group_target", first.Target)
+		return ddl
 	}
 	renameTables := func(changes []*ternv1.TableChange) []*ternv1.TableChange {
 		out := make([]*ternv1.TableChange, len(changes))
@@ -610,6 +642,7 @@ func (e DeploymentRollupEntry) InNamespace(namespace string) DeploymentRollupEnt
 			}
 			c := proto.CloneOf(tc)
 			c.Namespace = rename(c.GetNamespace())
+			c.Ddl = rewrite(c.GetDdl())
 			out[i] = c
 		}
 		return out
@@ -647,7 +680,14 @@ func (e DeploymentRollupEntry) InNamespace(namespace string) DeploymentRollupEnt
 		lint[i] = c
 	}
 	e.LintViolations = lint
-	e.WorkNamespace = namespace
+	identities := make(map[string]string, len(e.StatementIdentities))
+	for ddl, identity := range e.StatementIdentities {
+		identities[rewrite(ddl)] = identity
+	}
+	e.StatementIdentities = identities
+	if from != "" && to != "" {
+		e.WorkNamespace = to
+	}
 	return e
 }
 

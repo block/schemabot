@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/glyph"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -755,4 +756,37 @@ func TestReviewDriftComment_SameSchemaNameKeepsItsLabel(t *testing.T) {
 	require.Len(t, groups, 1)
 	assert.Nil(t, groups[0].MemberNamespaces)
 	assert.NotContains(t, out, "| Target | Schema Name |")
+}
+
+// postgresSchemaMemberDiff builds one PostgreSQL rollout member's diff whose
+// DDL names the member's own schema, the way the engine writes it.
+func postgresSchemaMemberDiff(target, schemaName string, blocked bool) api.DeploymentPlanDiff {
+	d := schemaMemberDiff(target, schemaName, "ALTER TABLE "+schemaName+".orders ADD COLUMN email text", blocked)
+	d.DatabaseType = storage.DatabaseTypePostgres
+	return d
+}
+
+// PostgreSQL targets whose DDL names each target's own schema run the same
+// work, so they group, and a refusal on one of them is the group's statement
+// refused on that target: the summary counts it, and the disclosure names the
+// target, in the group's own words rather than in the refusing target's text.
+func TestReviewDriftComment_SchemaQualifiedRefusalMergesIntoTheGroup(t *testing.T) {
+	diffs := []api.DeploymentPlanDiff{
+		postgresSchemaMemberDiff("shop-001", "shop_1", false),
+		postgresSchemaMemberDiff("shop-002", "shop_2", true),
+	}
+
+	rollup, out := renderDriftComment(t, diffs, api.PlanIndependent)
+	require.True(t, rollup.Clean)
+
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1, "the same work is one plan whatever schema its DDL names")
+	first := "ALTER TABLE shop_1.orders ADD COLUMN email text"
+	require.Len(t, groups[0].Changes, 1)
+	assert.Equal(t, map[string]bool{first: true}, groups[0].Changes[0].Refused,
+		"the refusal on shop-002 marks the group's statement refused")
+	require.Len(t, groups[0].BlockedChanges, 1)
+	assert.Equal(t, "orders", groups[0].BlockedChanges[0].Table)
+	assert.Equal(t, []string{"commerce/shop-002"}, groups[0].BlockedChanges[0].Targets)
+	assert.NotContains(t, out, "shop_2.orders", "the group shows its own statement only:\n%s", out)
 }

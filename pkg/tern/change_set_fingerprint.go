@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/ddl"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/schema"
 )
 
@@ -68,6 +69,49 @@ func ChangeSetWorkFingerprint(dialect schema.Dialect, cs ChangeSet) (fingerprint
 	finalize := changeSetFinalizeNamespaces(cs)
 	namespace = soleNamespace(ms, vschema, finalize)
 	return digestChangeSet(ms, vschema, finalize, namespace), namespace, nil
+}
+
+// ChangeSetStatementIdentities maps each statement of a change set, as the
+// engine wrote it, to the identity ChangeSetWorkFingerprint keys it by. Two
+// targets can plan the same work in text that differs, such as DDL that names
+// each target's own schema, and the identity is what lets a caller match one
+// target's statement to another's the way the fingerprint matched them. A
+// schema file the engine refused carries no statement and has no entry.
+//
+// It errors where ChangeSetWorkFingerprint does.
+func ChangeSetStatementIdentities(dialect schema.Dialect, cs ChangeSet) (map[string]string, error) {
+	parser, err := ddl.ParserForDialect(dialect)
+	if err != nil {
+		return nil, err
+	}
+	identities := map[string]string{}
+	record := func(changes []*ternv1.TableChange) error {
+		for _, tc := range changes {
+			if tc == nil || strings.TrimSpace(tc.GetDdl()) == "" || refusesFile(tc) {
+				continue
+			}
+			if _, ok := identities[tc.GetDdl()]; ok {
+				continue
+			}
+			canon, err := canonicalDDLForDrift(parser, tc.GetDdl())
+			if err != nil {
+				return fmt.Errorf("statement identity for table %q: %w", tc.GetTableName(), err)
+			}
+			identities[tc.GetDdl()] = canon
+		}
+		return nil
+	}
+	for _, sc := range cs.Changes {
+		if err := record(sc.GetTableChanges()); err != nil {
+			return nil, err
+		}
+	}
+	for _, sp := range cs.Shards {
+		if err := record(sp.GetChanges()); err != nil {
+			return nil, err
+		}
+	}
+	return identities, nil
 }
 
 // soleNamespace returns the namespace every entry of a change set names, or

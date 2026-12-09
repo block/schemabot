@@ -124,6 +124,14 @@ type DeploymentRollupEntry struct {
 	// WorkFingerprint leaves out. Empty when the change set names several
 	// namespaces, or none.
 	WorkNamespace string
+	// StatementIdentities maps each statement in ChangeSet, as the engine
+	// wrote it, to the identity WorkFingerprint keys it by
+	// (tern.ChangeSetStatementIdentities). Members that share a work
+	// fingerprint can still write a statement differently, such as DDL that
+	// names each member's own schema, so a display group matches one member's
+	// statement to another's by this identity rather than by its text. Nil
+	// when the entry keys its work by PlanFingerprint alone.
+	StatementIdentities map[string]string
 
 	// PlanIdentifier names the stored plan this member will run, set when the
 	// member was planned on its own and its plan was persisted as a row of its
@@ -172,6 +180,7 @@ func (e *DeploymentRollupEntry) markErrored(err error) {
 	e.PlanFingerprint = ""
 	e.WorkFingerprint = ""
 	e.WorkNamespace = ""
+	e.StatementIdentities = nil
 	e.LintViolations = nil
 	e.UnmatchedDropTables = nil
 	e.IgnoredManagedNamespaces = nil
@@ -360,10 +369,16 @@ func recordMemberPlan(entry *DeploymentRollupEntry, dialect schema.Dialect, cs t
 		return false
 	}
 	work, namespace := fingerprint, ""
+	var identities map[string]string
 	if namespacesAreTheTargetsDatabase(entry.DatabaseType) {
 		work, namespace, err = tern.ChangeSetWorkFingerprint(dialect, cs)
 		if err != nil {
 			entry.markErrored(fmt.Errorf("member plan could not be keyed for grouping: %w", err))
+			return false
+		}
+		identities, err = tern.ChangeSetStatementIdentities(dialect, cs)
+		if err != nil {
+			entry.markErrored(fmt.Errorf("member plan statements could not be keyed for grouping: %w", err))
 			return false
 		}
 	}
@@ -371,6 +386,7 @@ func recordMemberPlan(entry *DeploymentRollupEntry, dialect schema.Dialect, cs t
 	entry.PlanFingerprint = fingerprint
 	entry.WorkFingerprint = work
 	entry.WorkNamespace = namespace
+	entry.StatementIdentities = identities
 	return true
 }
 
