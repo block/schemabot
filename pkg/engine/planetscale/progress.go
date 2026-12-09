@@ -192,7 +192,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 		// The shard rows carry the reason, so attach it to the failure the drive
 		// is about to record; without it the pull request and the CLI show a
 		// state and nothing an operator can act on.
-		if reason := adoptedFailureReason(engineState, failed, shardFailed); reason != "" {
+		if reason := adoptedFailureReason(engineState, failed, shardFailed, meta.IsInstant); reason != "" {
 			result.ErrorMessage = reason
 			// The target's own words are the triage detail and stay server-side.
 			// The rendered reason names this log, so it carries them at the

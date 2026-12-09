@@ -1,6 +1,8 @@
 package planetscale
 
 import (
+	"fmt"
+
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/mysqlerr"
 )
@@ -16,12 +18,28 @@ import (
 // failure only once the deploy request reports failure too: a shard that
 // stopped while the change is still live is Vitess's to retry, and promoting
 // its message would report a failure the apply has not had.
-func adoptedFailureReason(engineState engine.State, failed vitessMigrationRow, shardFailed bool) string {
+//
+// A deploy that ran as instant DDL can still be refused by MySQL: PlanetScale
+// judges eligibility from the table definition and server version, while MySQL
+// also counts how many instant changes the table has already had, and Vitess
+// does not fall back to a row copy. Such a refusal gets a reason that names the
+// way through, since a retry of the same deploy would be refused again.
+func adoptedFailureReason(engineState engine.State, failed vitessMigrationRow, shardFailed, instant bool) string {
 	if engineState != engine.StateFailed || !shardFailed {
 		return ""
 	}
+	if instant {
+		if code, ok := mysqlerr.CodeFromText(failed.Message); ok && mysqlerr.RefusesInstantDDL(code) {
+			return fmt.Sprintf("%s (error %d)", instantRefusedReason, code)
+		}
+	}
 	return mysqlerr.ReasonFromText(failed.Message)
 }
+
+// instantRefusedReason tells the operator how to run a change MySQL refused to
+// run as instant DDL: --defer-cutover makes the deploy take a row copy, which
+// does not need MySQL's instant support, and holds the cutover for them.
+const instantRefusedReason = mysqlerr.InstantDDLRefused + " Apply it again with `--defer-cutover` to run it with a row copy instead, then run the cutover when the copy finishes."
 
 // maxLoggedTargetMessageLen bounds the raw message written to the log. The
 // reason sits at the front of it and the quoted statement that follows is

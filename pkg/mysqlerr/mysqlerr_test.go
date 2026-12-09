@@ -331,3 +331,25 @@ func TestOnShardLeavesEveryOtherReasonAlone(t *testing.T) {
 	}
 	assert.Equal(t, "", OnShard(""))
 }
+
+// MySQL has three ways to refuse an instant change: the operation cannot run
+// instantly, it cannot run instantly for a stated reason, or the table has used
+// up its instant row versions. Each is named as a refusal; nothing else is.
+func TestRefusesInstantDDL(t *testing.T) {
+	for _, code := range []int{ErInstantNotSupported, ErInstantNotSupportedReason, ErInstantMaxRowVersions} {
+		assert.True(t, RefusesInstantDDL(code), "code %d", code)
+		assert.Equal(t, fmt.Sprintf("%s (error %d)", InstantDDLRefused, code), ReasonFromText(fmt.Sprintf("refused (errno %d)", code)))
+	}
+	for _, code := range []int{1048, 1062, 1105, 1205, 0} {
+		assert.False(t, RefusesInstantDDL(code), "code %d", code)
+	}
+}
+
+func TestCodeFromText(t *testing.T) {
+	code, ok := CodeFromText("Maximum row versions reached (errno 4092) (sqlstate HY000)")
+	require.True(t, ok)
+	assert.Equal(t, 4092, code)
+
+	_, ok = CodeFromText("something went wrong")
+	assert.False(t, ok)
+}
