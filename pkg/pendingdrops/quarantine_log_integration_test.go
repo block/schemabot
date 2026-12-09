@@ -137,22 +137,7 @@ func TestQuarantineLogAcceptsARepeatAndRefusesAnotherOwner(t *testing.T) {
 func TestQuarantineLogWrittenBeforeDropIdentifiersExisted(t *testing.T) {
 	db := setupCleanerTest(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	_, err := db.ExecContext(t.Context(), "CREATE DATABASE `"+Database+"`")
-	require.NoError(t, err)
-	_, err = db.ExecContext(t.Context(), "CREATE TABLE `"+Database+"`.`"+LogTable+"` ("+
-		"`quarantine_table` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci NOT NULL, "+
-		"`source_schema` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
-		"`source_table` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
-		"`apply_identifier` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
-		"`quarantined_at` datetime(3) NOT NULL, "+
-		"PRIMARY KEY (`quarantine_table`), "+
-		"KEY `idx_apply_source` (`apply_identifier`, `source_schema`, `source_table`)"+
-		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
-	require.NoError(t, err, "create a quarantine log without drop identifiers")
-	earlier := TableName("testdb", "orders", now.Add(-time.Hour))
-	_, err = db.ExecContext(t.Context(), "INSERT INTO `"+Database+"`.`"+LogTable+"` VALUES (?, 'testdb', 'orders', 'apply-old', ?)", earlier, now.Add(-time.Hour))
-	require.NoError(t, err)
-	createRecordedCopy(t, db, earlier)
+	earlier := recordBeforeDropIdentifiers(t, db, "orders", now.Add(-time.Hour))
 
 	copies, err := List(t.Context(), db)
 	require.NoError(t, err)
@@ -199,6 +184,30 @@ func TestQuarantineLogKeepsOneDropsCopyForEachSchemaOnAServer(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, dropID, recordedDropID(t, db, moved[0].QuarantineTable))
 	assert.Equal(t, dropID, recordedDropID(t, db, moved[1].QuarantineTable))
+}
+
+// recordBeforeDropIdentifiers creates a quarantine log as it was before drop
+// identifiers existed, with a record of apply-old quarantining testdb.table at
+// quarantinedAt and the copy it names, and returns the copy's name.
+func recordBeforeDropIdentifiers(t *testing.T, db *sql.DB, table string, quarantinedAt time.Time) string {
+	t.Helper()
+	_, err := db.ExecContext(t.Context(), "CREATE DATABASE `"+Database+"`")
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "CREATE TABLE `"+Database+"`.`"+LogTable+"` ("+
+		"`quarantine_table` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci NOT NULL, "+
+		"`source_schema` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`source_table` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`apply_identifier` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, "+
+		"`quarantined_at` datetime(3) NOT NULL, "+
+		"PRIMARY KEY (`quarantine_table`), "+
+		"KEY `idx_apply_source` (`apply_identifier`, `source_schema`, `source_table`)"+
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
+	require.NoError(t, err, "create a quarantine log without drop identifiers")
+	name := TableName("testdb", table, quarantinedAt)
+	_, err = db.ExecContext(t.Context(), "INSERT INTO `"+Database+"`.`"+LogTable+"` VALUES (?, 'testdb', ?, 'apply-old', ?)", name, table, quarantinedAt)
+	require.NoError(t, err)
+	createRecordedCopy(t, db, name)
+	return name
 }
 
 // One DROP TABLE names `cafe` and `café`, two tables MySQL keeps apart. The
@@ -327,15 +336,15 @@ func makeQuarantineLogReadOnly(t *testing.T, db *sql.DB, records ...string) {
 	for _, stmt := range []string{
 		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", Database),
 		fmt.Sprintf("DROP TABLE IF EXISTS `%s`.`%s`", Database, LogTable),
-		fmt.Sprintf("CREATE TABLE `%s`.`log_base` (quarantine_table varchar(64) NOT NULL)", Database),
-		fmt.Sprintf("CREATE VIEW `%s`.`%s` AS SELECT DISTINCT quarantine_table FROM `%s`.`log_base`", Database, LogTable, Database),
+		fmt.Sprintf("CREATE TABLE `%s`.`log_base` (quarantine_table varchar(64) NOT NULL, %s varchar(64) NOT NULL)", Database, dropIdentifierColumn),
+		fmt.Sprintf("CREATE VIEW `%s`.`%s` AS SELECT DISTINCT quarantine_table, %s FROM `%s`.`log_base`", Database, LogTable, dropIdentifierColumn, Database),
 	} {
 		_, err := db.ExecContext(t.Context(), stmt)
 		require.NoError(t, err, stmt)
 	}
 	for _, name := range records {
 		_, err := db.ExecContext(t.Context(),
-			fmt.Sprintf("INSERT INTO `%s`.`log_base` (quarantine_table) VALUES (?)", Database), name)
+			fmt.Sprintf("INSERT INTO `%s`.`log_base` (quarantine_table, %s) VALUES (?, ?)", Database, dropIdentifierColumn), name, engine.NewPendingDropID())
 		require.NoError(t, err)
 	}
 }
@@ -346,7 +355,7 @@ func makeQuarantineLogReadOnly(t *testing.T, db *sql.DB, records ...string) {
 func makeQuarantineLogWritable(t *testing.T, db *sql.DB) {
 	t.Helper()
 	_, err := db.ExecContext(t.Context(),
-		fmt.Sprintf("CREATE OR REPLACE VIEW `%s`.`%s` AS SELECT quarantine_table FROM `%s`.`log_base`", Database, LogTable, Database))
+		fmt.Sprintf("CREATE OR REPLACE VIEW `%s`.`%s` AS SELECT quarantine_table, %s FROM `%s`.`log_base`", Database, LogTable, dropIdentifierColumn, Database))
 	require.NoError(t, err, "make the quarantine log writable")
 }
 

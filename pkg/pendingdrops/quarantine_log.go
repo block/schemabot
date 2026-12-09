@@ -156,6 +156,13 @@ func ensureLogTable(ctx context.Context, db *sql.DB, logger *slog.Logger) error 
 	if err := dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(createLogTableSQL)); err != nil {
 		return fmt.Errorf("create %s.%s: %w", Database, LogTable, err)
 	}
+	return upgradeLog(ctx, db, logger)
+}
+
+// upgradeLog adds drop identifiers and reasons to a quarantine log created
+// before they existed, and gives every record that has no identifier one of
+// its own. The log must exist.
+func upgradeLog(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 	hasDropID, err := logHasDropIdentifier(ctx, db)
 	if err != nil {
 		return err

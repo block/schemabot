@@ -229,6 +229,14 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 		dropped++
 	}
 
+	// A log no apply has written since drop identifiers existed still names
+	// its copies by table only, so the pass gives each record an identifier,
+	// which is what a restore takes. A dry run changes nothing on the target.
+	var upgradeErr error
+	if hasLog && !c.dryRun {
+		upgradeErr = upgradeLog(ctx, db, c.logger)
+	}
+
 	prunedRecords, logErr := c.pruneQuarantineLog(ctx, conn, target, hasLog, remaining, cutoff)
 
 	attrs := []any{
@@ -250,6 +258,9 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	var errs []error
 	if dropErr != nil {
 		errs = append(errs, fmt.Errorf("drop expired pending drops tables on %s/%s: %w", target.Database, target.Environment, dropErr))
+	}
+	if upgradeErr != nil {
+		errs = append(errs, fmt.Errorf("give the %s.%s records on %s/%s drop identifiers: %w", Database, LogTable, target.Database, target.Environment, upgradeErr))
 	}
 	if logErr != nil {
 		errs = append(errs, fmt.Errorf("prune %s.%s on %s/%s: %w", Database, LogTable, target.Database, target.Environment, logErr))

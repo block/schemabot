@@ -201,6 +201,24 @@ func TestCleaner_DryRunDropsNothing(t *testing.T) {
 	assert.Contains(t, remaining, expired, "dry run must not drop tables")
 }
 
+// A server quarantined a table before drop identifiers existed and no apply
+// has written to its log since. The next cleanup pass gives that record an
+// identifier, so the copy can be restored by ID, and a dry run leaves the log
+// as it is.
+func TestCleaner_GivesRecordsWrittenBeforeDropIdentifiersTheirOwn(t *testing.T) {
+	db := setupCleanerTest(t)
+	earlier := recordBeforeDropIdentifiers(t, db, "orders", time.Now().UTC().Add(-time.Hour))
+
+	require.NoError(t, testCleaner(t, DefaultRetention, true).Run(t.Context()))
+	hasDropID, err := logHasDropIdentifier(t.Context(), db)
+	require.NoError(t, err)
+	assert.False(t, hasDropID, "a dry run does not change the log")
+
+	require.NoError(t, testCleaner(t, DefaultRetention, false).Run(t.Context()))
+	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, recordedDropID(t, db, earlier))
+	assert.Contains(t, quarantinedTables(t, db), earlier, "the copy is kept until it expires")
+}
+
 // A target without a quarantine database is a no-op, so the cleaner is safe to
 // run against databases that never had a schema change drop a table.
 func TestCleaner_NoQuarantineDatabase(t *testing.T) {
