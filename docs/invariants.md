@@ -2025,6 +2025,20 @@ the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/p
 callout through both surfaces and fails when one lands inside the SQL
 (`TestPlanSQLHoldsOnlyStatements` in `pkg/cmd/internal/templates`).
 
+### UX-11: A plan comment an apply acted on stays on the PR
+
+A superseded plan comment is deleted only when no apply acted on it. An apply acts on a plan
+comment when it is made from the comment's own commit, or at a later commit while that comment was
+still the plan the PR showed for the apply's environment: the newest comment of the database,
+neither collapsed nor deleted at the time, whose environments include it. A comment an apply acted
+on is collapsed at most, so the PR keeps the plan its author saw before the apply ran. Doubt
+resolves toward keeping the comment: when a record SchemaBot needs cannot be read, it leaves the
+comment as it is, and when recorded times cannot order the comment, the apply and a newer comment,
+it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned`, called
+from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through
+(`pkg/webhook/plan_comment_retire.go`), and the scenarios in
+`pkg/webhook/plan_comment_retire_integration_test.go`.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned

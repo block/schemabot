@@ -2290,7 +2290,7 @@ const UnpublishedOutcomeLookback = 24 * time.Hour
 
 // PlanCommentStore tracks plan comments posted on PRs so a newer plan comment
 // for the same database can retire the ones it supersedes — minimizing a
-// comment whose head an apply owns, deleting one no apply acted on. Rows exist
+// comment an apply acted on, deleting one no apply acted on. Rows exist
 // only for comments actually posted; minimized_at and deleted_at are set only
 // after the corresponding GitHub call succeeded, so an unretired row is always
 // retried by the next supersede.
@@ -2307,6 +2307,13 @@ type PlanCommentStore interface {
 	// ascending. The caller decides which of them a newly posted comment
 	// supersedes.
 	ListUnretiredForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
+
+	// ListForSlot returns every comment recorded for a (repository,
+	// pull_request, database) slot, minimized and deleted ones included,
+	// ordered by id ascending. A caller reconstructing which comment the PR
+	// showed at an earlier moment needs the comments retired since, with the
+	// times they were retired.
+	ListForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
 
 	// ListUnretiredForRepoPR returns the comments neither minimized nor
 	// deleted for a whole pull request, across every database, ordered by id

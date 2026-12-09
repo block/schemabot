@@ -192,7 +192,8 @@ func RecordPlan(ctx context.Context, repo, database, deployment, environment, st
 // as the record of what was planned), "deleted" (no apply ever acted on the
 // plan and the deployment uses the default delete-based policy, so the comment
 // is removed from the timeline), "apply_owned" (kept fully expanded because an
-// apply owns the plan's head and the deployment opted out to the
+// apply acted on the plan, from the plan's head or from a later head while it
+// was the plan the PR showed, and the deployment opted out to the
 // minimize-based policy),
 // "guard_error" (apply-ownership lookup failed, comment left untouched fail
 // closed — investigate storage), "minimize_error" / "delete_error" (the
