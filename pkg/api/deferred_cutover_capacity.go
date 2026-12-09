@@ -270,7 +270,7 @@ func (s *Service) deferredCutoverDataPlaneRefusal(ctx context.Context, plan *sto
 func (s *Service) readDriverCapacity(ctx context.Context, client tern.Client) (*tern.DriverCapacity, error) {
 	reader, ok := client.(tern.DriverCapacityReader)
 	if !ok {
-		s.logger.Warn("deferred cutover capacity: the remote deployment's client cannot read its drivers, so it is treated as not reporting them",
+		s.logger.Warn("driver capacity: the remote deployment's client cannot read its drivers, so it is treated as not reporting them",
 			"client_type", fmt.Sprintf("%T", client))
 		return nil, nil
 	}

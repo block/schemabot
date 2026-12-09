@@ -1781,11 +1781,55 @@ func redispatchRecoveryWindowSQL(cutoff string) (string, []any) {
 // would put them in the middle of it, where one misplaced entry shifts every
 // later binding and silently corrupts eligibility for unrelated arms. Rendering
 // the count up front keeps each site's arguments to one named unit.
-func (s *applyOperationStore) driverCapClause(staleClaimCutoff string) (string, []any) {
+//
+// Each deployment cap in caps adds a second bound for that deployment's
+// operations alone (see deploymentLeaseCountSQL), so the stricter of the two
+// caps decides.
+func (s *applyOperationStore) driverCapClause(staleClaimCutoff string, caps []storage.DeploymentDriverCap) (string, []any) {
 	occupyingStates := driverOccupyingOperationStates()
-	clause := fmt.Sprintf(freshLeaseCountSQL, placeholders(len(occupyingStates)), staleClaimCutoff) + " < ?"
-	return clause, append(stringArgs(occupyingStates), s.maxDriversPerApply)
+	statePlaceholders := placeholders(len(occupyingStates))
+	var clause strings.Builder
+	clause.WriteString(fmt.Sprintf(freshLeaseCountSQL, statePlaceholders, staleClaimCutoff) + " < ?")
+	args := append(stringArgs(occupyingStates), s.maxDriversPerApply)
+	for _, deploymentCap := range caps {
+		fmt.Fprintf(&clause, deploymentLeaseCountSQL, statePlaceholders, staleClaimCutoff)
+		args = append(args, deploymentCap.Deployment, deploymentCap.Environment)
+		args = append(args, stringArgs(occupyingStates)...)
+		args = append(args, deploymentCap.MaxDriversPerApply)
+	}
+	return clause.String(), args
 }
+
+// deploymentLeaseCountSQL is freshLeaseCountSQL for one deployment of one
+// environment: it excludes the candidate row when it belongs to that
+// deployment and the apply already holds the deployment's cap of fresh
+// operation leases there. A deployment that runs its operations on another
+// plane runs at most its own max_drivers_per_apply of one apply at once, so a
+// lease past that number would hold a driver here for an operation that only
+// waits there.
+//
+// It begins with AND, takes the same two format arguments as
+// freshLeaseCountSQL, and binds the deployment, the environment, one argument
+// per occupying state, and the cap.
+const deploymentLeaseCountSQL = `
+				AND NOT (
+					apply_operations.deployment = ?
+					AND EXISTS (
+						SELECT 1
+						FROM applies AS capped_apply
+						WHERE capped_apply.id = apply_operations.apply_id
+							AND capped_apply.environment = ?
+					)
+					AND (
+						SELECT COUNT(*)
+						FROM apply_operations AS busy_here
+						WHERE busy_here.apply_id = apply_operations.apply_id
+							AND busy_here.deployment = apply_operations.deployment
+							AND busy_here.lease_owner <> ''
+							AND busy_here.state IN (%s)
+							AND busy_here.updated_at >= %s
+					) >= ?
+				)`
 
 // deferredCutoverRecoveryExclusion is deferredCutoverWorkExclusion for the
 // branches that recover a crashed drive: the stale-active arm and the
@@ -2086,13 +2130,13 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	activeStatePlaceholders := placeholders(len(activeStates))
 	parentClaimable := claimableParentSQL(placeholders(len(terminalApplyStates())))
 	staleClaimCutoff := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
-	driverCap, driverCapArgs := s.driverCapClause(staleClaimCutoff)
 	// notDeferred is empty unless the claim skips deferred-cutover work. It
 	// binds no arguments, so adding it to an arm leaves every placeholder's
 	// position unchanged. notDeferredRecovery, its crash-recovery form, binds
 	// arguments that follow that arm's own; the stale-active arm and the
 	// failed_retryable arm's crash-recovery branch take it.
 	claimFilter := storage.BuildOperationClaimFilter(opts...)
+	driverCap, driverCapArgs := s.driverCapClause(staleClaimCutoff, claimFilter.DeploymentDriverCaps)
 	notDeferred := s.deferredCutoverWorkExclusion(claimFilter)
 	// startExclusions gates every arm that starts or resumes work: the
 	// deferred-cutover exclusion and the operations the driver holds back

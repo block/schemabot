@@ -102,6 +102,10 @@ func (s *Service) StartOperator(ctx context.Context) {
 	// server starts is admitted against drivers that are about to run.
 	s.heartbeatDriverPool(driverCtx, server)
 
+	// Read every remote deployment's cap before any driver claims, so the
+	// first claims after a restart already hold each deployment to it.
+	s.refreshDataPlaneDriverCaps(driverCtx)
+
 	// Seed both occupancy gauges before any driver claims so the pool's
 	// capacity is visible from startup: pool size minus busy, summed across
 	// processes, is the claim capacity that remains.
@@ -133,6 +137,9 @@ func (s *Service) StartOperator(ctx context.Context) {
 	})
 	s.maintenanceWg.Go(func() {
 		s.operatorHeartbeatLoop(driverCtx, stop, heartbeatEvery, server)
+	})
+	s.maintenanceWg.Go(func() {
+		s.reaperLoop(driverCtx, stop, DataPlaneDriverCapInterval, "data plane driver caps", s.refreshDataPlaneDriverCaps)
 	})
 	if pass, ok := s.branchReconcilePass(); ok {
 		s.maintenanceWg.Go(func() {
@@ -1161,6 +1168,7 @@ func (s *Service) operationClaimOptions(driverID int) []storage.OperationClaimOp
 	if held := s.heldOperationIDs(); len(held) > 0 {
 		opts = append(opts, storage.SkipOperations(held...))
 	}
+	opts = append(opts, s.dataPlaneDriverCapClaimOptions()...)
 	return opts
 }
 
