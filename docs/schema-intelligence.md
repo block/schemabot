@@ -141,19 +141,17 @@ at the databases command:
 A PostgreSQL target that SchemaBot cannot run against also answers `400` with
 `invalid_request`, because every retry meets the same target. Here the fix is
 on the target, not in the request: the message says what to change. The usual
-case is a DSN that points at a PgBouncer with its default
-`ignore_startup_parameters`, which refuses SchemaBot's login in every pool
-mode:
+case is a DSN that points at a transaction-mode pooler, which cannot keep the
+session SchemaBot sets its timeouts on:
 
 ```json
 {
-  "error": "pull schema failed: the connection pooler in front of the target refused a setting SchemaBot sends when it connects. On a session-mode pooler, add lock_timeout, statement_timeout and extra_float_digits to its ignore_startup_parameters (and IntervalStyle too on PgBouncer older than 1.20). A transaction-mode or statement-mode pooler is not supported either way: point the target's DSN at the direct endpoint or a session-mode endpoint. Then try again",
+  "error": "pull schema failed: the connection to the target does not keep one PostgreSQL session, which is how a transaction-mode or statement-mode connection pooler behaves (PgBouncer in transaction mode, or a hosted platform's pooled endpoint). SchemaBot keeps its lock and statement timeouts on that session, so it does not run through one. Point the target's DSN at the direct endpoint or a session-mode endpoint (on hosted PostgreSQL usually the same host on a different port), then try again",
   "error_code": "invalid_request"
 }
 ```
 
-A transaction-mode pooler that accepts the login gets a refusal that names the
-direct or session-mode endpoint instead. `POST /api/plan` refuses the same
+`POST /api/plan` refuses the same
 target with the same text, answered as `422` with `error_code`
 `schema_refused`; see
 [Refused at plan time](apply-lifecycle.md#refused-at-plan-time).
@@ -2285,7 +2283,7 @@ Staging
 📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
-  - users: dropping primary key is not supported; direct execution is enabled but SchemaBot lacks a grant it needs to end sessions blocking the statement: grant its database user SELECT on performance_schema, PROCESS, and CONNECTION_ADMIN (or SUPER), then plan again
+  - users: dropping primary key is not supported. Direct execution is on, but SchemaBot cannot end sessions that block the statement. Grant its database user `SELECT` on `performance_schema`, `PROCESS`, and either `CONNECTION_ADMIN` (or `SUPER`) or, on RDS, `EXECUTE` on `mysql.rds_kill`. Then plan again.
 
 Error: nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.
 ```

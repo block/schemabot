@@ -454,3 +454,11 @@ func TestCodeSpanSizesDelimiterPastBacktickRuns(t *testing.T) {
 		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, CodeSpan(tc.in)) })
 	}
 }
+
+// TestJoinWithAnd pins the one list style every reader-facing message uses.
+func TestJoinWithAnd(t *testing.T) {
+	assert.Equal(t, "", JoinWithAnd(nil))
+	assert.Equal(t, "`a`", JoinWithAnd([]string{"`a`"}))
+	assert.Equal(t, "`a` and `b`", JoinWithAnd([]string{"`a`", "`b`"}))
+	assert.Equal(t, "`a`, `b` and `c`", JoinWithAnd([]string{"`a`", "`b`", "`c`"}))
+}

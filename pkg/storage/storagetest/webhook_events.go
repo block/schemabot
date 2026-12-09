@@ -418,6 +418,47 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		assert.Nil(t, reopened.CompletedAt)
 	})
 
+	// Each reopen resets the attempt count, so the row keeps its own count of
+	// reopens. It survives every reopen and every finish, which is what lets
+	// the driver bound how many attempt budgets a delivery spends in total. A
+	// duplicate of a delivery still in flight is not a reopen and is not
+	// counted.
+	t.Run("Create_CountsEveryReopen", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		createEvent(t, store, newEvent("delivery-reopen-count"))
+		created, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-reopen-count")
+		require.NoError(t, err)
+		require.NotNil(t, created)
+		assert.Zero(t, created.Reopens, "a fresh delivery has not been reopened")
+
+		inserted, err := store.WebhookEvents().Create(ctx, newEvent("delivery-reopen-count"))
+		require.NoError(t, err)
+		require.False(t, inserted, "a duplicate of a pending delivery is deduplicated")
+
+		for reopen := 1; reopen <= 3; reopen++ {
+			claimed := claimExpecting(t, store, "delivery-reopen-count")
+			require.Equal(t, reopen-1, claimed.Reopens, "the claim carries the reopen count to the driver")
+			if reopen%2 == 0 {
+				require.NoError(t, store.WebhookEvents().MarkFailedPermanent(ctx, claimed.ID, claimed.LeaseToken, "dead-lettered"))
+			} else {
+				require.NoError(t, store.WebhookEvents().MarkFailed(ctx, claimed.ID, claimed.LeaseToken, "attempts exhausted", nil))
+			}
+
+			inserted, err := store.WebhookEvents().Create(ctx, newEvent("delivery-reopen-count"))
+			require.NoError(t, err)
+			require.True(t, inserted)
+
+			reopened, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-reopen-count")
+			require.NoError(t, err)
+			require.NotNil(t, reopened)
+			assert.Equal(t, storage.WebhookEventPending, reopened.State)
+			assert.Zero(t, reopened.Attempts, "a reopen starts a fresh attempt budget")
+			assert.Equal(t, reopen, reopened.Reopens)
+		}
+	})
+
 	t.Run("ConcurrentClaim_SingleClaimerWins", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -780,6 +821,12 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		createEvent(t, store, newEvent("delivery-command-progress"))
 		first := claimExpecting(t, store, "delivery-command-progress")
 		assert.Nil(t, first.CommandProgress, "a fresh delivery has recorded no plan")
+		require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken), storage.ErrWebhookCommandPlanNotRecorded,
+			"a comment cannot be marked before its plan is recorded")
+		require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 4242), storage.ErrWebhookCommandPlanNotRecorded)
+		unmarked, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
+		require.NoError(t, err)
+		assert.Nil(t, unmarked.CommandProgress, "the refused marks left nothing on the row")
 
 		require.NoError(t, events.RecordCommandPlan(ctx, first.ID, first.LeaseToken, rollbackPlan))
 		loaded, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-progress")
@@ -828,6 +875,8 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.True(t, inserted, "Redeliver reopens the completed delivery")
 		reopened := claimExpecting(t, store, "delivery-command-progress")
 		assert.Nil(t, reopened.CommandProgress, "the reopen clears the recorded plan and comment progress")
+		require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken), storage.ErrWebhookCommandPlanNotRecorded,
+			"the reopened delivery records a plan before it marks a comment")
 
 		require.Error(t, events.RecordCommandPlan(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandPlan{LockOwner: "block/example#123"}),
 			"a plan ID is required")

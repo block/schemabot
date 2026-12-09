@@ -1259,7 +1259,7 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 		}
 
 	case state.Task.Cancelled:
-		fmt.Fprintf(sb, "**%s**: 🚫 %s\n", inlineCode(table.TableName), presentation.ReadCancelledTask(tableFacts(table, apitypes.BuildWork{}), tableBegan(table), false).Label)
+		fmt.Fprintf(sb, "**%s**: %s\n", inlineCode(table.TableName), presentation.ReadCancelledTask(tableFacts(table, apitypes.BuildWork{}), tableBegan(table), false).Headline())
 		writeDDLLine(sb, dialect, table.DDL, budget)
 
 	case state.Task.RevertWindow:
@@ -1339,7 +1339,7 @@ func renderShardSummary(sb *strings.Builder, table TableProgressData, runningWor
 // (presentation.PendingWord), in the count and on their lines alike, and
 // runningWord names the members working on it (presentation.RunningWord).
 func writeMemberList(sb *strings.Builder, noun presentation.Noun, members []ShardProgressData, pendingWord, runningWord string, budget *ddlBlockBudget) {
-	if len(members) <= 1 {
+	if !presentation.ListsEachPart(len(members)) {
 		return
 	}
 	part := func(i int) presentation.Part {
@@ -2163,14 +2163,19 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		data.VSchemaChanges = changes
 	}
 
-	for _, t := range resp.Tables {
+	shardedRows := make([]presentation.ShardedTableRow, len(resp.Tables))
+	for i, t := range resp.Tables {
+		shardedRows[i] = presentation.ProgressTableRow(t, state.NormalizeState(t.Status))
+	}
+	shownStatuses := presentation.ShardedTableStatuses(shardedRows)
+	for i, t := range resp.Tables {
 		if t.TableName == "" {
 			continue
 		}
 		row := TableProgressData{
 			TableName:       t.TableName,
 			DDL:             t.DDL,
-			Status:          state.NormalizeState(t.Status),
+			Status:          shownStatuses[i],
 			RowsCopied:      t.RowsCopied,
 			RowsTotal:       t.RowsTotal,
 			PercentComplete: int(t.PercentComplete),

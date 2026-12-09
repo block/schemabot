@@ -254,7 +254,7 @@ func TestCancelIsRefusedOverAFailedChange(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.True(t, engine.IsSettledOutcome(err), "a failed change is a settled outcome: %v", err)
-	assert.Contains(t, err.Error(), "failed before the cancel took effect")
+	assert.Contains(t, err.Error(), "had already failed")
 }
 
 // A cancel that arrives after the drive published answers from that result

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,41 +76,49 @@ func durableStartTestApply(applyState string) *storage.Apply {
 // start but did not complete the delivery, and the pod that ran it is gone.
 // The re-drive carries the same comment, so it is the same command: it answers
 // with how the first run ended instead of starting the schema change again,
-// records no second acknowledgement, and the delivery completes.
+// records no second acknowledgement, and the delivery completes. When the
+// earlier attempt's answer landed on the PR, that answer already says the
+// start was accepted, which is how it ended, so the re-drive posts nothing.
 func TestDurableIssueCommentDriverAnswersAReDrivenStartWithTheFirstRun(t *testing.T) {
-	store := newScriptedWebhookEventStore(durableStartCommentEvent(t, time.Now().Add(-time.Minute)))
-	apply := durableStartTestApply(state.Apply.Running)
-	metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, 42))
-	require.NoError(t, err)
-	controls := &durableStartControlStore{start: &storage.ApplyControlRequest{
-		ApplyID:     apply.ID,
-		Operation:   storage.ControlOperationStart,
-		Status:      storage.ControlRequestCompleted,
-		RequestedBy: formatGitHubCaller("testuser", "octocat/hello-world", 7),
-		Metadata:    metadata,
-	}}
-	st := &durableWebhookTestStorage{
-		webhookEvents: store,
-		applies:       &planControlApplyStore{apply: apply},
-		controls:      controls,
-	}
-	h, comments := newDurableDriverHarness(t, st, nil, nil)
-	h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
+	for _, acknowledged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("acknowledged=%t", acknowledged), func(t *testing.T) {
+			store := newScriptedWebhookEventStore(durableStartCommentEvent(t, time.Now().Add(-time.Minute)))
+			apply := durableStartTestApply(state.Apply.Running)
+			controls := &durableStartControlStore{start: &storage.ApplyControlRequest{
+				ApplyID:     apply.ID,
+				Operation:   storage.ControlOperationStart,
+				Status:      storage.ControlRequestCompleted,
+				RequestedBy: formatGitHubCaller("testuser", "octocat/hello-world", 7),
+				Metadata:    commandMetadata(t, storage.NewControlCommandID(apply.ID, 42), acknowledged),
+			}}
+			st := &durableWebhookTestStorage{
+				webhookEvents: store,
+				applies:       &planControlApplyStore{apply: apply},
+				controls:      controls,
+			}
+			h, comments := newDurableDriverHarness(t, st, nil, nil)
+			h.service.RegisterTernClient(api.DefaultDeployment, "staging", &controlStubTernClient{})
 
-	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 
-	select {
-	case <-store.completed:
-	default:
-		require.FailNow(t, "expected the re-driven start command to complete its delivery")
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the re-driven start command to complete its delivery")
+			}
+			require.Empty(t, store.failed)
+			assert.Zero(t, controls.metadataWrites.Load(), "the re-drive records no start acknowledgement")
+			if acknowledged {
+				assert.Empty(t, comments, "a re-drive whose accepted answer is already on the PR posts nothing")
+				return
+			}
+			body := requireComment(t, comments, "start already handled answer")
+			assert.Contains(t, body, "## Start Already Handled")
+			assert.Contains(t, body, "SchemaBot already handled this start command. The schema change is now `running`")
+			assert.NotContains(t, body, "Request Accepted", "the re-drive does not acknowledge the start again")
+			assert.Empty(t, comments, "the re-drive must post only one answer")
+		})
 	}
-	require.Empty(t, store.failed)
-	body := requireComment(t, comments, "start already handled answer")
-	assert.Contains(t, body, "## Start Already Handled")
-	assert.Contains(t, body, "SchemaBot already handled this start command. The schema change is now `running`")
-	assert.NotContains(t, body, "Request Accepted", "the re-drive does not acknowledge the start again")
-	assert.Zero(t, controls.metadataWrites.Load(), "the re-drive records no start acknowledgement")
-	assert.Empty(t, comments, "the re-drive must post only one answer")
 }
 
 // A start comment waits in the inbox, and before a driver runs it the operator

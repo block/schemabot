@@ -400,7 +400,7 @@ func TestReconcileOrphanedBranchesKeepsBranchesItCannotJudge(t *testing.T) {
 // the operator is already reading. Any other failure carries the error alone.
 func TestReconcileOrphanedBranchesLogsWhatToCheckWhenADeleteIsRefusedAsUnauthorized(t *testing.T) {
 	const failedDeleteLog = "failed to delete orphaned SchemaBot branch; it is retried on the next pass, or delete it manually to reclaim branch quota"
-	const unauthorizedHint = "PlanetScale refused the delete as unauthorized; check that the service token is valid and has the delete_branch permission on this database"
+	const unauthorizedHint = "PlanetScale refused the delete as unauthorized. Check that the service token is valid and has the `delete_branch` permission on this database"
 	orphan := &ps.DatabaseBranch{Name: "schemabot-orders-aaaa0001", CreatedAt: branchReconcileNow.Add(-48 * time.Hour)}
 
 	reconcile := func(t *testing.T, deleteErr error) capturedLog {

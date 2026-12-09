@@ -893,6 +893,13 @@ func AcquireLock(endpoint, database, dbType, owner, repo string, pr int) (*LockI
 		return nil, false, ErrLockHeld
 	}
 
+	// A server error does not say whether the lock was taken before it failed,
+	// so it is reported like an answer the client could not read. A refusal
+	// means nothing was taken.
+	if resp.StatusCode >= http.StatusInternalServerError {
+		failure := &ServerFailureError{Method: http.MethodPost, Path: "/api/locks/acquire", Err: parseAPIError(resp, respBody)}
+		return nil, false, fmt.Errorf("acquire lock failed: %w", failure)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("acquire lock failed: %s", FormatAPIError(resp.StatusCode, respBody))
 	}

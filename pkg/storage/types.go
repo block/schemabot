@@ -490,6 +490,16 @@ type Check struct {
 	// Empty on per-database rows.
 	AggregateRender []byte `json:"-"`
 
+	// OutcomePublishToken is set by every write that records an apply's
+	// terminal outcome on the row, in the same statement, and names that
+	// write. It stays set until an aggregate fold that started after the
+	// write either writes the GitHub Check Run that gates the row's
+	// environment or finds that SchemaBot gates nothing on the PR, and
+	// clears it with ClearOutcomePublishToken. A row that still carries one
+	// has a stored outcome no Check Run is known to show, and terminal check
+	// reconciliation publishes it again. Empty when nothing is owed.
+	OutcomePublishToken string `json:"-"`
+
 	// WriteRevision counts the writes to the row since it was inserted. Every
 	// write that updates the row raises it, including one that stores the
 	// values the row already holds, so close cleanup can tell a rewrite from
@@ -3586,8 +3596,8 @@ type ApplyComment struct {
 // PlanComment tracks a plan comment posted on a PR so a newer plan comment for
 // the same database can retire it on GitHub. Rows are written only when a
 // comment is actually posted — a plan whose comment was suppressed leaves no
-// row. Retirement takes one of two forms: a comment whose head an apply owns
-// is minimized (collapsed in the PR timeline but still expandable as the
+// row. Retirement takes one of two forms: a comment an apply acted on is
+// minimized (collapsed in the PR timeline but still expandable as the
 // record of what was planned for that apply), while a comment no apply ever
 // acted on is deleted from the timeline entirely. The row itself is never
 // deleted, so the identifiers of a deleted comment remain available for
@@ -3652,7 +3662,9 @@ type PlanComment struct {
 	// fully visible on the PR.
 	DeletedAt *time.Time
 
-	// CreatedAt is when the comment was posted.
+	// CreatedAt is when the comment's row was recorded, just after GitHub
+	// published the comment, so the comment can have been on the PR a little
+	// earlier.
 	CreatedAt time.Time
 
 	// UpdatedAt is when this record last changed.
@@ -3869,7 +3881,9 @@ const (
 //     reconciler sweep terminalized a wedged row), but a later attempt could
 //     still succeed — the cause was transient or unproven. GitHub Redeliver
 //     reopens it. A synthesized row (SynthesizedWebhookDeliveryIDPrefix) has
-//     no Redeliver lever, so the reconciler re-synthesizes its head at once;
+//     no Redeliver lever, so the reconciler re-synthesizes its head at once,
+//     which reopens it and counts the reopen in Reopens, until the driver
+//     dead-letters a recovery that has been reopened too often;
 //     an organic row stops covering its head after
 //     WebhookEventFailedCoverageCoolOff, so the reconciler re-plans it even
 //     when nobody redelivers it.
@@ -4120,6 +4134,12 @@ type WebhookEvent struct {
 	// the PR: a crash, a listen-only repository, or a failed post leaves it set
 	// with no comment. Nil means no note was attempted.
 	QuotaWaitNotedAt *time.Time
+	// Reopens counts how many times a later Create of the same delivery GUID
+	// reopened this row after it had finished or been abandoned. Each reopen
+	// resets Attempts, so Reopens is the only count of how many attempt
+	// budgets the delivery has spent. For a synthesized recovery delivery it
+	// counts the recoveries of its head after the first.
+	Reopens int
 	// CommandProgress is what the PR comment command this delivery carries
 	// recorded, through RecordCommandPlan and the comment marks, about the
 	// plan it pinned and the comment that discloses it. Nil means no plan was
@@ -4142,7 +4162,9 @@ type WebhookCommandPlan struct {
 }
 
 // WebhookCommandProgress is a delivery's recorded plan and the progress of
-// the comment that discloses it to the pull request.
+// the comment that discloses it to the pull request. Its timestamps are for
+// display: they can be stored at a precision of one second, so two of them
+// can tie. Test whether each is set rather than comparing them.
 type WebhookCommandProgress struct {
 	WebhookCommandPlan
 	// CommentPostingAt is when the command recorded that it was about to post

@@ -151,9 +151,10 @@ var githubQuotaReservedBlock = checkBlockReason{
 
 // githubQuotaReservedBlockFor returns githubQuotaReservedBlock with a message
 // naming when the quota resets and what happens then. retriedAtReset is true
-// only when the durable delivery that posts the block re-runs the discovery
-// itself after the reset; otherwise the author has to re-run the check, since
-// every fold skips a stored aggregate block.
+// only when a durable delivery re-runs the auto-plan after the reset: the one
+// that posts the block, or a re-plan queued for the reset. Otherwise the
+// author has to re-run the check, since every fold skips a stored aggregate
+// block.
 func githubQuotaReservedBlockFor(resetAt time.Time, retriedAtReset bool) checkBlockReason {
 	block := githubQuotaReservedBlock
 	block.message = "SchemaBot is holding back its remaining GitHub API quota for check runs, so it did not read this PR's schema files. "
@@ -209,6 +210,20 @@ const (
 	prFileCapExceededSentence = "This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete."
 	prFileCapSplitAdvice      = "Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
 )
+
+// prFileCapCommandMessage is the PR comment line for a command that failed
+// because the pull request is past GitHub's changed-file cap.
+const prFileCapCommandMessage = "SchemaBot could not complete this command. " + prFileCapExceededSentence +
+	" Running the command again returns the same list. " + prFileCapSplitAdvice
+
+// quotaReservedCommandMessage is the PR comment line for a command whose
+// GitHub reads the quota reserve held back. The refusal's own text carries the
+// installation's remaining quota and reserve, which belong in the server log;
+// the author needs only when the reads go out again.
+func quotaReservedCommandMessage(resetAt time.Time) string {
+	return "SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. " +
+		"Comment the command again after the quota resets at " + quotaResetTime(resetAt) + "."
+}
 
 var prSchemaCapBlock = checkBlockReason{
 	blockingReason: checkstate.BlockPRSchemaCapExceeded,
