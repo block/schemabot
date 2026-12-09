@@ -2277,8 +2277,8 @@ those changes: when that comment cannot be posted, `rollback` withdraws its pin 
 (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
 `LockStore.ClearPendingPlanID`). A pending apply confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
-posts that comment again from storage only when storage holds everything the comment disclosed,
-releasing the pin otherwise (`storedPendingConfirmationComment`). On the data plane, apply admission requires the opt-in for the
+posts that comment again from storage only when storage holds every statement and unsafe change
+apply-confirm would run, releasing the pin otherwise (`storedPendingConfirmationComment`). On the data plane, apply admission requires the opt-in for the
 applying deployment's own re-planned unsafe verdicts, stamped onto the materialized plan and the
 dispatch scope, a shard dispatch attaching or creating from a stored plan row re-planned against
 its own shard and stamped with that shard's verdict, and a shard dispatch this deployment cannot

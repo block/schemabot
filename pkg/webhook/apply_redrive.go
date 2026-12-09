@@ -51,11 +51,12 @@ func (h *Handler) postPendingConfirmation(
 
 // postRecordedPendingConfirmation posts the pending confirmation's comment for
 // a plan already pinned and, on a durable delivery, already recorded. The post
-// is marked on the delivery before it is made, under the delivery's lease, so
-// an attempt another driver displaced posts nothing and leaves the pin for the
-// attempt that holds the delivery, which resumes from the record. A post that
-// fails for any other reason releases the pin and clears the record, so the
-// retry plans from the top.
+// is marked on the delivery before anything else is written for it, under the
+// delivery's lease, so an attempt another driver displaced writes nothing to
+// the plan and posts nothing, and leaves the pin for the attempt that holds
+// the delivery, which resumes from the record. A post that fails for any other
+// reason releases the pin and clears the record, so the retry plans from the
+// top.
 func (h *Handler) postRecordedPendingConfirmation(
 	ctx context.Context, repo string, pr int, installationID int64, delivery *storage.WebhookEvent,
 	database, dbType, environment, planID, body, reason string,
@@ -64,15 +65,7 @@ func (h *Handler) postRecordedPendingConfirmation(
 	if delivery != nil {
 		attrs = append(attrs, "delivery_id", delivery.DeliveryID)
 	}
-	commentID, err := h.publishPlans(ctx, []string{planID}, func() (int64, error) {
-		if delivery != nil {
-			if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken); err != nil {
-				return 0, fmt.Errorf("mark pending confirmation comment posting on delivery %s: %w", delivery.DeliveryID, err)
-			}
-		}
-		return h.postCommentReportingID(repo, pr, installationID, body)
-	}, attrs...)
-	if err != nil {
+	notPosted := func(err error) error {
 		if isWebhookEventLeaseGone(err) {
 			h.logger.Warn("pending confirmation comment not posted: another driver owns the delivery and resumes it from the recorded plan, so the pin stays",
 				append(attrs, "error", err)...)
@@ -83,6 +76,20 @@ func (h *Handler) postRecordedPendingConfirmation(
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, reason)
 		h.clearDeliveryCommandPlan(ctx, delivery, attrs)
 		return err
+	}
+	if delivery != nil {
+		// Marked before the plan's own posting record: a displaced attempt
+		// that cleared that record on its way out would erase the mark of the
+		// attempt that holds the delivery.
+		if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken); err != nil {
+			return notPosted(fmt.Errorf("mark pending confirmation comment posting on delivery %s: %w", delivery.DeliveryID, err))
+		}
+	}
+	commentID, err := h.publishPlans(ctx, []string{planID}, func() (int64, error) {
+		return h.postCommentReportingID(repo, pr, installationID, body)
+	}, attrs...)
+	if err != nil {
+		return notPosted(err)
 	}
 	if delivery != nil {
 		if err := h.webhookEventStore().MarkCommandCommentPosted(ctx, delivery.ID, delivery.LeaseToken, commentID); err != nil {
@@ -219,12 +226,14 @@ func (h *Handler) resumeApplyCommand(ctx context.Context, client *ghclient.Insta
 }
 
 // storedPendingConfirmationComment renders the pending confirmation comment
-// for a stored plan of one target. Lint warnings and the reason the apply
-// stopped are not stored with a plan, so the comment omits the warnings and
-// says only that it is posted again; the statements and unsafe changes, which
-// apply-confirm gates on, come from the stored plan. It reports false when the
-// first comment disclosed something storage does not keep: the plans of the
-// other rollout targets, or an unfinished copy the apply discards.
+// for a stored plan of one target. It keeps what apply-confirm runs and gates
+// on: the statements and unsafe changes from the stored plan, and the lock.
+// Lint warnings and the reason the apply stopped, such as how the plan differs
+// from the one the PR showed, are not stored with a plan, so the comment omits
+// the warnings and its heading says only that it is posted again. It reports
+// false when the first comment disclosed something apply-confirm would act on
+// that storage does not keep: the plans of the other rollout targets, or an
+// unfinished copy the apply discards.
 func (h *Handler) storedPendingConfirmationComment(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemaResult *ghclient.SchemaRequestResult, lock *storage.Lock, planID, requestedBy string, result CommandResult) (string, bool, error) {
 	if len(lock.DisclosedCopies) > 0 {
 		return "", false, nil
