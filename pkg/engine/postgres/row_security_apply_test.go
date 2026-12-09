@@ -121,12 +121,12 @@ func TestUnsupportedRowSecurityShape(t *testing.T) {
 	require.True(t, ok)
 	var refused *engine.PlanRefusedError
 	require.ErrorAs(t, refusal, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "events" yet, because it is unlogged; remove the row security statements from its schema file, then plan again`, refusal.Error())
+	assert.Equal(t, `SchemaBot does not manage row security on table "events" yet, because it is unlogged. Remove the row security statements from its schema file, then plan again`, refusal.Error())
 
 	inheritance := fmt.Errorf("%w: %w", executor.ErrRowSecurityRefused, schemadiff.ErrUnrenderableInheritance)
 	refusal, ok = unsupportedRowSecurityShape("public", live, inheritance)
 	require.True(t, ok)
-	assert.Contains(t, refusal.Error(), `on table "events" yet, because it uses table inheritance; remove`)
+	assert.Contains(t, refusal.Error(), `on table "events" yet, because it uses table inheritance. Remove`)
 
 	wrapped := fmt.Errorf("%w: %w", executor.ErrRowSecurityRefused, schemadiff.ErrUnrenderableUnlogged)
 	assert.Equal(t, "of a part of its definition SchemaBot cannot compare yet", rowSecurityShapePhrase(errors.New("a shape added later")))
@@ -153,7 +153,7 @@ func TestUnsupportedRowSecurityShapeOnATableWithRowSecurity(t *testing.T) {
 	} {
 		refusal, ok := unsupportedRowSecurityShape("public", schemadiff.Model{Table: "events", RowSecurity: rs}, unlogged)
 		require.True(t, ok, name)
-		assert.Equal(t, `SchemaBot does not manage row security on table "events" yet, because it is unlogged; make the row security statements in its schema file match the table's current settings and policies, then plan again`, refusal.Error(), name)
+		assert.Equal(t, `SchemaBot does not manage row security on table "events" yet, because it is unlogged. Make the row security statements in its schema file match the table's current settings and policies, then plan again`, refusal.Error(), name)
 	}
 }
 
@@ -218,7 +218,7 @@ func TestRowSecurityShapePhrases(t *testing.T) {
 	refusal, ok := unsupportedRowSecurityShape("public", schemadiff.Model{Table: "cards"},
 		fmt.Errorf("%w: %w", executor.ErrRowSecurityRefused, schemadiff.ErrUnrenderableForeignKey))
 	require.True(t, ok)
-	assert.Equal(t, `SchemaBot does not manage row security on table "cards" yet, because a foreign key references it; remove the row security statements from its schema file, then plan again`, refusal.Error())
+	assert.Equal(t, `SchemaBot does not manage row security on table "cards" yet, because a foreign key references it. Remove the row security statements from its schema file, then plan again`, refusal.Error())
 }
 
 // A row security refusal over foreign keys names only the keys that keep row
@@ -238,5 +238,5 @@ func TestRowSecurityForeignKeyRefusalNamesOnlyBlockingKeys(t *testing.T) {
 	refusal, ok := unsupportedRowSecurityShape("public", live,
 		fmt.Errorf("%w: %w", executor.ErrRowSecurityRefused, schemadiff.ErrUnrenderableForeignKey))
 	require.True(t, ok)
-	assert.Equal(t, `SchemaBot does not manage row security on table "documents" yet, because a foreign key references it ("documents.documents_parent_fk", "comments.comments_doc_fk"); remove the row security statements from its schema file, then plan again`, refusal.Error())
+	assert.Equal(t, `SchemaBot does not manage row security on table "documents" yet, because a foreign key references it ("documents.documents_parent_fk", "comments.comments_doc_fk"). Remove the row security statements from its schema file, then plan again`, refusal.Error())
 }

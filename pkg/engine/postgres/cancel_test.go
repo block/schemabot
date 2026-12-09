@@ -793,7 +793,7 @@ func TestCancelDuringCommitFailsClosedOnTheUnknownOutcome(t *testing.T) {
 			assert.Equal(t, engine.StateFailed, terminal.State)
 			assert.NotEqual(t, stepCancelledDetail, terminal.ErrorMessage)
 			assert.Contains(t, terminal.ErrorMessage, "committed is unknown")
-			assert.Contains(t, terminal.ErrorMessage, "inspect the target catalog before re-running")
+			assert.Contains(t, terminal.ErrorMessage, "Inspect the target catalog before re-running")
 		})
 	}
 }

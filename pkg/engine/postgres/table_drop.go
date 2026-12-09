@@ -19,6 +19,7 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // reviewedTableDropMetadataKey is the engine.TableChange.Metadata key under
@@ -86,7 +87,7 @@ func planTableDrops(namespace string, models map[string]schemadiff.Model, refuse
 	for name, reasons := range blocked {
 		causes := slices.Clone(reasons)
 		if !hierarchy[name] {
-			causes[0] = undeclaredTablePreamble(namespace, name) + "; " + causes[0]
+			causes[0] = undeclaredTablePreamble(namespace, name) + ". " + ui.CapitalizeFirst(causes[0])
 		}
 		plan.blocked[name] = causes
 	}
@@ -426,13 +427,13 @@ func tableDropForApply(database, namespace string, tc engine.TableChange, statem
 	if parser.Canonicalize(statements[0]) != want {
 		slog.Warn("PostgreSQL apply admission refused a DROP TABLE that is not the plan's drop of its table",
 			"database", database, "namespace", namespace, "table", tc.Table)
-		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: the planned DROP TABLE does not drop exactly this table in schema %q; re-plan and apply again", tc.Table, namespace)
+		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: the planned DROP TABLE does not drop exactly this table in schema %q. Re-plan and apply again", tc.Table, namespace)
 	}
 	definition := tc.Metadata[reviewedTableDropMetadataKey]
 	if definition == "" {
 		slog.Warn("PostgreSQL apply admission refused a table drop the plan did not record",
 			"database", database, "namespace", namespace, "table", tc.Table)
-		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: the plan does not record the table this statement drops, so the apply cannot check it is still the table that was reviewed; re-plan and apply again", tc.Table)
+		return nativeApply{}, false, fmt.Errorf("apply PostgreSQL table %q: the plan does not record the table this statement drops, so the apply cannot check it is still the table that was reviewed. Re-plan and apply again", tc.Table)
 	}
 	return nativeApply{database: database, namespace: namespace, table: tc.Table, sql: tc.DDL, steps: 1, droppedTable: definition}, true, nil
 }

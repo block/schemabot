@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // Table-only definitions use the ordinary planner. Managed RLS definitions
@@ -109,9 +110,9 @@ func plannerRefusal(namespace, filename, object string, err error) error {
 		// The GRANT is the fix, and no retry can succeed without it. The
 		// planner's own text names a pg-sprite document, so the refusal is
 		// worded here.
-		message := fmt.Sprintf("the database role SchemaBot connects as lacks a grant planning needs; run `%s`, then plan again", privilegeErr.Grant)
+		message := fmt.Sprintf("the database role SchemaBot connects as lacks a grant planning needs. Run `%s`, then plan again", privilegeErr.Grant)
 		if privilegeErr.Hint != "" {
-			message += "; " + privilegeErr.Hint
+			message += ". " + ui.CapitalizeFirst(privilegeErr.Hint)
 		}
 		return &engine.PlanRefusedError{Err: &engine.OperatorMessage{Message: message, Err: err}}
 	}
@@ -186,7 +187,7 @@ func plannerRefusal(namespace, filename, object string, err error) error {
 // with its kind as the blocked reasons name it, would go in a schema the target
 // does not have.
 func missingSchemaMessage(namespace, object string) string {
-	return fmt.Sprintf("the schema %s that would hold %s does not exist on the target; create the schema first.", quoteName(namespace), object)
+	return fmt.Sprintf("the schema %s that would hold %s does not exist on the target. Create the schema first", quoteName(namespace), object)
 }
 
 // rowSecurityFileMessage is the text of a refusal of a file's row security
@@ -308,7 +309,7 @@ func sentinelCause(err, sentinel error) error {
 // which leads with the grant (see planningPrivilegeRefusal).
 func referencedTableRemedy(err error) string {
 	if errors.Is(err, schemadiff.ErrReferencedTableNotFound) {
-		return "; a foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table"
+		return ". A foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table"
 	}
 	return ""
 }

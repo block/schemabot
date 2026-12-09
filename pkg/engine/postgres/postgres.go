@@ -1126,7 +1126,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 				stepTier = tier
 			case stepMode == "":
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %s is a shape SchemaBot's PostgreSQL support does not execute yet; rewriting the change cannot make it eligible", quoteName(table))
+				stepReason = fmt.Sprintf("statement for table %s is a shape SchemaBot's PostgreSQL support does not execute yet. Rewriting the change cannot make it eligible", quoteName(table))
 				stepEncoded = false
 			}
 			metadata, unrecordedDrop, err := stepDropMetadata(statement, sql)
@@ -1987,7 +1987,7 @@ func blockAbsentTableDependents(changes []engine.TableChange, tiers []preflight.
 		if changes[i].ExecutionMode == "" && tiers[i] != preflight.TierCreateTable {
 			changes[i].ExecutionMode = engine.ExecutionModeBlocked
 			changes[i].ModeReason = sanitizeReasonText(fmt.Sprintf(
-				"table %s does not exist on the target; this statement depends on the statement that creates it — see that statement's verdict", quoteName(table)))
+				"table %s does not exist on the target. This statement depends on the statement that creates it, so see that statement's verdict", quoteName(table)))
 		}
 	}
 }
@@ -2390,7 +2390,7 @@ func createShapeRefusalReason(cause executor.CreateShapeCause, table string, pub
 	case executor.CreateShapeOfType:
 		reason = "declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support. Declare the new table's columns explicitly"
 	case executor.CreateShapeIfNotExists:
-		reason = "declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape; remove the clause and ensure the relation name is available"
+		reason = "declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape. Remove the clause and make sure the relation name is available"
 	case executor.CreateShapeConcurrently:
 		reason = "declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support. Remove CONCURRENTLY so the index can be built before the table receives traffic"
 	case executor.CreateShapeDuplicateName:
@@ -2558,7 +2558,7 @@ func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) 
 			"Add the column outside SchemaBot through a separately reviewed process, then plan again", quoteName(table))
 	}
 	if fit, ok := statementTypeFit(schema, table, statement); ok {
-		return sentencesWithFinder(
+		return detailWithFinder(
 			fmt.Sprintf("statement for table %s changes column %s to %s, which fails on any existing value %s cannot hold", quoteName(table), quoteName(fit.Column), fit.Type, fit.Type),
 			fit.Finder,
 			fmt.Sprintf(". Find them by checking %s for values outside the limits of %s", quoteName(fit.Column), fit.Type),
