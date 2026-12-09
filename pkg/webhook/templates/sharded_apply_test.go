@@ -1529,3 +1529,21 @@ func TestRenderShardedApplyComment_ChangeThatCopiesNoRowsReadsAsApplying(t *test
 	alter := RenderShardedApplyComment(data(false))
 	assert.Contains(t, alter, "**`mutes`**: 🔄 Row copy in progress\n")
 }
+
+// An apply across two unsharded keyspaces renders the sharded comment when it
+// carries a VSchema change, but it has no ranged shard to count, so a retrying
+// apply keeps its own status word, as the CLI reads it.
+func TestShardedStatusLine_FullRangeKeyspacesKeepRetrying(t *testing.T) {
+	data := ShardedApplyData{
+		State: state.Apply.FailedRetryable, Environment: "staging", Database: "shop", ApplyID: "apply-a1b2c3d4e5f6",
+		Keyspaces: []ShardedKeyspace{
+			{Keyspace: "shop", Shards: []ShardStatus{{Shard: state.FullKeyRangeShard, State: state.ApplyOperation.FailedRetryable, Presentation: presentation.StateRetrying}},
+				Tables: []ShardedTableStatus{{Table: "orders", Status: state.Task.FailedRetryable}}},
+			{Keyspace: "shop_lookup", Shards: []ShardStatus{{Shard: state.FullKeyRangeShard, State: state.ApplyOperation.Running, Presentation: presentation.StateRunningCopy}},
+				Tables: []ShardedTableStatus{{Table: "orders_lookup", Status: state.Task.Running}}},
+		},
+	}
+	out := RenderShardedApplyComment(data)
+	assert.Contains(t, out, "**Status**: Retrying — ")
+	assert.NotContains(t, out, "waiting to retry")
+}

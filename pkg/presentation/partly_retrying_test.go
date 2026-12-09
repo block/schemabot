@@ -24,6 +24,7 @@ func TestPartlyRetryingLabel(t *testing.T) {
 		{"retry beside shards that are only queued", shardsIn(StateRetrying, StateQueuedNext, StateWaiting), ""},
 		{"only retries and finished shards", shardsIn(StateRetrying, StateCompleted, StateCompleted), ""},
 		{"retry beside a shard parked for a cutover command", shardsIn(StateRetrying, StateReadyForCutoverWaiting), ""},
+		{"retry beside a shard ready for its cutover", shardsIn(StateRetrying, StateReadyForCutoverNext), ""},
 		{"no retry", shardsIn(StateRunningCopy, StateQueuedNext), ""},
 	}
 	for _, tt := range tests {

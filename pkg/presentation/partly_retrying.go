@@ -7,15 +7,14 @@ import (
 )
 
 // shardStillWorking lists the shard presentations whose work is under way
-// now: a shard copying, cutting over, resuming, or about to cut over. A queued
-// shard is not among them, since a header that says running while nothing
-// moves would hide a stall. Nor is a shard parked for an operator's cutover
-// command, which runs only when asked.
+// now: a shard copying, cutting over, or resuming. A queued shard is not among
+// them, since a header that says running while nothing moves would hide a
+// stall. Nor is a shard ready for its cutover, which can be parked for an
+// operator's cutover command and then runs only when asked.
 var shardStillWorking = map[PresentationState]bool{
-	StateRunningCopy:         true,
-	StateCuttingOver:         true,
-	StateResuming:            true,
-	StateReadyForCutoverNext: true,
+	StateRunningCopy: true,
+	StateCuttingOver: true,
+	StateResuming:    true,
 }
 
 // PartlyRetryingLabel names a sharded apply in applyState, given each shard's

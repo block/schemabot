@@ -319,11 +319,18 @@ func writeShardedSummaryDetails(sb *strings.Builder, data ShardedApplyData, form
 // allShardStatuses flattens every keyspace's shards in resolved order, feeding
 // the rollup elements that span keyspaces — the count histogram and the
 // first-failure callout.
-// shardPresentations is every shard's presentation state across keyspaces.
+// shardPresentations is every shard's presentation state across keyspaces,
+// or nil when every keyspace runs on its only, full-range shard. The CLI
+// counts shards only for an apply with a ranged shard, so both surfaces read
+// the same apply the same way.
 func shardPresentations(keyspaces []ShardedKeyspace) []presentation.PresentationState {
-	var out []presentation.PresentationState
-	for _, s := range allShardStatuses(keyspaces) {
-		out = append(out, s.Presentation)
+	shards := allShardStatuses(keyspaces)
+	if !slices.ContainsFunc(shards, func(s ShardStatus) bool { return s.Shard != state.FullKeyRangeShard }) {
+		return nil
+	}
+	out := make([]presentation.PresentationState, len(shards))
+	for i, s := range shards {
+		out[i] = s.Presentation
 	}
 	return out
 }
