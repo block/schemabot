@@ -338,6 +338,10 @@ func (h *Handler) shouldPostAutoPlanComment(ctx context.Context, client *ghclien
 		return true
 	}
 	comparedHeads := map[string]bool{}
+	// Every changed-file compare that proves a range schema-neutral is timed
+	// into these, so the decision not to post accounts for each GitHub call.
+	var compares int
+	var compareTotalMS int64
 	if beforeSHA == "" {
 		// A synchronize with no before range (synthesized recovery deliveries)
 		// cannot prove the push range schema-neutral, but the tracked plan
@@ -369,6 +373,7 @@ func (h *Handler) shouldPostAutoPlanComment(ctx context.Context, client *ghclien
 		// result when the visible plan was rendered at the immediately
 		// preceding head.
 		comparedHeads[beforeSHA] = true
+		compares, compareTotalMS = compares+1, compareTotalMS+compareMS
 	}
 	for _, cfg := range configs {
 		prior, err := h.visiblePlanComment(ctx, repo, pr, cfg.Config.Database, string(cfg.Config.GetType()))
@@ -415,9 +420,10 @@ func (h *Handler) shouldPostAutoPlanComment(ctx context.Context, client *ghclien
 			return true
 		}
 		comparedHeads[planHeadSHA] = true
+		compares, compareTotalMS = compares+1, compareTotalMS+compareMS
 	}
 	h.logger.Info("auto-plan will refresh checks without posting a plan comment because the visible plan covers the current schema inputs",
-		"repo", repo, "pr", pr, "before_sha", beforeSHA, "head_sha", headSHA)
+		"repo", repo, "pr", pr, "before_sha", beforeSHA, "head_sha", headSHA, "compares", compares, "compare_ms", compareTotalMS)
 	return false
 }
 

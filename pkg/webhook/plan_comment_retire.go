@@ -126,7 +126,8 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 	if err != nil {
 		h.logger.Error("failed to post plan comment",
 			"repo", repo, "pr", pr, "installation_id", installationID,
-			"verify_ms", verifyMS, "publish_ms", publishMS, "error", err)
+			"rendered_bytes", len(body), "posted_bytes", postedBytes,
+			"verify_ms", verifyMS, "fit_ms", fitMS, "create_ms", createMS, "publish_ms", publishMS, "error", err)
 		return
 	}
 	// verify_ms is the PR re-read that proves the head current, fit_ms the
