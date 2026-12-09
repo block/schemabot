@@ -12,7 +12,7 @@
 - [Listing one database](#listing-one-database)
 - [Decision: give each pending drop an ID](#decision-give-each-pending-drop-an-id)
 - [Restore](#restore)
-- [Decision: restore by ID without a database](#decision-restore-by-id-without-a-database)
+- [Multi-target databases](#multi-target-databases)
 - [Decision: list across databases](#decision-list-across-databases)
 - [Cleaner](#cleaner)
 - [Decision: reap by server](#decision-reap-by-server)
@@ -34,8 +34,7 @@ deployment mode, and the decisions still to build. The operator guide is
 ## Why pending drops exist
 
 A `DROP TABLE` destroys the table and every row in it. When a schema change
-drops a table by mistake, because a bad merge removed it from the schema files
-or because something still reads it, the only way back is a backup restore. On
+drops a table by mistake, the only way back is a backup restore. On
 a large database that takes hours, and it loses every write made since the
 backup.
 
@@ -46,14 +45,19 @@ the table's size. The retention window is the time an operator has to notice
 the mistake. Once it passes, the copy is dropped for real, so the feature costs
 disk for the window and nothing after it.
 
+It protects the rows the table held at the drop, not what comes after. Until
+the table is restored, every write to it fails, so an application that still
+uses the table loses those writes, as it would without pending drops.
+
 ## Goals
 
 - An operator can see every quarantined table from the CLI, for one database or
   across all the databases of an environment, without connecting to MySQL.
 - An operator restores a quarantined table with one SchemaBot command. No doc,
   CLI footer, or refusal message asks anyone to run a `RENAME TABLE` by hand.
-- A pending drop has an ID in the same format as an apply ID and a task ID, and
-  restoring by ID needs only the environment.
+- A pending drop has an ID in the same format as an apply ID and a task ID. One
+  ID names the drop on every target it ran on, and one command that names only
+  the ID and the environment restores the table on all of them.
 - Everything works the same in bundled mode and in split mode, where the
   control plane reaches targets through a data plane over gRPC.
 - The cleaner reaps every target whose deployment quarantines drops, including
@@ -225,11 +229,13 @@ The JSON payload (`--json`, or the API directly):
     {
       "deployment": "default",
       "target": "app-staging",
+      "server_identity": "3e11fa47-71ca-11e1-9e33-c80aa9429562",
       "quarantine_enabled": true,
       "retention_seconds": 604800,
       "cleanup": "drops",
       "copies": [
         {
+          "drop_id": "drop-3e9b0c7d21a4f586",
           "table": "20260610143022123_users",
           "quarantined_at": "2026-06-10T14:30:22.123Z",
           "expires_at": "2026-06-17T14:30:22.123Z",
@@ -251,7 +257,8 @@ The terminal view:
 $ schemabot pending-drops -d app -e staging
 Pending drops for app (staging): 1 quarantined table
 
-  20260610143022123_users
+  drop-3e9b0c7d21a4f586
+    Table:       _pending_drops.20260610143022123_users
     Source:      app.users
     Apply:       apply-7f3c9a21e4b05d6c
     Quarantined: 1 hour ago
@@ -259,8 +266,13 @@ Pending drops for app (staging): 1 quarantined table
     Size:        ~48.2k rows, ~9.4 MB
 
 To restore a table:
-  schemabot pending-drops restore <table> -d app -e staging
+  schemabot pending-drops restore <id> -e staging
 ```
+
+Each target reports the identity of the server it reached (`@@server_uuid` on
+MySQL). The quarantine belongs to the server, so two target names that reach one
+server return the same copies, and the list and the restore count each server
+once.
 
 A copy with no log record shows `Source: not recorded, so it cannot be
 restored`. A copy past its retention says what happens next from the reported
@@ -269,74 +281,89 @@ or no cleaner reaps the server.
 
 ## Decision: give each pending drop an ID
 
-A pending drop gets an ID in the same format as apply and task IDs: `drop-`
-followed by 16 random hex characters, from `engine.NewPendingDropID()` built on
-the same `randomIdentifierSuffix()`. Example: `drop-3e9b0c7d21a4f586`.
+A pending drop is what one apply's `DROP TABLE` did to one table, on every target
+the apply ran on. It gets one ID in the same format as apply and task IDs:
+`drop-` followed by 16 hex characters. Example: `drop-3e9b0c7d21a4f586`.
 
-- The quarantine log gains a `drop_identifier` column with a unique key. The
-  quarantine write adds the column to an existing log with an instant
-  `ALTER TABLE ... ADD COLUMN` before its first insert.
-- The ID is generated with the log row, before the rename, and the apply log
-  line carries it.
-- Rows written before the column existed have no ID. Their copies are still
-  listed and restored by table name.
+- The control plane derives the ID from the apply and the table: the first 16
+  hex characters of the SHA-256 of the apply ID, the namespace, and the table
+  name (`engine.PendingDropID`). Every pod, retry, and resumed drive of the apply
+  derives the same ID, so nothing stores it, and it is as unguessable as the
+  apply ID it comes from.
+- The ID travels on the table change of each `DROP TABLE` the control plane
+  dispatches (`TableChange.drop_id`), in both modes. The target writes it into
+  its log row before the rename, and the apply log line carries it. A dispatch
+  from a control plane older than drop IDs carries none, and the target derives
+  one from its own apply the same way, so that copy is restorable by ID too.
+- The quarantine log gains a `drop_identifier` column, unique on the server: one
+  drop leaves at most one copy on a server. The next write to an existing log
+  adds the column with an instant `ALTER TABLE ... ADD COLUMN`, and gives every
+  row written before it an ID of its own, so every recorded copy has one.
 - The shadow table a cancelled schema change moves into the quarantine gets a
   log row and an ID too, so the list can say which apply left it. Restore
   refuses a copy whose source is a Spirit internal table
   (`ddl.IsSpiritInternalTable`), because there is nothing to restore it to.
 
-The list shows the ID as the first line of each copy, and the footer names it:
-
-```console
-  drop-3e9b0c7d21a4f586
-    Table:       _pending_drops.20260610143022123_users
-    Source:      app.users
-    ...
-
-To restore a table:
-  schemabot pending-drops restore <id> -e staging
-```
+A restore names the drop by its ID and nothing else. The copy's name in
+`_pending_drops` is not accepted: one drop leaves a copy under a different name
+on every target, and an ID never collides the way a name can.
 
 ## Restore
 
-`POST /api/pending-drops/restore` renames a copy back to the table its log
-record names, then deletes the record.
+`schemabot pending-drops restore <id> -e <environment>` restores a drop on every
+target that holds a copy of it. The request is `POST /api/pending-drops/restore`
+with `{environment, drop_id}`. The database comes from the apply the copy's
+record names, never from the caller.
 
 ```
- CLI                 control plane                        target
-  │                       │                                  │
-  │ POST /api/pending-drops/restore                          │
-  │ {database, environment, table}                           │
-  ├──────────────────────►│                                  │
-  │                       │ hold the apply target            │
-  │                       │ for app/staging                  │
-  │                       │                                  │
-  │                       │ refuse if an apply of app        │
-  │                       │ in staging is not settled        │
-  │                       │                                  │
-  │                       │ ListPendingDrops on each target  │
-  │                       ├─────────────────────────────────►│
-  │                       │◄─────────────────────────────────┤
-  │                       │ find the one copy; refuse if     │
-  │                       │ its apply is not app's in staging│
-  │                       │                                  │
-  │                       │ RestorePendingDrop               │
-  │                       │ {table, source_schema,           │
-  │                       │  source_table, apply_identifier} │
-  │                       ├─────────────────────────────────►│
-  │                       │                                  │ take cleanup lock
-  │                       │                                  │ recheck record
-  │                       │                                  │ RENAME TABLE back
-  │                       │                                  │ delete log row
-  │                       │◄─────────────────────────────────┤
-  │                       │ release the apply target         │
-  │◄──────────────────────┤                                  │
+ CLI                 control plane                          targets
+  │                       │                                     │
+  │ POST /api/pending-drops/restore                             │
+  │ {environment, drop_id}                                      │
+  ├──────────────────────►│                                     │
+  │                       │ ListPendingDrops on each server     │
+  │                       ├────────────────────────────────────►│
+  │                       │◄────────────────────────────────────┤
+  │                       │ the copies with this ID; their      │
+  │                       │ apply names database app            │
+  │                       │                                     │
+  │                       │ authorize against app/staging       │
+  │                       │ hold the apply target of app        │
+  │                       │ refuse if an apply of app in        │
+  │                       │ staging is not settled              │
+  │                       │                                     │
+  │                       │ RestorePendingDrop, check only,     │
+  │                       │ on every copy                       │
+  │                       ├────────────────────────────────────►│
+  │                       │◄────────────────────────────────────┤
+  │                       │ any refusal: rename nothing         │
+  │                       │                                     │
+  │                       │ RestorePendingDrop on every copy    │
+  │                       ├────────────────────────────────────►│
+  │                       │                                     │ take cleanup lock
+  │                       │                                     │ recheck record
+  │                       │                                     │ RENAME TABLE back
+  │                       │                                     │ delete log row
+  │                       │◄────────────────────────────────────┤
+  │                       │ release the apply target            │
+  │◄──────────────────────┤                                     │
 ```
+
+```console
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
+Restored app.users.
+Now restore users.sql in the schema repository. Without it, the next plan drops the table again.
+```
+
+The quarantine is shared by every database on the server, so a staging target
+can return a production copy: the control plane refuses a copy whose apply ran
+in another environment, and authorizes the caller against the apply's database
+in the requested environment.
 
 Two locks keep it safe. The control plane holds the environment's apply target,
 so no apply can start, or resume a DROP phase that would drop the table again,
-until the restore returns. The target takes the cleanup lock, so a cleaner pass
-cannot drop the copy between the checks and the rename. The request carries the
+until the restore returns. Each target takes the cleanup lock, so a cleaner pass
+cannot drop the copy between its checks and the rename. The request carries the
 record the control plane read, and the target refuses if the log no longer says
 the same thing.
 
@@ -344,40 +371,76 @@ Every refusal changes nothing and says what to do next:
 
 | Refusal | Message |
 |---|---|
-| Copy has no log record | `<table> has no quarantine log record, so SchemaBot does not know which table it came from and cannot restore it.` |
-| Copy on more than one target | `<table> is quarantined on 2 targets of app/staging, so SchemaBot cannot tell which copy to restore.` |
-| Apply unknown to SchemaBot | `<table> was quarantined by apply <id>, which SchemaBot has no record of, so it cannot confirm which database the table belongs to.` |
-| Source schema gone | `Schema app, which <table> came from, no longer exists. Create the schema again, then retry.` |
-| Source name taken | `Table app.users already exists, so <table> was not restored. Check whether app.users holds rows you need. Then remove users.sql from the schema repository, apply that change, and retry.` |
+| ID on no target | `No quarantined table has ID drop-3e9b0c7d21a4f586 in staging. Run 'schemabot pending-drops -e staging' to list them.` |
+| Apply unknown to SchemaBot | `drop-3e9b0c7d21a4f586 was quarantined by apply <id>, which SchemaBot has no record of, so it cannot confirm which database the table belongs to.` |
+| Source schema gone | `Schema app, which drop-3e9b0c7d21a4f586 came from, no longer exists on app-staging. Create the schema again, then retry.` |
+| Source name taken | `Table app.users already exists on app-staging, so drop-3e9b0c7d21a4f586 was not restored. Check whether app.users holds rows you need. Then remove users.sql from the schema repository, apply that change, and retry.` |
 
-## Decision: restore by ID without a database
+A copy with no log record has no ID, so no restore can name it. The list shows it
+with `Source: not recorded, so it cannot be restored`.
 
-With an ID, the restore takes only the environment:
+## Multi-target databases
 
-```console
-$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
-Restored app.users from _pending_drops.20260610143022123_users.
-Now restore users.sql in the schema repository. Without it, the next plan drops the table again.
+A database whose environment lists several targets, such as one per shard, runs
+one apply across all of them. Each target is its own server, with its own
+`_pending_drops` and its own log, so a `DROP TABLE` in that apply leaves one copy
+on each. The apply below drops `orders` from `app` in staging, which runs on 100
+shards:
+
+```
+ apply-7f3c9a21e4b05d6c: DROP TABLE orders
+ drop-3e9b0c7d21a4f586, derived once from the apply and the table
+          │
+          ├──────────────────┬──────────────────┬────── ... ───────┐
+          ▼                  ▼                  ▼                  ▼
+ ┌────────────────┐ ┌────────────────┐ ┌────────────────┐ ┌────────────────┐
+ │ app-shard-001  │ │ app-shard-002  │ │ app-shard-003  │ │ app-shard-100  │
+ │ _pending_drops │ │ _pending_drops │ │ _pending_drops │ │ _pending_drops │
+ │ copy of orders │ │ copy of orders │ │ copy of orders │ │ copy of orders │
+ └────────────────┘ └────────────────┘ └────────────────┘ └────────────────┘
 ```
 
-The request is `{environment, drop_id}`. The control plane lists the
-quarantine of every target of the environment, finds the one copy with that ID,
-and reads the database and environment from the apply the record names. The
-quarantine is shared by every database on the server, so a staging target can
-return a production copy: the control plane refuses a copy whose apply ran in
-another environment. It authorizes the caller against the apply's database in
-the requested environment, holds that database's apply target, and calls
-`RestorePendingDrop` with the ID. The data plane rechecks the record under the
-cleanup lock, as it does for a restore by name. An ID found on no target, or on
-more than one, is refused.
+- **One ID, one entry, one restore.** Every shard's log row carries the same
+  drop ID. The list shows the drop once, with how many of the environment's
+  targets hold a copy, and one restore renames all 100 back. A restore always
+  covers every copy of the drop, so no command leaves `orders` on some shards
+  and not on others.
+- **Checks before renames.** The restore checks every copy before it renames
+  any, so a refusal that can be known in advance, such as `app.orders` already
+  existing on one shard, restores nothing. A rename can still fail after the
+  checks pass, for example when a shard stops answering. The copies already
+  renamed stay restored, because renaming back is the safe direction, and the
+  response names each target that still holds its copy. Running the same command
+  again restores the rest.
+- **Each copy expires on its own server.** A copy's retention runs from its own
+  move, so the copies of one drop expire within the span of the rollout that
+  made them. A restore that finds some copies already dropped restores the
+  rest and names the targets whose copy is gone.
+- **One server, one copy.** Two target names that reach the same server report
+  the same server identity, so the restore renames that copy once.
 
-A target names one server, so the control plane reads each distinct
-(deployment, target) once. When two target names reach the same server, both
-return the same copy. A restore then refuses the copy as ambiguous and changes
-nothing, and the cross-database summary counts the copy once per target. The
-listings do not report a server identity to deduplicate by.
+```console
+$ schemabot pending-drops -d app -e staging
+Pending drops for app (staging): 1 quarantined table
 
-Restore by table name keeps `-d` and `-e`, for rows written before IDs existed.
+  drop-3e9b0c7d21a4f586
+    Source:      app.orders
+    Apply:       apply-7f3c9a21e4b05d6c
+    Targets:     100 of 100 hold a copy
+    Quarantined: 1 hour ago
+    Expires:     in 6d 22h (2026-06-17 14:30 UTC)
+    Size:        ~4.8M rows, ~940 MB across 100 copies
+
+To restore a table:
+  schemabot pending-drops restore <id> -e staging
+
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
+Restored app.orders on 98 of 100 targets.
+Not restored:
+  app-shard-017   the target could not be reached
+  app-shard-063   the target could not be reached
+Run the same command again to restore the rest.
+```
 
 ## Decision: list across databases
 
@@ -482,10 +545,10 @@ render plans a target that holds copies in `_pending_drops` and asserts that no
   rather than overwrites, and a copy without a timestamp is still never dropped.
   Reaping resolver targets extends the enforcement to the targets the cleaner
   does not reach today; the entry's *Enforced:* line names the cleaner.
-- **AZ-1** (the server decides where a change runs). Upheld: a request names a
-  database and an environment, or an environment and a drop ID. The server
-  resolves the targets. The restore-by-ID path derives the database from the
-  apply record, never from the caller.
+- **AZ-1** (the server decides where a change runs). Upheld: a list names a database
+  and an environment, and a restore names an environment and a drop ID. The
+  server resolves the targets. A restore derives the database from the apply
+  record, never from the caller.
 - **AZ-2** (authorization fails closed at every tier). Upheld: listing is a
   read, restoring is a write, and a copy whose apply SchemaBot cannot find is
   refused rather than authorized against a guessed database.
@@ -498,13 +561,15 @@ Each layer is a draft PR under about a thousand lines, stacked with `gh stack`:
 2. The `ListPendingDrops` Tern RPC, with the cleanup mode reported in both
    modes.
 3. `GET /api/pending-drops/{database}` and `schemabot pending-drops`.
-4. The `RestorePendingDrop` Tern RPC.
-5. `POST /api/pending-drops/restore` and `schemabot pending-drops restore`.
-6. Drop IDs, the shadow-table log row, and restore by ID.
+4. Drop IDs, derived on the control plane and carried to every target, and the
+   shadow-table log row.
+5. The `RestorePendingDrop` Tern RPC, with its check-only mode.
+6. `POST /api/pending-drops/restore` and `schemabot pending-drops restore`, by
+   drop ID across every target.
 7. The cross-database summary.
 8. Reaping resolver targets under a server lock.
 
-Layers 4 and 5 ship before the server lock of layer 8. Until then a restore
+Layers 5 and 6 ship before the server lock of layer 8. Until then a restore
 holds only its own database's cleanup lock, so another database's cleaner on
 the same server can drop the copy while it is being restored. The restore
 rechecks the record under its lock and renames the table in one statement, so
