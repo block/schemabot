@@ -170,7 +170,7 @@ starts with the time it was moved, which is how its age is told.
  │ request: none or restore, and who asked                     │
  │ lease: the driver working on it, if any                     │
  └──────────────────────────────┬──────────────────────────────┘
-                                │ one row per target
+                                │ one row per copy
                                 ▼
  pending_drop_targets
  ┌─────────────────────────────────────────────────────────────┐
@@ -213,8 +213,10 @@ lease goes stale, and the next driver claims the drop and finishes the step.
 
 **The rows are written with the apply.** The transaction that creates an apply
 and its tasks also writes a `pending_drops` row for each `DROP TABLE` and an
-`expected` row for each target it will run on. No table moves before SchemaBot
-has a row for it, the same rule the target log follows.
+`expected` row for each copy it will make: one per target, or one per operation
+where a keyed or sharded apply runs several operations against one target. No
+table moves before SchemaBot has a row for it, the same rule the target log
+follows.
 
 **Only the plane that admits the apply writes them.** That is the control plane
 in split mode, and the one server in bundled mode. A data plane creates an apply
