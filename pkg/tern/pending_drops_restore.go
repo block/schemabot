@@ -104,6 +104,7 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 		SourceSchema:    req.GetSourceSchema(),
 		SourceTable:     req.GetSourceTable(),
 		ApplyIdentifier: req.GetApplyIdentifier(),
+		DropID:          req.GetDropId(),
 	})
 	if refusal, refused := restoreRefusalOf(err); refused {
 		c.logger.Info("refused to restore pending drop",

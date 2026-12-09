@@ -44,7 +44,8 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC); the cleaner drops it on its next pass\n")
 	assert.Contains(t, out, "  hand_made\n    Source:      not recorded, so it cannot be restored\n    Quarantined: unknown\n    Expires:     never; the name has no timestamp, so the cleaner keeps it\n")
 	assert.NotContains(t, out, "RENAME TABLE", "the list never asks for a hand-run rename")
-	assert.Contains(t, out, "\nTo restore a table:\n  schemabot pending-drops restore <table> -d shop -e staging\n")
+	assert.Contains(t, out, "\nTo restore a table:\n  schemabot pending-drops restore <id> -e staging\n")
+	assert.NotContains(t, out, "restore <table>", "every restorable copy has an ID")
 	assert.NotContains(t, out, "Target ", "a single target is not labelled")
 }
 
@@ -67,6 +68,30 @@ func TestWritePendingDropsMarksCancelledCopies(t *testing.T) {
 		})
 	})
 	assert.Contains(t, out, "  20261208143022123__orders_new\n    ID:          drop-9a1c2e3f4b5d6e7f\n    Source:      shop._orders_new, left by a cancelled schema change, so it cannot be restored\n    Apply:       apply_abc\n")
+}
+
+// A copy recorded before drop IDs existed is restored by table name, so the
+// footer gives that form beside the ID form. A list with nothing restorable
+// gives no restore command at all.
+func TestWritePendingDropsRestoreFooter(t *testing.T) {
+	pinPendingDropsNow(t)
+	listed := func(copies ...apitypes.PendingDropCopy) string {
+		return captureStdout(t, func() {
+			WritePendingDrops(&apitypes.PendingDropsResponse{
+				Database: "shop", Environment: "staging",
+				Targets: []apitypes.PendingDropsTarget{{QuarantineEnabled: true, Cleanup: apitypes.PendingDropsCleanupDrops, Copies: copies}},
+			})
+		})
+	}
+	withID := apitypes.PendingDropCopy{Table: "20261208143022123_users", DropID: "drop-3e9b0c7d21a4f586", SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc"}
+	withoutID := apitypes.PendingDropCopy{Table: "20261201090000000_orders", SourceSchema: "shop", SourceTable: "orders", ApplyID: "apply_old"}
+	cancelled := apitypes.PendingDropCopy{Table: "20261208143022123__orders_new", DropID: "drop-9a1c2e3f4b5d6e7f", Reason: apitypes.PendingDropReasonCancel, SourceSchema: "shop", SourceTable: "_orders_new", ApplyID: "apply_abc"}
+	unrecorded := apitypes.PendingDropCopy{Table: "hand_made"}
+
+	assert.Contains(t, listed(withID, withoutID),
+		"\nTo restore a table:\n  schemabot pending-drops restore <id> -e staging\n  schemabot pending-drops restore <table> -d shop -e staging\n")
+	assert.Contains(t, listed(withoutID), "\nTo restore a table:\n  schemabot pending-drops restore <table> -d shop -e staging\n")
+	assert.NotContains(t, listed(cancelled, unrecorded), "To restore a table")
 }
 
 // A copy past its retention says what the deployment's cleaner will do with

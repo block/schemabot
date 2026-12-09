@@ -1233,8 +1233,12 @@ type RestorePendingDropRequest struct {
 	SourceSchema    string `protobuf:"bytes,6,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
 	SourceTable     string `protobuf:"bytes,7,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
 	ApplyIdentifier string `protobuf:"bytes,8,opt,name=apply_identifier,json=applyIdentifier,proto3" json:"apply_identifier,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// drop_id is the drop ID the caller read for the copy, empty for a record
+	// written before drop IDs. When set, the restore is refused unless the
+	// record holds it.
+	DropId        string `protobuf:"bytes,9,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RestorePendingDropRequest) Reset() {
@@ -1319,6 +1323,13 @@ func (x *RestorePendingDropRequest) GetSourceTable() string {
 func (x *RestorePendingDropRequest) GetApplyIdentifier() string {
 	if x != nil {
 		return x.ApplyIdentifier
+	}
+	return ""
+}
+
+func (x *RestorePendingDropRequest) GetDropId() string {
+	if x != nil {
+		return x.DropId
 	}
 	return ""
 }
@@ -7002,7 +7013,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x04rows\x18\x06 \x01(\x03R\x04rows\x12\x14\n" +
 	"\x05bytes\x18\a \x01(\x03R\x05bytes\x12\x17\n" +
 	"\adrop_id\x18\b \x01(\tR\x06dropId\x122\n" +
-	"\x06reason\x18\t \x01(\x0e2\x1a.tern.v1.PendingDropReasonR\x06reason\"\x8e\x02\n" +
+	"\x06reason\x18\t \x01(\x0e2\x1a.tern.v1.PendingDropReasonR\x06reason\"\xa7\x02\n" +
 	"\x19RestorePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -7011,7 +7022,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x05table\x18\x05 \x01(\tR\x05table\x12#\n" +
 	"\rsource_schema\x18\x06 \x01(\tR\fsourceSchema\x12!\n" +
 	"\fsource_table\x18\a \x01(\tR\vsourceTable\x12)\n" +
-	"\x10apply_identifier\x18\b \x01(\tR\x0fapplyIdentifier\"\xb8\x01\n" +
+	"\x10apply_identifier\x18\b \x01(\tR\x0fapplyIdentifier\x12\x17\n" +
+	"\adrop_id\x18\t \x01(\tR\x06dropId\"\xb8\x01\n" +
 	"\x1aRestorePendingDropResponse\x12<\n" +
 	"\arefusal\x18\x01 \x01(\x0e2\".tern.v1.RestorePendingDropRefusalR\arefusal\x124\n" +
 	"\brestored\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\brestored\x12&\n" +

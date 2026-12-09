@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
@@ -46,10 +47,29 @@ func (cmd *PendingDropsListCmd) Run(g *Globals) error {
 
 // PendingDropsRestoreCmd renames a quarantined table back to its source.
 type PendingDropsRestoreCmd struct {
-	Table       string `arg:"" help:"Quarantined table name, as pending-drops lists it"`
-	Database    string `short:"d" required:"" help:"Database name"`
+	Copy        string `arg:"" help:"Drop ID or quarantined table name, as pending-drops lists it"`
+	Database    string `short:"d" help:"Database name; needed only to restore by table name"`
 	Environment string `short:"e" required:"" help:"Environment the table was dropped in"`
 	JSON        bool   `help:"Output as JSON"`
+}
+
+// pendingDropIDPrefix starts every drop ID. No quarantined table name starts
+// with it, since those start with the time the table was quarantined.
+const pendingDropIDPrefix = "drop-"
+
+// request builds the restore request, naming the copy by drop ID or by table
+// name from the argument's shape.
+func (cmd *PendingDropsRestoreCmd) request() (apitypes.PendingDropRestoreRequest, error) {
+	req := apitypes.PendingDropRestoreRequest{Database: cmd.Database, Environment: cmd.Environment}
+	if strings.HasPrefix(cmd.Copy, pendingDropIDPrefix) {
+		req.DropID = cmd.Copy
+		return req, nil
+	}
+	if cmd.Database == "" {
+		return req, fmt.Errorf("restoring by table name needs -d <database>; pass the copy's drop ID to restore without it")
+	}
+	req.Table = cmd.Copy
+	return req, nil
 }
 
 // Run executes the pending-drops restore command.
@@ -58,10 +78,14 @@ func (cmd *PendingDropsRestoreCmd) Run(g *Globals) error {
 	if err != nil {
 		return err
 	}
+	req, err := cmd.request()
+	if err != nil {
+		return err
+	}
 	var resp *apitypes.PendingDropRestoreResponse
-	err = withLoading("Restoring "+cmd.Table+"...", !cmd.JSON, func() error {
+	err = withLoading("Restoring "+cmd.Copy+"...", !cmd.JSON, func() error {
 		var restoreErr error
-		resp, restoreErr = client.RestorePendingDrop(ep, cmd.Database, cmd.Environment, cmd.Table)
+		resp, restoreErr = client.RestorePendingDrop(ep, req)
 		return restoreErr
 	})
 	if err != nil {

@@ -31,11 +31,11 @@ func quarantineTestTable(t *testing.T, db *sql.DB, table string) RestoreRequest 
 	now := time.Now().UTC()
 	moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: table}}, now)
 	require.NoError(t, err)
-	recordQuarantines(t, db, "apply-restore", moved, now)
+	recorded := recordQuarantines(t, db, "apply-restore", moved, now)
 	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
 	return RestoreRequest{
 		Database: "shop", Environment: "staging", Table: moved[0].QuarantineTable,
-		SourceSchema: "testdb", SourceTable: table, ApplyIdentifier: "apply-restore",
+		SourceSchema: "testdb", SourceTable: table, ApplyIdentifier: "apply-restore", DropID: recorded[0].DropID,
 	}
 }
 
@@ -153,6 +153,17 @@ func TestRestoreRefusals(t *testing.T) {
 		assert.True(t, tableExists(t, db, Database, moved[0].QuarantineTable), "the copy stays quarantined")
 		assert.False(t, tableExists(t, db, "testdb", "_restore_cancel_new"))
 		assert.True(t, logRecordExists(t, db, moved[0].QuarantineTable), "its record stays")
+	})
+
+	t.Run("the record holds another drop ID", func(t *testing.T) {
+		db := setupCleanerTest(t)
+		req := quarantineTestTable(t, db, "restore_reissued")
+		req.DropID = "drop-0000000000000000"
+
+		_, err := Restore(t.Context(), db, slog.Default(), req)
+		require.ErrorIs(t, err, ErrRecordChanged)
+		assert.True(t, tableExists(t, db, Database, req.Table), "the copy stays quarantined")
+		assert.False(t, tableExists(t, db, "testdb", "restore_reissued"))
 	})
 
 	t.Run("the source schema is gone", func(t *testing.T) {

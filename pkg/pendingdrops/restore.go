@@ -62,6 +62,10 @@ type RestoreRequest struct {
 	SourceSchema    string
 	SourceTable     string
 	ApplyIdentifier string
+	// DropID is the drop ID the caller read for the copy. When set, the
+	// restore is refused unless the record holds it, so a copy named by ID is
+	// never confused with a later record under the same table name.
+	DropID string
 }
 
 // RestoreResult reports a completed restore.
@@ -175,6 +179,10 @@ func checkRestorable(ctx context.Context, conn *sql.Conn, req RestoreRequest) (C
 	if recordedSchema != req.SourceSchema || recordedTable != req.SourceTable || recordedApply != req.ApplyIdentifier {
 		return Copy{}, fmt.Errorf("restore %s: expected the quarantine of %s.%s by apply %s, the log records %s.%s by apply %s: %w",
 			copied.Table, req.SourceSchema, req.SourceTable, req.ApplyIdentifier, recordedSchema, recordedTable, recordedApply, ErrRecordChanged)
+	}
+	if req.DropID != "" && recordedDropID.String != req.DropID {
+		return Copy{}, fmt.Errorf("restore %s: expected drop ID %s, the log records %q: %w",
+			copied.Table, req.DropID, recordedDropID.String, ErrRecordChanged)
 	}
 	if recordedReason == ReasonCancel {
 		return Copy{}, fmt.Errorf("restore %s: apply %s moved it when it cancelled: %w", copied.Table, recordedApply, ErrCancelledCopy)
