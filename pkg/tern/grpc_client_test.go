@@ -10914,6 +10914,7 @@ func TestGRPCMethodDeadlineCoversEveryTernRPC(t *testing.T) {
 		ternv1.Tern_ResolveNamespaces_FullMethodName:  true,
 		ternv1.Tern_ListPendingDrops_FullMethodName:   true,
 		ternv1.Tern_RestorePendingDrop_FullMethodName: true,
+		ternv1.Tern_DropPendingDrop_FullMethodName:    true,
 	}
 
 	require.Empty(t, ternv1.Tern_ServiceDesc.Streams, "streaming RPCs bypass the unary deadline interceptor")

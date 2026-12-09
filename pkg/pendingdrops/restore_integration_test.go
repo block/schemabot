@@ -9,17 +9,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/block/schemabot/pkg/namedlock"
 )
 
 // quarantineTestTable creates testdb.<table> holding one row and quarantines it
-// the way a DROP phase does: record, then rename. It returns the request that
-// restores it.
+// now the way a DROP phase does: record, then rename. It returns the request
+// that restores it.
 func quarantineTestTable(t *testing.T, db *sql.DB, table string) RestoreRequest {
+	t.Helper()
+	return quarantineTestTableAt(t, db, table, time.Now().UTC())
+}
+
+// quarantineTestTableAt is quarantineTestTable for a copy quarantined at now.
+func quarantineTestTableAt(t *testing.T, db *sql.DB, table string, now time.Time) RestoreRequest {
 	t.Helper()
 	_, err := db.ExecContext(t.Context(), fmt.Sprintf("DROP TABLE IF EXISTS `testdb`.`%s`", table))
 	require.NoError(t, err)
@@ -28,7 +31,6 @@ func quarantineTestTable(t *testing.T, db *sql.DB, table string) RestoreRequest 
 	_, err = db.ExecContext(t.Context(), fmt.Sprintf("INSERT INTO `testdb`.`%s` VALUES (7, 'kept')", table))
 	require.NoError(t, err)
 
-	now := time.Now().UTC()
 	moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: table}}, now)
 	require.NoError(t, err)
 	recorded := recordQuarantines(t, db, "apply-restore", moved, now)
@@ -188,24 +190,17 @@ func TestRestoreRefusals(t *testing.T) {
 		assert.True(t, tableExists(t, db, Database, moved[0].QuarantineTable))
 	})
 
-	t.Run("a cleanup pass holds the lock", func(t *testing.T) {
-		original := restoreLockWait
-		restoreLockWait = 100 * time.Millisecond
-		t.Cleanup(func() { restoreLockWait = original })
-		db := setupCleanerTest(t)
-		req := quarantineTestTable(t, db, "restore_locked")
+	for _, held := range cleanupLockHolders() {
+		t.Run(held.name, func(t *testing.T) {
+			shortenCleanupLockWait(t)
+			db := setupCleanerTest(t)
+			req := quarantineTestTable(t, db, "restore_locked")
+			holdLock(t, db, held.lockName(req.Database, req.Environment))
 
-		conn, err := db.Conn(t.Context())
-		require.NoError(t, err)
-		defer utils.CloseAndLog(conn)
-		lockName := targetLockName(Target{Database: req.Database, Environment: req.Environment})
-		acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, lockName, 0)
-		require.NoError(t, err)
-		require.True(t, acquired, "the cleaner holds the lock")
-
-		_, err = Restore(t.Context(), db, slog.Default(), req)
-		require.ErrorIs(t, err, ErrCleanupRunning)
-		assert.True(t, tableExists(t, db, Database, req.Table))
-		assert.False(t, tableExists(t, db, "testdb", "restore_locked"))
-	})
+			_, err := Restore(t.Context(), db, slog.Default(), req)
+			require.ErrorIs(t, err, ErrCleanupRunning)
+			assert.True(t, tableExists(t, db, Database, req.Table))
+			assert.False(t, tableExists(t, db, "testdb", "restore_locked"))
+		})
+	}
 }

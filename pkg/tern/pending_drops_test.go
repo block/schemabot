@@ -163,6 +163,16 @@ type quarantineEngine struct {
 	engine.Engine
 	creds    *engine.Credentials
 	restored *engine.RestorePendingDropRequest
+	dropped  *engine.DropPendingDropRequest
+	dropErr  error
+}
+
+func (e *quarantineEngine) DropPendingDrop(_ context.Context, req *engine.DropPendingDropRequest) (*engine.DropPendingDropResult, error) {
+	e.dropped = req
+	if e.dropErr != nil {
+		return nil, e.dropErr
+	}
+	return &engine.DropPendingDropResult{Dropped: engine.PendingDrop{Table: req.Table, DropID: req.DropID, SourceSchema: "shop", SourceTable: "refunds"}}, nil
 }
 
 func (e *quarantineEngine) ListPendingDrops(_ context.Context, creds *engine.Credentials) ([]engine.PendingDrop, error) {

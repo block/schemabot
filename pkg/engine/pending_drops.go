@@ -27,6 +27,14 @@ type PendingDropQuarantine interface {
 	// restored as asked. The caller holds the apply target, so no apply runs
 	// while it restores; the engine keeps its own cleanup off the table.
 	RestorePendingDrop(ctx context.Context, req *RestorePendingDropRequest) (*RestorePendingDropResult, error)
+
+	// DropPendingDrop permanently drops one quarantined table whose
+	// retention has passed, with the quarantine's record of it. The caller
+	// decides which tables are due; the engine checks again, by its own
+	// clock and its own record, and refuses with one of the ErrPendingDrop...
+	// errors, changing nothing, when the table is not due or not the one the
+	// caller read. The engine keeps a restore off the table while it drops.
+	DropPendingDrop(ctx context.Context, req *DropPendingDropRequest) (*DropPendingDropResult, error)
 }
 
 // The reasons a table is quarantined.
@@ -87,7 +95,35 @@ type RestorePendingDropResult struct {
 	RecordKept bool
 }
 
-// The refusals RestorePendingDrop returns. An engine wraps its own failure in
+// DropPendingDropRequest names an expired quarantined table and the drop ID
+// the caller read for it.
+type DropPendingDropRequest struct {
+	Credentials *Credentials
+	// Database and Environment are the database and environment the request
+	// came through, which scope the engine's cleanup lock.
+	Database    string
+	Environment string
+	// Table is the table's name in the quarantine.
+	Table string
+	// DropID is the drop ID the caller read, empty for a table recorded
+	// before drop IDs existed or not recorded at all. The record must carry
+	// the same.
+	DropID string
+	// Retention is how long the deployment keeps a quarantined table. A
+	// table younger than it is refused.
+	Retention time.Duration
+}
+
+// DropPendingDropResult is what a drop removed.
+type DropPendingDropResult struct {
+	// Dropped is the table as the quarantine recorded it before the drop.
+	Dropped PendingDrop
+	// RecordKept reports that the table was dropped but the quarantine's
+	// record of it could not be removed.
+	RecordKept bool
+}
+
+// The refusals RestorePendingDrop and DropPendingDrop return. An engine wraps its own failure in
 // the one that says what kept the table from being restored, so every
 // operator surface explains it the same way whatever the engine.
 var (
@@ -107,6 +143,12 @@ var (
 	// ErrPendingDropCancelledCopy is the copy a cancelled schema change
 	// left, which has no table to restore it to.
 	ErrPendingDropCancelledCopy = errors.New("the table is what a cancelled schema change left")
-	// ErrPendingDropCleanupRunning is a restore that met a cleanup pass.
+	// ErrPendingDropCleanupRunning is a restore or drop that met another
+	// holding the quarantine's cleanup lock.
 	ErrPendingDropCleanupRunning = errors.New("a pending drops cleanup pass is running")
+	// ErrPendingDropAgeUnknown is a table whose quarantine time the engine
+	// cannot tell, which is never dropped automatically.
+	ErrPendingDropAgeUnknown = errors.New("the quarantine time of the table is unknown")
+	// ErrPendingDropNotExpired is a table younger than the retention.
+	ErrPendingDropNotExpired = errors.New("the table is younger than the retention")
 )
