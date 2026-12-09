@@ -3330,7 +3330,7 @@ func writeTargetSchemaNames(sb *strings.Builder, members, namespaces []string) {
 	}
 	sb.WriteString("| Target | Schema Name |\n|---|---|\n")
 	for i, member := range members {
-		fmt.Fprintf(sb, "| %s | %s |\n", tableCellText(inlineCode(member)), tableCellText(inlineCode(namespaces[i])))
+		fmt.Fprintf(sb, "| %s | %s |\n", inlineCodeCell(member), inlineCodeCell(namespaces[i]))
 	}
 	sb.WriteString("\n")
 	if collapsed {
