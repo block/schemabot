@@ -162,7 +162,7 @@ func TestUnlockCmdForceLeavesALockTakenAgainSinceItWasChecked(t *testing.T) {
 			cmd.Database, cmd.Type = "orders", "mysql"
 
 			out, err := runLockCmd(endpoint, cmd.Run)
-			require.EqualError(t, err, "the lock on orders (mysql) was released and taken again after it was checked and is now held by octo-org/orders#9, so nothing was released; run the command again to review it")
+			require.EqualError(t, err, "the lock on orders (mysql) was released and taken again after it was checked and is now held by octo-org/orders#9, so nothing was released. Run the command again to review it")
 			require.ErrorIs(t, err, client.ErrLockReplaced)
 			apiErr, ok := errors.AsType[*client.APIError](err)
 			require.True(t, ok, "the refusal keeps the server's error for --json")
@@ -189,7 +189,7 @@ func TestUnlockCmdForceLockTakenAgainAndReadFails(t *testing.T) {
 	cmd := UnlockCmd{Database: "orders", Type: "mysql", Force: true, AutoApprove: true}
 
 	_, err := runLockCmd(endpoint, cmd.Run)
-	require.EqualError(t, err, "the lock on orders (mysql) was released and taken again after it was checked, so nothing was released; run the command again to review the lock held now")
+	require.EqualError(t, err, "the lock on orders (mysql) was released and taken again after it was checked, so nothing was released. Run the command again to review the lock held now")
 	require.ErrorIs(t, err, client.ErrLockReplaced)
 	assert.Len(t, srv.reads, 2, "the lock is read once before the release and once after the refusal")
 }
@@ -271,7 +271,7 @@ func TestUnlockCmdForceDoesNotReleaseALockItDidNotShow(t *testing.T) {
 	out, err := runUnlockCmd(endpoint, true)
 	require.Error(t, err)
 	assert.Equal(t, "the lock on orders (mysql) is now held by octo-org/orders#9, a lock you were not shown, "+
-		"so nothing was changed; run the command again to review it", err.Error())
+		"so nothing was changed. Run the command again to review it", err.Error())
 	assert.NotContains(t, out, "Force released")
 	assert.Empty(t, srv.releases, "a lock the prompt did not name must not be released")
 }
@@ -441,12 +441,12 @@ func TestForcedApplyLeavesALockTakenAgainSinceItWasChecked(t *testing.T) {
 		{
 			name:    "held by another owner now",
 			heldNow: lockBody(t, 9, "cli:bob@build-host"),
-			wantErr: "the lock on testdb (mysql) was released and taken again after it was checked and is now held by cli:bob@build-host, so nothing was applied; run the command again to review it",
+			wantErr: "the lock on testdb (mysql) was released and taken again after it was checked and is now held by cli:bob@build-host, so nothing was applied. Run the command again to review it",
 		},
 		{
 			name:    "released again since",
 			heldNow: "",
-			wantErr: "the lock on testdb (mysql) was released and taken again after it was checked, and no lock is held on it now, so nothing was applied; run the command again if you still need to",
+			wantErr: "the lock on testdb (mysql) was released and taken again after it was checked, and no lock is held on it now, so nothing was applied. Run the command again if you still need to",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,7 +531,7 @@ func TestForcedApplyDoesNotBreakALockItDidNotShow(t *testing.T) {
 	out, err := srv.run(t, endpoint, false)
 	require.Error(t, err)
 	assert.Equal(t, "the lock on testdb (mysql) is now held by cli:bob@build-host, a lock you were not shown, "+
-		"so nothing was changed; run the command again to review it", err.Error())
+		"so nothing was changed. Run the command again to review it", err.Error())
 	assert.NotContains(t, out, "Force released")
 	assert.Empty(t, srv.releases)
 	assert.Zero(t, srv.acquires)

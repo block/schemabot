@@ -32,7 +32,7 @@ import (
 // Generic is what an unrecognized failure reports. It says where the reason is
 // rather than guessing at it, so callers are expected to log the underlying
 // error with the target identifiers.
-const Generic = "The schema change failed on the target; see the server logs for the reason."
+const Generic = "The schema change failed on the target. See the server logs for the reason."
 
 // GenericRenderedLogs is what an unrecognized failure reports on a surface
 // that carries the engine's own lines with it. It says the same thing Generic
@@ -40,7 +40,7 @@ const Generic = "The schema change failed on the target; see the server logs for
 // to the logs in front of them rather than to a server they may not be able to
 // reach. Only a surface that renders those lines may use it: see
 // PointToRenderedLogs.
-const GenericRenderedLogs = "The schema change failed on the target; the engine's account of it is in the logs below."
+const GenericRenderedLogs = "The schema change failed on the target. The engine's account of it is in the logs below."
 
 // PointToRenderedLogs rewrites a reason for a surface that renders the
 // engine's own lines beside it. Only the generic sentence is rewritten, and
@@ -58,7 +58,7 @@ func PointToRenderedLogs(reason string) string {
 // GenericOnShard is Generic for one shard of a sharded apply. A sharded apply
 // runs the same change on every shard of a keyspace, so the part that failed
 // is a shard, and "the target" would read as a rollout target instead.
-const GenericOnShard = "The schema change failed on the shard; see the server logs for the reason."
+const GenericOnShard = "The schema change failed on the shard. See the server logs for the reason."
 
 // OnShard rewrites a reason for a shard of a sharded apply. Only the generic
 // sentence is rewritten, and only its noun, so any code it carries stays. A
@@ -74,13 +74,13 @@ func OnShard(reason string) string {
 // Unreachable is what a failure to reach the target at all reports. It is kept
 // apart from Generic because the two send an operator to different places: one
 // is a schema change that ran and stopped, the other never got to run.
-const Unreachable = "SchemaBot could not reach the target database; see the server logs for the connection error."
+const Unreachable = "SchemaBot could not reach the target database. See the server logs for the connection error."
 
 // ConnectionLost is what a change that reached the target and then lost it
 // reports. It is kept apart from Unreachable because the two leave the target
 // in different states: a change that never connected did nothing to it, while
 // one cut off partway through has a copy in progress to account for.
-const ConnectionLost = "The connection to the target was lost while the schema change was running; see the server logs for the connection error."
+const ConnectionLost = "The connection to the target was lost while the schema change was running. See the server logs for the connection error."
 
 // Timeout is what an exceeded deadline reports. The target was reached and the
 // change was running, so it is neither Unreachable nor a failure the target

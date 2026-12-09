@@ -14773,7 +14773,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests from this caller; retry in 1s
+  Error: too many pull requests from this caller. Retry in 1s
 
 ```
 </details>
@@ -14788,7 +14788,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests; this server does not authenticate callers, so every client shares one request budget; retry in 1s
+  Error: too many pull requests. This server does not authenticate callers, so every client shares one request budget. Retry in 1s
 
 ```
 </details>
@@ -14803,7 +14803,7 @@ Pull failed
   Environment: production
   API status: HTTP 429
   Error code: rate_limited
-  Error: too many pull requests for this database and environment; retry in 1s
+  Error: too many pull requests for this database and environment. Retry in 1s
 
 ```
 </details>
@@ -14818,7 +14818,7 @@ Content-Type: application/json
 Retry-After: 1
 
 {
-  "error": "too many pull requests for this database and environment; retry in 1s",
+  "error": "too many pull requests for this database and environment. Retry in 1s",
   "error_code": "rate_limited",
   "retry_after_seconds": 1
 }

@@ -1791,7 +1791,7 @@ func (h *Handler) rollbackConfirmPlanForPR(ctx context.Context, repo string, pr 
 			return nil, nil, rollbackConfirmRefusal("rollback lock %s/%s has mismatched pinned plan: %s", lock.DatabaseName, lock.DatabaseType, mismatch)
 		}
 		if matchedPlan != nil {
-			return nil, nil, rollbackConfirmRefusal("multiple rollback plans are pending for environment %s; cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment)
+			return nil, nil, rollbackConfirmRefusal("multiple rollback plans are pending for environment %s. Cancel one with `schemabot unlock` before retrying `schemabot rollback-confirm -e %s`", environment, environment)
 		}
 		matchedLock = lock
 		matchedPlan = plan

@@ -176,7 +176,7 @@ func TestNarrowedApplyBlocksCheckUntilWholeEnvironmentPlan(t *testing.T) {
 	dispatched := getCheck(t)
 	assert.Equal(t, checkConclusionFailure, dispatched.Conclusion, "a narrowed apply blocks the check before it dispatches")
 	assert.Equal(t, narrowedApplyBlock.blockingReason, dispatched.BlockingReason)
-	assert.Equal(t, "rolling out `prod/payments-002` alone; apply the rest of the environment to finish", dispatched.ChangeSummary,
+	assert.Equal(t, "rolling out `prod/payments-002` alone. Apply the rest of the environment to finish", dispatched.ChangeSummary,
 		"the check names the target the narrowed apply rolls out to")
 
 	apply := &storage.Apply{

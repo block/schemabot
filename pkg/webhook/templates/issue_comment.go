@@ -159,7 +159,7 @@ func RenderStopCommandAccepted(data StopCommandAcceptedData) string {
 	case apitypes.ControlStatusAlreadyRequested:
 		statusLine = "Stop was already requested. SchemaBot will keep the existing stop request pending until the operator owner finishes it."
 	case apitypes.ControlStatusStartWithdrawn:
-		statusLine = "The start requested earlier had not taken effect yet, so this stop withdrew it. The schema change stays stopped; start it again to resume."
+		statusLine = "The start requested earlier had not taken effect yet, so this stop withdrew it. The schema change stays stopped. Start it again to resume."
 	}
 
 	body := "## Stop Request Accepted\n\n" +
@@ -191,7 +191,7 @@ func RenderStartWithdrawn(data StartWithdrawnData) string {
 			"The schema change stays stopped. Start it again after the freeze ends or is lifted, or add `--override` and your reason to the start command if it can't wait.\n"
 		return body
 	}
-	body += "\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped; start it again to resume.\n"
+	body += "\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped. Start it again to resume.\n"
 	return body
 }
 
@@ -201,7 +201,7 @@ func RenderCancelCommandAccepted(data CancelCommandAcceptedData) string {
 	statusLine := "Cancel request accepted. SchemaBot will permanently cancel this schema change. The PR progress comment and the CLI show its status."
 	if data.DatabaseType == storage.DatabaseTypePostgres {
 		statusLine = "Cancel request accepted. SchemaBot will permanently cancel this schema change. " +
-			"A step that cannot be interrupted finishes first, and no step after it starts; if it is the last step, the schema change completes instead. " +
+			"A step that cannot be interrupted finishes first, and no step after it starts. If it is the last step, the schema change completes instead. " +
 			"Status remains available from the PR progress comment or CLI."
 	}
 	if data.Status == apitypes.ControlStatusAlreadyRequested {
@@ -305,7 +305,7 @@ func startAlreadyHandledStatusLine(data StartCommandAlreadyHandledData) string {
 func RenderReleaseCommandAccepted(data ReleaseCommandAcceptedData) string {
 	statusLine := "Release request accepted. SchemaBot will let the held deployments of this paused rollout proceed. The PR progress comment and the CLI show its status."
 	if data.Status == apitypes.ControlStatusAlreadyRequested {
-		statusLine = "Release was already requested. SchemaBot keeps the existing release latch in place; the held deployments continue from where they were."
+		statusLine = "Release was already requested. SchemaBot keeps the existing release latch in place. The held deployments continue from where they were."
 	}
 
 	body := "## Release Request Accepted\n\n" +

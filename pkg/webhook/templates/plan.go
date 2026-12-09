@@ -1587,7 +1587,7 @@ func writeAttributedChanges(sb *strings.Builder, changes []AttributedChangeData)
 	for _, table := range tables {
 		owners := byTable[table]
 		if slices.ContainsFunc(owners, func(d AttributedChangeData) bool { return d.Unresolved }) {
-			fmt.Fprintf(sb, "- %s: ownership could not be established; see server logs\n", ui.CodeSpan(table))
+			fmt.Fprintf(sb, "- %s: ownership could not be established. See server logs\n", ui.CodeSpan(table))
 			continue
 		}
 		// The owners named are the open pull requests whose work the plan

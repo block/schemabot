@@ -41,7 +41,7 @@ func TestProgressByApplyIDStorageFailuresAnswerFixedMessages(t *testing.T) {
 			name:    "apply lookup fails",
 			apply:   func() *storage.Apply { return activeTestApply("apply-lookup-fails") },
 			applies: &staticApplyStore{err: storageErr},
-			wantMsg: "progress for apply apply-lookup-fails failed: could not read the apply from storage; see server logs, then retry",
+			wantMsg: "progress for apply apply-lookup-fails failed: could not read the apply from storage. See server logs, then retry",
 			wantLog: "failed to get apply",
 		},
 		{
@@ -52,7 +52,7 @@ func TestProgressByApplyIDStorageFailuresAnswerFixedMessages(t *testing.T) {
 				return apply
 			},
 			tasksErr: storageErr,
-			wantMsg:  "progress for apply apply-tasks-fail failed: could not read its tasks from storage; see server logs, then retry",
+			wantMsg:  "progress for apply apply-tasks-fail failed: could not read its tasks from storage. See server logs, then retry",
 			wantLog:  "failed to read apply progress from storage",
 		},
 		{
@@ -64,7 +64,7 @@ func TestProgressByApplyIDStorageFailuresAnswerFixedMessages(t *testing.T) {
 			},
 			tasksErr: storageErr,
 			client:   &mockTernClient{isRemote: true},
-			wantMsg:  "progress for apply apply-queued-tasks-fail failed: could not read its tasks from storage; see server logs, then retry",
+			wantMsg:  "progress for apply apply-queued-tasks-fail failed: could not read its tasks from storage. See server logs, then retry",
 			wantLog:  "failed to read queued remote apply progress from storage",
 		},
 		{
@@ -75,7 +75,7 @@ func TestProgressByApplyIDStorageFailuresAnswerFixedMessages(t *testing.T) {
 				return apply
 			},
 			client:  &mockTernClient{},
-			wantMsg: "progress for apply apply-no-deployment is unavailable: SchemaBot has no deployment recorded for it; whoever runs SchemaBot can find the cause in the server log",
+			wantMsg: "progress for apply apply-no-deployment is unavailable: SchemaBot has no deployment recorded for it. Whoever runs SchemaBot can find the cause in the server log",
 			wantLog: "active apply is missing stored deployment metadata",
 		},
 	}
@@ -174,7 +174,7 @@ func TestHandleDatabaseListConfigFailureAnswersFixedMessage(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	assert.Equal(t, "failed to list databases; see server logs", resp.Error)
+	assert.Equal(t, "failed to list databases. See server logs", resp.Error)
 	assert.NotContains(t, w.Body.String(), "leakdb")
 	record := logRecordContaining(t, logs.String(), "database list failed")
 	assert.Contains(t, record, "name=leakdb", "the record carries the request's filters")

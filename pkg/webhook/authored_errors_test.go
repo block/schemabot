@@ -52,7 +52,7 @@ func TestAuthoredErrorsReturnTheirWordsThroughWraps(t *testing.T) {
 		{
 			name: "plan refused because the pull request is closed",
 			err:  &closedPRRefreshError{repo: "octocat/hello-world", pr: 7},
-			want: "PR #7 in octocat/hello-world is closed; SchemaBot refreshes check state only for open PRs",
+			want: "PR #7 in octocat/hello-world is closed. SchemaBot refreshes check state only for open PRs",
 		},
 		{
 			name: "plan stopped because a commit was pushed while it ran",

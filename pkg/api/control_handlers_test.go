@@ -36,7 +36,7 @@ func TestIsInternalControlError(t *testing.T) {
 	})
 
 	t.Run("wrapped rejection keeps its classification", func(t *testing.T) {
-		wrapped := fmt.Errorf("execute start: %w", controlConflictf("schema change is still running; stop it before starting it again"))
+		wrapped := fmt.Errorf("execute start: %w", controlConflictf("schema change is still running. Stop it before starting it again"))
 		assert.False(t, IsInternalControlError(wrapped))
 	})
 
@@ -75,7 +75,7 @@ func TestIsTerminalControlError(t *testing.T) {
 	})
 
 	t.Run("guardrail conflict is terminal", func(t *testing.T) {
-		assert.True(t, IsTerminalControlError(controlConflictf("apply is in state %q; only completed applies can be rolled back", "running")))
+		assert.True(t, IsTerminalControlError(controlConflictf("apply is in state %q. Only completed applies can be rolled back", "running")))
 	})
 
 	t.Run("client-facing status is terminal", func(t *testing.T) {

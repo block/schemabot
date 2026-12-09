@@ -75,7 +75,7 @@ func TestPostCommandError_RendersTimestamp(t *testing.T) {
 // other error, so a dial failure or a storage error never reaches the pull
 // request with its addresses.
 func TestUserFacingError(t *testing.T) {
-	const retryLine = "SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause."
+	const retryLine = "SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause."
 	dialFailure := errors.New("dial tcp 10.1.2.3:3306: connect: connection refused")
 	drops, err := engine.NewDroppedTables([]string{"orders_archive"})
 	require.NoError(t, err)
@@ -141,7 +141,7 @@ func TestUserFacingError(t *testing.T) {
 		{
 			name: "invalid config shows no path from the pull request",
 			err:  fmt.Errorf("%w at %s", ghclient.ErrInvalidConfig, "services/orders/schemabot.yaml"),
-			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields; fix the file and push a commit.",
+			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields. Fix the file and push a commit.",
 		},
 		{
 			name: "multiple configs without candidates",
@@ -216,7 +216,7 @@ func TestPostPlanCommandErrorShowsTheFixedLineForAnUnwrittenError(t *testing.T) 
 	h.postPlanCommandError("octocat/hello-world", 1, 12345, "staging", "alice", "postgres", err)
 
 	body := requireComment(t, bodies, "plan failure comment")
-	assert.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	assert.Contains(t, body, "> SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "10.1.2.3")
 	assert.NotContains(t, body, "load schema files")
 }
@@ -261,7 +261,7 @@ func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
 		{
 			name: "invalid config",
 			err:  ghclient.ErrInvalidConfig,
-			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields; fix the file and push a commit.",
+			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields. Fix the file and push a commit.",
 		},
 		{
 			name: "multiple configs",
@@ -331,11 +331,11 @@ func TestUserFacingErrorHidesNamespaceResolutionCause(t *testing.T) {
 	})
 	t.Run("an engine that cannot resolve namespaces", func(t *testing.T) {
 		message := userFacingError(resolution(fmt.Errorf("resolve namespaces: %w", tern.ErrResolveNamespacesUnsupported)))
-		assert.Equal(t, "SchemaBot could not check which schemas `shop` shares with other databases on target `shop-001` of deployment `east`, because that deployment's data plane cannot resolve namespaces for this database's engine. Running the command again will not help; the SchemaBot server logs have the cause.", message)
+		assert.Equal(t, "SchemaBot could not check which schemas `shop` shares with other databases on target `shop-001` of deployment `east`, because that deployment's data plane cannot resolve namespaces for this database's engine. Running the command again will not help. The SchemaBot server logs have the cause.", message)
 	})
 	t.Run("any other failure", func(t *testing.T) {
 		message := userFacingError(resolution(errors.New("dial tcp db-internal.example:3306: connection refused")))
-		assert.Equal(t, "SchemaBot could not check which schemas `shop` shares with other databases on target `shop-001` of deployment `east`, so the command was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause.", message)
+		assert.Equal(t, "SchemaBot could not check which schemas `shop` shares with other databases on target `shop-001` of deployment `east`, so the command was refused. Run the command again. If it fails again, the SchemaBot server logs have the cause.", message)
 		assert.NotContains(t, message, "db-internal")
 	})
 }

@@ -778,8 +778,8 @@ func TestApplyCmd_RefusesTargetsARolloutWideApplyCannotRunBesidePrimaryWork(t *t
 	assert.Contains(t, out, "apply -s "+schemaDir+" -e production --target us-main --allow-unsafe", "%s", out)
 	assert.NotContains(t, out, "--target us ", "a deployment's display name is not a selector")
 	assert.NotContains(t, out, "--target payments-002", "no apply runs a change its engine refuses")
-	assert.NotContains(t, out, "retry with", "no opt-in the server would refuse is suggested")
-	assert.Contains(t, out, "No apply can run the changes of the 1 target whose engine refuses them; change the schema files so each target's engine accepts them.", "%s", out)
+	assert.NotContains(t, out, "Retry with", "no opt-in the server would refuse is suggested")
+	assert.Contains(t, out, "No apply can run the changes of the 1 target whose engine refuses them. Change the schema files so each target's engine accepts them.", "%s", out)
 	assert.Contains(t, out, "Apply each other target on its own, under its own plan and its own consent:", "%s", out)
 	assert.NotContains(t, out, "then apply the rollout again", "the rollout stays refused while a target's engine refuses its change:\n%s", out)
 }
@@ -808,7 +808,7 @@ func TestApplyCmd_RefusesARolloutWhoseOnlyRefusalIsBlocked(t *testing.T) {
 
 	require.ErrorIs(t, runErr, ErrSilent)
 	assert.NotContains(t, *paths, "/api/apply")
-	assert.Contains(t, out, "No apply can run these changes; change the schema files so each target's engine accepts them.", "%s", out)
+	assert.Contains(t, out, "No apply can run these changes. Change the schema files so each target's engine accepts them.", "%s", out)
 	assert.NotContains(t, out, "--target", "%s", out)
 	assert.NotContains(t, out, "Apply each", "%s", out)
 }

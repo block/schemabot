@@ -892,7 +892,7 @@ Retry-After: 3
 
 ```json
 {
-  "error": "too many pull requests for this database and environment; retry in 3s",
+  "error": "too many pull requests for this database and environment. Retry in 3s",
   "error_code": "rate_limited",
   "retry_after_seconds": 3
 }

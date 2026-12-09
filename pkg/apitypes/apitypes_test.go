@@ -573,7 +573,7 @@ func TestNewRateLimitedResponseAdvertisesAWholeSecondWait(t *testing.T) {
 			assert.Equal(t, tc.want, resp.RetryAfterSeconds)
 			assert.Equal(t, ErrCodeRateLimited, resp.ErrorCode)
 			assert.True(t, IsRetryableErrorCode(resp.ErrorCode), "a limited caller should retry rather than fail the command")
-			assert.Equal(t, fmt.Sprintf("%s; retry in %ds", PullRateLimitTargetReason, tc.want), resp.Error)
+			assert.Equal(t, fmt.Sprintf("%s. Retry in %ds", PullRateLimitTargetReason, tc.want), resp.Error)
 		})
 	}
 }

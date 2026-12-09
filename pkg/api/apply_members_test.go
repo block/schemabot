@@ -517,7 +517,7 @@ func TestCreateStoredApply_UndisclosedUnsafeMemberChangeIsRefusedUnderTheOptIn(t
 	assert.Contains(t, err.Error(), "carries an unsafe change for table \"users\" whose statement differs from the one the primary target's plan discloses for that table",
 		"the primary target's plan drops a column from users too, so the refusal says the statements differ")
 	assert.Contains(t, err.Error(), "the disclosure on the primary target's plan plan-primary never named it")
-	assert.NotContains(t, err.Error(), "retry with allow_unsafe", "no opt-in covers a change the disclosure never named")
+	assert.NotContains(t, err.Error(), "Retry with allow_unsafe", "no opt-in covers a change the disclosure never named")
 	refused, ok := errors.AsType[*MemberPlanRefusedError](err)
 	require.True(t, ok, "the refusal is typed so a caller can name the target without rendering the error")
 	assert.Equal(t, MemberPlanUndisclosedUnsafe, refused.Refusal)
@@ -569,7 +569,7 @@ func TestCreateStoredApply_ConfirmedMemberUnsafeChangeNeedsOnlyTheOptIn(t *testi
 			assert.Equal(t, MemberPlanUnsafeWithoutOptIn, refused.Refusal)
 			assert.Equal(t, "eu/testapp-002", refused.Target)
 			assert.Equal(t, "users", refused.Table)
-			assert.Contains(t, err.Error(), "retry with allow_unsafe=true")
+			assert.Contains(t, err.Error(), "Retry with allow_unsafe=true")
 
 			svc = multiTargetApplyService(t, &listingPlanStore{plans: []*storage.Plan{memberPlanWithChange(memberDrop)}})
 			_, _, err = svc.createStoredApply(t.Context(), tc.reviewed, req, map[string]string{"allow_unsafe": "true"}, "apply-member-unsafe-opted-in")

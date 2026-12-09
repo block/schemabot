@@ -22,7 +22,7 @@ var semicolonChainExempt = map[string]string{
 }
 
 var (
-	fencedBlock    = regexp.MustCompile("(?s)```.*?```")
+	fenceLine      = regexp.MustCompile("^\\s*```\\s*([A-Za-z]*)\\s*$")
 	inlineCodeSpan = regexp.MustCompile("`[^`\n]*`")
 	htmlEntity     = regexp.MustCompile(`&#?[A-Za-z0-9]+;`)
 	// A semicolon followed by a word starts a second clause. One followed by
@@ -30,8 +30,13 @@ var (
 	semicolonClause = regexp.MustCompile(`; +[A-Za-z]`)
 )
 
+// codeFenceLanguages are the fenced blocks that hold code rather than
+// messages: SQL, diffs and config. A bare or text fence holds terminal output,
+// which is a message like any other, so its lines are checked.
+var codeFenceLanguages = map[string]bool{"sql": true, "diff": true, "yaml": true}
+
 // Every rendered preview, the PR comments and check summaries as well as the
-// CLI output, says one thing per sentence. A message that chains clauses with
+// terminal output in bare fences, says one thing per sentence. A message that chains clauses with
 // semicolons makes the reader parse it to find the part that tells them what
 // to do, so SchemaBot writes each fact and each next step as its own sentence.
 // The previews in TEMPLATES.md are generated from the production renderers, so
@@ -39,17 +44,50 @@ var (
 func TestRenderedPreviewsUseSentencesNotSemicolonChains(t *testing.T) {
 	raw, err := os.ReadFile("../../../TEMPLATES.md")
 	require.NoError(t, err, "read the generated previews")
+	assert.Empty(t, chainedLines(string(raw)), "rendered messages that join clauses with a semicolon; write each as its own sentence")
+}
 
-	prose := fencedBlock.ReplaceAllString(string(raw), "")
+// The guard reads terminal output inside a bare fence the same way it reads
+// PR comment prose, and leaves SQL alone, so a chained CLI message cannot
+// pass by being fenced.
+func TestChainedLinesChecksTerminalPreviewsAndSkipsSQL(t *testing.T) {
+	markdown := strings.Join([]string{
+		"A comment line. It reads fine.",
+		"```",
+		"Error: too many pull requests; retry in 1s",
+		"```",
+		"```sql",
+		"ALTER TABLE `orders` ADD COLUMN `note` text; ALTER TABLE `orders` DROP COLUMN `old`",
+		"```",
+		"Rows: `a`; `b`; 3; 4",
+	}, "\n")
+	assert.Equal(t, []string{"Error: too many pull requests; retry in 1s"}, chainedLines(markdown))
+}
+
+// chainedLines returns each line of markdown that joins clauses with a
+// semicolon, outside code spans and code fences.
+func chainedLines(markdown string) []string {
 	var chained []string
-	for line := range strings.SplitSeq(prose, "\n") {
+	inFence, skipFence := false, false
+	for line := range strings.SplitSeq(markdown, "\n") {
+		if m := fenceLine.FindStringSubmatch(line); m != nil {
+			if inFence {
+				inFence, skipFence = false, false
+			} else {
+				inFence, skipFence = true, codeFenceLanguages[strings.ToLower(m[1])]
+			}
+			continue
+		}
+		if skipFence {
+			continue
+		}
 		text := htmlEntity.ReplaceAllString(inlineCodeSpan.ReplaceAllString(line, "§"), "'")
 		if !semicolonClause.MatchString(text) || exemptFromSentenceRule(text) {
 			continue
 		}
 		chained = append(chained, strings.TrimSpace(line))
 	}
-	assert.Empty(t, chained, "rendered messages that join clauses with a semicolon; write each as its own sentence")
+	return chained
 }
 
 func exemptFromSentenceRule(text string) bool {

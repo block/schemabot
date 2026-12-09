@@ -68,7 +68,7 @@ func (b checkBlockReason) checkTitle() string {
 // users in per-database check state.
 var schemaRemovedAfterApplyBlock = checkBlockReason{
 	blockingReason: checkstate.BlockSchemaRemovedAfterApplyStarted,
-	message:        "The current PR no longer contains a schema change whose apply has already started; reconciliation is required before this check can pass.",
+	message:        "The current PR no longer contains a schema change whose apply has already started. Reconciliation is required before this check can pass.",
 }
 
 // rollbackCompletedBlock is used after a rollback succeeds. The target
@@ -87,7 +87,7 @@ var rollbackCompletedBlock = checkBlockReason{
 // confirms whether the PR still requests the schema change.
 var applyCancelledBlock = checkBlockReason{
 	blockingReason: checkstate.BlockApplyCancelled,
-	message:        "The apply was cancelled before completion; re-plan and re-apply if the schema change is still wanted, or remove it and re-run `schemabot plan` to converge this check.",
+	message:        "The apply was cancelled before completion. Re-plan and re-apply if the schema change is still wanted, or remove it and re-run `schemabot plan` to converge this check.",
 }
 
 // applyCancelledAfterTaskCompletedBlock is used when a forward task for the
@@ -98,7 +98,7 @@ var applyCancelledBlock = checkBlockReason{
 // and the plan they then run releases the gate (MG-10).
 var applyCancelledAfterTaskCompletedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockApplyCancelledAfterTaskCompleted,
-	message:        "Part of this PR's schema change completed in this environment before the apply was cancelled; reconcile the PR and live schema before this check can pass.",
+	message:        "Part of this PR's schema change completed in this environment before the apply was cancelled. Reconcile the PR and live schema before this check can pass.",
 }
 
 // githubConfigDiscoveryUnavailableBlock is used when GitHub is unavailable
@@ -135,7 +135,7 @@ var configDiscoveryFailedBlock = checkBlockReason{
 // discovery-failed reason because it is the same block to every reader.
 var invalidConfigBlock = checkBlockReason{
 	blockingReason: checkstate.BlockConfigDiscoveryFailed,
-	message:        "SchemaBot failed this check closed because a schemabot.yaml at this commit is not a valid config. Fix the file and push a commit; re-running this check reads the same file.",
+	message:        "SchemaBot failed this check closed because a schemabot.yaml at this commit is not a valid config. Fix the file and push a commit. Re-running this check reads the same file.",
 }
 
 // githubQuotaReservedBlock is used when the installation's GitHub quota is
@@ -250,7 +250,7 @@ var managedDirMissingConfigBlock = checkBlockReason{
 // (e.g. an apply-time plan) that did not re-evaluate drift.
 var reviewTimeDeploymentDriftBlock = checkBlockReason{
 	blockingReason: checkstate.BlockReviewTimeDeploymentDrift,
-	message:        "One or more deployments differ from the reviewed plan, or could not be confirmed to match it; reconcile the deployment drift or replan once the deployments match before this check can pass.",
+	message:        "One or more deployments differ from the reviewed plan, or could not be confirmed to match it. Reconcile the deployment drift or replan once the deployments match before this check can pass.",
 }
 
 // schemaChangedReplanFailedBlock is used when the live schema of a check's
@@ -286,7 +286,7 @@ var schemaChangedReplanDeferredBlock = checkBlockReason{
 // re-run of the check or a new commit does (namespacePlacementUnstoredSummary).
 var namespacePlacementRefusedBlock = checkBlockReason{
 	blockingReason: checkstate.BlockNamespacePlacementRefused,
-	message:        "SchemaBot could not plan this environment because its targets entries and the schema files disagree on where a namespace lives, or its plan proposed dropping tables in a namespace the target's entry does not select; make the fix the plan comment names, then re-run plan, or re-run this check if the refusal could not be recorded, before this check can pass.",
+	message:        "SchemaBot could not plan this environment because its targets entries and the schema files disagree on where a namespace lives, or its plan proposed dropping tables in a namespace the target's entry does not select. Make the fix the plan comment names, then re-run plan, or re-run this check if the refusal could not be recorded, before this check can pass.",
 }
 
 // narrowedApplyBlock is used for an apply narrowed to one rollout member with

@@ -96,7 +96,7 @@ func TestRenderStopCommandAcceptedStartWithdrawn(t *testing.T) {
 		StoppedCount: 2,
 	})
 	assert.Contains(t, rendered, "Stop Request Accepted")
-	assert.Contains(t, rendered, "this stop withdrew it. The schema change stays stopped; start it again to resume.")
+	assert.Contains(t, rendered, "this stop withdrew it. The schema change stays stopped. Start it again to resume.")
 	assert.NotContains(t, rendered, "Tables selected for stop")
 	assert.NotContains(t, rendered, "SchemaBot will stop this schema change")
 }
@@ -106,7 +106,7 @@ func TestRenderStartWithdrawn(t *testing.T) {
 		"**Apply**: `apply_abc123`\n"+
 		"**Environment**: `staging`\n"+
 		"**Stopped by**: @alice\n"+
-		"\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped; start it again to resume.\n",
+		"\nA stop arrived before the start requested earlier took effect, so the start was withdrawn. The schema change stays stopped. Start it again to resume.\n",
 		RenderStartWithdrawn(StartWithdrawnData{ApplyID: "apply_abc123", Environment: "staging", StoppedBy: "alice"}))
 
 	anonymous := RenderStartWithdrawn(StartWithdrawnData{ApplyID: "apply_abc123", Environment: "staging"})

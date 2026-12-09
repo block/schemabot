@@ -100,7 +100,7 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 		// check is failing closed.
 		return reviewDriftOutcome{
 			state:   driftBlocked,
-			summary: "drift check failed; see logs",
+			summary: "drift check failed (see the server logs)",
 		}, &templates.DeploymentDriftData{Computed: false}
 	}
 	if planResp.RunningApply != nil {
