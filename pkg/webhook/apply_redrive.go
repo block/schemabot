@@ -66,7 +66,7 @@ func (h *Handler) postRecordedPendingConfirmation(
 	}
 	commentID, err := h.publishPlans(ctx, []string{planID}, func() (int64, error) {
 		if delivery != nil {
-			if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken); err != nil {
+			if err := h.webhookEventStore().MarkCommandCommentPosting(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandCommentPendingConfirmation); err != nil {
 				return 0, fmt.Errorf("mark pending confirmation comment posting on delivery %s: %w", delivery.DeliveryID, err)
 			}
 		}

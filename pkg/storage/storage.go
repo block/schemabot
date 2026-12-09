@@ -903,8 +903,9 @@ type WebhookEventStore interface {
 	RecordQuotaWaitNote(ctx context.Context, id int64, leaseToken string) (bool, error)
 
 	// RecordCommandPlan records the plan a PR comment command pinned on a
-	// lock while driving this delivery, and clears any comment progress, since
-	// a newly recorded plan has no comment yet. The caller records it after
+	// lock while driving this delivery, and clears any comment progress and
+	// hand-over mark, since a newly recorded plan has no comment yet and has
+	// not been handed over to an apply. The caller records it after
 	// pinning and before posting the plan comment. FindNext and
 	// GetByDeliveryID return what was recorded as the event's
 	// CommandProgress, so a later attempt at the delivery can compare it with
@@ -915,12 +916,12 @@ type WebhookEventStore interface {
 	// delivery runs afresh.
 	RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan WebhookCommandPlan) error
 
-	// ClearCommandPlan clears the plan and comment progress recorded on this
-	// delivery, so a later attempt finds no record and starts the command
-	// afresh. A command calls it when the recorded plan stops describing what
-	// a later attempt should resume, such as when it moves on to running the
-	// apply. It is guarded by the lease token like RecordCommandPlan and
-	// returns the same errors.
+	// ClearCommandPlan clears the plan, comment progress, and hand-over mark
+	// recorded on this delivery, so a later attempt finds no record and starts
+	// the command afresh. A command calls it when the recorded plan stops
+	// describing what a later attempt should resume, such as when it moves on
+	// to running the apply. It is guarded by the lease token like
+	// RecordCommandPlan and returns the same errors.
 	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkCommandCommentPosting records that the command is about to post
@@ -929,13 +930,25 @@ type WebhookEventStore interface {
 	// posting: it returns ErrWebhookEventLeaseLost when the token is stale,
 	// leaving the row unchanged, and ErrWebhookEventNotFound when the row is
 	// gone. The record precedes the post, so it means a post was attempted,
-	// not that a comment reached the PR.
-	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error
+	// not that a comment reached the PR. The same write records kind, what
+	// the comment asks of the operator, so a later attempt can tell which
+	// comment it may find on the PR; a kind that is not Valid is refused.
+	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string, kind WebhookCommandCommentKind) error
 
 	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
 	// command posted. It is guarded by the lease token like
 	// MarkCommandCommentPosting and returns the same errors.
 	MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error
+
+	// MarkCommandHandedOver records that the command is about to hand its
+	// recorded plan over to run as an apply. The caller creates the apply
+	// only after it returns nil, so like MarkCommandCommentPosting the lease
+	// token guard stops a displaced attempt from creating it, and it returns
+	// the same errors. The record precedes the apply, so it means an apply
+	// may have been created against the recorded pin, not that one was;
+	// ApplyStore.GetByLockAndPendingPlan tells which. RecordCommandPlan,
+	// ClearCommandPlan, and a Redeliver reopen clear it.
+	MarkCommandHandedOver(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the
 	// delivery can never succeed for its head, so no retry, reconciler
@@ -1334,6 +1347,15 @@ type ApplyStore interface {
 
 	// GetByLock returns applies for a lock (0-2: staging + production).
 	GetByLock(ctx context.Context, lockID int64) ([]*Apply, error)
+
+	// GetByLockAndPendingPlan returns the applies created on a lock against
+	// the pending plan pin pendingPlanID, newest first: the applies whose
+	// create verified the lock still pinned that plan. It answers whether a
+	// command that pinned the plan already created its apply. An apply
+	// created without an expected pin, or by a release that did not record
+	// it, is never returned. An empty pendingPlanID is refused, since no
+	// apply records an empty pin.
+	GetByLockAndPendingPlan(ctx context.Context, lockID int64, pendingPlanID string) ([]*Apply, error)
 
 	// GetByDatabase returns applies for a specific database and environment.
 	// Used for checking active schema changes before starting a new one.

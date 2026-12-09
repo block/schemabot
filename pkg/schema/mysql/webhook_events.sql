@@ -28,6 +28,8 @@ CREATE TABLE `webhook_events` (
   `command_comment_posting_at` datetime DEFAULT NULL,
   `command_comment_posted_at` datetime DEFAULT NULL,
   `command_comment_id` bigint DEFAULT NULL,
+  `command_comment_kind` varchar(50) DEFAULT NULL,
+  `command_handed_over_at` datetime DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `idx_provider_delivery` (`provider`,`delivery_id`),
   KEY `idx_claimable` (`state`,`retry_after`,`lease_expires_at`,`created_at`),

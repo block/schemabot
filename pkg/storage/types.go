@@ -1892,7 +1892,11 @@ type Apply struct {
 
 	// ExpectedLockOwner and ExpectedPendingPlanID are optional creation-time
 	// guards. When set, the apply store verifies the captured lock intent in
-	// the same transaction that makes the apply durable. They are not persisted.
+	// the same transaction that makes the apply durable. ExpectedLockOwner is
+	// not persisted. A non-empty ExpectedPendingPlanID is recorded on the row
+	// as the pin the apply was created against, which
+	// ApplyStore.GetByLockAndPendingPlan looks up; reads do not fill it back
+	// in, so an apply that is read and stored again carries no guard.
 	ExpectedLockOwner     string
 	ExpectedPendingPlanID string
 
@@ -4155,4 +4159,37 @@ type WebhookCommandProgress struct {
 	// CommentID is the GitHub ID of the posted plan comment, zero until
 	// CommentPostedAt is set.
 	CommentID int64
+	// CommentKind is what the plan comment the command last began posting asks
+	// of the operator, recorded with CommentPostingAt. Empty means no post was
+	// recorded, or a release that did not record the kind recorded it, so
+	// which comment the PR shows is unknown.
+	CommentKind WebhookCommandCommentKind
+	// HandedOverAt is when the command recorded that it handed the recorded
+	// plan over to run as an apply. It is written before the apply is
+	// created, so a set value means the apply may or may not exist: the
+	// applies created against the recorded pin tell which.
+	HandedOverAt *time.Time
+}
+
+// WebhookCommandCommentKind names what a PR comment command's plan comment
+// asks of the operator.
+type WebhookCommandCommentKind string
+
+const (
+	// WebhookCommandCommentPendingConfirmation is a plan comment that waits
+	// for a confirm command, such as apply-confirm or rollback-confirm,
+	// before anything runs.
+	WebhookCommandCommentPendingConfirmation WebhookCommandCommentKind = "pending_confirmation"
+	// WebhookCommandCommentAutomaticApply is a plan comment that announces an
+	// apply running without a confirmation.
+	WebhookCommandCommentAutomaticApply WebhookCommandCommentKind = "automatic_apply"
+)
+
+// Valid reports whether k is one of the comment kinds a command records.
+func (k WebhookCommandCommentKind) Valid() bool {
+	switch k {
+	case WebhookCommandCommentPendingConfirmation, WebhookCommandCommentAutomaticApply:
+		return true
+	}
+	return false
 }

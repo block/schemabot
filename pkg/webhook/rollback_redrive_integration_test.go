@@ -60,8 +60,8 @@ func (s *rollbackRedriveEvents) RecordCommandPlan(ctx context.Context, id int64,
 	return nil
 }
 
-func (s *rollbackRedriveEvents) MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error {
-	if err := s.WebhookEventStore.MarkCommandCommentPosting(ctx, id, leaseToken); err != nil {
+func (s *rollbackRedriveEvents) MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string, kind storage.WebhookCommandCommentKind) error {
+	if err := s.WebhookEventStore.MarkCommandCommentPosting(ctx, id, leaseToken, kind); err != nil {
 		return err
 	}
 	if s.stopAfterPostingMark {
@@ -230,6 +230,8 @@ func TestE2ERollbackRedriveAfterThePlanCommentPostedCompletesSilently(t *testing
 	require.NotNil(t, progress)
 	require.NotNil(t, progress.CommentPostedAt, "the first attempt records its post")
 	assert.Equal(t, int64(99), progress.CommentID)
+	assert.Equal(t, storage.WebhookCommandCommentPendingConfirmation, progress.CommentKind,
+		"the post is recorded as a confirmation still to be answered")
 	plans := f.storedPlans(t)
 
 	// A re-drive that has to post the plan again renders it from storage,
