@@ -62,6 +62,9 @@ func (m *mockStorage) DriverPools() storage.DriverPoolStore {
 func (m *mockStorage) ArtifactReleases() storage.ArtifactReleaseStore {
 	return noArtifactReleases{}
 }
+func (m *mockStorage) WriteCutoff(context.Context) (time.Time, error) {
+	return time.Time{}, errors.New("mockStorage has no clock")
+}
 func (m *mockStorage) Ping(ctx context.Context) error { return m.pingErr }
 func (m *mockStorage) Close() error                   { return nil }
 
@@ -741,6 +744,28 @@ func (s *memoryControlRequestStore) FailPending(_ context.Context, applyID int64
 		}
 	}
 	return nil
+}
+
+// UpdateMetadata rewrites the metadata of the apply's latest request for
+// operation, leaving its status and revision as they are, as the real store
+// does under the row lock.
+func (s *memoryControlRequestStore) UpdateMetadata(_ context.Context, applyID int64, operation storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, req := range slices.Backward(s.requests) {
+		if req.ApplyID != applyID || req.Operation != operation {
+			continue
+		}
+		metadata, err := update(cloneControlRequest(req))
+		if err != nil {
+			return true, err
+		}
+		if metadata != nil {
+			req.Metadata = append([]byte(nil), metadata...)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func (s *memoryControlRequestStore) SettlePendingRevision(_ context.Context, target *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string) (bool, error) {
@@ -3541,12 +3566,12 @@ func TestPullSchemaHandlerRejectsUnknownRouteAsBadRequest(t *testing.T) {
 		{
 			name:     "unknown database",
 			body:     `{"database":"nonexistent","environment":"production","type":"cockroach"}`,
-			wantBody: `database "nonexistent" is not configured on this server`,
+			wantBody: `database "nonexistent" is not configured on this server. Run ` + "`schemabot databases`" + ` to list the configured ones.`,
 		},
 		{
 			name:     "unknown environment",
 			body:     `{"database":"orders","environment":"sandbox","type":"cockroach"}`,
-			wantBody: `database "orders" environment "sandbox" is not configured on this server`,
+			wantBody: `database "orders" has no environment "sandbox" on this server. Use one of its environments: production.`,
 		},
 	}
 	for _, tt := range tests {
@@ -3565,7 +3590,8 @@ func TestPullSchemaHandlerRejectsUnknownRouteAsBadRequest(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 			var resp apitypes.ErrorResponse
 			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-			assert.Contains(t, resp.Error, tt.wantBody)
+			assert.Equal(t, tt.wantBody, resp.Error)
+			assert.Equal(t, apitypes.ErrCodeRouteNotConfigured, resp.ErrorCode, "the CLI prints the answer as its own sentence only under this code")
 			assert.Nil(t, client.pullSchemaReq, "an unroutable request must not reach the data plane")
 		})
 	}
@@ -3610,10 +3636,11 @@ func TestPlanHandlerValidatesTypeAgainstServerConfig(t *testing.T) {
 	svc.ConfigureRoutes(mux)
 
 	tests := []struct {
-		name     string
-		body     string
-		wantCode int
-		wantBody string
+		name          string
+		body          string
+		wantCode      int
+		wantBody      string
+		wantErrorCode string
 	}{
 		{
 			name:     "missing type",
@@ -3628,16 +3655,18 @@ func TestPlanHandlerValidatesTypeAgainstServerConfig(t *testing.T) {
 			wantBody: `type "vitess" does not match server config type "mysql"`,
 		},
 		{
-			name:     "unknown database",
-			body:     `{"database":"nonexistent","environment":"production","type":"garbage","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
-			wantCode: http.StatusBadRequest,
-			wantBody: `database "nonexistent" is not configured on this server`,
+			name:          "unknown database",
+			body:          `{"database":"nonexistent","environment":"production","type":"garbage","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
+			wantCode:      http.StatusBadRequest,
+			wantErrorCode: apitypes.ErrCodeRouteNotConfigured,
+			wantBody:      `database "nonexistent" is not configured on this server`,
 		},
 		{
-			name:     "unknown environment",
-			body:     `{"database":"payments","environment":"sandbox","type":"mysql","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
-			wantCode: http.StatusBadRequest,
-			wantBody: `database "payments" environment "sandbox" is not configured on this server`,
+			name:          "unknown environment",
+			body:          `{"database":"payments","environment":"sandbox","type":"mysql","schema_files":{"payments":{"files":{"users.sql":"CREATE TABLE users (id bigint primary key)"}}}}`,
+			wantCode:      http.StatusBadRequest,
+			wantErrorCode: apitypes.ErrCodeRouteNotConfigured,
+			wantBody:      `database "payments" has no environment "sandbox" on this server. Use one of its environments: production.`,
 		},
 	}
 	for _, tt := range tests {
@@ -3652,6 +3681,9 @@ func TestPlanHandlerValidatesTypeAgainstServerConfig(t *testing.T) {
 			var resp apitypes.ErrorResponse
 			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 			assert.Contains(t, resp.Error, tt.wantBody)
+			if tt.wantErrorCode != "" {
+				assert.Equal(t, tt.wantErrorCode, resp.ErrorCode)
+			}
 		})
 	}
 }
@@ -6042,9 +6074,9 @@ func TestValidateRollbackSourceApplyNamesTheTablesThatKeptThePlanFromSaving(t *t
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, "apply apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
+	assert.Equal(t, "apply_blocked can't be rolled back: when it was planned, SchemaBot couldn't save the current schema of these tables in namespace orders: "+
 		"documents (row security is managed on this table), notes (row security is managed on this table). "+
-		"To undo apply apply_blocked, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+		"To undo apply_blocked, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // A plan blocked from saving by many tables with long reasons lists as many
@@ -6071,7 +6103,7 @@ func TestValidateRollbackSourceApplyKeepsTheRemedyAfterALongBlockerList(t *testi
 	assert.LessOrEqual(t, utf8.RuneCountInString(msg), presentation.MaxErrorLen)
 	assert.Equal(t, msg, presentation.InlineError(msg), "a PR comment shows the refusal uncut")
 	assert.Contains(t, msg, "customer_documents_00 (row security is managed on this table, and SchemaBot can't write its policies yet)")
-	assert.Regexp(t, `, \d+ more tables\. To undo apply apply_blocked, apply schema files without its change: .*schemabot\.yaml.\.$`, msg)
+	assert.Regexp(t, `, \d+ more tables\. To undo apply_blocked, apply schema files without its change: .*schemabot\.yaml.\.$`, msg)
 }
 
 // Every rollback the source check refuses names what to do next: wait for an
@@ -6092,7 +6124,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Running
 				return nil
 			},
-			want: "apply apply_src is running; rollback requires a completed apply. Run the rollback again after it completes.",
+			want: "apply_src is running; rollback requires a completed apply. Run the rollback again after it completes.",
 		},
 		{
 			name: "apply failed",
@@ -6100,7 +6132,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Failed
 				return nil
 			},
-			want: "apply apply_src is failed; rollback requires a completed apply. To undo apply apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src is failed; rollback requires a completed apply. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name: "apply cancelled",
@@ -6108,7 +6140,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Cancelled
 				return nil
 			},
-			want: "apply apply_src is cancelled; rollback requires a completed apply. To undo apply apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src is cancelled; rollback requires a completed apply. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name: "apply stopped",
@@ -6116,7 +6148,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Stopped
 				return nil
 			},
-			want: "apply apply_src is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is stopped and still holds the database; rollback requires a completed apply. Start it and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply superseded while stopped",
@@ -6125,7 +6157,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.SupersededBy = "apply_next"
 				return nil
 			},
-			want: "apply apply_src was superseded by apply apply_next, which took over its unfinished work, so it cannot be started or rolled back. Check apply apply_next for the outcome of this work, and roll that apply back once it completes.",
+			want: "apply_src was superseded by apply_next, which took over its unfinished work, so it cannot be started or rolled back. Check apply_next for the outcome of this work, and roll it back once it completes.",
 		},
 		{
 			name: "apply waiting for its deferred deploy",
@@ -6133,7 +6165,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.WaitingForDeploy
 				return nil
 			},
-			want: "apply apply_src is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.",
+			want: "apply_src is waiting for its deferred deploy to start; rollback requires a completed apply. Start it and run the rollback again once it completes.",
 		},
 		{
 			name: "apply waiting for cutover",
@@ -6141,7 +6173,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.WaitingForCutover
 				return nil
 			},
-			want: "apply apply_src is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is waiting for cutover; rollback requires a completed apply. Cut it over and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply in its revert window",
@@ -6149,7 +6181,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.RevertWindow
 				return nil
 			},
-			want: "apply apply_src is in its revert window; rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.",
+			want: "apply_src is in its revert window; rollback requires a completed apply. Revert it to undo its change, or skip the revert and run the rollback again once it completes.",
 		},
 		{
 			name: "apply paused",
@@ -6157,7 +6189,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Paused
 				return nil
 			},
-			want: "apply apply_src is paused after a failed deployment; rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.",
+			want: "apply_src is paused after a failed deployment; rollback requires a completed apply. Release it to continue the remaining deployments and run the rollback again once it completes, or stop it.",
 		},
 		{
 			name: "apply waiting for a retry",
@@ -6165,7 +6197,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.FailedRetryable
 				return nil
 			},
-			want: "apply apply_src is waiting for a retry; rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.",
+			want: "apply_src is waiting for a retry; rollback requires a completed apply. Retry it and run the rollback again once it completes, or cancel it.",
 		},
 		{
 			name: "apply reverted",
@@ -6173,7 +6205,7 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				a.State = state.Apply.Reverted
 				return nil
 			},
-			want: "apply apply_src was reverted, so its change is already undone and there is nothing to roll back.",
+			want: "apply_src was reverted, so its change is already undone and there is nothing to roll back.",
 		},
 		{
 			name: "apply from the CLI",
@@ -6205,12 +6237,12 @@ func TestValidateRollbackSourceApplyNamesTheNextStep(t *testing.T) {
 				p.Namespaces["orders"].OriginalFilesCaptured = false
 				return nil
 			},
-			want: "apply apply_src can't be rolled back: its plan didn't save the schema it started from. To undo apply apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want: "apply_src can't be rolled back: its plan didn't save the schema it started from. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 		{
 			name:  "no completed task",
 			setup: func(*storage.Apply, *storage.Plan) []*storage.Task { return nil },
-			want:  "no completed schema change task found for database orders environment staging. To undo apply apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
+			want:  "no completed schema change task found for database orders environment staging. To undo apply_src, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.",
 		},
 	}
 	for _, tc := range cases {
@@ -6250,8 +6282,8 @@ func TestValidateRollbackSourceApplyRejectsPlannerSourceMismatchForOlderApply(t 
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_newer (org/repo#2). "+
-		"To undo apply apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+	assert.Equal(t, "apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply_newer (org/repo#2). "+
+		"To undo apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // When the latest schema change is itself a rollback, the refusal says so: a
@@ -6277,8 +6309,8 @@ func TestValidateRollbackSourceApplyNamesALatestRollbackAsOne(t *testing.T) {
 	})
 
 	require.Error(t, err)
-	assert.Equal(t, "apply apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply apply_rollback (org/repo#1), a rollback; "+
-		"rolling it back redoes the change it undid. To undo apply apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
+	assert.Equal(t, "apply_older can't be rolled back: only the latest schema change on orders in staging can be, and that is apply_rollback (org/repo#1), a rollback; "+
+		"rolling it back redoes the change it undid. To undo apply_older, apply schema files without its change: revert it in its open PR, or in a new PR if it merged; if it closed unmerged, open a PR that only toggles a `# nonce` line in `schemabot.yaml`.", err.Error())
 }
 
 // A rollout whose targets are each planned against their own schema runs every
@@ -7107,7 +7139,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-		assert.Equal(t, "apply rejected: plan not found: plan-missing; check the plan_id or create a new plan", resp.Error)
+		assert.Equal(t, `no plan found with ID "plan-missing" on this server. Check the plan_id or create a new plan.`, resp.Error)
 		assert.Nil(t, applies.apply, "an unknown plan must not store an apply")
 		assert.Empty(t, tasks.tasks)
 	})
@@ -7126,7 +7158,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
-		assert.Equal(t, "apply rejected: plan not found: plan-missing; check the plan_id or create a new plan", resp.Error)
+		assert.Equal(t, `no plan found with ID "plan-missing" on this server. Check the plan_id or create a new plan.`, resp.Error)
 	})
 
 	// A plan reviewed for staging is refused when the caller asks to apply it
@@ -7233,7 +7265,7 @@ func TestApplyHandler(t *testing.T) {
 		var resp apitypes.ErrorResponse
 		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 		assert.Equal(t, apitypes.ErrCodeActiveApplyExists, resp.ErrorCode)
-		assert.Equal(t, "apply blocked: another apply is still in progress on this database. Wait for it to finish, then apply again.", resp.Error)
+		assert.Equal(t, "another apply is still in progress on this database. Wait for it to finish, then apply again.", resp.Error)
 	})
 
 	t.Run("allows direct stored plans without source metadata", func(t *testing.T) {
@@ -7476,6 +7508,30 @@ func TestApplyHandler_RefusesNonPositiveLockID(t *testing.T) {
 			assert.Contains(t, w.Body.String(), "lock_id must be the positive lock ID a lock acquire reported")
 		})
 	}
+}
+
+// A rollback plan for an apply ID the server has no record of is answered 404
+// with the not_found code, so a client can tell a missing apply from the other
+// refusals, which keep their own codes.
+func TestRollbackPlanAnswersAnUnknownApplyAsNotFound(t *testing.T) {
+	now := time.Now().UTC()
+	apply := rollbackGuardrailApply("apply_latest", 1, 10, now)
+	svc := newRollbackGuardrailService(apply, rollbackGuardrailPlan(10, true), []*storage.Task{
+		rollbackGuardrailTask(1, 10, now),
+	})
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/rollback/plan",
+		strings.NewReader(`{"apply_id":"apply_missing","environment":"staging"}`))
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	var resp apitypes.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeNotFound, resp.ErrorCode)
+	assert.Equal(t, `no schema change found for apply "apply_missing" on this server. Check the ID against the applies the status command lists.`, resp.Error)
 }
 
 func TestRollbackPlanCanonicalizesEnvironment(t *testing.T) {

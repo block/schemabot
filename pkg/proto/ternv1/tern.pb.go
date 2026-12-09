@@ -1762,9 +1762,26 @@ type PlanRequest struct {
 	// nothing. An engine that does not support the list refuses a plan that
 	// carries it, and the engine refuses an entry that ignore_tables also
 	// withholds or that a schema file declares.
-	DropTables    []string `protobuf:"bytes,16,rep,name=drop_tables,json=dropTables,proto3" json:"drop_tables,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	DropTables []string `protobuf:"bytes,16,rep,name=drop_tables,json=dropTables,proto3" json:"drop_tables,omitempty"`
+	// The config's ignore_namespaces entries, resolved for the environment,
+	// whether or not a schema directory matched one. ignored_namespaces lists
+	// only the entries that removed a directory, so an entry whose directory is
+	// gone appears here alone. A plan reads this list to stay silent about a
+	// namespace the config says to leave alone.
+	IgnoreNamespaces []string `protobuf:"bytes,17,rep,name=ignore_namespaces,json=ignoreNamespaces,proto3" json:"ignore_namespaces,omitempty"`
+	// The namespaces the target's entry in its database's targets list selects,
+	// or empty when it selects none and so holds every declared namespace.
+	// unselected_namespaces lists only the left-out namespaces whose directory
+	// still exists, so a namespace whose directory is gone is left out of this
+	// target only by being absent from this list.
+	SelectedNamespaces []string `protobuf:"bytes,18,rep,name=selected_namespaces,json=selectedNamespaces,proto3" json:"selected_namespaces,omitempty"`
+	// Set on a plan a person reviews, so the plan reports namespaces the files
+	// leave out that SchemaBot never managed. An internal re-plan (a rollback,
+	// a dispatch or a resume) leaves it off: it plans only the namespaces its
+	// source changed, so every other namespace would read as unmanaged.
+	ReportUnmanagedNamespaces bool `protobuf:"varint,19,opt,name=report_unmanaged_namespaces,json=reportUnmanagedNamespaces,proto3" json:"report_unmanaged_namespaces,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *PlanRequest) Reset() {
@@ -1900,6 +1917,27 @@ func (x *PlanRequest) GetDropTables() []string {
 		return x.DropTables
 	}
 	return nil
+}
+
+func (x *PlanRequest) GetIgnoreNamespaces() []string {
+	if x != nil {
+		return x.IgnoreNamespaces
+	}
+	return nil
+}
+
+func (x *PlanRequest) GetSelectedNamespaces() []string {
+	if x != nil {
+		return x.SelectedNamespaces
+	}
+	return nil
+}
+
+func (x *PlanRequest) GetReportUnmanagedNamespaces() bool {
+	if x != nil {
+		return x.ReportUnmanagedNamespaces
+	}
+	return false
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses
@@ -2777,8 +2815,15 @@ type PlanResponse struct {
 	// order the config lists them. Such an entry plans no drop, so the plan
 	// names it rather than reading as if the table were seen and kept.
 	UnmatchedDropTables []string `protobuf:"bytes,9,rep,name=unmatched_drop_tables,json=unmatchedDropTables,proto3" json:"unmatched_drop_tables,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The namespaces SchemaBot managed on the target, still holding a table the
+	// unmanaged namespace disclosure would name, that the request's
+	// ignore_namespaces kept out of the plan, in name order. Each would
+	// otherwise be disclosed as no longer managed, so the entry that names it
+	// excludes something even when no schema directory matches it. A data
+	// plane that predates the field leaves it empty.
+	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *PlanResponse) Reset() {
@@ -2874,6 +2919,13 @@ func (x *PlanResponse) GetUnmatchedDropTables() []string {
 	return nil
 }
 
+func (x *PlanResponse) GetIgnoredManagedNamespaces() []string {
+	if x != nil {
+		return x.IgnoredManagedNamespaces
+	}
+	return nil
+}
+
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
 // PlanResponse but omits plan_id: PlanDiff never persists a plan, so its result
 // is not applyable. Used by the control plane to compare deployments at review
@@ -2901,9 +2953,15 @@ type PlanDiffResponse struct {
 	// The tables the diff withheld, grouped by why, the same disclosure
 	// PlanResponse carries, so a caller that stores the diff as its plan shows
 	// them as Plan would. A data plane that predates the field leaves it empty.
-	ExemptTables  []*ExemptTables `protobuf:"bytes,9,rep,name=exempt_tables,json=exemptTables,proto3" json:"exempt_tables,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ExemptTables []*ExemptTables `protobuf:"bytes,9,rep,name=exempt_tables,json=exemptTables,proto3" json:"exempt_tables,omitempty"`
+	// The namespaces ignore_namespaces kept out of this target's diff that
+	// SchemaBot managed on it and that still hold a table, the same list
+	// PlanResponse carries, so an entry for a namespace retired on a member
+	// other than the primary is not reported as excluding nothing. A data
+	// plane that predates the field leaves it empty.
+	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *PlanDiffResponse) Reset() {
@@ -2995,6 +3053,13 @@ func (x *PlanDiffResponse) GetUnmatchedDropTables() []string {
 func (x *PlanDiffResponse) GetExemptTables() []*ExemptTables {
 	if x != nil {
 		return x.ExemptTables
+	}
+	return nil
+}
+
+func (x *PlanDiffResponse) GetIgnoredManagedNamespaces() []string {
+	if x != nil {
+		return x.IgnoredManagedNamespaces
 	}
 	return nil
 }
@@ -4122,8 +4187,12 @@ type TableProgress struct {
 	// started copying can show how much it will copy. rows_total replaces it
 	// once the engine reports. Unset under the same rules as estimated_bytes.
 	EstimatedRows *int64 `protobuf:"varint,20,opt,name=estimated_rows,json=estimatedRows,proto3,oneof" json:"estimated_rows,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Set on a completed task whose constraints a release removed after the
+	// apply failed or was cancelled: the statement ran, but what it added to the
+	// table is gone.
+	ConstraintsRemoved bool `protobuf:"varint,21,opt,name=constraints_removed,json=constraintsRemoved,proto3" json:"constraints_removed,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *TableProgress) Reset() {
@@ -4294,6 +4363,13 @@ func (x *TableProgress) GetEstimatedRows() int64 {
 		return *x.EstimatedRows
 	}
 	return 0
+}
+
+func (x *TableProgress) GetConstraintsRemoved() bool {
+	if x != nil {
+		return x.ConstraintsRemoved
+	}
+	return false
 }
 
 // SettledControlRequest reports the fate of a durable control request the
@@ -5195,9 +5271,10 @@ type StopResponse struct {
 	ErrorMessage string                 `protobuf:"bytes,2,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
 	// For MySQL: time remaining before binlog expires and resume becomes impossible.
 	ResumeDeadline string `protobuf:"bytes,3,opt,name=resume_deadline,json=resumeDeadline,proto3" json:"resume_deadline,omitempty"`
-	// Number of tasks that were stopped.
+	// Number of tables that were stopped. A table is one table on one rollout
+	// member, however many tasks it carries.
 	StoppedCount int64 `protobuf:"varint,4,opt,name=stopped_count,json=stoppedCount,proto3" json:"stopped_count,omitempty"`
-	// Number of tasks skipped (already in terminal state).
+	// Number of tables skipped because every task of the table had finished.
 	SkippedCount  int64 `protobuf:"varint,5,opt,name=skipped_count,json=skippedCount,proto3" json:"skipped_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5345,9 +5422,10 @@ type CancelResponse struct {
 	// "Schema change already <state>". Branch on accepted, not on whether
 	// error_message is empty.
 	ErrorMessage string `protobuf:"bytes,2,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	// Number of tasks that were cancelled.
+	// Number of tables that were cancelled. A table is one table on one rollout
+	// member, however many tasks it carries.
 	CancelledCount int64 `protobuf:"varint,3,opt,name=cancelled_count,json=cancelledCount,proto3" json:"cancelled_count,omitempty"`
-	// Number of tasks skipped (already in terminal state).
+	// Number of tables skipped because every task of the table had finished.
 	SkippedCount  int64 `protobuf:"varint,4,opt,name=skipped_count,json=skippedCount,proto3" json:"skipped_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5483,9 +5561,10 @@ type StartResponse struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	Accepted     bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
 	ErrorMessage string                 `protobuf:"bytes,2,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	// Number of tasks that were started.
+	// Number of tables that were started. A table is one table on one rollout
+	// member, however many tasks it carries.
 	StartedCount int64 `protobuf:"varint,3,opt,name=started_count,json=startedCount,proto3" json:"started_count,omitempty"`
-	// Number of tasks skipped (not in stopped state).
+	// Number of tables skipped because every task of the table had finished.
 	SkippedCount  int64 `protobuf:"varint,4,opt,name=skipped_count,json=skippedCount,proto3" json:"skipped_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -6356,7 +6435,7 @@ const file_tern_proto_rawDesc = "" +
 	"tableCount\x1aW\n" +
 	"\x0fNamespacesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12.\n" +
-	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xd9\x05\n" +
+	"\x05value\x18\x02 \x01(\v2\x18.tern.v1.PulledNamespaceR\x05value:\x028\x01\"\xf7\x06\n" +
 	"\vPlanRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12H\n" +
@@ -6377,7 +6456,10 @@ const file_tern_proto_rawDesc = "" +
 	"\x10direct_execution\x18\x0e \x01(\v2\x1e.tern.v1.DirectExecutionPolicyR\x0fdirectExecution\x123\n" +
 	"\x15unselected_namespaces\x18\x0f \x03(\tR\x14unselectedNamespaces\x12\x1f\n" +
 	"\vdrop_tables\x18\x10 \x03(\tR\n" +
-	"dropTables\x1aT\n" +
+	"dropTables\x12+\n" +
+	"\x11ignore_namespaces\x18\x11 \x03(\tR\x10ignoreNamespaces\x12/\n" +
+	"\x13selected_namespaces\x18\x12 \x03(\tR\x12selectedNamespaces\x12>\n" +
+	"\x1breport_unmanaged_namespaces\x18\x13 \x01(\bR\x19reportUnmanagedNamespaces\x1aT\n" +
 	"\x10SchemaFilesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12*\n" +
 	"\x05value\x18\x02 \x01(\v2\x14.tern.v1.SchemaFilesR\x05value:\x028\x01B\x14\n" +
@@ -6467,7 +6549,7 @@ const file_tern_proto_rawDesc = "" +
 	"\tShardPlan\x12\x14\n" +
 	"\x05shard\x18\x01 \x01(\tR\x05shard\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12.\n" +
-	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xb6\x03\n" +
+	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xf4\x03\n" +
 	"\fPlanResponse\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12'\n" +
 	"\x06engine\x18\x02 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
@@ -6477,7 +6559,9 @@ const file_tern_proto_rawDesc = "" +
 	"\x06shards\x18\x06 \x03(\v2\x12.tern.v1.ShardPlanR\x06shards\x12>\n" +
 	"\x0fexisting_copies\x18\a \x03(\v2\x15.tern.v1.ExistingCopyR\x0eexistingCopies\x12:\n" +
 	"\rexempt_tables\x18\b \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x122\n" +
-	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\"\xdb\x03\n" +
+	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\x12<\n" +
+	"\x1aignored_managed_namespaces\x18\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\"\x99\x04\n" +
 	"\x10PlanDiffResponse\x12'\n" +
 	"\x06engine\x18\x01 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
 	"\achanges\x18\x02 \x03(\v2\x15.tern.v1.SchemaChangeR\achanges\x12?\n" +
@@ -6487,7 +6571,9 @@ const file_tern_proto_rawDesc = "" +
 	"\x0fexisting_copies\x18\x06 \x03(\v2\x15.tern.v1.ExistingCopyR\x0eexistingCopies\x128\n" +
 	"\x18existing_copies_reported\x18\a \x01(\bR\x16existingCopiesReported\x122\n" +
 	"\x15unmatched_drop_tables\x18\b \x03(\tR\x13unmatchedDropTables\x12:\n" +
-	"\rexempt_tables\x18\t \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\"\xd6\x06\n" +
+	"\rexempt_tables\x18\t \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x12<\n" +
+	"\x1aignored_managed_namespaces\x18\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\"\xd6\x06\n" +
 	"\fApplyRequest\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12<\n" +
 	"\aoptions\x18\x02 \x03(\v2\".tern.v1.ApplyRequest.OptionsEntryR\aoptions\x12I\n" +
@@ -6590,7 +6676,7 @@ const file_tern_proto_rawDesc = "" +
 	"\veta_seconds\x18\x05 \x01(\x03R\n" +
 	"etaSeconds\x12)\n" +
 	"\x10cutover_attempts\x18\x06 \x01(\x05R\x0fcutoverAttempts\x120\n" +
-	"\x14last_cutover_attempt\x18\a \x01(\tR\x12lastCutoverAttemptJ\x04\b\b\x10\tR\x11ready_to_complete\"\x9a\x06\n" +
+	"\x14last_cutover_attempt\x18\a \x01(\tR\x12lastCutoverAttemptJ\x04\b\b\x10\tR\x11ready_to_complete\"\xcb\x06\n" +
 	"\rTableProgress\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1d\n" +
@@ -6618,7 +6704,8 @@ const file_tern_proto_rawDesc = "" +
 	"\tthrottled\x18\x11 \x01(\bR\tthrottled\x12'\n" +
 	"\x0fthrottle_reason\x18\x12 \x01(\tR\x0ethrottleReason\x12,\n" +
 	"\x0festimated_bytes\x18\x13 \x01(\x03H\x00R\x0eestimatedBytes\x88\x01\x01\x12*\n" +
-	"\x0eestimated_rows\x18\x14 \x01(\x03H\x01R\restimatedRows\x88\x01\x01B\x12\n" +
+	"\x0eestimated_rows\x18\x14 \x01(\x03H\x01R\restimatedRows\x88\x01\x01\x12/\n" +
+	"\x13constraints_removed\x18\x15 \x01(\bR\x12constraintsRemovedB\x12\n" +
 	"\x10_estimated_bytesB\x11\n" +
 	"\x0f_estimated_rows\"\xb4\x01\n" +
 	"\x15SettledControlRequest\x12\x1c\n" +

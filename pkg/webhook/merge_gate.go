@@ -19,6 +19,7 @@ import (
 	"os"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 const (
@@ -905,6 +907,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		HeadSHA:           &schemaResult.HeadSHA,
 		SchemaPath:        schemaResult.SchemaPath,
 		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
+		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
 		IgnoreTables:      schemaResult.IgnoreTables,
 		DropTables:        schemaResult.DropTables,
 		SourceTrusted:     true,
@@ -924,7 +927,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 
 	// Roll up every deployment's diff against the refreshed plan so drift on a
 	// non-primary deployment fails the check closed, exactly as at review time.
-	drift, _ := h.reviewTimeDrift(prCtx, planReq, planProto, planResp, repo, pr)
+	drift, driftPreview := h.reviewTimeDrift(prCtx, planReq, planProto, planResp, repo, pr)
 	drift.planOrder = planOrder
 	if drift.admissionErr != nil {
 		return h.blockCheckForFailedRefresh(prCtx, client, req, check,
@@ -980,6 +983,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		return nil
 	}
 	h.updateAggregateCheck(prCtx, client, repo, pr, sha)
+	h.postPlanCommentWhenReplanChanged(prCtx, client, req, schemaResult, planReq, planResp, drift, driftPreview)
 
 	h.logger.Info("merge gate re-planned sibling PR against the changed schema",
 		"apply_id", req.ApplyIdentifier, "repo", repo, "pr", pr, "head_sha", sha,
@@ -1098,7 +1102,7 @@ func (h *Handler) publishFailedClosedCheck(ctx context.Context, check *storage.C
 // recorded as completed.
 func (h *Handler) queueCheckRunCatchUp(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, installationID int64, publishErr error) error {
 	guid := synthesizedDeliveryGUID(check.Repository, check.PullRequest, check.HeadSHA, mergeGateCatchUpIdentity(req))
-	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, check.Repository, check.PullRequest, check.HeadSHA, installationID)
+	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, check.Repository, check.PullRequest, check.HeadSHA, installationID, nil)
 	if err != nil {
 		h.logger.Error("merge gate failed a sibling's stored check state closed, but its Check Run still shows the old result and no re-plan could be queued; the Check Run stays wrong until the PR is pushed or its SchemaBot check is re-run",
 			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
@@ -1554,12 +1558,26 @@ func isOriginatingChange(check *storage.Check, req *storage.MergeGateRequest) bo
 
 // mergeGateNote renders the attribution line appended to a refreshed
 // check's stored change summary, so the aggregate's Change column says why an
-// unchanged PR was re-planned. RequestedBy is caller-influenced text, so the
-// note is sanitized for markdown-table rendering and clamped to the column
-// width.
+// unchanged PR was re-planned. The requester is named as the person who drove
+// the apply, never the machine, as plain text: RequestedBy is
+// caller-influenced, so the text is sanitized for markdown-table rendering and
+// clamped to the column width.
 func mergeGateNote(req *storage.MergeGateRequest) string {
-	return sanitizeSummaryCell(fmt.Sprintf("re-planned: schema for %s in %s changed (apply %s by %s)",
-		req.DatabaseName, req.Environment, req.ApplyIdentifier, req.RequestedBy))
+	note := fmt.Sprintf("re-planned: schema for %s in %s changed (apply %s", req.DatabaseName, req.Environment, req.ApplyIdentifier)
+	if requester := requesterText(req.RequestedBy); requester != "" {
+		note += " by " + requester
+	}
+	return sanitizeSummaryCell(note + ")")
+}
+
+// requesterText names the person behind a stored caller as plain text for a
+// table cell, in the same wording as the PR comments
+// (templates.CallerAttribution). A backtick in the name is neutralized so it
+// cannot open a code span.
+func requesterText(storedCaller string) string {
+	return templates.CallerAttribution(storedCaller, func(name string) string {
+		return strings.ReplaceAll(name, "`", "'")
+	})
 }
 
 // appendRefreshNote joins a plan's own change summary with the refresh

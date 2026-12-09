@@ -21,6 +21,8 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -141,7 +143,7 @@ func TestLogEmitter_EmitApplySummaryCountsCancelledAndReverted(t *testing.T) {
 	}
 
 	plain := stripANSI(captureOutput(t, func() {
-		e.emitApplySummary(state.Apply.Cancelled, tableStates, time.Now(), "")
+		e.emitApplySummary(state.Apply.Cancelled, tableStates, time.Now(), time.Time{}, time.Time{}, "")
 	}))
 
 	assert.Contains(t, plain, "Apply cancelled")
@@ -277,7 +279,7 @@ func TestProgressPoller_FailsAfterConsecutiveTransientFailures(t *testing.T) {
 	require.Error(t, err)
 	var connErr *client.ConnectionError
 	require.ErrorAs(t, err, &connErr)
-	assert.Contains(t, err.Error(), "fetch progress for apply "+scriptedApplyID+": 10 consecutive attempts failed")
+	assert.Contains(t, err.Error(), "could not fetch progress for apply "+scriptedApplyID+" after 10 consecutive attempts")
 	assert.Contains(t, err.Error(), "this watch does not affect the apply; watch it again with 'schemabot progress "+scriptedApplyID+"'")
 	assert.Len(t, *waits, maxConsecutiveProgressFailures-1)
 	assert.Equal(t, maxConsecutiveProgressFailures-1, strings.Count(out, "Progress unavailable, retrying"))
@@ -388,8 +390,9 @@ func TestProgressPoller_FailsImmediatelyOnPermanentError(t *testing.T) {
 
 	_, err := poller.next(func(progressRetry) { t.Fatal("a permanent error must not be retried") })
 
-	require.ErrorIs(t, err, notFound)
-	assert.EqualError(t, err, "fetch progress for apply "+scriptedApplyID+": apply not found")
+	var missing *NotFoundError
+	require.ErrorAs(t, err, &missing, "an apply the server does not know is the CLI's own not-found answer")
+	assert.Contains(t, missing.Message, `no schema change found for apply "`+scriptedApplyID+`" on this server`)
 	assert.Empty(t, *waits)
 }
 
@@ -664,4 +667,27 @@ func TestProgressRetryWait_LargerOfBodyAndHeaderDelayWins(t *testing.T) {
 			assert.Equal(t, tc.want, progressRetryWait(limited, 1))
 		})
 	}
+}
+
+// A watch of an apply the server has no record of ends at once, with no retry,
+// on the CLI's own not-found sentence. The sentence names the status command
+// under the name this run was invoked as, here a host binary that wraps the
+// CLI, whatever command the server's own wording points at.
+func TestWatchOfAnUnknownApplyNamesTheRenamedStatusCommand(t *testing.T) {
+	previous := cliname.Name()
+	cliname.Set("acme schemabot")
+	t.Cleanup(func() { cliname.Set(previous) })
+	poller, waits := proxiedProgressPoller(t, proxyResponse{
+		status: http.StatusNotFound,
+		body:   `{"error":"no schema change found for apply \"` + scriptedApplyID + `\" on this server; check the ID against the applies schemabot status lists","error_code":"not_found"}`,
+	})
+
+	var err error
+	captureOutput(t, func() { err = watchApplyProgressLog(poller, time.Hour) })
+
+	require.Error(t, err)
+	message, spoken := usermsg.Of(err)
+	require.True(t, spoken, "the not-found answer is SchemaBot's own sentence: %v", err)
+	assert.Equal(t, `no schema change found for apply "`+scriptedApplyID+`" on this server; check the ID against the applies acme schemabot status lists.`, message)
+	assert.Empty(t, *waits, "an apply the server does not know is not retried")
 }

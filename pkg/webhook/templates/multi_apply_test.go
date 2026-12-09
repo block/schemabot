@@ -663,6 +663,9 @@ func targetDetail(database, taskStatus, ddl string, copied int64) *ApplyStatusCo
 
 const addNote = "ALTER TABLE `orders` ADD COLUMN `note` text"
 
+// addNoteShown is addNote as the comment lays it out.
+const addNoteShown = "ALTER TABLE `orders`\n    ADD COLUMN `note` text"
+
 // A deployment that addresses several targets renders as one section, the way
 // the sharded comment renders a keyspace: the <summary> line counts its targets
 // by status, each table is one line aggregated across the targets, and the DDL
@@ -685,7 +688,7 @@ func TestRenderMultiDeploymentApplyComment_RollsUpADeploymentsTargets(t *testing
 	assert.Contains(t, out, "**Targets**: 1 completed, 3 running\n")
 	assert.Contains(t, out, "- 🔄 `primary` — 1 completed, 2 running (3 targets)\n- 🔄 `eu-west` — running table copy\n")
 	assert.Contains(t, out, "<details open>\n<summary>🔄 primary — 1 completed, 2 running (3 targets)</summary>\n<dl><dd>\n\n")
-	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(53)+" 53.33%\n\n```sql\nALTER TABLE `orders` ADD COLUMN `note` text;\n```\n"+
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(53)+" 53.33%\n\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n"+
 		"- Rows: 1,600 / 3,000 · ETA: "+ui.FormatETA(420)+"\n"+
 		"- Targets: 3 (2 copying, 1 complete)\n  - ✓ `testapp-001`: 1,000 rows\n  - ◉ `testapp-002`: 42.00% · 420 / 1,000 rows\n  - ◉ `testapp-003`: 18.00% · 180 / 1,000 rows\n")
 
@@ -714,8 +717,8 @@ func TestRenderMultiDeploymentApplyComment_RolledUpTargetsDivergeByChange(t *tes
 		nil,
 	)
 
-	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**targets `testapp-001`, `testapp-003`**\n```sql\nALTER TABLE `orders` ADD COLUMN `note` text;\n```\n")
-	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**target `testapp-002`**\n```sql\nALTER TABLE `orders` ADD INDEX `idx_note`(`note`);\n```\n")
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**targets `testapp-001`, `testapp-003`**\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n")
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**target `testapp-002`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note`(`note`);\n```\n")
 	assert.NotContains(t, out, "####", "lines replace the per-group headings")
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `note`"))
 	assert.Equal(t, 1, strings.Count(out, "ADD INDEX `idx_note`"))
@@ -743,8 +746,8 @@ func TestRenderMultiDeploymentApplyComment_WideTargetSubsetKeepsItsNames(t *test
 	}
 	out := renderTargets(presentation.Derive(ops), details...)
 
-	assert.Contains(t, out, "<details>\n<summary><b>9 of 10 targets</b></summary>\n\n"+strings.Join(names, ", ")+"\n\n</details>\n\n```sql\nALTER TABLE `orders` ADD COLUMN `note` text;\n```\n")
-	assert.Contains(t, out, "**target `testapp-010`**\n```sql\nALTER TABLE `orders` ADD INDEX `idx_note`(`note`);\n```\n")
+	assert.Contains(t, out, "<details>\n<summary><b>9 of 10 targets</b></summary>\n\n"+strings.Join(names, ", ")+"\n\n</details>\n\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n")
+	assert.Contains(t, out, "**target `testapp-010`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note`(`note`);\n```\n")
 }
 
 // Rolled-up targets that run different DDL each point a cut block at the
@@ -1758,7 +1761,7 @@ func TestRenderMultiDeploymentApplySummaryComment_SoleMultiTargetUnfinishedStays
 
 			out := RenderMultiDeploymentApplySummaryComment(data)
 			assert.Contains(t, out, "**`orders`**:")
-			assert.Contains(t, out, addNote)
+			assert.Contains(t, out, addNoteShown)
 			assert.NotContains(t, out, "Apply details", "a %s rollout does not fold its table lines:\n%s", tc.ended, out)
 		})
 	}
@@ -2297,7 +2300,7 @@ func TestRenderMultiDeploymentApplyComment_StoppedRolloutTableNotBegunReadsStopp
 	}
 	out := renderTargets(model, detail("testapp_001", 300), detail("testapp_002", 400))
 
-	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped (not started)\n\n```sql\nALTER TABLE `refunds` ADD COLUMN `note` text;\n```\n\n", "%s", out)
+	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped (not started)\n\n```sql\nALTER TABLE `refunds`\n    ADD COLUMN `note` text;\n```\n\n", "%s", out)
 	assert.Contains(t, out, "- Targets: 2 (2 stopped)\n  - ○ `testapp-001`: stopped at 30.00% · 300 / 1,000 rows\n", "%s", out)
 	assert.NotContains(t, out, "Queued", "%s", out)
 	assert.NotContains(t, out, "queued", "%s", out)
@@ -2325,7 +2328,7 @@ func TestRenderMultiDeploymentApplyComment_StoppedRolloutTableWithACancelledTarg
 	}
 	out := renderTargets(model, detail("testapp_001", state.Task.Pending), detail("testapp_002", state.Task.Cancelled))
 
-	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped\n", "%s", out)
+	assert.Contains(t, out, "**`refunds`**: ⏹️ Stopped (not started)\n", "%s", out)
 	assert.Contains(t, out, "- Targets: 2 (1 stopped, 1 cancelled)\n  - ○ `testapp-001`: stopped\n  - ○ `testapp-002`: cancelled\n", "%s", out)
 }
 
@@ -2515,7 +2518,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_003", queued),
 			trips("testapp_004", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 2 of 4 targets · 2 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 2 of 4 targets · 2 not started\n", "%s", out)
 		assert.NotContains(t, out, "(not started)", "%s", out)
 	})
 	t.Run("a target that began without reporting rows", func(t *testing.T) {
@@ -2523,7 +2526,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_001", TableProgressData{Status: state.Task.Cancelled, Started: true}),
 			trips("testapp_002", TableProgressData{Status: state.Task.Cancelled}),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 1 of 2 targets · 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 1 of 2 targets · 1 not started\n", "%s", out)
 	})
 	t.Run("some targets completed first", func(t *testing.T) {
 		out := renderTargets(cancelledTargets(3),
@@ -2531,14 +2534,14 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_002", midCopy),
 			trips("testapp_003", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled on 1 of 3 targets · 1 complete, 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled on 1 of 3 targets · 1 complete, 1 not started\n", "%s", out)
 	})
 	t.Run("no target began it", func(t *testing.T) {
 		out := renderTargets(cancelledTargets(2),
 			trips("testapp_001", TableProgressData{Status: state.Task.Cancelled}),
 			trips("testapp_002", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled (not started)\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled (not started)\n", "%s", out)
 	})
 	// A failure cancels only the tasks queued behind it on its own target, so
 	// while the rollout runs on, a target that was not cancelled is still
@@ -2555,7 +2558,7 @@ func TestRenderMultiDeploymentApplyComment_CancelledRolloutCountsTheTargetsItSto
 			trips("testapp_002", TableProgressData{Status: state.Task.Cancelled}),
 			trips("testapp_003", queued),
 		)
-		assert.Contains(t, out, "**`trips`**: ⊘ Cancelled · 1 complete, 1 queued, 1 not started\n", "%s", out)
+		assert.Contains(t, out, "**`trips`**: 🚫 Cancelled · 1 complete, 1 queued, 1 not started\n", "%s", out)
 	})
 }
 

@@ -13,13 +13,13 @@ import (
 	"github.com/block/pg-sprite/pkg/preflight"
 	"github.com/block/pg-sprite/pkg/router"
 	"github.com/block/pg-sprite/pkg/schemadiff"
-	pgstatement "github.com/block/pg-sprite/pkg/statement"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 )
 
@@ -118,8 +118,8 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 			assert.Empty(t, changes[i].ExecutionMode, "a native label addition runs on the engine's default path")
 			assert.Empty(t, changes[i].ModeReason)
 		}
-		assert.Equal(t, []string{"Rollback keeps the label `'paid'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[0].Notes)
-		assert.Equal(t, []string{"Rollback keeps the label `'delivered'` on `order_status`: PostgreSQL can't remove an enum label."}, changes[1].Notes)
+		assert.Equal(t, []string{presentation.RollbackKeepsLabelNote}, changes[0].Notes)
+		assert.Equal(t, []string{presentation.RollbackKeepsLabelNote}, changes[1].Notes)
 	})
 
 	t.Run("a native create is executable", func(t *testing.T) {
@@ -132,7 +132,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 			Table:     "order_status",
 			Operation: ddl.StatementCreateType,
 			DDL:       "CREATE TYPE public.order_status AS ENUM ('new', 'shipped')",
-			Notes:     []string{"Rollback keeps the type `order_status`: a rollback reverses only table changes."},
+			Notes:     []string{presentation.RollbackKeepsTypeNote},
 		}}, changes)
 		assert.True(t, createsEnumType(changes))
 	})
@@ -145,7 +145,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `creating enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `creating enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 
 	t.Run("a label addition routed elsewhere is blocked", func(t *testing.T) {
@@ -156,7 +156,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `adding label 'paid' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 
 	t.Run("a label that does not print on one line reads as an escape string", func(t *testing.T) {
@@ -167,7 +167,7 @@ func TestEnumTypeChangesTakeThePlannerVerdict(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, changes, 1)
 		assert.Equal(t, engine.ExecutionModeBlocked, changes[0].ExecutionMode)
-		assert.Equal(t, `adding label E'paid\nlate\tback\\slash' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[0].ModeReason)
+		assert.Equal(t, `adding label E'paid\nlate\tback\\slash' to enum type "order_status" needs an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[0].ModeReason)
 	})
 }
 
@@ -470,41 +470,12 @@ func TestEnumLabelLiteral(t *testing.T) {
 	}
 }
 
-// The label and the type come from the PR's schema files, so the note puts
-// each in a code span sized past any backtick run inside it, the label as the
-// SQL literal the statement uses. A label that reads as a mention, a link, or
-// a fence, and a type name holding a backtick, then render as written.
-func TestEnumStepRollbackNoteQuotesTheLabel(t *testing.T) {
-	for name, tc := range map[string]struct {
-		statement, typeName, want string
-	}{
-		"quote": {
-			statement: "ALTER TYPE public.mood ADD VALUE 'it''s fine'",
-			typeName:  "mood",
-			want:      "Rollback keeps the label `'it''s fine'` on `mood`: PostgreSQL can't remove an enum label.",
-		},
-		"mention and link": {
-			statement: "ALTER TYPE public.mood ADD VALUE '@octocat [x](https://example.com)'",
-			typeName:  "mood",
-			want:      "Rollback keeps the label `'@octocat [x](https://example.com)'` on `mood`: PostgreSQL can't remove an enum label.",
-		},
-		"fence on a new line": {
-			statement: "ALTER TYPE public.mood ADD VALUE E'ok\\n```\\n**bold**'",
-			typeName:  "mood",
-			want:      "Rollback keeps the label ```` E'ok\\n```\\n**bold**' ```` on `mood`: PostgreSQL can't remove an enum label.",
-		},
-		"backtick in the type name": {
-			statement: "ALTER TYPE public.\"mo`od\" ADD VALUE 'ok'",
-			typeName:  "mo`od",
-			want:      "Rollback keeps the label `'ok'` on `` \"mo`od\" ``: PostgreSQL can't remove an enum label.",
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			parsed, err := pgstatement.ParseOne(tc.statement)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, enumStepRollbackNote(tc.typeName, ddl.StatementAlterType, parsed))
-		})
-	}
+// Every created type and every added label carries one wording, which the
+// statement above it completes, so a plan that creates many types or adds
+// many labels can say it once.
+func TestEnumStepRollbackNote(t *testing.T) {
+	assert.Equal(t, presentation.RollbackKeepsTypeNote, enumStepRollbackNote(ddl.StatementCreateType))
+	assert.Equal(t, presentation.RollbackKeepsLabelNote, enumStepRollbackNote(ddl.StatementAlterType))
 }
 
 // The label a kept enum label addition names is quoted as the SQL string

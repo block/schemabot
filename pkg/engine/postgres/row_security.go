@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/block/pg-sprite/pkg/diffplan"
 	"github.com/block/pg-sprite/pkg/executor"
@@ -22,8 +23,15 @@ import (
 // are handled separately as atomic operations before reaching this function.
 // newEnumTypes are the enum types the same plan creates, which the planner
 // creates on its scratch schema first so a column of one binds to it.
+// alteredEnumTypes are the enum types the same plan adds labels to, which
+// the planner creates on its scratch schema with the labels added, so a
+// default, index predicate, or CHECK that names a new label binds to it.
+// The plan's label additions lead the namespace and each commits before the
+// table changes run, as PostgreSQL requires before a new label can be used.
+// A caller passes them only after the plan against the live types failed
+// (see planWithAddedLabels).
 // INV: RV-4 — refuse unsupported changes before apply admission.
-func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (plan.Report, string, error) {
+func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace string, desired statement.DesiredSchema, reachReader *foreignKeyReachReader, newEnumTypes, alteredEnumTypes []statement.DesiredEnumType, newTables []statement.DesiredSchema) (plan.Report, string, error) {
 	reach, err := reachReader.read(ctx)
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w", desired.Table(), err)
@@ -34,7 +42,7 @@ func planPostgresDefinition(ctx context.Context, pool *pgxpool.Pool, namespace s
 	// Table-only declarations manage structure, not row security. This keeps
 	// existing files and pre-RLS rollback baselines compatible; the ordinary
 	// planner leaves live policies and settings unchanged.
-	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas(), NewEnumTypes: newEnumTypes, NewTables: newTables})
+	report, err := diffplan.Plan(ctx, pool, diffplan.Request{Schema: namespace, Desired: desired, ForeignKeySchemas: reach.schemas(), NewEnumTypes: newEnumTypes, AlteredEnumTypes: alteredEnumTypes, NewTables: newTables})
 	if err != nil {
 		return plan.Report{}, desired.Table(), fmt.Errorf("plan PostgreSQL table %q: %w%s", desired.Table(), err, referencedTableRemedy(err))
 	}
@@ -90,7 +98,10 @@ func planRowSecurityTableDefinition(ctx context.Context, pool *pgxpool.Pool, nam
 // pg-sprite keeps the closed set of these refusals in its migrate package,
 // which also carries its schema change runner, so the sentinels are named here
 // until a lighter pg-sprite package exports a predicate over that set.
-func plannerRefusal(namespace, filename string, err error) error {
+//
+// object names the refused file's object with its kind, such as `table "users"`
+// or `enum type "status"`, for a refusal that has to say which it is.
+func plannerRefusal(namespace, filename, object string, err error) error {
 	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		slog.Info("PostgreSQL plan refused: the connected role lacks a grant planning needs",
 			"namespace", namespace, "file", filename,
@@ -123,6 +134,26 @@ func plannerRefusal(namespace, filename string, err error) error {
 		problems := []engine.PlanProblem{unsupportedChangeProblem(namespace+"/"+filename, unsupported)}
 		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
 	}
+	if errors.Is(err, preflight.ErrSchemaNotFound) {
+		// The planner checks the schema before it plans a new table, and
+		// before it orders the new tables a file's foreign keys reach. A
+		// schema the target lacks is supplied before anything is planned in
+		// it, and it does not change how a file in another schema plans, so
+		// it is listed as a problem of the file and the other files plan.
+		slog.Info("PostgreSQL plan refused: the schema a schema file's table would go in does not exist on the target",
+			"namespace", namespace, "file", filename, "error", wrapped)
+		problems := []engine.PlanProblem{{File: namespace + "/" + filename, Message: missingSchemaMessage(namespace, object)}}
+		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
+	}
+	if message, ok := rowSecurityFileMessage(err); ok {
+		// A file's row security that cannot be planned as written is fixed
+		// in that file, and it does not change how another file plans, so it
+		// is listed as a problem of that file and the other files plan.
+		slog.Info("PostgreSQL plan refused: a schema file's row security cannot be planned as written",
+			"namespace", namespace, "file", filename, "error", wrapped)
+		problems := []engine.PlanProblem{{File: namespace + "/" + filename, Message: message}}
+		return &engine.PlanRefusedError{Err: &engine.PlanProblemsError{Problems: problems, Causes: []error{wrapped}}, Problems: problems}
+	}
 	switch {
 	case errors.Is(err, statement.ErrMultipleCreateTables),
 		errors.Is(err, statement.ErrDisallowedStatement),
@@ -142,14 +173,43 @@ func plannerRefusal(namespace, filename string, err error) error {
 		errors.Is(err, errForeignKeyIntoMissingSchema),
 		errors.Is(err, schemadiff.ErrDesiredStatementRejected),
 		errors.Is(err, schemadiff.ErrNonExtensionObject),
-		errors.Is(err, executor.ErrPolicyRecursion),
-		errors.As(err, new(*removedRowSecurityError)):
+		errors.Is(err, executor.ErrPolicyRecursion):
 		return &engine.PlanRefusedError{Err: wrapped}
 	}
 	if refusal := planningPrivilegeRefusal(namespace, filename, wrapped); refusal != nil {
 		return &engine.PlanRefusedError{Err: refusal}
 	}
 	return wrapped
+}
+
+// missingSchemaMessage is the text of a refusal of a file whose object, named
+// with its kind as the blocked reasons name it, would go in a schema the target
+// does not have.
+func missingSchemaMessage(namespace, object string) string {
+	return fmt.Sprintf("the schema %s that would hold %s does not exist on the target; create the schema first.", quoteName(namespace), object)
+}
+
+// rowSecurityFileMessage is the text of a refusal of a file's row security
+// as written: a table shape the row security path cannot manage, a file that
+// changes the row security and the table together, or a file that stops
+// declaring row security SchemaBot applied. Each names the table and what to
+// change in its own words. It follows the file's name mid-sentence, so it
+// keeps its lower case and only gains a period.
+func rowSecurityFileMessage(err error) (string, bool) {
+	var message string
+	if shape, ok := errors.AsType[*rowSecurityShapeError](err); ok {
+		message = shape.Error()
+	} else if mixed, ok := errors.AsType[*mixedRowSecurityChangeError](err); ok {
+		message = mixed.Error()
+	} else if removed, ok := errors.AsType[*removedRowSecurityError](err); ok {
+		message = removed.Error()
+	} else {
+		return "", false
+	}
+	if !strings.HasSuffix(message, ".") {
+		message += "."
+	}
+	return message, true
 }
 
 // planningPrivilegeError is a schema file the planning role cannot plan for

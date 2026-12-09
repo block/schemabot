@@ -68,6 +68,7 @@ nav:
       - ai-agents.md
   - Databases:
       - engines.md
+      - building-blocks.md
       - mysql.md
       - postgresql.md
       - vitess.md
@@ -123,6 +124,9 @@ extra:
     engines.md: >-
       How SchemaBot runs a schema change on each database, and what each
       engine supports: progress, throttling, cutover, stop, and rollback.
+    building-blocks.md: >-
+      Use Spirit for MySQL and pg-sprite for PostgreSQL on their own, as a CLI
+      or a Go library, and add SchemaBot when you want the workflow around them.
     mysql.md: >-
       Online MySQL schema changes with Spirit: instant DDL where possible,
       online table copies otherwise, throttling, cutover, and primary key

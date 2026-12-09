@@ -241,7 +241,7 @@ func TestPauseWithALostReplyReleasesTheGaugeOnce(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, state.Apply.FailedRetryable, drive.State, "the drive adopts the pause storage holds")
-				assert.True(t, hasLogMessageContaining(logs.logs, "Apply paused for operator retry"), "the retry is recorded in the apply log")
+				assert.True(t, hasLogMessageContaining(logs.logs, "Apply will retry"), "the retry is recorded in the apply log")
 			}
 			assert.Len(t, observer.progress, tt.wantProgress)
 			assert.Equal(t, tt.wantDelta, activeAppliesDelta(t, reader))

@@ -29,6 +29,30 @@ const ApplyLeaseStaleAfter = time.Minute
 // locks.
 const MaxApplyLogPurgeBatch = 10000
 
+// ApplyLogPurgeCursor marks how far a run of
+// ApplyLogStore.DeleteForSettledAppliesOlderThan calls has walked through the
+// settled applies, in the order the purge takes them. It names the last apply
+// whose eligible log entries the walk has finished with, so the next call
+// starts after it instead of probing every apply it has already emptied.
+//
+// The zero value starts the walk at the apply that settled longest ago. A
+// caller passes back the cursor the previous call returned and otherwise treats
+// it as opaque. Applies whose entries only became eligible behind the cursor,
+// such as one a driver still leased when the walk passed it, are found by the
+// next walk that starts from the zero value, so a caller goes back to the zero
+// value once a walk reaches the end.
+type ApplyLogPurgeCursor struct {
+	CompletedAt time.Time
+	State       string
+	ApplyID     int64
+}
+
+// IsStart reports whether the cursor starts the walk at the apply that settled
+// longest ago.
+func (c ApplyLogPurgeCursor) IsStart() bool {
+	return c.ApplyID == 0
+}
+
 // ApplyDriveStallAfter bounds how long a drive may go without mirroring any
 // task progress to storage before its driver presumes the drive goroutine is
 // wedged and cancels the run. A healthy drive's poll loop writes every task row
@@ -146,6 +170,15 @@ type Storage interface {
 	// ArtifactReleases returns the artifact releases that left a constraint
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
+
+	// WriteCutoff returns a time on the database's clock that splits row
+	// writes by their updated_at: a row whose updated_at is before the
+	// returned time was last written before WriteCutoff returned, and a write
+	// that starts after it returns stamps updated_at at or after it. Where
+	// writes stamp updated_at more coarsely than the clock, it waits for the
+	// clock to reach the next stamp value, so it can take up to one stamp
+	// interval.
+	WriteCutoff(ctx context.Context) (time.Time, error)
 
 	// Ping verifies the database connection is alive.
 	Ping(ctx context.Context) error
@@ -379,6 +412,15 @@ type CheckStore interface {
 	// exists for the target.
 	MarkCancelledApplyFailed(ctx context.Context, check *Check, apply *Apply) (bool, error)
 
+	// ClearOutcomePublishToken records that the apply outcome the row's
+	// OutcomePublishToken names is owed no further publish: the GitHub Check
+	// Run shows it, or nothing gates the PR on it. It clears the token
+	// only while the row still carries the one given, so an outcome written
+	// after the caller read the row stays owed. Stored check state is
+	// otherwise unchanged, updated_at included. Returns true when the token
+	// was cleared.
+	ClearOutcomePublishToken(ctx context.Context, check *Check, token string) (bool, error)
+
 	// Get returns stored check state by its unique key (PR + env + database), or nil if not found.
 	Get(ctx context.Context, repo string, pr int, environment, dbType, database string) (*Check, error)
 
@@ -472,12 +514,13 @@ type CheckStore interface {
 	ListRemovableOnPRClose(ctx context.Context, repo string, pr int, merged bool) ([]*Check, error)
 
 	// DeleteListedIfUnchanged deletes each row ListRemovableOnPRClose listed
-	// only while every column it was listed with, updated_at included, is
-	// unchanged, and returns the rows it kept because they were written since
-	// the listing. A row is compared and deleted under its row lock, so a
-	// write after the comparison cannot be deleted. A listed row already gone
-	// is neither deleted nor kept, and a row inserted since the listing is
-	// never touched.
+	// only while every column it was listed with, updated_at and the write
+	// revision included, is unchanged, and returns the rows it kept because
+	// they were written since the listing, even when a write stored the values
+	// the row already held. A row is compared and deleted under its row lock,
+	// so a write after the comparison cannot be deleted. A listed row already
+	// gone is neither deleted nor kept, and a row inserted since the listing
+	// is never touched.
 	DeleteListedIfUnchanged(ctx context.Context, listed []*Check) (kept []*Check, err error)
 }
 
@@ -877,6 +920,41 @@ type WebhookEventStore interface {
 	// the record, since the reopened delivery runs afresh.
 	RecordQuotaWaitNote(ctx context.Context, id int64, leaseToken string) (bool, error)
 
+	// RecordCommandPlan records the plan a PR comment command pinned on a
+	// lock while driving this delivery, and clears any comment progress, since
+	// a newly recorded plan has no comment yet. The caller records it after
+	// pinning and before posting the plan comment. FindNext and
+	// GetByDeliveryID return what was recorded as the event's
+	// CommandProgress, so a later attempt at the delivery can compare it with
+	// the live lock instead of planning again. The record is a hint to check
+	// against the live lock, not proof the pin still holds. The write is
+	// guarded by the lease token: it returns ErrWebhookEventLeaseLost when the
+	// token is stale, leaving the row unchanged, and ErrWebhookEventNotFound
+	// when the row is gone. The record belongs to the delivery's current
+	// receipt: after a Redeliver reopen it is no longer returned, since the
+	// reopened delivery runs afresh, even when the pod that reopened it left
+	// the record on the row.
+	RecordCommandPlan(ctx context.Context, id int64, leaseToken string, plan WebhookCommandPlan) error
+
+	// MarkCommandCommentPosting records that the command is about to post
+	// its plan comment. The caller posts only after it returns nil. The
+	// lease token guard stops an attempt from posting once another driver has
+	// claimed the delivery, but it narrows the window for a double post rather
+	// than closing it: an attempt whose lease expired before anyone reclaimed
+	// the delivery still passes the guard, and an attempt that loses its lease
+	// after the guard still posts. It returns ErrWebhookEventLeaseLost when
+	// the token is stale, ErrWebhookCommandPlanNotRecorded when no plan is
+	// recorded for the delivery's current receipt, leaving the row unchanged
+	// in both cases, and ErrWebhookEventNotFound when the row is gone. The
+	// record precedes the post, so it means a post was attempted, not that a
+	// comment reached the PR.
+	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string) error
+
+	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
+	// command posted. It is guarded like MarkCommandCommentPosting and
+	// returns the same errors.
+	MarkCommandCommentPosted(ctx context.Context, id int64, leaseToken string, commentID int64) error
+
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the
 	// delivery can never succeed for its head, so no retry, reconciler
 	// synthesis, or attempt-budget reset may revive it. The row counts as head
@@ -915,9 +993,10 @@ type WebhookEventStore interface {
 
 	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
 	// state (WebhookEventStatesTerminal) and were received more than age ago,
-	// oldest first, and returns how many it deleted. It never deletes a pending,
-	// processing, or retryable row, however old. The cutoff is measured on the
-	// database clock, so clock skew between server pods cannot move it. A caller
+	// oldest first after the cursor after, and returns how many it deleted. It
+	// never deletes a pending, processing, or retryable row, however old. The
+	// cutoff is measured on the database clock, so clock skew between server
+	// pods cannot move it. A caller
 	// that wants to drain a backlog calls it repeatedly until it returns fewer
 	// rows than limit. A short count can also mean another caller deleted part
 	// of the same page or a redelivery reopened a row in it, so a sweep runs
@@ -942,7 +1021,17 @@ type WebhookEventStore interface {
 	// that cover nothing (failed outside its cool-off, failed synthesized,
 	// superseded, other event types or actions, rows with no pull request) are
 	// deleted on age alone.
-	DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error)
+	//
+	// The call reads only rows after the cursor after, and returns the cursor to
+	// pass to the next call: the last row it selected to delete, or the zero
+	// value when it selected fewer than limit rows, because the walk has
+	// reached the end and WebhookEventPurgeCursor says why the next walk starts
+	// from the oldest row. Rows received in the same instant are taken in id
+	// order, so a run of calls takes each of them once. A call that selected a
+	// full page but deleted fewer rows, because a redelivery or a concurrent
+	// purge took some of them in the meantime, still returns its last row, so
+	// a caller passes back whatever cursor the call returned.
+	DeleteTerminalOlderThan(ctx context.Context, age time.Duration, limit int, after WebhookEventPurgeCursor) (int64, WebhookEventPurgeCursor, error)
 
 	// CountTerminalOlderThan returns how many rows DeleteTerminalOlderThan
 	// would be free to delete for the same age: terminal rows received more than
@@ -1691,6 +1780,20 @@ type ApplyStore interface {
 	// recently updated first.
 	FindTerminalWithInProgressCheck(ctx context.Context, limit int) ([]*Apply, error)
 
+	// FindTerminalWithUnpublishedCheck returns GitHub-backed applies in a
+	// terminal state (stopped excluded) that are the newest apply for a
+	// target whose completed stored check state still carries an
+	// OutcomePublishToken: the outcome is stored, but no aggregate fold is
+	// known to have published it on the GitHub Check Run. A row qualifies
+	// once it has gone unchanged for settledFor, so a publisher still
+	// delivering the outcome is not raced, and only within
+	// UnpublishedOutcomeLookback of that write. Zero settledFor disables the
+	// floor. Returns at most limit applies with an ID above afterApplyID, in
+	// ID order, so a caller that passes the last ID of a full page and zero
+	// after a short one gives every owed row a turn, however many keep
+	// failing to publish. Zero afterApplyID starts from the first.
+	FindTerminalWithUnpublishedCheck(ctx context.Context, settledFor time.Duration, afterApplyID int64, limit int) ([]*Apply, error)
+
 	// GetByPR returns all applies for a PR.
 	GetByPR(ctx context.Context, repo string, pr int) ([]*Apply, error)
 
@@ -2177,9 +2280,17 @@ const SummaryClaimStaleAfter = 2 * time.Minute
 // during a long GitHub outage still be posted once GitHub recovers.
 const MissingSummaryLookback = 24 * time.Hour
 
+// UnpublishedOutcomeLookback is how long after its outcome was stored a check
+// whose GitHub Check Run never showed that outcome stays eligible for terminal
+// check reconciliation. The window lets the outcome publish once a long GitHub
+// outage ends. Past it the Check Run keeps what it last showed, which for a
+// finished apply is still "in progress" and still blocks merge, until the next
+// fold of the PR's aggregate.
+const UnpublishedOutcomeLookback = 24 * time.Hour
+
 // PlanCommentStore tracks plan comments posted on PRs so a newer plan comment
 // for the same database can retire the ones it supersedes — minimizing a
-// comment whose head an apply owns, deleting one no apply acted on. Rows exist
+// comment an apply acted on, deleting one no apply acted on. Rows exist
 // only for comments actually posted; minimized_at and deleted_at are set only
 // after the corresponding GitHub call succeeded, so an unretired row is always
 // retried by the next supersede.
@@ -2196,6 +2307,13 @@ type PlanCommentStore interface {
 	// ascending. The caller decides which of them a newly posted comment
 	// supersedes.
 	ListUnretiredForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
+
+	// ListForSlot returns every comment recorded for a (repository,
+	// pull_request, database) slot, minimized and deleted ones included,
+	// ordered by id ascending. A caller reconstructing which comment the PR
+	// showed at an earlier moment needs the comments retired since, with the
+	// times they were retired.
+	ListForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
 
 	// ListUnretiredForRepoPR returns the comments neither minimized nor
 	// deleted for a whole pull request, across every database, ordered by id
@@ -2627,7 +2745,16 @@ type ApplyLogStore interface {
 	// the same age cuts at the same instant on every pod. A non-positive age or
 	// limit, or a limit above MaxApplyLogPurgeBatch, is an error and deletes
 	// nothing.
-	DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int) (int64, error)
+	//
+	// The call reads only applies after the cursor after, and returns the cursor
+	// to pass to the next call: the last apply it finished with, or after itself
+	// when it finished with none. Applies that settled in the same second are
+	// taken in a fixed order, so a run of calls takes each of them once. A call
+	// that deletes fewer than limit entries either found nothing more to take
+	// after the cursor or lost some entries to a driver that claimed their apply
+	// in the meantime. Either way a caller can start again from the zero value,
+	// and ApplyLogPurgeCursor says why it should.
+	DeleteForSettledAppliesOlderThan(ctx context.Context, age time.Duration, limit int, after ApplyLogPurgeCursor) (int64, ApplyLogPurgeCursor, error)
 
 	// CountForSettledAppliesOlderThan returns how many log entries
 	// DeleteForSettledAppliesOlderThan would be free to delete for the same age,
@@ -2650,6 +2777,11 @@ type ControlRequestStore interface {
 	// returned with alreadyPending=true. Re-arming a settled request keeps the
 	// operator command it carries (ApplyControlRequest.ControlCommandID), so a
 	// later re-send of that command still finds the request settled by it.
+	// Re-arming a stop request keeps the later of the two stops' sent times
+	// (WithStopSentAt). A start it would record is refused with
+	// ErrStartSentBeforeLatestStop when ctx carries the start's sent time
+	// (WithStartSentAt) and the apply's stop request refuses it
+	// (ApplyControlRequest.RefusesStartSentAt).
 	RequestPending(ctx context.Context, req *ApplyControlRequest) (*ApplyControlRequest, bool, error)
 
 	// RequestPendingCommand records req as RequestPending does, for the
@@ -2679,7 +2811,13 @@ type ControlRequestStore interface {
 	// pending when operationLease is set and an operation was already claimed,
 	// so the drive that claimed it stands down. operationLease reports whether
 	// the apply's operations are driven under their own leases (see
-	// tern.ApplyDrivesUnderOperationLease).
+	// tern.ApplyDrivesUnderOperationLease). With no start queued, the outcome
+	// is QueuedStartNone and, under the same lock, the stop's sent time is
+	// recorded on the apply's stop request, so a start sent before it is
+	// refused: a stop request that failed, or none at all, is recorded
+	// completed, and one already in effect takes only the later sent time. A
+	// stop that carries no sent time, or a freeze's stop, records nothing then.
+	// Re-arming the stop request keeps the later of the two sent times.
 	StopQueuedStart(ctx context.Context, stop *ApplyControlRequest, operationLease bool) (*ApplyControlRequest, QueuedStartStop, error)
 
 	// UpdateMetadata rewrites the metadata of the apply's request for operation

@@ -23,6 +23,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -41,6 +42,12 @@ var httpClient = &http.Client{Timeout: 30 * time.Second, Transport: authTranspor
 // storage schema convergence that runs a bootstrap against the storage
 // database. Matches the server's own budget for these routes.
 var operatorHTTPClient = &http.Client{Timeout: 15 * time.Minute, Transport: authTransport}
+
+// planHTTPClient serves the requests that plan schema files before
+// answering: plan, apply, and rollback plan. Planning grows with the number of
+// tables, so it waits as long as the server's plan budget allows rather than
+// the default client timeout, which a large schema outlasts.
+var planHTTPClient = clientForBudget(apitypes.PlanRequestBudget)
 
 // clientForBudget builds a client for one request whose server-side work is
 // bounded by a budget the caller named, rather than by a fixed one this package
@@ -246,6 +253,12 @@ type APIError struct {
 	ErrorCode string // Error code from API response (e.g., "not_found", "storage_error")
 	Message   string
 
+	// Authored is set when the answer was SchemaBot's own JSON error with a
+	// code whose message the server writes as a standalone sentence for the
+	// operator (apitypes.IsAuthoredErrorCode), so Message is not the start of whatever
+	// else answered, such as a proxy's error page or a gateway's JSON.
+	Authored bool
+
 	// Blockers, OverrideRequest and OverrideOnReason are set on a
 	// change_gate_refused answer: what refused the change, the override
 	// request SchemaBot recorded for the caller, if any, and whether a repeat
@@ -285,6 +298,17 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return e.Message
+}
+
+// UserMessage is the server's message when the answer was SchemaBot's own
+// JSON error, which the server wrote as complete sentences for the operator.
+// A body from anything else, such as a proxy's error page, is not SchemaBot's
+// to vouch for, so it declines and the printer shows it as it arrived.
+func (e *APIError) UserMessage() string {
+	if !e.Authored {
+		return ""
+	}
+	return usermsg.EndSentence(e.Message)
 }
 
 // RetryAfter reports whether this request should be retried and how long to
@@ -387,6 +411,67 @@ func (e *ResponseReadError) effect() requestEffect {
 }
 
 func (e *ResponseReadError) Unwrap() error {
+	return e.Err
+}
+
+// UnreadableAnswerError means the server answered a request with success and
+// a body the client could not decode. The server said it did what was asked,
+// so when the request changes something, such as taking a lock, the client
+// cannot tell what it did and the message carries the same warning a
+// ResponseReadError does.
+type UnreadableAnswerError struct {
+	Method string
+	Path   string
+	Err    error
+}
+
+func (e *UnreadableAnswerError) Error() string {
+	msg := "parse response: " + e.Err.Error()
+	if warning := e.effect().warning(); warning != "" {
+		msg += "\n" + warning
+	}
+	return msg
+}
+
+// effect returns what the request may have left behind on the server, which
+// answered that it succeeded.
+func (e *UnreadableAnswerError) effect() requestEffect {
+	return effectOf(e.Method, e.Path)
+}
+
+func (e *UnreadableAnswerError) Unwrap() error {
+	return e.Err
+}
+
+// ServerFailureError means the server answered a request with a server error,
+// a 5xx. The answer says the request failed, not whether it changed anything
+// first: a gateway in front of the server can answer 502, 503 or 504 after the
+// server did the work, and the server answers 500 for a storage error that can
+// follow a write that committed. So when the request changes something, such
+// as taking a lock, the message carries the same warning a ResponseReadError
+// does. A 4xx is the server refusing the request before it changed anything,
+// and stays a plain APIError.
+type ServerFailureError struct {
+	Method string
+	Path   string
+	Err    *APIError
+}
+
+func (e *ServerFailureError) Error() string {
+	msg := e.Err.Error()
+	if warning := e.effect().warning(); warning != "" {
+		msg += "\n" + warning
+	}
+	return msg
+}
+
+// effect returns what the request may have left behind on the server, which
+// answered that it failed without saying how far it got.
+func (e *ServerFailureError) effect() requestEffect {
+	return effectOf(e.Method, e.Path)
+}
+
+func (e *ServerFailureError) Unwrap() error {
 	return e.Err
 }
 
@@ -541,6 +626,7 @@ func parseAPIError(resp *http.Response, body []byte) *APIError {
 	}
 	var errResp apitypes.ErrorResponse
 	if json.Unmarshal(body, &errResp) == nil {
+		apiErr.Authored = errResp.Error != "" && apitypes.IsAuthoredErrorCode(errResp.ErrorCode)
 		apiErr.ErrorCode = errResp.ErrorCode
 		apiErr.RetryAfterSeconds = errResp.RetryAfterSeconds
 		apiErr.Blockers = errResp.Blockers
@@ -657,18 +743,33 @@ func (e *ConnectionError) effect() requestEffect {
 
 // ServerMayHaveActed reports whether err is the failure of a request that
 // changes something and that the server may have received: the connection
-// failed after some of the request could have been sent, or the answer was cut
-// off. These are the failures whose message says the server may already have
-// acted. It is false when the server answered, when the request never reached
-// it, and when the request only reads.
+// failed after some of the request could have been sent, the answer was cut
+// off, the server answered with success in a body the client could not decode,
+// or a lock acquire got a server error. These are the failures whose message
+// says the server may already have acted. It is false when the server answered
+// with a refusal or a readable success, when the request never reached it, and
+// when the request only reads.
 func ServerMayHaveActed(err error) bool {
+	return failureEffect(err).changes
+}
+
+// failureEffect returns what the failed request that err reports may have left
+// behind on the server, or the zero effect when err is none of the failures
+// that carry one.
+func failureEffect(err error) requestEffect {
 	if connErr, ok := errors.AsType[*ConnectionError](err); ok {
-		return connErr.effect().changes
+		return connErr.effect()
 	}
 	if readErr, ok := errors.AsType[*ResponseReadError](err); ok {
-		return readErr.effect().changes
+		return readErr.effect()
 	}
-	return false
+	if answerErr, ok := errors.AsType[*UnreadableAnswerError](err); ok {
+		return answerErr.effect()
+	}
+	if failureErr, ok := errors.AsType[*ServerFailureError](err); ok {
+		return failureErr.effect()
+	}
+	return readsOnly
 }
 
 // WithoutCheckAdvice returns err with the line that tells the operator to
@@ -685,12 +786,7 @@ type checkedRequestError struct{ err error }
 
 func (e checkedRequestError) Error() string {
 	msg := e.err.Error()
-	var warning string
-	if connErr, ok := errors.AsType[*ConnectionError](e.err); ok {
-		warning = connErr.effect().warning()
-	} else if readErr, ok := errors.AsType[*ResponseReadError](e.err); ok {
-		warning = readErr.effect().warning()
-	}
+	warning := failureEffect(e.err).warning()
 	if warning == "" {
 		return msg
 	}

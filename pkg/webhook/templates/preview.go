@@ -131,6 +131,23 @@ func PreviewCommentPlanExemptTables() string {
 	})
 }
 
+// PreviewCommentPlanUnmanagedNamespace renders a PostgreSQL plan with nothing to
+// run for a namespace whose schema directory was deleted after SchemaBot
+// managed it. The comment names the tables left unmanaged and the two ways
+// forward.
+func PreviewCommentPlanUnmanagedNamespace() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "app", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		DatabaseType: "postgres",
+		ExemptTables: []ExemptTablesData{{
+			Namespace: "orders",
+			Tables:    []string{"line_items", "orders"},
+			Reason:    engine.ExemptReasonUnmanagedNamespace,
+		}},
+	})
+}
+
 // PreviewCommentPlanRollbackBlockers renders a PostgreSQL plan whose namespace
 // holds a table no schema file can describe, so the plan could not save the
 // namespace's current schema and an apply of it cannot be rolled back. The
@@ -220,9 +237,9 @@ func PreviewCommentPlanInvalidIndexRebuild() string {
 }
 
 // PreviewCommentPlanEnumLabels renders a PostgreSQL plan that adds two labels
-// to an enum type. The note beneath each step says a rollback keeps the label,
-// since PostgreSQL cannot remove one, so nobody applies it expecting a
-// rollback to undo it.
+// to an enum type. The note beneath the steps says, once, that a rollback
+// keeps the labels, since PostgreSQL cannot remove one, so nobody applies it
+// expecting a rollback to undo it.
 func PreviewCommentPlanEnumLabels() string {
 	meh := "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok';"
 	happy := "ALTER TYPE app.mood ADD VALUE 'happy';"
@@ -234,8 +251,8 @@ func PreviewCommentPlanEnumLabels() string {
 			Keyspace:   "app",
 			Statements: []string{meh, happy},
 			Notes: map[string][]string{
-				meh:   {presentation.RollbackKeepsLabelNote("`'meh'`", "`mood`")},
-				happy: {presentation.RollbackKeepsLabelNote("`'happy'`", "`mood`")},
+				meh:   {presentation.RollbackKeepsLabelNote},
+				happy: {presentation.RollbackKeepsLabelNote},
 			},
 		}},
 	})
@@ -541,8 +558,8 @@ func PreviewCommentPlanBlocked() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
-			previewBlockedChange("users", "dropping primary key is not supported"),
-			previewBlockedChange("orders", "adding foreign key constraints is not supported"),
+			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
+			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
 		),
 	})
 }
@@ -566,8 +583,8 @@ func PreviewCommentPlanRefusedSchemaFiles() string {
 			Statements: []string{"ALTER TABLE public.posts ADD COLUMN title text"},
 		}},
 		BlockedChanges: previewBlockedChanges(
-			previewBlockedChange("accounts", `public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.`),
-			previewBlockedChange("ledgers", `public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first, and the next plan retypes the column.`),
+			previewBlockedChange("accounts", `public/accounts.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again.`),
+			previewBlockedChange("ledgers", `public/ledgers.sql: unsupported schema change: column "id" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.ledgers_id_seq AS bigint. Then plan again.`),
 		),
 	})
 }
@@ -596,8 +613,8 @@ func PreviewCommentPlanBlockedPostgres() string {
 				Refused: map[string]bool{"ALTER TABLE users ALTER COLUMN email TYPE citext": true},
 			},
 		},
-		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
-			engine.BlockedCauseWithSteps(`statement for table "users" is refused: it changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:`, []string{
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ALTER COLUMN email TYPE citext", engine.JoinBlockedCauses([]string{
+			engine.BlockedCauseWithSteps(`statement for table "users" is refused: it changes the type of a column that view "public"."user_emails" reads. Outside SchemaBot, in one transaction:`, []string{
 				"Drop the view.",
 				"Change the column.",
 				"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
@@ -618,9 +635,8 @@ func PreviewCommentPlanBlockedOneOfSeveral() string {
 		"ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()",
 		"CREATE INDEX CONCURRENTLY posts_title_trgm ON public.posts USING gin (title gin_trgm_ops)",
 	}
-	refused := previewBlockedChange("posts", `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; `+
-		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
-	refused.DDL = statements[1]
+	refused := previewRefusedStatement("posts", statements[1], `statement for table "posts": the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. `+
+		"Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot")
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
 		SchemaName:   "public",
@@ -1033,8 +1049,8 @@ func PreviewCommentApplyBlockedRejected() string {
 				Refused: map[string]bool{"ALTER TABLE users ADD COLUMN order_ref text UNIQUE": true},
 			},
 		},
-		BlockedChanges: previewBlockedChanges(previewBlockedChange("users", engine.JoinBlockedCauses([]string{
-			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change`,
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ADD COLUMN order_ref text UNIQUE", engine.JoinBlockedCauses([]string{
+			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change`,
 			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
@@ -1115,6 +1131,21 @@ func PreviewCommentPlanBaseSchemaChanged() string {
 	return RenderPlanComment(data)
 }
 
+// PreviewCommentPlanReplanChanged renders the plan comment the merge gate
+// posts when another PR's apply changed what this PR's plan would run: it
+// replaces the PR's earlier plan comment for the environment and says what
+// differs from it.
+func PreviewCommentPlanReplanChanged() string {
+	data := previewPlanData()
+	data.RequestedBy = ""
+	data.ScopedDatabase = data.Database
+	data.PlanChangedCause = &PausedApplyCauseData{
+		Heading: "The database changed since this PR's plan at 2026-03-14 10:30 UTC, so this plan differs from it",
+		Entries: []string{"`products` (alter) is new"},
+	}
+	return RenderPlanComment(data)
+}
+
 // PreviewCommentPlanBaseSchemaUnverified renders a plan whose base branch
 // could not be checked for newer changes to the environment's schema.
 func PreviewCommentPlanBaseSchemaUnverified() string {
@@ -1172,6 +1203,23 @@ func PreviewCommentPlanFrozenApproval() string {
 		Approvers: []string{"acme/freeze-approvers"},
 	}
 	return RenderPlanComment(data)
+}
+
+// PreviewCommentPlanRunningApply renders a plan made while an apply from
+// another pull request is already running on the database: the footer links
+// that pull request and replaces the apply instruction with the command to plan
+// again once it finishes.
+func PreviewCommentPlanRunningApply() string {
+	return RenderPlanComment(PlanCommentData{
+		Database: "testapp", SchemaName: "testapp", Environment: "staging",
+		HeadSHA: previewHeadSHA, Repository: previewRepository, RequestedBy: previewRequestedBy,
+		IsMySQL: true, DatabaseType: "mysql",
+		RunningApply: &RunningApplyNotice{ApplyID: "apply-9f2c41d7a3b8e605", State: "running", Repository: previewRepository, PullRequest: 482},
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{"ALTER TABLE `orders` ADD INDEX `idx_status` (`status`)"},
+		}},
+	})
 }
 
 // PreviewCommentPlanDriftClean renders a plan comment whose review-time drift
@@ -1872,6 +1920,32 @@ func PreviewCommentNothingToStop() string {
 	})
 }
 
+// PreviewCommentStoppedAfterStart renders the reply to a start that reached
+// SchemaBot after a stop sent later than it: the stop wins, and the reply
+// names the new start that resumes the schema change.
+func PreviewCommentStoppedAfterStart() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Start,
+		ErrorDetail: "A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume it, comment `schemabot start apply-a1b2c3d4e5f6 -e staging` again.",
+	})
+}
+
+// PreviewCommentStoppedAfterStartResumed renders the reply to a start that a
+// later stop refused, when a start sent after that stop has already resumed
+// the schema change: the reply says so and offers no start.
+func PreviewCommentStoppedAfterStartResumed() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		Environment: "staging",
+		CommandName: action.Start,
+		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.",
+	})
+}
+
 // PreviewCommentMissingEnv renders the "missing -e flag" error comment.
 func PreviewCommentMissingEnv() string {
 	return RenderMissingEnv(action.Plan)
@@ -1905,7 +1979,26 @@ func PreviewCommentApplyStarted() string {
 
 // PreviewCommentUnlockSuccess renders a sample "lock released" confirmation.
 func PreviewCommentUnlockSuccess() string {
-	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy)
+	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy, nil)
+}
+
+// PreviewCommentUnlockAppliedChange renders a sample "lock released"
+// confirmation on a PR whose schema change was applied and has not merged.
+func PreviewCommentUnlockAppliedChange() string {
+	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy, &UnlockedAppliedChange{
+		Applies:  []StandingApply{{ApplyID: "apply-a1b2c3d4e5f6", Environment: "staging"}},
+		HolderPR: 42, ThisPR: true,
+	})
+}
+
+// PreviewCommentUnlockRollbackKept renders a sample "lock released"
+// confirmation on a PostgreSQL PR whose rollback kept the types its apply
+// changed.
+func PreviewCommentUnlockRollbackKept() string {
+	return RenderUnlockSuccess("testapp", "staging", previewRequestedBy, &UnlockedAppliedChange{
+		Applies:  []StandingApply{{ApplyID: "apply-a1b2c3d4e5f6", Environment: "staging", RollbackKept: true}},
+		HolderPR: 42, ThisPR: true,
+	})
 }
 
 // PreviewCommentApplyBlockedByOtherPR renders a sample "blocked by other PR" comment.
@@ -2676,6 +2769,79 @@ func PreviewCommentApplyPlanDowngraded() string {
 				"`products` (alter) is new",
 				"`shipments` (create) is no longer planned",
 			},
+		},
+	})
+}
+
+// PreviewCommentApplyPlanGainedUnsafeChanges renders a locked apply-plan that
+// carried --allow-unsafe for a table drop the PR's plan showed and paused
+// because the plan changed since: it now also drops two columns, which the
+// comment names as new, and its apply-confirm asks for the flag again.
+func PreviewCommentApplyPlanGainedUnsafeChanges() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	dropColumns := UnsafeChangeData{
+		Table:      "users",
+		Reason:     "DROP COLUMN created_by; DROP COLUMN published_by",
+		DDL:        "ALTER TABLE `users` DROP COLUMN `created_by`, DROP COLUMN `published_by`",
+		ChangeType: "alter",
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";", dropColumns.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable, dropColumns},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The database changed since this PR's plan at 2026-03-14 09:00 UTC, so the apply plans different changes",
+			Entries: []string{"`users` (alter) is new"},
+		},
+		UnsafeConsentComparedWith: UnsafeConsentGivenOnPRPlan,
+		UnsafeChangesNotShown:     []UnsafeChangeData{dropColumns},
+	})
+}
+
+// PreviewCommentApplyPlanUnsafeConsentUnchecked renders a locked apply-plan
+// that carried --allow-unsafe for a table drop and paused because the plan the
+// PR showed could not be read, so SchemaBot could not check its unsafe changes
+// against that plan: its apply-confirm leaves the flag out.
+func PreviewCommentApplyPlanUnsafeConsentUnchecked() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The plan this PR showed before this apply could not be read",
 		},
 	})
 }
@@ -4342,7 +4508,7 @@ func PreviewCommentRollbackSummaryFailed() string {
 // reply names them rather than saying the schema matches its state before
 // the apply.
 func PreviewCommentRollbackNothingElse() string {
-	return RenderRollbackNothingToDo("testapp", "staging", "apply_8c2f4e1a", "schemabot", RollbackKeptData{
+	return RenderRollbackNothingToDo("testapp", "staging", "apply-8c2f4e1a", "schemabot", RollbackKeptData{
 		Changes: []*apitypes.RollbackKeptChange{
 			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'meh' BEFORE 'ok'", Label: "'meh'"},
 			{Namespace: "app", Name: "mood", DDL: "ALTER TYPE app.mood ADD VALUE 'happy'", Label: "'happy'"},
@@ -4356,11 +4522,11 @@ func PreviewCommentRollbackNothingElse() string {
 // from: the refusal names the later apply and the way to undo this one.
 func PreviewCommentRollbackNotLatestApply() string {
 	return RenderRollbackRejected(RollbackRejectedData{
-		ApplyID:     "apply_8c2f4e1a",
+		ApplyID:     "apply-8c2f4e1a",
 		Database:    "testapp",
 		Environment: "staging",
-		Reason: "apply apply_8c2f4e1a can't be rolled back: only the latest schema change on testapp in staging can be, and that is apply apply_3b7d9e2f (block/schemabot#42). " +
-			RollbackUndoRemedy("apply_8c2f4e1a", PRStateMerged),
+		Reason: "apply-8c2f4e1a can't be rolled back: only the latest schema change on testapp in staging can be, and that is apply-3b7d9e2f (block/schemabot#42). " +
+			RollbackUndoRemedy("apply-8c2f4e1a", PRStateMerged),
 	})
 }
 
@@ -4373,7 +4539,7 @@ func sampleRollbackPlanUnsafeData() PlanCommentData {
 		RequestedBy:  previewRequestedBy,
 		IsMySQL:      true,
 		DatabaseType: "mysql",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"DROP TABLE `audit_log`"},
@@ -4402,7 +4568,7 @@ func PreviewCommentRollbackPlanDirect() string {
 		RequestedBy:  previewRequestedBy,
 		IsMySQL:      true,
 		DatabaseType: "mysql",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`)"},
@@ -4424,7 +4590,7 @@ func PreviewCommentRollbackPlanLeavesTablesAlone() string {
 		RequestedBy:  previewRequestedBy,
 		IsMySQL:      true,
 		DatabaseType: "mysql",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"ALTER TABLE `users` DROP INDEX `idx_email`"},
@@ -4444,13 +4610,13 @@ func PreviewCommentRollbackBlockedRejected() string {
 		RequestedBy:  previewRequestedBy,
 		IsMySQL:      true,
 		DatabaseType: "mysql",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "testapp",
 			Statements: []string{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)"},
 			Refused:    map[string]bool{"ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)": true},
 		}},
-		BlockedChanges: previewBlockedChanges(previewBlockedChange("users",
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)",
 			"Spirit cannot change a primary key, and the table has ~48,200 rows, over the 10,000 row bound for direct execution")),
 	})
 }
@@ -4465,13 +4631,13 @@ func PreviewCommentRollbackBlockedRejectedKeptLabel() string {
 		Environment:  "staging",
 		RequestedBy:  previewRequestedBy,
 		DatabaseType: "postgres",
-		ApplyID:      "apply_8c2f4e1a",
+		ApplyID:      "apply-8c2f4e1a",
 		Changes: []KeyspaceChangeData{{
 			Keyspace:   "app",
 			Statements: []string{"DROP TABLE app.tickets", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer"},
 			Refused:    map[string]bool{"ALTER TABLE app.metrics ALTER COLUMN value TYPE integer": true},
 		}},
-		BlockedChanges: previewBlockedChanges(previewBlockedChange("metrics",
+		BlockedChanges: previewBlockedChanges(previewRefusedStatement("metrics", "ALTER TABLE app.metrics ALTER COLUMN value TYPE integer",
 			"retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online")),
 		RollbackKeeps: RollbackKeptData{
 			Changes: []*apitypes.RollbackKeptChange{
@@ -4757,8 +4923,17 @@ func previewBlockedChanges(changes ...*apitypes.TableChangeResponse) []BlockedCh
 	})
 }
 
-// previewBlockedChange is a sample planned statement its engine refuses for
-// the given reason.
+// previewRefusedStatement is a sample planned statement its engine refuses
+// for the given reason. A preview marks the same statement refused in its
+// keyspace's statements, so the summary counts it once.
+func previewRefusedStatement(table, ddl, reason string) *apitypes.TableChangeResponse {
+	change := previewBlockedChange(table, reason)
+	change.DDL = ddl
+	return change
+}
+
+// previewBlockedChange is a sample blocked change with no statement, such as
+// a schema file the planner refuses as written, for the given reason.
 func previewBlockedChange(table, reason string) *apitypes.TableChangeResponse {
 	return &apitypes.TableChangeResponse{TableName: table, ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason}
 }

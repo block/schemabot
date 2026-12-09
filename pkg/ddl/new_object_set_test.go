@@ -38,6 +38,39 @@ func TestParseNewObjectSet(t *testing.T) {
 	assert.Equal(t, StatementCreateTable, set.StatementType(3))
 }
 
+// A set adds columns of its enum types to live tables after it creates its
+// types and tables, and ReadNewObjectSet reads a type with only such changes
+// as a set.
+func TestParseNewObjectSetAltersLiveTablesLast(t *testing.T) {
+	parser, err := ParserForDialect(schema.DialectPostgres)
+	require.NoError(t, err)
+
+	set, err := ParseNewObjectSet(parser, `
+		CREATE TYPE app.order_status AS ENUM ('new', 'paid');
+		CREATE TABLE app.refunds (
+			id bigint PRIMARY KEY,
+			status app.order_status NOT NULL
+		);
+		ALTER TABLE app.orders ADD COLUMN status app.order_status;
+		ALTER TABLE app.customers ADD COLUMN last_status app.order_status;`)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"order_status"}, set.Types)
+	assert.Equal(t, []string{"refunds"}, set.Tables)
+	assert.Equal(t, []string{"orders", "customers"}, set.Alters)
+	require.Len(t, set.Statements, 4)
+	assert.Equal(t, StatementAlterTable, set.StatementType(2))
+	assert.Equal(t, StatementAlterTable, set.StatementType(3))
+	assert.Equal(t, []string{"CREATE TABLE app.refunds (\n\t\t\tid bigint PRIMARY KEY,\n\t\t\tstatus app.order_status NOT NULL\n\t\t)"}, set.TableStatements("refunds"))
+
+	set, isSet, err := ReadNewObjectSet(parser, `
+		CREATE TYPE app.order_status AS ENUM ('new', 'paid');
+		ALTER TABLE app.orders ADD COLUMN status app.order_status;`)
+	require.NoError(t, err)
+	require.True(t, isSet)
+	assert.Empty(t, set.Tables)
+	assert.Equal(t, []string{"orders"}, set.Alters)
+}
+
 // New tables whose foreign keys reference each other are a set with no enum
 // type, and ReadNewObjectSet reads them as one; a single table with its index
 // stays a create set.
@@ -93,7 +126,7 @@ func TestParseNewObjectSetRefuses(t *testing.T) {
 			name:    "types with no table",
 			parser:  postgres,
 			script:  "CREATE TYPE app.a AS ENUM ('x'); CREATE TYPE app.b AS ENUM ('y');",
-			wantErr: "creates at least one table",
+			wantErr: "creates at least one table or alters a live table",
 		},
 		{
 			name:    "a type after a table",
@@ -128,8 +161,32 @@ func TestParseNewObjectSetRefuses(t *testing.T) {
 		{
 			name:    "another statement kind",
 			parser:  postgres,
-			script:  "CREATE TYPE app.a AS ENUM ('x'); ALTER TABLE app.t ADD COLUMN v text;",
-			wantErr: "holds only CREATE TYPE, CREATE TABLE and CREATE INDEX statements",
+			script:  "CREATE TYPE app.a AS ENUM ('x'); DROP TABLE app.t;",
+			wantErr: "holds only CREATE TYPE, CREATE TABLE, CREATE INDEX and ALTER TABLE statements",
+		},
+		{
+			name:    "a create after an alter",
+			parser:  postgres,
+			script:  "CREATE TYPE app.a AS ENUM ('x'); ALTER TABLE app.t ADD COLUMN v app.a; CREATE TABLE app.u (id bigint);",
+			wantErr: "statement 3 is CREATE TABLE after an ALTER TABLE; a set of new objects alters live tables last",
+		},
+		{
+			name:    "an alter of a table the set creates",
+			parser:  postgres,
+			script:  "CREATE TYPE app.a AS ENUM ('x'); CREATE TABLE app.t (id bigint); ALTER TABLE app.t ADD COLUMN v app.a;",
+			wantErr: `statement 3 alters "app"."t", which the set creates`,
+		},
+		{
+			name:    "an alter with no type",
+			parser:  postgres,
+			script:  "CREATE TABLE app.t (id bigint); CREATE TABLE app.u (id bigint); ALTER TABLE app.v ADD COLUMN w text;",
+			wantErr: "alters a live table only to add a column of an enum type it creates, and this creates no type",
+		},
+		{
+			name:    "an alter in another schema",
+			parser:  postgres,
+			script:  "CREATE TYPE app.a AS ENUM ('x'); ALTER TABLE billing.t ADD COLUMN v app.a;",
+			wantErr: `statement 2 names schema "billing" while statement 1 names "app"`,
 		},
 		{
 			name:    "a parser without schema qualifiers",

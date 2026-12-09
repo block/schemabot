@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -74,6 +75,32 @@ func PreviewCommentSummaryPostgresMultiStatementFailed() string {
 	data := samplePostgresApplyData(state.Apply.Failed, tables)
 	data.StartedAt = sampleTime().Add(-3 * time.Minute).UTC().Format(time.RFC3339)
 	data.CompletedAt = sampleTime().UTC().Format(time.RFC3339)
-	data.ErrorMessage = "table users failed: schema change failed: canceling statement due to lock timeout"
+	data.ErrorMessage = presentation.TableFailedReason(
+		presentation.QualifiedTableName(tables[1].Namespace, tables[1].TableName),
+		"schema change failed: canceling statement due to lock timeout")
+	return RenderApplySummaryComment(data)
+}
+
+// PreviewCommentSummaryPostgresSetNotNullFailed renders the failed summary for
+// a SET NOT NULL whose validation found a NULL row. SchemaBot removed the
+// helper check the first step added, so that step reads as added then removed
+// and stays out of the count of completed steps.
+func PreviewCommentSummaryPostgresSetNotNullFailed() string {
+	data := samplePostgresApplyData(state.Apply.Failed, []TableProgressData{
+		{Namespace: "public", TableName: "orders", Status: state.Task.Completed, ConstraintsRemoved: true,
+			DDL: "ALTER TABLE orders ADD CONSTRAINT orders_coupon_code_not_null_check CHECK (coupon_code IS NOT NULL) NOT VALID"},
+		{Namespace: "public", TableName: "orders", Status: state.Task.Failed,
+			DDL: "ALTER TABLE orders VALIDATE CONSTRAINT orders_coupon_code_not_null_check"},
+		{Namespace: "public", TableName: "orders", Status: state.Task.Cancelled,
+			DDL: "ALTER TABLE orders ALTER COLUMN coupon_code SET NOT NULL"},
+		{Namespace: "public", TableName: "orders", Status: state.Task.Cancelled,
+			DDL: "ALTER TABLE orders DROP CONSTRAINT orders_coupon_code_not_null_check"},
+		{Namespace: "public", TableName: "sessions", Status: state.Task.Completed,
+			DDL: "ALTER TABLE sessions ADD COLUMN payload jsonb"},
+	})
+	data.StartedAt = sampleTime().Add(-1 * time.Minute).UTC().Format(time.RFC3339)
+	data.CompletedAt = sampleTime().UTC().Format(time.RFC3339)
+	data.ErrorMessage = "existing rows in \"orders\" hold NULL in column \"coupon_code\", which NOT NULL does not allow; " +
+		"list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again"
 	return RenderApplySummaryComment(data)
 }

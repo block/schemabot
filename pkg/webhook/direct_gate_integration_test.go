@@ -379,7 +379,12 @@ func TestE2EReplanWithChangedObjectsStopsAndConfirmApplies(t *testing.T) {
 	body := f.awaitComment(t, "Confirmation required")
 	assert.Contains(t, body, "The objects these schema changes act on changed after the plan was posted")
 	assert.Contains(t, body, "The objects these schema changes act on changed after the plan was posted**\n- `users`\n")
-	assert.Contains(t, body, "schemabot apply-confirm -e staging --allow-unsafe")
+	// The unsafe DROP PRIMARY KEY now acts on another object than the one the
+	// apply's --allow-unsafe was given for, so the comment names it and leaves
+	// the flag out of its apply-confirm.
+	assert.Contains(t, body, "⚠️ **Not in the plan this apply was started from**: 1 unsafe change\n1. `users`: ")
+	assert.Contains(t, body, "add `--allow-unsafe` to confirm 1 unsafe change on `users`:\n```\nschemabot apply-confirm -e staging\n```\n")
+	assert.NotContains(t, body, "schemabot apply-confirm -e staging --allow-unsafe")
 	requireNoApplies(t, f.svc, f.dbName)
 	assert.NotEqual(t, f.directPlan.PlanID, f.pendingPlanID(t),
 		"the pending confirmation moved onto the re-plan the paused comment renders")
@@ -422,7 +427,9 @@ func TestE2EReplanWithDDLDriftStopsAndConfirmApplies(t *testing.T) {
 	assert.Contains(t, body, "Schema changes differ from the plan this apply was started from")
 	assert.Contains(t, body, "- `users`: a statement now acts on an object that changed after the plan was posted\n",
 		"the statement drift does not hide the unchanged statement whose object changed")
-	assert.Contains(t, body, "schemabot apply-confirm -e staging --allow-unsafe")
+	assert.Contains(t, body, "⚠️ **Not in the plan this apply was started from**: 1 unsafe change\n1. `users`: ",
+		"the unsafe statement acts on another object than the one the opt-in was given for")
+	assert.NotContains(t, body, "schemabot apply-confirm -e staging --allow-unsafe")
 	requireNoApplies(t, f.svc, f.dbName)
 	assert.NotEqual(t, f.directPlan.PlanID, f.pendingPlanID(t),
 		"the pending confirmation moved onto the re-plan the paused comment renders")

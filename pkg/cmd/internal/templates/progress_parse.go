@@ -46,8 +46,8 @@ type ProgressData struct {
 	// StoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	StoppedByFreeze *apitypes.FreezeStopRef
-	// LeftConstraints names the constraints a cancelled schema change added
-	// and could not remove, empty when it left none.
+	// LeftConstraints names the constraints a cancelled or failed schema change
+	// added and could not remove, empty when it left none.
 	LeftConstraints []apitypes.LeftConstraint
 }
 
@@ -139,6 +139,13 @@ type TableProgress struct {
 	Throttled      bool
 	ThrottleReason string
 	IsInstant      bool
+	// ConstraintsRemoved marks a completed table whose constraints SchemaBot
+	// removed after the apply failed or was cancelled.
+	ConstraintsRemoved bool
+	// ConstraintsRemovedTargets counts, for a table rolled up across
+	// targets, the targets where SchemaBot removed the constraints the step
+	// added. ConstraintsRemoved is set only when that is every target.
+	ConstraintsRemovedTargets int
 	// Shards is the table's per-part progress: one entry per shard, or one per
 	// target when AcrossTargets is set.
 	Shards []ShardProgress
@@ -176,6 +183,9 @@ type ShardProgress struct {
 	RowsTotal       int64
 	ETASeconds      int64
 	PercentComplete int
+	// Started is true when the target reported that it started the change,
+	// for a target rolled up across a rollout's targets.
+	Started         bool
 	CutoverAttempts int
 	// ChecksumRowsChecked and ChecksumRowsTotal are how far a checksumming
 	// target's verify has got, once its engine reports a total.
@@ -292,7 +302,12 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 		data.ErrorMessage = firstOperationError(data.Operations)
 	}
 
-	for _, tbl := range result.Tables {
+	shardedRows := make([]presentation.ShardedTableRow, len(result.Tables))
+	for i, tbl := range result.Tables {
+		shardedRows[i] = presentation.ProgressTableRow(tbl, state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)))
+	}
+	shownStatuses := presentation.ShardedTableStatuses(shardedRows)
+	for i, tbl := range result.Tables {
 		tp := TableProgress{
 			TableName:  ui.TerminalSafeLine(tbl.TableName),
 			Deployment: ui.TerminalSafeLine(tbl.Deployment),
@@ -303,7 +318,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			// Raw: formatProgressDDLForDialect drops control runes after the
 			// formatter, which decodes escapes in literals.
 			DDL:                 tbl.DDL,
-			Status:              state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)),
+			Status:              shownStatuses[i],
 			RowsCopied:          tbl.RowsCopied,
 			RowsTotal:           tbl.RowsTotal,
 			RowsTotalPlanned:    tbl.RowsTotalPlanned,
@@ -317,6 +332,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			Throttled:           tbl.Throttled,
 			ThrottleReason:      ui.TerminalSafe(tbl.ThrottleReason),
 			IsInstant:           tbl.IsInstant,
+			ConstraintsRemoved:  tbl.ConstraintsRemoved,
 			ApplyFailed:         state.IsState(data.State, state.Apply.Failed),
 			Started:             tbl.StartedAt != "",
 		}

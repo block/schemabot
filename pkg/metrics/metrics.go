@@ -192,7 +192,8 @@ func RecordPlan(ctx context.Context, repo, database, deployment, environment, st
 // as the record of what was planned), "deleted" (no apply ever acted on the
 // plan and the deployment uses the default delete-based policy, so the comment
 // is removed from the timeline), "apply_owned" (kept fully expanded because an
-// apply owns the plan's head and the deployment opted out to the
+// apply acted on the plan, from the plan's head or from a later head while it
+// was the plan the PR showed, and the deployment opted out to the
 // minimize-based policy),
 // "guard_error" (apply-ownership lookup failed, comment left untouched fail
 // closed — investigate storage), "minimize_error" / "delete_error" (the
@@ -1920,7 +1921,11 @@ const (
 	WebhookFailureInvalidConfig   WebhookFailureReason = "invalid_config"
 	WebhookFailureInvalidPayload  WebhookFailureReason = "invalid_payload"
 	WebhookFailureUnresolvedRoute WebhookFailureReason = "unresolved_route"
-	WebhookFailureOther           WebhookFailureReason = "other"
+	// WebhookFailureRecoveryExhausted is a reconciler recovery delivery whose
+	// head failed to plan on every recovery its budget allows. The cause was
+	// never proven permanent, so it is worth an operator's look.
+	WebhookFailureRecoveryExhausted WebhookFailureReason = "recovery_exhausted"
+	WebhookFailureOther             WebhookFailureReason = "other"
 )
 
 // RecordWebhookPermanentFailure records the existing permanent-failure event
@@ -1929,7 +1934,8 @@ const (
 // in logs, not additional metric dimensions.
 func RecordWebhookPermanentFailure(ctx context.Context, appName, eventType, action, repo string, reason WebhookFailureReason) {
 	switch reason {
-	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute:
+	case WebhookFailurePRFileCap, WebhookFailureInvalidConfig, WebhookFailureInvalidPayload, WebhookFailureUnresolvedRoute,
+		WebhookFailureRecoveryExhausted:
 	default:
 		reason = WebhookFailureOther
 	}
@@ -2264,6 +2270,16 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     (the quota reserve did not keep it back); the row waits for the limit
 //     to reset and the claim's attempt was refunded. Any sustained rate means
 //     the installation is exhausting its quota and check runs are at risk.
+//   - "command_not_driven_deferred": the claimed PR comment command is one
+//     this release does not drive, so the row was left in the inbox for a pod
+//     on a release that does and the claim's attempt was refunded. Expected
+//     briefly during a rolling deploy; a sustained rate outside one means no
+//     running release drives the command.
+//   - "github_unavailable_deferred": a PR close cleanup could not read the
+//     live pull request because GitHub was unavailable, so it released no
+//     lock; the row waits for GitHub and the claim's attempt was refunded. A
+//     sustained rate means GitHub is unreachable and closed PRs keep their
+//     database locks until it answers.
 //   - "superseded": the claimed auto-plan delivery planned nothing, for one
 //     of two reasons. Either it was discarded without processing because a
 //     newer covering delivery exists for the same pull request, which
@@ -2278,16 +2294,18 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     outcome; the row stays processing until lease expiry hands it to
 //     another driver — investigate storage health.
 var knownWebhookDispatchOutcomes = map[string]bool{
-	"completed":              true,
-	"failed":                 true,
-	"failed_permanent":       true,
-	"retrying":               true,
-	"quota_reserve_deferred": true,
-	"rate_limit_deferred":    true,
-	"superseded":             true,
-	"released":               true,
-	"lease_lost":             true,
-	"finish_error":           true,
+	"completed":                   true,
+	"failed":                      true,
+	"failed_permanent":            true,
+	"retrying":                    true,
+	"quota_reserve_deferred":      true,
+	"rate_limit_deferred":         true,
+	"command_not_driven_deferred": true,
+	"github_unavailable_deferred": true,
+	"superseded":                  true,
+	"released":                    true,
+	"lease_lost":                  true,
+	"finish_error":                true,
 }
 
 // RecordWebhookDispatchDuration records how long one dispatch claim held a

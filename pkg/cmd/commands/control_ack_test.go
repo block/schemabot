@@ -165,6 +165,9 @@ func TestControlCommandsAcknowledgeNothingOnARefusalInJSON(t *testing.T) {
 		{"release outside a pause", "release", state.Apply.Running, http.StatusOK,
 			apitypes.ReleaseResponse{Accepted: true}, "cannot release schema change in state: running (release only applies to a paused rollout)"},
 		{"cutover in a freeze", "cutover", state.Apply.WaitingForCutover, http.StatusConflict, freezeRefusal(false), "staging is frozen. This cutover did not start."},
+		{"stop of a step that cannot pause", "stop", state.Apply.Running, http.StatusBadRequest,
+			apitypes.ErrorResponse{Error: "stop rejected: PostgreSQL can't pause this schema change", ErrorCode: apitypes.ErrCodeStopUnsupportedFinishes},
+			"This schema change can't be paused, and it finishes on its own."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, _ := controlAckServer(t, tc.applyState, tc.operation, tc.status, tc.body)
@@ -261,7 +264,7 @@ func TestCancelAcknowledgesHowTheCancelSettledInJSON(t *testing.T) {
 }
 
 // cancel --json cannot prompt, and a cancel cannot be undone, so without
-// --auto-approve it is refused before it reads or sends anything.
+// --auto-approve it is refused before it sends anything.
 func TestCancelRequiresAutoApproveInJSON(t *testing.T) {
 	server, requests := controlTestServer(t, state.Apply.Running, "/api/cancel", apitypes.CancelResponse{Accepted: true})
 
@@ -272,6 +275,39 @@ func TestCancelRequiresAutoApproveInJSON(t *testing.T) {
 	require.EqualError(t, runErr, "cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply "+controlTestApplyID+" permanently")
 	assert.Empty(t, out)
 	assert.Empty(t, *requests)
+}
+
+// While the running step declines a cancel, cancel --json without
+// --auto-approve says so in its acknowledgement instead of asking for the
+// flag, so an agent is never steered into sending a cancel the step would
+// decline. Nothing is sent, and the command fails as a declined cancel does.
+func TestCancelReportsADeclineBeforeAskingForAutoApproveInJSON(t *testing.T) {
+	const reason = "A running constraint validation cannot be interrupted: it runs until its scan finishes, at most 1h, and leaves the constraint NOT VALID if the scan runs out of time"
+	server, requests := serveControlTestStub(t, controlTestStub{
+		applyState: state.Apply.Running, controlPath: "/api/cancel",
+		controlBody: apitypes.CancelResponse{Accepted: true},
+		metadata:    map[string]string{apitypes.CancelDeclineMetadataKey: reason},
+		tables:      []*apitypes.TableProgressResponse{{TableName: "accounts", Status: state.Task.Running}},
+	})
+
+	cmd := CancelCmd{ControlFlags: controlTestFlags(), JSON: true}
+	var runErr error
+	out := captureOutput(t, func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
+
+	require.ErrorIs(t, runErr, ErrSilent, "the acknowledgement already says the cancel was declined")
+	assert.Equal(t, 1, ExitCodeFor(runErr), "the schema change keeps running, so the command fails")
+	assert.Empty(t, *requests, "a cancel the running step would decline is not sent")
+	var ack controlAck
+	require.NoError(t, json.Unmarshal([]byte(out), &ack), "stdout is one JSON document: %q", out)
+	assert.Equal(t, controlAck{
+		Operation:   "cancel",
+		ApplyID:     controlTestApplyID,
+		Database:    "orders",
+		Environment: "staging",
+		Outcome:     controlOutcomeDeclined,
+		State:       state.Apply.Running,
+		Reason:      reason,
+	}, ack)
 }
 
 // unlockJSONServer holds one lock on games under heldType, owned by owner,

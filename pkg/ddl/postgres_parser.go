@@ -140,10 +140,12 @@ func (postgresStatementParser) createSetRelation(stmt string) (relationIdentity,
 		relation = node.CreateStmt.GetRelation()
 	case *pgproto.Node_IndexStmt:
 		relation = node.IndexStmt.GetRelation()
+	case *pgproto.Node_AlterTableStmt:
+		relation = node.AlterTableStmt.GetRelation()
 	case *pgproto.Node_CreateEnumStmt:
 		return enumTypeIdentity(node.CreateEnumStmt.GetTypeName())
 	default:
-		return relationIdentity{}, fmt.Errorf("expected CREATE TABLE, CREATE INDEX or CREATE TYPE statement")
+		return relationIdentity{}, fmt.Errorf("expected CREATE TABLE, CREATE INDEX, CREATE TYPE or ALTER TABLE statement")
 	}
 	return relationIdentity{Schema: relation.GetSchemaname(), Name: relation.GetRelname()}, nil
 }

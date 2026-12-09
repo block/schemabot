@@ -217,13 +217,15 @@ func TestLocalClientPostgresFailedValidationRemovesTheSetNotNullHelper(t *testin
 
 	apply := waitForTerminalApply(t, stor, applyID)
 	assert.Equal(t, state.Apply.Failed, apply.State, "a broken check ends the apply instead of retrying it")
-	assert.Contains(t, apply.ErrorMessage, `existing rows in "users" hold NULL in column "name", which NOT NULL does not allow; `+
+	assert.Contains(t, apply.ErrorMessage, `existing rows in "public"."users" hold NULL in column "name", which NOT NULL does not allow; `+
 		"list them with `SELECT * FROM public.users WHERE name IS NULL LIMIT 20`; give each of them a value, then apply again")
 	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
 	require.NoError(t, err)
 	require.Len(t, tasks, 4)
 	assert.Equal(t, []string{state.Task.Completed, state.Task.Failed, state.Task.Cancelled, state.Task.Cancelled}, taskStates(tasks),
 		"the steps after the failed validation never run")
+	assert.Equal(t, []bool{true, false, false, false}, taskConstraintsRemoved(tasks),
+		"the step that added the helper is marked, so it does not read as a change still on the table")
 
 	assert.Zero(t, checkConstraintCount(t, targetDB, helper), "the failure drops the helper the apply added")
 	_, err = targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
@@ -257,6 +259,9 @@ func TestLocalClientPostgresFailedValidationLeavesAHelperTheApplyDidNotAdd(t *te
 	assert.Equal(t, state.Apply.Failed, apply.State, apply.ErrorMessage)
 
 	assert.Equal(t, 1, checkConstraintCount(t, targetDB, helper), "the helper the apply found stays")
+	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, taskConstraintsRemoved(tasks), true, "no step added the helper, so none is marked")
 	logs, err := stor.ApplyLogs().GetByApply(t.Context(), apply.ID)
 	require.NoError(t, err)
 	assert.Zero(t, countLogMessagesContaining(logs, "Removed constraint"), "the drive removed nothing the apply did not add")
@@ -391,6 +396,8 @@ func TestLocalClientPostgresFailedValidationRemovesTheForeignKey(t *testing.T) {
 	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
 	require.NoError(t, err)
 	assert.Equal(t, []string{state.Task.Completed, state.Task.Failed}, taskStates(tasks))
+	assert.Equal(t, []bool{true, false}, taskConstraintsRemoved(tasks),
+		"the step that added the key is marked, so it does not read as a change still on the table")
 
 	var keys int
 	require.NoError(t, targetDB.QueryRowContext(t.Context(),
@@ -432,7 +439,7 @@ func TestLocalClientPostgresCancelDuringCommitLeavesTheApplyFailed(t *testing.T)
 	t.Cleanup(func() { utils.CloseAndLog(client) })
 
 	const unknownOutcome = `whether the statement for "users" committed is unknown; inspect the target catalog before re-running`
-	reason := `cancel rejected: the PostgreSQL schema change failed before the cancel took effect: ` + unknownOutcome
+	reason := "Cancel rejected: the schema change for apply `task-add-column` had already failed: " + unknownOutcome
 	eng := &controlCaptureEngine{
 		cancelErr:      engine.NewSettledOutcomeError("%s", reason),
 		progressResult: &engine.ProgressResult{State: engine.StateFailed, ErrorMessage: unknownOutcome},
@@ -566,4 +573,14 @@ func TestLocalClientPostgresCancelTakesEffectWhenTheValidationFailsRetryably(t *
 	require.NoError(t, targetDB.QueryRowContext(t.Context(),
 		`SELECT is_nullable FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'name'`).Scan(&nullable))
 	assert.Equal(t, "YES", nullable, "the SET NOT NULL after the validation never ran")
+}
+
+// taskConstraintsRemoved lists, in task order, whether a release removed the
+// constraints each task added.
+func taskConstraintsRemoved(tasks []*storage.Task) []bool {
+	removed := make([]bool, 0, len(tasks))
+	for _, task := range tasks {
+		removed = append(removed, task.ConstraintsRemoved)
+	}
+	return removed
 }

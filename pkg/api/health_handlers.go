@@ -85,13 +85,20 @@ func (s *Service) writeError(w http.ResponseWriter, status int, message string) 
 // nothing: the work runs to completion server-side while the connection is
 // closed under it at the server-wide deadline, so the operator sees a truncated
 // response or a hang and has no way to tell whether anything happened.
+//
+// The write deadline outlasts the work's budget by operatorResponseMargin, so
+// work stopped at its budget can still deliver the answer that says so.
 func (s *Service) extendOperatorWriteDeadline(w http.ResponseWriter, r *http.Request, budget time.Duration) (context.Context, context.CancelFunc) {
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(budget)); err != nil {
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(budget + operatorResponseMargin)); err != nil {
 		s.logger.Warn("failed to extend the operator write deadline; the server-wide write timeout still applies",
 			"path", r.URL.Path, "budget", budget, "error", err)
 	}
 	return context.WithTimeout(r.Context(), budget)
 }
+
+// operatorResponseMargin is how long an operator request may keep writing its
+// answer after its work's budget ends.
+const operatorResponseMargin = 30 * time.Second
 
 // writeErrorCode writes a JSON error response with an error code.
 // Clients should match on error_code rather than parsing the error message.

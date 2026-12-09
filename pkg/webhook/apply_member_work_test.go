@@ -247,7 +247,7 @@ func TestPlanCommentOffersNoApplyWhenAMembersCopiesWereNotRead(t *testing.T) {
 	assert.Equal(t, "its data plane did not report whether applying its plan discards an unfinished copy", data.MemberApplyRefusal)
 
 	single := templates.RenderPlanComment(data)
-	assert.Contains(t, single, "ALTER TABLE orders ADD COLUMN region varchar(16)", "the other target's plan is still shown")
+	assert.Contains(t, single, "ALTER TABLE orders\n    ADD COLUMN region varchar(16)", "the other target's plan is still shown")
 	assert.Contains(t, single, "**This PR cannot apply every target's plan**: target `primary/payments-002`: its data plane did not report")
 	assert.NotContains(t, single, "schemabot apply", "an apply that is refused whatever its flags is never offered")
 

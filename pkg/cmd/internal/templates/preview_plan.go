@@ -130,7 +130,7 @@ func previewPostgresBlockedPlanOutput() {
 			TableName: "events", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason,
 		})
 	}
-	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, "")
 }
 
 // previewPostgresBlockedByViewPlanOutput is a PostgreSQL plan the engine
@@ -148,7 +148,7 @@ func previewPostgresBlockedByViewPlanOutput() {
 		{ChangeType: "ALTER", TableName: "orders", DDL: `ALTER TABLE "public"."orders" ALTER COLUMN "total" TYPE numeric(12,2)`, Refused: true},
 	}
 	WriteSQLChanges(changes, schema.DialectPostgres)
-	reason := engine.BlockedCauseWithSteps(`statement for table "orders" is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:`, []string{
+	reason := engine.BlockedCauseWithSteps(`statement for table "orders" is refused: it changes the type of a column that view "public"."order_totals" reads. Outside SchemaBot, in one transaction:`, []string{
 		"Drop the view.",
 		"Change the column.",
 		"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
@@ -158,7 +158,7 @@ func previewPostgresBlockedByViewPlanOutput() {
 	plan := &apitypes.PlanResponse{Database: "testapp", Changes: []*apitypes.SchemaChangeResponse{{Namespace: "public", TableChanges: []*apitypes.TableChangeResponse{
 		{TableName: "orders", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: reason},
 	}}}}
-	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+	WriteBlockedChanges(BlockedChangeNotices(plan), presentation.BlockedChangesHeading, "")
 }
 
 func previewPlanNoChangesOutput() {

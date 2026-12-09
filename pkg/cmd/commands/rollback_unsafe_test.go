@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -45,8 +46,11 @@ func rollbackAPIServerEnding(t *testing.T, plan apitypes.PlanResponse, endState 
 			assert.NoError(t, json.NewEncoder(w).Encode(plan))
 		case "GET /api/status":
 			assert.NoError(t, json.NewEncoder(w).Encode(apitypes.StatusResponse{}))
-		case "GET /api/locks/shop/mysql", "POST /api/locks/acquire":
+		case "GET /api/locks/shop/mysql":
 			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"lock": nil}))
+		case "POST /api/locks/acquire":
+			_, err := w.Write([]byte(`{"lock":{"id":57,"database":"shop","database_type":"mysql"},"created":true}`))
+			assert.NoError(t, err)
 		case "POST /api/apply":
 			var request apitypes.ApplyRequest
 			assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
@@ -205,6 +209,14 @@ func TestRollbackShardOnlyUnsafeChangeRequiresAllowUnsafe(t *testing.T) {
 	assert.Empty(t, applyOptions())
 }
 
+// blockedRollbackDDL and blockedRollbackReason are a statement Spirit refuses
+// and the reason the engine composes for it when direct execution is on but
+// the table's size could not be read.
+const (
+	blockedRollbackDDL    = "ALTER TABLE `orders` DROP PRIMARY KEY;"
+	blockedRollbackReason = "dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size. Plan again."
+)
+
 // A rollback whose plan carries a blocked execution verdict is refused below
 // the plan that shows the refused statement, before the prompt, any lock, or
 // the apply, whatever the consent flags. The refusal points at the list above
@@ -214,8 +226,8 @@ func TestRollbackCmd_BlockedPlanRefusesBeforeLock(t *testing.T) {
 	t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
 	plan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
 		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{
-			TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` DROP INDEX `idx_status`;",
-			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "direct execution is enabled but the table's size is unavailable",
+			TableName: "orders", ChangeType: "alter", DDL: blockedRollbackDDL,
+			ExecutionMode: engine.ExecutionModeBlocked, ModeReason: blockedRollbackReason,
 		}}}}}
 	endpoint, requests, applyOptions := rollbackAPIServer(t, plan)
 	var runErr error
@@ -223,13 +235,12 @@ func TestRollbackCmd_BlockedPlanRefusesBeforeLock(t *testing.T) {
 		cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, AllowUnsafe: true}
 		runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
 	}))
-	assert.EqualError(t, runErr, "rollback refused: 1 change the engine refuses to execute (listed above)")
-	assert.Contains(t, output, "- orders: direct execution is enabled but the table's size is unavailable")
-	assert.Contains(t, output, "DROP INDEX `idx_status`")
+	assert.EqualError(t, runErr, "nothing was rolled back, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then run the rollback again.")
+	assert.Contains(t, output, "- orders: "+blockedRollbackReason)
+	assert.Contains(t, output, "DROP PRIMARY KEY")
 	assert.Contains(t, output, presentation.RollbackBlockedChangesRemedy, "the list ends on running the rollback again")
 	assert.Contains(t, output, "Cannot roll back: 1 change the engine refuses to execute")
 	assert.NotContains(t, output, "Cannot apply", "a rollback's refusal names the rollback")
-	assert.NotContains(t, output, "An apply will fail", "a rollback's refusal names the rollback")
 	assert.NotContains(t, output, "Do you want to apply this rollback?")
 	assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
 	assert.Empty(t, applyOptions())
@@ -237,9 +248,9 @@ func TestRollbackCmd_BlockedPlanRefusesBeforeLock(t *testing.T) {
 
 // A rollback with -o json and --no-watch ends its stdout with the submitted
 // apply as one JSON object, as apply does, so a script reads the new apply ID
-// without parsing text. An unsafe rollback under -o json is refused with an
-// error that names each unsafe change and the command that allows it, since
-// JSON output prints no warning block.
+// without parsing text. An unsafe rollback under -o json is refused before
+// it prints the plan, with an error that names each unsafe change and the
+// command that allows it, so its stdout holds only the JSON error.
 func TestRollbackJSONOutput(t *testing.T) {
 	indexPlan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
 		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ChangeType: "alter", DDL: "ALTER TABLE `orders` ADD INDEX `idx_status` (`status`);"}}}}}
@@ -287,12 +298,36 @@ func TestRollbackJSONOutput(t *testing.T) {
 			cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, Output: OutputFormatJSON}
 			runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
 		}))
-		require.Error(t, runErr)
+		blocked, ok := errors.AsType[*UnsafeChangesBlockedError](runErr)
+		require.True(t, ok, "the refusal carries the API's code for JSON output: %v", runErr)
+		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, blocked.ErrorCode())
 		assert.NotErrorIs(t, runErr, ErrSilent)
-		assert.Contains(t, runErr.Error(), "1 unsafe change(s) detected")
+		assert.Contains(t, runErr.Error(), "1 unsafe change(s)")
 		assert.Contains(t, runErr.Error(), "refunds: DROP TABLE removes all data")
 		assert.Contains(t, runErr.Error(), "rollback apply-example-90 -e production --allow-unsafe")
-		assert.NotContains(t, output, "Apply blocked")
+		assert.Empty(t, strings.TrimSpace(output), "a refused rollback prints no plan before its JSON error")
+		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
+		assert.Empty(t, applyOptions())
+	})
+
+	t.Run("a blocked rollback is refused in the error", func(t *testing.T) {
+		t.Setenv("SCHEMABOT_TOKEN", "fictional-rollback-test")
+		blockedPlan := apitypes.PlanResponse{PlanID: "plan-example-rollback", Database: "shop", DatabaseType: "mysql", Environment: "production",
+			Changes: []*apitypes.SchemaChangeResponse{{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "orders", ChangeType: "alter", DDL: blockedRollbackDDL,
+				ExecutionMode: engine.ExecutionModeBlocked, ModeReason: blockedRollbackReason,
+			}}}}}
+		endpoint, requests, applyOptions := rollbackAPIServer(t, blockedPlan)
+		var runErr error
+		output := stripAnsi(captureStdout(func() {
+			cmd := RollbackCmd{ApplyID: "apply-example-90", Environment: "production", AutoApprove: true, AllowUnsafe: true, Output: OutputFormatJSON}
+			runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+		}))
+		require.Error(t, runErr)
+		assert.NotErrorIs(t, runErr, ErrSilent)
+		assert.Equal(t, "nothing was rolled back, because the engine refuses to execute 1 change. The refused change and its reason:\n- orders: dropping primary key is not supported. Direct execution is on, but SchemaBot could not read the table's size. Plan again.\nMake the fix its reason names, then run the rollback again.", runErr.Error(),
+			"the error lists each refused table itself, since no plan is printed above it")
+		assert.Empty(t, strings.TrimSpace(output), "a refused rollback prints no plan before its JSON error")
 		assert.Equal(t, []string{"POST /api/rollback/plan", "GET /api/status"}, requests())
 		assert.Empty(t, applyOptions())
 	})

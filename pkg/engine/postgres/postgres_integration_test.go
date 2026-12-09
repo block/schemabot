@@ -2512,7 +2512,7 @@ func TestEngineApplyRefusedByAnEventTriggerFailsAtOnce(t *testing.T) {
 	failed := awaitPostgresProgress(t, eng, "accounts")
 	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
 	assert.False(t, failed.Retryable, "the trigger refuses the statement the same way on every retry")
-	assert.Equal(t, `a trigger or function in the database refused the statement on "accounts" (SQLSTATE P0001); `+
+	assert.Equal(t, `a trigger or function in the database refused the statement on "public"."accounts" (SQLSTATE P0001); `+
 		`its message is in the server log; change or disable it, then apply again`, failed.ErrorMessage)
 	assert.NotContains(t, failed.ErrorMessage, "DBA policy")
 }
@@ -2542,7 +2542,7 @@ func TestEngineApplyColumnAddOnATableAtTheColumnLimitFailsAtOnce(t *testing.T) {
 	failed := awaitPostgresProgress(t, eng, "events")
 	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
 	assert.False(t, failed.Retryable, "the table stays at the limit until someone rebuilds it")
-	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
+	assert.Equal(t, `"public"."events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
 		`copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failed.ErrorMessage)
 }
 
@@ -3216,8 +3216,8 @@ func TestEnginePlanRollbackCarriesRowSecurity(t *testing.T) {
 
 // A schema file that adds a column to a table with row security plans the
 // column as in-place DDL and leaves the policy alone. A file that also
-// changes the policy is still refused at plan time, because the two cannot
-// run as one reviewed operation (RV-4).
+// changes the policy blocks its table at plan time, because the two cannot
+// run as one reviewed operation (RV-4), and a file beside it still plans.
 func TestEnginePlanTableChangeBesideDeclaredRowSecurity(t *testing.T) {
 	const database = "rls_table_change"
 	dsn, db := testutil.StartSharedPostgres(t, database)
@@ -3249,29 +3249,28 @@ func TestEnginePlanTableChangeBesideDeclaredRowSecurity(t *testing.T) {
 	assert.False(t, change.IsUnsafe)
 	assert.Empty(t, change.ExecutionMode, change.ModeReason)
 
-	_, err = planFile("CREATE POLICY readers ON documents FOR SELECT USING (id = 2);\n")
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	const mixed = `table "documents" changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change; change the row security in one pull request and the table in another`
-	assert.True(t, strings.HasSuffix(err.Error(), mixed), "the refusal ends on the remedy: %s", err)
-	assert.ErrorIs(t, err, schemadiff.ErrUnsupportedChange)
-	assert.NotContains(t, err.Error(), "migrate.", "the refusal names what the author does, not a library function")
+	const mixed = `public/documents.sql: table "documents" changes its row security and its definition in one file, which SchemaBot cannot run as one reviewed change; change the row security in one pull request and the table in another.`
+	result, err = planFile("CREATE POLICY readers ON documents FOR SELECT USING (id = 2);\n")
+	require.NoError(t, err, "a file that changes row security and its table blocks its table, not the plan")
+	assert.Equal(t, map[string]string{"documents": mixed}, blockedReasons(t, result))
 
-	_, err = New().Plan(ctx, &engine.PlanRequest{
+	result, err = New().Plan(ctx, &engine.PlanRequest{
 		Database: database, Credentials: &engine.Credentials{DSN: dsn},
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"documents.sql": "CREATE UNLOGGED TABLE documents (id bigint PRIMARY KEY);\n" +
 				"ALTER TABLE documents ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON documents FOR SELECT USING (id = 2);\n",
+			"notes.sql": "CREATE TABLE notes (id bigint PRIMARY KEY);\n",
 		}}},
 	})
-	require.ErrorAs(t, err, &refused)
-	assert.True(t, strings.HasSuffix(err.Error(), mixed), "a table change the planner refuses still reads as a mixed file: %s", err)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"documents": mixed}, blockedReasons(t, result), "a table change the planner refuses still reads as a mixed file")
+	assert.Equal(t, []string{"CREATE TABLE public.notes (id bigint PRIMARY KEY)"}, plannedStatements(result), "the other file still plans")
 }
 
 // Turning on row security for a table a foreign key references is a shape
-// the row security path cannot manage yet. The plan is refused with the
-// table and the foreign key named, so the author knows what to change and
+// the row security path cannot manage yet. The plan blocks the table, naming
+// its file and the foreign key, so the author knows what to change and
 // planning again does not loop on an internal error.
 func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
 	const database = "rls_foreign_key"
@@ -3284,7 +3283,7 @@ func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
  `)
 	require.NoError(t, err)
 
-	_, err = New().Plan(ctx, &engine.PlanRequest{
+	result, err := New().Plan(ctx, &engine.PlanRequest{
 		Database: database, Credentials: &engine.Credentials{DSN: dsn},
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
@@ -3293,17 +3292,19 @@ func TestEnginePlanRowSecurityOnAForeignKeyTable(t *testing.T) {
 			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
 		}}},
 	})
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again`, refused.Error())
+	require.NoError(t, err, "a row security shape the path cannot manage blocks its table, not the plan")
+	assert.Equal(t, map[string]string{
+		"kinds": `public/kinds.sql: SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again.`,
+	}, blockedReasons(t, result))
+	assert.Empty(t, plannedStatements(result), "the refused table is not dropped, and cards is unchanged")
 }
 
 // Two files that turn on row security for tables the row security path
 // cannot manage, one a foreign key references and one unlogged, are
-// refused together with a partitioned table the target lacks: the refusal
-// names every table, so the author fixes every file before planning again,
-// and the new table's refusal is a plan refusal rather than an error the
-// plan retries.
+// refused together with a partitioned table the target lacks: the plan
+// blocks every table under its own file, so the author fixes every file
+// before planning again, and a fourth file still plans. The new table's
+// refusal is a blocked change rather than an error the plan retries.
 func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 	const database = "rls_every_refusal"
 	dsn, db := testutil.StartSharedPostgres(t, database)
@@ -3316,13 +3317,13 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
  `)
 	require.NoError(t, err)
 
-	_, err = New().Plan(ctx, &engine.PlanRequest{
+	result, err := New().Plan(ctx, &engine.PlanRequest{
 		Database: database, Credentials: &engine.Credentials{DSN: dsn},
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
 				"ALTER TABLE kinds ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON kinds FOR SELECT USING (true);\n",
-			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
+			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id), title text);\n",
 			"words.sql": "CREATE UNLOGGED TABLE words (id bigint PRIMARY KEY);\n" +
 				"ALTER TABLE words ENABLE ROW LEVEL SECURITY;\n" +
 				"CREATE POLICY readers ON words FOR SELECT USING (true);\n",
@@ -3331,16 +3332,18 @@ func TestEnginePlanRowSecurityListsEveryRefusedTable(t *testing.T) {
 				"CREATE POLICY readers ON labels FOR SELECT USING (true);\n",
 		}}},
 	})
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again
-SchemaBot does not manage row security on table "labels" yet, because it is a partitioned table; remove the row security statements from its schema file, then plan again
-SchemaBot does not manage row security on table "words" yet, because it is unlogged; remove the row security statements from its schema file, then plan again`, refused.Error())
+	require.NoError(t, err, "row security shapes the path cannot manage block their tables, not the plan")
+	assert.Equal(t, map[string]string{
+		"kinds":  `public/kinds.sql: SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); remove the row security statements from its schema file, then plan again.`,
+		"labels": `public/labels.sql: SchemaBot does not manage row security on table "labels" yet, because it is a partitioned table; remove the row security statements from its schema file, then plan again.`,
+		"words":  `public/words.sql: SchemaBot does not manage row security on table "words" yet, because it is unlogged; remove the row security statements from its schema file, then plan again.`,
+	}, blockedReasons(t, result))
+	assert.Equal(t, []string{"ALTER TABLE public.cards ADD COLUMN title text"}, plannedStatements(result), "a file beside the refused ones still plans, and no refused table is dropped")
 }
 
 // A table that already has row security and gains a foreign key later
 // keeps that row security whatever its file says. A policy change on it is
-// refused with the foreign key named, and the refusal asks for statements
+// blocked with the foreign key named, and the refusal asks for statements
 // that match the table's current settings and policies rather than their
 // removal, which would be refused in turn.
 func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T) {
@@ -3356,7 +3359,7 @@ func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T)
  `)
 	require.NoError(t, err)
 
-	_, err = New().Plan(ctx, &engine.PlanRequest{
+	result, err := New().Plan(ctx, &engine.PlanRequest{
 		Database: database, Credentials: &engine.Credentials{DSN: dsn},
 		SchemaFiles: schema.SchemaFiles{"public": {Files: map[string]string{
 			"kinds.sql": "CREATE TABLE kinds (id bigint PRIMARY KEY);\n" +
@@ -3365,9 +3368,10 @@ func TestEnginePlanRowSecurityOnAForeignKeyTableThatHasRowSecurity(t *testing.T)
 			"cards.sql": "CREATE TABLE cards (id bigint PRIMARY KEY, kind_id bigint CONSTRAINT cards_kind_fk REFERENCES kinds (id));\n",
 		}}},
 	})
-	var refused *engine.PlanRefusedError
-	require.ErrorAs(t, err, &refused)
-	assert.Equal(t, `SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); make the row security statements in its schema file match the table's current settings and policies, then plan again`, refused.Error())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"kinds": `public/kinds.sql: SchemaBot does not manage row security on table "kinds" yet, because a foreign key references it ("cards.cards_kind_fk"); make the row security statements in its schema file match the table's current settings and policies, then plan again.`,
+	}, blockedReasons(t, result))
 }
 
 // A file that turns on row security with no policy, or drops a table's only

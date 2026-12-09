@@ -44,7 +44,12 @@ type retentionWebhookStore struct {
 
 	// batches is the number of rows each successive delete call reports. A call
 	// past the end of the script reports zero.
-	batches   []int64
+	batches []int64
+	// selected is the number of rows each successive call's page selected. A
+	// call it does not cover selected as many rows as it deleted. Like the real
+	// store, a call whose page selected fewer rows than the limit answers with
+	// the zero cursor.
+	selected  []int64
 	deleteErr error
 	// failAfter makes the delete call with this zero-based index fail.
 	failAfter int
@@ -58,6 +63,10 @@ type retentionWebhookStore struct {
 
 	deleteCalls []deleteCall
 	countCalls  []time.Duration
+	// cursors is the cursor each successive delete call was given. A call that
+	// succeeds answers with webhookCursorFromCall of its zero-based index, so a
+	// test can tell which call's cursor came back.
+	cursors []storage.WebhookEventPurgeCursor
 }
 
 type deleteCall struct {
@@ -65,19 +74,37 @@ type deleteCall struct {
 	limit int
 }
 
-func (s *retentionWebhookStore) DeleteTerminalOlderThan(_ context.Context, age time.Duration, limit int) (int64, error) {
+func (s *retentionWebhookStore) DeleteTerminalOlderThan(_ context.Context, age time.Duration, limit int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {
 	call := len(s.deleteCalls)
 	s.deleteCalls = append(s.deleteCalls, deleteCall{age: age, limit: limit})
+	s.cursors = append(s.cursors, after)
 	if s.onDelete != nil {
 		s.onDelete(call)
 	}
 	if s.deleteErr != nil && call == s.failAfter {
-		return 0, s.deleteErr
+		return 0, after, s.deleteErr
 	}
+	var deleted int64
 	if call < len(s.batches) {
-		return s.batches[call], nil
+		deleted = s.batches[call]
 	}
-	return 0, nil
+	picked := deleted
+	if call < len(s.selected) {
+		picked = s.selected[call]
+	}
+	if picked < int64(limit) {
+		return deleted, storage.WebhookEventPurgeCursor{}, nil
+	}
+	return deleted, webhookCursorFromCall(call), nil
+}
+
+// webhookCursorFromCall is the cursor retentionWebhookStore answers the delete
+// call with zero-based index call with.
+func webhookCursorFromCall(call int) storage.WebhookEventPurgeCursor {
+	return storage.WebhookEventPurgeCursor{
+		ReceivedAt: time.Date(2026, time.January, 1, 0, 0, call, 0, time.UTC),
+		ID:         int64(100 + call),
+	}
 }
 
 func (s *retentionWebhookStore) CountTerminalOlderThan(ctx context.Context, age time.Duration) (int64, error) {
@@ -100,25 +127,44 @@ type retentionApplyLogStore struct {
 	failAfter int
 	counted   int64
 	countErr  error
+	// blockCount makes a count wait until its context ends, as a count over a
+	// large backlog would.
+	blockCount bool
 
 	deleteCalls []deleteCall
 	countCalls  []time.Duration
+	// cursors is the cursor each successive delete call was given. A call that
+	// succeeds answers with a cursor naming apply 100 plus the call's
+	// zero-based index, so a test can tell which call's cursor came back.
+	cursors []storage.ApplyLogPurgeCursor
 }
 
-func (s *retentionApplyLogStore) DeleteForSettledAppliesOlderThan(_ context.Context, age time.Duration, limit int) (int64, error) {
+func (s *retentionApplyLogStore) DeleteForSettledAppliesOlderThan(_ context.Context, age time.Duration, limit int, after storage.ApplyLogPurgeCursor) (int64, storage.ApplyLogPurgeCursor, error) {
 	call := len(s.deleteCalls)
 	s.deleteCalls = append(s.deleteCalls, deleteCall{age: age, limit: limit})
+	s.cursors = append(s.cursors, after)
 	if s.deleteErr != nil && call == s.failAfter {
-		return 0, s.deleteErr
+		return 0, after, s.deleteErr
 	}
+	next := retentionCursorFromCall(call)
 	if call < len(s.batches) {
-		return s.batches[call], nil
+		return s.batches[call], next, nil
 	}
-	return 0, nil
+	return 0, next, nil
 }
 
-func (s *retentionApplyLogStore) CountForSettledAppliesOlderThan(_ context.Context, age time.Duration) (int64, error) {
+// retentionCursorFromCall is the cursor retentionApplyLogStore answers the
+// delete call with zero-based index call with.
+func retentionCursorFromCall(call int) storage.ApplyLogPurgeCursor {
+	return storage.ApplyLogPurgeCursor{ApplyID: int64(100 + call)}
+}
+
+func (s *retentionApplyLogStore) CountForSettledAppliesOlderThan(ctx context.Context, age time.Duration) (int64, error) {
 	s.countCalls = append(s.countCalls, age)
+	if s.blockCount {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
 	return s.counted, s.countErr
 }
 
@@ -228,7 +274,70 @@ func TestStorageRetentionPassStopsAtTheBatchCap(t *testing.T) {
 	assert.Empty(t, logEntries(t, logs, "storage retention pass failed"))
 }
 
-// A dry run reports how many rows a real pass would delete and deletes none.
+// The webhook inbox purge walks the inbox once across batches and passes: each
+// batch starts after the row the previous one finished with, a pass stopped at
+// its batch cap leaves the next pass to continue from there, and the batch whose
+// page comes back short sends the next pass back to the oldest row, so a row
+// that became deletable behind the cursor is still found.
+func TestStorageRetentionPassCarriesTheWebhookEventsCursorUntilAWalkEnds(t *testing.T) {
+	events := &retentionWebhookStore{batches: []int64{3, 3, 3, 1, 0}}
+	svc, _ := newRetentionService(t, StorageRetentionConfig{}, &retentionApplyStore{}, events)
+	settings := deletingSettings()
+	settings.maxBatches = 2
+
+	svc.runStorageRetentionPass(t.Context(), settings)
+	svc.runStorageRetentionPass(t.Context(), settings)
+	svc.runStorageRetentionPass(t.Context(), settings)
+
+	assert.Equal(t, []storage.WebhookEventPurgeCursor{
+		{},                       // the first pass starts at the oldest row
+		webhookCursorFromCall(0), // and its next batch continues after the first
+		webhookCursorFromCall(1), // the second pass continues where the capped first one stopped
+		webhookCursorFromCall(2), // until a short batch ends the walk
+		{},                       // so the third pass starts over
+	}, events.cursors)
+	assert.Equal(t, storage.WebhookEventPurgeCursor{}, svc.webhookEventPurgeCursor, "an empty batch also ends the walk")
+}
+
+// A batch whose page was full but whose delete came back short, because a
+// redelivery reopened one of its rows or another pod deleted one, ends the pass
+// without ending the walk: the next pass continues after that page instead of
+// reading the whole inbox again from the oldest row.
+func TestStorageRetentionPassKeepsTheWebhookEventsCursorAfterAShortDeleteOfAFullPage(t *testing.T) {
+	events := &retentionWebhookStore{batches: []int64{3, 2, 3}, selected: []int64{3, 3, 3}}
+	svc, _ := newRetentionService(t, StorageRetentionConfig{}, &retentionApplyStore{}, events)
+
+	svc.runStorageRetentionPass(t.Context(), deletingSettings())
+	assert.Equal(t, webhookCursorFromCall(1), svc.webhookEventPurgeCursor, "the short delete keeps the cursor at its page's last row")
+	svc.runStorageRetentionPass(t.Context(), deletingSettings())
+
+	assert.Equal(t, []storage.WebhookEventPurgeCursor{
+		{},
+		webhookCursorFromCall(0),
+		webhookCursorFromCall(1), // the second pass continues after the page the short delete read
+		webhookCursorFromCall(2),
+	}, events.cursors)
+}
+
+// A failed webhook inbox batch keeps the cursor where it was, so the next pass
+// retries from the same row rather than skipping ahead or starting over.
+func TestStorageRetentionPassKeepsTheWebhookEventsCursorOnAFailure(t *testing.T) {
+	events := &retentionWebhookStore{batches: []int64{3, 3, 1}, deleteErr: errors.New("connection reset"), failAfter: 1}
+	svc, _ := newRetentionService(t, StorageRetentionConfig{}, &retentionApplyStore{}, events)
+
+	svc.runStorageRetentionPass(t.Context(), deletingSettings())
+	assert.Equal(t, webhookCursorFromCall(0), svc.webhookEventPurgeCursor, "the failed batch leaves the cursor after the last good one")
+	svc.runStorageRetentionPass(t.Context(), deletingSettings())
+
+	assert.Equal(t, []storage.WebhookEventPurgeCursor{
+		{},
+		webhookCursorFromCall(0),
+		webhookCursorFromCall(0),
+	}, events.cursors)
+}
+
+// A dry run reports how many rows a real pass would delete, as an estimate as
+// of that pass, and deletes none.
 func TestStorageRetentionPassDryRunCountsAndDeletesNothing(t *testing.T) {
 	events := &retentionWebhookStore{counted: 1234, batches: []int64{3}}
 	svc, logs := newRetentionService(t, StorageRetentionConfig{}, &retentionApplyStore{}, events)
@@ -239,8 +348,10 @@ func TestStorageRetentionPassDryRunCountsAndDeletesNothing(t *testing.T) {
 
 	assert.Empty(t, events.deleteCalls, "a dry run never deletes")
 	assert.Equal(t, []time.Duration{168 * time.Hour}, events.countCalls)
-	complete := logEntries(t, logs, "storage retention pass complete")
+	assert.Empty(t, logEntries(t, logs, "storage retention pass complete"), "a dry run does not read as a pass that deleted")
+	complete := logEntries(t, logs, "storage retention dry run complete")
 	require.Len(t, complete, 1, logs.String())
+	assert.Equal(t, "storage retention dry run complete; rows_would_delete is an estimate as of this pass, and nothing was deleted", complete[0]["msg"])
 	assert.Equal(t, "webhook_events", complete[0]["table"])
 	assert.InDelta(t, 1234, complete[0]["rows_would_delete"], 0)
 	assert.NotContains(t, complete[0], "rows_deleted")
@@ -304,10 +415,38 @@ func TestStorageRetentionDryRunCountGivesUpAtItsDeadline(t *testing.T) {
 	assert.Equal(t, "webhook_events", timedOut[0]["table"])
 	assert.Equal(t, "WARN", timedOut[0]["level"])
 	assert.Equal(t, "10ms", timedOut[0]["count_timeout"])
-	complete := logEntries(t, logs, "storage retention pass complete")
+	assert.NotContains(t, timedOut[0], "rows_would_delete", "an unavailable count is not reported as a figure")
+	complete := logEntries(t, logs, "storage retention dry run complete")
 	require.Len(t, complete, 1, logs.String())
 	assert.Equal(t, "apply_logs", complete[0]["table"])
 	assert.InDelta(t, 4, complete[0]["rows_would_delete"], 0)
+}
+
+// The apply log count, which reads every entry of a first backlog, gives up at
+// the same deadline. The pass reports that count as unavailable, with no
+// figure for apply_logs at all, after reporting the webhook inbox's figure.
+func TestStorageRetentionDryRunApplyLogCountGivesUpAtItsDeadline(t *testing.T) {
+	events := &retentionWebhookStore{counted: 6}
+	applyLogs := &retentionApplyLogStore{blockCount: true}
+	svc, logs := newRetentionServiceWithApplyLogs(t, StorageRetentionConfig{}, &retentionApplyStore{}, events, applyLogs)
+	settings := deletingSettingsWithApplyLogs()
+	settings.dryRun = true
+	settings.countTimeout = 10 * time.Millisecond
+
+	err := svc.purgeTables(t.Context(), settings)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	timedOut := logEntries(t, logs, "storage retention dry run could not count")
+	require.Len(t, timedOut, 1, logs.String())
+	assert.Equal(t, "apply_logs", timedOut[0]["table"])
+	assert.Equal(t, "WARN", timedOut[0]["level"])
+	assert.Contains(t, timedOut[0]["msg"], "the count is unavailable for this pass")
+	assert.NotContains(t, timedOut[0], "rows_would_delete", "an unavailable count is not reported as a figure")
+	complete := logEntries(t, logs, "storage retention dry run complete")
+	require.Len(t, complete, 1, logs.String())
+	assert.Equal(t, "webhook_events", complete[0]["table"])
+	assert.InDelta(t, 6, complete[0]["rows_would_delete"], 0)
+	assert.Empty(t, logEntries(t, logs, "storage retention pass failed"), "a count that runs out of time is a warning, not a failure")
 }
 
 // Losing the election is the expected outcome on every instance but one, so
@@ -486,7 +625,10 @@ func TestStorageRetentionPassNeverPurgesApplyLogsWhenTheWindowIsUnset(t *testing
 			require.Len(t, skipped, 1, logs.String())
 			assert.Equal(t, "DEBUG", skipped[0]["level"])
 			assert.Equal(t, "apply_logs", skipped[0]["table"])
-			for _, entry := range logEntries(t, logs, "storage retention pass complete") {
+			complete := append(logEntries(t, logs, "storage retention pass complete"),
+				logEntries(t, logs, "storage retention dry run complete")...)
+			require.Len(t, complete, 1, logs.String())
+			for _, entry := range complete {
 				assert.Equal(t, "webhook_events", entry["table"])
 			}
 		})
@@ -535,7 +677,7 @@ func TestStorageRetentionPassDryRunCountsApplyLogs(t *testing.T) {
 
 	assert.Empty(t, applyLogs.deleteCalls, "a dry run never deletes")
 	assert.Equal(t, []time.Duration{2160 * time.Hour}, applyLogs.countCalls)
-	complete := logEntries(t, logs, "storage retention pass complete")
+	complete := logEntries(t, logs, "storage retention dry run complete")
 	require.Len(t, complete, 2, logs.String())
 	assert.Equal(t, "apply_logs", complete[1]["table"])
 	assert.InDelta(t, 77, complete[1]["rows_would_delete"], 0)
@@ -558,6 +700,49 @@ func TestStorageRetentionPassStopsApplyLogsAtTheBatchCap(t *testing.T) {
 	assert.Equal(t, "apply_logs", capped[0]["table"])
 	assert.InDelta(t, 12, capped[0]["rows_deleted"], 0)
 	assert.Equal(t, true, capped[0]["stopped_at_batch_cap"])
+}
+
+// The apply logs purge walks the settled applies once across batches and
+// passes: each batch starts after the apply the previous one finished with, a
+// pass stopped at its batch cap leaves the next pass to continue from there,
+// and the batch that comes back short sends the next pass back to the oldest
+// settled apply, so an apply that became eligible behind the cursor is still
+// found.
+func TestStorageRetentionPassCarriesTheApplyLogsCursorUntilAWalkEnds(t *testing.T) {
+	applyLogs := &retentionApplyLogStore{batches: []int64{3, 3, 3, 1, 0}}
+	svc, _ := newRetentionServiceWithApplyLogs(t, StorageRetentionConfig{}, &retentionApplyStore{}, &retentionWebhookStore{}, applyLogs)
+	settings := deletingSettingsWithApplyLogs()
+	settings.maxBatches = 2
+
+	svc.runStorageRetentionPass(t.Context(), settings)
+	svc.runStorageRetentionPass(t.Context(), settings)
+	svc.runStorageRetentionPass(t.Context(), settings)
+
+	assert.Equal(t, []storage.ApplyLogPurgeCursor{
+		{},                         // the first pass starts at the oldest settled apply
+		retentionCursorFromCall(0), // and its next batch continues after the first
+		retentionCursorFromCall(1), // the second pass continues where the capped first one stopped
+		retentionCursorFromCall(2), // until a short batch ends the walk
+		{},                         // so the third pass starts over
+	}, applyLogs.cursors)
+	assert.Equal(t, storage.ApplyLogPurgeCursor{}, svc.applyLogPurgeCursor, "an empty batch also ends the walk")
+}
+
+// A failed apply logs batch keeps the cursor where it was, so the next pass
+// retries from the same apply rather than skipping ahead or starting over.
+func TestStorageRetentionPassKeepsTheApplyLogsCursorOnAFailure(t *testing.T) {
+	applyLogs := &retentionApplyLogStore{batches: []int64{3, 3, 1}, deleteErr: errors.New("connection reset"), failAfter: 1}
+	svc, _ := newRetentionServiceWithApplyLogs(t, StorageRetentionConfig{}, &retentionApplyStore{}, &retentionWebhookStore{}, applyLogs)
+
+	svc.runStorageRetentionPass(t.Context(), deletingSettingsWithApplyLogs())
+	assert.Equal(t, retentionCursorFromCall(0), svc.applyLogPurgeCursor, "the failed batch leaves the cursor after the last good one")
+	svc.runStorageRetentionPass(t.Context(), deletingSettingsWithApplyLogs())
+
+	assert.Equal(t, []storage.ApplyLogPurgeCursor{
+		{},
+		retentionCursorFromCall(0),
+		retentionCursorFromCall(0),
+	}, applyLogs.cursors)
 }
 
 // A failure purging the webhook inbox does not skip apply logs, and the pass

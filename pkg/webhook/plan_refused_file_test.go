@@ -13,8 +13,9 @@ import (
 
 // A schema file the engine could not plan as written is a blocked change with
 // no statement. The plan comment lists it under Cannot apply, shows the other
-// tables' statements without an empty block for it, and counts only those.
-// A plan made only of such files reads as refused, never as up to date.
+// tables' statements without an empty block for it, and its summary counts
+// the file as a refused change, as Cannot apply does. A plan made only of
+// such files reads as refused, never as up to date, and has no summary.
 func TestPlanCommentListsARefusedSchemaFileUnderCannotApply(t *testing.T) {
 	const reason = "public/accounts.sql: unsupported schema change: run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first"
 	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "postgres"}
@@ -27,10 +28,10 @@ func TestPlanCommentListsARefusedSchemaFileUnderCannotApply(t *testing.T) {
 	}
 
 	mixed := templates.RenderPlanComment(buildPlanCommentData(schema, plan(true), "staging", "", "octocat", "", "schemabot"))
-	assert.Contains(t, mixed, "```sql\nALTER TABLE public.posts ADD COLUMN title text;\n```\n", mixed)
+	assert.Contains(t, mixed, "```sql\nALTER TABLE public.posts\n    ADD COLUMN title text;\n```\n", mixed)
 	assert.NotContains(t, mixed, "```sql\n;\n```", "the refused file has no statement to show")
 	assert.Contains(t, mixed, "⛔ **Cannot apply**: 1 change the engine refuses to execute\n- `accounts`: "+reason+"\n", mixed)
-	assert.Contains(t, mixed, "📋 **Plan**: **1** table to alter\n", mixed)
+	assert.Contains(t, mixed, "📋 **Plan**: **1** table to alter, **1** change refused\n", mixed)
 
 	only := templates.RenderPlanComment(buildPlanCommentData(schema, plan(false), "staging", "", "octocat", "", "schemabot"))
 	assert.Contains(t, only, "⛔ **Cannot apply**: 1 change the engine refuses to execute\n- `accounts`: "+reason+"\n", only)

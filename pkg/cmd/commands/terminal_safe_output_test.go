@@ -191,14 +191,14 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 				t.Run("watch "+name, func(t *testing.T) {
 					result := hostileProgress(t, applyState, sharded, operations)
 					m, _ := NewWatchModel("http://localhost:8080", "", "", false).Update(parseProgressResult(result))
-					assertNoServerControlRunes(t, m.View())
+					assertNoServerControlRunes(t, m.View().Content)
 				})
 				t.Run("watch with its apply ID "+name, func(t *testing.T) {
 					result := hostileProgress(t, applyState, sharded, operations)
 					model := NewWatchModel("http://localhost:8080", "", hostileServerText, false)
 					model.applyID = hostileServerText
 					m, _ := model.Update(parseProgressResult(result))
-					assertNoServerControlRunes(t, m.View())
+					assertNoServerControlRunes(t, m.View().Content)
 				})
 			}
 		}
@@ -265,7 +265,7 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 				active.State = activeState
 			}
 			output := captureOutput(t, func() {
-				err := refuseActiveSchemaChange("orders", "staging", false, func() (*client.ActiveSchemaChange, error) {
+				err := refuseActiveSchemaChange("orders", "staging", OutputFormatInteractive, func() (*client.ActiveSchemaChange, error) {
 					return active, nil
 				})
 				require.Error(t, err)
@@ -273,6 +273,13 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			assertNoServerControlRunes(t, output)
 		})
 	}
+
+	t.Run("running apply notice", func(t *testing.T) {
+		output := captureOutput(t, func() {
+			templates.WriteRunningApplyNotice(hostile[apitypes.RunningApplyResponse](), hostileServerText, true)
+		})
+		assertNoServerControlRunes(t, output)
+	})
 
 	t.Run("stored plan header", func(t *testing.T) {
 		result := hostile[apitypes.StoredPlanResponse]()

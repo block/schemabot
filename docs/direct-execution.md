@@ -130,30 +130,34 @@ engine accepts the statement, but the copy refuses the table
 
 A statement is blocked on three facts. The copy process refuses the table
 because it holds a foreign key of its own. The statement requires a copy: the
-schema change engine cannot make it with native MySQL DDL, on any version it
-supports. And direct execution cannot take it, because the table's size is
-unavailable or above the bound. Moving a column with `FIRST` or `AFTER`,
-changing a column's type, character set or collation, making a nullable column
-`NOT NULL`, adding an index, and rebuilding the table with `ENGINE=` or `FORCE`
-all require a copy. MySQL itself can add an index in place, but the engine runs
-its native attempt in place only for changes it considers safe, and an index
-add is not one of them.
-MySQL can move a column in the same statement that adds or drops one, so a move
-alone does not block such a statement.
+schema change engine cannot make it on the target with native MySQL DDL. And
+direct execution cannot take it, because the table's size is unavailable or
+above the bound. Moving a column with `FIRST` or `AFTER`, changing a column's
+type, character set or collation, making a nullable column `NOT NULL`, adding an
+index, and rebuilding the table with `ENGINE=` or `FORCE` all require a copy on
+every version. MySQL itself can add an index in place, but the engine runs its
+native attempt in place only for changes it considers safe, and an index add is
+not one of them. MySQL 8.0.29 and later can move a column in the same statement
+that adds or drops one, so on those versions a move alone does not block such a
+statement.
 
-A statement that does not require a copy stays on the default path, where it can
-still fail: the judgement does not see the server's minor version (an instant
-`DROP COLUMN`, or an `ADD COLUMN` anywhere but the end of the table, needs MySQL
-8.0.29 or later) or how many instant changes the table has already used up.
-Neither can turn a blocked verdict into a change that would have run.
+The judgement also reads, from the target, how many instant changes the table
+has used when the statement adds or drops a column. Once the table has used all
+the instant changes its MySQL version allows (64 from 8.0.29 until 9.0, 255
+from 9.1), adding or dropping a column other than a virtual generated one
+requires a copy. Reading that count needs the `PROCESS` privilege, which direct
+execution also needs to end the sessions that block its statement. The
+judgement runs only for a table direct execution cannot take: a statement that
+runs directly uses MySQL's native DDL whatever a copy would need.
 
 A blocked verdict names the foreign key refusal, the clause that requires a
-copy, and the limit that kept the table off direct execution, for example:
+copy, the limit that kept the table off direct execution, and the setting that
+admits it, for example:
 
-> `feed_items`: tables with existing foreign key constraints are not supported,
-> and the schema change engine cannot make the change with native MySQL DDL
-> either, because it moves column \`type\`; direct execution is enabled but the
-> table is above the configured limit of 100.0 MiB of data and indexes
+> `feed_items`: tables with existing foreign key constraints are not supported.
+> The schema change engine can't run it as native MySQL DDL either, because it moves column `type`.
+> Direct execution only changes tables up to 100.0 MiB of data and indexes.
+> Raise `direct_execution.max_table_bytes` to change a table this size, then plan again.
 
 Only a table with a foreign key of its own is blocked, because only its own
 statement could drop that key, and that statement is the one the copy would

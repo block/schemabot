@@ -65,6 +65,18 @@ func (f *fakeWebhookEventStore) RecordQuotaWaitNote(context.Context, int64, stri
 	return false, errors.New("unused")
 }
 
+func (f *fakeWebhookEventStore) RecordCommandPlan(context.Context, int64, string, storage.WebhookCommandPlan) error {
+	return errors.New("unused")
+}
+
+func (f *fakeWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string) error {
+	return errors.New("unused")
+}
+
+func (f *fakeWebhookEventStore) MarkCommandCommentPosted(context.Context, int64, string, int64) error {
+	return errors.New("unused")
+}
+
 func (f *fakeWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
 	return errors.New("unused")
 }
@@ -89,8 +101,8 @@ func (f *fakeWebhookEventStore) TerminateStuckProcessing(context.Context, string
 	return 0, errors.New("unused")
 }
 
-func (f *fakeWebhookEventStore) DeleteTerminalOlderThan(context.Context, time.Duration, int) (int64, error) {
-	return 0, errors.New("unused")
+func (f *fakeWebhookEventStore) DeleteTerminalOlderThan(_ context.Context, _ time.Duration, _ int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {
+	return 0, after, errors.New("unused")
 }
 
 func (f *fakeWebhookEventStore) CountTerminalOlderThan(context.Context, time.Duration) (int64, error) {

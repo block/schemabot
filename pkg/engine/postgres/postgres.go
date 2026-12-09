@@ -378,36 +378,91 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 	}
 	reach := newForeignKeyReachReader(pool, namespaces)
 	// policies are the row security policies the plan's files declare, in
-	// every namespace, so a refusal sends the operator to the file for those
-	// and outside SchemaBot for any other policy in the way. A policy on one
-	// namespace's table can read another's column through a subquery.
+	// every namespace, and the tables they declare, so a refusal sends the
+	// operator to the file for a declared policy, to the drop of its table
+	// for a policy on a table no file declares, and outside SchemaBot for any
+	// other policy in the way. A policy on one namespace's table can read
+	// another's column through a subquery.
 	policies := newDeclaredPolicies()
 	for _, namespace := range namespaces {
 		for _, filename := range sortedKeys(req.SchemaFiles[namespace].Files) {
-			if rowSecurity, ok := parsedFiles[namespace][filename].RowSecurity(); ok {
+			file := parsedFiles[namespace][filename]
+			if table := file.Table(); table != "" {
+				policies.declareTable(namespace, table)
+			}
+			if rowSecurity, ok := file.RowSecurity(); ok {
 				policies.add(namespace, rowSecurity.Table(), rowSecurity.Policies())
 			}
+		}
+	}
+	// referrersByNamespace names, per namespace and table, the declared
+	// tables whose schema file has a foreign key referencing it. Such a table
+	// stays referenced after the plan, whatever the live keys look like, so
+	// the plan never drops it.
+	referrersByNamespace := make(map[string]map[string][]string, len(namespaces))
+	for _, namespace := range namespaces {
+		referrersByNamespace[namespace] = declaredReferrersOf(parsedFiles[namespace])
+	}
+	for _, namespace := range namespaces {
+		if err := refuseTableDeclaredTwice(namespace, parsedFiles[namespace]); err != nil {
+			return nil, err
+		}
+		if err := refuseEnumTypeDeclaredTwice(namespace, parsedFiles[namespace]); err != nil {
+			return nil, err
+		}
+	}
+	// liveTables are the live tables the drop planner manages in each
+	// namespace. ListManagedTables omits partitions, which follow their
+	// parent, and extension-owned tables, which belong to their extension:
+	// no file can declare either, and the server refuses to drop an
+	// extension's table. A refusal reads them through policies to send the
+	// operator to a table's drop, so they are listed for every namespace
+	// before any is planned.
+	liveTables := map[string][]string{}
+	for _, namespace := range namespaces {
+		names, err := schemadiff.ListManagedTables(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("list declarable tables in namespace %q: %w", namespace, err)
+		}
+		liveTables[namespace] = names
+		for _, name := range names {
+			dropBlocked := false
+			if undeclaredTableKept(name, ignored) == undeclaredTableDropped && !policies.declaredTables[pgx.Identifier{namespace, name}.Sanitize()] {
+				blockers, err := tableDropBlockers(ctx, pool, namespace, name, referrersByNamespace[namespace][name])
+				if err != nil {
+					return nil, fmt.Errorf("check whether the plan can drop live table %q in namespace %q: %w", name, namespace, err)
+				}
+				dropBlocked = len(blockers) > 0
+			}
+			policies.liveTable(namespace, name, ignored, dropBlocked)
 		}
 	}
 	result := &engine.PlanResult{}
 	for _, namespace := range namespaces {
 		ns := req.SchemaFiles[namespace]
 		parsed := parsedFiles[namespace]
-		if err := refuseTableDeclaredTwice(namespace, parsed); err != nil {
-			return nil, err
-		}
-		if err := refuseEnumTypeDeclaredTwice(namespace, parsed); err != nil {
-			return nil, err
-		}
 		schemaChange := engine.SchemaChange{Namespace: namespace}
 		invalidIndexes := &namespaceInvalidIndexes{pool: pool, namespace: namespace}
 		files := sortedKeys(ns.Files)
+		// A schema the target does not have yet is supplied before anything
+		// can be planned in it, and every file in it is blocked for that one
+		// reason, whatever else the file declares: a foreign key to another
+		// new table, or an enum type the same plan creates, would otherwise
+		// fail on the schema in its own words.
+		plannable := files
+		absent, err := schemaAbsent(ctx, pool, namespace)
+		if err != nil {
+			return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: %w", namespace, err)
+		}
+		if absent {
+			slog.Info("PostgreSQL plan blocks every schema file of a namespace whose schema does not exist on the target",
+				"database", req.Database, "namespace", namespace, "files", len(files))
+			schemaChange.TableChanges = absentSchemaChanges(parsed, ns.Files, files)
+			plannable = nil
+		}
 		desiredTables := make(map[string]bool, len(files))
-		// declaredReferrers names, per table, the declared tables whose
-		// schema file has a foreign key referencing it. Such a table stays
-		// referenced after the plan, whatever the live keys look like, so
-		// the plan never drops it.
-		declaredReferrers := map[string][]string{}
+		// declaredReferrers is this namespace's entry of referrersByNamespace.
+		declaredReferrers := referrersByNamespace[namespace]
 		// rowSecurityTables are the tables whose file declares row security,
 		// so the rollback baseline declares their live row security too, even
 		// when the live table has none.
@@ -423,9 +478,6 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// creates; any other table that uses a type or label this plan
 		// creates is refused, naming the type to apply first.
 		var enumChanges []engine.TableChange
-		// shapeRefusals are the tables whose row security the path cannot
-		// manage. Each is fixed in its own file, so the plan lists them all.
-		var shapeRefusals []error
 		// extensions are the schemas the namespace's files' unqualified
 		// names also resolve against, the way the target's own sessions
 		// resolve them. Each change a table file plans records them, so an
@@ -438,6 +490,12 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		// types this plan creates, so a table whose plan fails because it
 		// uses one is refused with the step that fixes it.
 		var newEnumTypes []pgstatement.DesiredEnumType
+		// alteredEnumTypes lists the types this plan adds labels to. Their
+		// label additions lead the namespace and each commits on its own
+		// before any table change runs, so a table whose plan against the
+		// live types fails plans again against the types as those additions
+		// leave them, and can name a new label in the same plan.
+		var alteredEnumTypes []pgstatement.DesiredEnumType
 		// typeRefusals are the tables that use an enum type this plan
 		// creates and cannot be created with it in one transaction. Each is
 		// fixed by applying the type first, so the plan lists them all.
@@ -474,7 +532,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				declaredTableFiles[parsed[filename].Table()] = filename
 			}
 		}
-		for _, filename := range files {
+		for _, filename := range plannable {
 			enumType, ok := parsed[filename].EnumType()
 			if !ok {
 				continue
@@ -483,7 +541,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err != nil {
 				// A type file the planner refuses as written is listed with the
 				// table files it refuses, so one plan names every file to fix.
-				if refusal := plannerRefusal(namespace, filename, err); !problems.add(enumType.Name(), refusal) {
+				if refusal := plannerRefusal(namespace, filename, "enum type "+quotedTable(enumType.Name()), err); !problems.add(enumType.Name(), refusal) {
 					return nil, refusal
 				}
 				slog.Info("PostgreSQL plan lists an enum type file it cannot plan as written and plans the other files",
@@ -496,10 +554,12 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					return nil, err
 				}
 				newEnumTypes = append(newEnumTypes, enumType)
+			} else if len(changes) > 0 {
+				alteredEnumTypes = append(alteredEnumTypes, enumType)
 			}
 			enumChanges = append(enumChanges, changes...)
 		}
-		for _, filename := range files {
+		for _, filename := range plannable {
 			file := parsed[filename]
 			// An enum type is not a table, and the pass above planned it: it
 			// stays out of desiredTables, so it never counts against the
@@ -516,9 +576,6 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			var usedTypes []string
 			if rowSecurity, ok := file.RowSecurity(); ok {
 				rowSecurityTables[rowSecurity.Table()] = true
-				for _, referenced := range rowSecurity.TableDefinition().ReferencedTables() {
-					declaredReferrers[referenced] = append(declaredReferrers[referenced], rowSecurity.Table())
-				}
 				rowSecurity, err = rowSecurity.WithExtensionSchemas(extensions...)
 				if err != nil {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
@@ -538,7 +595,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				}
 				if err := fkReach.refuseUnreachable(namespace, rowSecurity.TableDefinition()); err != nil {
 					unreachable := fmt.Errorf("plan PostgreSQL table %q: %w%s", rowSecurity.Table(), err, referencedTableRemedy(err))
-					if refusal := plannerRefusal(namespace, filename, unreachable); !problems.add(file.Table(), refusal) {
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), unreachable); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -551,11 +608,18 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				// operation of its own.
 				tableReport, matched, err := planRowSecurityTableDefinition(ctx, pool, namespace, rowSecurity)
 				if err != nil {
-					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes); refusal != nil {
+					if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
 						typeRefusals = append(typeRefusals, refusal)
 						continue
 					}
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+					if refusal := refuseRowSecurityLabelUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
+						if !problems.add(file.Table(), refusal) {
+							return nil, refusal
+						}
+						desiredTables[file.Table()] = true
+						continue
+					}
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -564,17 +628,27 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if !matched {
 					rlsChanges, rlsAdvisories, err := planRowSecurityOperation(ctx, pool, namespace, rowSecurity, tableOwner)
 					if errors.As(err, new(*rowSecurityShapeError)) {
-						slog.Info("PostgreSQL plan refuses a table's row security shape; planning the other files to list every such table",
+						slog.Info("PostgreSQL plan blocks a table whose row security shape the path cannot manage; planning the other files",
 							"database", req.Database, "namespace", namespace, "file", filename, "table", rowSecurity.Table(), "error", err)
-						shapeRefusals = append(shapeRefusals, err)
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
+							return nil, refusal
+						}
+						desiredTables[file.Table()] = true
 						continue
 					}
 					if err != nil {
-						if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes); refusal != nil {
+						if refusal := refuseNewEnumTypeUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
 							typeRefusals = append(typeRefusals, refusal)
 							continue
 						}
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						if refusal := refuseRowSecurityLabelUse(ctx, pool, req.Database, namespace, filename, rowSecurity.TableDefinition(), reach, newEnumTypes, alteredEnumTypes); refusal != nil {
+							if !problems.add(file.Table(), refusal) {
+								return nil, refusal
+							}
+							desiredTables[file.Table()] = true
+							continue
+						}
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
 						desiredTables[file.Table()] = true
@@ -606,11 +680,8 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 				if !ok {
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: the parse admitted no planner input", namespace, filename)
 				}
-				for _, referenced := range desired.ReferencedTables() {
-					declaredReferrers[referenced] = append(declaredReferrers[referenced], desired.Table())
-				}
 				if err := removedRowSecurity.check(ctx, desired.Table()); err != nil {
-					if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+					if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 						return nil, refusal
 					}
 					desiredTables[file.Table()] = true
@@ -621,7 +692,14 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					return nil, fmt.Errorf("plan PostgreSQL schema in %q/%q: resolve table %q against extension schemas %v: %w", namespace, filename, file.Table(), extensions, err)
 				}
 				definition = desired
-				report, table, err = planPostgresDefinition(ctx, pool, namespace, desired, reach, nil, newTables.tables)
+				report, table, err = planWithAddedLabels(ctx, pool, req.Database, namespace, filename, desired, reach, alteredEnumTypes, newTables.tables)
+				if refusal, ok := errors.AsType[*addedLabelUseError](err); ok {
+					if !problems.add(file.Table(), refusal) {
+						return nil, refusal
+					}
+					desiredTables[file.Table()] = true
+					continue
+				}
 				if cycle, ok := errors.AsType[*pgstatement.ForeignKeyCycleError](err); ok {
 					refusal := newTableCycle(cycle)
 					slog.Info("PostgreSQL plan refuses new tables whose foreign keys form a cycle; planning the other files to list every refusal",
@@ -629,6 +707,11 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					if !cyclesSeen[refusal.key()] {
 						cyclesSeen[refusal.key()] = true
 						cycleRefusals = append(cycleRefusals, refusal)
+					}
+					if !slices.Contains(refusal.tables, desired.Table()) {
+						slog.Info("PostgreSQL plan blocks a table whose foreign key reaches a cycle among the new tables; planning the other files to list every refusal",
+							"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "cycle", cycle.Tables)
+						cycleRefusals = append(cycleRefusals, &newTableCycleReferrerError{table: desired.Table(), cycle: refusal})
 					}
 					continue
 				}
@@ -638,17 +721,25 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 					typeRefusals = append(typeRefusals, refusal)
 					continue
 				}
+				if refusal := newTables.rowSecurityReachRefusal(desired, err); refusal != nil {
+					slog.Info("PostgreSQL plan blocks a new table whose foreign key reaches a new table with row security through another new table; planning the other files to list every refusal",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "error", err)
+					typeRefusals = append(typeRefusals, refusal)
+					continue
+				}
 				if err != nil {
-					planned, refusal, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, newTables.tables)
+					planned, usedErr := planWithNewEnumTypes(ctx, pool, req.Database, namespace, filename, desired, reach, newEnumTypes, alteredEnumTypes, newTables.tables)
 					if usedErr != nil {
 						return nil, usedErr
 					}
-					if refusal != nil {
-						typeRefusals = append(typeRefusals, refusal)
-						continue
-					}
 					if planned == nil {
-						if refusal := plannerRefusal(namespace, filename, err); !problems.add(file.Table(), refusal) {
+						if refusal := newTables.referencedFileRefusal(namespace, parser, desired, err); refusal != nil {
+							slog.Info("PostgreSQL plan blocks a table whose plan failed on a statement of a new table it references; planning the other files to list every refusal",
+								"database", req.Database, "namespace", namespace, "file", filename, "table", desired.Table(), "error", err)
+							typeRefusals = append(typeRefusals, refusal)
+							continue
+						}
+						if refusal := plannerRefusal(namespace, filename, "table "+quotedTable(file.Table()), err); !problems.add(file.Table(), refusal) {
 							return nil, refusal
 						}
 						desiredTables[file.Table()] = true
@@ -701,6 +792,17 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			if err := recordExtensionSchemas(changes, extensions); err != nil {
 				return nil, fmt.Errorf("plan PostgreSQL table %q in namespace %q: %w", table, namespace, err)
 			}
+			if len(usedTypes) > 0 && !isGreenfieldTable(report) {
+				member, err := newObjectSetAlterMemberFor(table, changes, usedTypes)
+				if err != nil {
+					slog.Info("PostgreSQL plan refuses an existing table that uses an enum type the same plan creates, because its change does more than add columns; planning the other files to list every such table",
+						"database", req.Database, "namespace", namespace, "file", filename, "table", table, "enum_types", usedTypes, "reason", err)
+					typeRefusals = append(typeRefusals, &newEnumTypeUseError{table: table, types: usedTypes})
+					continue
+				}
+				setMembers = append(setMembers, member)
+				continue
+			}
 			if len(usedTypes) > 0 {
 				member, err := newObjectSetMemberFor(table, changes, usedTypes, newTables.references[table])
 				if err != nil {
@@ -729,18 +831,91 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			}
 			schemaChange.TableChanges = append(schemaChange.TableChanges, changes...)
 		}
+		// A table whose foreign key references a new table the plan refuses
+		// is blocked too, since the change would not create what its key
+		// references. Referrers are taken out before the sets are joined, so
+		// none joins a set with nothing to reference.
+		referrers := newRefusedReferrers(declaredReferrers, newTables.createdTables())
+		referrers.block(namespace, problems.tables)
+		blocked, err := referrers.blockRefused(namespace, slices.Concat(cycleRefusals, typeRefusals))
+		if err != nil {
+			return nil, err
+		}
+		setMembers = withoutMembers(setMembers, blocked)
+		referencedCreates = withoutTables(referencedCreates, blocked)
+		schemaChange.TableChanges = withoutTables(schemaChange.TableChanges, blocked)
+		// A member refused for the types it uses never joins a set, so it is
+		// refused before the relation name check reads the sets: the check
+		// then sees the sets newObjectSets builds, and a set that splits
+		// without the member is checked as the parts that run apart.
+		setMembers, admissionRefusals := admitNewObjectSetMembers(namespace, enumChanges, setMembers)
+		blocked, err = referrers.blockRefused(namespace, admissionRefusals)
+		if err != nil {
+			return nil, err
+		}
+		setMembers = withoutMembers(setMembers, blocked)
+		referencedCreates = withoutTables(referencedCreates, blocked)
+		schemaChange.TableChanges = withoutTables(schemaChange.TableChanges, blocked)
+		// Each table's plan proves its own names free, but the tables'
+		// changes run one after another in one schema, so a relation name
+		// two of them create is refused here, before any of them runs, and
+		// so is every table keyed to a new table it refuses.
+		// Blocking a table can split the set of new objects it joined, so two
+		// tables that shared one set run apart and a name both create
+		// collides. The check runs again on what is left until it refuses
+		// nothing new; each round blocks at least one table, so it ends.
+		// A namespace whose schema the target lacks plans nothing, and its
+		// files are already blocked for that one reason; a name two of them
+		// claim must not replace it.
+		var claimRefusals []error
+		for !absent {
+			refusals, claimed, err := refuseRelationNamesClaimedTwice(namespace, parser, plannedTables(schemaChange.TableChanges, referencedCreates, setMembers))
+			if err != nil {
+				return nil, err
+			}
+			if len(refusals) == 0 {
+				break
+			}
+			claimRefusals = append(claimRefusals, refusals...)
+			blocked, err = referrers.blockRefused(namespace, refusals)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(blocked, claimed)
+			setMembers = withoutMembers(setMembers, blocked)
+			referencedCreates = withoutTables(referencedCreates, blocked)
+			schemaChange.TableChanges = withoutTables(schemaChange.TableChanges, blocked)
+		}
 		enumChanges, sets, setRefusals, err := newObjectSets(namespace, parser, enumChanges, setMembers)
 		if err != nil {
 			return nil, err
 		}
-		refusals := slices.Concat(shapeRefusals, cycleRefusals, typeRefusals, setRefusals)
-		if refusal := problems.refusal(); refusal != nil && len(refusals) > 0 {
-			slog.Info("PostgreSQL plan lists the schema files to fix; the tables refused for another reason are listed by the plan after them",
-				"database", req.Database, "namespace", namespace, "files", len(problems.problems), "other_refusals", len(refusals))
-			return nil, refusal
+		// A new table that references a table of a refused set is
+		// connected to it, so it was refused with the set; only a table the
+		// target already holds can be left referencing one.
+		blocked, err = referrers.blockRefused(namespace, setRefusals)
+		if err != nil {
+			return nil, err
 		}
-		if len(refusals) > 0 {
-			return nil, &engine.PlanRefusedError{Err: errors.Join(refusals...)}
+		referencedCreates = withoutTables(referencedCreates, blocked)
+		schemaChange.TableChanges = withoutTables(schemaChange.TableChanges, blocked)
+		// A table refused for how it joins the rest of the change is
+		// blocked under Cannot apply with its file, like a file refused as
+		// written.
+		for _, err := range slices.Concat(cycleRefusals, typeRefusals, admissionRefusals, setRefusals, claimRefusals, referrers.refusals) {
+			refusal, ok := errors.AsType[splitRefusal](err)
+			if !ok {
+				return nil, fmt.Errorf("plan PostgreSQL schema in namespace %q: a refusal names no table: %w", namespace, err)
+			}
+			if err := problems.addTableRefusal(namespace, declaredTableFiles, refusal); err != nil {
+				return nil, err
+			}
+		}
+		// Every table a file declares counts as declared, whatever its plan
+		// came to, so no table a refusal holds back is ever proposed as a
+		// drop.
+		for table := range declaredTableFiles {
+			desiredTables[table] = true
 		}
 		if len(problems.problems) > 0 {
 			slog.Info("PostgreSQL plan blocks the tables whose schema files it cannot plan as written and plans the other files",
@@ -757,7 +932,7 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 		if err != nil {
 			return nil, fmt.Errorf("read the constraint drops planned in namespace %q: %w", namespace, err)
 		}
-		drops, exempt, withheld, err := undeclaredTableDrops(ctx, pool, req.Database, namespace, desiredTables, declaredReferrers, droppedConstraints, ignored, parser)
+		drops, exempt, withheld, err := undeclaredTableDrops(ctx, pool, req.Database, namespace, liveTables[namespace], desiredTables, declaredReferrers, droppedConstraints, ignored, parser)
 		if err != nil {
 			return nil, fmt.Errorf("compare live tables against schema files in namespace %q: %w", namespace, err)
 		}
@@ -785,6 +960,12 @@ func planSchemas(ctx context.Context, pool *pgxpool.Pool, req *engine.PlanReques
 			result.Changes = append(result.Changes, schemaChange)
 		}
 	}
+	unmanaged, ignoredManaged, err := unmanagedNamespaceExemptions(ctx, poolNamespaceCatalog{pool: pool}, req, ignored)
+	if err != nil {
+		return nil, err
+	}
+	result.ExemptTables = append(result.ExemptTables, unmanaged...)
+	result.IgnoredManagedNamespaces = ignoredManaged
 	sizeDroppedTables(ctx, pool, req.Database, result.Changes)
 	unlabelBlockedChanges(result.Changes)
 	result.NoChanges = len(result.Changes) == 0
@@ -920,10 +1101,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 	rebuilds := invalidIndexRebuilds(report)
 	for i, statement := range report.Statements {
 		mode, reason, encoded := verdicts[i].mode, verdicts[i].reason, verdicts[i].encoded
-		rendered := statement.ExecSQL
-		if len(rendered) == 0 {
-			rendered = []string{statement.SQL}
-		}
+		rendered := renderedSteps(statement)
 		for _, sql := range rendered {
 			operation, table, err := parser.Classify(sql)
 			if err != nil {
@@ -980,6 +1158,11 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 					return nil, nil, nil, fmt.Errorf("note what a step of table %q does to its rows: %w", report.Table, err)
 				}
 				notes = append(workNotes, notes...)
+				identityNotes, err := identityAlwaysNotes(sql)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("note a switch to GENERATED ALWAYS for table %q: %w", report.Table, err)
+				}
+				notes = append(identityNotes, notes...)
 			}
 			replacementMetadata, err := stepReplacementMetadata(statement, sql)
 			if err != nil {
@@ -992,17 +1175,17 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 			metadata = mergeStepMetadata(metadata, validationMetadata, adoptionMetadata, replacementMetadata, renameMetadata)
 			if unrecordedDrop && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepReason = fmt.Sprintf("statement for table %s drops an object the planner did not record, so the apply cannot check that it is still the object this plan reviewed. Make the change outside SchemaBot", quoteName(table))
 				stepEncoded = false
 			}
 			if unrecordedAdoption && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %s makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepReason = fmt.Sprintf("statement for table %s makes a constraint take over an index the planner did not record, so the apply cannot check that it is still the index this plan reviewed. Make the change outside SchemaBot", quoteName(table))
 				stepEncoded = false
 			}
 			if unrecordedValidation && stepMode == "" {
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %s validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed; make the change outside SchemaBot", quoteName(table))
+				stepReason = fmt.Sprintf("statement for table %s validates a constraint the planner did not record, so the apply cannot check that it is still the constraint this plan reviewed. Make the change outside SchemaBot", quoteName(table))
 				stepEncoded = false
 			}
 			// Verdict reasons quote the table name, a planner-sourced
@@ -1480,6 +1663,21 @@ func blockRewriteSteps(changes []engine.TableChange, reason string, partitionedB
 	return nil
 }
 
+// renderedSteps returns the statements a planned step shows: what the planner
+// executes, else the drop and re-add it shows in place of a SET EXPRESSION the
+// server cannot run, else the statement itself. A step that shows a drop and
+// re-add is blocked whatever its disposition (executionVerdict).
+func renderedSteps(statement pgplan.Statement) []string {
+	switch {
+	case len(statement.ExecSQL) > 0:
+		return statement.ExecSQL
+	case statement.DropAndAdd != "":
+		return []string{statement.DropAndAdd}
+	default:
+		return []string{statement.SQL}
+	}
+}
+
 // fullCopyKeepsItsVerdict reports whether a step is one the planner routed to
 // a full copy and already carries a blocked verdict, which is the only case
 // the size cause skips. A full-copy step that reaches the size check without
@@ -1498,10 +1696,7 @@ func fullCopySteps(report pgplan.Report) map[string]bool {
 		if statement.Backend != router.BackendCopyAndSwap {
 			continue
 		}
-		rendered := statement.ExecSQL
-		if len(rendered) == 0 {
-			rendered = []string{statement.SQL}
-		}
+		rendered := renderedSteps(statement)
 		for _, sql := range rendered {
 			steps[sql] = true
 		}
@@ -1596,6 +1791,74 @@ func singleIndexDropStatement(sql string) (bool, error) {
 	return statement.Kind() == pgstatement.KindDropIndex && statement.IndexTarget() == pgstatement.IndexTargetSingleRelation, nil
 }
 
+// undeclaredTableKeep says whether the plan drops a live table that no schema
+// file declares, or why it leaves the table in place.
+type undeclaredTableKeep int
+
+const (
+	// undeclaredTableDropped is a table the plan drops.
+	undeclaredTableDropped undeclaredTableKeep = iota
+	// undeclaredTableWithheld is a table an ignore_tables entry withholds.
+	undeclaredTableWithheld
+	// undeclaredTableArchived is an archive table, a retired copy kept
+	// outside declarative schema files.
+	undeclaredTableArchived
+)
+
+// undeclaredTableKept says whether the plan drops name, a live table of a
+// planned namespace that no schema file declares. The drop planner and a
+// refusal that sends an operator to that drop both ask it, so the two never
+// disagree about which tables the plan drops. The config's own entry is
+// reported ahead of the naming convention: an operator who wrote the table
+// down deserves to read their own reason back, not an incidental one the
+// table also happens to match.
+func undeclaredTableKept(name string, ignored engine.IgnoredTables) undeclaredTableKeep {
+	if ignored.Withholds(name) {
+		return undeclaredTableWithheld
+	}
+	if utils.IsArchiveTable(name) {
+		return undeclaredTableArchived
+	}
+	return undeclaredTableDropped
+}
+
+// tableDropBlockers reads the reasons the plan cannot drop a live table that no
+// schema file declares: the target already refuses the drop, or a foreign key a
+// schema file declares references the table after the plan, whether the key is
+// live, replaced in the plan, or new, so PostgreSQL would refuse the drop once
+// the plan's other changes ran. referrers are the declared tables whose files
+// hold that key. A refusal that sends an operator to the table's drop asks it
+// too, so the refusal never promises a drop the plan blocks.
+func tableDropBlockers(ctx context.Context, pool *pgxpool.Pool, namespace, table string, referrers []string) ([]string, error) {
+	reasons, err := tableDropRefusals(ctx, pool, namespace, table)
+	if err != nil {
+		return nil, err
+	}
+	if len(referrers) > 0 {
+		reasons = append(reasons, declaredReferenceDropReason(referrers))
+	}
+	return reasons, nil
+}
+
+// declaredReferrersOf names, per table, the declared tables whose schema file
+// in files has a foreign key referencing it.
+func declaredReferrersOf(files map[string]pgstatement.DesiredFile) map[string][]string {
+	referrers := map[string][]string{}
+	for _, filename := range sortedKeys(files) {
+		file := files[filename]
+		if rowSecurity, ok := file.RowSecurity(); ok {
+			for _, referenced := range rowSecurity.TableDefinition().ReferencedTables() {
+				referrers[referenced] = append(referrers[referenced], rowSecurity.Table())
+			}
+		} else if desired, ok := file.Schema(); ok {
+			for _, referenced := range desired.ReferencedTables() {
+				referrers[referenced] = append(referrers[referenced], desired.Table())
+			}
+		}
+	}
+	return referrers
+}
+
 // undeclaredTableDrops surfaces every live table in the namespace that no
 // schema file declares, whether its file was deleted or it was never declared
 // at all. Desired state is declarative: an undeclared table converges only by
@@ -1616,14 +1879,7 @@ func singleIndexDropStatement(sql string) (bool, error) {
 // schema files. The naming convention is the per-table exemption;
 // ignore_namespaces is the per-namespace one. Each exempt table is logged
 // and returned on the plan so the PR comment discloses what the plan skipped.
-func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, namespace string, declared map[string]bool, declaredReferrers map[string][]string, droppedConstraints map[string]map[string]bool, ignored engine.IgnoredTables, parser ddl.StatementParser) ([]engine.TableChange, []string, []string, error) {
-	// ListManagedTables omits partitions, which follow their parent, and
-	// extension-owned tables, which belong to their extension: no file can
-	// declare either, and the server refuses to drop an extension's table.
-	names, err := schemadiff.ListManagedTables(ctx, pool, namespace)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("list declarable tables in namespace %q: %w", namespace, err)
-	}
+func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, namespace string, names []string, declared map[string]bool, declaredReferrers map[string][]string, droppedConstraints map[string]map[string]bool, ignored engine.IgnoredTables, parser ddl.StatementParser) ([]engine.TableChange, []string, []string, error) {
 	models := map[string]schemadiff.Model{}
 	refused := map[string][]string{}
 	var exempt []string
@@ -1632,18 +1888,15 @@ func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, nam
 		if declared[name] {
 			continue
 		}
-		// The config's own entry is reported ahead of the naming conventions:
-		// an operator who wrote the table down deserves to read their own
-		// reason back, not an incidental one the table also happens to match.
-		if ignored.Withholds(name) {
+		switch undeclaredTableKept(name, ignored) {
+		case undeclaredTableWithheld:
 			slog.Info("live table withheld from the plan by ignore_tables",
 				"database", database,
 				"namespace", namespace,
 				"table", name)
 			withheld = append(withheld, name)
 			continue
-		}
-		if engine.IsArchiveTable(name) {
+		case undeclaredTableArchived:
 			slog.Info("PostgreSQL archive table has no schema file and is left in place rather than dropped",
 				"database", database,
 				"namespace", namespace,
@@ -1664,14 +1917,8 @@ func undeclaredTableDrops(ctx context.Context, pool *pgxpool.Pool, database, nam
 		}
 		m.IncomingForeignKeys = withoutPlannedDrops(namespace, m.IncomingForeignKeys, droppedConstraints)
 		models[name] = m
-		if refused[name], err = tableDropRefusals(ctx, pool, namespace, name); err != nil {
+		if refused[name], err = tableDropBlockers(ctx, pool, namespace, name, declaredReferrers[name]); err != nil {
 			return nil, nil, nil, err
-		}
-		// A foreign key a schema file declares references the table after
-		// the plan, whether the key is live, replaced in the plan, or new, so
-		// PostgreSQL would refuse the drop once the plan's other changes ran.
-		if referrers := declaredReferrers[name]; len(referrers) > 0 {
-			refused[name] = append(refused[name], declaredReferenceDropReason(referrers))
 		}
 	}
 	plan := planTableDrops(namespace, models, refused)
@@ -1869,7 +2116,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 	if formatVersion != pgplan.FormatVersion {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized plan contract", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized plan contract"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(formatVersion)},
 		}
 	}
@@ -1883,6 +2130,12 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		if verdict, ok := partitionedIndexShapeVerdict(statement.ExecSQL, table); !ok {
 			return verdict
 		}
+	}
+	if statement.DropAndAdd != "" {
+		// The drop and re-add is shown for the operator to run by hand. It
+		// drops the column and its data, so it is never applied here, even
+		// if the planner routes the step to run.
+		return stepVerdict{mode: engine.ExecutionModeBlocked, reason: generatedExpressionRefusalReason(table, serverVersion, true)}
 	}
 	if statement.Disposition == router.DispositionExecute && statement.Route == planner.RouteNative &&
 		statement.Backend == router.BackendNative && len(statement.ExecSQL) > 0 {
@@ -1901,7 +2154,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		if statement.Backend == router.BackendCopyAndSwap {
 			return blocked(copyAndSwapRefusalReason(schema, table, statement))
 		}
-		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet", quoteName(table)))
+		return blocked(fmt.Sprintf("statement for table %s requires an execution path SchemaBot's PostgreSQL support does not provide yet"+refusalFixNoPath, quoteName(table)))
 	case router.DispositionRewriteRequired:
 		if reason, ok := rewriteRequiredReason(statement.Guidance, table); ok {
 			return blocked(reason)
@@ -1925,7 +2178,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			return refusal
 		}
 		if statement.Kind == schemadiff.ChangeSetGeneratedExpression {
-			return blocked(generatedExpressionRefusalReason(table, serverVersion))
+			return blocked(generatedExpressionRefusalReason(table, serverVersion, false))
 		}
 		reason, unknown, ok := operationRefusalReason(statement.Decisions, table, policies)
 		if ok {
@@ -1933,7 +2186,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			refusal.encoded = true
 			return refusal
 		}
-		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written", quoteName(table)))
+		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why", quoteName(table)))
 		// An absent cause is a refusal from outside the create path and an
 		// absent refused decision leaves nothing to name, so the generic
 		// sentence is the right one; only a cause, a refusal reason, or a
@@ -1958,14 +2211,14 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 		// route or backend this build does not run, or a plan with nothing
 		// to run; the disposition itself is known, so the shape is what the
 		// triager needs to see.
-		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)))
+		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)))
 		verdict.unrecognized = &unrecognizedPlannerVocabulary{
 			kind:  "execute_shape",
 			value: fmt.Sprintf("route=%s backend=%s steps=%d", statement.Route, statement.Backend, len(statement.ExecSQL)),
 		}
 		return verdict
 	default:
-		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)))
+		verdict := blocked(fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)))
 		verdict.unrecognized = &unrecognizedPlannerVocabulary{kind: "disposition", value: string(statement.Disposition)}
 		return verdict
 	}
@@ -2005,6 +2258,11 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			mode:   engine.ExecutionModeBlocked,
 			reason: onlineAttachReason(table),
 		}, false
+	case planner.ExecutionOnlineCreatePartition:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: onlineCreatePartitionReason(table),
+		}, false
 	case planner.ExecutionUnfinishedPartitionedIndexDrop:
 		return stepVerdict{
 			mode:   engine.ExecutionModeBlocked,
@@ -2013,7 +2271,7 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 	default:
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: string(execution)},
 		}, false
 	}
@@ -2038,7 +2296,7 @@ func replacedPartitionedIndexDrop(statement pgplan.Statement) bool {
 // drop blocks reads and writes on the table and every partition until it
 // finishes.
 func blockingIndexDropReason(table string) string {
-	return fmt.Sprintf("statement for table %s drops an index of a partitioned table, which PostgreSQL cannot do without blocking reads and writes on the table and every partition until it finishes; drop the index outside SchemaBot when that lock is acceptable, then re-plan", quoteName(table))
+	return fmt.Sprintf("statement for table %s drops an index of a partitioned table, which PostgreSQL cannot do without blocking reads and writes on the table and every partition until it finishes. Drop the index outside SchemaBot when that lock is acceptable, then plan again", quoteName(table))
 }
 
 // partitionedKeyBuildReason is the sentence for adding a primary key or
@@ -2047,7 +2305,7 @@ func blockingIndexDropReason(table string) string {
 // the step is blocked rather than run as written, which would build every
 // partition's index while reads and writes on the whole tree wait.
 func partitionedKeyBuildReason(table string) string {
-	return fmt.Sprintf("statement for table %s adds a primary key or unique constraint to a partitioned table, which SchemaBot cannot yet add without blocking reads and writes on the table and every partition while each partition's index builds; add the key outside SchemaBot, then re-plan", quoteName(table))
+	return fmt.Sprintf("statement for table %s adds a primary key or unique constraint to a partitioned table, which SchemaBot cannot yet add without blocking reads and writes on the table and every partition while each partition's index builds. Add the key outside SchemaBot, then plan again", quoteName(table))
 }
 
 // onlineAttachReason is the sentence for attaching a partition. Only the
@@ -2056,7 +2314,15 @@ func partitionedKeyBuildReason(table string) string {
 // SchemaBot does not run that flow. Run as written, the ATTACH would scan the
 // new table and build its indexes while reads and writes on it wait.
 func onlineAttachReason(table string) string {
-	return fmt.Sprintf("statement for table %s attaches a partition, which SchemaBot cannot yet do without blocking reads and writes on the new partition while PostgreSQL scans it and builds its indexes; attach the partition outside SchemaBot, then re-plan", quoteName(table))
+	return fmt.Sprintf("statement for table %s attaches a partition, which SchemaBot cannot yet do without blocking reads and writes on the new partition while PostgreSQL scans it and builds its indexes. Attach the partition outside SchemaBot, then plan again", quoteName(table))
+}
+
+// onlineCreatePartitionReason is the sentence for creating a partition of a
+// live partitioned table. Run as written, the CREATE TABLE ... PARTITION OF
+// blocks reads and writes on the parent; only pg-sprite's online create,
+// which SchemaBot does not run, creates the table on its own and attaches it.
+func onlineCreatePartitionReason(table string) string {
+	return fmt.Sprintf("statement for table %s creates a partition of a live table, which SchemaBot cannot yet do without blocking reads and writes on the parent table. Create the partition outside SchemaBot, then plan again", quoteName(table))
 }
 
 // unfinishedPartitionedIndexDropReason is the sentence for dropping the
@@ -2066,7 +2332,7 @@ func onlineAttachReason(table string) string {
 // Run as written, the DROP INDEX skips that proof and blocks reads and writes
 // on the table and every partition until it finishes.
 func unfinishedPartitionedIndexDropReason(table string) string {
-	return fmt.Sprintf("statement for table %s drops the invalid index an unfinished index build left on a partitioned table, which SchemaBot cannot yet do without blocking reads and writes on the table and every partition; drop the index outside SchemaBot, then re-plan", quoteName(table))
+	return fmt.Sprintf("statement for table %s drops the invalid index an unfinished index build left on a partitioned table, which SchemaBot cannot yet do without blocking reads and writes on the table and every partition. Drop the index outside SchemaBot, then plan again", quoteName(table))
 }
 
 // partitionedForeignKeyBuildReason is the sentence for adding a foreign key
@@ -2075,7 +2341,7 @@ func unfinishedPartitionedIndexDropReason(table string) string {
 // not run that build, so the step is blocked rather than run as written,
 // which would validate every partition while writes to the whole tree wait.
 func partitionedForeignKeyBuildReason(table string) string {
-	return fmt.Sprintf("statement for table %s adds a foreign key to a partitioned table, which SchemaBot cannot yet add on this PostgreSQL version without blocking writes to the table and every partition while each partition is checked; add the foreign key outside SchemaBot, then re-plan", quoteName(table))
+	return fmt.Sprintf("statement for table %s adds a foreign key to a partitioned table, which SchemaBot cannot yet add on this PostgreSQL version without blocking writes to the table and every partition while each partition is checked. Add the foreign key outside SchemaBot, then plan again", quoteName(table))
 }
 
 // partitionedIndexShapeVerdict runs the partitioned index build's own shape
@@ -2087,7 +2353,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 	if len(execSQL) != 1 {
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
-			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict", quoteName(table)),
+			reason:       fmt.Sprintf("statement for table %s has an unrecognized planner verdict"+refusalFixUpgrade, quoteName(table)),
 			unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: strconv.Itoa(len(execSQL))},
 		}, false
 	}
@@ -2100,7 +2366,7 @@ func partitionedIndexShapeVerdict(execSQL []string, table string) (stepVerdict, 
 	}
 	return stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: fmt.Sprintf("statement for table %s builds an index on a partitioned table in a shape SchemaBot's PostgreSQL support does not run", quoteName(table)),
+		reason: fmt.Sprintf("statement for table %s builds an index on a partitioned table in a shape SchemaBot's PostgreSQL support does not run"+refusalFixNoPath, quoteName(table)),
 	}, false
 }
 
@@ -2116,25 +2382,25 @@ func createShapeRefusalReason(cause executor.CreateShapeCause, table string, pub
 	var reason string
 	switch cause {
 	case executor.CreateShapePartitionOf:
-		reason = "declares PARTITION OF against a live parent, which SchemaBot's PostgreSQL create path does not support; create the partition outside SchemaBot or re-model the table"
+		reason = "declares PARTITION OF against a live parent, which SchemaBot's PostgreSQL create path does not support. Create the partition outside SchemaBot or re-model the table"
 	case executor.CreateShapeInherits:
-		reason = "declares INHERITS against a live parent, which SchemaBot's PostgreSQL create path does not support; create the inheritance relationship outside SchemaBot or model a standalone table"
+		reason = "declares INHERITS against a live parent, which SchemaBot's PostgreSQL create path does not support. Create the inheritance relationship outside SchemaBot or model a standalone table"
 	case executor.CreateShapeLike:
-		reason = "declares LIKE against a live source table, which SchemaBot's PostgreSQL create path does not support; declare the new table's columns and constraints explicitly"
+		reason = "declares LIKE against a live source table, which SchemaBot's PostgreSQL create path does not support. Declare the new table's columns and constraints explicitly"
 	case executor.CreateShapeOfType:
-		reason = "declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support; declare the new table's columns explicitly"
+		reason = "declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support. Declare the new table's columns explicitly"
 	case executor.CreateShapeIfNotExists:
 		reason = "declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape; remove the clause and ensure the relation name is available"
 	case executor.CreateShapeConcurrently:
-		reason = "declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support; remove CONCURRENTLY so the index can be built before the table receives traffic"
+		reason = "declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support. Remove CONCURRENTLY so the index can be built before the table receives traffic"
 	case executor.CreateShapeDuplicateName:
-		reason = "declares the same relation name more than once; give every table, index, constraint, and sequence a unique name"
+		reason = "declares the same relation name more than once. Give every table, index, constraint, and sequence a unique name"
 	case executor.CreateShapeMultipleOperations:
-		reason = "contains multiple create operations in one statement; split them into separate CREATE TABLE or CREATE INDEX statements"
+		reason = "contains multiple create operations in one statement. Split them into separate CREATE TABLE or CREATE INDEX statements"
 	case executor.CreateShapeUnsupportedKind:
-		reason = "uses a statement kind SchemaBot's PostgreSQL create path does not support; use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot"
+		reason = "uses a statement kind SchemaBot's PostgreSQL create path does not support. Use CREATE TABLE or CREATE INDEX, or create the object outside SchemaBot"
 	case executor.CreateShapePublishedWithoutKey:
-		reason = fmt.Sprintf("declares no primary key, and %s its updates or deletes, so each published UPDATE or DELETE on it would fail; add a primary key to its CREATE TABLE", publishersOf(publications))
+		reason = fmt.Sprintf("declares no primary key, and %s its updates or deletes, so each published UPDATE or DELETE on it would fail. Add a primary key to its CREATE TABLE", publishersOf(publications))
 	default:
 		return "", false
 	}
@@ -2157,7 +2423,7 @@ func publishersOf(publications []string) string {
 
 // rebuildWithoutIntegerKeyReason is the sentence for a change that needs a
 // table rebuild on a table without an integer primary key.
-const rebuildWithoutIntegerKeyReason = "has to rebuild the table, which needs an integer primary key the table does not have, and SchemaBot's PostgreSQL support does not run table rebuilds yet; make the change outside SchemaBot"
+const rebuildWithoutIntegerKeyReason = "has to rebuild the table, which needs an integer primary key the table does not have. SchemaBot's PostgreSQL support does not run table rebuilds yet, so make the change outside SchemaBot"
 
 // rewriteRequiredReason renders the planner's typed guidance for a statement
 // that must not run as written, in SchemaBot's words, naming what the
@@ -2176,29 +2442,29 @@ func rewriteRequiredReason(guidance suggest.Guidance, table string) (string, boo
 	var reason string
 	switch guidance {
 	case suggest.GuidanceSplitStatement:
-		reason = "combines several changes that each need their own safer form; make one of the changes in the schema file, apply it, then make the next"
+		reason = "combines several changes that each need their own safer form. Make one of the changes in the schema file and apply it, then make the next"
 	case suggest.GuidanceAddColumnThenConstraint:
-		reason = "adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change"
+		reason = "adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change"
 	case suggest.GuidancePrevalidatedCheck:
-		reason = "attaches a partition, which scans it while the parent table is locked; outside SchemaBot, add a CHECK constraint to the partition that matches its bound as NOT VALID and commit it, then validate it in its own transaction and re-plan, and drop that CHECK once the partition is attached"
+		reason = "attaches a partition, which scans it while the parent table is locked. Outside SchemaBot, add a CHECK constraint to the partition that matches its bound as NOT VALID and commit it. Then validate it in its own transaction and plan again. Drop that CHECK once the partition is attached"
 	case suggest.GuidanceNotNullScaffold:
-		reason = "sets NOT NULL, which scans the table while it is locked; outside SchemaBot, add a CHECK (column IS NOT NULL) constraint as NOT VALID and commit it, then validate it in its own transaction and re-plan"
+		reason = "sets NOT NULL, which scans the table while it is locked. Outside SchemaBot, add a CHECK (column IS NOT NULL) constraint as NOT VALID and commit it. Then validate it in its own transaction and plan again"
 	case suggest.GuidanceNameConstraintThenValidate:
-		reason = "adds a constraint, which checks every row while the table is locked; outside SchemaBot, add the constraint with a name as NOT VALID and commit it, then validate it in its own transaction and re-plan"
+		reason = "adds a constraint, which checks every row while the table is locked. Outside SchemaBot, add the constraint with a name as NOT VALID and commit it. Then validate it in its own transaction and plan again"
 	case suggest.GuidanceUniqueIndexThenConstraint:
-		reason = "adds a primary key or unique constraint, which builds its index while the table is locked; outside SchemaBot, build a unique index on the same columns with CREATE UNIQUE INDEX CONCURRENTLY, keeping the statement's INCLUDE, NULLS NOT DISTINCT, WITH (...) and TABLESPACE, and attach it with ADD CONSTRAINT ... USING INDEX, keeping any DEFERRABLE and INITIALLY DEFERRED, then re-plan"
+		reason = "adds a primary key or unique constraint, which builds its index while the table is locked. Outside SchemaBot, build a unique index on the same columns with CREATE UNIQUE INDEX CONCURRENTLY, keeping the statement's INCLUDE, NULLS NOT DISTINCT, WITH (...) and TABLESPACE. Attach it with ADD CONSTRAINT ... USING INDEX, keeping any DEFERRABLE and INITIALLY DEFERRED, then plan again"
 	case suggest.GuidanceExpandContractColumn:
-		reason = "renames a column, which breaks running application code that still uses the old name; add the new column, have the application write to both and backfill it, switch reads to the new column, then drop the old column as its own change"
+		reason = "renames a column, which breaks running application code that still uses the old name. Add the new column, have the application write to both and backfill it, and switch reads to the new column. Then drop the old column as its own change"
 	case suggest.GuidanceCoordinatedTableRename:
-		reason = "renames a table, which breaks running application code that still uses the old name; run the rename outside SchemaBot together with the application deploy that uses the new name, or keep the old name readable through a view until every instance has moved, then re-plan"
+		reason = "renames a table, which breaks running application code that still uses the old name. Run the rename outside SchemaBot together with the application deploy that uses the new name, or keep the old name readable through a view until every instance has moved. Then plan again"
 	case suggest.GuidanceCoordinatedConstraintRename:
-		reason = "renames an index that backs a constraint, which also renames the constraint and breaks application code that still names the old one; run the rename outside SchemaBot together with the application deploy that stops using the old constraint name, then re-plan"
+		reason = "renames an index that backs a constraint, which also renames the constraint and breaks application code that still names the old one. Run the rename outside SchemaBot together with the application deploy that stops using the old constraint name, then plan again"
 	case suggest.GuidanceAlterColumnTypeInPlace:
 		// The planner does not attach this code to a statement it refuses to
 		// run as written; pg-sprite's own run path carries it on its
 		// destructive-change refusal. The case keeps the mapping complete
 		// for the day the planner attaches it here.
-		reason = "drops a column and adds it back, which discards every value the column holds; change the column's type in place with ALTER COLUMN ... TYPE ... USING ..., which converts its values"
+		reason = "drops a column and adds it back, which discards every value the column holds. Change the column's type in place with ALTER COLUMN ... TYPE ... USING ..., which converts its values"
 	case suggest.GuidanceAddIntegerPrimaryKey:
 		// The planner does not attach this code to a statement; pg-sprite's
 		// own run path carries it on its refusal of a table rebuild on a
@@ -2248,13 +2514,13 @@ func foreignKeyDropRefusalReason(statement pgplan.Statement, table string) (stri
 	key := droppedForeignKey(statement)
 	switch statement.RefusalCause {
 	case verdict.CauseUndeclarableForeignKey:
-		return fmt.Sprintf("statement for table %s drops %s, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it; the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", quoteName(table), key), nil
+		return fmt.Sprintf("statement for table %s drops %s, which a schema file cannot declare because it references another namespace or references its own table through a standalone unique index, so SchemaBot does not drop it. The plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", quoteName(table), key), nil
 	case verdict.CauseChangedForeignKey:
-		return fmt.Sprintf("statement for table %s drops %s before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key; SchemaBot does not apply it, so declare the changed key under a new name and re-plan, and the new key is added and validated before the old one is dropped", quoteName(table), key), nil
+		return fmt.Sprintf("statement for table %s drops %s before the plan adds its changed definition under the same name, so writes in between would be checked against no foreign key. SchemaBot does not apply it. Declare the changed key under a new name and plan again. The new key is then added and validated before the old one is dropped", quoteName(table), key), nil
 	case verdict.CauseColumnFirstForeignKey:
-		return fmt.Sprintf("statement for table %s drops %s in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place; SchemaBot does not apply it, so make the column change in its own pull request, then the foreign key change", quoteName(table), key), nil
+		return fmt.Sprintf("statement for table %s drops %s in a plan that also drops or changes the type of a column on the table, and such a plan runs its drops first, so writes would be checked against no foreign key until the plan's new one is in place. SchemaBot does not apply it. Make the column change in its own pull request, then the foreign key change", quoteName(table), key), nil
 	default:
-		return fmt.Sprintf("statement for table %s drops %s, which SchemaBot does not apply; if the file changes the key, declare the changed key under a new name and re-plan, otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", quoteName(table), key),
+		return fmt.Sprintf("statement for table %s drops %s, which SchemaBot does not apply. If the file changes the key, declare the changed key under a new name and plan again. Otherwise the plan stays blocked until the key is removed outside SchemaBot through a separately reviewed process", quoteName(table), key),
 			&unrecognizedPlannerVocabulary{kind: "refusal_cause", value: string(statement.RefusalCause)}
 	}
 }
@@ -2268,6 +2534,14 @@ func droppedForeignKey(statement pgplan.Statement) string {
 	return "a foreign key"
 }
 
+// refusalFixUpgrade ends a refusal whose planner output this build does not
+// recognize: the planner is newer than the server, so the fix is an upgrade.
+const refusalFixUpgrade = ". Ask whoever runs SchemaBot to upgrade it"
+
+// refusalFixNoPath ends a refusal for a change SchemaBot's PostgreSQL support
+// has no execution path for, where no rewrite of the statement is known to help.
+const refusalFixNoPath = ". Ask whoever runs SchemaBot how to make this change"
+
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
 // can run. Whether the planning library has that route open or not, SchemaBot
 // does not drive it, so both read the same and name the two ways forward. A
@@ -2276,22 +2550,23 @@ func droppedForeignKey(statement pgplan.Statement) string {
 // that bounds its values fails on any live value the type cannot hold, by
 // whatever path it runs, so those values come first, with a query that lists
 // them when the query fits the PR comment intact and a pointer to the column
+
 // otherwise.
 func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) string {
 	if slices.ContainsFunc(statement.Decisions, func(d planner.Decision) bool { return d.Reason == planner.ReasonGeneratedStored }) {
-		return fmt.Sprintf("statement for table %s adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet; "+
-			"add the column outside SchemaBot through a separately reviewed process, then plan again", quoteName(table))
+		return fmt.Sprintf("statement for table %s adds a stored generated column, which computes every row while a lock blocks reads and writes, and SchemaBot's PostgreSQL support does not run that yet. "+
+			"Add the column outside SchemaBot through a separately reviewed process, then plan again", quoteName(table))
 	}
 	if fit, ok := statementTypeFit(schema, table, statement); ok {
-		return detailWithFinder(
+		return sentencesWithFinder(
 			fmt.Sprintf("statement for table %s changes column %s to %s, which fails on any existing value %s cannot hold", quoteName(table), quoteName(fit.Column), fit.Type, fit.Type),
 			fit.Finder,
-			fmt.Sprintf("; find them by checking %s for values outside the limits of %s", quoteName(fit.Column), fit.Type),
-			"; change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
+			fmt.Sprintf(". Find them by checking %s for values outside the limits of %s", quoteName(fit.Column), fit.Type),
+			". Change those values so they fit, then reach the same schema without rewriting the table, such as a new column filled in batches. You can also make this change outside SchemaBot, since SchemaBot's PostgreSQL support does not run a full copy of the table yet",
 			presentation.MaxBlockedCauseLen)
 	}
-	return fmt.Sprintf("statement for table %s: the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; "+
-		"reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot", quoteName(table))
+	return fmt.Sprintf("statement for table %s: the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. "+
+		"Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot", quoteName(table))
 }
 
 // statementTypeFit reads the bound a type change puts on the column's live
@@ -2326,18 +2601,25 @@ func statementTypeFit(schema, table string, st pgplan.Statement) (pgstatement.Ro
 // declaring the live expression first, which plans no change. A blocked step
 // blocks the whole plan, and a new expression may use a column the same plan
 // adds, so changing it has the rest of the plan applied first. SET EXPRESSION
-// exists from PostgreSQL 17, so a server known to be older is told the way
-// it can run instead; an unknown version keeps both.
-func generatedExpressionRefusalReason(table, serverVersion string) string {
-	change := "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"
+// exists from PostgreSQL 17; on an older server the planner shows the drop
+// and re-add of the column instead (dropAndAdd), which takes the column's
+// indexes and constraints with it, so the remedy says the next plan adds back
+// the ones the file declares.
+func generatedExpressionRefusalReason(table, serverVersion string, dropAndAdd bool) string {
+	change := "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file"
 	major, ok := serverMajorVersion(serverVersion)
-	if !ok {
-		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy only", "table", table, "server_version", serverVersion)
+	if dropAndAdd {
+		server := "This server"
+		if ok {
+			server = fmt.Sprintf("PostgreSQL %d", major)
+		} else {
+			slog.Warn("server version unreadable; generated column refusal names no version", "table", table, "server_version", serverVersion)
+		}
+		change = fmt.Sprintf("run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file. %s has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table. That drops the column's indexes and constraints too, and it fails while a view, policy, trigger, rule or another table's foreign key depends on the column. The next plan adds back the indexes and constraints the file declares", server)
+	} else if !ok {
+		slog.Warn("server version unreadable; generated column refusal names the PostgreSQL 17 remedy", "table", table, "server_version", serverVersion)
 	}
-	if ok && major < 17 {
-		change = fmt.Sprintf("drop the column and add it back with the new expression (PostgreSQL %d has no SET EXPRESSION) outside SchemaBot through a separately reviewed process", major)
-	}
-	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then %s and put the new expression back in the file", quoteName(table), change)
+	return fmt.Sprintf("statement for table %s changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it. To keep the live expression, declare it in the schema file and plan again. To change it, declare the live expression so the rest of the plan applies first, then %s", quoteName(table), change)
 }
 
 // serverMajorVersion reads the major version from a server_version string

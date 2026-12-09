@@ -8,14 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
-	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func withTemplateTimestamp(t *testing.T, timestamp string) {
@@ -80,7 +80,7 @@ func TestRenderApplyBlockedByCLILockUsesValidUnlockCommand(t *testing.T) {
 		assert.Contains(t, rendered, "Ask the lock holder to run `schemabot unlock -d example-db` from their CLI",
 			"the holder's own CLI unlock addresses its server directly and takes no tenant")
 	})
-	assert.Contains(t, rendered, "**Locked by**: `cli:testuser`")
+	assert.Contains(t, rendered, "**Locked by**: `testuser` from the CLI")
 	assert.NotContains(t, rendered, "example.local",
 		"the lock owner's machine is internal detail and stays out of PR markdown")
 }
@@ -453,8 +453,8 @@ func TestRenderApplyStatusComment_Throttled(t *testing.T) {
 
 	data.Tables[0].ThrottleReason = "commit-latency 112.4ms >= `100ms` [gradual]"
 	escapedWithTip := RenderApplyStatusComment(data)
-	assert.Contains(t, escapedWithTip, "- ℹ️ _Throttled: commit-latency 112.4ms >= \\`100ms\\` \\[gradual\\] · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_",
-		"a recognized reason is escaped before its tip is appended")
+	assert.Contains(t, escapedWithTip, "- ℹ️ _Throttled: commit-latency 112.4ms >= `100ms` \\[gradual\\] · backing off while database writes commit slowly ([docs](https://github.com/block/schemabot/blob/main/docs/mysql.md#throttling))_",
+		"a recognized reason keeps its code span and escapes the prose around it before its tip is appended")
 
 	data.Tables[0].ThrottleReason = ""
 	noReason := RenderApplyStatusComment(data)
@@ -469,8 +469,13 @@ func TestRenderApplyStatusComment_Throttled(t *testing.T) {
 	data.Tables[0].Throttled = true
 	data.Tables[0].ThrottleReason = "signal_a 1_000ms >= `500ms` [gradual]"
 	escaped := RenderApplyStatusComment(data)
-	assert.Contains(t, escaped, "- ℹ️ _Throttled: signal_a 1_000ms >= \\`500ms\\` \\[gradual\\]_",
-		"markdown delimiters in an unrecognized reason are escaped and render with no tip; an underscore inside a word cannot end the italic span, so it is left as written")
+	assert.Contains(t, escaped, "- ℹ️ _Throttled: signal_a 1_000ms >= `500ms` \\[gradual\\]_",
+		"markdown delimiters outside the code span in an unrecognized reason are escaped and render with no tip; an underscore inside a word cannot end the italic span, so it is left as written")
+
+	data.Tables[0].ThrottleReason = "lag on `users`\n# heading `x"
+	folded := RenderApplyStatusComment(data)
+	assert.Contains(t, folded, "- ℹ️ _Throttled: lag on `users` # heading \\`x_",
+		"a reason is folded onto one line, so its # is mid-line text that opens no heading, and a backtick that closes no span is escaped as prose")
 
 	data.Tables[0].ThrottleReason = "lag_ held by @octocat and &#64;hubot"
 	mention := RenderApplyStatusComment(data)
@@ -2030,6 +2035,22 @@ func TestApplyStatusFromProgress(t *testing.T) {
 	assert.Equal(t, state.Task.WaitingForCutover, data.Tables[1].Status)
 }
 
+// A table whose constraints SchemaBot removed keeps that mark when the
+// progress response becomes the PR comment's data.
+func TestApplyStatusFromProgress_CarriesConstraintsRemoved(t *testing.T) {
+	data := ApplyStatusFromProgress(&apitypes.ProgressResponse{
+		State: state.Apply.Failed,
+		Tables: []*apitypes.TableProgressResponse{
+			{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true},
+			{TableName: "sessions", Status: state.Task.Completed},
+		},
+	}, "")
+
+	require.Len(t, data.Tables, 2)
+	assert.True(t, data.Tables[0].ConstraintsRemoved)
+	assert.False(t, data.Tables[1].ConstraintsRemoved)
+}
+
 func TestPreviewCommentApplyProgress(t *testing.T) {
 	result := PreviewCommentApplyProgress()
 
@@ -2170,13 +2191,12 @@ func TestSummaryEntryReadsAFinishedCopyAsDone(t *testing.T) {
 		{status: state.Task.Cancelled, want: "**`users`** — Cancelled at 100.00%"},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
-			var sb strings.Builder
-			writeSummaryTableEntry(&sb, schema.DialectMySQL, TableProgressData{
+			heading := summaryTableHeading(TableProgressData{
 				TableName: "users", Status: tc.status,
 				RowsCopied: 3_261_100_506, RowsTotal: 3_291_032_158, PercentComplete: 100,
-			}, true, false, nil)
-			assert.Contains(t, sb.String(), tc.want)
-			assert.NotContains(t, sb.String(), "99.09%")
+			}, true, false)
+			assert.Contains(t, heading, tc.want)
+			assert.NotContains(t, heading, "99.09%")
 		})
 	}
 }
@@ -2971,7 +2991,7 @@ func TestRenderApplySummaryComment_Rollback(t *testing.T) {
 	assert.NotContains(t, completed, "Schema Change Applied")
 	assert.Contains(t, completed, "<details><summary>Apply details (1 table)</summary>")
 	assert.Contains(t, completed, "_Apply ID: `apply-123`_")
-	assert.Contains(t, completed, "ALTER TABLE `users` DROP INDEX `idx_email`")
+	assert.Contains(t, completed, "ALTER TABLE `users`\n    DROP INDEX `idx_email`")
 
 	plural := data
 	plural.Tables = append(plural.Tables,
@@ -3047,5 +3067,30 @@ func TestPriorCheckCommentsQuoteRequestedDatabase(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			assert.Contains(t, comment, "**Production database requested**: `` orders` old heading ``\n\n")
 		})
+	}
+}
+
+// A table that runs several statements in one apply, such as the steps that
+// add a NOT NULL online, keeps its rows together in the applied summary, and
+// its heading is written once above them rather than over each statement.
+func TestApplySummaryWritesATablesHeadingOnceOverItsStatements(t *testing.T) {
+	steps := []string{
+		"ALTER TABLE accounts ADD CONSTRAINT accounts_email_nn CHECK (email IS NOT NULL) NOT VALID",
+		"ALTER TABLE accounts VALIDATE CONSTRAINT accounts_email_nn",
+		"ALTER TABLE accounts ALTER COLUMN email SET NOT NULL",
+		"ALTER TABLE accounts DROP CONSTRAINT accounts_email_nn",
+	}
+	data := ApplyStatusCommentData{Database: "testapp", Environment: "staging", State: state.Apply.Completed, Engine: "PostgreSQL"}
+	for _, stmt := range steps {
+		data.Tables = append(data.Tables, TableProgressData{TableName: "accounts", Status: state.Task.Completed, DDL: stmt})
+	}
+	data.Tables = append(data.Tables, TableProgressData{TableName: "orders", Status: state.Task.Completed, DDL: "ALTER TABLE orders ADD COLUMN note text"})
+
+	out := RenderApplySummaryComment(data)
+
+	assert.Equal(t, 1, strings.Count(out, "**`accounts`**"), "one heading over the table's statements")
+	assert.Equal(t, 1, strings.Count(out, "**`orders`**"))
+	for _, stmt := range []string{"VALIDATE CONSTRAINT accounts_email_nn", "SET NOT NULL", "DROP CONSTRAINT accounts_email_nn"} {
+		assert.Contains(t, out, stmt, "every statement keeps its block")
 	}
 }

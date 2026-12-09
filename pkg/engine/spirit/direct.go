@@ -224,8 +224,21 @@ type refusedModeDecision struct {
 // blockedSizeUnknownReason is the mode-reason suffix when the size gate could
 // not be evaluated at all: no target connection, no statistics row, a NULL or
 // negative figure the policy's bound needs, or a failed count. Every such
-// uncertainty blocks.
-const blockedSizeUnknownReason = "; direct execution is enabled but the table's size is unavailable"
+// uncertainty blocks. The cause stays in the server log and may pass, so the
+// reason asks for a fresh plan.
+const blockedSizeUnknownReason = ". Direct execution is on, but SchemaBot could not read the table's size. Plan again."
+
+// blockedPolicyDisabledReason is the mode-reason suffix when the policy turns
+// direct execution off, which leaves the engine's refusal standing. It names
+// the setting that would run the statement as native MySQL DDL.
+const blockedPolicyDisabledReason = ". Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."
+
+// blockedSizeLimitReason is the mode-reason suffix of a statement on a table
+// above the policy's bound: the configured limit, then the setting that admits
+// a table that size, the way the PostgreSQL engine names its table size limit.
+func blockedSizeLimitReason(limit, bound string) string {
+	return ". Direct execution only changes tables up to " + limit + ". Raise `direct_execution." + bound + "` to change a table this size, then plan again."
+}
 
 // blockedForceKillUnavailableReason is the mode-reason suffix when the target
 // denies SchemaBot a grant the kill needs to end the sessions blocking a direct
@@ -235,13 +248,13 @@ const blockedSizeUnknownReason = "; direct execution is enabled but the table's 
 // mysql.rds_kill, which Spirit calls when KILL is denied. The denial itself
 // stays in the server log; the
 // reason names the grants that fix it and the fresh plan that picks them up.
-const blockedForceKillUnavailableReason = "; direct execution is enabled but SchemaBot lacks a grant it needs to end sessions blocking the statement: grant its database user SELECT on performance_schema, PROCESS, and either CONNECTION_ADMIN (or SUPER) or, on RDS, EXECUTE on mysql.rds_kill, then plan again"
+const blockedForceKillUnavailableReason = ". Direct execution is on, but SchemaBot cannot end sessions that block the statement. Grant its database user `SELECT` on `performance_schema`, `PROCESS`, and either `CONNECTION_ADMIN` (or `SUPER`) or, on RDS, `EXECUTE` on `mysql.rds_kill`. Then plan again."
 
 // blockedForceKillUnknownReason is the mode-reason suffix when checking those
 // grants failed for a reason other than a denial, such as a lost connection, a
 // deadline, or a failed lookup of mysql.rds_kill. Nothing is known to be
 // missing, so the reason asks for a fresh plan rather than naming a grant.
-const blockedForceKillUnknownReason = "; direct execution is enabled but SchemaBot could not check that it can end sessions blocking the statement: plan again"
+const blockedForceKillUnknownReason = ". Direct execution is on, but SchemaBot could not check that it can end sessions blocking the statement. Plan again."
 
 // Access-denied errors MySQL returns when a grant the kill depends on is
 // missing: ER_DBACCESS_DENIED_ERROR (1044), ER_TABLEACCESS_DENIED_ERROR
@@ -350,7 +363,7 @@ func (e *Engine) resolveSizeGate(ctx context.Context, target *lazyTargetDB, poli
 	if !policy.Enabled {
 		return refusedModeDecision{
 			mode:       engine.ExecutionModeBlocked,
-			modeReason: refusalReason,
+			modeReason: refusalReason + blockedPolicyDisabledReason,
 			outcome:    "blocked_policy_disabled",
 		}
 	}
@@ -379,11 +392,10 @@ func (e *Engine) resolveSizeGate(ctx context.Context, target *lazyTargetDB, poli
 		return e.resolveByteBound(policy, database, tableName, refusalReason, size)
 	}
 	aboveRowBound := refusedModeDecision{
-		mode: engine.ExecutionModeBlocked,
-		modeReason: fmt.Sprintf("%s; direct execution is enabled but the table is above the configured limit of %s rows",
-			refusalReason, ui.FormatNumber(policy.MaxTableRows)),
-		outcome: "blocked_size_limit",
-		rows:    size.estimatedRows,
+		mode:       engine.ExecutionModeBlocked,
+		modeReason: refusalReason + blockedSizeLimitReason(ui.FormatNumber(policy.MaxTableRows)+" rows", "max_table_rows"),
+		outcome:    "blocked_size_limit",
+		rows:       size.estimatedRows,
 	}
 	if size.estimatedRows > policy.MaxTableRows {
 		e.logger.Info("direct execution blocked: estimated row count above the policy bound",
@@ -415,11 +427,10 @@ func (e *Engine) resolveByteBound(policy directPolicy, database, tableName, refu
 		e.logger.Info("direct execution blocked: estimated data and index size above the policy bound",
 			"database", database, "table", tableName, "estimated_bytes", size.bytes, "max_table_bytes", policy.MaxTableBytes)
 		return refusedModeDecision{
-			mode: engine.ExecutionModeBlocked,
-			modeReason: fmt.Sprintf("%s; direct execution is enabled but the table is above the configured limit of %s of data and indexes",
-				refusalReason, ui.FormatBytesBinary(policy.MaxTableBytes)),
-			outcome: "blocked_size_limit",
-			bytes:   size.bytes,
+			mode:       engine.ExecutionModeBlocked,
+			modeReason: refusalReason + blockedSizeLimitReason(ui.FormatBytesBinary(policy.MaxTableBytes)+" of data and indexes", "max_table_bytes"),
+			outcome:    "blocked_size_limit",
+			bytes:      size.bytes,
 		}
 	}
 	return refusedModeDecision{
@@ -538,14 +549,14 @@ func verdictApplies(stmtType ddl.StatementType) bool {
 // definition.
 func (v *ExecutionVerdicts) record(ctx context.Context, change *engine.TableChange, currentCreateTable string) error {
 	logger := v.engine.logger
-	reason, kind, err := classifyRefusal(ctx, logger, v.target, v.policy, v.database, change.Table, change.DDL, currentCreateTable)
+	verdict, err := v.engine.judgeStatement(ctx, logger, v.target, v.policy, v.database, change.Table, change.DDL, currentCreateTable)
 	if err != nil {
 		return fmt.Errorf("execution verdict for table %q in database %q: %w", change.Table, v.database, err)
 	}
-	if kind == notRefused {
+	if verdict.kind == notRefused {
 		return nil
 	}
-	decision := v.engine.resolveRefusedMode(ctx, v.target, v.policy, v.database, change.Table, reason)
+	reason, kind, decision := verdict.reason, verdict.kind, verdict.decision
 	if kind == tableRefused && decision.mode != engine.ExecutionModeDirect {
 		// Not a verdict: the engine may still complete the statement with
 		// MySQL's native DDL, so the plan leaves it on the default path, as
@@ -661,13 +672,15 @@ const (
 	// permits, and otherwise stays on the default path, as it would without
 	// the check.
 	tableRefused
-	// tableRefusedAndCopyRequired: the copy process refuses the table because
-	// the table holds a foreign key of its own (check.TableRefusal), and the
-	// statement requires a copy (check.RequiresCopy), so the engine's default
-	// path fails it whatever else the apply runs. Only the statement itself
-	// could drop the table's own foreign key, and it is the statement the copy
-	// would run. It runs directly when the policy permits, and is blocked
-	// otherwise, as a statementRefused one is.
+	// tableRefusedAndCopyRequired: a tableRefused statement that direct
+	// execution cannot take, on a table that holds a foreign key of its own,
+	// and that requires a copy on the target (check.RequiresCopyOnServer), so
+	// the engine's default path fails it whatever else the apply runs. Only
+	// the statement itself could drop the table's own foreign key, and it is
+	// the statement the copy would run. It is blocked, as a statementRefused
+	// one is. judgeStatement assigns it, after the policy's decision, since
+	// whether the statement requires a copy matters only when direct
+	// execution cannot take the table.
 	tableRefusedAndCopyRequired
 )
 
@@ -702,28 +715,83 @@ func classifyRefusal(ctx context.Context, logger *slog.Logger, target *lazyTarge
 	if !refused {
 		return "", notRefused, nil
 	}
-	requires, copyReason, err := copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable)
-	if err != nil {
-		return "", notRefused, fmt.Errorf("judge whether the statement on table %q requires a copy: %w", table, err)
-	}
-	if requires {
-		logger.Info("the copy process refuses a table whose statement requires a copy",
-			"database", database, "table", table, "reason", reason, "copy_required_by", copyReason)
-		return fmt.Sprintf("%s, and the schema change engine cannot make the change with native MySQL DDL either, because it %s", reason, copyReason), tableRefusedAndCopyRequired, nil
-	}
 	return reason, tableRefused, nil
 }
 
-// copyRequiredOnOwnForeignKeyTable reports whether stmt requires a copy
-// (check.RequiresCopy) on a table whose current definition declares a foreign
-// key of its own, and the clause that requires it. On such a table the copy
-// process refuses the statement whatever else the apply runs, so the engine's
-// default path fails it. A table that is refused only because other tables'
+// statementVerdict is how the engine routes one statement: what refuses it,
+// if anything, and for a refused one, the policy's decision.
+type statementVerdict struct {
+	reason   string
+	kind     refusalKind
+	decision refusedModeDecision
+}
+
+// judgeStatement classifies stmt on table (classifyRefusal) and, for a
+// refused statement, resolves the policy's decision. For a table-refused
+// statement that direct execution cannot take, it then reads whether the
+// statement requires a copy on the target, which makes the default path's
+// failure certain (tableRefusedAndCopyRequired). That read waits for the
+// decision because only then does its answer change the route: a statement
+// direct execution takes runs with MySQL's native DDL whatever the copy would
+// need, so its route never depends on the read, and never fails on it.
+func (e *Engine) judgeStatement(ctx context.Context, logger *slog.Logger, target *lazyTargetDB, policy directPolicy, database, table, stmt, currentCreateTable string) (statementVerdict, error) {
+	reason, kind, err := classifyRefusal(ctx, logger, target, policy, database, table, stmt, currentCreateTable)
+	if err != nil {
+		return statementVerdict{}, err
+	}
+	if kind == notRefused {
+		return statementVerdict{kind: notRefused}, nil
+	}
+	decision := e.resolveRefusedMode(ctx, target, policy, database, table, reason)
+	if kind != tableRefused || decision.mode == engine.ExecutionModeDirect {
+		return statementVerdict{reason: reason, kind: kind, decision: decision}, nil
+	}
+	db, err := target.get(ctx)
+	if err != nil {
+		return statementVerdict{}, copyCheckReadError(table, fmt.Errorf("connect to the target: %w", err))
+	}
+	requires, copyReason, err := copyRequiredOnOwnForeignKeyTable(ctx, db, database, stmt, currentCreateTable)
+	if err != nil {
+		return statementVerdict{}, copyCheckReadError(table, err)
+	}
+	if !requires {
+		return statementVerdict{reason: reason, kind: kind, decision: decision}, nil
+	}
+	restated := fmt.Sprintf("%s. The schema change engine can't run it as native MySQL DDL either, because it %s", reason, copyReason)
+	decision, err = decision.restateRefusal(reason, restated)
+	if err != nil {
+		return statementVerdict{}, fmt.Errorf("judge statement on table %q in database %q: %w", table, database, err)
+	}
+	logger.Info("the copy process refuses a table whose statement requires a copy",
+		"database", database, "table", table, "reason", reason, "copy_required_by", copyReason)
+	return statementVerdict{reason: restated, kind: tableRefusedAndCopyRequired, decision: decision}, nil
+}
+
+// restateRefusal replaces the refusal a blocked decision's reason leads with
+// (see refusedModeDecision.modeReason) by restated, keeping what the policy
+// added after it. refusal is the reason the decision was resolved with.
+func (d refusedModeDecision) restateRefusal(refusal, restated string) (refusedModeDecision, error) {
+	rest, ok := strings.CutPrefix(d.modeReason, engine.SanitizeBlockedCause(refusal))
+	if !ok {
+		return refusedModeDecision{}, fmt.Errorf("blocked reason %q does not lead with the refusal it was resolved with", d.modeReason)
+	}
+	d.modeReason = engine.SanitizeBlockedCause(restated) + rest
+	return d, nil
+}
+
+// copyRequiredOnOwnForeignKeyTable reports whether stmt requires a copy on
+// the target (check.RequiresCopyOnServer) for a table whose current definition
+// declares a foreign key of its own, and the clause that requires it. On such
+// a table the copy process refuses the statement whatever else the apply runs,
+// so the engine's default path fails it. The judgement reads the target's
+// version, and the table's instant row versions when the statement adds or
+// drops a column, so it covers a column change MySQL can no longer perform
+// natively once the table has used all its instant row versions. A table that is refused only because other tables'
 // foreign keys reference it, or because of its triggers, answers false: it can
 // be accepted by the time the engine runs, since a direct statement on a child
-// that drops its foreign key runs first. A false answer from RequiresCopy
-// leaves the statement on the default path.
-func copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable string) (requires bool, reason string, err error) {
+// that drops its foreign key runs first. A false answer leaves the statement
+// on the default path.
+func copyRequiredOnOwnForeignKeyTable(ctx context.Context, db *sql.DB, database, stmt, currentCreateTable string) (requires bool, reason string, err error) {
 	if currentCreateTable == "" {
 		return false, "", nil
 	}
@@ -734,14 +802,21 @@ func copyRequiredOnOwnForeignKeyTable(stmt, currentCreateTable string) (requires
 	if !current.Constraints.HasForeignKeys() {
 		return false, "", nil
 	}
-	return check.RequiresCopy(stmt, currentCreateTable)
+	return check.RequiresCopyOnServer(ctx, db, database, stmt)
+}
+
+// copyCheckReadError is the failure of judging whether a statement on table
+// requires a copy on the target. The message is fixed so a pull request never
+// shows the target's own error text; cause keeps it for the server logs.
+func copyCheckReadError(table string, cause error) error {
+	return engine.OperatorErrorf(cause, "SchemaBot could not read table %s on the target to check whether its statement needs a table copy, so nothing ran. See the server logs for the cause.", ui.CodeSpan(table))
 }
 
 // tableCheckReadError is the failure of reading table's foreign keys and
 // triggers to decide its route. The message is fixed so a pull request never
 // shows the target's own error text; cause keeps it for the server logs.
 func tableCheckReadError(table string, cause error) error {
-	return engine.OperatorErrorf(cause, "SchemaBot could not read the foreign keys and triggers of table %q on the target to choose how to run its statement, so no statement ran; see the server logs for the reason.", table)
+	return engine.OperatorErrorf(cause, "SchemaBot could not read the foreign keys and triggers of table %s on the target, so nothing ran. See the server logs for the cause.", ui.CodeSpan(table))
 }
 
 // routeAlterStatements re-evaluates the plan-time refusal predicate per
@@ -785,9 +860,9 @@ func (e *Engine) routeAlterStatements(ctx context.Context, target *lazyTargetDB,
 			// apply fails with a fixed line and the cause stays in the logs.
 			logger.Error("routing failed: cannot read the target's current table definition",
 				"database", database, "table", table, "error", err)
-			return alterRouting{}, engine.OperatorErrorf(err, "SchemaBot could not read the current definition of table %q on the target; see the server logs for the reason.", table)
+			return alterRouting{}, engine.OperatorErrorf(err, "SchemaBot could not read the current definition of table %s on the target. See the server logs for the cause.", ui.CodeSpan(table))
 		}
-		reason, kind, err := classifyRefusal(ctx, logger, target, policy, database, table, stmt, currentCreateTable)
+		verdict, err := e.judgeStatement(ctx, logger, target, policy, database, table, stmt, currentCreateTable)
 		if err != nil {
 			if ctx.Err() != nil {
 				return alterRouting{}, fmt.Errorf("route ALTER statement for table %q: %w", table, err)
@@ -800,13 +875,13 @@ func (e *Engine) routeAlterStatements(ctx context.Context, target *lazyTargetDB,
 				"database", database, "table", table, "error", err)
 			return alterRouting{}, fmt.Errorf("route ALTER statement for table %q: %w", table, err)
 		}
+		reason, kind, decision := verdict.reason, verdict.kind, verdict.decision
 		if kind == notRefused {
 			routing.spiritAlters = append(routing.spiritAlters, stmt)
 			routing.spiritTables = append(routing.spiritTables, table)
 			continue
 		}
 
-		decision := e.resolveRefusedMode(ctx, target, policy, database, table, reason)
 		if kind == tableRefused && decision.mode != engine.ExecutionModeDirect {
 			// The copy process refuses the table, but the engine may still
 			// complete the statement with MySQL's native DDL, so a table
@@ -833,12 +908,12 @@ func (e *Engine) routeAlterStatements(ctx context.Context, target *lazyTargetDB,
 			// publishes this message verbatim as the apply's failure reason,
 			// with no sentence around it to establish which engine is meant.
 			if !policy.Enabled {
-				return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q is not supported by the schema change engine and direct execution is not enabled for this database: %s", table, reason)
+				return alterRouting{}, engine.OperatorErrorf(nil, "The statement on table %s is not supported by the schema change engine, and direct execution is off for this database: %s.", ui.CodeSpan(table), reason)
 			}
 			if kind == tableRefusedAndCopyRequired {
-				return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q cannot run on the schema change engine or directly: %s", table, decision.modeReason)
+				return alterRouting{}, engine.OperatorErrorf(nil, "The statement on table %s cannot run on the schema change engine or directly: %s", ui.CodeSpan(table), decision.modeReason)
 			}
-			return alterRouting{}, engine.OperatorErrorf(nil, "Statement on table %q cannot run directly: %s", table, decision.modeReason)
+			return alterRouting{}, engine.OperatorErrorf(nil, "The statement on table %s cannot run directly: %s", ui.CodeSpan(table), decision.modeReason)
 		}
 		routing.direct = append(routing.direct, directRouted{stmt: stmt, table: table, reason: reason, rows: decision.rows, bytes: decision.bytes})
 	}
@@ -933,7 +1008,7 @@ func (e *Engine) executeDirectStatements(ctx context.Context, target *lazyTarget
 		logger.Info("executing statement directly as native MySQL DDL",
 			"database", database, "table", ds.table, "reason", ds.reason, "estimated_rows", ds.rows, "estimated_bytes", ds.bytes,
 			"lock_wait_timeout_seconds", lockWaitSeconds, "max_attempts", forceExecConfig.MaxRetries)
-		e.emitTableLog(ds.table, "executing statement as native MySQL DDL: a transaction holding the table's metadata lock past a short wait is killed and the statement retried, a limited number of times; a LOCK TABLES session, a transaction too large to roll back, or a session SchemaBot is not permitted to end is never killed and fails the apply as busy; writes to the table block while it runs")
+		e.emitTableLog(ds.table, "Running as native MySQL DDL, so writes to the table wait until it finishes. A session holding the metadata lock is killed after a short wait, and the statement is retried. If the lock is held by a session SchemaBot can't end, the apply fails as busy.")
 		// The ALTER is spliced in with %r so ForceExec's format string never
 		// interprets it: a literal % in a comment or default value stays as
 		// written.
@@ -998,19 +1073,20 @@ func (e *Engine) executeDirectStatements(ctx context.Context, target *lazyTarget
 // busyTableMessage is the operator message for a direct statement that could
 // not acquire its metadata locks within its attempts. linked names the tables
 // joined to table by a foreign key, whose metadata locks the statement may also
-// wait for and whose holders SchemaBot never kills.
+// wait for and whose holders SchemaBot never kills, because the kill is
+// scoped to the altered table.
 func busyTableMessage(table string, lockWaitSeconds int64, attempts int, linked []string) string {
-	msg := fmt.Sprintf("Table %q is busy: the change could not acquire the metadata lock. Each attempt waits up to %ds, and SchemaBot makes up to %d attempts, killing the transactions blocking the lock between them. It stops after the first attempt that meets a session it will not or cannot kill: a session holding an explicit LOCK TABLES, a transaction too large to roll back safely, or a session of a SYSTEM_USER account, which only a user that also has SYSTEM_USER may kill.",
-		table, lockWaitSeconds, attempts)
+	lead := fmt.Sprintf("%s is busy, so the change couldn't get its metadata lock in up to %d tries of %ds each. SchemaBot kills blocking transactions between tries, but not LOCK TABLES sessions, transactions too large to roll back, or sessions it isn't permitted to end. Only a user with `SYSTEM_USER` can end a session of a `SYSTEM_USER` account.",
+		ui.CodeSpan(table), attempts, lockWaitSeconds)
 	if len(linked) == 0 {
-		return msg + " Retry when those sessions have finished; the server log names the session that blocked the change."
+		return lead + " Retry when the blocker finishes. The server log names it."
 	}
-	quoted := make([]string, len(linked))
+	spans := make([]string, len(linked))
 	for i, name := range linked {
-		quoted[i] = strconv.Quote(name)
+		spans[i] = ui.CodeSpan(name)
 	}
-	return msg + fmt.Sprintf(" The change can also wait for the metadata locks of %s, linked to %q by a foreign key. SchemaBot never kills a transaction holding one of those, and stops at the first attempt that waits for one. Retry when those sessions have finished; the server log names any session on %q that blocked the change.",
-		strings.Join(quoted, ", "), table, table)
+	return lead + fmt.Sprintf(" It also never kills sessions holding a lock on the linked %s %s. Retry when the blocker finishes. The server log names any blocker on %s. For a linked table, check its metadata locks in `performance_schema.metadata_locks`.",
+		ui.Pluralize("table", len(linked)), ui.JoinWithAnd(spans), ui.CodeSpan(table))
 }
 
 // foreignKeyLinkedTables returns the tables joined to table by a foreign key in

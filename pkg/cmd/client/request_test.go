@@ -722,3 +722,54 @@ func TestNoTokenAllowedOverInsecureRemote(t *testing.T) {
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrInsecureTokenTransport)
 }
+
+// The client that sends plan, apply, and rollback plan waits longer than the
+// server's plan budget, so a large schema's plan reaches the operator as the
+// server's answer, including its 504 when the budget runs out, rather than as
+// a client timeout that cannot say whether anything happened.
+func TestPlanClientOutlastsTheServerPlanBudget(t *testing.T) {
+	assert.Greater(t, planHTTPClient.Timeout, apitypes.PlanRequestBudget)
+	assert.Greater(t, planHTTPClient.Timeout, httpClient.Timeout, "a plan waits longer than an ordinary request")
+}
+
+// An error answer prints as SchemaBot's own sentence only when its error code
+// marks it as one of SchemaBot's refusals. A gateway's JSON error, a SchemaBot
+// answer with a general code whose message carries the failed step, and an
+// answer with no code all decline, so the CLI prints them with its own context.
+func TestParseAPIErrorTrustsOnlySchemaBotRefusalCodes(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		body        string
+		wantMessage string
+	}{
+		{
+			name:        "a SchemaBot refusal",
+			status:      http.StatusNotFound,
+			body:        `{"error":"no schema change found for apply \"apply-1\" on this server; check the ID against the applies schemabot status lists","error_code":"not_found"}`,
+			wantMessage: `no schema change found for apply "apply-1" on this server; check the ID against the applies schemabot status lists.`,
+		},
+		{
+			name:   "a gateway's JSON error",
+			status: http.StatusUnauthorized,
+			body:   `{"error":"invalid_token","error_description":"The access token expired"}`,
+		},
+		{
+			name:   "a general code whose message names the failed step",
+			status: http.StatusBadRequest,
+			body:   `{"error":"rollback plan failed: rollback source plan is invalid: no original schema files available","error_code":"invalid_request"}`,
+		},
+		{
+			name:   "no code",
+			status: http.StatusInternalServerError,
+			body:   `{"error":"pull schema failed"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiErr := parseAPIError(&http.Response{StatusCode: tt.status, Header: http.Header{}}, []byte(tt.body))
+			assert.Equal(t, tt.wantMessage, apiErr.UserMessage())
+			assert.Equal(t, tt.wantMessage != "", apiErr.Authored)
+		})
+	}
+}

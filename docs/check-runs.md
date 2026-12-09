@@ -693,6 +693,18 @@ Which PRs get re-planned:
 - A re-plan that fails, for example because the PR's DDL no longer fits the
   new schema, blocks the PR with `schema_changed_replan_failed`. See
   [Blocking Reasons](#blocking-reasons).
+- A re-plan whose statements differ from the plan the PR shows, on any
+  target, posts a new plan comment for the environment at the bottom of the
+  PR. A PR branched before the apply plans to undo it, such as dropping the
+  columns it added, and the new comment shows those statements before anyone
+  applies, under a line naming each table whose statements changed. It
+  replaces the PR's earlier comment for that environment alone; a comment
+  covering several environments stays until a plan of a new commit replaces
+  it. A re-plan with the statements the PR already shows posts nothing. It
+  also posts when the PR's comment for the environment shows a plan of one
+  target, or when SchemaBot cannot tell which plan that comment shows. It
+  does not post when a newer plan of the environment began posting while
+  its comment was being built, so the newer comment stays on the PR.
 
 If GitHub is down during steps 5 and 6, the request is retried. Until the last
 attempt fails, PR 101's stored check and its Check Run keep their old result.
@@ -749,8 +761,14 @@ Check still blocks if unapplied schema changes remain
 `schemabot unlock` releases locks, except a lock that an apply which has not
 settled still records, including a stopped apply. That lock stays held, and the
 command answers with the apply and what to do: wait for or cancel an active
-apply, resume or cancel a stopped one. Unlock does not make the required
-aggregate check pass; if the PR still contains unapplied schema changes, the
+apply, resume or cancel a stopped one. When the PR holding the lock has not merged
+and still has an applied change on the database, the confirmation names the
+latest such apply in each environment and says that other PRs plan to undo the
+change until the PR merges. A rollback undoes only the latest change still
+standing, so a PR that applied twice and rolled back once still has its first
+change. On PostgreSQL a rollback keeps the types its apply created or changed,
+so an apply whose rollback kept one is still named. Unlock does not
+make the required aggregate check pass; if the PR still contains unapplied schema changes, the
 aggregate remains blocked until a new plan shows no changes or the changes are
 applied.
 
@@ -825,7 +843,7 @@ Run output remains human-readable and may change.
 | `github_schema_config_discovery_unavailable` | Aggregate row | SchemaBot knew the PR head SHA, but GitHub was unavailable while SchemaBot inspected changed files or repository contents. |
 | `schema_config_discovery_timed_out` | Aggregate row | SchemaBot knew the PR head SHA, but inspecting changed files or repository contents took longer than the run allows. GitHub answered; the inspection did not finish in time. A retry re-runs it. |
 | `schema_config_discovery_failed` | Aggregate row | SchemaBot could reach GitHub, but could not determine the managed schema configuration or schema files. When the cause is a `schemabot.yaml` at the head that is not valid, the check asks the author to fix the file and push, since re-running it reads the same file. |
-| `github_quota_reserved` | Aggregate row | The installation's GitHub API quota is down to the reserve SchemaBot holds back for check runs (`github.quota-reserve`), so SchemaBot did not send the reads that discover the PR's schema changes. Nothing is wrong with the PR. The check names the time the quota resets. When the delivery that found the changes is retried after the reset, the check says so; otherwise it asks the author to re-run the check after that time. |
+| `github_quota_reserved` | Aggregate row | The installation's GitHub API quota is down to the reserve SchemaBot holds back for check runs (`github.quota-reserve`), so SchemaBot did not send the reads that discover the PR's schema changes. Nothing is wrong with the PR. The check names the time the quota resets. SchemaBot plans the PR again after the reset, either by retrying the delivery that found the changes or by queuing a new plan of the head, and the check says so. It asks the author to re-run the check after that time only when SchemaBot could not queue that plan, such as on a server that does not dispatch webhooks durably, or when a checks backfill run without planning left the plan to the operator. |
 | `pr_file_cap_exceeded` | Aggregate row | The PR changes more files than GitHub will report for a single pull request, so SchemaBot's changed-file list is incomplete. Unlike the reasons above this is a property of the PR itself, so it clears only when the PR is split — not by retrying. |
 | `no_allowed_configured_environments` | Aggregate row | The database has no configured environments from which scope can be established. |
 | `plan_failed_unrecorded` | Aggregate row | An environment could not plan, and its failing per-database row could not be stored, so stored check state holds nothing of the failure. No plan command releases it; a re-run of the check or a new commit re-plans every environment and does. |

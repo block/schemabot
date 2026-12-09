@@ -3,15 +3,17 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
@@ -30,6 +32,10 @@ type WatchModel struct {
 	skipRevertTriggered bool
 	skipRevertAt        time.Time // When skip-revert was triggered (for timeout)
 	stopTriggered       bool
+	// cancelConfirming is whether the operator pressed c and the watcher is
+	// asking them to press y. A cancel cannot be resumed, so it takes two
+	// different keys, and a held c that the terminal repeats never sends it.
+	cancelConfirming bool
 	// changeGateAnswer is what the freeze gate said to the last start or
 	// cutover this watcher sent, as lines the footer shows. It outlives
 	// errorMsg, which the next poll clears, and stays until the operator
@@ -55,13 +61,18 @@ type WatchModel struct {
 	// stoppedByFreeze names the freeze that stopped the apply, nil when an
 	// operator stopped it or it is not stopped.
 	stoppedByFreeze *apitypes.FreezeStopRef
-	// leftConstraints are the constraints a cancelled schema change added and
-	// could not remove, empty when it left none.
+	// leftConstraints are the constraints a cancelled or failed schema change
+	// added and could not remove, empty when it left none.
 	leftConstraints []apitypes.LeftConstraint
 	// errorMsg is the error the view shows. It is display text only: a failed
 	// poll the watch is still retrying or a refused control request leaves it
 	// set while the watch carries on, so it does not decide the exit status.
 	errorMsg string
+	// applyError is the apply's own error from the latest poll that
+	// succeeded, which says why a retrying apply failed its last attempt.
+	// Unlike errorMsg, a failed poll or a refused control request never sets
+	// it.
+	applyError string
 	// followFailed is whether the watch ended because it could not follow the
 	// apply: the server answered with a permanent error, or polls kept failing
 	// until the watch gave up.
@@ -111,7 +122,7 @@ type progressMsg struct {
 	deferCutover bool                      // the apply waits for an operator at each cutover
 	rollback     bool                      // the apply is a rollback of an earlier one
 	stoppedBy    *apitypes.FreezeStopRef   // the freeze that stopped the apply, nil when none did
-	left         []apitypes.LeftConstraint // constraints a cancelled schema change could not remove
+	left         []apitypes.LeftConstraint // constraints a cancelled or failed schema change could not remove
 	errorMsg     string                    // Human-readable error message
 	failed       bool                      // true when the API call didn't return usable progress data
 	retryable    bool                      // when failed, whether the TUI should keep polling
@@ -174,13 +185,19 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.windowWidth = msg.Width
 		return m, nil
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
+		if m.cancelConfirming {
+			if model, cmd, handled := m.answerCancelConfirmation(msg); handled {
+				return model, cmd
+			}
+		}
 		if isEnterKey(msg) {
 			return m.handleEnterKey()
 		}
 
 		switch msg.String() {
 		case "esc", "ctrl+c":
+			m.cancelConfirming = false
 			// Don't allow detach during cutover
 			if m.cuttingOver() {
 				return m, nil
@@ -193,6 +210,10 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "s", "c":
 			// Stop or cancel the schema change, whichever its engine accepts
 			if m.stopKeyAvailable() && !m.stopTriggered && m.keyRequestsStopCommand(msg.String()) {
+				if m.stopCommand() == presentation.StopCommandCancel {
+					m.cancelConfirming = true
+					return m, nil
+				}
 				m.stopTriggered = true
 				return m, m.triggerStop()
 			}
@@ -248,8 +269,19 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.stoppedByFreeze = msg.stoppedBy
 		m.leftConstraints = msg.left
 		m.errorMsg = msg.errorMsg
+		// The server records one attempt's error with and without the
+		// failed table's name in front, so the shown reason changes only
+		// when the error does, never between the two forms.
+		if presentation.TableTaskError(msg.errorMsg, tableNames(msg.engine, msg.tables)...) != presentation.TableTaskError(m.applyError, tableNames(msg.engine, msg.tables)...) {
+			m.applyError = msg.errorMsg
+		}
 		m.buildWork = msg.buildWork
 		m.stepsTotal = msg.stepsTotal
+		if m.cancelConfirming && (!m.stopKeyAvailable() || m.stopCommand() != presentation.StopCommandCancel) {
+			// The apply moved past the point a cancel acts on, so the
+			// question no longer applies and a late y must not send one.
+			m.cancelConfirming = false
+		}
 
 		// Timeout skip-revert if state hasn't transitioned after 10s.
 		if m.skipRevertTriggered && !m.skipRevertAt.IsZero() &&
@@ -362,9 +394,8 @@ func (m WatchModel) stopKeyAvailable() bool {
 	return state.IsRunningApplyState(m.state) || state.IsState(m.state, state.Apply.WaitingForDeploy, state.Apply.WaitingForCutover)
 }
 
-func isEnterKey(msg tea.KeyMsg) bool {
-	return msg.Type == tea.KeyEnter || msg.Type == tea.KeyCtrlJ ||
-		msg.String() == "enter" || msg.String() == "ctrl+j"
+func isEnterKey(msg tea.KeyPressMsg) bool {
+	return msg.String() == "enter" || msg.String() == "ctrl+j"
 }
 
 func (m WatchModel) handleEnterKey() (tea.Model, tea.Cmd) {
@@ -423,7 +454,7 @@ func runWatchModel(model WatchModel) (err error) {
 	}()
 
 	// Don't use alt-screen - render inline for seamless experience
-	p := tea.NewProgram(model)
+	p := tea.NewProgram(model, tea.WithColorProfile(termui.Profile(os.Stdout, ui.Colors)))
 	finalModel, err := p.Run()
 	return watchExit(model, finalModel, err)
 }
@@ -450,7 +481,9 @@ func watchExit(started WatchModel, finalModel tea.Model, runErr error) error {
 
 	// Completed applies render their apply ID in the success line. Other exits
 	// need explicit context so operators can resume monitoring or investigate.
-	if !state.IsState(m.state, state.Apply.Completed) {
+	if state.IsTerminalApplyState(m.state) && !state.IsState(m.state, state.Apply.Completed) {
+		fmt.Print(formatEndedExitContext(m.applyID, m.deployRequestURL, m.environment))
+	} else if !state.IsState(m.state, state.Apply.Completed) {
 		printExitContext(m.applyID, m.deployRequestURL, m.environment)
 	}
 
@@ -491,6 +524,17 @@ func printExitContext(applyID, deployRequestURL, environment string) {
 // request URL, and resume command. Returns empty string if no apply ID. Both
 // values can come from a server response, so their control runes are removed.
 func formatExitContext(applyID, deployRequestURL, environment string) string {
+	return exitContext(applyID, deployRequestURL, environment, "Resume:")
+}
+
+// formatEndedExitContext is the exit context of an apply that has ended. It
+// cannot be resumed, so the progress command is offered as its status rather
+// than as a way back in.
+func formatEndedExitContext(applyID, deployRequestURL, environment string) string {
+	return exitContext(applyID, deployRequestURL, environment, "Status:")
+}
+
+func exitContext(applyID, deployRequestURL, environment, commandLabel string) string {
 	if applyID == "" {
 		return ""
 	}
@@ -501,7 +545,30 @@ func formatExitContext(applyID, deployRequestURL, environment string) string {
 	if deployRequestURL != "" {
 		fmt.Fprintf(&b, "  Deploy Request:  %s\n", deployRequestURL)
 	}
-	fmt.Fprintf(&b, "  Resume:    %s\n", templates.ProgressCommand(applyID, environment))
+	fmt.Fprintf(&b, "  %-10s %s\n", commandLabel, templates.ProgressCommand(applyID, environment))
 	b.WriteString("\n")
 	return b.String()
+}
+
+// answerCancelConfirmation handles a key pressed while the watcher asks
+// whether to cancel, and reports whether it consumed the key. y sends the
+// cancel. c leaves the question up, so a held c that the terminal repeats
+// neither cancels nor withdraws the question. Ctrl+C is not consumed: it
+// withdraws the question and detaches as it always does. Any other key keeps
+// the apply running and does nothing else, so a stray Enter cannot start a
+// cutover the operator never asked for.
+func (m WatchModel) answerCancelConfirmation(msg tea.KeyPressMsg) (WatchModel, tea.Cmd, bool) {
+	switch msg.String() {
+	case "y":
+		m.cancelConfirming = false
+		m.stopTriggered = true
+		return m, m.triggerStop(), true
+	case "c":
+		return m, nil, true
+	case "ctrl+c":
+		return m, nil, false
+	default:
+		m.cancelConfirming = false
+		return m, nil, true
+	}
 }

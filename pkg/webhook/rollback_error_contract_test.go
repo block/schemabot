@@ -208,6 +208,11 @@ func (s *rollbackTestLockStore) Acquire(_ context.Context, _ *storage.Lock) erro
 	return s.acquireErr
 }
 
+func (s *rollbackTestLockStore) AcquireIfPendingPlanID(_ context.Context, _ *storage.Lock, _ string) error {
+	s.acquireCalls++
+	return s.acquireErr
+}
+
 func (s *rollbackTestLockStore) ReleaseIfPendingPlanID(ctx context.Context, _, _, _, _ string) (bool, error) {
 	s.releaseCalls++
 	s.released.Store(true)
@@ -373,7 +378,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "a transient apply lookup failure must stay retryable for a durable driver")
 		body := requireComment(t, comments, "apply lookup failure comment")
-		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "storage read failed")
 	})
 
@@ -417,7 +422,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "a failed plan storage read must stay retryable")
 		assert.Equal(t, 1, lockStore.releaseCalls)
 		body := requireComment(t, comments, "rollback plan read failure comment")
-		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not create the rollback plan for `orders` in `staging`, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "get rollback source plan")
 		assert.NotContains(t, body, "storage read failed")
 	})
@@ -443,7 +448,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "an internal revalidation failure must stay retryable, not become the command's answer")
 		assert.Equal(t, 1, lockStore.releaseCalls, "the command-acquired lock must be released so a re-drive can start over")
 		body := requireComment(t, comments, "revalidation failure comment")
-		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "load source plan")
 		assert.NotContains(t, body, "storage read failed")
 	})
@@ -509,7 +514,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		assert.True(t, retry, "an unknown lock state must be retried, not treated as the command's answer")
 		assert.Zero(t, lockStore.acquireCalls, "no lock may be acquired while lock state is unknown")
 		body := requireComment(t, comments, "lock read failure comment")
-		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "storage read failed")
 	})
 
@@ -525,7 +530,7 @@ func TestRollbackCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry, "a failed lock acquisition must stay retryable so a re-drive can acquire it")
 		body := requireComment(t, comments, "lock acquire failure comment")
-		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rerunAdvice)
 		assert.NotContains(t, body, "storage write failed")
 	})
 
@@ -646,20 +651,17 @@ func TestRollbackCommandCoreWithholdsRetryableCommentsUnderDurableDriver(t *test
 	}
 }
 
-// pinFailsLockStore takes the command's lock on the first Acquire and fails
-// the second, which pins the rollback plan, with a transient storage error.
+// pinFailsLockStore takes the command's lock and fails the conditional
+// acquire that pins the rollback plan with a transient storage error.
 type pinFailsLockStore struct {
 	*rollbackTestLockStore
 }
 
-func (s *pinFailsLockStore) Acquire(ctx context.Context, lock *storage.Lock) error {
-	if err := s.rollbackTestLockStore.Acquire(ctx, lock); err != nil {
+func (s *pinFailsLockStore) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observed string) error {
+	if err := s.rollbackTestLockStore.AcquireIfPendingPlanID(ctx, lock, observed); err != nil {
 		return err
 	}
-	if s.acquireCalls > 1 {
-		return errors.New("storage write failed")
-	}
-	return nil
+	return errors.New("storage write failed")
 }
 
 // rollbackPlanWithOneChange is a remote deployment that returns a rollback
@@ -840,7 +842,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		body := requireComment(t, comments, "revalidation rejection comment")
 		assert.Contains(t, body, "Rollback Not Allowed")
 		assert.Contains(t, body, "No completed schema change task found")
-		assert.Contains(t, body, "To undo apply apply-123, revert the change in the schema files of this PR", "the refusal names the next step for this open PR")
+		assert.Contains(t, body, "To undo apply-123, revert the change in the schema files of this PR", "the refusal names the next step for this open PR")
 		assert.NotContains(t, body, "if it merged", "the comment names only the open PR's way to undo the apply")
 	})
 
@@ -867,7 +869,7 @@ func TestRollbackCommandCoreTerminalDispositions(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, retry)
 		body := requireComment(t, comments, "revalidation rejection comment")
-		assert.Contains(t, body, "To undo apply apply-123, apply schema files without its change: revert it in its open PR, or in a new PR if it merged")
+		assert.Contains(t, body, "To undo apply-123, apply schema files without its change: revert it in its open PR, or in a new PR if it merged")
 	})
 
 	// A failed release does not turn a deterministic rejection into a

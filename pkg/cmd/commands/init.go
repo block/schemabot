@@ -19,6 +19,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/localdemo"
 	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/localsetup"
@@ -181,7 +182,10 @@ func (cmd *InitCmd) Run(ctx context.Context, g *Globals) error {
 	if cliname.FromArgs(os.Args[1:]) == "" {
 		invocation = initCommandName(invocation, os.Args[0])
 	}
-	fmt.Print(initCompletion(&display, cmd.Environment, selected, invocation))
+	styles := termui.ForOutput(os.Stdout)
+	if _, err := fmt.Fprint(styles.Writer(os.Stdout), initCompletion(styles, &display, cmd.Environment, selected, invocation)); err != nil {
+		return fmt.Errorf("print init completion: %w", err)
+	}
 	if !cmd.interactive {
 		slog.Debug("init is not interactive; printing the GitHub step instead of offering it")
 		fmt.Printf("  To have SchemaBot plan pull requests, connect GitHub:\n\n    %s\n\n", createAppCommand(invocation, cmd.SchemaDir))
@@ -294,7 +298,7 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	if cmd.Integrated {
 		cmd.reportProgress("Preparing a separate schemabot database on your server...")
 		if err := localsetup.PrepareIntegratedStorage(ctx, manager, registration); err != nil {
-			return nil, unregisteredInitError(ctx, err, initCancelledPreparingStorage)
+			return nil, unregisteredInitError(ctx, cmd.withStorageRemedy(err), initCancelledPreparingStorage)
 		}
 	} else {
 		stateDSN, err := resolveInitConnection(cmd.StorageDSN)
@@ -307,13 +311,57 @@ func (cmd *InitCmd) initialize(ctx context.Context, g *Globals) (*initResult, er
 	}
 	_, err = localsetup.Register(manager, registration)
 	if err != nil {
-		return nil, withOtherBuildRemedy(err)
+		return nil, cmd.withStorageRemedy(withOtherBuildRemedy(err))
 	}
 	result, err := cmd.importBaseline(ctx, manager, stage, root, profile, namespaces, exclusions)
 	if err != nil {
 		return nil, retainedInitError(ctx, err)
 	}
 	return result, nil
+}
+
+// withStorageRemedy words a refusal to register a database whose state
+// database is not the runtime's. It says where the runtime keeps its state and
+// the flags that either add the database to that runtime or give it a runtime
+// of its own, in place of the registration's own wording, which names no next
+// step. Any other error is returned as it is.
+func (cmd *InitCmd) withStorageRemedy(err error) error {
+	differs, ok := errors.AsType[*localsetup.StorageDiffersError](err)
+	if !ok {
+		return err
+	}
+	name := cmd.Database
+	if _, invalid := localruntime.Directory(name); invalid != nil {
+		name = "NAME"
+	}
+	own := fmt.Sprintf("--runtime %s --profile %s", name, name)
+	switch {
+	case differs.RuntimeIntegrated && differs.Integrated:
+		return fmt.Errorf("runtime %q keeps its state in a schemabot database on another server, and a runtime keeps one state database. "+
+			"If %s is on that server, connect with the host and port %s uses, and it joins the runtime. "+
+			"Otherwise give it a runtime of its own: add %s", cmd.Runtime, cmd.Database, storageReferenceOrFirst(differs.Reference), own)
+	case differs.RuntimeIntegrated:
+		return fmt.Errorf("runtime %q keeps its state in the schemabot database on the server %s reaches, and a runtime keeps one state database. "+
+			"To add %s to it, pass --integrated with a --dsn on that server. To keep its state elsewhere, add %s",
+			cmd.Runtime, storageReferenceOrFirst(differs.Reference), cmd.Database, own)
+	case differs.Reference != "":
+		return fmt.Errorf("runtime %q keeps its state in the database %s reaches, and a runtime keeps one state database. "+
+			"To add %s to it, pass --storage-dsn %s. To keep its state elsewhere, add %s",
+			cmd.Runtime, differs.Reference, cmd.Database, differs.Reference, own)
+	default:
+		return fmt.Errorf("runtime %q keeps its state in another database, and a runtime keeps one state database. "+
+			"To keep %s's state elsewhere, add %s", cmd.Runtime, cmd.Database, own)
+	}
+}
+
+// storageReferenceOrFirst names the runtime's storage connection by its
+// reference, or as the first database's connection when the configuration
+// holds the connection string itself.
+func storageReferenceOrFirst(reference string) string {
+	if reference == "" {
+		return "the first database's connection"
+	}
+	return reference
 }
 
 // withOtherBuildRemedy adds to a refusal from a runtime on another build the

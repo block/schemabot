@@ -10,12 +10,15 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // An apply whose plan cannot reach a remote deployment names the deployment and
 // target the operator configured and never the transport error, which carries
 // hosts and gRPC text.
-func TestApplyRemoteUnavailableMessageHidesTheTransportError(t *testing.T) {
+func TestApplyRemoteUnavailableNotStartedMessageHidesTheTransportError(t *testing.T) {
 	transport := status.Error(codes.Unavailable, "connection error: dial tcp 10.1.2.3:9090: connect: connection refused")
 
 	tests := []struct {
@@ -46,7 +49,7 @@ func TestApplyRemoteUnavailableMessageHidesTheTransportError(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := applyRemoteUnavailableMessage(tc.err)
+			got := remoteUnavailableNotStartedMessage(tc.err, "apply")
 
 			assert.Equal(t, tc.want, got)
 			assert.NotContains(t, got, "dial tcp")
@@ -110,5 +113,38 @@ func TestApplyCheckUpdateFailedMessage(t *testing.T) {
 			}
 			assert.NotContains(t, got, "&", "the text must survive HTML escaping unchanged")
 		})
+	}
+}
+
+// A failure or refusal line names a database, apply, environment, target, or
+// deployment as one code span whatever the name holds. A name with a backtick,
+// whether on its own or inside a command the line tells the operator to run,
+// widens the span's delimiter instead of closing the span early.
+func TestFailureLinesKeepNamesInOneCodeSpan(t *testing.T) {
+	const name = "a`b"
+	const span = "`` a`b ``"
+	line := func(text string, _ bool) string { return text }
+	cases := map[string]struct{ got, want string }{
+		"lock check":          {applyLockCheckFailedMessage(name), span},
+		"lock held":           {applyLockHeldAtAcquireMessage(name), span},
+		"lock acquire":        {applyLockAcquireFailedMessage(name), span},
+		"plan load":           {applyConfirmPlanLoadFailedMessage(name), span},
+		"unlock lookup":       {unlockLookupFailedMessage(name), span},
+		"rollback plan":       {rollbackPlanFailureMessage(errors.New("internal"), name, "staging"), span},
+		"plan reconciliation": {planReconciliationFailureMessage(errors.New("internal"), name), span},
+		"head verification":   {planHeadVerificationFailedMessage(name), span},
+		"control lookup":      {controlApplyLookupFailedMessage("stop", name), "look up apply " + span + ", so the stop command did not run."},
+		"control failure":     {controlOperationFailureMessage(errors.New("internal"), "stop", name, "staging"), "for apply " + span + "."},
+		"already stopped":     {line(nothingToControlMessage(apitypes.ErrCodeAlreadyStopped, "", name, "staging", "")), "comment `` schemabot start a`b -e staging ``."},
+		"stop unsupported":    {line(stopUnsupportedMessage(apitypes.ErrCodeStopUnsupportedCancel, name, "staging")), "comment `` schemabot cancel a`b -e staging ``."},
+		"pending rollback":    {pendingRollbackApplyRefusal("orders", &storage.Plan{Environment: name}), "Use `` schemabot rollback-confirm -e a`b `` to execute the rollback"},
+		"deployment capacity": {deploymentDeferredCutoverCapacityMessage(&api.DeferredCutoverCapacityError{Deployment: name, Unreported: true}, "apply", "`schemabot apply -e staging`"), "the " + span + " deployment"},
+		"rollout first target": {rolloutShapeRefusalMessage(&api.RolloutShapeRefusedError{Refusal: api.RolloutMultiTargetDeploymentsRefused, FirstTarget: name}, action.Apply, "staging", ""),
+			"starting with `` schemabot apply -e staging --target a`b ``."},
+		"pending targets":    {memberWork{names: []string{"orders", name}}.pendingTargets(), "targets `orders`, " + span + " need this change"},
+		"primary difference": {primaryTargetDifferenceReason(name, workObjects), "target " + span},
+	}
+	for caseName, tc := range cases {
+		t.Run(caseName, func(t *testing.T) { assert.Contains(t, tc.got, tc.want) })
 	}
 }

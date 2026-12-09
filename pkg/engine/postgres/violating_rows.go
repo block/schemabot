@@ -27,6 +27,16 @@ type failedStep struct {
 	validates   *schemadiff.ConstraintValidation
 }
 
+// relation names the step's table for a failure reason, by its schema so that
+// same-named tables in two schemas read differently. A step with no schema
+// names the table alone.
+func (s failedStep) relation() string {
+	if s.schema == "" {
+		return quoteName(s.table)
+	}
+	return quoteName(s.schema, s.table)
+}
+
 // rowFault is how existing rows broke the constraint or index a step adds or
 // validates. Each one has its own fix, so the failure names it rather than
 // leaving the owner to work out which rule the rows break.
@@ -135,16 +145,21 @@ func findViolatingRows(err error, step failedStep) (violatingRows, bool) {
 
 // stepRowCheck reads the rule the step checks existing rows against. A
 // VALIDATE CONSTRAINT carries no definition of its own, so the plan's record
-// of the constraint stands in for it; a record of another constraint gives
-// no rule, since its parent and finder belong to a different constraint. A step that
-// is not one statement checks no rule: a duplicate or a missing parent is
-// still named, without a query that lists the rows.
+// of the constraint stands in for it, along with the schema the record says a
+// foreign key's parent lives in, since the recorded definition names a parent
+// unqualified whenever the plan's search_path resolves it. A record of
+// another constraint gives no rule, since its parent and finder belong to a
+// different constraint. A step that is not one statement checks no rule: a
+// duplicate or a missing parent is still named, without a query that lists
+// the rows.
 func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
+	table := statement.RowTable{Schema: step.schema, Table: step.table, Partitioned: step.partitioned}
 	validatedDef := ""
 	if step.validates != nil {
 		validatedDef = step.validates.Def
+		table.ParentSchema = step.validates.ParentSchema
 	}
-	check, ok, err := statement.StepRowCheck(statement.RowTable{Schema: step.schema, Table: step.table, Partitioned: step.partitioned}, step.sql, validatedDef, violatingRowsLimit)
+	check, ok, err := statement.StepRowCheck(table, step.sql, validatedDef, violatingRowsLimit)
 	if err != nil {
 		slog.Warn("failed step is not one statement; its row fault is named without a finder query",
 			"schema", step.schema, "table", step.table, "error", err)
@@ -172,11 +187,21 @@ func stepRowCheck(step failedStep) (statement.RowCheck, bool) {
 // owner still learns how to find the rows; an empty fallback leaves the cause
 // and fix to name them.
 func detailWithFinder(cause, finder, fallback, fix string, budget int) string {
+	return detailWithFinderClause(cause, "; list them with `"+finder+"`", finder, fallback, fix, budget)
+}
+
+// sentencesWithFinder is detailWithFinder for a detail written as sentences,
+// such as a plan refusal reason: the finder clause is a sentence of its own,
+// and fallback and fix each start one.
+func sentencesWithFinder(cause, finder, fallback, fix string, budget int) string {
+	return detailWithFinderClause(cause, ". List them with `"+finder+"`", finder, fallback, fix, budget)
+}
+
+func detailWithFinderClause(cause, clause, finder, fallback, fix string, budget int) string {
 	plain := sanitizeReasonText(cause + fallback + fix)
 	if finder == "" || strings.Contains(finder, "`") {
 		return plain
 	}
-	clause := "; list them with `" + finder + "`"
 	full := sanitizeReasonText(cause + clause + fix)
 	if len([]rune(full)) > budget || !strings.Contains(presentation.RedactError(full, budget), clause) {
 		slog.Debug("finder query left out of the row fault detail: it does not reach the surfaces intact", "finder", finder)

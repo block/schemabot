@@ -232,9 +232,11 @@ type Config struct {
 // memory, and a control plane serves every database it routes for, so an
 // unbounded limit would let one oversized schema exhaust it. The value clears
 // the widest schemas seen in practice with room to spare while keeping that
-// bound meaningful. A database that outgrows it is narrowed per namespace
-// rather than answered by raising this further, since the API server's write
-// timeout becomes the real limit well before memory does.
+// bound meaningful. The Tern gRPC server serve.Run starts receives at most this
+// much, and the plan-time apply size check measures against it, so a database
+// whose apply request outgrows it is refused at plan time (ApplySizeRemedy).
+// Raising it is a SchemaBot change, weighed against the API server's write
+// timeout, which becomes the real limit well before memory does.
 const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 
 // retryServiceConfig enables client-side retries for idempotent RPCs.
@@ -525,6 +527,11 @@ func (c *GRPCClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaReque
 	resp, err := c.client.PullSchema(ctx, req)
 	if err != nil && remotePullSchemaUnsupported(err) {
 		return nil, fmt.Errorf("remote data plane does not support pull schema for database %s: %w: %w", req.GetDatabase(), ErrPullSchemaUnsupportedType, err)
+	}
+	if err != nil {
+		if missing, ok := missingNamespaceFromStatus(err); ok {
+			return nil, fmt.Errorf("remote data plane has no namespace %q for database %s: %w: %w", req.GetNamespace(), req.GetDatabase(), missing, err)
+		}
 	}
 	return resp, err
 }
@@ -4470,8 +4477,8 @@ func explainApplySizeRefusal(err error) error {
 	if match == nil {
 		return err
 	}
-	return fmt.Errorf("apply request is %s bytes, over the %s-byte gRPC message size limit, and resending it fails the same way; "+
-		"plan fewer namespaces at a time so each apply's schema files fit: %w", match[1], match[2], err)
+	return fmt.Errorf("apply request is %s bytes, over the %s-byte gRPC message size limit, and resending it fails the same way. %s gRPC reported: %w",
+		match[1], match[2], ApplySizeRemedy, err)
 }
 
 // ApplyDispatchReserveBytes is the room a plan-time size check leaves for the
@@ -5318,6 +5325,12 @@ func (c *GRPCClient) syncStoredTasksFromRemoteTasks(
 		// the stored message may have been stamped from the apply-level error.
 		if remoteTask.ErrorMessage != "" {
 			storedTask.ErrorMessage = remoteTask.ErrorMessage
+		}
+		// A release removes a constraint once, before the remote apply settles,
+		// so the mark only ever turns on. A data plane running an older proto
+		// omits the field, which must not clear a mark already mirrored.
+		if remoteTask.ConstraintsRemoved {
+			storedTask.ConstraintsRemoved = true
 		}
 		if state.IsState(storedTask.State, state.Task.Completed) && storedTask.ProgressPercent != 100 {
 			storedTask.ProgressPercent = 100

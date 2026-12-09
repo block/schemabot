@@ -51,6 +51,6 @@ func TestCanonicalizeKeepsACastWhereTheNumberMeansSomethingElse(t *testing.T) {
 // apply comments with the number the schema file wrote.
 func TestFormatDDLShowsAPlannedCheckWithItsNegativeNumber(t *testing.T) {
 	assert.Equal(t,
-		"ALTER TABLE app.readings ADD CONSTRAINT readings_v_check CHECK (v >= -1) NOT VALID;",
+		"ALTER TABLE app.readings\n    ADD CONSTRAINT readings_v_check CHECK (v >= -1) NOT VALID;",
 		FormatDDLForDialect(schema.DialectPostgres, "ALTER TABLE app.readings ADD CONSTRAINT readings_v_check CHECK ((v >= '-1'::integer)) NOT VALID"))
 }

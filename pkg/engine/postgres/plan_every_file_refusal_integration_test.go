@@ -56,9 +56,9 @@ func TestEnginePlanBlocksEveryTableWhoseFileItRefusesAsWritten(t *testing.T) {
 	}
 	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, planned, "the file the planner accepts still plans, and no refused table is dropped")
 	require.Len(t, blocked, 3, "every refused file blocks its own table")
-	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" owns a sequence of type integer, but the desired column's sequence is bigint, and changing the column's type never retypes its sequence; run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first, and the next plan retypes the column.",
+	assert.Equal(t, "public/accounts.sql: unsupported schema change: column \"id\" owns a sequence of type integer, and the file declares it bigserial. Changing the column's type rewrites the table, which SchemaBot's PostgreSQL support does not run yet, and it never retypes the column's sequence. Make both changes outside SchemaBot through a separately reviewed process: change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint. Then plan again.",
 		blocked["accounts"])
-	assert.Contains(t, blocked["ledgers"], "run ALTER SEQUENCE public.ledgers_id_seq AS bigint on the target first")
+	assert.Contains(t, blocked["ledgers"], "change the column to bigint, and run ALTER SEQUENCE public.ledgers_id_seq AS bigint")
 	assert.True(t, strings.HasPrefix(blocked["notes"], "public/notes.sql, at CREATE TABLE notes"), "a problem located by its statement names it: %s", blocked["notes"])
 	assert.Contains(t, blocked["notes"], "PostgreSQL rejects this statement: function nosuch279() does not exist")
 	for table, reason := range blocked {
@@ -80,6 +80,20 @@ func blockedReasons(t *testing.T, plan *engine.PlanResult) map[string]string {
 		}
 	}
 	return blocked
+}
+
+// plannedStatements is the DDL of every change in the plan that is not
+// blocked, every namespace together, in plan order.
+func plannedStatements(plan *engine.PlanResult) []string {
+	var planned []string
+	for _, change := range plan.Changes {
+		for _, tc := range change.TableChanges {
+			if tc.ExecutionMode != engine.ExecutionModeBlocked {
+				planned = append(planned, tc.DDL)
+			}
+		}
+	}
+	return planned
 }
 
 // Two enum type files and a table file each ask for something the planner
@@ -113,7 +127,7 @@ func TestEnginePlanBlocksEveryEnumTypeWhoseFileItRefusesAsWritten(t *testing.T) 
 	require.Len(t, blocked, 3, "every refused file blocks its own type or table: %v", blocked)
 	assert.True(t, strings.HasPrefix(blocked["order_status"], "public/order_status.sql"), "the type's problem names its file: %s", blocked["order_status"])
 	assert.True(t, strings.HasPrefix(blocked["order_kind"], "public/order_kind.sql"), "the type's problem names its file: %s", blocked["order_kind"])
-	assert.Contains(t, blocked["accounts"], "run ALTER SEQUENCE public.accounts_id_seq AS bigint on the target first")
+	assert.Contains(t, blocked["accounts"], "change the column to bigint, and run ALTER SEQUENCE public.accounts_id_seq AS bigint")
 	var planned []string
 	for _, change := range result.Changes[0].TableChanges {
 		if change.ExecutionMode != engine.ExecutionModeBlocked {
@@ -121,4 +135,42 @@ func TestEnginePlanBlocksEveryEnumTypeWhoseFileItRefusesAsWritten(t *testing.T) 
 		}
 	}
 	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, planned, "the file the planner accepts still plans")
+}
+
+// An owner adds a schema the target does not have yet, with two new tables in
+// it where one references the other, a new enum type with a table that uses
+// it, and an index name two of the tables share. Every table is blocked until
+// the schema exists, each naming it rather than the shared index name, and
+// the plan still plans the file in public: a missing schema is something the
+// operator supplies, not an error to retry.
+func TestEnginePlanBlocksTablesThatReachNewObjectsInAMissingSchema(t *testing.T) {
+	const database = "plan_missing_schema_new_objects_test"
+	dsn, db := testutil.StartSharedPostgres(t, database)
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE public.posts (id bigint PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	result, err := New().Plan(t.Context(), &engine.PlanRequest{
+		Database: database,
+		SchemaFiles: schema.SchemaFiles{
+			"app": {Files: map[string]string{
+				"par.sql":    `CREATE TABLE par (a bigint, b bigint, PRIMARY KEY (a, b)); CREATE INDEX dup_idx ON par (b);`,
+				"ch1.sql":    `CREATE TABLE ch1 (id bigint PRIMARY KEY, a bigint, b bigint, FOREIGN KEY (a, b) REFERENCES par (a, b) MATCH FULL);`,
+				"status.sql": `CREATE TYPE status AS ENUM ('new', 'done');`,
+				"tasks.sql":  `CREATE TABLE tasks (id bigint PRIMARY KEY, state status); CREATE INDEX dup_idx ON tasks (state);`,
+			}},
+			"public": {Files: map[string]string{
+				"posts.sql": `CREATE TABLE posts (id bigint PRIMARY KEY, title text);`,
+			}},
+		},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.NoError(t, err, "a missing schema blocks its tables, not the plan")
+
+	assert.Equal(t, []string{"ALTER TABLE public.posts ADD COLUMN title text"}, plannedStatements(result))
+	assert.Equal(t, map[string]string{
+		"par":    `the schema that would hold table "par" does not exist on the target; create the schema first`,
+		"ch1":    `the schema that would hold table "ch1" does not exist on the target; create the schema first`,
+		"status": `the schema that would hold enum type "status" does not exist on the target; create the schema first`,
+		"tasks":  `the schema that would hold table "tasks" does not exist on the target; create the schema first`,
+	}, blockedReasons(t, result))
 }

@@ -90,6 +90,26 @@ func truncatedOK(t *testing.T) *httptest.Server {
 	return truncatingServer(t, http.StatusOK)
 }
 
+// answering is a server that answers every request with status and body.
+func answering(t *testing.T, status int, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// acquireAgainst sends a lock acquire to a server that answers it with
+// status and body, and returns the acquire's error.
+func acquireAgainst(t *testing.T, status int, body string) error {
+	t.Helper()
+	_, _, err := AcquireLock(answering(t, status, body).URL, "orders", "mysql", "cli:alice@laptop", "", 0)
+	return err
+}
+
 // closedPortEndpoint returns an endpoint on a loopback port nothing listens on.
 func closedPortEndpoint(t *testing.T) string {
 	t.Helper()
@@ -186,6 +206,44 @@ func TestTruncatedGetCarriesNoWarning(t *testing.T) {
 	var readErr *ResponseReadError
 	require.ErrorAs(t, err, &readErr)
 	assert.Equal(t, "read response: unexpected EOF", err.Error())
+}
+
+// A lock acquire whose success the CLI cannot read warns that the server may
+// have taken the lock. Once a lookup has settled what happened, the warning
+// is dropped and the decoder's cause is all that remains.
+func TestUnreadableAcquireAnswerWarnsUntilChecked(t *testing.T) {
+	err := acquireAgainst(t, http.StatusOK, `{"lock":{"id":7,`)
+
+	var answerErr *UnreadableAnswerError
+	require.ErrorAs(t, err, &answerErr)
+	assert.Equal(t, "parse response: unexpected end of JSON input\n"+
+		"The server may already have acted on this request. Run 'schemabot locks' to check before you send it again.", err.Error())
+	assert.Equal(t, "parse response: unexpected end of JSON input", WithoutCheckAdvice(err).Error())
+}
+
+// A lock acquire the server answers with a server error may still have taken
+// the lock, so the message keeps the server's own text and warns. The answer
+// stays reachable as an APIError. Once a lookup has settled what happened, the
+// warning is dropped and the server's text is all that remains.
+func TestServerErrorAcquireAnswerWarnsUntilChecked(t *testing.T) {
+	err := acquireAgainst(t, http.StatusServiceUnavailable, `{"error":"storage unavailable"}`)
+
+	var failureErr *ServerFailureError
+	require.ErrorAs(t, err, &failureErr)
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.Status)
+	assert.Equal(t, "acquire lock failed: storage unavailable\n"+mayHaveActed+" "+checkHint("locks"), err.Error())
+	assert.Equal(t, "acquire lock failed: storage unavailable", WithoutCheckAdvice(err).Error())
+}
+
+// A lock acquire the server refuses with a 4xx took nothing, so its message is
+// the refusal alone, with no warning.
+func TestRefusedAcquireAnswerCarriesNoWarning(t *testing.T) {
+	err := acquireAgainst(t, http.StatusForbidden, `{"error":"not allowed"}`)
+
+	assert.Equal(t, "acquire lock failed: not allowed", err.Error())
+	assert.NotErrorAs(t, err, new(*ServerFailureError))
 }
 
 // The warning sends the operator to the command that shows the thing they
@@ -467,6 +525,46 @@ func TestServerMayHaveActedMatchesWhatTheFailureMessageSays(t *testing.T) {
 		{
 			name: "a lock release whose connection was refused",
 			err:  doSendBody(closedPortEndpoint(t), http.MethodDelete, "/api/locks", release),
+			want: false,
+		},
+		{
+			name: "a lock acquire answered with success in a body that does not decode",
+			err:  acquireAgainst(t, http.StatusOK, `{"lock":{"id":7,`),
+			want: true,
+		},
+		{
+			name: "a lock acquire answered with success that names no lock",
+			err:  acquireAgainst(t, http.StatusOK, `{"lock":null}`),
+			want: true,
+		},
+		{
+			name: "a lock acquire a gateway answered with 502",
+			err:  acquireAgainst(t, http.StatusBadGateway, "<html>Bad Gateway</html>"),
+			want: true,
+		},
+		{
+			name: "a lock acquire the server answered with 500",
+			err:  acquireAgainst(t, http.StatusInternalServerError, `{"error":"storage unavailable"}`),
+			want: true,
+		},
+		{
+			name: "a lock acquire the server refused with 403",
+			err:  acquireAgainst(t, http.StatusForbidden, `{"error":"not allowed"}`),
+			want: false,
+		},
+		{
+			name: "a lock acquire the server refused with 400",
+			err:  acquireAgainst(t, http.StatusBadRequest, `{"error":"database is required"}`),
+			want: false,
+		},
+		{
+			name: "a lock acquire that found the lock held",
+			err:  acquireAgainst(t, http.StatusConflict, `{"error":"lock held"}`),
+			want: false,
+		},
+		{
+			name: "a read answered with success in a body that does not decode",
+			err:  doGetInto(answering(t, http.StatusOK, `{"locks":[`).URL, "/api/locks", &map[string]any{}),
 			want: false,
 		},
 		{

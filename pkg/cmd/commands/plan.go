@@ -136,14 +136,13 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 	// {env} or $ENV, so several environments usually share one notice.
 	disclosed := make(map[string]bool)
 	for _, env := range environments {
-		ignored := ignoredByEnv[env]
-		unmatched := schema.UnmatchedIgnoreEntries(cfg.IgnoreNamespaces, env, ignored)
-		key := strings.Join(ignored, ",") + "|" + strings.Join(unmatched, ",")
+		excluded, unmatched := ignoreNamespacesDisclosure(cfg.IgnoreNamespaces, env, ignoredByEnv[env], allResults[env])
+		key := strings.Join(excluded, ",") + "|" + strings.Join(unmatched, ",")
 		if disclosed[key] {
 			continue
 		}
 		disclosed[key] = true
-		templates.WriteIgnoredNamespaces(ignored, unmatched)
+		templates.WriteIgnoredNamespaces(excluded, unmatched)
 	}
 
 	// Human-readable output for all environments
@@ -220,7 +219,7 @@ func outputPlanRequestError(database, environment string, err error) bool {
 		return false
 	}
 
-	fmt.Printf("%sPlan failed%s\n", templates.ANSIRed, templates.ANSIReset)
+	fmt.Printf("%sPlan failed%s\n", templates.ANSIRed(), templates.ANSIReset())
 	fmt.Printf("  Database: %s\n", database)
 	if environment != "" {
 		fmt.Printf("  Environment: %s\n", environment)
@@ -238,6 +237,19 @@ func outputPlanRequestError(database, environment string, err error) bool {
 	}
 	fmt.Printf("  Error: %s\n", err.Error())
 	return true
+}
+
+// ignoreNamespacesDisclosure returns, in name order, the namespaces
+// ignore_namespaces kept out of env's plan, and the configured entries that
+// excluded nothing. A namespace is excluded when the entry removed its schema
+// directory, or when the plan names it as managed on a target and still
+// holding a table there. An entry for a retired namespace whose directory is
+// gone removes no directory, yet it is what keeps that namespace's live tables
+// out of the unmanaged namespace notice, so the namespace is listed as
+// excluded and the entry is not reported as excluding nothing.
+func ignoreNamespacesDisclosure(configured []string, env string, ignored []string, plan *apitypes.PlanResponse) (excluded, unmatched []string) {
+	excluded = presentation.ExcludedNamespaces(ignored, plan.ExcludedManagedNamespaces())
+	return excluded, schema.UnmatchedIgnoreEntries(configured, env, excluded)
 }
 
 // outputMultiEnvPlanResult prints plan results for multiple environments.
@@ -287,7 +299,8 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 	case len(envOrder) == 1:
 		// Single environment
 		templates.WriteEnvironmentHeader(envOrder[0])
-		writeEnvPlan(results[envOrder[0]])
+		writeEnvPlan(results[envOrder[0]], envOrder[0])
+		writePlanRunningApply(envOrder[0], results[envOrder[0]], false)
 		writePlanFreezes(envOrder[0], results[envOrder[0]])
 	case plansIdentical:
 		// Same plan across all environments. The freezes differ by
@@ -296,19 +309,36 @@ func outputMultiEnvPlanResult(results map[string]*apitypes.PlanResponse, databas
 		for _, env := range envOrder {
 			titled = append(titled, cases.Title(language.English).String(env))
 		}
-		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold, strings.Join(titled, " & "), templates.ANSIReset)
-		writeEnvPlan(stagingResult)
+		fmt.Printf("  %s%s%s\n\n", templates.ANSIBold(), strings.Join(titled, " & "), templates.ANSIReset())
+		// The combined plan belongs to no one environment, so it names none,
+		// as the PR comment's combined plan does: a namespace resolved from a
+		// templated directory differs per environment and would not leave the
+		// plans identical.
+		writeEnvPlan(stagingResult, "")
 		for _, env := range envOrder {
+			writePlanRunningApply(env, results[env], true)
 			writePlanFreezes(env, results[env])
 		}
 	default:
 		// Different plans — per-env sections
 		for _, env := range envOrder {
 			templates.WriteEnvironmentHeader(env)
-			writeEnvPlan(results[env])
+			writeEnvPlan(results[env], env)
+			writePlanRunningApply(env, results[env], true)
 			writePlanFreezes(env, results[env])
 		}
 	}
+}
+
+// writePlanRunningApply writes, below the plan, the apply that holds
+// environment's database. A plan with no changes offers no apply, so it names
+// none, as the PR plan comment does. A plan that shows several environments
+// names the environment, as that comment does.
+func writePlanRunningApply(environment string, result *apitypes.PlanResponse, namesEnvironment bool) {
+	if result == nil || !hasResultChanges(result) {
+		return
+	}
+	templates.WriteRunningApplyNotice(result.RunningApply, environment, namesEnvironment)
 }
 
 // writePlanFreezes writes the freezes that cover environment's change, so the
@@ -358,19 +388,19 @@ func withUnmatchedDropTablesInEveryPlan(results map[string]*apitypes.PlanRespons
 }
 
 // writeEnvPlan writes the plan for a single environment result.
-func writeEnvPlan(result *apitypes.PlanResponse) {
+func writeEnvPlan(result *apitypes.PlanResponse, environment string) {
 	if result == nil {
 		fmt.Println("(not configured)")
 		fmt.Println()
 		return
 	}
-	writePlanBody(result, false)
+	writePlanBody(result, environment, false)
 }
 
 // writePlanBody writes the plan body (errors, changes, unsafe warnings, lint, summary).
 // Used by both writeEnvPlan (plan command) and OutputPlanResult (apply command).
 // When isApply is true, the ⚠️ unsafe warning is skipped (apply shows its own 🚨 warning).
-func writePlanBody(result *apitypes.PlanResponse, isApply bool) {
+func writePlanBody(result *apitypes.PlanResponse, environment string, isApply bool) {
 	// Check for errors
 	if len(result.Errors) > 0 {
 		templates.WriteErrors(result.Errors)
@@ -383,10 +413,10 @@ func writePlanBody(result *apitypes.PlanResponse, isApply bool) {
 		return
 	}
 	if result.WholeRollout() != nil {
-		writeRolloutPlanBody(result, isApply)
+		writeRolloutPlanBody(result, environment, isApply)
 		return
 	}
-	writeChangesBody(result, isApply)
+	writeChangesBody(result, environment, isApply)
 }
 
 // writeRolloutPlanBody writes the plan of every member of a rollout the way
@@ -401,7 +431,7 @@ func writePlanBody(result *apitypes.PlanResponse, isApply bool) {
 // summary counts what the whole rollout runs and on how many members, so the
 // output closes on one summary as a single plan's does. Sizes sit directly
 // above the summary, where the PR comment places them.
-func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
+func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isApply bool) {
 	rollout := result.WholeRollout()
 	noun := templates.RolloutNoun(rollout)
 	templates.WriteRolloutAttention(noun, rollout.Attention)
@@ -442,7 +472,7 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 		writeChangeDetail(plans[i], work[i], isApply)
 		// Under its group's heading, a blocked change names the members it
 		// is refused on.
-		templates.WriteBlockedChanges(templates.BlockedChangeNotices(plans[i]), presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+		templates.WriteBlockedChanges(templates.BlockedChangeNotices(plans[i]), presentation.BlockedChangesHeading, "")
 		rolloutWork = append(rolloutWork, work[i])
 	}
 	if lint := rolloutLint(result); len(lint) > 0 {
@@ -456,12 +486,12 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, isApply bool) {
 	case len(rolloutWork) > 0:
 		total := combinePlanWork(rolloutWork)
 		fmt.Print(templates.FormatRolloutTableSizes(noun, rollout.TableSizes))
-		templates.WritePlanSummaryWithKeyspaceUpdates(total.changes, total.vschemaChanges, total.finalizes)
+		templates.WritePlanSummaryWithKeyspaceUpdates(total.changes, total.vschemaChanges, total.finalizes, total.withoutStatement)
 	case settled:
 		templates.WriteNoChanges()
 	}
-	templates.WriteExemptTables(result.ExemptTables)
-	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	templates.WriteExemptTables(result.ExemptTables, environment)
+	writeUnmatchedDropTables(result)
 	// A rollout reports no rollback blockers: rollback is refused for an
 	// environment with more than one target whatever each member saved, so
 	// naming tables as the reason would point the reader at the wrong cause.
@@ -495,6 +525,13 @@ func shownUnmatchedDropTables(result *apitypes.PlanResponse) []string {
 		return rollout.UnmatchedDropTables
 	}
 	return result.UnmatchedDropTables
+}
+
+// writeUnmatchedDropTables writes the plan's unmatched drop_tables lines. A
+// rollout plan's lines say no target has the table, since its entries are the
+// ones no member matched.
+func writeUnmatchedDropTables(result *apitypes.PlanResponse) {
+	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result), result.WholeRollout() != nil)
 }
 
 // rendersNamespaceChanges reports whether the plan has DDL, a VSchema change,
@@ -563,6 +600,10 @@ type planWork struct {
 	// could not plan as written is a blocked change with no statement, so a
 	// plan made only of those runs nothing yet must not read as "no changes".
 	refused int
+	// withoutStatement counts the blocked changes that carry no statement,
+	// keyed by namespace and table, so the summary counts each as a refused
+	// change, as Cannot apply does.
+	withoutStatement map[[2]string]int
 }
 
 // collectPlanWork gathers what result runs. For a sharded plan the tables are
@@ -589,7 +630,16 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 	tables := result.RenderedTables()
 	w.renderedTables = len(tables)
 	refused := refusedStatements(result)
-	w.refused = len(result.BlockedChanges())
+	blocked := result.BlockedChanges()
+	w.refused = len(blocked)
+	for _, bc := range blocked {
+		if bc.WithoutStatement > 0 {
+			if w.withoutStatement == nil {
+				w.withoutStatement = make(map[[2]string]int)
+			}
+			w.withoutStatement[[2]string{bc.Namespace, bc.TableName}] += bc.WithoutStatement
+		}
+	}
 	// Collect DDL changes, grouped by namespace
 	for _, tbl := range tables {
 		ns := renderedNamespace(tbl.Namespace, result.Database)
@@ -607,6 +657,15 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 		w.allChanges = append(w.allChanges, c...)
 	}
 	return w
+}
+
+// refusedWithoutStatement is how many refused changes carry no statement.
+func (w planWork) refusedWithoutStatement() int {
+	n := 0
+	for _, count := range w.withoutStatement {
+		n += count
+	}
+	return n
 }
 
 // refusedStatements keys each statement an engine refuses by its rendered
@@ -674,6 +733,9 @@ type planSummary struct {
 	// finalizes counts the namespaces whose only work, on some group, is a
 	// finalize.
 	finalizes int
+	// withoutStatement counts the refused changes that carry no statement,
+	// each table at the most any one group refuses of it.
+	withoutStatement int
 }
 
 // combinePlanWork merges the work of a rollout's groups into what the summary
@@ -686,7 +748,11 @@ func combinePlanWork(groups []planWork) planSummary {
 	seenStatements := make(map[[2]string]int)
 	seenVSchema := make(map[string]bool)
 	finalizeOnly := make(map[string]bool)
+	withoutStatement := make(map[[2]string]int)
 	for _, g := range groups {
+		for key, n := range g.withoutStatement {
+			withoutStatement[key] = max(withoutStatement[key], n)
+		}
 		for _, c := range g.allChanges {
 			key := [2]string{c.Namespace, c.DDL}
 			// A statement one group refuses keeps the rollout from applying,
@@ -712,12 +778,15 @@ func combinePlanWork(groups []planWork) planSummary {
 		}
 	}
 	combined.finalizes = len(finalizeOnly)
+	for _, n := range withoutStatement {
+		combined.withoutStatement += n
+	}
 	return combined
 }
 
 // writeChangesBody writes one plan's changes, unsafe warnings, lint, and
 // summary.
-func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
+func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply bool) {
 	// The lint findings and the exempt-table disclosure render on both
 	// branches: a clean result is exactly where a reader needs to tell an
 	// exempted live table from one the plan simply found declared.
@@ -729,8 +798,8 @@ func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
 		if lint := result.LintNonErrors(); len(lint) > 0 {
 			templates.WriteLintViolations(lint)
 		}
-		templates.WriteExemptTables(result.ExemptTables)
-		templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+		templates.WriteExemptTables(result.ExemptTables, environment)
+		writeUnmatchedDropTables(result)
 		return
 	}
 	writeChangeDetail(result, w, isApply)
@@ -746,18 +815,18 @@ func writeChangesBody(result *apitypes.PlanResponse, isApply bool) {
 	finalizes := w.finalizes()
 	switch {
 	case len(w.vschemaChanges) > 0 || finalizes > 0:
-		templates.WritePlanSummaryWithKeyspaceUpdates(w.allChanges, w.vschemaChanges, finalizes)
+		templates.WritePlanSummaryWithKeyspaceUpdates(w.allChanges, w.vschemaChanges, finalizes, w.refusedWithoutStatement())
 	default:
-		templates.WritePlanSummary(w.allChanges)
+		templates.WritePlanSummaryRefusing(w.allChanges, w.refusedWithoutStatement())
 	}
-	templates.WriteExemptTables(result.ExemptTables)
-	templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(result))
+	templates.WriteExemptTables(result.ExemptTables, environment)
+	writeUnmatchedDropTables(result)
 	blocked := templates.BlockedChangeNotices(result)
 	templates.WriteRollbackBlockers(result.Changes, len(blocked) == 0)
 	// The plan closes on its verdict: a blocked change is refused whatever
 	// the apply's flags, so the last thing read is that it cannot apply and
 	// why, in plan and in apply's preview before its refusal.
-	templates.WriteBlockedChanges(blocked, presentation.BlockedChangesHeading, presentation.BlockedChangesRemedy)
+	templates.WriteBlockedChanges(blocked, presentation.BlockedChangesHeading, "")
 }
 
 // writePlanGuidance links the guides for the lint findings the output shows.
@@ -1019,5 +1088,5 @@ func OutputPlanResult(result *apitypes.PlanResponse, database, environment, sche
 	templates.WriteEnvironmentHeader(environment)
 
 	// Body (shared with writeEnvPlan)
-	writePlanBody(result, isApply)
+	writePlanBody(result, environment, isApply)
 }

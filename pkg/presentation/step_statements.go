@@ -3,9 +3,12 @@ package presentation
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -98,4 +101,62 @@ func statementObjectName(parser ddl.StatementParser, stmt string, stmtType ddl.S
 		return "", errors.New("the statement names no object")
 	}
 	return name, nil
+}
+
+// ProgressRowsPerStatement is the API's progress rows with each step that
+// runs a set of new objects read as one row per statement (StepStatements),
+// the rows the terminal view and the PR comment show, for the surfaces that
+// print rows as data: JSON and log output. The row on the step's own table
+// keeps the step's progress detail, error and shards. Every other row carries
+// the step's identity, state and times, since the statements commit or roll
+// back together, and once the step has completed its percent complete too. A
+// step that has not completed reports its progress on its own table's row
+// only, as the terminal view does. A step with shards keeps its row, and so
+// does a step that cannot be read as a set, with the reason logged.
+//
+// These rows stand alone, so each one carries what a reader needs without the
+// step's row beside it. The terminal view and the PR comment build their rows
+// separately, under the step's own row, and leave the percent to that row.
+func ProgressRowsPerStatement(databaseType, applyID string, tables []*apitypes.TableProgressResponse) []*apitypes.TableProgressResponse {
+	out := make([]*apitypes.TableProgressResponse, 0, len(tables))
+	for _, t := range tables {
+		if t == nil || len(t.Shards) > 0 {
+			out = append(out, t)
+			continue
+		}
+		stmts, err := StepStatements(databaseType, t.TableName, t.DDL)
+		if err != nil {
+			slog.Warn("progress output shows a table as one row: its DDL could not be read as one row per statement",
+				"apply_id", applyID, "table", t.TableName, "task_id", t.TaskID, "error", err)
+			out = append(out, t)
+			continue
+		}
+		if stmts == nil {
+			out = append(out, t)
+			continue
+		}
+		for _, stmt := range stmts {
+			row := &apitypes.TableProgressResponse{
+				Deployment:   t.Deployment,
+				Target:       t.Target,
+				OperationKey: t.OperationKey,
+				Keyspace:     t.Keyspace,
+				Status:       t.Status,
+				IsInstant:    t.IsInstant,
+				TaskID:       t.TaskID,
+				StartedAt:    t.StartedAt,
+				CompletedAt:  t.CompletedAt,
+			}
+			if state.IsState(t.Status, state.Apply.Completed) {
+				row.PercentComplete = t.PercentComplete
+			}
+			if stmt.CarriesStep {
+				copied := *t
+				row = &copied
+			}
+			row.TableName, row.DDL, row.ChangeType = stmt.Object, stmt.DDL, stmt.ChangeType
+			out = append(out, row)
+		}
+	}
+	return out
 }

@@ -126,6 +126,7 @@ const (
 	PreviewCommentPlanIgnoredNamespaces        PreviewType = "comment_plan_ignored_namespaces"         // Plan with namespaces withheld by ignore_namespaces
 	PreviewCommentPlanUnmanagedSchema          PreviewType = "comment_plan_unmanaged_schema"           // Environment-scoped plan naming schema directories it does not manage
 	PreviewCommentPlanExemptTables             PreviewType = "comment_plan_exempt_tables"              // Plan with ignored live tables disclosed
+	PreviewCommentPlanUnmanagedNamespace       PreviewType = "comment_plan_unmanaged_namespace"        // PostgreSQL plan with nothing to run for a namespace whose schema directory is gone
 	PreviewCommentPlanInvalidIndexUndeclared   PreviewType = "comment_plan_invalid_index_undeclared"   // PostgreSQL plan with nothing to run whose table carries an invalid index no file declares
 	PreviewCommentPlanEnumLabelKept            PreviewType = "comment_plan_enum_label_kept"            // PostgreSQL plan with nothing to run that keeps a dropped enum label
 	PreviewCommentPlanRollbackBlockers         PreviewType = "comment_plan_rollback_blockers"          // PostgreSQL plan whose apply cannot be rolled back, and why
@@ -172,6 +173,8 @@ const (
 	PreviewCommentApplyPlanOptions             PreviewType = "comment_apply_plan_options"              // Locked apply-plan with options
 	PreviewCommentApplyPlanUnsafe              PreviewType = "comment_apply_plan_unsafe"               // Locked apply-plan with unsafe warning
 	PreviewCommentApplyPlanDowngraded          PreviewType = "comment_apply_plan_downgraded"           // Locked apply-plan downgraded to manual confirmation
+	PreviewCommentApplyPlanGainedUnsafe        PreviewType = "comment_apply_plan_gained_unsafe"        // Locked apply-plan paused on a plan that gained unsafe changes
+	PreviewCommentApplyPlanUnsafeUnchecked     PreviewType = "comment_apply_plan_unsafe_unchecked"     // Locked apply-plan paused without comparing its unsafe changes
 	PreviewCommentApplyPlanChangeGateRefused   PreviewType = "comment_apply_plan_change_gate_refused"  // Locked apply-plan edited after a change gate refused the apply
 	PreviewCommentApplyPlanRefusalUnposted     PreviewType = "comment_apply_plan_refusal_unposted"     // Same, when the refusal comment did not post
 	PreviewCommentApplyProgress                PreviewType = "comment_apply_progress"                  // Apply in progress (1 done, 1 running, 1 pending)

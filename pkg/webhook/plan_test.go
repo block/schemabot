@@ -1090,7 +1090,7 @@ func TestRenderMultiEnvPlanComment_SingleChangeInline(t *testing.T) {
 
 	assert.NotContains(t, rendered, "<details>", "a single change renders inline, not collapsed")
 	assert.Contains(t, rendered, "```sql")
-	assert.Contains(t, rendered, "ALTER TABLE `orders` ADD COLUMN `x` int")
+	assert.Contains(t, rendered, "ALTER TABLE `orders`\n    ADD COLUMN `x` int")
 	// The plan summary still appears (below the inline DDL).
 	assert.Contains(t, rendered, "📋 **Plan**")
 }
@@ -1167,7 +1167,7 @@ func TestUserFacingErrorHidesTheCauseOfAFailedDropTablesCheck(t *testing.T) {
 
 	got := userFacingError(err)
 
-	assert.Equal(t, dropTablesCheckFailedMessage, got)
+	assert.Equal(t, "SchemaBot could not check whether an apply that may still resume needs a table listed under `drop_tables`, so the plan was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause.", got)
 	assert.NotContains(t, got, "10.1.2.3")
 }
 
@@ -1605,7 +1605,7 @@ func TestCommandPlanCommentData_StampsRequestTime(t *testing.T) {
 	requestedAt := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	result := CommandResult{Tenant: "default", RequestedAt: requestedAt}
 
-	data := h.commandPlanCommentData(schema, planResp, "staging", "jdoe", result)
+	data := h.commandPlanCommentData(schema, planResp, nil, "staging", "jdoe", result)
 
 	assert.Equal(t, requestedAt, data.RequestedAt)
 	assert.Equal(t, "default", data.Tenant)

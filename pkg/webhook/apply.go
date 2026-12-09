@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -400,8 +401,9 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 	if len(tasks) == 0 {
 		return nil
 	}
+	shownStatuses := presentation.ShardedTableStatuses(commentShardedRows(tasks, shardsByTable))
 	out := make([]templates.TableProgressData, 0, len(tasks))
-	for _, t := range tasks {
+	for i, t := range tasks {
 		ns := t.Namespace
 		if ns == "" {
 			ns = databaseFallback
@@ -410,7 +412,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Namespace:           ns,
 			TableName:           t.TableName,
 			DDL:                 t.DDL,
-			Status:              string(t.State),
+			Status:              shownStatuses[i],
 			RowsCopied:          t.RowsCopied,
 			RowsTotal:           t.RowsTotal,
 			EstimatedBytes:      t.EstimatedBytes,
@@ -422,6 +424,7 @@ func tableProgressFromTasks(databaseFallback string, tasks []*storage.Task, shar
 			Throttled:           t.Throttled,
 			ThrottleReason:      t.ThrottleReason,
 			IsInstant:           t.IsInstant,
+			ConstraintsRemoved:  t.ConstraintsRemoved,
 			ChangeType:          t.DDLAction,
 			Started:             t.StartedAt != nil,
 			ErrorMessage:        t.ErrorMessage,
@@ -473,6 +476,30 @@ func shardProgressForTable(shardsByTable map[string][]*storage.Task, applyOperat
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Shard < out[j].Shard })
 	return out
+}
+
+// commentShardedRows is each task as presentation.ShardedTableStatuses reads
+// it, with its persisted shard rows, scoped by its apply operation and
+// namespace like shardCommentTableKey so two deployments that share a
+// keyspace name keep their shards apart. The comment's rows carry no plan
+// shard count, so the keyspace's listed shards decide whether every shard is
+// known to have reported.
+func commentShardedRows(tasks []*storage.Task, shardsByTable map[string][]*storage.Task) []presentation.ShardedTableRow {
+	rows := make([]presentation.ShardedTableRow, len(tasks))
+	for i, t := range tasks {
+		shards := shardsByTable[shardCommentTableKey(t.ApplyOperationID, t.Namespace, t.TableName)]
+		row := presentation.ShardedTableRow{
+			Scope:         shardCommentTableKey(t.ApplyOperationID, t.Namespace, ""),
+			Status:        string(t.State),
+			ShardNames:    make([]string, len(shards)),
+			ShardStatuses: make([]string, len(shards)),
+		}
+		for j, sh := range shards {
+			row.ShardNames[j], row.ShardStatuses[j] = sh.Shard, string(sh.State)
+		}
+		rows[i] = row
+	}
+	return rows
 }
 
 // shardCommentTableKey keys the per-table shard map for the PR comment. It scopes

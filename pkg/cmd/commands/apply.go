@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"sort"
@@ -15,7 +16,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
-	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
@@ -85,7 +86,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// deployment alone: members of a targets list share one deployment, and one
 	// running on another deployment does not conflict with it.
 	if cmd.Target == "" {
-		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
+		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output, func() (*client.ActiveSchemaChange, error) {
 			return client.CheckActiveSchemaChange(ep, cfg.Database, cmd.Environment)
 		}); err != nil {
 			return err
@@ -108,8 +109,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 	if cmd.Output != OutputFormatJSON {
-		templates.WriteIgnoredNamespaces(ignoredNamespaces,
-			schema.UnmatchedIgnoreEntries(cfg.IgnoreNamespaces, cmd.Environment, ignoredNamespaces))
+		templates.WriteIgnoredNamespaces(ignoreNamespacesDisclosure(cfg.IgnoreNamespaces, cmd.Environment, ignoredNamespaces, planResult))
 	}
 
 	// Validate engine-specific options
@@ -152,8 +152,8 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		// live tables the plan was not shown. Every other path reaches the
 		// body, which discloses them on both of its own branches.
 		if cmd.Output != OutputFormatJSON {
-			templates.WriteExemptTables(planResult.ExemptTables)
-			templates.WriteUnmatchedDropTables(shownUnmatchedDropTables(planResult))
+			templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
+			writeUnmatchedDropTables(planResult)
 		}
 		return nil
 	}
@@ -177,7 +177,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// A targeted apply's preflight: the plan has resolved its member, and has
 	// work that would conflict with a schema change on that deployment.
 	if cmd.Target != "" {
-		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output != OutputFormatJSON, func() (*client.ActiveSchemaChange, error) {
+		if err := refuseActiveSchemaChange(cfg.Database, cmd.Environment, cmd.Output, func() (*client.ActiveSchemaChange, error) {
 			return client.CheckActiveSchemaChangeOnDeployment(ep, cfg.Database, cmd.Environment, planResult.Deployment)
 		}); err != nil {
 			return err
@@ -746,9 +746,9 @@ func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, 
 	if output == OutputFormatJSON {
 		summary := templates.UnsafeChangesBlockedSummary(unsafeChanges, retry)
 		if override == "" && anyFreezeInEffect(planResult.Freezes) {
-			summary += "; " + templates.FrozenRetrySummary(environment, planResult.Freezes)
+			summary += " " + templates.FrozenRetrySummary(environment, planResult.Freezes)
 		}
-		return errors.New(summary)
+		return &UnsafeChangesBlockedError{Summary: summary}
 	}
 
 	// First show the plan so user can see what changes are proposed, and
@@ -784,11 +784,29 @@ func blockedPlanError(command string, plan *apitypes.PlanResponse, listed bool) 
 	if len(changes) == 0 {
 		return nil
 	}
-	refused := fmt.Sprintf("%s refused: %s the engine refuses to execute", command, templates.BlockedChangeCount(changes))
-	if listed {
-		return fmt.Errorf("%s (listed above)", refused)
+	count := templates.BlockedChangeCount(changes)
+	// One notice has one reason, however many statements its change takes.
+	reason := "each reason names"
+	if len(changes) == 1 {
+		reason = "its reason names"
 	}
-	return fmt.Errorf("%s:\n%s", refused, strings.Join(templates.BlockedChangeLines(changes), "\n"))
+	outcome := "nothing was applied"
+	next := "then plan again."
+	if command == "rollback" {
+		outcome = "nothing was rolled back"
+		next = "then run the rollback again."
+	}
+	if listed {
+		return &PlanBlockedError{Summary: fmt.Sprintf("%s, because the engine refuses to execute %s (listed above). Make the fix %s, %s", outcome, count, reason, next)}
+	}
+	// The refused changes sit between the two sentences, so the message still
+	// ends in the next action rather than in an engine's reason.
+	listing := "The refused changes and their reasons:"
+	if len(changes) == 1 {
+		listing = "The refused change and its reason:"
+	}
+	return &PlanBlockedError{Summary: fmt.Sprintf("%s, because the engine refuses to execute %s. %s\n%s\nMake the fix %s, %s",
+		outcome, count, listing, strings.Join(templates.BlockedChangeLines(changes), "\n"), reason, next)}
 }
 
 // rolloutAttentionSummary names each rollout member that needs attention with
@@ -860,36 +878,32 @@ type tableLogState struct {
 	announced      bool      // whether the "started" line was emitted
 	startedAt      time.Time // when we first saw this table (for duration)
 	taskID         string    // task ID for this table (for correlation)
+	table          string    // the table this row belongs to, shared by the rows of its steps
 	heartbeatCount int       // number of progress heartbeats emitted
 }
-
-// ANSI color codes for log output.
-const (
-	ansiReset  = "\033[0m"
-	ansiBold   = "\033[1m"
-	ansiDim    = "\033[2m"
-	ansiRed    = "\033[31m"
-	ansiGreen  = "\033[32m"
-	ansiYellow = "\033[33m"
-	ansiCyan   = "\033[36m"
-)
 
 // logEmitter writes structured logfmt lines with an apply_id prefix.
 type logEmitter struct {
 	applyID          string
 	deployRequestURL string           // emitted once when first seen
 	nowFunc          func() time.Time // override for testing/preview; defaults to time.Now().UTC()
+	// replay is set when the apply had already finished at the first poll,
+	// so the log is rebuilt from recorded times rather than watched live.
+	replay bool
+	// retryReason is the key of the retry reason the log last printed, so each reason
+	// prints once while a table waits to retry.
+	retryReason string
 }
 
 // msgColor returns the ANSI color for a log message based on its content.
 func msgColor(msg string) string {
 	switch {
 	case strings.Contains(msg, "complete"), strings.Contains(msg, "completed"):
-		return ansiGreen
+		return templates.SGRGreen
 	case strings.Contains(msg, "failed"), strings.Contains(msg, "stopped"):
-		return ansiRed
+		return templates.SGRRed
 	case strings.Contains(msg, "started"), strings.Contains(msg, "Cutting"):
-		return ansiYellow
+		return templates.SGRYellow
 	default:
 		return ""
 	}
@@ -899,23 +913,33 @@ func msgColor(msg string) string {
 func kvColor(key string) string {
 	switch key {
 	case "table", "keyspace":
-		return ansiCyan
+		return templates.SGRCyan
 	case "progress", "rows", "rows_copied", "eta", "duration":
-		return ansiBold
+		return templates.SGRBold
 	case "status":
-		return ansiYellow
+		return templates.SGRYellow
 	case "error":
-		return ansiRed
+		return templates.SGRRed
 	default:
-		return ansiDim
+		return templates.SGRDim
 	}
 }
 
 // emit writes a colored structured log line: timestamp apply_id=... key=value...
 func (e *logEmitter) emit(kvs ...string) {
-	now := time.Now().UTC()
-	if e.nowFunc != nil {
-		now = e.nowFunc()
+	e.emitAt(time.Time{}, kvs...)
+}
+
+// emitAt writes one log line stamped at, or at the current time when at is
+// zero. A replay of a finished apply stamps each event with the time it was
+// recorded, not the time it is printed.
+func (e *logEmitter) emitAt(at time.Time, kvs ...string) {
+	now := at.UTC()
+	if at.IsZero() {
+		now = time.Now().UTC()
+		if e.nowFunc != nil {
+			now = e.nowFunc()
+		}
 	}
 	kept := make([]string, 0, len(kvs))
 	for i := 0; i+1 < len(kvs); i += 2 {
@@ -930,9 +954,7 @@ func (e *logEmitter) emit(kvs ...string) {
 		}
 		kept = append(kept, key, val)
 	}
-	// Unconditionally colored, which is this surface's long-standing
-	// behaviour and what its callers already expect from a --output log run.
-	fmt.Println(logfmtLine(now, true, kept...))
+	fmt.Println(logfmtLine(now, ui.Colors, kept...))
 }
 
 // logfmtLine renders a timestamp and key/value pairs as one logfmt line. Every
@@ -952,9 +974,9 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 		return append(line, code...)
 	}
 	var line []byte
-	line = paint(line, ansiDim)
+	line = paint(line, templates.SGRDim)
 	line = append(line, now.Format("15:04:05")...)
-	line = paint(line, ansiReset)
+	line = paint(line, templates.SGRReset)
 
 	for i := 0; i+1 < len(kvs); i += 2 {
 		key, val := kvs[i], kvs[i+1]
@@ -967,7 +989,7 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 			line = paint(line, c)
 			line = append(line, val...)
 			if c != "" {
-				line = paint(line, ansiReset)
+				line = paint(line, templates.SGRReset)
 			}
 			continue
 		}
@@ -981,7 +1003,7 @@ func logfmtLine(now time.Time, colors bool, kvs ...string) string {
 		} else {
 			line = append(line, val...)
 		}
-		line = paint(line, ansiReset)
+		line = paint(line, templates.SGRReset)
 	}
 	return string(line)
 }
@@ -1055,6 +1077,10 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 	var lastGlobalState string
 	var lastSummary string
 	var applyStart time.Time
+	// replay is a watch of an apply that had already finished when it was
+	// first read, so its lines are stamped with the times the apply
+	// recorded rather than the time they are printed.
+	var replay, firstRead = false, true
 	var revertWindowStart time.Time
 	var lastRevertHeartbeat time.Time
 	pollInterval := 500 * time.Millisecond
@@ -1075,18 +1101,32 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 		}
 
 		curState := result.State
+		if firstRead {
+			firstRead = false
+			replay = state.IsTerminalApplyState(curState)
+			log.replay = replay
+		}
+		recorded := func(stamp string) time.Time {
+			if !replay {
+				return time.Time{}
+			}
+			return parseRecordedTime(stamp)
+		}
 
 		// Capture apply ID and start time from first response
 		if log.applyID == "" && result.ApplyID != "" {
 			// Emit once before setting — subsequent lines filter apply_id
-			log.emit("msg", "Apply started", "apply_id", result.ApplyID)
+			log.emitAt(recorded(result.StartedAt), "msg", "Apply started", "apply_id", result.ApplyID)
 			log.applyID = result.ApplyID
 		}
-		// Emit deploy request URL once when it first appears
+		// Emit deploy request URL once when it first appears. The apply does
+		// not record when the deploy request was created, so a replay stamps
+		// it with the apply's start, which keeps the URL in the replayed
+		// timeline without a time from after the apply finished.
 		if log.deployRequestURL == "" {
 			if url := ui.TerminalSafeLine(result.Metadata["deploy_request_url"]); url != "" {
 				log.deployRequestURL = url
-				log.emit("msg", "Deploy request", "url", url)
+				log.emitAt(recorded(result.StartedAt), "msg", "Deploy request", "url", url)
 			}
 		}
 		if applyStart.IsZero() {
@@ -1095,7 +1135,9 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 					applyStart = t
 				}
 			}
-			if applyStart.IsZero() {
+			// Watched live, an apply with no recorded start is timed from when
+			// it was first seen. A replay leaves the start unknown instead.
+			if applyStart.IsZero() && !replay {
 				applyStart = time.Now()
 			}
 		}
@@ -1104,14 +1146,42 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			return noActiveChangeError(poller.applyID, poller.environment)
 		}
 
-		tables := result.Tables
+		// A set of new objects reads as one row per statement, as it does in
+		// the terminal view and the PR comment.
+		tables := presentation.ProgressRowsPerStatement(result.DatabaseType, result.ApplyID, result.Tables)
 
-		// Emit per-table events
+		// The rows a set of new objects reads as name the type, table or
+		// index each statement creates, but the set is one step on one table,
+		// so the apply summary counts them under that table.
+		stepTables := make(map[string]string, len(result.Tables))
+		for _, step := range result.Tables {
+			if step != nil && step.TaskID != "" {
+				stepTables[step.TaskID] = step.TableName
+			}
+		}
+
+		// Emit per-table events. The rows a set of new objects reads as share
+		// the step's task, so each row after the first is told apart by its
+		// place in the step, which the statement order keeps stable.
+		rowsOfTask := make(map[string]int, len(tables))
 		for _, tbl := range tables {
 			key := tableLogKey(tbl)
+			if n := rowsOfTask[key]; n > 0 {
+				rowsOfTask[key]++
+				key = fmt.Sprintf("%s#%d", key, n)
+			} else {
+				rowsOfTask[key] = 1
+			}
 			ts, ok := tableStates[key]
 			if !ok {
-				ts = &tableLogState{startedAt: time.Now()}
+				table := tbl.TableName
+				if stepTable, ok := stepTables[tbl.TaskID]; ok && tbl.TaskID != "" {
+					table = stepTable
+				}
+				ts = &tableLogState{startedAt: time.Now(), table: fmt.Sprintf("%q/%q/%q/%q", tbl.Keyspace, tbl.Deployment, tbl.Target, table)}
+				if started := parseRecordedTime(tbl.StartedAt); !started.IsZero() {
+					ts.startedAt = started
+				}
 				tableStates[key] = ts
 			}
 
@@ -1126,12 +1196,14 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				if tbl.DDL != "" {
 					kvs = append(kvs, "ddl", collapseDDL(tbl.DDL))
 				}
-				log.emit(kvs...)
+				log.emitAt(recorded(tbl.StartedAt), kvs...)
 
-				// If already in a terminal state (instant DDL), emit completion immediately
-				if !isActiveStatus(tblStatus) {
+				// If already in a terminal state (instant DDL), emit completion
+				// immediately, and a table first seen waiting to retry says so,
+				// since later polls in the same state print nothing.
+				if !isActiveStatus(tblStatus) || state.IsState(tblStatus, state.Apply.FailedRetryable) {
 					ts.status = tblStatus
-					log.emitTableStateChange(tbl, tblStatus, ts)
+					log.emitTableStateChange(tbl, tblStatus, ts, recorded(tbl.CompletedAt))
 				} else {
 					ts.status = tblStatus
 				}
@@ -1142,7 +1214,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			if tblStatus != ts.status {
 				ts.status = tblStatus
 				ts.lastEmit = time.Now()
-				log.emitTableStateChange(tbl, tblStatus, ts)
+				log.emitTableStateChange(tbl, tblStatus, ts, recorded(tbl.CompletedAt))
 				continue
 			}
 
@@ -1165,6 +1237,16 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 						log.emit(kvs...)
 					}
 				}
+			}
+		}
+
+		// The apply's error names why its last attempt failed. It is the
+		// apply's, not any one table's, so it prints once per reason as an
+		// apply line while the apply or a table waits to retry.
+		if reason, key := retryReason(result, tables); key != log.retryReason {
+			log.retryReason = key
+			if reason != "" {
+				log.emit("msg", "Retrying", "reason", reason)
 			}
 		}
 
@@ -1216,7 +1298,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 			if state.IsState(curState, state.Apply.Failed) {
 				errorMsg = result.ErrorMessage
 			}
-			log.emitApplySummary(state.NormalizeState(curState), tableStates, applyStart, errorMsg)
+			log.emitApplySummary(state.NormalizeState(curState), tableStates, applyStart, parseRecordedTime(result.CompletedAt), recorded(result.CompletedAt), errorMsg)
 			return terminalWatchExit(result)
 		}
 
@@ -1233,6 +1315,37 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 	}
 }
 
+// tableOutcomes is each table's outcome from the rows of its steps. A table
+// succeeded only when every step completed; otherwise the step that did not
+// decides it, a failure first, then a cancel, a stop, and a revert. A row
+// with no table of its own counts as a table.
+func tableOutcomes(tableStates map[string]*tableLogState) map[string]string {
+	severity := []string{state.Apply.Failed, state.Apply.Cancelled, state.Apply.Stopped, state.Apply.Reverted}
+	steps := make(map[string][]string, len(tableStates))
+	for key, ts := range tableStates {
+		table := ts.table
+		if table == "" {
+			table = key
+		}
+		steps[table] = append(steps[table], ts.status)
+	}
+	outcomes := make(map[string]string, len(steps))
+	for table, statuses := range steps {
+		outcome := ""
+		for _, s := range severity {
+			if slices.Contains(statuses, s) {
+				outcome = s
+				break
+			}
+		}
+		if outcome == "" && !slices.ContainsFunc(statuses, func(s string) bool { return s != state.Apply.Completed }) {
+			outcome = state.Apply.Completed
+		}
+		outcomes[table] = outcome
+	}
+	return outcomes
+}
+
 // tableLogKey uses the durable task identity, which distinguishes repeated
 // statements on the same member and table. Legacy responses without task IDs
 // are scoped by namespace and rollout member; quoting keeps the tuple unambiguous.
@@ -1241,6 +1354,69 @@ func tableLogKey(tbl *apitypes.TableProgressResponse) string {
 		return "task:" + tbl.TaskID
 	}
 	return fmt.Sprintf("legacy:%q/%q/%q/%q", tbl.Keyspace, tbl.Deployment, tbl.Target, tbl.TableName)
+}
+
+// parseRecordedTime reads a time the API recorded, or the zero time when
+// none was recorded or it does not parse.
+func parseRecordedTime(stamp string) time.Time {
+	if stamp == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		slog.Debug("progress time does not parse; using the time it was observed", "time", stamp, "error", err)
+		return time.Time{}
+	}
+	return t
+}
+
+// tableDuration is how long a table's step ran: from its recorded start to
+// its recorded end when both are known. Watched live, it is otherwise from
+// when the step started or was first seen until now. A replay that lacks
+// either recorded time reports no duration, since the time of the replay says
+// nothing about how long the step ran.
+func (e *logEmitter) tableDuration(tbl *apitypes.TableProgressResponse, ts *tableLogState) (time.Duration, bool) {
+	end, start := parseRecordedTime(tbl.CompletedAt), parseRecordedTime(tbl.StartedAt)
+	if !end.IsZero() && !start.IsZero() {
+		return end.Sub(start), true
+	}
+	if e.replay {
+		slog.Debug("replayed step has no recorded start or end; its duration is left out", "table", tbl.TableName, "task_id", tbl.TaskID)
+		return 0, false
+	}
+	return time.Since(ts.startedAt), true
+}
+
+// withDuration appends the duration field when the duration is known.
+func withDuration(kvs []string, d time.Duration, known bool) []string {
+	if !known {
+		return kvs
+	}
+	return append(kvs, "duration", ui.FormatHumanDuration(d))
+}
+
+// retryReason is why a retrying apply failed its last attempt, as text the
+// log prints (presentation.RetryReason, made safe for a terminal) and as the
+// key the log compares to print each reason once. The key is the failed
+// table's own error, since the server records the same attempt's error with
+// and without the table's name in front. Both are "" when neither the apply
+// nor any of its tables waits to retry, or the server gave no reason.
+func retryReason(result *apitypes.ProgressResponse, tables []*apitypes.TableProgressResponse) (text, key string) {
+	waiting := state.IsState(result.State, state.Apply.FailedRetryable)
+	retrying := 0
+	var names []string
+	postgres := presentation.IsPostgresEngine(result.Engine)
+	for _, tbl := range tables {
+		names = append(names, presentation.TableReasonNames(postgres, tbl.Keyspace, tbl.TableName)...)
+		if state.IsState(tbl.Status, state.Task.FailedRetryable) {
+			retrying++
+		}
+	}
+	if !waiting && retrying == 0 {
+		return "", ""
+	}
+	return ui.TerminalSafeLine(presentation.RetryReason(result.ErrorMessage, names, retrying)),
+		presentation.TableTaskError(result.ErrorMessage, names...)
 }
 
 // tableKVs returns the common identity and provenance fields for a table log line.
@@ -1291,27 +1467,24 @@ func appendShardSummary(kvs []string, shards []*apitypes.ShardProgressResponse) 
 }
 
 // emitTableStateChange emits a log line for a table state transition.
-func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, tblStatus string, ts *tableLogState) {
-	dur := ui.FormatHumanDuration(time.Since(ts.startedAt))
+func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, tblStatus string, ts *tableLogState, at time.Time) {
+	dur, known := e.tableDuration(tbl, ts)
 
 	switch tblStatus {
 	case state.Apply.Completed:
-		kvs := tableKVs("Table complete", tbl, ts)
-		kvs = append(kvs, "duration", dur)
+		kvs := withDuration(tableKVs("Table complete", tbl, ts), dur, known)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.RevertWindow:
-		kvs := tableKVs("Table deployed — revert window open", tbl, ts)
-		kvs = append(kvs, "duration", dur)
+		kvs := withDuration(tableKVs("Table deployed — revert window open", tbl, ts), dur, known)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.Failed:
-		kvs := tableKVs("Table failed", tbl, ts)
-		e.emit(append(kvs, "duration", dur)...)
+		e.emitAt(at, withDuration(tableKVs("Table failed", tbl, ts), dur, known)...)
 	case state.Apply.WaitingForCutover:
 		kvs := tableKVs("Waiting for cutover", tbl, ts)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.Recovering:
 		kvs := tableKVs(recoveringLogMessage(tbl), tbl, ts)
 		if tbl.RowsTotal > 0 && tbl.PercentComplete < 100 {
@@ -1324,22 +1497,26 @@ func (e *logEmitter) emitTableStateChange(tbl *apitypes.TableProgressResponse, t
 			}
 		}
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	case state.Apply.CuttingOver:
 		kvs := tableKVs("Cutting over", tbl, ts)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
+	case state.Apply.FailedRetryable:
+		kvs := tableKVs("Table retrying", tbl, ts)
+		kvs = appendShardSummary(kvs, tbl.Shards)
+		e.emitAt(at, kvs...)
 	case state.Apply.Stopped:
 		kvs := tableKVs("Table stopped", tbl, ts)
 		if tbl.PercentComplete > 0 || tbl.RowsCopied > 0 {
 			kvs = append(kvs, "progress", ui.FormatRowCopyPercent(int(tbl.PercentComplete), tbl.RowsCopied, tbl.RowsTotal))
 		}
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	default:
 		kvs := tableKVs("Table status changed", tbl, ts)
 		kvs = append(kvs, "status", tblStatus)
 		kvs = appendShardSummary(kvs, tbl.Shards)
-		e.emit(kvs...)
+		e.emitAt(at, kvs...)
 	}
 }
 
@@ -1377,10 +1554,12 @@ func (e *logEmitter) emitProgressHeartbeat(tbl *apitypes.TableProgressResponse, 
 }
 
 // emitApplySummary emits the final summary line when an apply reaches a terminal state.
-func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*tableLogState, applyStart time.Time, errorMsg string) {
+// It counts tables, not rows: a table can show several rows, one per step of a
+// staged change, and it counts once, by the outcome of its steps together.
+func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*tableLogState, applyStart, applyEnd, at time.Time, errorMsg string) {
 	var succeeded, failed, stopped, cancelled, reverted int
-	for _, ts := range tableStates {
-		switch ts.status {
+	for _, status := range tableOutcomes(tableStates) {
+		switch status {
 		case state.Apply.Completed:
 			succeeded++
 		case state.Apply.Failed:
@@ -1394,14 +1573,17 @@ func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*ta
 		}
 	}
 
-	dur := ui.FormatHumanDuration(time.Since(applyStart))
+	// A replay without a recorded end, or without a recorded start, leaves
+	// the duration out rather than measuring to the time of the replay.
+	end, known := applyEnd, !applyStart.IsZero()
+	if end.IsZero() {
+		end = time.Now()
+		known = known && !e.replay
+	}
 
 	total := succeeded + failed + stopped + cancelled + reverted
-	kvs := []string{
-		"msg", "Apply " + outcome,
-		"duration", dur,
-		"tables", fmt.Sprintf("%d/%d succeeded", succeeded, total),
-	}
+	kvs := withDuration([]string{"msg", "Apply " + outcome}, end.Sub(applyStart), known)
+	kvs = append(kvs, "tables", fmt.Sprintf("%d/%d succeeded", succeeded, total))
 	if failed > 0 {
 		kvs = append(kvs, "failed", fmt.Sprintf("%d", failed))
 	}
@@ -1418,7 +1600,7 @@ func (e *logEmitter) emitApplySummary(outcome string, tableStates map[string]*ta
 		kvs = append(kvs, "error", errorMsg)
 	}
 
-	e.emit(kvs...)
+	e.emitAt(at, kvs...)
 }
 
 // isActiveStatus returns true if the table status represents an active (non-terminal) state.

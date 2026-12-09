@@ -21,6 +21,7 @@ import (
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/commands"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -136,7 +137,7 @@ func Main(build Build) {
 	// before any of that resolves, so the runtime, the token, and the
 	// endpoint all belong to the same profile.
 	if err := selectProfileAndRoute(ctx.Command(), &cli); err != nil {
-		reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
+		reportFailure(os.Stdout, jsonErrorFormatFor(ctx), templates.SGRRed, err)
 		os.Exit(1)
 	}
 	// Hosting a local runtime does not use a remote profile or its credentials.
@@ -147,11 +148,11 @@ func Main(build Build) {
 			connection, err := client.ResolveLocalConnection(localCtx, cli.Endpoint, cli.Profile, cli.Token, build.Version)
 			cancelLocal()
 			if err != nil {
-				reportFailure(os.Stdout, jsonOutputRequested(ctx), "", err)
+				reportFailure(os.Stdout, jsonErrorFormatFor(ctx), "", err)
 				os.Exit(1)
 			}
 			if connection != nil && connection.OtherBuild {
-				fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning",
+				fmt.Fprint(os.Stderr, errorLine(templates.SGRYellow, "Warning",
 					errors.New(localruntime.OtherBuildWarning(cliname.Name(), *connection, build.Version))))
 			}
 			if connection != nil {
@@ -174,10 +175,10 @@ func Main(build Build) {
 			// failure; a non-empty token with an error is a non-fatal warning (the
 			// returned token is still usable and re-login can fix it).
 			if token == "" {
-				reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
+				reportFailure(os.Stdout, jsonErrorFormatFor(ctx), templates.SGRRed, err)
 				os.Exit(1)
 			}
-			fmt.Fprint(os.Stderr, errorLine(templates.ANSIYellow, "Warning", err))
+			fmt.Fprint(os.Stderr, errorLine(templates.SGRYellow, "Warning", err))
 		}
 		client.SetAuthToken(token)
 		if localEndpoint != "" {
@@ -225,19 +226,38 @@ func Main(build Build) {
 		// A command may ask for its own status when a caller scripting it
 		// needs to tell two successful-but-different outcomes apart (see
 		// commands.ExitCodeFor); anything else exits 1.
-		reportFailure(os.Stdout, jsonOutputRequested(ctx), templates.ANSIRed, err)
-		os.Exit(commands.ExitCodeFor(err))
+		os.Exit(ReportFailure(ctx, err))
 	}
 }
 
+// ReportFailure reports err, the failure of the command ctx ran, the way Main
+// does, and returns the status to exit with. A command asked for JSON output,
+// with --json or -o json, fails as one JSON error on stdout, and any other as
+// an error line on stderr. A binary that runs these commands under its own
+// parser calls it in place of printing the error itself, so its JSON commands
+// fail in JSON too. The
+// status is the command's to choose (see commands.ExitCodeFor), and 0 when
+// err is nil.
+func ReportFailure(ctx *kong.Context, err error) int {
+	return reportCommandFailure(os.Stdout, ctx, err)
+}
+
+func reportCommandFailure(stdout io.Writer, ctx *kong.Context, err error) int {
+	if err == nil {
+		return 0
+	}
+	reportFailure(stdout, jsonErrorFormatFor(ctx), templates.SGRRed, err)
+	return commands.ExitCodeFor(err)
+}
+
 // reportFailure reports err where whoever ran the command reads it: as a
-// jsonError on stdout for a command run with --json, so a script parses the
-// failure, and as an errorLine on stderr otherwise. ErrSilent means the
-// command already wrote the error in full, so nothing goes to stdout. When it
-// wrote the error inside its own --json response, the sentence still goes to
-// stderr, where the person at the terminal reads it and a program parsing
-// stdout does not.
-func reportFailure(stdout io.Writer, asJSON bool, color string, err error) {
+// jsonError on stdout, in the given format, for a command asked for JSON
+// output, so a script parses the failure, and as an errorLine on stderr
+// otherwise. ErrSilent means the command already wrote the error in full, so
+// nothing goes to stdout. When it wrote the error inside its own JSON
+// response, the sentence still goes to stderr, where the person at the
+// terminal reads it and a program parsing stdout does not.
+func reportFailure(stdout io.Writer, format jsonErrorFormat, color string, err error) {
 	if errors.Is(err, commands.ErrSilent) {
 		var inResponse interface{ InJSONResponse() bool }
 		if errors.As(err, &inResponse) && inResponse.InJSONResponse() {
@@ -245,11 +265,23 @@ func reportFailure(stdout io.Writer, asJSON bool, color string, err error) {
 		}
 		return
 	}
-	if asJSON {
-		writeJSONError(stdout, err)
+	if format != jsonErrorNone {
+		writeJSONError(stdout, format, err)
 		return
 	}
 	fmt.Fprint(os.Stderr, errorLine(color, "Error", err))
+}
+
+// displayText is the text main shows for err. An error in the chain that
+// carries a message SchemaBot wrote supplies the whole of it, so the prefixes
+// callers wrapped around that error never reach the operator, and the text
+// is one "Error:" followed by SchemaBot's own sentences. Any other error is
+// shown as it is.
+func displayText(err error) string {
+	if message, ok := usermsg.Of(err); ok {
+		return message
+	}
+	return err.Error()
 }
 
 // errorLine is the line main writes to the operator's terminal to report err:
@@ -257,32 +289,55 @@ func reportFailure(stdout io.Writer, asJSON bool, color string, err error) {
 // when one is given. An error a command returns can quote the server, or a
 // proxy that answered in its place, so control runes are removed here, where
 // every such error is printed, rather than by each command that builds one.
-// The color is main's own and is added around the cleaned text. main writes to
-// stderr only through this function.
+// The color is main's own and is added around the cleaned text, only when
+// stderr takes color: it is the stream this line is written to, whatever
+// stdout is. main writes to stderr only through this function.
 func errorLine(color, label string, err error) string {
-	line := label + ": " + ui.TerminalSafe(err.Error())
-	if color != "" {
-		line = color + line + templates.ANSIReset
+	line := label + ": " + ui.TerminalSafe(displayText(err))
+	if color != "" && stderrColors() {
+		line = color + line + templates.SGRReset
 	}
 	return line + "\n"
 }
 
-// jsonOutputRequested reports whether the command that ran was asked for JSON
-// output with its --json flag.
-func jsonOutputRequested(ctx *kong.Context) bool {
+// jsonErrorFormat is how a command's failure is written to stdout as JSON.
+type jsonErrorFormat int
+
+const (
+	// jsonErrorNone writes no JSON: the failure is an error line on stderr.
+	jsonErrorNone jsonErrorFormat = iota
+	// jsonErrorDocument writes one indented document, as --json commands
+	// write their own output.
+	jsonErrorDocument
+	// jsonErrorLine writes one compact line, so a command whose -o json
+	// output is one JSON object per line still ends in one.
+	jsonErrorLine
+)
+
+// jsonErrorFormatFor returns how the command that ran reports its failure:
+// as a document with its --json flag, as a line with -o json, and not as
+// JSON otherwise.
+func jsonErrorFormatFor(ctx *kong.Context) jsonErrorFormat {
 	for _, flag := range ctx.Flags() {
-		if flag.Name == "json" {
-			on, ok := ctx.FlagValue(flag).(bool)
-			return ok && on
+		switch flag.Name {
+		case "json":
+			if on, ok := ctx.FlagValue(flag).(bool); ok && on {
+				return jsonErrorDocument
+			}
+		case "output":
+			if fmt.Sprint(ctx.FlagValue(flag)) == "json" {
+				return jsonErrorLine
+			}
 		}
 	}
-	return false
+	return jsonErrorNone
 }
 
 // jsonError is what a command asked for JSON output writes to stdout when it
 // fails, so a script parses the failure instead of meeting text where it
 // expects JSON. Code is the API's error code when the server gave one, or the
-// command's own for an absence it decided; it is empty for any other error.
+// command's own when it decided the failure itself, such as an absence or an
+// unsafe change run without --allow-unsafe; it is empty for any other error.
 type jsonError struct {
 	Error jsonErrorBody `json:"error"`
 }
@@ -292,10 +347,11 @@ type jsonErrorBody struct {
 	Message string `json:"message"`
 }
 
-// writeJSONError writes err to w as a jsonError. Like errorLine, it removes
-// control runes from the text, which can quote the server.
-func writeJSONError(w io.Writer, err error) {
-	body := jsonErrorBody{Message: ui.TerminalSafe(err.Error())}
+// writeJSONError writes err to w as a jsonError in the given format. Like
+// errorLine, it writes the text displayText chooses and removes control runes
+// from it, which can quote the server.
+func writeJSONError(w io.Writer, format jsonErrorFormat, err error) {
+	body := jsonErrorBody{Message: ui.TerminalSafe(displayText(err))}
 	var coded interface{ ErrorCode() string }
 	var apiErr *client.APIError
 	switch {
@@ -305,9 +361,11 @@ func writeJSONError(w io.Writer, err error) {
 		body.Code = apiErr.ErrorCode
 	}
 	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
+	if format == jsonErrorDocument {
+		enc.SetIndent("", "  ")
+	}
 	if encodeErr := enc.Encode(jsonError{Error: body}); encodeErr != nil {
-		fmt.Fprint(os.Stderr, errorLine(templates.ANSIRed, "Error", err))
+		fmt.Fprint(os.Stderr, errorLine(templates.SGRRed, "Error", err))
 	}
 }
 
