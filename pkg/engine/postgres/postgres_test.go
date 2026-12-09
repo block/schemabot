@@ -2959,3 +2959,25 @@ func TestExecutionVerdictSendsAPolicyOnADroppedTableToThatDrop(t *testing.T) {
 		})
 	}
 }
+
+// An undeclared table whose name marks it as an archive by year, month or day is
+// kept, while a near miss is dropped like any other table no schema file
+// declares. SchemaBot takes the convention from Spirit, so a Spirit release that
+// widens or narrows it fails here rather than silently changing which tables a
+// plan drops.
+func TestUndeclaredTableKeptByArchiveNaming(t *testing.T) {
+	for name, want := range map[string]undeclaredTableKeep{
+		"orders_archive_2024":         undeclaredTableArchived,
+		"orders_archive_2024_06":      undeclaredTableArchived,
+		"orders_archive_2024_06_30":   undeclaredTableArchived,
+		"orders_archive":              undeclaredTableDropped,
+		"orders_archive_24":           undeclaredTableDropped,
+		"orders_ARCHIVE_2024":         undeclaredTableDropped,
+		"orders_archive_2024_6":       undeclaredTableDropped,
+		"orders_archive_2024_06_30_1": undeclaredTableDropped,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, want, undeclaredTableKept(name, engine.IgnoredTables{}))
+		})
+	}
+}
