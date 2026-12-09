@@ -2022,25 +2022,40 @@ func writeIgnoredNamespaces(sb *strings.Builder, ignored []string) {
 // without opening anything.
 const exemptTablesInlineLimit = 5
 
-// writeExemptTables renders one disclosure line per namespace holding live
-// tables no schema file declares that the plan leaves in place rather than
-// dropping, so a reviewer can tell an exempted table from a declared one.
-// No-op when nothing was exempted, which is the ordinary case.
+// writeExemptTables renders a disclosure line for the live tables no schema
+// file declares that the plan leaves in place rather than dropping, so a
+// reviewer can tell an exempted table from a declared one. Namespaces that
+// exempt the same tables for the same reason share one line. No-op when
+// nothing was exempted, which is the ordinary case.
 func writeExemptTables(sb *strings.Builder, groups []ExemptTablesData, environment string) {
-	for _, group := range groups {
-		writeExemptTablesGroup(sb, group, "", environment)
+	for _, run := range groupExemptNamespaces(groups) {
+		writeExemptTablesGroup(sb, run, "", environment)
 	}
 }
 
-// writeExemptTablesGroup renders one namespace's exempt-table disclosure,
-// naming the environment when the caller breaks the disclosure down per
-// environment (heading), and passing the plan's environment to the wording
-// that depends on it. The namespace and table names come from the target's catalog
-// and the reason is engine prose, so each is escaped for the surface it lands
-// on: markdown inline, HTML inside the <summary> of the collapsed form.
-func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env, environment string) {
+// groupExemptNamespaces gathers the namespaces that exempt the same tables for
+// the same reason, so each run renders as one disclosure.
+func groupExemptNamespaces(groups []ExemptTablesData) [][]ExemptTablesData {
+	return presentation.GroupExemptNamespaces(groups, func(g ExemptTablesData) (string, []string) {
+		return g.Reason, g.Tables
+	})
+}
+
+// writeExemptTablesGroup renders the exempt-table disclosure shared by a run of
+// namespaces that exempt the same tables for the same reason, naming the
+// environment when the caller breaks the disclosure down per environment
+// (heading), and passing the plan's environment to the wording that depends on
+// it. The namespace and table names come from the target's catalog and the
+// reason is engine prose, so each is escaped for the surface it lands on:
+// markdown inline, HTML inside the <summary> of the collapsed form.
+func writeExemptTablesGroup(sb *strings.Builder, run []ExemptTablesData, env, environment string) {
+	group := run[0]
 	if len(group.Tables) == 0 {
 		return
+	}
+	namespaces := make([]string, len(run))
+	for i, g := range run {
+		namespaces[i] = g.Namespace
 	}
 	shown, more := presentation.ExemptTableNames(group.Tables)
 	names := strings.Join(inlineCodeList(shown), ", ")
@@ -2055,7 +2070,7 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env, en
 			prefix, noun = fmt.Sprintf("**%s**: ", capitalizeFirst(env)), "tables"
 		}
 		fmt.Fprintf(sb, glyph.Info+" %s%s in %s %s: %s\n\n",
-			prefix, noun, inlineCode(group.Namespace), exemptCauseMarkdown(cause), names)
+			prefix, noun, presentation.ExemptNamespacesLabel(namespaces, inlineCode), exemptCauseMarkdown(cause), names)
 		if cause.UnmanagedNamespace {
 			fmt.Fprintf(sb, "%s\n\n", presentation.UnmanagedNamespaceAction(group.Namespace, environment, inlineCode))
 		}
@@ -2072,8 +2087,8 @@ func writeExemptTablesGroup(sb *strings.Builder, group ExemptTablesData, env, en
 	if cause.UnmanagedNamespace {
 		body += "\n\n" + presentation.UnmanagedNamespaceAction(group.Namespace, environment, inlineCode)
 	}
-	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in <code>%s</code> %s</summary>\n\n%s\n\n</details>\n\n",
-		prefix, len(group.Tables), html.EscapeString(flattenIdentifier(group.Namespace)),
+	fmt.Fprintf(sb, "<details>\n<summary>"+glyph.Info+" %s%d tables in %s %s</summary>\n\n%s\n\n</details>\n\n",
+		prefix, len(group.Tables), presentation.ExemptNamespacesLabel(namespaces, summaryCode),
 		exemptCauseHTML(cause), body)
 }
 
@@ -2144,8 +2159,8 @@ func writeMultiEnvExemptTables(sb *strings.Builder, data MultiEnvPlanCommentData
 		return
 	}
 	for _, env := range data.Environments {
-		for _, group := range planExemptTables(data, env) {
-			writeExemptTablesGroup(sb, group, env, env)
+		for _, run := range groupExemptNamespaces(planExemptTables(data, env)) {
+			writeExemptTablesGroup(sb, run, env, env)
 		}
 	}
 }

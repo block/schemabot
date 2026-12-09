@@ -24,6 +24,59 @@ func ExemptTableNames(tables []string) (shown []string, more int) {
 	return tables[:ExemptTablesListLimit], len(tables) - ExemptTablesListLimit
 }
 
+// ExemptNamespacesListLimit is how many namespaces a shared disclosure names
+// before it counts the rest. A sharded database can hold dozens of namespaces
+// that all exempt the same table, and naming each one would rebuild the wall
+// the shared line replaces.
+const ExemptNamespacesListLimit = 3
+
+// GroupExemptNamespaces gathers the namespaces that exempt the same tables for
+// the same reason, in the order the plan reported them, so a sharded database
+// whose every shard holds the same ignored table discloses it on one line
+// rather than one per shard. A namespace SchemaBot no longer manages keeps its
+// own line, since that line ends with the way forward for that namespace.
+func GroupExemptNamespaces[T any](groups []T, exemption func(T) (reason string, tables []string)) [][]T {
+	var runs [][]T
+	index := make(map[string]int)
+	for _, group := range groups {
+		reason, tables := exemption(group)
+		if reason == engine.ExemptReasonUnmanagedNamespace {
+			runs = append(runs, []T{group})
+			continue
+		}
+		key := reason + "\x00" + strings.Join(tables, "\x00")
+		if i, ok := index[key]; ok {
+			runs[i] = append(runs[i], group)
+			continue
+		}
+		index[key] = len(runs)
+		runs = append(runs, []T{group})
+	}
+	return runs
+}
+
+// ExemptNamespacesLabel names the namespaces a disclosure covers, worded to
+// follow "Tables in": one namespace by name, several by their count, the first
+// few names, and how many more. code formats each name for the surface.
+func ExemptNamespacesLabel(namespaces []string, code func(string) string) string {
+	if len(namespaces) == 1 {
+		return code(namespaces[0])
+	}
+	shown := namespaces
+	if len(shown) > ExemptNamespacesListLimit {
+		shown = shown[:ExemptNamespacesListLimit]
+	}
+	names := make([]string, len(shown))
+	for i, ns := range shown {
+		names[i] = code(ns)
+	}
+	list := strings.Join(names, ", ")
+	if more := len(namespaces) - len(shown); more > 0 {
+		list += fmt.Sprintf(", and %d more", more)
+	}
+	return fmt.Sprintf("%d namespaces (%s)", len(namespaces), list)
+}
+
 // ExemptCause says why a plan left a namespace's undeclared live tables in
 // place, worded to follow "Tables in <namespace>", so the PR comment and the
 // CLI give the same reason in the same words.
