@@ -1306,20 +1306,30 @@ func TestResumeExistingDeployRequest_DeferredCutoverDeclinesRecoveredInstantDDL(
 }
 
 // Instant DDL has no revert window, so an instant-eligible deploy request
-// recovered on resume must not run instant when the change is unsafe — the
-// change would land with no way to revert it. The row-copy path keeps the
-// revert window, so instant DDL is declined and the deploy still starts.
-func TestResumeExistingDeployRequest_UnsafeChangesDeclineRecoveredInstantDDL(t *testing.T) {
+// recovered on resume must not run instant when the change destroys data in
+// a way that must keep the window — the change would land with no way to
+// revert it. The row-copy path keeps the revert window, so instant DDL is
+// declined and the deploy still starts. A column drop alone runs instant,
+// the way it does on every other engine.
+func TestResumeExistingDeployRequest_RevertWindowChangesDeclineRecoveredInstantDDL(t *testing.T) {
 	tests := []struct {
 		name        string
 		changes     []engine.SchemaChange
 		wantInstant bool
 	}{
 		{
-			name: "a DROP COLUMN declines instant DDL",
+			name: "a DROP COLUMN deploys instant",
 			changes: []engine.SchemaChange{{
 				Namespace:    "orders",
 				TableChanges: []engine.TableChange{{DDL: "ALTER TABLE `users` DROP COLUMN `email`"}},
+			}},
+			wantInstant: true,
+		},
+		{
+			name: "a DROP PRIMARY KEY declines instant DDL",
+			changes: []engine.SchemaChange{{
+				Namespace:    "orders",
+				TableChanges: []engine.TableChange{{DDL: "ALTER TABLE `users` DROP PRIMARY KEY"}},
 			}},
 			wantInstant: false,
 		},
@@ -1554,11 +1564,20 @@ func TestResumeExistingDeployRequest_RecordsInstantDecisionForDeferredStart(t *t
 			wantInstant: true,
 		},
 		{
-			name:    "unsafe change",
+			name:    "column drop",
 			options: map[string]string{"defer_deploy": "true"},
 			changes: []engine.SchemaChange{{
 				Namespace:    "orders",
 				TableChanges: []engine.TableChange{{DDL: "ALTER TABLE `users` DROP COLUMN `email`"}},
+			}},
+			wantInstant: true,
+		},
+		{
+			name:    "change that must keep a revert window",
+			options: map[string]string{"defer_deploy": "true"},
+			changes: []engine.SchemaChange{{
+				Namespace:    "orders",
+				TableChanges: []engine.TableChange{{DDL: "ALTER TABLE `events` DROP PARTITION p2020"}},
 			}},
 			wantInstant: false,
 		},
@@ -1985,6 +2004,16 @@ func declineEventMessages(events []engine.ApplyEvent) []string {
 	return msgs
 }
 
+func instantColumnDropMessages(events []engine.ApplyEvent) []string {
+	var msgs []string
+	for _, event := range events {
+		if strings.Contains(event.Message, "as instant DDL. The drop takes effect at once") {
+			msgs = append(msgs, event.Message)
+		}
+	}
+	return msgs
+}
+
 // branchResumeClient serves the branch-resume path — a driver that crashed
 // after creating the branch but before the deploy request existed — without a
 // live PlanetScale API. The branch is ready, its schema already matches the
@@ -2063,18 +2092,36 @@ func (c *branchResumeClient) DeployDeployRequest(_ context.Context, req *ps.Perf
 }
 
 // A resume that recovers a branch whose deploy request was never created takes
-// the instant DDL decision fresh, exactly as a fresh apply does: an unsafe
-// change deploys with a row copy so a revert window stays open, and the decline
-// is announced on the apply's timeline, not only in the engine log. A safe
+// the instant DDL decision fresh, exactly as a fresh apply does, and announces
+// it on the apply's timeline, not only in the engine log. A change that must
+// keep a revert window deploys with a row copy and says why. A column drop
+// runs as instant DDL and says that it has no revert window. An additive
 // change keeps instant DDL and announces nothing.
-func TestResumeApply_BranchResumeDecidesInstantDDLAndAnnouncesDecline(t *testing.T) {
+func TestResumeApply_BranchResumeDecidesInstantDDLAndAnnouncesIt(t *testing.T) {
 	tests := []struct {
-		name        string
-		ddl         string
-		wantInstant bool
+		name            string
+		ddl             string
+		wantInstant     bool
+		wantDecline     string
+		wantColumnDrops string
 	}{
-		{name: "an unsafe change declines instant DDL and announces the row copy", ddl: "ALTER TABLE `users` DROP COLUMN `email`", wantInstant: false},
-		{name: "a safe change keeps instant DDL", ddl: "ALTER TABLE `users` ADD COLUMN `phone` VARCHAR(20)", wantInstant: true},
+		{
+			name:        "a change that must keep a revert window declines instant DDL and announces the row copy",
+			ddl:         "ALTER TABLE `users` DROP PRIMARY KEY",
+			wantInstant: false,
+			wantDecline: "DROP PRIMARY KEY",
+		},
+		{
+			name:            "a column drop keeps instant DDL and announces it has no revert window",
+			ddl:             "ALTER TABLE `users` DROP COLUMN `email`",
+			wantInstant:     true,
+			wantColumnDrops: "Dropping columns from `users` as instant DDL. The drop takes effect at once and has no revert window.",
+		},
+		{
+			name:        "an additive change keeps instant DDL",
+			ddl:         "ALTER TABLE `users` ADD COLUMN `phone` VARCHAR(20)",
+			wantInstant: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2106,12 +2153,19 @@ func TestResumeApply_BranchResumeDecidesInstantDDLAndAnnouncesDecline(t *testing
 			assert.Equal(t, tt.wantInstant, stored.IsInstant)
 
 			declines := declineEventMessages(events)
-			if tt.wantInstant {
+			if tt.wantDecline == "" {
 				assert.Empty(t, declines)
 			} else {
 				require.Len(t, declines, 1)
-				assert.Contains(t, declines[0], "DROP COLUMN")
+				assert.Contains(t, declines[0], tt.wantDecline)
 				assert.Contains(t, declines[0], "revert window")
+			}
+
+			columnDrops := instantColumnDropMessages(events)
+			if tt.wantColumnDrops == "" {
+				assert.Empty(t, columnDrops)
+			} else {
+				assert.Equal(t, []string{tt.wantColumnDrops}, columnDrops)
 			}
 		})
 	}
@@ -2565,7 +2619,7 @@ func TestResumeExistingDeployRequest_NarrowedDecisionIsPersistedAndAnnounced(t *
 	req := resumeRequest(t, meta, "apply-1a2b3c4d5e6f7890")
 	req.Changes = []engine.SchemaChange{{
 		Namespace:    "orders",
-		TableChanges: []engine.TableChange{{DDL: "ALTER TABLE `users` DROP COLUMN `email`"}},
+		TableChanges: []engine.TableChange{{DDL: "ALTER TABLE `users` DROP COLUMN `fax`, DROP PRIMARY KEY"}},
 	}}
 	var events []engine.ApplyEvent
 	req.OnEvent = func(event engine.ApplyEvent) { events = append(events, event) }
@@ -2578,8 +2632,9 @@ func TestResumeExistingDeployRequest_NarrowedDecisionIsPersistedAndAnnounced(t *
 
 	declines := declineEventMessages(events)
 	require.Len(t, declines, 1)
-	assert.Contains(t, declines[0], "DROP COLUMN")
+	assert.Contains(t, declines[0], "DROP PRIMARY KEY")
 	assert.Contains(t, declines[0], "revert window")
+	assert.Empty(t, instantColumnDropMessages(events))
 
 	require.NotNil(t, result.ResumeState)
 	stored, err := decodePSMetadata(result.ResumeState.Metadata)
