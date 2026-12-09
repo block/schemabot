@@ -93,6 +93,66 @@ func TestMetricActionKey(t *testing.T) {
 	}
 }
 
+// A stale rejection names the changed link target only when the path it shows
+// was changed through a symlink, so a direct change to the schema directory
+// never reads as a link target change, and a peer's path carries its own.
+func TestStalePathToShowNamesTheChangedLinkTarget(t *testing.T) {
+	schema := &ghclient.SchemaRequestResult{SchemaPath: "db/staging", SchemaLinkPath: "db/staging-link"}
+	peerOfPath := map[string]string{"db/peer": "peerdb"}
+
+	tests := []struct {
+		name           string
+		changed        []string
+		linkTargets    map[string]string
+		wantPath       string
+		wantPeer       string
+		wantLinkTarget string
+	}{
+		{
+			name:     "schema directory changed directly",
+			changed:  []string{"db/staging"},
+			wantPath: "db/staging",
+		},
+		{
+			name:           "schema directory changed under a link target",
+			changed:        []string{"db/staging"},
+			linkTargets:    map[string]string{"db/staging": "shared/orders"},
+			wantPath:       "db/staging",
+			wantLinkTarget: "shared/orders",
+		},
+		{
+			name:           "environment link changed under a link target",
+			changed:        []string{"db/staging-link"},
+			linkTargets:    map[string]string{"db/staging-link": "shared/orders"},
+			wantPath:       "db/staging",
+			wantLinkTarget: "shared/orders",
+		},
+		{
+			name:        "a direct change leads a link target change of the same database",
+			changed:     []string{"db/staging", "db/staging-link"},
+			linkTargets: map[string]string{"db/staging-link": "shared/orders"},
+			wantPath:    "db/staging",
+		},
+		{
+			name:           "peer path changed under a link target",
+			changed:        []string{"db/peer"},
+			linkTargets:    map[string]string{"db/peer": "shared/peer"},
+			wantPath:       "db/peer",
+			wantPeer:       "peerdb",
+			wantLinkTarget: "shared/peer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path, peer, linkTarget := stalePathToShow(schema, tt.changed, peerOfPath, tt.linkTargets)
+
+			assert.Equal(t, tt.wantPath, path)
+			assert.Equal(t, tt.wantPeer, peer)
+			assert.Equal(t, tt.wantLinkTarget, linkTarget)
+		})
+	}
+}
+
 // The base-schema check cannot read the PR, so it knows neither the base
 // branch nor the merge base. Every environment of the plan says the check
 // could not run, with no base branch to name, rather than passing as current.

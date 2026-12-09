@@ -2178,6 +2178,11 @@ func (ic *InstallationClient) directoryLinkDeclaresNamespace(ctx context.Context
 // even when another path shares that target. Discovery skips the symlinks
 // inside a namespace directory, so they are not followed.
 //
+// changedLinkTargets names, for each path reported changed only because a link's
+// target changed, the repository-relative target that changed. A path whose
+// own object changed has no entry, since the path is where the change is. The
+// map is nil when no path has one.
+//
 // The base branch is identified by ref, never by the PR object's base SHA:
 // GitHub snapshots pull.base.sha when the PR is created and does not advance
 // it as the base branch moves, so the snapshot typically equals the merge base
@@ -2191,14 +2196,14 @@ func (ic *InstallationClient) directoryLinkDeclaresNamespace(ctx context.Context
 // whatever the paths after it would have shown. A path that runs through a
 // symlink, a link discovery reads that points outside the repository, and
 // more distinct links than maxSchemaSymlinkReads are errors too.
-func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Context, repo, baseRef, headSHA string, schemaPaths []string) (changed []string, baseTipSHA string, err error) {
+func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Context, repo, baseRef, headSHA string, schemaPaths []string) (changed []string, changedLinkTargets map[string]string, baseTipSHA string, err error) {
 	baseTipSHA, err = ic.branchTipSHA(ctx, repo, baseRef)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	mergeBaseSHA, err := ic.MergeBaseSHA(ctx, repo, baseTipSHA, headSHA)
 	if err != nil {
-		return nil, baseTipSHA, err
+		return nil, nil, baseTipSHA, err
 	}
 
 	follow := &schemaSymlinkFollower{
@@ -2208,25 +2213,29 @@ func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Conte
 	for _, schemaPath := range schemaPaths {
 		mergeBase, err := follow.sideAt(ctx, mergeBaseSHA, schemaPath)
 		if err != nil {
-			return changed, baseTipSHA, fmt.Errorf("resolve schema path %s at merge base %s: %w", schemaPath, mergeBaseSHA, err)
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("resolve schema path %s at merge base %s: %w", schemaPath, mergeBaseSHA, err)
 		}
 		baseTip, err := follow.sideAt(ctx, baseTipSHA, schemaPath)
 		if err != nil {
-			return changed, baseTipSHA, fmt.Errorf("resolve schema path %s at base tip %s: %w", schemaPath, baseTipSHA, err)
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("resolve schema path %s at base tip %s: %w", schemaPath, baseTipSHA, err)
 		}
 		if !sameGitObject(mergeBase, baseTip) {
 			changed = append(changed, schemaPath)
 			continue
 		}
-		targetChanged, err := follow.linkTargetsChanged(ctx, schemaPath, baseTip)
+		changedTarget, err := follow.linkTargetsChanged(ctx, schemaPath, baseTip)
 		if err != nil {
-			return changed, baseTipSHA, fmt.Errorf("follow symlinks of schema path %s: %w", schemaPath, err)
+			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("follow symlinks of schema path %s: %w", schemaPath, err)
 		}
-		if targetChanged {
+		if changedTarget != "" {
 			changed = append(changed, schemaPath)
+			if changedLinkTargets == nil {
+				changedLinkTargets = make(map[string]string)
+			}
+			changedLinkTargets[schemaPath] = changedTarget
 		}
 	}
-	return changed, baseTipSHA, nil
+	return changed, changedLinkTargets, baseTipSHA, nil
 }
 
 // schemaSymlinkFollower compares the targets of the symlinks discovery reads
@@ -2255,14 +2264,14 @@ func (f *schemaSymlinkFollower) sideAt(ctx context.Context, ref, p string) (gitS
 	return gitSide{entry: entry, found: found}, nil
 }
 
-// linkTargetsChanged reports whether the target of any link discovery reads
-// for schemaPath, at the base tip or at the head, differs between the merge
-// base and the base tip. baseTip is schemaPath at the base tip, which the
-// caller has found identical at the merge base.
-func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPath string, baseTip gitSide) (bool, error) {
+// linkTargetsChanged returns the first target of a link discovery reads for
+// schemaPath, at the base tip or at the head, that differs between the merge
+// base and the base tip, or "" when none does. baseTip is schemaPath at the
+// base tip, which the caller has found identical at the merge base.
+func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPath string, baseTip gitSide) (string, error) {
 	head, err := f.sideAt(ctx, f.headSHA, schemaPath)
 	if err != nil {
-		return false, fmt.Errorf("resolve at head %s: %w", f.headSHA, err)
+		return "", fmt.Errorf("resolve at head %s: %w", f.headSHA, err)
 	}
 	// Targets are compared once per schema path, so a path whose links share
 	// a target with another path's is still reported changed itself.
@@ -2278,12 +2287,12 @@ func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPa
 		}
 		links, err := f.discoveredLinks(ctx, side.ref, schemaPath, side.entry.entry)
 		if err != nil {
-			return false, fmt.Errorf("list symlinks at %s: %w", side.ref, err)
+			return "", fmt.Errorf("list symlinks at %s: %w", side.ref, err)
 		}
 		for _, link := range links {
 			target, err := f.symlinkTarget(ctx, link)
 			if err != nil {
-				return false, err
+				return "", err
 			}
 			if compared[target] {
 				continue
@@ -2291,17 +2300,17 @@ func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPa
 			compared[target] = true
 			targetChanged, err := f.targetChanged(ctx, link.Path, target)
 			if err != nil {
-				return false, err
+				return "", err
 			}
 			if targetChanged {
 				f.ic.logger.Info("base schema freshness: symlink target changed on base branch",
 					"repo", f.repo, "schema_path", schemaPath, "symlink", link.Path, "symlink_commit", side.ref,
 					"target", target, "merge_base_sha", f.mergeBaseSHA, "base_tip_sha", f.baseTipSHA, "head_sha", f.headSHA)
-				return true, nil
+				return target, nil
 			}
 		}
 	}
-	return false, nil
+	return "", nil
 }
 
 // discoveredLinks returns the symlinks schema discovery reads through for
