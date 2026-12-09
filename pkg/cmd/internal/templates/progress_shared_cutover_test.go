@@ -81,6 +81,45 @@ func TestWriteProgressLeadsWithTheCopyWhenOtherTablesWaitForTheSharedCutover(t *
 	assert.NotContains(t, output, "Applying...", "no table reads as applying while its shards wait")
 }
 
+// The deploy plans the unsharded keyspace's sequence table first, but the PR
+// comment, like the progress view, leads with the keyspace whose table is
+// still copying. The keyspace whose tables only wait for the shared cutover
+// follows it, so its CREATE statements never push the live copy down the
+// comment (UX-8).
+func TestTheCLIAndThePRCommentLeadWithTheKeyspaceStillCopying(t *testing.T) {
+	progress := sharedCutoverProgress()
+	progress.Engine = "planetscale"
+	cli := ansiEscape.ReplaceAllString(captureStdout(t, func() { WriteProgress(ParseProgressResponse(progress)) }), "")
+	pr := webhooktemplates.RenderApplyStatusComment(webhooktemplates.ApplyStatusFromProgress(progress, "octocat"))
+
+	for _, surface := range []struct {
+		name, output               string
+		sharded, unsharded         string
+		copying, created, sequence string
+	}{
+		{
+			name: "CLI", output: cli,
+			sharded: "── commerce_sharded ──", unsharded: "── commerce ──",
+			copying: "~ customers:", created: "+ orders:", sequence: "+ orders_seq:",
+		},
+		{
+			name: "PR comment", output: pr,
+			sharded: "**Keyspace `commerce_sharded`**", unsharded: "**Keyspace `commerce`**",
+			copying: "**`customers`**:", created: "**`orders`**:", sequence: "**`orders_seq`**:",
+		},
+	} {
+		t.Run(surface.name, func(t *testing.T) {
+			order := make([]int, 0, 5)
+			for _, want := range []string{surface.sharded, surface.copying, surface.created, surface.unsharded, surface.sequence} {
+				at := strings.Index(surface.output, want)
+				require.NotEqual(t, -1, at, "%q is listed:\n%s", want, surface.output)
+				order = append(order, at)
+			}
+			assert.IsIncreasing(t, order, "the copying keyspace and its copy lead, then the waiting keyspace:\n%s", surface.output)
+		})
+	}
+}
+
 // A table whose shard rows are only partly persisted keeps its running status
 // in the progress view: its keyspace has reported a shard the table has not,
 // and that shard may still be copying.

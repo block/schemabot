@@ -975,9 +975,12 @@ func vschemaDiffBudgetFor(changes []apitypes.VSchemaChange) int {
 
 // writeTableProgressSection writes the per-row progress breakdown, grouped by
 // namespace so the operator can see which schema (MySQL) or keyspace
-// (Vitess/PlanetScale, Strata) each table belongs to. Within a namespace, rows
-// are ordered by sortProgressRows: failed and halted first, then active/running,
-// then pending, then completed last, with a table's rows kept together.
+// (Vitess/PlanetScale, Strata) each table belongs to. Rows are ordered by
+// sortProgressRows across every namespace before they are grouped: failed and
+// halted first, then active/running, then pending, then completed last, with a
+// table's rows kept together. A namespace therefore leads with its most urgent
+// table and the namespaces follow in that order, as the CLI lists them, so a
+// keyspace of tables waiting for cutover never sits above the one still copying.
 func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData, budget *ddlBlockBudget) {
 	// During the resume window the per-table percents are indeterminate (the data
 	// plane has not reported continuation vs fresh copy yet), so the aggregate
@@ -990,14 +993,14 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 
 	dialect := dialectForEngine(data.Engine, data.ApplyID)
 
-	for _, group := range groupTablesByNamespace(data.Tables) {
+	for _, group := range groupTablesByNamespace(sortProgressRows(data.Tables)) {
 		// Label the group by namespace when one is set. The bold metadata-style
 		// header and the row block below it stand in for a generic section header.
 		if group.namespace != "" {
 			fmt.Fprintf(sb, "**%s %s**\n\n", namespaceLabel(data.Engine), inlineCode(group.namespace))
 		}
 
-		for _, table := range sortProgressRows(group.tables) {
+		for _, table := range group.tables {
 			// While the apply is resuming, the data plane has not yet reported whether
 			// the schema change continues from its checkpoint or restarts from scratch,
 			// so the row-copy percent is indeterminate. Render state-only until the
@@ -2174,6 +2177,7 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		}
 		row := TableProgressData{
 			TableName:       t.TableName,
+			Namespace:       t.Keyspace,
 			DDL:             t.DDL,
 			Status:          shownStatuses[i],
 			RowsCopied:      t.RowsCopied,
