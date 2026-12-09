@@ -120,6 +120,7 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 		}
 		out.Copies = append(out.Copies, apitypes.PendingDropCopy{
 			Table:         copied.GetTable(),
+			DropID:        copied.GetDropId(),
 			QuarantinedAt: copied.GetQuarantinedAt(),
 			ExpiresAt:     expiresAt,
 			SourceSchema:  copied.GetSourceSchema(),

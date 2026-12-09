@@ -31,7 +31,7 @@ func quarantineTestTable(t *testing.T, db *sql.DB, table string) RestoreRequest 
 	now := time.Now().UTC()
 	moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: table}}, now)
 	require.NoError(t, err)
-	require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-restore", moved, now))
+	recordQuarantines(t, db, "apply-restore", moved, now)
 	require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
 	return RestoreRequest{
 		Database: "shop", Environment: "staging", Table: moved[0].QuarantineTable,
@@ -135,7 +135,7 @@ func TestRestoreRefusals(t *testing.T) {
 		now := time.Now().UTC()
 		moved, err := Destinations([]TableMove{{SchemaName: "restore_gone_schema", TableName: "t"}}, now)
 		require.NoError(t, err)
-		require.NoError(t, RecordQuarantines(t.Context(), db, slog.Default(), "apply-restore", moved, now))
+		recordQuarantines(t, db, "apply-restore", moved, now)
 		_, err = db.ExecContext(t.Context(), "CREATE TABLE `restore_gone_schema`.`t` (id INT PRIMARY KEY)")
 		require.NoError(t, err)
 		require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
