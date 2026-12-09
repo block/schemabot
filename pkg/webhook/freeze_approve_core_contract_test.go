@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/bradleyfalzon/ghinstallation/v2"
+	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
 	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -310,18 +313,39 @@ func failingPostHandler(t *testing.T, overrides storage.FreezeOverrideStore, sta
 
 // When GitHub fails to take the command's answer with a 503, the durable core
 // reports the delivery as retryable, and running the command again posts the
-// answer exactly once. A refusal and an approval both go out this way.
+// answer exactly once. Every answer the command ends with goes out this way.
 func TestFreezeApproveCommandCoreReDrivesAnAnswerGitHubRefused(t *testing.T) {
 	cases := map[string]struct {
-		login   string
-		comment string
+		overrides storage.FreezeOverrideStore
+		noService bool
+		login     string
+		comment   string
 	}{
-		"a refusal":   {login: "mallory", comment: "is not a member of a team that may approve"},
-		"an approval": {login: "dave", comment: "@dave approved `ovr-1a2b3c`"},
+		"a refusal":   {overrides: &freezeApproveOverrideStore{request: freezeApproveTestRequest()}, login: "mallory", comment: "is not a member of a team that may approve"},
+		"an approval": {overrides: &freezeApproveOverrideStore{request: freezeApproveTestRequest()}, login: "dave", comment: "@dave approved `ovr-1a2b3c`"},
+		"a deployment with no service": {
+			overrides: &freezeApproveOverrideStore{request: freezeApproveTestRequest()},
+			noService: true,
+			login:     "dave",
+			comment:   "SchemaBot is not configured to approve overrides.",
+		},
+		"a comment whose author login cannot be read": {
+			overrides: &freezeApproveOverrideStore{request: freezeApproveTestRequest()},
+			login:     "",
+			comment:   "SchemaBot could not read who wrote this comment.",
+		},
+		"a server with no freeze override storage": {
+			overrides: nil,
+			login:     "dave",
+			comment:   "This SchemaBot server has no freeze override storage.",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			h, comments, posts := failingPostHandler(t, &freezeApproveOverrideStore{request: freezeApproveTestRequest()}, http.StatusServiceUnavailable, 1)
+			h, comments, posts := failingPostHandler(t, tc.overrides, http.StatusServiceUnavailable, 1)
+			if tc.noService {
+				h.service = nil
+			}
 
 			retry, err := h.freezeApproveCommandCore(t.Context(), "octocat/hello-world", 1, 12345, tc.login, freezeApproveCommandResult(true))
 
@@ -375,9 +399,19 @@ func TestFreezeApproveCommandCoreRejectedAnswerPostIsTerminal(t *testing.T) {
 
 // The disposition of the durable answer post by the way the post fails: a
 // listen-only repository is refused by design and a failure that is not
-// GitHub being unavailable would repeat, so both end the command; a dropped
-// connection or a timeout may clear, so each keeps the delivery retryable.
+// GitHub being unavailable would repeat, so both end the command, as does a
+// token request for an installation that no longer exists; a dropped
+// connection, a timeout, a primary rate limit with or without a reported
+// reset, and a token request GitHub answers with a 5xx or 429 may clear, so
+// each keeps the delivery retryable.
 func TestPostTerminalAnswerDispositionByPostFailure(t *testing.T) {
+	tokenErr := func(status int) error {
+		return &ghinstallation.HTTPError{
+			Message:        fmt.Sprintf("received non 2xx response status %d when fetching access token", status),
+			InstallationID: 12345,
+			Response:       &http.Response{StatusCode: status},
+		}
+	}
 	cases := map[string]struct {
 		postErr   error
 		wantRetry bool
@@ -395,6 +429,25 @@ func TestPostTerminalAnswerDispositionByPostFailure(t *testing.T) {
 		"a timeout": {
 			postErr:   context.DeadlineExceeded,
 			wantRetry: true,
+		},
+		"a primary rate limit with a reported reset": {
+			postErr:   &gh.RateLimitError{Rate: gh.Rate{Reset: gh.Timestamp{Time: time.Now().Add(time.Hour)}}, Message: "API rate limit exceeded"},
+			wantRetry: true,
+		},
+		"a primary rate limit with no reported reset": {
+			postErr:   &github_primary_ratelimit.RateLimitReachedError{Category: "core"},
+			wantRetry: true,
+		},
+		"a token request GitHub answers with 503": {
+			postErr:   tokenErr(http.StatusServiceUnavailable),
+			wantRetry: true,
+		},
+		"a token request GitHub answers with 429": {
+			postErr:   tokenErr(http.StatusTooManyRequests),
+			wantRetry: true,
+		},
+		"a token request for an installation that no longer exists": {
+			postErr: tokenErr(http.StatusNotFound),
 		},
 	}
 	for name, tc := range cases {

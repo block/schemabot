@@ -766,6 +766,14 @@ var errAnswerNotPosted = errors.New("the command's answer was not posted to the 
 //   - Any other failure (the comment is rejected, the PR is gone, the App may
 //     not write) would be rejected the same way on every attempt, so the
 //     delivery ends and the log carries the identifiers to triage it.
+//
+// The re-drive delivers the answer at least once, not exactly once. GitHub can
+// store a comment and still fail to answer (a gateway timeout, a dropped
+// connection, the post's own deadline), and a pod whose lease expires during
+// the post can finish it while another pod re-drives; either way the PR shows
+// the answer twice. The re-drive also runs the command again rather than
+// replaying the first answer, so it answers with what the command decides on
+// that attempt.
 func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, result CommandResult, body string) (retry bool, err error) {
 	postErr := h.postCommentReportingError(repo, pr, installationID, body)
 	if postErr == nil {
@@ -795,14 +803,23 @@ func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, 
 }
 
 // answerPostMayClear reports whether GitHub refused a comment post for a
-// reason that a later attempt may not repeat: GitHub being unavailable or
-// rate limited. A rejection of the request itself is not one.
+// reason that a later attempt may not repeat: GitHub being unavailable, the
+// installation's primary rate limit, or GitHub failing to mint the
+// installation token for one of those reasons. A rejection of the request
+// itself is not one.
 func answerPostMayClear(err error) bool {
 	if ghclient.IsUnavailableError(err) {
 		return true
 	}
-	_, rateLimited := ghclient.PrimaryRateLimitResetAt(err)
-	return rateLimited
+	if ghclient.IsPrimaryRateLimitError(err) {
+		// A limit with no reported reset still clears; the driver waits for
+		// its normal backoff instead of the reset.
+		return true
+	}
+	if status, ok := ghclient.InstallationTokenStatus(err); ok {
+		return status >= http.StatusInternalServerError || status == http.StatusTooManyRequests
+	}
+	return false
 }
 
 // postCommentBestEffortID is postComment for a caller that may edit the comment

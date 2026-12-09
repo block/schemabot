@@ -35,7 +35,10 @@ func (h *Handler) handleFreezeApproveCommand(repo string, pr int, installationID
 //     later request may clear. Re-running the command reaches the same
 //     answer and posts it again: a refusal approved nothing, and an approval
 //     already recorded for the commenter is announced again rather than
-//     recorded twice.
+//     recorded twice. Approver membership is read again first, so a
+//     commenter who left the approver teams in between, or teams that cannot
+//     be read, answers with that outcome even though the approval stays
+//     recorded.
 //   - retry=false, err=nil — a terminal outcome that is the command's answer:
 //     an approval, a refusal SchemaBot words for the commenter (not an
 //     approver, an unknown or malformed ID, a request already approved or
