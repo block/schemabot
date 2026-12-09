@@ -1225,9 +1225,17 @@ func (h *Handler) aggregateMessagesForAllEnvironments(message string) map[string
 	return messages
 }
 
-// runPRCloseCleanup cleans up resources when a PR is closed (merged or
+// runPRCloseCleanup is the close cleanup of a one-shot caller, which has no
+// earlier claim of the delivery to have seen a not found answer, so a not found
+// answer for the PR never authorizes cleanup there.
+func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, installationID int64, merged bool) (bool, error) {
+	return h.runPRCloseCleanupForClaim(ctx, repo, pr, installationID, merged, false)
+}
+
+// runPRCloseCleanupForClaim cleans up resources when a PR is closed (merged or
 // unmerged): it releases locks held by this PR and deletes its stored check
-// state.
+// state. earlierClaimSawNotFound reports whether an earlier claim of the same
+// delivery was told by GitHub that the PR does not exist.
 //
 // Cleanup only covers finished work. While any apply for the PR is
 // non-terminal, that apply's database lock is retained so another PR cannot
@@ -1275,9 +1283,15 @@ func (h *Handler) aggregateMessagesForAllEnvironments(message string) map[string
 // kept, and the pass returns an error the same way it does for a lock held
 // again.
 //
+// GitHub can answer not found for a PR that still exists, such as for a
+// private repository during a passing permission or propagation fault, and a
+// PR that exists can reopen. A not found answer therefore authorizes cleanup
+// only when an earlier claim of the same delivery was told the same, so a
+// single mistaken answer releases and deletes nothing.
+//
 // The returned bool reports whether cleanup ran. It is false, with a nil
 // error, when the PR is open again and nothing was touched.
-func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, installationID int64, merged bool) (bool, error) {
+func (h *Handler) runPRCloseCleanupForClaim(ctx context.Context, repo string, pr int, installationID int64, merged bool, earlierClaimSawNotFound bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -1293,7 +1307,7 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 		return false, fmt.Errorf("take write cutoff for close cleanup of PR %s#%d: %w", repo, pr, err)
 	}
 
-	stillClosed, err := h.prStillClosed(ctx, repo, pr, installationID, merged)
+	stillClosed, err := h.prStillClosed(ctx, repo, pr, installationID, merged, earlierClaimSawNotFound)
 	if err != nil {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:  "pr_close_cleanup",
@@ -1425,11 +1439,12 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 // false, with the skip logged, when the PR is open again. Any state other than
 // open or closed is an error, so an unrecognized answer never authorizes
 // cleanup. A failed read never authorizes cleanup either, unless GitHub says
-// the PR, its repository, or the App's installation no longer exists, so the
-// PR can never reopen there (see closedPRLiveReadFailed). A merged PR cannot
-// reopen, so merged skips the read and costs no GitHub request. Otherwise the
-// cost is one request per close delivery attempt.
-func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, installationID int64, merged bool) (bool, error) {
+// the PR, its repository, or the App's installation no longer exists on two
+// claims of the delivery, so the PR can never reopen there (see
+// closedPRLiveReadFailed). A merged PR cannot reopen, so merged skips the read
+// and costs no GitHub request. Otherwise the cost is one request per close
+// delivery attempt.
+func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, installationID int64, merged bool, earlierClaimSawNotFound bool) (bool, error) {
 	if merged {
 		h.logger.Debug("PR close cleanup proceeds without a live read: a merged PR cannot reopen",
 			"repo", repo, "pr", pr)
@@ -1446,7 +1461,7 @@ func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, instal
 	// after the close this delivery carries.
 	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
-		return h.closedPRLiveReadFailed(repo, pr, installationID, err)
+		return h.closedPRLiveReadFailed(repo, pr, installationID, earlierClaimSawNotFound, err)
 	}
 	switch {
 	case prInfo.IsClosed():

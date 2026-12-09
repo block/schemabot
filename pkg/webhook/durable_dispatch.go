@@ -530,6 +530,14 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			retryAt = now.Add(durableWebhookRetryWait(1, jitter))
 			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
 			outcome = "command_not_driven_deferred"
+		case closeCleanupAwaitsSecondNotFound(retry, processErr, event, now):
+			// GitHub answered not found for the PR once, which could be a
+			// mistaken answer, so close cleanup released nothing. The wait
+			// costs no attempt, and the error recorded on the row tells the
+			// next claim that the answer was seen.
+			retryAt = now.Add(durableWebhookRetryWait(1, jitter))
+			markErr = store.MarkFailedUncharged(finishCtx, event.ID, event.LeaseToken, processErr.Error(), retryAt)
+			outcome = "pr_not_found_deferred"
 		case closeCleanupWaitsForGitHub(retry, processErr, event, now):
 			// Close cleanup could not read the live PR, so it released
 			// nothing. Spending attempts on a GitHub outage would dead-letter
@@ -657,7 +665,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 		// An uncharged deferral gave back the attempt its claim consumed, so
 		// log the count the row now holds, as logQuotaReserveRetry does.
 		attempts := event.Attempts
-		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" || outcome == "command_not_driven_deferred" || outcome == "github_unavailable_deferred" {
+		if outcome == "quota_reserve_deferred" || outcome == "rate_limit_deferred" || outcome == "command_not_driven_deferred" || outcome == "github_unavailable_deferred" || outcome == "pr_not_found_deferred" {
 			attempts--
 		}
 		recordedAttrs := []any{
@@ -1175,8 +1183,16 @@ func (h *Handler) processDurablePullRequestClosed(ctx context.Context, event *st
 	if err != nil && !payload.PullRequest.Merged {
 		return false, err
 	}
-	ran, err := h.runPRCloseCleanup(ctx, repo, pr, installationID, payload.PullRequest.Merged)
+	ran, err := h.runPRCloseCleanupForClaim(ctx, repo, pr, installationID, payload.PullRequest.Merged, earlierClaimSawNotFound(event))
 	if err != nil {
+		if errors.Is(err, errCloseCleanupPRNotFound) {
+			// Nothing was released or deleted. GitHub can answer not found by
+			// mistake, so the delivery goes back to the inbox, and the next claim
+			// cleans up only if GitHub answers not found again.
+			h.logger.Warn("durable pull_request close cleanup is waiting for a second not found answer from GitHub before it treats the PR as gone, so its locks and check state stay until then",
+				"delivery_id", event.DeliveryID, "repo", repo, "pr", pr, "received_at", event.ReceivedAt, "error", err)
+			return true, fmt.Errorf("pr close cleanup for durable delivery %s (%s#%d): %w", event.DeliveryID, repo, pr, err)
+		}
 		if closeCleanupGitHubUnavailable(err) {
 			// Nothing was released or deleted, and the lock stays held until a
 			// live read proves the PR is still closed.

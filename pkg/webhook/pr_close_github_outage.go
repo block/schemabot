@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -34,19 +35,55 @@ func (e *closedPRLiveReadError) Unwrap() error {
 	return e.err
 }
 
+// errCloseCleanupPRNotFound marks a close cleanup whose live read of the PR
+// got a not found answer that no earlier claim of the delivery had seen.
+// GitHub can answer not found by mistake, so one answer is not proof that the
+// PR can never reopen. The durable driver retries such a delivery without
+// spending an attempt (see closeCleanupAwaitsSecondNotFound), and the
+// delivery's recorded last error carries this text so the next claim knows the
+// answer was seen once.
+var errCloseCleanupPRNotFound = errors.New("close cleanup got a not found answer for the live PR and waits for a second one before treating the PR as gone")
+
 // closedPRLiveReadFailed answers prStillClosed when the live read of the PR
 // failed. When GitHub says the pull request or its repository no longer
-// exists, or that the App's installation no longer exists, the PR can never
+// exists, or that the App's installation no longer exists, and an earlier
+// claim of the delivery had already been told the same, the PR can never
 // reopen under this repository and installation, so cleanup proceeds as for
-// a closed PR. Any other failure leaves the PR's state unknown and is
-// returned, so cleanup releases and deletes nothing.
-func (h *Handler) closedPRLiveReadFailed(repo string, pr int, installationID int64, err error) (bool, error) {
-	if gone, reason := closedPRIsGone(err); gone {
-		h.logger.Warn("PR close cleanup proceeds without the live PR state because GitHub no longer has the PR where it can reopen",
-			"repo", repo, "pr", pr, "installation_id", installationID, "reason", reason, "error", err)
-		return true, nil
+// a closed PR. The first such answer is returned wrapped in
+// errCloseCleanupPRNotFound, because GitHub can answer not found by mistake.
+// Any other failure leaves the PR's state unknown and is returned, so cleanup
+// releases and deletes nothing.
+func (h *Handler) closedPRLiveReadFailed(repo string, pr int, installationID int64, earlierClaimSawNotFound bool, err error) (bool, error) {
+	readErr := &closedPRLiveReadError{repo: repo, pr: pr, err: err}
+	gone, reason := closedPRIsGone(err)
+	if !gone {
+		return false, readErr
 	}
-	return false, &closedPRLiveReadError{repo: repo, pr: pr, err: err}
+	if !earlierClaimSawNotFound {
+		return false, fmt.Errorf("%w: %s: %w", errCloseCleanupPRNotFound, reason, readErr)
+	}
+	h.logger.Warn("PR close cleanup proceeds without the live PR state because GitHub answered not found on two claims, so the PR can no longer reopen where it was",
+		"repo", repo, "pr", pr, "installation_id", installationID, "reason", reason, "error", err)
+	return true, nil
+}
+
+// earlierClaimSawNotFound reports whether an earlier claim of the delivery was
+// deferred because GitHub answered not found for the PR. The deferral records
+// errCloseCleanupPRNotFound in the delivery's last error, and the next claim
+// reads it back. A later failure of another kind replaces the last error, so
+// the next not found answer is treated as the first again.
+func earlierClaimSawNotFound(event *storage.WebhookEvent) bool {
+	return strings.Contains(event.LastError, errCloseCleanupPRNotFound.Error())
+}
+
+// closeCleanupAwaitsSecondNotFound reports whether a close delivery that got a
+// first not found answer for the PR goes back to the inbox without spending an
+// attempt: it does while the delivery is within unchargedRefusalWindow of
+// being received, the same bound refusalIsUncharged applies to a quota
+// refusal. After the window the deferral is charged like any other failure,
+// so it can never be rescheduled without bound.
+func closeCleanupAwaitsSecondNotFound(retry bool, processErr error, event *storage.WebhookEvent, now time.Time) bool {
+	return retry && errors.Is(processErr, errCloseCleanupPRNotFound) && refusalIsUncharged(event, now)
 }
 
 // closedPRIsGone reports whether a failed live read of a closed PR means the

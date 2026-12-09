@@ -2,14 +2,15 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
-
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,17 +122,146 @@ func TestDurablePRClosedChargesARejectedLiveRead(t *testing.T) {
 	require.Len(t, store.failed, 1)
 }
 
-// GitHub answers 404 for the closed PR: the PR or its repository is gone, so
-// the PR can never reopen there. Cleanup proceeds as for a closed PR, releases
-// the lock, deletes the PR's plan check state, and completes the delivery.
-func TestDurablePRClosedCleansUpWhenGitHubNoLongerHasThePR(t *testing.T) {
-	store, lockStore, checkStore := driveDurableCloseAgainstGitHub(t, time.Minute, "", http.StatusNotFound)
+// closeAnswer is how GitHub answers one live read of the closed PR: with an
+// HTTP error status, or with the PR in the given state.
+type closeAnswer struct {
+	status  int
+	prState string
+}
 
-	assert.Equal(t, []string{"orders"}, lockStore.released)
-	assert.Equal(t, 1, checkStore.deleteCalls)
-	require.Len(t, store.completed, 1)
-	require.Empty(t, store.failed)
+// prClosedGitHubAnswering serves octocat/hello-world#1 with the given answers
+// in order, one per live read, and repeats the last answer after that. The
+// counter reports how many live reads cleanup issued.
+func prClosedGitHubAnswering(t *testing.T, answers ...closeAnswer) (*fakeClientFactory, *atomic.Int32) {
+	t.Helper()
+	client, mux := setupGitHubServer(t)
+	reads := &atomic.Int32{}
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		answer := answers[min(int(reads.Add(1))-1, len(answers)-1)]
+		if answer.status != 0 {
+			w.WriteHeader(answer.status)
+			return
+		}
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"number": 1,
+			"state":  answer.prState,
+			"head":   map[string]any{"sha": "live-head-sha", "ref": "feature"},
+		}))
+	})
+	return &fakeClientFactory{client: ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")}, reads
+}
+
+// durableCloseDriver drives successive claims of one unmerged close delivery
+// against one lock store and one check store, so a test can see what each
+// claim released across the delivery's retries.
+type durableCloseDriver struct {
+	h      *Handler
+	store  *scriptedWebhookEventStore
+	locks  *prClosedLockStore
+	checks *prClosedCheckStore
+}
+
+func newDurableCloseDriver(t *testing.T, factory *fakeClientFactory) *durableCloseDriver {
+	t.Helper()
+	store := newScriptedWebhookEventStore()
+	d := &durableCloseDriver{
+		store:  store,
+		locks:  &prClosedLockStore{locks: []*storage.Lock{prClosedLock("orders")}},
+		checks: &prClosedCheckStore{},
+	}
+	st := &durableClosedTestStorage{webhookEvents: store, locks: d.locks, applies: &prClosedApplyStore{}, checks: d.checks}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	service := api.New(st, &api.ServerConfig{}, nil, logger)
+	d.h = NewHandler(service, factory, nil, logger, WithDurableWebhookDispatch(), WithInsecureSkipSignatureVerification())
+	d.h.durableWebhookRetryJitterOverride = func(time.Duration) time.Duration { return 0 }
+	return d
+}
+
+// claim drives one claim of the delivery, received a minute ago, whose row
+// carries lastError from the claim before it. A refunded deferral leaves the
+// row with no spent attempts, so the claim starts from none.
+func (d *durableCloseDriver) claim(t *testing.T, lastError string) {
+	t.Helper()
+	event := durableClosedEventWithMerged(false)
+	event.ReceivedAt = time.Now().Add(-time.Minute)
+	event.LastError = lastError
+	d.store.queueMu.Lock()
+	d.store.queue = append(d.store.queue, event)
+	d.store.queueMu.Unlock()
+	require.True(t, d.h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0"))
+}
+
+// GitHub answers 404 for the closed PR on a first claim: that could be a
+// mistaken answer for a PR that still exists, so the delivery goes back to the
+// inbox without spending an attempt, with the answer recorded on the row, and
+// releases and deletes nothing. A second claim that is told the same finds the
+// PR gone for good, so cleanup proceeds as for a closed PR: it releases the
+// lock, deletes the PR's plan check state, and completes the delivery.
+func TestDurablePRClosedCleansUpWhenGitHubAnswersNotFoundOnTwoClaims(t *testing.T) {
+	factory, reads := prClosedGitHubAnswering(t, closeAnswer{status: http.StatusNotFound})
+	d := newDurableCloseDriver(t, factory)
+
+	d.claim(t, "")
+
+	assert.Empty(t, d.locks.releasedRows, "the first not found answer releases no lock")
+	assert.Equal(t, 0, d.checks.deleteCalls, "the first not found answer deletes no check state")
+	require.Empty(t, d.store.completed)
+	require.Empty(t, d.store.failed, "the first not found answer must not spend an attempt")
+	require.Empty(t, d.store.failedPermanent)
+	require.Len(t, d.store.failedUncharged, 1)
+	deferral := <-d.store.failedUncharged
+	require.NotNil(t, deferral.retryAfter)
+	assert.WithinDuration(t, time.Now().Add(durableWebhookRetryBaseDelay), *deferral.retryAfter, 5*time.Second,
+		"the second claim comes after the base retry delay")
+	assert.Contains(t, deferral.errMsg, errCloseCleanupPRNotFound.Error(),
+		"the row records that a not found answer was seen")
+
+	d.claim(t, deferral.errMsg)
+
+	assert.Equal(t, []string{"orders"}, d.locks.released)
+	assert.Equal(t, 1, d.checks.deleteCalls)
+	require.Len(t, d.store.completed, 1)
+	require.Empty(t, d.store.failed)
+	require.Empty(t, d.store.failedUncharged)
+	assert.Equal(t, int32(2), reads.Load(), "each claim reads the live PR once")
+}
+
+// GitHub answers 404 on a first claim, then shows the PR open on the next: the
+// not found answer was mistaken and the PR reopened. The second claim acts on
+// the PR's real state, so the PR keeps its lock and check state, and the
+// delivery completes without cleanup.
+func TestDurablePRClosedKeepsStateWhenPRExistsAfterAFirstNotFound(t *testing.T) {
+	factory, _ := prClosedGitHubAnswering(t, closeAnswer{status: http.StatusNotFound}, closeAnswer{prState: "open"})
+	d := newDurableCloseDriver(t, factory)
+
+	d.claim(t, "")
+	require.Len(t, d.store.failedUncharged, 1)
+	deferral := <-d.store.failedUncharged
+
+	d.claim(t, deferral.errMsg)
+
+	assert.Empty(t, d.locks.releasedRows, "a reopened PR keeps its lock")
+	assert.Equal(t, 0, d.checks.deleteCalls, "a reopened PR keeps its check state")
+	require.Len(t, d.store.completed, 1)
+	require.Empty(t, d.store.failed)
+	require.Empty(t, d.store.failedUncharged)
+}
+
+// A first not found answer for a delivery that has outlived the uncharged
+// window spends an attempt like any other failure, so the deferral can never be
+// rescheduled without bound. The row still records the answer, so the next
+// claim that is told the same cleans up.
+func TestDurablePRClosedChargesAFirstNotFoundPastTheUnchargedWindow(t *testing.T) {
+	factory, _ := prClosedGitHub(t, "", http.StatusNotFound)
+	store, lockStore, checkStore := driveDurableClose(t, unchargedRefusalWindow+time.Minute, 0, factory, io.Discard)
+
+	assert.Empty(t, lockStore.releasedRows)
+	assert.Equal(t, 0, checkStore.deleteCalls)
 	require.Empty(t, store.failedUncharged)
+	require.Len(t, store.failed, 1)
+	failure := <-store.failed
+	require.NotNil(t, failure.retryAfter, "the delivery stays retryable")
+	assert.Contains(t, failure.errMsg, errCloseCleanupPRNotFound.Error())
 }
 
 // installationTokenError is how a request reaches the caller when GitHub
