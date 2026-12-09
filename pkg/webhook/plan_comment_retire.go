@@ -33,6 +33,12 @@ type planCommentSlot struct {
 	// PlanIDs names the stored plans the comment renders, which are recorded
 	// as shown once the comment posts.
 	PlanIDs []string
+	// UnlessNewerPlanThan, when set, is the stored plan the comment renders,
+	// and the comment posts only while no plan of the same database and
+	// environment stored after it has begun posting its own comment. A plan
+	// that a newer one made obsolete then never posts last and retires the
+	// newer comment (see newerPlanBeganPosting).
+	UnlessNewerPlanThan *storage.Plan
 }
 
 // environmentScope canonicalizes the slot's environments (sorted,
@@ -102,6 +108,9 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 			"repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType,
 			"head_sha", slot.HeadSHA)
 		h.postComment(repo, pr, installationID, body)
+		return
+	}
+	if slot.UnlessNewerPlanThan != nil && h.newerPlanBeganPosting(ctx, slot.UnlessNewerPlanThan) {
 		return
 	}
 
