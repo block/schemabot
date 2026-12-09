@@ -2408,6 +2408,7 @@ func (c *LocalClient) enginePlanRequest(req *ternv1.PlanRequest, database string
 		GroupedExecution: groupedExecution,
 		IgnoreTables:     req.GetIgnoreTables(),
 		DropTables:       req.GetDropTables(),
+		Target:           req.GetTarget(),
 	}
 }
 
