@@ -1,10 +1,15 @@
 // Package pendingdrops implements the pending drops quarantine for dropped
-// MySQL tables.
+// tables.
 //
-// Instead of executing DROP TABLE, the Spirit engine renames the table into a
-// _pending_drops database with a timestamp prefix. The table keeps its data and
-// can be recovered with a manual RENAME TABLE until the cleaner removes it
-// after the retention period.
+// Instead of executing DROP TABLE, the Spirit engine renames a MySQL table
+// into a _pending_drops database with a timestamp prefix. The table keeps its
+// data and can be recovered with a manual RENAME TABLE until the cleaner
+// removes it after the retention period.
+//
+// A PostgreSQL table is quarantined in a schema of its own instead, named by
+// QuarantineSchemaName, so it keeps its own name and the names of the indexes
+// and sequences that move with it, and two quarantined tables of one name
+// never collide.
 package pendingdrops
 
 import (
@@ -12,6 +17,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -24,8 +30,10 @@ const (
 	// cleaner drops them permanently.
 	DefaultRetention = 7 * 24 * time.Hour
 
-	// tableNameLengthLimit is MySQL's maximum table name length.
-	tableNameLengthLimit = 64
+	// QuarantineSchemaPrefix starts the name of every PostgreSQL quarantine
+	// schema, ahead of the timestamp prefix ParseQuarantineSchemaTimestamp
+	// reads.
+	QuarantineSchemaPrefix = "_pending_drops_"
 
 	// timestampLen is the length of the timestamp prefix in quarantined table
 	// names: "YYYYMMDDHHmmSSmmm_" = 18 characters.
@@ -43,6 +51,23 @@ const (
 	disambiguatorHashLen = 8
 )
 
+// nameLimit is the longest name a database stores, and how it measures a
+// name against it.
+type nameLimit struct {
+	max    int
+	length func(string) int
+}
+
+var (
+	// mysqlTableNameLimit is MySQL's maximum table name length, counted in
+	// characters.
+	mysqlTableNameLimit = nameLimit{max: 64, length: utf8.RuneCountInString}
+	// postgresNameLimit is PostgreSQL's maximum identifier length
+	// (NAMEDATALEN - 1), counted in bytes; the server truncates a longer
+	// name without an error.
+	postgresNameLimit = nameLimit{max: 63, length: func(s string) int { return len(s) }}
+)
+
 // TableName returns the quarantine table name for a dropped table, capped at
 // MySQL's 64-character limit. The timestamp prefix is UTC and records when the
 // table was quarantined so the cleaner can compute its age from the name alone.
@@ -54,10 +79,43 @@ const (
 // their leading characters still get different quarantine names.
 func TableName(schemaName, tableName string, now time.Time) string {
 	prefix := timestampPrefix(now)
-	if utf8.RuneCountInString(prefix)+utf8.RuneCountInString(tableName) > tableNameLengthLimit {
+	if mysqlTableNameLimit.length(prefix+tableName) > mysqlTableNameLimit.max {
 		return disambiguatedTableName(prefix, schemaName, tableName, 0)
 	}
 	return prefix + tableName
+}
+
+// QuarantineSchemaName returns the name of the schema a dropped PostgreSQL
+// table is quarantined in: QuarantineSchemaPrefix, the UTC timestamp prefix
+// TableName uses, and the table's name, capped at PostgreSQL's 63-byte
+// identifier limit. ParseQuarantineSchemaTimestamp reads the time back.
+//
+// Attempt 0 is that name whenever it fits. A name too long to fit, and every
+// later attempt, is shortened as TableName shortens a MySQL name and ends in
+// a hash of the source schema and full table name, one more hash character
+// per attempt, so a caller whose first name is already taken (the same table
+// name in another schema, quarantined in the same millisecond) asks for the
+// next attempt and gets a different name. Shortening never splits a
+// multibyte character.
+func QuarantineSchemaName(schemaName, tableName string, now time.Time, attempt int) string {
+	prefix := QuarantineSchemaPrefix + timestampPrefix(now)
+	if attempt == 0 && postgresNameLimit.length(prefix+tableName) <= postgresNameLimit.max {
+		return prefix + tableName
+	}
+	return disambiguatedName(prefix, schemaName, tableName, attempt, postgresNameLimit)
+}
+
+// ParseQuarantineSchemaTimestamp extracts the quarantine time from a schema
+// name produced by QuarantineSchemaName. It returns false for a name that
+// does not start with QuarantineSchemaPrefix followed by a valid timestamp
+// prefix; the cleaner must never drop such a schema, since its age, and
+// whose it is, are unknown.
+func ParseQuarantineSchemaTimestamp(name string) (time.Time, bool) {
+	rest, ok := strings.CutPrefix(name, QuarantineSchemaPrefix)
+	if !ok {
+		return time.Time{}, false
+	}
+	return ParseTimestamp(rest)
 }
 
 // timestampPrefix is the "YYYYMMDDHHmmSSmmm_" prefix for now, in UTC.
@@ -66,16 +124,22 @@ func timestampPrefix(now time.Time) string {
 	return fmt.Sprintf("%s%03d_", now.Format(timestampBaseFormat), now.Nanosecond()/int(time.Millisecond))
 }
 
-// disambiguatedTableName returns prefix, then as much of tableName as fits,
-// then "_" and a hash of the source schema and full table name, capped at
-// MySQL's 64-character limit. Each later attempt consumes one more hex
-// character of the hash until the prefix and hash alone fill the limit, after
-// which attempts salt the hash instead, so every attempt yields a distinct
-// name. The same table, prefix, and attempt always produce the same name, and
-// the name still starts with the timestamp prefix ParseTimestamp reads.
+// disambiguatedTableName is disambiguatedName for a MySQL quarantine table
+// name, capped at MySQL's 64-character limit.
 func disambiguatedTableName(prefix, schemaName, tableName string, attempt int) string {
-	prefixLen := utf8.RuneCountInString(prefix)
-	maxHashLen := tableNameLengthLimit - prefixLen - len("_")
+	return disambiguatedName(prefix, schemaName, tableName, attempt, mysqlTableNameLimit)
+}
+
+// disambiguatedName returns prefix, then as much of tableName as fits, then
+// "_" and a hash of the source schema and full table name, capped at limit.
+// Each later attempt consumes one more hex character of the hash until the
+// prefix and hash alone fill the limit, after which attempts salt the hash
+// instead, so every attempt yields a distinct name. The same table, prefix,
+// and attempt always produce the same name, and the name still starts with
+// prefix. tableName is cut at a character boundary.
+func disambiguatedName(prefix, schemaName, tableName string, attempt int, limit nameLimit) string {
+	prefixLen := limit.length(prefix)
+	maxHashLen := limit.max - prefixLen - len("_")
 	hashInput := schemaName + "\x00" + tableName
 	hashLen := disambiguatorHashLen + attempt
 	if hashLen > maxHashLen {
@@ -84,12 +148,12 @@ func disambiguatedTableName(prefix, schemaName, tableName string, attempt int) s
 	}
 	sum := sha256.Sum256([]byte(hashInput))
 	suffix := "_" + hex.EncodeToString(sum[:])[:hashLen]
-	maxTableLen := tableNameLengthLimit - prefixLen - len(suffix)
+	maxTableLen := limit.max - prefixLen - len(suffix)
 	tableRunes := []rune(tableName)
-	if len(tableRunes) > maxTableLen {
-		tableName = string(tableRunes[:maxTableLen])
+	for limit.length(string(tableRunes)) > maxTableLen {
+		tableRunes = tableRunes[:len(tableRunes)-1]
 	}
-	return prefix + tableName + suffix
+	return prefix + string(tableRunes) + suffix
 }
 
 // ParseTimestamp extracts the quarantine time from a table name produced by
