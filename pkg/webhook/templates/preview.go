@@ -1486,6 +1486,11 @@ func PreviewCommentPlanRolloutTargetRows() string {
 // target n holds the database as schema shop_n and runs its own plan: a new
 // table and an index drop, which is unsafe.
 func previewPlanRolloutTargetRows(total int) string {
+	return RenderPlanComment(planRolloutTargetRowsData(total))
+}
+
+// planRolloutTargetRowsData is the plan previewPlanRolloutTargetRows renders.
+func planRolloutTargetRowsData(total int) PlanCommentData {
 	changes := func(n int) []KeyspaceChangeData {
 		return []KeyspaceChangeData{{
 			Keyspace: fmt.Sprintf("shop_%03d", n),
@@ -1514,7 +1519,7 @@ func previewPlanRolloutTargetRows(total int) string {
 			UnsafeChanges: unsafe,
 		})
 	}
-	return RenderPlanComment(PlanCommentData{
+	return PlanCommentData{
 		Database:         "shop",
 		SchemaName:       "shop_001",
 		Environment:      "production",
@@ -1542,7 +1547,7 @@ func previewPlanRolloutTargetRows(total int) string {
 				},
 			}},
 		},
-	})
+	}
 }
 
 // PreviewCommentPlanRolloutDistinctPlans renders a plan comment for a rollout of

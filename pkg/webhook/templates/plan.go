@@ -1043,7 +1043,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// When the unsafe warning below lists every attributed table, the
 	// attribution rides on those findings instead of a section of its own, so
 	// each change is explained once.
-	unsafeShown := data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && data.disclosesUnsafeChanges()
+	unsafeShown := data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && data.disclosesUnsafeChanges() && !targetPlansListedByRow(data, budget)
 	attributionNotes, attributionFolded := unsafeAttributionNotes(data, unsafeShown && attributionStillActionable(data))
 	if len(data.AttributedChanges) > 0 && attributionStillActionable(data) && !attributionFolded {
 		writeAttributedChanges(&sb, data.AttributedChanges)
@@ -3798,13 +3798,14 @@ func writeTargetPlanRows(sb *strings.Builder, data PlanCommentData, plans []Depl
 		if !g.Primary {
 			group.BlockedChanges = g.BlockedChanges
 		}
-		changes := SummarizeChanges(group)
-		if unsafe := targetGroupUnsafeCount(data, g); unsafe > 0 {
-			changes += fmt.Sprintf(" · %d unsafe", unsafe)
-		}
+		summary := SummarizeChanges(group)
 		schemas := tableCellText(strings.Join(inlineCodeList(planNamespaces(group.Changes)), ", "))
 		plan := tableCellText(inlineCode(targetPlanID(g, data)))
 		for _, member := range g.Members {
+			changes := summary
+			if unsafe := targetUnsafeFindingCount(data, g, member); unsafe > 0 {
+				changes += fmt.Sprintf(" · %d unsafe", unsafe)
+			}
 			fmt.Fprintf(sb, "| %s | %s | %s | %s |\n", tableCellText(inlineCode(member)), schemas, tableCellText(changes), plan)
 		}
 	}
@@ -3815,7 +3816,7 @@ func writeTargetPlanRows(sb *strings.Builder, data PlanCommentData, plans []Depl
 		}
 		writeTargetGroupHeading(sb, level+"#", g.Members, changingTargetCount(data.DeploymentDrift))
 		if g.Primary {
-			writeExistingCopies(sb, data)
+			writePrimaryExistingCopies(sb, data, g)
 		}
 		if len(g.BlockedChanges) > 0 {
 			writeBlockedChanges(sb, g.BlockedChanges, budget)
@@ -3827,15 +3828,33 @@ func writeTargetPlanRows(sb *strings.Builder, data PlanCommentData, plans []Depl
 	}
 }
 
-// targetGroupUnsafeCount counts the unsafe changes a target group's plan
-// carries: the primary plan's own and those its other targets add for the
-// primary target's group, and the group's own for any other.
-func targetGroupUnsafeCount(data PlanCommentData, g DeploymentPlanGroup) int {
-	count := len(g.unsafeBeyondPrimaryPlan())
-	if g.Primary && data.HasUnsafeChanges {
-		count += len(data.UnsafeChanges)
+// targetUnsafeFindingCount counts the unsafe findings one target's own plan
+// carries, as the unsafe warning counts them. Targets that share DDL can
+// still differ in what is unsafe, since each verdict is read from that
+// target's schema, so the primary target counts the primary plan's findings
+// and every other target counts its group's findings that name it.
+func targetUnsafeFindingCount(data PlanCommentData, g DeploymentPlanGroup, target string) int {
+	if g.Primary && len(g.Members) > 0 && target == g.Members[0] {
+		if !data.HasUnsafeChanges {
+			return 0
+		}
+		return countUnsafeFindings(data.UnsafeChanges)
 	}
-	return count
+	var own []UnsafeChangeData
+	for _, c := range g.UnsafeChanges {
+		// A change every member carries names no targets.
+		if len(c.Targets) == 0 || slices.Contains(c.Targets, target) {
+			own = append(own, c)
+		}
+	}
+	return countUnsafeFindings(own)
+}
+
+// targetPlansListedByRow reports whether a rollout's target plans render as
+// one row per target. Rows count unsafe findings but do not list them, so no
+// disclosure may fold into findings the comment does not show.
+func targetPlansListedByRow(data PlanCommentData, budget *ddlBlockBudget) bool {
+	return RendersTargetPlans(data.DeploymentDrift) && !budget.listsTargetPlans()
 }
 
 // targetGroupHasRowDisclosures reports whether a target group listed by row
@@ -3899,10 +3918,7 @@ func writeTargetDiscardedCopies(sb *strings.Builder, data PlanCommentData, g Dep
 // findings carry the same attribution notes the plan-wide warning would, since
 // the attribution section folds into them on the same condition.
 func writePrimaryTargetDisclosures(sb *strings.Builder, data PlanCommentData, g DeploymentPlanGroup) {
-	if hasExistingCopies(data) && !headedByItself(data.DeploymentDrift, g) {
-		fmt.Fprintf(sb, "On target %s:\n\n", inlineCode(g.Members[0]))
-	}
-	writeExistingCopies(sb, data)
+	writePrimaryExistingCopies(sb, data, g)
 	if !data.disclosesUnsafeChanges() {
 		return
 	}
@@ -3915,6 +3931,16 @@ func writePrimaryTargetDisclosures(sb *strings.Builder, data PlanCommentData, g 
 		notes, _ := unsafeAttributionNotes(data, data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && attributionStillActionable(data))
 		writeUnsafeWarning(sb, unsafe, notes, data.DatabaseType, data.IsMySQL, !data.applyInstructionCarriesDropSteps())
 	}
+}
+
+// writePrimaryExistingCopies writes the copies already on the primary target
+// under its group. They are read from the primary alone, so under a heading
+// that names several targets they name the one that holds them.
+func writePrimaryExistingCopies(sb *strings.Builder, data PlanCommentData, g DeploymentPlanGroup) {
+	if hasExistingCopies(data) && !headedByItself(data.DeploymentDrift, g) {
+		fmt.Fprintf(sb, "On target %s:\n\n", inlineCode(g.Members[0]))
+	}
+	writeExistingCopies(sb, data)
 }
 
 // headedByItself reports whether a target group renders under a heading that
@@ -5670,7 +5696,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	// Destructive changes to tables another pull request owns — resolved per
 	// environment, since the task history that attributes them is per
 	// environment.
-	unsafeShown := plan.HasUnsafeChanges && len(plan.UnsafeChanges) > 0
+	unsafeShown := plan.HasUnsafeChanges && len(plan.UnsafeChanges) > 0 && !targetPlansListedByRow(*plan, budget)
 	attributionNotes, attributionFolded := unsafeAttributionNotes(*plan, unsafeShown)
 	if len(plan.AttributedChanges) > 0 && !attributionFolded {
 		writeAttributedChanges(sb, plan.AttributedChanges)

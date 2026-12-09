@@ -2,6 +2,7 @@ package templates
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -888,4 +889,37 @@ func TestPlanCommentListsTargetsByRowWhenTheirSectionsDoNotFit(t *testing.T) {
 		"the copy applying discards on us/shop_007 is still disclosed under its target")
 	assert.Contains(t, body, "Add `--allow-unsafe` to confirm 200 unsafe changes on `orders`")
 	assert.NotContains(t, body, "This comment was too large to post")
+}
+
+// A rollout listed by row still tells each target apart. The primary target's
+// group holds two targets that share its DDL, but only the second finds two
+// columns of `orders` unsafe to drop, so the rows count each target's own
+// findings. The copy already on the primary target names that target under
+// the group's heading. A change that undoes another open PR's work keeps its
+// own section, since rows count unsafe findings without listing them.
+func TestPlanCommentRowsKeepEachTargetsOwnDisclosures(t *testing.T) {
+	data := planRolloutTargetRowsData(200)
+	drop := UnsafeChangeData{Table: "legacy", Reason: "drops the table and all of its rows", ChangeType: "drop"}
+	data.Repository = "acme/orders"
+	data.UnsafeChanges = []UnsafeChangeData{drop}
+	data.AttributedChanges = []AttributedChangeData{{Table: "legacy", Repository: "acme/orders", PullRequest: 4790}}
+	data.DiscardedCopies = []ExistingCopyData{{
+		Namespace: "shop_001", Tables: []string{"orders"}, Reason: "statement_differs", Age: "3h 12m",
+		Statement: "ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`)",
+	}}
+	drift := data.DeploymentDrift
+	drift.Plans[0].Members = []string{"us/shop_001", "us/shop_002"}
+	drift.Plans[0].UnsafeChanges = []UnsafeChangeData{drop, {
+		Table:   "orders",
+		Reason:  "DROP COLUMN discards the column's data; DROP COLUMN discards the column's data",
+		Targets: []string{"us/shop_002"},
+	}}
+	drift.Plans = slices.Delete(drift.Plans, 1, 2)
+
+	body := RenderPlanComment(data)
+	require.Contains(t, body, "| Target | Schemas | Changes | Plan |", "the rollout is listed by row")
+	assert.Contains(t, body, "| `us/shop_001` | `shop_001` | 1 create, 1 alter · 1 unsafe | `plan_001` |")
+	assert.Contains(t, body, "| `us/shop_002` | `shop_001` | 1 create, 1 alter · 3 unsafe | `plan_001` |")
+	assert.Contains(t, body, "On target `us/shop_001`:\n\n⚠️ **Applying destroys work in progress**")
+	assert.Contains(t, body, "**Check before applying**: 1 destructive change SchemaBot cannot attribute to this PR")
 }
