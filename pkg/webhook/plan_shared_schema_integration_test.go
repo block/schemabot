@@ -234,8 +234,8 @@ func TestE2EAutoPlanRefusesSharedSchemaMissingIgnoreEntry(t *testing.T) {
 	}, sharedSchemaBaseFiles)
 
 	body := p.open(t)
-	assert.Contains(t, body, `"`+sharedSchemaShardedDB+`" declares "refunds" in namespace "shop_0", which "`+sharedSchemaUnshardedDB+`" shares on target "shop-001"`)
-	assert.Contains(t, body, `Add "refunds" to ignore_tables in schema/shop/schemabot.yaml`)
+	assert.Contains(t, body, "`"+sharedSchemaShardedDB+"` declares `refunds` in namespace `shop_0`, which `"+sharedSchemaUnshardedDB+"` shares on target \"shop-001\"")
+	assert.Contains(t, body, "Add `refunds` to ignore_tables in schema/shop/schemabot.yaml")
 	assert.Nil(t, p.production.planNamespaces, "production plans nothing while the ignore lists disagree")
 
 	byEnv := p.checksByEnv(t, sharedSchemaShardedDB)
@@ -297,7 +297,7 @@ func TestE2ESingleEnvPlanRefusesSharedSchemaMissingIgnoreEntry(t *testing.T) {
 			}))
 
 			body := p.comment(t, command)
-			assert.Contains(t, body, `Add "refunds" to ignore_tables in schema/shop/schemabot.yaml`)
+			assert.Contains(t, body, "Add `refunds` to ignore_tables in schema/shop/schemabot.yaml")
 			assert.Nil(t, p.production.planNamespaces, "production plans nothing while the ignore lists disagree")
 
 			byEnv := p.checksByEnv(t, sharedSchemaShardedDB)
@@ -330,7 +330,7 @@ func TestE2EAutoPlanFailsClosedWhenSharedSchemaPeerSourceIsNotAuthorized(t *test
 
 	body := p.open(t)
 	assert.Contains(t, body, "could not read the schema files of `"+sharedSchemaUnshardedDB+"`")
-	assert.Contains(t, body, `schema path "schema/shop" is not authorized for database "`+sharedSchemaUnshardedDB+`"`)
+	assert.Contains(t, body, "schema path \"schema/shop\" is not authorized for database `"+sharedSchemaUnshardedDB+"`")
 	assert.Nil(t, p.production.planNamespaces, "production plans nothing while the peer's source is refused")
 
 	byEnv := p.checksByEnv(t, sharedSchemaShardedDB)

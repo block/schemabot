@@ -9250,7 +9250,7 @@ schemabot apply -e staging
 
 *Applied by @jackjackbits at 2026-03-15 14:29:00 UTC*
 
-> ❌ **Error:** existing rows in &#34;orders&#34; hold `NULL` in column &#34;coupon_code&#34;, which `NOT NULL` does not allow. List them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`. Give each of them a value, then apply again
+> ❌ **Error:** existing rows in `orders` hold `NULL` in column `coupon_code`, which `NOT NULL` does not allow. List them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`. Give each of them a value, then apply again
 
 1 of 5 statements completed before failure.
 
