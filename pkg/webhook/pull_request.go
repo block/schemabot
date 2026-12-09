@@ -1424,9 +1424,8 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 // reads the PR live — a cached snapshot could predate a reopen — and answers
 // false, with the skip logged, when the PR is open again. Any state other than
 // open or closed is an error, so an unrecognized answer never authorizes
-// cleanup. A failed read never authorizes cleanup either, unless GitHub says
-// the PR, its repository, or the App's installation no longer exists, so the
-// PR can never reopen there (see closedPRLiveReadFailed). A merged PR cannot
+// cleanup. A failed read never authorizes cleanup either, not even a 404
+// (see closedPRLiveReadError). A merged PR cannot
 // reopen, so merged skips the read and costs no GitHub request. Otherwise the
 // cost is one request per close delivery attempt.
 func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, installationID int64, merged bool) (bool, error) {
@@ -1446,7 +1445,7 @@ func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, instal
 	// after the close this delivery carries.
 	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
-		return h.closedPRLiveReadFailed(repo, pr, installationID, err)
+		return false, &closedPRLiveReadError{repo: repo, pr: pr, err: err}
 	}
 	switch {
 	case prInfo.IsClosed():

@@ -148,7 +148,7 @@ func previewPostgresBlockedByViewPlanOutput() {
 		{ChangeType: "ALTER", TableName: "orders", DDL: `ALTER TABLE "public"."orders" ALTER COLUMN "total" TYPE numeric(12,2)`, Refused: true},
 	}
 	WriteSQLChanges(changes, schema.DialectPostgres)
-	reason := engine.BlockedCauseWithSteps(`statement for table "orders" is refused: it changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:`, []string{
+	reason := engine.BlockedCauseWithSteps(`statement for table "orders" is refused: it changes the type of a column that view "public"."order_totals" reads. Outside SchemaBot, in one transaction:`, []string{
 		"Drop the view.",
 		"Change the column.",
 		"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",

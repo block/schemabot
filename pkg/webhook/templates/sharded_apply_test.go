@@ -1215,18 +1215,18 @@ func TestRenderShardedApplySummaryComment_DivergentOutcomePromotesShardTable(t *
 			Shards: []ShardStatus{
 				{Shard: "-40", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
 				{Shard: "40-80", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
-				{Shard: "80-c0", Emoji: "⊘", Label: "cancelled", State: state.ApplyOperation.Cancelled},
-				{Shard: "c0-", Emoji: "⊘", Label: "cancelled", State: state.ApplyOperation.Cancelled},
+				{Shard: "80-c0", Emoji: "🚫", Label: "cancelled", State: state.ApplyOperation.Cancelled},
+				{Shard: "c0-", Emoji: "🚫", Label: "cancelled", State: state.ApplyOperation.Cancelled},
 			},
 			Cells: []ShardCell{mutesCell("-40"), mutesCell("40-80"), mutesCell("80-c0"), mutesCell("c0-")},
 		}},
 	})
 
-	assert.Contains(t, summary, "**`mutes`**: ⊘ Cancelled — applied on 2 of 4 shards")
+	assert.Contains(t, summary, "**`mutes`**: 🚫 Cancelled — applied on 2 of 4 shards")
 	assert.NotContains(t, summary, "(not started)", "the change is live on the landed shards")
 	assert.Contains(t, summary, "| Shard | Status |", "divergent outcomes promote the per-shard table")
 	assert.Contains(t, summary, "| `-40` | ✅ completed |")
-	assert.Contains(t, summary, "| `80-c0` | ⊘ cancelled |")
+	assert.Contains(t, summary, "| `80-c0` | 🚫 cancelled |")
 }
 
 // A failure in one keyspace promotes every keyspace's per-shard status table:

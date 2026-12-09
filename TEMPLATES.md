@@ -1244,7 +1244,7 @@ ALTER TABLE orders
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `users`: changes the type of a column that view "public"."user_emails" reads; outside SchemaBot, in one transaction:
+- `users`: changes the type of a column that view "public"."user_emails" reads. Outside SchemaBot, in one transaction:
   1. Drop the view.
   2. Change the column.
   3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
@@ -1284,7 +1284,7 @@ CREATE INDEX CONCURRENTLY posts_title_trgm
 ```
 
 ⛔ **Cannot apply**: 1 change the engine refuses to execute
-- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet; reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
+- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table, which SchemaBot's PostgreSQL support does not run yet. Reach the same schema without rewriting the table, such as a new column filled in batches, or make this change outside SchemaBot
   - The other 2 statements on `posts` are not refused.
 
 📋 **Plan**: **1** table to alter, **1** index to create, **1** change refused
@@ -1771,7 +1771,7 @@ ALTER TABLE orders
 ---
 
 **⛔ Apply rejected**: 1 planned change the engine refuses to execute
-- `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked; add the column without the constraint and apply it, then add the constraint with a name as its own change
+- `users`: adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change
   - the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again
 
 </details>
@@ -4781,7 +4781,7 @@ Options: ⏸️ Defer Cutover
 📋 Plan: 1 change refused
 
 ⛔ Cannot apply: 1 change the engine refuses to execute
-  - orders: changes the type of a column that view "public"."order_totals" reads; outside SchemaBot, in one transaction:
+  - orders: changes the type of a column that view "public"."order_totals" reads. Outside SchemaBot, in one transaction:
       1. Drop the view.
       2. Change the column.
       3. Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.
@@ -13533,7 +13533,7 @@ schemabot apply -e staging
 
 #### Keyspace `cdb_resolute_sharded`
 
-**`mutes`**: ⊘ Cancelled — applied on 2 of 4 shards
+**`mutes`**: 🚫 Cancelled — applied on 2 of 4 shards
 
 ```sql
 ALTER TABLE `mutes`

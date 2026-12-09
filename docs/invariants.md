@@ -775,9 +775,8 @@ or remove one in an environment the database no longer has, only while no apply 
 the block decided against the row as stored under its row lock (`BlockStaleStartedApply`), and the
 apply completion that keeps that block rather than writing it away (`CompleteForApply`, both in
 `pkg/storage/internal/sqlstore/checks.go`);
-close and reopen handlers release nothing while GitHub's answer about the PR is unknown, and treat a
-PR GitHub reports as no longer existing as closed (`pkg/webhook/pull_request.go`,
-`pkg/webhook/pr_close_github_outage.go`); and the
+close and reopen handlers release nothing while GitHub's answer about the PR is unknown, a 404
+included (`pkg/webhook/pull_request.go`, `pkg/webhook/pr_close_github_outage.go`); and the
 guard block a narrowed apply writes, which keeps a reconciliation block in place instead of replacing
 it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGuardBlock` in
 `pkg/storage/internal/sqlstore/checks.go`).
@@ -1932,7 +1931,8 @@ left, a table's ETA, and the watch view's running timers agree. *Enforced:* the 
 and its rules (`pkg/glyph`), the shared bar and its colors (`pkg/ui`), the shared duration
 formatter (`FormatHumanDuration` in `pkg/ui`, pinned by `TestDurationsReadTheSameOnEverySurface`
 and, for the watch view's timers, `TestWatchModel_TimersReadAsHumanDurations`),
-the shared rollup (`pkg/presentation`), and a custom analyzer run by the pre-commit hook that blocks a commit
+the shared rollup (`pkg/presentation`), the shared cancelled reading (`ReadCancelledTask` in
+`pkg/presentation`, pinned by `TestShardedCancelledTableReadsTheSameOnEverySurface`), and a custom analyzer run by the pre-commit hook that blocks a commit
 introducing a severity glyph as a literal outside its home package
 (`pkg/analyzers/severityglyphs`, `scripts/lint-fix.sh`).
 
