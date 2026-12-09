@@ -234,6 +234,10 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentApplyPlanUnsafe())
 	case PreviewCommentApplyPlanDowngraded:
 		fmt.Print(webhooktemplates.PreviewCommentApplyPlanDowngraded())
+	case PreviewCommentApplyPlanGainedUnsafe:
+		fmt.Print(webhooktemplates.PreviewCommentApplyPlanGainedUnsafeChanges())
+	case PreviewCommentApplyPlanUnsafeUnchecked:
+		fmt.Print(webhooktemplates.PreviewCommentApplyPlanUnsafeConsentUnchecked())
 	case PreviewCommentApplyPlanChangeGateRefused:
 		fmt.Print(webhooktemplates.PreviewCommentApplyPlanChangeGateRefused())
 	case PreviewCommentApplyPlanRefusalUnposted:

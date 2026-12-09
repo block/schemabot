@@ -32,7 +32,7 @@ func TestEnginePlanBlocksADropOfAColumnAPublicationNames(t *testing.T) {
 	change := plan.Changes[0].TableChanges[0]
 	assert.Equal(t, "ALTER TABLE public.orders DROP note", change.DDL)
 	assert.Equal(t, engine.ExecutionModeBlocked, change.ExecutionMode)
-	assert.Equal(t, `statement for table "orders" is refused: it drops a column that publication "orders_pub" names in a column list or row filter, which PostgreSQL refuses; take the column out of the publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, then plan again`, change.ModeReason)
+	assert.Equal(t, `statement for table "orders" is refused: it drops a column that publication "orders_pub" names in a column list or row filter, which PostgreSQL refuses. Take the column out of the publication's column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE, then plan again`, change.ModeReason)
 }
 
 // A publication that names a column in its column list is created after the

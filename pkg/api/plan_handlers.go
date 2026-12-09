@@ -1330,7 +1330,7 @@ func (s *Service) normalizeExecutionVerdict(tc *ternv1.TableChange, database, de
 	)
 	// The quoted verdict is planner output, so the reason is neutralized like
 	// any other cause an engine composes from text it did not write.
-	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize; the change is blocked because SchemaBot cannot determine how the statement would run; ask your SchemaBot operators to upgrade SchemaBot", tc.ExecutionMode))
+	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize. The change is blocked because SchemaBot cannot tell how the statement would run. Ask whoever runs SchemaBot to upgrade it", tc.ExecutionMode))
 	tc.ExecutionMode = engine.ExecutionModeBlocked
 }
 

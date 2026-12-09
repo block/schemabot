@@ -392,7 +392,8 @@ needing manual remediation aborts the pass rather than leaving storage half-conv
 violated:* the first instance of a rolling deploy drops state the rest of the fleet is still
 reading: a table, a column, or an index the fleet's live queries plan around. *Enforced:* the
 per-dialect bootstrappers (`pkg/api/ensure_schema.go`, `pkg/api/ensure_schema_postgres.go`), over
-the unsafe verdict the engine's plan reports (`pkg/engine/spirit/spirit.go`) and the clause
+the verdict each engine's plan reports (`pkg/engine/spirit/spirit.go`, and `pkg/engine/postgres`, whose
+plan `planPostgresStorageConvergence` sorts into what runs and what is held) and the clause
 partition that reduces a flagged statement to its additions (`pkg/ddl/additive.go`), which the
 operator-facing storage schema surface reads rather than reimplements (`pkg/api/storage_schema.go`);
 the instance's own storage is the only target a remote caller can address, and the deployment's
@@ -775,10 +776,8 @@ or remove one in an environment the database no longer has, only while no apply 
 the block decided against the row as stored under its row lock (`BlockStaleStartedApply`), and the
 apply completion that keeps that block rather than writing it away (`CompleteForApply`, both in
 `pkg/storage/internal/sqlstore/checks.go`);
-close and reopen handlers release nothing while GitHub's answer about the PR is unknown, and treat a
-PR GitHub reports as no longer existing as closed only once a second claim of the delivery is told
-the same (`pkg/webhook/pull_request.go`,
-`pkg/webhook/pr_close_github_outage.go`); and the
+close and reopen handlers release nothing while GitHub's answer about the PR is unknown, a 404
+included (`pkg/webhook/pull_request.go`, `pkg/webhook/pr_close_github_outage.go`); and the
 guard block a narrowed apply writes, which keeps a reconciliation block in place instead of replacing
 it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGuardBlock` in
 `pkg/storage/internal/sqlstore/checks.go`).
@@ -1933,7 +1932,8 @@ left, a table's ETA, and the watch view's running timers agree. *Enforced:* the 
 and its rules (`pkg/glyph`), the shared bar and its colors (`pkg/ui`), the shared duration
 formatter (`FormatHumanDuration` in `pkg/ui`, pinned by `TestDurationsReadTheSameOnEverySurface`
 and, for the watch view's timers, `TestWatchModel_TimersReadAsHumanDurations`),
-the shared rollup (`pkg/presentation`), and a custom analyzer run by the pre-commit hook that blocks a commit
+the shared rollup (`pkg/presentation`), the shared cancelled reading (`ReadCancelledTask` in
+`pkg/presentation`, pinned by `TestShardedCancelledTableReadsTheSameOnEverySurface`), and a custom analyzer run by the pre-commit hook that blocks a commit
 introducing a severity glyph as a literal outside its home package
 (`pkg/analyzers/severityglyphs`, `scripts/lint-fix.sh`).
 
@@ -1984,8 +1984,15 @@ when they read differently (`TestInFlightTableReadsTheSameOnEverySurface` in
 `pkg/cmd/internal/templates`), with `TestEnginesListsEveryEngineConstant` in `pkg/storage` keeping
 that list complete. Its sharded counterpart (`TestShardedInFlightTableReadsTheSameOnEverySurface`)
 covers a table copying across shards in the CLI, the sharded apply comment, and the apply status
-comment. These tests prove the surfaces read the same facts alike; which facts an engine reports is
-pinned by that engine's own progress tests.
+comment. A sharded table's status, when every shard it is known to run on has finished its copy, is
+read once too (`ShardedTableStatuses` in `pkg/presentation/task_rollup.go`), and
+`TestSharedCutoverTableReadsTheSameInTheCLIAndThePRComment` renders one progress response through
+the CLI and the apply status comment, while
+`TestSharedCutoverTableReadsTheSameFromStoredTasksAndFromProgress` in `pkg/webhook` holds the comment
+built from stored tasks to the same reading. A table on one shard or one target lists none under it
+on either surface (`ListsEachPart` in `pkg/presentation/part_listing.go`, pinned by
+`TestATableOnOneShardListsNoShardsOnEverySurface`). These tests prove the surfaces read the same
+facts alike; which facts an engine reports is pinned by that engine's own progress tests.
 
 ### UX-9: A sharded apply's failed shards read the same on every surface
 
@@ -2017,6 +2024,20 @@ the change's statements (`writeLabeledPlanDDLBlocks` in `pkg/webhook/templates/p
 `pkg/cmd/internal/templates/plan.go`), and a test that renders a statement carrying every kind of
 callout through both surfaces and fails when one lands inside the SQL
 (`TestPlanSQLHoldsOnlyStatements` in `pkg/cmd/internal/templates`).
+
+### UX-11: A plan comment an apply acted on stays on the PR
+
+A superseded plan comment is deleted only when no apply acted on it. An apply acts on a plan
+comment when it is made from the comment's own commit, or at a later commit while that comment was
+still the plan the PR showed for the apply's environment: the newest comment of the database,
+neither collapsed nor deleted at the time, whose environments include it. A comment an apply acted
+on is collapsed at most, so the PR keeps the plan its author saw before the apply ran. Doubt
+resolves toward keeping the comment: when a record SchemaBot needs cannot be read, it leaves the
+comment as it is, and when recorded times cannot order the comment, the apply and a newer comment,
+it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned`, called
+from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through
+(`pkg/webhook/plan_comment_retire.go`), and the scenarios in
+`pkg/webhook/plan_comment_retire_integration_test.go`.
 
 ## Recovery (RC)
 
@@ -2215,8 +2236,21 @@ Unsafe changes (error-severity lint findings such as table and column drops) blo
 `--allow-unsafe`. Changes that destroy work already done on the target, such as discarding an
 unfinished row copy, require the operator to confirm the specific consequences disclosed to
 them. The re-plan that runs just before execution re-checks that verdict, so a plan that changed
-after the confirmation stops rather than running something the operator never saw. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
-(`pkg/api/plan_handlers.go`, `pkg/webhook/apply_gating.go`, `pkg/webhook/apply_execute.go`), including the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
+after the confirmation stops rather than running something the operator never saw. An opt-in
+covers only the unsafe changes of the plan it was given against: the confirmation a paused apply
+offers carries the opt-in forward only when a comparison of its primary target's plan with that
+plan found no unsafe change that plan lacked. Otherwise it names each new one the comparison found
+and asks for the opt-in again, as it also does when no comparison could be made. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
+(`pkg/api/plan_handlers.go`, `pkg/webhook/apply_gating.go`, `pkg/webhook/apply_execute.go`), including
+`apply-confirm` judging unsafe changes by its own `--allow-unsafe` alone (`blockUnsafeWithoutOptIn`
+in `pkg/webhook/apply_member_work.go`, called from `executeApply`) and every paused comment
+leaving the flag out of its `apply-confirm` unless a comparison proved its plan has no unsafe
+change the plan the flag was given against lacked (`withholdsUnsafeConsent` and
+`reasksUnsafeConsent` in `pkg/webhook/templates/plan.go`), the comparison being made against the
+plan the PR showed (`unsafeChangesNotShown` in `pkg/webhook/apply_pr_plan_drift.go`, called from
+`applyCommandCore` in `pkg/webhook/apply_handlers.go`) and against the plan an apply was started
+from or confirmed against (`compareUnsafeConsent`, called from `postAutoConfirmDowngrade` in
+`pkg/webhook/apply_execute.go`), the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
 primary target's included, is what the confirmation, or the comment an automatic apply posted,
 was given against and carries no consequence it did not disclose (`confirmedConvergedTargetRound`, `confirmationCoversPrimaryTarget`, `confirmationCoversMemberWork` and `memberWorkRefusal` in
 `pkg/webhook/apply_member_work.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDiscardedCopies`, `rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout

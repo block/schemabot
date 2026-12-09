@@ -1790,6 +1790,13 @@ storage:
   schema_dsn: "env:SCHEMABOT_SCHEMA_DSN" # DDL on the storage database
 ```
 
+On PostgreSQL, the schema user also needs `CREATE` on the storage database
+whenever the live storage differs from the storage schema files: after an
+upgrade that changes them, and also after an index was dropped by hand or left
+invalid by a failed build. SchemaBot plans the convergence in a scratch schema
+that it creates and drops. Grant it permanently rather than only for upgrades,
+or a plain restart can fail.
+
 `schema_dsn` is used only to read and converge the storage schema: at startup,
 through the storage schema API, and by the `schemabot storage` commands. The
 pool never dials it. It accepts the same `env:` and `file:` references as
@@ -3174,9 +3181,12 @@ replacement; the current commit's own plan answers instead.
 By default, a superseded plan comment no apply ever acted on is deleted from
 the PR timeline outright — its DDL never ran and is reproducible from the
 commit it was rendered at, so on a busy PR the comment is pure noise. A
-superseded comment whose commit produced an apply is minimized (collapsed as
+superseded comment an apply acted on is minimized (collapsed as
 **Outdated**) rather than deleted, keeping the record of what ran expandable
-on the PR.
+on the PR. An apply acts on a comment when it runs from the comment's commit,
+or when it runs at a later commit while that comment was still the plan the
+PR showed for the apply's environment, as happens after a push that changes
+no schema file.
 
 A server can opt out to a minimize-based policy instead, which applies to
 every repository it manages:
@@ -3186,12 +3196,12 @@ delete_unactioned_plan_comments: false
 ```
 
 Under this policy, a superseded comment is minimized and stays expandable on
-GitHub — with one safety hold: a plan comment whose commit produced an apply is
-never minimized, even after new pushes. That comment is the record of what
+GitHub — with one safety hold: a plan comment an apply acted on is never
+minimized, even after new pushes. That comment is the record of what
 actually ran against the database, and it stays visible until an operator
 reconciles the apply.
 
-Unactioned means exactly that: no apply ran from the comment's commit. It says
+Unactioned means exactly that: no apply acted on the comment. It says
 nothing about human engagement — a comment people reacted to or linked
 elsewhere is still deleted if its plan never became an apply. And unlike
 minimizing, deletion is irreversible: the comment's reactions are lost, any
