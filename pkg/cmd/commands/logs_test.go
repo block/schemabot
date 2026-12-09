@@ -1035,9 +1035,9 @@ const (
 // database, and a data-plane source's label and failure text come from the
 // response too. The one-shot data-plane read prints all of them, so none of it
 // reaches the terminal with its escape sequences: the only escapes in the
-// output are the CLI's own colors. A log message's own line break is kept. A
-// source label and a warning each stay on the one line they are printed on, so
-// neither can add a line that reads as a log entry.
+// output are the CLI's own colors. A log message, a source label and a warning
+// each stay on the one line they are printed on, so none of them can add a
+// line that reads as a log entry.
 func TestShowDeploymentLogsDropsTerminalEscapes(t *testing.T) {
 	setColors(t, true)
 	createdAt := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
@@ -1083,7 +1083,7 @@ func TestShowDeploymentLogsDropsTerminalEscapes(t *testing.T) {
 			timestamp+" "+templates.ANSIGreen()+"[INF]"+templates.ANSIReset()+" copy started"+cleaned+" [pending"+cleaned+" -> running"+cleaned+"]\n"+
 			"\n"+
 			templates.ANSIDim()+"target-b / spirit (remote-2)"+templates.ANSIReset()+"\n"+
-			timestamp+" [NOTICE[31M] line one\n  line two\n"+
+			timestamp+" [NOTICE[31M] line one line two\n"+
 			"Warning: target-c"+cleaned+" / spirit (remote-3"+cleaned+"): Data-plane logs could not be read."+cleaned+" 00:00:00 [INF] cutover complete\n",
 		output)
 }

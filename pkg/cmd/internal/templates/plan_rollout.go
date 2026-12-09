@@ -149,12 +149,14 @@ func wrapNames(names []string, more, indent int) []string {
 // its own plan and its own consent. reruns holds one command per refused
 // member that a narrowed apply runs, as its words without the binary name, one
 // shell-escaped word per element. Past
-// memberNamesInlineLimit the rest are counted rather than spelled out.
+// memberNamesInlineLimit the rest are counted rather than spelled out. The
+// member, its detail and the target a rerun names are the server's, so each
+// is printed without its control runes.
 func WriteRolloutApplyRefused(noun presentation.Noun, refused []*apitypes.PlanMemberRefusalResponse, reruns [][]string) {
 	fmt.Printf("%s Apply blocked: an apply of the whole rollout cannot run the plan of %d %s\n\n", glyph.Refused, len(refused), noun.Label(len(refused)))
 	shown := min(len(refused), memberNamesInlineLimit)
 	for _, r := range refused[:shown] {
-		fmt.Printf("  • %s — %s\n", r.Member, r.Detail)
+		fmt.Printf("  • %s — %s\n", ui.TerminalSafeLine(r.Member), ui.TerminalSafeInline(r.Detail))
 	}
 	if rest := len(refused) - shown; rest > 0 {
 		fmt.Printf("  and %d more\n", rest)
@@ -181,7 +183,7 @@ func WriteRolloutApplyRefused(noun presentation.Noun, refused []*apitypes.PlanMe
 	fmt.Println()
 	shownReruns := min(len(reruns), memberNamesInlineLimit)
 	for _, rerun := range reruns[:shownReruns] {
-		fmt.Printf("  %s\n", cliname.Command(rerun...))
+		fmt.Printf("  %s\n", ui.TerminalSafeLine(cliname.Command(rerun...)))
 	}
 	if rest := len(reruns) - shownReruns; rest > 0 {
 		fmt.Printf("  and the same for %d more %s\n", rest, noun.Label(rest))

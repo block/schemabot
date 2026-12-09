@@ -629,7 +629,7 @@ func isRetryableFollowFailure(err error) bool {
 
 // printLogs formats and prints log entries. An entry's level, message and
 // states are relayed from the engine and the database, so control runes are
-// removed from them, and a state stays on the entry's line; the colors around
+// removed from them, and each entry stays on one line; the colors around
 // the timestamp and the level are the CLI's own and are added afterwards.
 func printLogs(logs []*client.LogEntry) {
 	for _, log := range logs {
@@ -646,8 +646,10 @@ func printLogs(logs []*client.LogEntry) {
 			msg = fmt.Sprintf("%s [%s -> %s]", msg, ui.TerminalSafeLine(log.OldState), ui.TerminalSafeLine(log.NewState))
 		}
 
-		// Print formatted log line
-		fmt.Printf("%s%s%s %s %s\n", templates.ANSIDim(), ts, templates.ANSIReset(), level, ui.TerminalSafe(msg))
+		// One row per entry, as the PR comment's log section prints it, so a
+		// line break in the message cannot start a row that looks like
+		// another entry.
+		fmt.Printf("%s%s%s %s %s\n", templates.ANSIDim(), ts, templates.ANSIReset(), level, ui.TerminalSafeInline(msg))
 	}
 }
 

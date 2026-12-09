@@ -112,8 +112,8 @@ func setEveryField(v reflect.Value, name string, value any) {
 }
 
 // hostileMultilineText is hostileServerText for a field a renderer prints
-// across lines on purpose, such as a statement, a diff, an error message or a
-// log message, where the line break is kept. It clears with "[3J" where
+// across lines on purpose, such as a statement, a diff or an error message,
+// where the line break is kept. It clears with "[3J" where
 // hostileServerText clears with "[2J", so a kept break here is told apart from
 // one leaked out of a value that belongs on one line.
 const hostileMultilineText = "x\x1b]8;;evil\x07\x1b[3J\r\n\u009b\u202ey"
@@ -448,7 +448,6 @@ func TestHumanOutputDropsTerminalEscapesFromServerText(t *testing.T) {
 			for _, entry := range source.Logs {
 				// Metadata is raw JSON, which the filler cannot make valid.
 				entry.Metadata = nil
-				entry.Message = hostileMultilineText
 			}
 		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -657,6 +656,27 @@ func hostilePlan(engine string, withErrors, rollout bool, fields map[string]any)
 	return result
 }
 
+// numberTableChanges gives each planned change of the plan a statement of its
+// own, and a reason of its own when reasons is set, so a refused table lists
+// its statements: several under the one reason they share, or one under each
+// reason.
+func numberTableChanges(result *apitypes.PlanResponse, reasons bool) *apitypes.PlanResponse {
+	var changes []*apitypes.TableChangeResponse
+	for _, sc := range result.Changes {
+		changes = append(changes, sc.TableChanges...)
+	}
+	for _, sp := range result.Shards {
+		changes = append(changes, sp.Changes...)
+	}
+	for i, t := range changes {
+		t.DDL = fmt.Sprintf("%s %d", hostileMultilineText, i)
+		if reasons {
+			t.ModeReason = fmt.Sprintf("%s %d", hostileServerText, i)
+		}
+	}
+	return result
+}
+
 // Every human-readable surface the CLI prints a plan, an apply's control
 // results, locks, stored plans or logs on reaches the terminal without the
 // control runes of the text the server sent: schema text from the PR (table
@@ -673,20 +693,36 @@ func TestTerminalOutputDropsControlRunesFromServerText(t *testing.T) {
 	for _, engine := range []string{"spirit", "planetscale"} {
 		for _, isApply := range []bool{false, true} {
 			unsafe := map[string]any{"IsUnsafe": true, "ChangeType": "drop_table"}
+			// An unsafe change with no reason is named by its change type.
+			unsafeWithoutReason := map[string]any{"IsUnsafe": true, "UnsafeReason": ""}
 			refused := map[string]any{"ExecutionMode": "blocked"}
+			direct := map[string]any{"ExecutionMode": "direct"}
 			// shows is a line the case's branch prints, so the case fails if
 			// the plan stops reaching that branch.
 			for name, variant := range map[string]struct {
 				plan  func() *apitypes.PlanResponse
 				shows string
 			}{
-				"errors":          {func() *apitypes.PlanResponse { return hostilePlan(engine, true, false, nil) }, "Errors:"},
-				"changes":         {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, nil) }, "📋 Plan:"},
-				"unsafe changes":  {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, unsafe) }, "Unsafe Changes Detected"},
-				"refused changes": {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, refused) }, "the engine refuses to execute"},
-				"rollout":         {func() *apitypes.PlanResponse { return hostilePlan(engine, false, true, nil) }, "📊 Table sizes:"},
-				"rollout unsafe":  {func() *apitypes.PlanResponse { return hostilePlan(engine, false, true, unsafe) }, "Unsafe Changes Detected"},
-				"rollout errors":  {func() *apitypes.PlanResponse { return hostilePlan(engine, true, true, nil) }, "need attention"},
+				"errors":                          {func() *apitypes.PlanResponse { return hostilePlan(engine, true, false, nil) }, "Errors:"},
+				"changes":                         {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, nil) }, "📋 Plan:"},
+				"unsafe changes":                  {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, unsafe) }, "Unsafe Changes Detected"},
+				"unsafe changes without a reason": {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, unsafeWithoutReason) }, "Unsafe Changes Detected"},
+				"refused changes":                 {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, refused) }, "the engine refuses to execute"},
+				"refused statements": {func() *apitypes.PlanResponse {
+					return numberTableChanges(hostilePlan(engine, false, false, refused), false)
+				}, "the engine refuses to execute"},
+				"refused statements with a reason each": {func() *apitypes.PlanResponse {
+					return numberTableChanges(hostilePlan(engine, false, false, refused), true)
+				}, "the engine refuses to execute"},
+				"direct changes": {func() *apitypes.PlanResponse { return hostilePlan(engine, false, false, direct) }, "Direct execution:"},
+				// Sizes from two namespaces name each table with its namespace.
+				"rollout": {func() *apitypes.PlanResponse {
+					result := hostilePlan(engine, false, true, nil)
+					result.Rollout.TableSizes[1].Namespace = hostileServerText + "b"
+					return result
+				}, "📊 Table sizes:"},
+				"rollout unsafe": {func() *apitypes.PlanResponse { return hostilePlan(engine, false, true, unsafe) }, "Unsafe Changes Detected"},
+				"rollout errors": {func() *apitypes.PlanResponse { return hostilePlan(engine, true, true, nil) }, "need attention"},
 			} {
 				if isApply && strings.Contains(variant.shows, "Unsafe") {
 					// An apply prints its own consent prompt for unsafe changes.
@@ -709,6 +745,64 @@ func TestTerminalOutputDropsControlRunesFromServerText(t *testing.T) {
 				require.ErrorIs(t, err, ErrSilent)
 			})
 		}
+	}
+
+	// One refused member's change its engine refuses, and one a narrowed
+	// apply runs, so the rerun lines print the server's target.
+	renderers["apply refused for a rollout's members"] = func(t *testing.T) string {
+		plan := hostilePlan("spirit", false, true, nil)
+		plan.Rollout.Refused[0].Reason = apitypes.PlanMemberBlocked
+		plan.Rollout.Refused[1].Reason = apitypes.PlanMemberNeedsTarget
+		output := captureOutput(t, func() {
+			require.ErrorIs(t, blockRolloutApplyRefused(plan, plan.Rollout, "orders", "staging", "schema"), ErrSilent)
+		})
+		require.Contains(t, output, "Apply each other")
+		return output
+	}
+
+	// A failed request prints the error code as the server sent it, and a
+	// plan's failure names an environment the server listed. The database
+	// and the operation are the CLI's own, and the client cleans the message
+	// when it reads the answer.
+	renderers["plan request failure"] = func(t *testing.T) string {
+		apiErr := &client.APIError{Status: http.StatusConflict, ErrorCode: hostileServerText, Message: "refused"}
+		return captureOutput(t, func() {
+			require.True(t, outputPlanRequestError("orders", hostileServerText, apiErr))
+		})
+	}
+	renderers["schema pull failure"] = func(t *testing.T) string {
+		return captureOutput(t, func() {
+			templates.WriteSchemaPullFailure(templates.SchemaPullFailure{
+				Operation: "Pull", Database: "orders", Environment: "staging",
+				Status: http.StatusTooManyRequests, ErrorCode: hostileServerText, Message: "rate limited",
+			})
+		})
+	}
+
+	// Environments the server lists head their plans: one section each when
+	// the plans differ, and one combined heading when they match.
+	renderers["environments with different plans"] = func(t *testing.T) string {
+		return captureOutput(t, func() {
+			outputMultiEnvPlanResult(map[string]*apitypes.PlanResponse{
+				"staging":         hostilePlan("spirit", false, false, nil),
+				hostileServerText: hostilePlan("spirit", true, false, nil),
+			}, "orders", "schema")
+		})
+	}
+	renderers["environments with the same plan"] = func(t *testing.T) string {
+		plan := hostilePlan("spirit", false, false, nil)
+		return captureOutput(t, func() {
+			outputMultiEnvPlanResult(map[string]*apitypes.PlanResponse{
+				"staging": plan, "production": plan, hostileServerText: plan,
+			}, "orders", "schema")
+		})
+	}
+
+	// The excluded namespaces include the live ones the plan reports.
+	renderers["ignored namespaces"] = func(t *testing.T) string {
+		return captureOutput(t, func() {
+			templates.WriteIgnoredNamespaces([]string{hostileServerText, hostileServerText}, nil)
+		})
 	}
 
 	renderers["lint"] = func(t *testing.T) string {
@@ -796,6 +890,12 @@ func TestTerminalOutputDropsControlRunesFromServerText(t *testing.T) {
 			response := hostile[apitypes.PlansResponse]()
 			response.StartingAfter = ""
 			response.HasMore = hasMore
+			// A count above zero prints its change operation.
+			for _, plan := range response.Plans {
+				for op := range plan.ChangeCounts {
+					plan.ChangeCounts[op] = 2
+				}
+			}
 			endpoint := serveHostileJSON(t, "/api/plans", response)
 			return captureOutput(t, func() {
 				require.NoError(t, (&PlansCmd{}).Run(&Globals{Endpoint: endpoint}))
@@ -805,9 +905,6 @@ func TestTerminalOutputDropsControlRunesFromServerText(t *testing.T) {
 
 	renderers["logs"] = func(t *testing.T) string {
 		entries := *hostile[[]*client.LogEntry]()
-		for _, entry := range entries {
-			entry.Message = hostileMultilineText
-		}
 		return captureOutput(t, func() { printLogs(entries) })
 	}
 

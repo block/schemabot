@@ -677,9 +677,10 @@ func lintMembers(members []string, noun presentation.Noun, total int) string {
 	}
 }
 
-// WriteEnvironmentHeader writes an environment section header.
+// WriteEnvironmentHeader writes an environment section header. The name can
+// be one the server lists, so it is printed without its control runes.
 func WriteEnvironmentHeader(env string) {
-	fmt.Printf("%s%s%s\n", ANSIBold(), cases.Title(language.English).String(env), ANSIReset())
+	fmt.Printf("%s%s%s\n", ANSIBold(), cases.Title(language.English).String(ui.TerminalSafeLine(env)), ANSIReset())
 }
 
 // WriteNoChanges writes the no changes message.
@@ -707,7 +708,7 @@ func WriteErrors(errors []string) {
 // entry) — the namespaces they name are fully reconciled.
 func WriteIgnoredNamespaces(ignored, unmatched []string) {
 	if len(ignored) > 0 {
-		fmt.Printf(glyph.Info+"  Namespaces excluded by ignore_namespaces: %s\n", strings.Join(ignored, ", "))
+		fmt.Printf(glyph.Info+"  Namespaces excluded by ignore_namespaces: %s\n", ui.TerminalSafeLine(strings.Join(ignored, ", ")))
 	}
 	for _, entry := range unmatched {
 		fmt.Printf(glyph.Attention+"  ignore_namespaces entry %q matched no namespace and excluded nothing\n", entry)
@@ -926,13 +927,15 @@ func BlockedChangeCount(changes []BlockedChange) string {
 
 // BlockedChangeLines lists changes one bullet per table, "- <table>: <cause>",
 // with each further cause on its own indented line, since each needs its
-// own fix. A cause's steps are numbered beneath the line that names it.
+// own fix. A cause's steps are numbered beneath the line that names it. A
+// statement is the schema file's, so its control and bidi runes are removed
+// before it is clamped to a line.
 func BlockedChangeLines(changes []BlockedChange) []string {
 	var lines []string
 	for _, c := range changes {
 		table := blockedChangeLabel(c)
 		if len(c.Statements) == 1 {
-			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(c.Statements[0]))
+			table = fmt.Sprintf("%s (%s)", table, ui.ClampStatement(ui.TerminalSafeInline(c.Statements[0])))
 		}
 		if len(c.Causes) == 0 {
 			lines = append(lines, "- "+table)
@@ -948,7 +951,7 @@ func BlockedChangeLines(changes []BlockedChange) []string {
 		// line, so the reader can tell which of the table's are refused.
 		if len(c.Statements) > 1 {
 			for _, statement := range c.Statements {
-				lines = append(lines, "  - "+ui.ClampStatement(statement))
+				lines = append(lines, "  - "+ui.ClampStatement(ui.TerminalSafeInline(statement)))
 			}
 		}
 		if c.Unrefused > 0 {

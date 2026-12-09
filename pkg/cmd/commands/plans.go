@@ -236,7 +236,7 @@ func planChangeSummary(p *apitypes.PlanSummaryResponse) string {
 	if total > 0 {
 		var ops []string
 		for _, op := range orderedChangeOperations(p.ChangeCounts) {
-			ops = append(ops, fmt.Sprintf("%d %s", p.ChangeCounts[op], op))
+			ops = append(ops, fmt.Sprintf("%d %s", p.ChangeCounts[op], ui.TerminalSafeLine(op)))
 		}
 		parts = append(parts, strings.Join(ops, ", "))
 	}
