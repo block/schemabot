@@ -302,7 +302,12 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 		data.ErrorMessage = firstOperationError(data.Operations)
 	}
 
-	for _, tbl := range result.Tables {
+	shardedRows := make([]presentation.ShardedTableRow, len(result.Tables))
+	for i, tbl := range result.Tables {
+		shardedRows[i] = presentation.ProgressTableRow(tbl, state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)))
+	}
+	shownStatuses := presentation.ShardedTableStatuses(shardedRows)
+	for i, tbl := range result.Tables {
 		tp := TableProgress{
 			TableName:  ui.TerminalSafeLine(tbl.TableName),
 			Deployment: ui.TerminalSafeLine(tbl.Deployment),
@@ -313,7 +318,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			// Raw: formatProgressDDLForDialect drops control runes after the
 			// formatter, which decodes escapes in literals.
 			DDL:                 tbl.DDL,
-			Status:              state.NormalizeTaskStatus(ui.TerminalSafeLine(tbl.Status)),
+			Status:              shownStatuses[i],
 			RowsCopied:          tbl.RowsCopied,
 			RowsTotal:           tbl.RowsTotal,
 			RowsTotalPlanned:    tbl.RowsTotalPlanned,

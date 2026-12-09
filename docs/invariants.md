@@ -1931,7 +1931,8 @@ left, a table's ETA, and the watch view's running timers agree. *Enforced:* the 
 and its rules (`pkg/glyph`), the shared bar and its colors (`pkg/ui`), the shared duration
 formatter (`FormatHumanDuration` in `pkg/ui`, pinned by `TestDurationsReadTheSameOnEverySurface`
 and, for the watch view's timers, `TestWatchModel_TimersReadAsHumanDurations`),
-the shared rollup (`pkg/presentation`), and a custom analyzer run by the pre-commit hook that blocks a commit
+the shared rollup (`pkg/presentation`), the shared cancelled reading (`ReadCancelledTask` in
+`pkg/presentation`, pinned by `TestShardedCancelledTableReadsTheSameOnEverySurface`), and a custom analyzer run by the pre-commit hook that blocks a commit
 introducing a severity glyph as a literal outside its home package
 (`pkg/analyzers/severityglyphs`, `scripts/lint-fix.sh`).
 
@@ -1982,10 +1983,15 @@ when they read differently (`TestInFlightTableReadsTheSameOnEverySurface` in
 `pkg/cmd/internal/templates`), with `TestEnginesListsEveryEngineConstant` in `pkg/storage` keeping
 that list complete. Its sharded counterpart (`TestShardedInFlightTableReadsTheSameOnEverySurface`)
 covers a table copying across shards in the CLI, the sharded apply comment, and the apply status
-comment. A table on one shard or one target lists none under it on either surface
-(`ListsEachPart` in `pkg/presentation/part_listing.go`, pinned by
-`TestATableOnOneShardListsNoShardsOnEverySurface`). These tests prove the surfaces read the same facts alike; which facts an engine reports is
-pinned by that engine's own progress tests.
+comment. A sharded table's status, when every shard it is known to run on has finished its copy, is
+read once too (`ShardedTableStatuses` in `pkg/presentation/task_rollup.go`), and
+`TestSharedCutoverTableReadsTheSameInTheCLIAndThePRComment` renders one progress response through
+the CLI and the apply status comment, while
+`TestSharedCutoverTableReadsTheSameFromStoredTasksAndFromProgress` in `pkg/webhook` holds the comment
+built from stored tasks to the same reading. A table on one shard or one target lists none under it
+on either surface (`ListsEachPart` in `pkg/presentation/part_listing.go`, pinned by
+`TestATableOnOneShardListsNoShardsOnEverySurface`). These tests prove the surfaces read the same
+facts alike; which facts an engine reports is pinned by that engine's own progress tests.
 
 ### UX-9: A sharded apply's failed shards read the same on every surface
 

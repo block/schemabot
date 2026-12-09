@@ -88,7 +88,7 @@ type Client struct {
 
 	// appTransportBase is the transport requests signed with the App JWT go
 	// out on (the slug fetch, installation lookups, the installation list).
-	// Nil means http.DefaultTransport; WithAppTransport sets it, and tests set
+	// Nil means githubTransport; WithAppTransport sets it, and tests set
 	// it to answer without GitHub.
 	appTransportBase http.RoundTripper
 
@@ -156,7 +156,7 @@ func WithTrustedCheckAppSlugs(slugs []string) ClientOption {
 
 // WithAppTransport sets the transport that requests signed with the App
 // JWT go out on, such as the delivery log reads. Nil keeps
-// http.DefaultTransport.
+// githubTransport.
 func WithAppTransport(transport http.RoundTripper) ClientOption {
 	return func(c *Client) {
 		c.appTransportBase = transport
@@ -263,7 +263,7 @@ func NewClient(appID int64, privateKey []byte, logger *slog.Logger, opts ...Clie
 func (c *Client) appBaseTransport() http.RoundTripper {
 	base := c.appTransportBase
 	if base == nil {
-		base = http.DefaultTransport
+		base = githubTransport
 	}
 	return newGitHubRateLimitTransport(newGitHubMetricsTransport(base, 0, c.loadAppSlug))
 }
@@ -316,7 +316,7 @@ func (c *Client) fetchAppSlug(ctx context.Context) {
 // the metrics transport directly, because it reads the App and installation
 // identity for its cooldown telemetry from that transport.
 func newInstallationBaseTransport(installationID int64, appSlug func() string) http.RoundTripper {
-	return newGitHubRateLimitTransport(newGitHubMetricsTransport(http.DefaultTransport, installationID, appSlug))
+	return newGitHubRateLimitTransport(newGitHubMetricsTransport(githubTransport, installationID, appSlug))
 }
 
 // newInstallationTransport builds the transport an installation client sends

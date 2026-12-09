@@ -13533,7 +13533,7 @@ schemabot apply -e staging
 
 #### Keyspace `cdb_resolute_sharded`
 
-**`mutes`**: ⊘ Cancelled — applied on 2 of 4 shards
+**`mutes`**: 🚫 Cancelled — applied on 2 of 4 shards
 
 ```sql
 ALTER TABLE `mutes`
