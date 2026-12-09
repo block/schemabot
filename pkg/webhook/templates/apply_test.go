@@ -2292,7 +2292,7 @@ func TestRenderApplySummaryComment_Cancelled(t *testing.T) {
 		RequestedBy:  "aparajon",
 		State:        state.Apply.Cancelled,
 		Engine:       "PlanetScale",
-		ErrorMessage: "Concurrent index build cancelled; invalid index \"public\".\"orders_ref_idx\" was removed",
+		ErrorMessage: "Concurrent index build cancelled. Invalid index \"public\".\"orders_ref_idx\" was removed",
 		Tables: []TableProgressData{
 			{TableName: "orders", DDL: "ALTER TABLE `orders` ADD INDEX `idx_user_id` (`user_id`)", Status: "cancelled"},
 		},
@@ -2303,7 +2303,7 @@ func TestRenderApplySummaryComment_Cancelled(t *testing.T) {
 	assert.Contains(t, result, "## 🚫 Schema Change Cancelled")
 	assert.Contains(t, result, "cannot be resumed")
 	assert.Contains(t, result, "Open a new schema change")
-	assert.Contains(t, result, "Concurrent index build cancelled; invalid index &#34;public&#34;.&#34;orders_ref_idx&#34; was removed")
+	assert.Contains(t, result, "Concurrent index build cancelled. Invalid index &#34;public&#34;.&#34;orders_ref_idx&#34; was removed")
 	assert.NotContains(t, result, "schemabot start", "a cancelled change is permanent — no resume affordance")
 }
 

@@ -440,18 +440,45 @@ func TestRowCopyEstimateHelpers(t *testing.T) {
 // A code span's delimiter is one backtick longer than the longest run in the
 // name, and a name holding a backtick is padded on each side, so a backtick
 // at either edge cannot join the delimiter. A name without one keeps single
-// backticks.
+// backticks. Control and format characters are removed and whitespace runs,
+// line breaks included, collapse to one space, so a name stays on one line. A
+// name with nothing left is a span holding one space, since two bare backticks
+// read as literal text.
 func TestCodeSpanSizesDelimiterPastBacktickRuns(t *testing.T) {
 	for name, tc := range map[string]struct{ in, want string }{
-		"plain":           {"orders", "`orders`"},
-		"one inner":       {"a`b", "`` a`b ``"},
-		"run of two":      {"a``b", "``` a``b ```"},
-		"leading":         {"`a", "`` `a ``"},
-		"trailing":        {"a`", "`` a` ``"},
-		"backticks only":  {"``", "``` `` ```"},
-		"spaces and tick": {" a`b ", "``  a`b  ``"},
+		"plain":                    {"orders", "`orders`"},
+		"one inner":                {"a`b", "`` a`b ``"},
+		"run of two":               {"a``b", "``` a``b ```"},
+		"leading":                  {"`a", "`` `a ``"},
+		"trailing":                 {"a`", "`` a` ``"},
+		"backticks only":           {"``", "``` `` ```"},
+		"spaces and tick":          {" a`b ", "`` a`b ``"},
+		"empty":                    {"", "` `"},
+		"whitespace only":          {" \t\n ", "` `"},
+		"control and format only":  {"\u202e\x00\x1b[31m", "` `"},
+		"tabs and spaces collapse": {"a \t b", "`a b`"},
+		"newlines collapse":        {"a\nb\r\nc", "`a b c`"},
+		"fence line is flattened":  {"x\n```\n# injected", "```` x ``` # injected ````"},
+		"bidi override is removed": {"x\u202ey", "`xy`"},
+		"control char is removed":  {"or\x00ders\x07", "`orders`"},
+		"ANSI escape is removed":   {"\x1b[31morders\x1b[0m", "`orders`"},
+		"leading tick unpadded":    {"`x", "`` `x ``"},
 	} {
 		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, CodeSpan(tc.in)) })
+	}
+}
+
+// Untrusted text keeps its newlines and tabs but loses ANSI escapes, control
+// characters, and format characters such as bidi overrides.
+func TestStripControlText(t *testing.T) {
+	for name, tc := range map[string]struct{ in, want string }{
+		"plain":              {"orders", "orders"},
+		"newline and tab":    {"a\n\tb", "a\n\tb"},
+		"ANSI color":         {"\x1b[31mred\x1b[0m", "red"},
+		"control characters": {"a\x00b\x07c\r", "abc"},
+		"bidi override":      {"x\u202ey", "xy"},
+	} {
+		t.Run(name, func(t *testing.T) { assert.Equal(t, tc.want, StripControlText(tc.in)) })
 	}
 }
 
