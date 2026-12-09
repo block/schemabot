@@ -67,3 +67,59 @@ type PendingDropCopy struct {
 	Rows  int64 `json:"rows"`
 	Bytes int64 `json:"bytes"`
 }
+
+// PendingDropRestoreRequest asks to restore a drop on every target of the
+// environment that holds a copy of it. The database is read from the apply
+// that made the drop, never from the caller.
+type PendingDropRestoreRequest struct {
+	Environment string `json:"environment"`
+	// DropID names the drop, as the list reports it.
+	DropID string `json:"drop_id"`
+}
+
+// PendingDropRestoreResponse reports what a restore did on each target.
+type PendingDropRestoreResponse struct {
+	Database    string `json:"database"`
+	Environment string `json:"environment"`
+	DropID      string `json:"drop_id"`
+	// ApplyID is the apply whose drop was restored.
+	ApplyID string `json:"apply_id"`
+	// Complete is true when every copy the check found was restored. When it
+	// is false, the targets whose outcome is PendingDropRestoreNotRestored
+	// still hold their copy, and running the restore again restores them.
+	Complete bool                       `json:"complete"`
+	Targets  []PendingDropRestoreTarget `json:"targets"`
+}
+
+// PendingDropRestoreTarget is the outcome of a restore on one target.
+type PendingDropRestoreTarget struct {
+	Deployment string `json:"deployment,omitempty"`
+	Target     string `json:"target,omitempty"`
+	// Outcome is one of the PendingDropRestore values below.
+	Outcome string `json:"outcome"`
+	// Restored are the copies the target renamed back, as they were before
+	// the rename.
+	Restored []PendingDropCopy `json:"restored,omitempty"`
+	// NotRestored names the copy the target still holds, and Reason says why,
+	// when Outcome is PendingDropRestoreNotRestored.
+	NotRestored string `json:"not_restored,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	// LogRecordsKept names restored copies whose quarantine log records could
+	// not be deleted. The tables are restored, and the cleaner deletes the
+	// records after retention.
+	LogRecordsKept []string `json:"log_records_kept,omitempty"`
+}
+
+// The values of PendingDropRestoreTarget.Outcome.
+const (
+	// PendingDropRestoreRestored means the target renamed its copies back.
+	PendingDropRestoreRestored = "restored"
+	// PendingDropRestoreNoCopy means the target holds no copy of the drop:
+	// its copy expired, or the drop never reached it.
+	PendingDropRestoreNoCopy = "no_copy"
+	// PendingDropRestoreSameServer means the target reaches the server and
+	// schemas of another target in the list, which restored the copies once.
+	PendingDropRestoreSameServer = "same_server"
+	// PendingDropRestoreNotRestored means the target still holds a copy.
+	PendingDropRestoreNotRestored = "not_restored"
+)

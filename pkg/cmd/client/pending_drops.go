@@ -20,3 +20,19 @@ func ListPendingDrops(endpoint, database, environment string) (*apitypes.Pending
 	}
 	return &result, nil
 }
+
+// RestorePendingDrop renames every copy of a drop back to the table it was
+// dropped from, on every target of the database whose apply made it.
+func RestorePendingDrop(endpoint string, req apitypes.PendingDropRestoreRequest) (*apitypes.PendingDropRestoreResponse, error) {
+	if req.Environment == "" {
+		return nil, fmt.Errorf("environment is required")
+	}
+	if req.DropID == "" {
+		return nil, fmt.Errorf("a drop ID is required")
+	}
+	var result apitypes.PendingDropRestoreResponse
+	if err := doPostInto(endpoint, "/api/pending-drops/restore", req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
