@@ -259,7 +259,7 @@ func sanitizeCommentError(msg string) string {
 // redacts each reason before it counts it; the sanitizer the whole detail goes
 // through then has nothing left to lengthen.
 func RedactedReason(reason string, limit int) string {
-	reason = strings.TrimSpace(presentation.RedactConnectionDetails(presentation.StripControlText(reason)))
+	reason = strings.TrimSpace(presentation.RedactConnectionDetails(ui.StripControlText(reason)))
 	if runes := []rune(reason); len(runes) > limit {
 		reason = strings.TrimSpace(presentation.TrimPartialRedactionMarker(string(runes[:limit-1]))) + "…"
 	}
@@ -439,9 +439,9 @@ func escapeRelativeTimeDatetime(timestamp string) string {
 // writeDBEnvLine writes the **Database** | **Environment** metadata line.
 func writeDBEnvLine(sb *strings.Builder, database, environment string) {
 	if environment != "" {
-		fmt.Fprintf(sb, "**Database**: %s | **Environment**: %s\n", inlineCode(database), inlineCode(environment))
+		fmt.Fprintf(sb, "**Database**: %s | **Environment**: %s\n", ui.CodeSpan(database), ui.CodeSpan(environment))
 	} else {
-		fmt.Fprintf(sb, "**Database**: %s\n", inlineCode(database))
+		fmt.Fprintf(sb, "**Database**: %s\n", ui.CodeSpan(database))
 	}
 }
 
@@ -449,5 +449,5 @@ func writeDBLine(sb *strings.Builder, database string) {
 	if database == "" {
 		return
 	}
-	fmt.Fprintf(sb, "**Database**: %s\n", inlineCode(database))
+	fmt.Fprintf(sb, "**Database**: %s\n", ui.CodeSpan(database))
 }
