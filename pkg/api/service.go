@@ -261,6 +261,9 @@ type Service struct {
 	strandedReaperEvery  time.Duration
 	// operatorHeartbeatEvery overrides OperatorHeartbeatInterval in tests.
 	operatorHeartbeatEvery time.Duration
+	// dataPlaneDriverCapTimeout overrides dataPlaneDriverCapRefreshTimeout in
+	// tests.
+	dataPlaneDriverCapTimeout time.Duration
 	// operatorHeartbeatDeadline overrides operatorHeartbeatTimeout in tests.
 	operatorHeartbeatDeadline time.Duration
 	retryableExpiryEvery      time.Duration

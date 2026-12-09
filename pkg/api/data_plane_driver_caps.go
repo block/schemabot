@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/block/schemabot/pkg/storage"
@@ -14,6 +16,14 @@ import (
 // max_drivers_per_apply of every remote deployment. A deployment's cap changes
 // only when its configuration does, so the read is cheap and infrequent.
 const DataPlaneDriverCapInterval = time.Minute
+
+// dataPlaneDriverCapRefreshTimeout bounds one refresh of every remote
+// deployment's cap as a whole. The reads run at once, so a deployment that does
+// not answer costs the refresh this bound once rather than once per
+// deployment, and the first refresh at startup delays the first claims by at
+// most this much. A deployment that misses it is bounded by this server's cap
+// alone until a later refresh reads it.
+const dataPlaneDriverCapRefreshTimeout = RemoteDeploymentHealthCheckTimeout
 
 // deploymentCapKey identifies one deployment in one environment.
 type deploymentCapKey struct {
@@ -27,13 +37,57 @@ type deploymentCapKey struct {
 // A deployment whose report cannot be read keeps the cap it last reported,
 // and one that has never reported is bounded by this server's cap alone.
 func (s *Service) refreshDataPlaneDriverCaps(ctx context.Context) {
-	for _, target := range s.remoteDeploymentHealthTargets() {
-		if err := ctx.Err(); err != nil {
-			s.logger.Debug("data plane driver caps: refresh stopped because the context is done", "error", err)
-			return
-		}
-		s.refreshDataPlaneDriverCap(ctx, deploymentCapKey(target))
+	ctx, cancel := context.WithTimeout(ctx, s.dataPlaneDriverCapRefreshTimeout())
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, key := range s.dataPlaneDriverCapTargets() {
+		wg.Go(func() { s.refreshDataPlaneDriverCap(ctx, key) })
 	}
+	wg.Wait()
+}
+
+func (s *Service) dataPlaneDriverCapRefreshTimeout() time.Duration {
+	if s.dataPlaneDriverCapTimeout > 0 {
+		return s.dataPlaneDriverCapTimeout
+	}
+	return dataPlaneDriverCapRefreshTimeout
+}
+
+// dataPlaneDriverCapTargets lists every deployment whose cap the refresh
+// reads: each one the server config names an endpoint for, and each client an
+// embedder registered without one. refreshDataPlaneDriverCap skips the ones
+// that run on this plane's drivers.
+func (s *Service) dataPlaneDriverCapTargets() []deploymentCapKey {
+	seen := make(map[deploymentCapKey]bool)
+	var keys []deploymentCapKey
+	add := func(key deploymentCapKey) {
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	for _, target := range s.remoteDeploymentHealthTargets() {
+		add(deploymentCapKey(target))
+	}
+	s.ternMu.Lock()
+	registered := make([]string, 0, len(s.ternClients))
+	for key := range s.ternClients {
+		registered = append(registered, key)
+	}
+	s.ternMu.Unlock()
+	slices.Sort(registered)
+	for _, key := range registered {
+		// Clients are keyed "deployment/environment"; an environment name
+		// carries no slash, so the last one separates the two.
+		i := strings.LastIndex(key, "/")
+		if i < 0 {
+			s.logger.Warn("data plane driver caps: registered tern client key does not name a deployment and environment, so its cap is not read",
+				"key", key)
+			continue
+		}
+		add(deploymentCapKey{deployment: key[:i], environment: key[i+1:]})
+	}
+	return keys
 }
 
 func (s *Service) refreshDataPlaneDriverCap(ctx context.Context, key deploymentCapKey) {
@@ -53,6 +107,12 @@ func (s *Service) refreshDataPlaneDriverCap(ctx context.Context, key deploymentC
 		if errors.Is(ctx.Err(), context.Canceled) {
 			s.logger.Debug("data plane driver caps: read stopped because the context is done",
 				"deployment", key.deployment, "environment", key.environment, "error", err)
+			return
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			s.logger.Warn("data plane driver caps: deployment did not report its max_drivers_per_apply within the refresh timeout, so its last reported cap stays in force",
+				"deployment", key.deployment, "environment", key.environment,
+				"timeout", s.dataPlaneDriverCapRefreshTimeout().String(), "error", err)
 			return
 		}
 		s.logger.Warn("data plane driver caps: could not read the deployment's max_drivers_per_apply, so its last reported cap stays in force",

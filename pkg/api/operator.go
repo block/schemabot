@@ -103,7 +103,9 @@ func (s *Service) StartOperator(ctx context.Context) {
 	s.heartbeatDriverPool(driverCtx, server)
 
 	// Read every remote deployment's cap before any driver claims, so the
-	// first claims after a restart already hold each deployment to it.
+	// first claims after a restart already hold each deployment to it. The
+	// refresh has one overall timeout, so a deployment that does not answer
+	// delays startup by that bound at most, not by one per deployment.
 	s.refreshDataPlaneDriverCaps(driverCtx)
 
 	// Seed both occupancy gauges before any driver claims so the pool's
