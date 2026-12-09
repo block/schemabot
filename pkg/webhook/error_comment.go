@@ -164,6 +164,11 @@ func userFacingError(err error) string {
 	if message, ok := userFacingConfigNotAuthorizedError(err); ok {
 		return message
 	}
+	// A server with no storage cannot run the command however often it is
+	// run again, so the line asks for the setup.
+	if errors.Is(err, errStorageNotConfigured) {
+		return storageNotConfiguredMessage
+	}
 	// The cause is a storage failure the server logs with its identifiers.
 	if _, ok := errors.AsType[*api.DropTablesCheckError](err); ok {
 		return dropTablesCheckFailedMessage
@@ -289,7 +294,7 @@ func userFacingConfigNotAuthorizedError(err error) (string, bool) {
 // addresses. The caller logs that error with its identifiers.
 func userFacingRemoteUnavailableError(deployment, target string) string {
 	service, healthy := remoteServiceName(deployment, target)
-	return "SchemaBot could not reach the " + service + ". Run the command again once " + healthy + " is healthy; if it fails again, the SchemaBot server logs have the cause."
+	return "SchemaBot could not reach the " + service + ". " + rerunOnceHealthyAdvice(healthy)
 }
 
 // remoteUnavailableNotStartedMessage is the PR comment line for an apply or a
@@ -302,7 +307,14 @@ func remoteUnavailableNotStartedMessage(err error, operation string) string {
 		deployment, target = remoteErr.Deployment, remoteErr.Target
 	}
 	service, healthy := remoteServiceName(deployment, target)
-	return "SchemaBot could not reach the " + service + ", so the " + operation + " did not start. Run the command again once " + healthy + " is healthy; if it fails again, the SchemaBot server logs have the cause."
+	return "SchemaBot could not reach the " + service + ", so the " + operation + " did not start. " + rerunOnceHealthyAdvice(healthy)
+}
+
+// rerunOnceHealthyAdvice is rerunAdvice for a failure to reach a remote data
+// plane, which a rerun clears only once that data plane is healthy again.
+// healthy is how the sentence refers back to it.
+func rerunOnceHealthyAdvice(healthy string) string {
+	return "Run the command again once " + healthy + " is healthy; if it fails again, the SchemaBot server logs have the cause."
 }
 
 // remoteServiceName names the remote data plane SchemaBot tried to reach, as
