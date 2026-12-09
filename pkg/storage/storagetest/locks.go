@@ -836,6 +836,117 @@ func TestLocks(t *testing.T, h Harness) {
 		assert.Empty(t, stored.DisclosedCopies)
 	})
 
+	// A rollback pin is taken back only while no apply was stored from its plan:
+	// the apply ran from the pin, and a later confirm finds the apply through it.
+	t.Run("RollbackPinWithdrawalRefusedOncePlanConsumed", func(t *testing.T) {
+		ctx := t.Context()
+		const owner = "org/repo#123"
+		type withdrawal struct {
+			name string
+			run  func(store storage.Storage, database, pin string) (bool, error)
+			// releasesLock is true when a successful withdrawal deletes the
+			// lock, and false when the owner keeps it with the pin cleared.
+			releasesLock bool
+		}
+		for _, w := range []withdrawal{
+			{name: "ClearPendingPlanID", releasesLock: false, run: func(store storage.Storage, database, pin string) (bool, error) {
+				return store.Locks().ClearPendingPlanID(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
+			}},
+			{name: "ReleaseUnconsumedRollbackPin", releasesLock: true, run: func(store storage.Storage, database, pin string) (bool, error) {
+				return store.Locks().ReleaseUnconsumedRollbackPin(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
+			}},
+		} {
+			t.Run(w.name, func(t *testing.T) {
+				store := h.NewStorage(t)
+				pinRollback := func(database, planIdentifier string) (pin string, planID int64) {
+					t.Helper()
+					planID, err := store.Plans().Create(ctx, &storage.Plan{
+						PlanIdentifier: planIdentifier,
+						Database:       database,
+						DatabaseType:   storage.DatabaseTypeMySQL,
+						Deployment:     "default",
+						Repository:     "org/repo",
+						PullRequest:    123,
+						Environment:    "staging",
+						HeadSHA:        "sha_head",
+						CreatedAt:      time.Now().UTC().Truncate(time.Second),
+					})
+					require.NoError(t, err)
+					pin = storage.RollbackPendingPlanPrefix + planIdentifier
+					require.NoError(t, store.Locks().Acquire(ctx, &storage.Lock{
+						DatabaseName:    database,
+						DatabaseType:    storage.DatabaseTypeMySQL,
+						Repository:      "org/repo",
+						PullRequest:     123,
+						Owner:           owner,
+						PendingPlanID:   pin,
+						DisclosedCopies: []storage.DisclosedCopy{{Namespace: "app", Tables: []string{"events"}}},
+					}))
+					return pin, planID
+				}
+
+				// No apply was stored from the plan: the withdrawal goes through.
+				pin, _ := pinRollback("withdraw_unconsumed_db", "unconsumed_plan")
+				withdrawn, err := w.run(store, "withdraw_unconsumed_db", pin)
+				require.NoError(t, err)
+				assert.True(t, withdrawn)
+				stored, err := store.Locks().Get(ctx, "withdraw_unconsumed_db", storage.DatabaseTypeMySQL)
+				require.NoError(t, err)
+				if w.releasesLock {
+					assert.Nil(t, stored, "the lock is released")
+				} else {
+					require.NotNil(t, stored, "the owner keeps the lock")
+					assert.Empty(t, stored.PendingPlanID, "the pin is cleared")
+				}
+
+				// An apply was stored from the plan, in any state: the withdrawal
+				// is refused, names the apply, and leaves the lock and pin as they
+				// are, with the disclosure record the pin carries.
+				pin, planID := pinRollback("withdraw_consumed_db", "consumed_plan")
+				applyID, err := store.Applies().Create(ctx, &storage.Apply{
+					ApplyIdentifier:       "apply_from_consumed_plan",
+					ExpectedLockOwner:     owner,
+					ExpectedPendingPlanID: pin,
+					PlanID:                planID,
+					Database:              "withdraw_consumed_db",
+					DatabaseType:          storage.DatabaseTypeMySQL,
+					Repository:            "org/repo",
+					PullRequest:           123,
+					Environment:           "staging",
+					Deployment:            "default",
+					Engine:                storage.EngineSpirit,
+					State:                 state.Apply.Pending,
+				})
+				require.NoError(t, err)
+				for _, applyState := range []string{state.Apply.Pending, state.Apply.Completed} {
+					apply, err := store.Applies().Get(ctx, applyID)
+					require.NoError(t, err)
+					require.NotNil(t, apply)
+					apply.State = applyState
+					require.NoError(t, store.Applies().Update(ctx, apply))
+
+					withdrawn, err = w.run(store, "withdraw_consumed_db", pin)
+					require.ErrorIs(t, err, storage.ErrRollbackPlanAlreadyApplied, "apply state %s", applyState)
+					assert.Contains(t, err.Error(), "apply_from_consumed_plan")
+					assert.False(t, withdrawn)
+					stored, err = store.Locks().Get(ctx, "withdraw_consumed_db", storage.DatabaseTypeMySQL)
+					require.NoError(t, err)
+					require.NotNil(t, stored, "the lock stays held")
+					assert.Equal(t, pin, stored.PendingPlanID, "the pin the apply ran from stays")
+					assert.Len(t, stored.DisclosedCopies, 1, "the disclosure record stays")
+				}
+
+				// A caller whose observed pin no longer matches is a no-op, as
+				// for every pin-conditional write, whether or not its plan ran.
+				for _, stale := range []string{storage.RollbackPendingPlanPrefix + "stale_plan", storage.RollbackPendingPlanPrefix + "unconsumed_plan"} {
+					withdrawn, err = w.run(store, "withdraw_consumed_db", stale)
+					require.NoError(t, err, "stale pin %s", stale)
+					assert.False(t, withdrawn, "stale pin %s", stale)
+				}
+			})
+		}
+	})
+
 	t.Run("AcquireIfPendingPlanID", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

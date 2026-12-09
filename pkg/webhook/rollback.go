@@ -53,7 +53,9 @@ func (h *Handler) handleRollbackCommand(repo string, pr int, installationID int6
 //     (a missing apply ID, an apply not found, a non-owned environment, a gate
 //     block on the merits, a rollback from a merged PR, a source-apply guardrail rejection, a lock held by
 //     another PR, a typed deterministic plan-generation rejection, nothing to
-//     do, or a posted rollback plan). Untyped plan-generation failures, such
+//     do, a posted rollback plan, or a plan comment that failed to post after
+//     rollback-confirm had already started an apply from the plan, which keeps
+//     its pin). Untyped plan-generation failures, such
 //     as storage and remote-service failures, remain retryable. A
 //     source-apply validation failure is terminal only when it is a typed
 //     deterministic rejection or invariant violation; transient storage
@@ -418,7 +420,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 			h.logger.Error("failed to record the pinned rollback plan on the delivery; withdrawing the pin, which no later attempt could find",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "delivery_id", result.DeliveryID, "error", err)...)
 			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, lock, lockAcquiredByCommand)
-			return true, errors.Join(
+			return rollbackPlanNotShownOutcome(
 				fmt.Errorf("rollback command record plan %s on delivery %s %s#%d: %w", planResp.PlanID, result.DeliveryID, repo, pr, err),
 				withdrawErr)
 		}
@@ -453,7 +455,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 			h.logger.Error("failed to record that the rollback plan comment is being posted; withdrawing the pin so rollback-confirm cannot run a plan that was never shown",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
 			withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
-			return true, errors.Join(
+			return rollbackPlanNotShownOutcome(
 				fmt.Errorf("rollback command mark plan %s comment posting on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err),
 				withdrawErr)
 		}
@@ -486,7 +488,7 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 		h.logger.Error("failed to post the rollback plan comment the pinned rollback is confirmed against; withdrawing the pin so rollback-confirm cannot run a plan that was never shown",
 			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "error", err)...)
 		withdrawErr := h.withdrawUndisclosedRollbackPin(ctx, pinned, acquiredByCommand)
-		return true, errors.Join(
+		return rollbackPlanNotShownOutcome(
 			fmt.Errorf("rollback command post plan comment %s#%d database %s plan %s: %w", repo, pr, apply.Database, planID, err),
 			withdrawErr)
 	}
@@ -676,31 +678,55 @@ func (h *Handler) storedRollbackPlanComment(ctx context.Context, apply *storage.
 // failed to post. A lock this command acquired is released; a lock the PR
 // already held keeps its hold with the pin cleared. Both writes are
 // conditional on the lock still pinning this rollback, so a newer intent
-// pinned meanwhile is left alone.
+// pinned meanwhile is left alone, and on no apply having been stored from the
+// plan, so a rollback-confirm that already ran it keeps the pin its apply and
+// every later confirm find it through (ST-2). When storage refuses for that
+// reason the returned error matches storage.ErrRollbackPlanAlreadyApplied and
+// the lock is untouched.
 func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *storage.Lock, acquiredByCommand bool) error {
 	withdrawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
 	defer cancel()
 	locks := h.service.Storage().Locks()
+	var withdrawn bool
+	var err error
 	if acquiredByCommand {
-		released, err := locks.ReleaseIfPendingPlanID(withdrawCtx, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, pinned.PendingPlanID)
-		if err != nil {
-			return fmt.Errorf("release undisclosed rollback pin %s on database %s type %s owner %s: %w", pinned.PendingPlanID, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, err)
-		}
-		if !released {
-			h.logger.Info("kept the lock after a failed rollback plan comment because its pending intent changed",
-				"database", pinned.DatabaseName, "database_type", pinned.DatabaseType, "owner", pinned.Owner, "expected_pending_plan_id", pinned.PendingPlanID)
-		}
-		return nil
+		withdrawn, err = locks.ReleaseUnconsumedRollbackPin(withdrawCtx, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, pinned.PendingPlanID)
+	} else {
+		withdrawn, err = locks.ClearPendingPlanID(withdrawCtx, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, pinned.PendingPlanID)
 	}
-	cleared, err := locks.ClearPendingPlanID(withdrawCtx, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, pinned.PendingPlanID)
+	attrs := []any{"repo", pinned.Repository, "pr", pinned.PullRequest, "database", pinned.DatabaseName,
+		"database_type", pinned.DatabaseType, "owner", pinned.Owner, "expected_pending_plan_id", pinned.PendingPlanID,
+		"acquired_by_command", acquiredByCommand}
+	if errors.Is(err, storage.ErrRollbackPlanAlreadyApplied) {
+		h.logger.Warn("kept the rollback pin after a failed plan comment because rollback-confirm already started an apply from the plan; the pin stays for the confirms that find that apply",
+			append(attrs, "error", err)...)
+	}
 	if err != nil {
-		return fmt.Errorf("clear undisclosed rollback pin %s on database %s type %s owner %s: %w", pinned.PendingPlanID, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, err)
+		return fmt.Errorf("withdraw undisclosed rollback pin %s on database %s type %s owner %s: %w", pinned.PendingPlanID, pinned.DatabaseName, pinned.DatabaseType, pinned.Owner, err)
 	}
-	if !cleared {
-		h.logger.Info("kept the lock pin after a failed rollback plan comment because its pending intent changed",
-			"database", pinned.DatabaseName, "database_type", pinned.DatabaseType, "owner", pinned.Owner, "expected_pending_plan_id", pinned.PendingPlanID)
+	if !withdrawn {
+		h.logger.Info("kept the lock after a failed rollback plan comment because its pending intent changed", attrs...)
 	}
 	return nil
+}
+
+// rollbackPlanNotShownOutcome is the disposition for a rollback plan comment
+// that never reached the PR, once the pin it would have disclosed was
+// withdrawn. cause is the failure that stopped the comment, and withdrawErr is
+// the withdrawal's own result.
+//
+// A rollback-confirm that stored its apply from the plan first leaves the pin
+// in place, and the command has nothing left to retry: a re-drive would only
+// find that apply and complete, and the plan comment would be posted over a
+// rollback that is already running. That is the command's final state, so it
+// is not a failure to retry. Every other outcome is retryable, with a failed
+// withdrawal joined to cause so the disposition never claims a withdrawal that
+// did not happen.
+func rollbackPlanNotShownOutcome(cause, withdrawErr error) (bool, error) {
+	if errors.Is(withdrawErr, storage.ErrRollbackPlanAlreadyApplied) {
+		return false, nil
+	}
+	return true, errors.Join(cause, withdrawErr)
 }
 
 // rollbackPlanCommentData builds the rollback plan comment for the stored

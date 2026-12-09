@@ -590,3 +590,83 @@ func TestE2ERollbackFailedPostAfterLosingTheDeliveryLeavesThePin(t *testing.T) {
 	awaitCommentContaining(t, f.result, "## Schema Rollback Plan")
 	assert.Equal(t, 1, f.postedPlanComments())
 }
+
+// postedCommentsContaining counts the comments GitHub accepted whose body holds
+// want.
+func (f *rollbackRedriveFixture) postedCommentsContaining(want string) int {
+	f.result.postedMu.Lock()
+	defer f.result.postedMu.Unlock()
+	n := 0
+	for _, c := range f.result.postedComments {
+		if strings.Contains(c.Body, want) {
+			n++
+		}
+	}
+	return n
+}
+
+// An operator confirms the rollback after the attempt marked its plan comment
+// as being posted, and the post then fails. Rollback-confirm already stored its
+// apply from the pinned plan, so the attempt keeps the pin and the lock the
+// apply runs under, tells the PR nothing about a withdrawn plan, and completes
+// without a retry: a re-drive would only find the running rollback. Both the
+// attempt that planned the rollback and the one that resumes it from the
+// recorded plan behave the same, and a later rollback-confirm still finds the
+// apply.
+func TestE2ERollbackFailedPostAfterRollbackConfirmKeepsThePin(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dbName  string
+		resumed bool
+	}{
+		{name: "the attempt that planned the rollback", dbName: "webhook_rb_post_failed_confirmed", resumed: false},
+		{name: "the attempt that resumes the recorded plan", dbName: "webhook_rb_resume_failed_confirmed", resumed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRollbackRedriveFixture(t, tc.dbName)
+			claimed := f.claim(t)
+			if tc.resumed {
+				f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
+				retry, err := f.rollback(t, claimed)
+				require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+				require.True(t, retry)
+				claimed = f.redrive(t, claimed)
+			}
+
+			planHeading := "## Schema Rollback Plan"
+			f.result.FailCommentPostContaining.Store(&planHeading)
+			confirm := CommandResult{Action: action.RollbackConfirm, Environment: "staging", AllowUnsafe: true}
+			f.events.afterPostingMark = func(context.Context) {
+				retry, err := f.h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", confirm)
+				assert.NoError(t, err)
+				assert.False(t, retry)
+			}
+
+			retry, err := f.rollback(t, claimed)
+			require.NoError(t, err, "the plan comment's failure is not a failure to retry once the rollback runs")
+			assert.False(t, retry)
+
+			rollbackApply := requireSingleRollbackApply(t, f.svc, f.dbName)
+			progress := f.progress(t)
+			require.NotNil(t, progress)
+			lock := f.lock(t)
+			require.NotNil(t, lock, "the lock the rollback apply runs under stays held")
+			assert.Equal(t, rollbackPendingPlanID(progress.PlanID), lock.PendingPlanID, "the pin the apply ran from stays")
+			assert.Zero(t, f.postedPlanComments(), "the plan comment never posted")
+			assert.Zero(t, f.postedCommentsContaining("no longer the pending rollback"), "nothing tells the PR the plan was withdrawn")
+
+			f.result.FailCommentPostContaining.Store(nil)
+			retry, err = f.rollback(t, f.redrive(t, claimed))
+			require.NoError(t, err)
+			assert.False(t, retry)
+			assert.Zero(t, f.postedPlanComments(), "the re-drive posts no plan over the running rollback")
+			assert.Zero(t, f.postedCommentsContaining("no longer the pending rollback"))
+
+			retry, err = f.h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", confirm)
+			require.NoError(t, err)
+			assert.False(t, retry)
+			awaitCommentContaining(t, f.result, "## Rollback Already")
+			assert.Equal(t, rollbackApply.ID, requireSingleRollbackApply(t, f.svc, f.dbName).ID, "a later confirm still finds the running rollback")
+		})
+	}
+}
