@@ -8,11 +8,13 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/block/mysql"
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,12 +22,23 @@ import (
 )
 
 // recordQuarantines records that applyIdentifier is moving each table in moved,
-// and returns moved with each drop identifier set.
+// each under the drop identifier the apply derives for it, and returns moved
+// with each drop identifier as recorded.
 func recordQuarantines(t *testing.T, db *sql.DB, applyIdentifier string, moved []QuarantinedTable, now time.Time) []QuarantinedTable {
 	t.Helper()
-	recorded, err := RecordQuarantines(t.Context(), db, slog.Default(), applyIdentifier, moved, now)
+	recorded, err := RecordQuarantines(t.Context(), db, slog.Default(), applyIdentifier, withDropIDs(applyIdentifier, moved), now)
 	require.NoError(t, err)
 	return recorded
+}
+
+// withDropIDs returns moved with each table's drop identifier derived from
+// applyIdentifier, as an engine sets it before recording the quarantine.
+func withDropIDs(applyIdentifier string, moved []QuarantinedTable) []QuarantinedTable {
+	identified := slices.Clone(moved)
+	for i := range identified {
+		identified[i].DropID = engine.PendingDropID(applyIdentifier, identified[i].SchemaName, identified[i].TableName)
+	}
+	return identified
 }
 
 // recordedReason reads the reason the quarantine log records for the copy
@@ -96,20 +109,20 @@ func TestQuarantineLogAcceptsARepeatAndRefusesAnotherOwner(t *testing.T) {
 	first := recordQuarantines(t, db, "apply-a", moved, now)
 	again := recordQuarantines(t, db, "apply-a", moved, now)
 	require.Len(t, first, 2)
-	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, first[0].DropID)
-	assert.NotEqual(t, first[0].DropID, first[1].DropID, "each copy gets its own drop identifier")
-	assert.Equal(t, first, again, "a repeat keeps the drop identifiers the first attempt minted")
+	assert.Equal(t, engine.PendingDropID("apply-a", "testdb", "orders"), first[0].DropID, "the record carries the identifier the apply derived")
+	assert.Equal(t, engine.PendingDropID("apply-a", "testdb", "customers"), first[1].DropID)
+	assert.Equal(t, first, again, "a repeat keeps the drop identifiers the first attempt recorded")
 	assert.Equal(t, []string{moved[0].QuarantineTable}, recordedNames(t, db, "apply-a", "orders"))
 	assert.Equal(t, []string{moved[1].QuarantineTable}, recordedNames(t, db, "apply-a", "customers"))
 
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", moved, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", withDropIDs("apply-b", moved), now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), moved[0].QuarantineTable)
 	assert.Contains(t, err.Error(), "apply-a")
 	assert.Empty(t, recordedNames(t, db, "apply-b", "orders"))
 
 	otherSource := []QuarantinedTable{{SchemaName: "testdb", TableName: "invoices", QuarantineSchema: Database, QuarantineTable: moved[0].QuarantineTable}}
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", otherSource, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", withDropIDs("apply-a", otherSource), now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "testdb.orders")
 	assert.Empty(t, recordedNames(t, db, "apply-a", "invoices"))
@@ -117,9 +130,10 @@ func TestQuarantineLogAcceptsARepeatAndRefusesAnotherOwner(t *testing.T) {
 }
 
 // A server quarantined a table before drop identifiers existed, so its log has
-// no drop identifier column. The list and a restore still read that log, and
-// the next quarantine adds the column, gives its own copy an identifier, and
-// leaves the earlier record without one.
+// no drop identifier column. The list still reads that log, and the next
+// quarantine adds the column, records its own copy under the identifier its
+// apply derived, and gives the earlier record an identifier of its own, so
+// that copy can be restored by ID as well.
 func TestQuarantineLogWrittenBeforeDropIdentifiersExisted(t *testing.T) {
 	db := setupCleanerTest(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -150,11 +164,41 @@ func TestQuarantineLogWrittenBeforeDropIdentifiersExisted(t *testing.T) {
 	require.NoError(t, err)
 	recorded := recordQuarantines(t, db, "apply-new", moved, now)
 	require.Len(t, recorded, 1)
-	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, recorded[0].DropID)
+	assert.Equal(t, engine.PendingDropID("apply-new", "testdb", "customers"), recorded[0].DropID)
 	assert.Equal(t, recorded[0].DropID, recordedDropID(t, db, moved[0].QuarantineTable))
-	assert.Empty(t, recordedDropID(t, db, earlier), "the earlier record keeps no drop identifier")
+	earlierID := recordedDropID(t, db, earlier)
+	assert.Regexp(t, `^drop-[0-9a-f]{16}$`, earlierID, "the earlier record gets an identifier of its own")
+	assert.NotEqual(t, recorded[0].DropID, earlierID)
+
+	again := recordQuarantines(t, db, "apply-new", moved, now)
+	assert.Equal(t, recorded, again, "the next write keeps the identifiers already recorded")
+	assert.Equal(t, earlierID, recordedDropID(t, db, earlier))
 	assert.Equal(t, ReasonDrop, recordedReason(t, db, earlier), "a drop was the only move the log recorded before reasons existed")
 	assert.Equal(t, ReasonDrop, recordedReason(t, db, moved[0].QuarantineTable))
+}
+
+// Two targets of one apply share a server under physical schemas of their
+// own, so the server holds a copy of the same drop for each. Both record the
+// one drop ID, and neither record displaces the other.
+func TestQuarantineLogKeepsOneDropsCopyForEachSchemaOnAServer(t *testing.T) {
+	db := setupCleanerTest(t)
+	now := time.Now()
+	dropID := engine.PendingDropID("apply-control", "bikeshare", "orders")
+	moved, err := Destinations([]TableMove{
+		{SchemaName: "bikeshare_eu_qa", TableName: "orders"},
+		{SchemaName: "bikeshare_us_qa", TableName: "orders"},
+	}, now)
+	require.NoError(t, err)
+	for i := range moved {
+		moved[i].DropID = dropID
+	}
+
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-eu", moved[:1], now)
+	require.NoError(t, err)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-us", moved[1:], now)
+	require.NoError(t, err)
+	assert.Equal(t, dropID, recordedDropID(t, db, moved[0].QuarantineTable))
+	assert.Equal(t, dropID, recordedDropID(t, db, moved[1].QuarantineTable))
 }
 
 // One DROP TABLE names `cafe` and `café`, two tables MySQL keeps apart. The
@@ -191,7 +235,7 @@ func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
 	assert.Contains(t, quarantinedTables(t, db), moved[1].QuarantineTable)
 
 	folded := []QuarantinedTable{{SchemaName: "testdb", TableName: "cafe", QuarantineSchema: Database, QuarantineTable: strings.ToUpper(moved[0].QuarantineTable)}}
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", folded, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", withDropIDs("apply-b", folded), now)
 	require.Error(t, err, "a destination differing only by case is the recorded copy")
 	assert.Contains(t, err.Error(), "apply-a")
 }

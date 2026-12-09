@@ -713,9 +713,30 @@ func (c *LocalClient) remapsPostgresNamespaces() bool {
 	return c.config.Type == storage.DatabaseTypePostgres && len(c.config.SchemaOverrides) > 0
 }
 
+// applyRequestWithCanonicalSchemas returns req naming, for each physical
+// schema this target's schema overrides map to, the schema repository's name
+// for it (engine.ApplyRequest.CanonicalSchemas), so identifiers the engine
+// derives agree with every other target of the apply. A target without
+// overrides names its schemas as the repository does, and req is returned
+// unchanged. The request is copied rather than written through, as the
+// caller keeps it.
+func (c *LocalClient) applyRequestWithCanonicalSchemas(req *engine.ApplyRequest) *engine.ApplyRequest {
+	if len(c.config.SchemaOverrides) == 0 {
+		return req
+	}
+	canonical := make(map[string]string, len(c.config.SchemaOverrides))
+	for name, physical := range c.config.SchemaOverrides {
+		canonical[physical] = name
+	}
+	named := *req
+	named.CanonicalSchemas = canonical
+	return &named
+}
+
 func (c *LocalClient) applyWithEngine(ctx context.Context, eng engine.Engine, req *engine.ApplyRequest) (*engine.ApplyResult, error) {
 	ctx = withDriveWorkOwner(ctx)
 	req = applyRequestWithStatedDirectExecution(req)
+	req = c.applyRequestWithCanonicalSchemas(req)
 	if !c.remapsPostgresNamespaces() {
 		c.observeOperationDispatch(ctx)
 		return eng.Apply(ctx, req)
@@ -4317,6 +4338,10 @@ func (c *LocalClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ter
 	}
 	if app := req.GetOptions()[changeEventAppOption]; app != "" {
 		applyOpts.ChangeEventApp = app
+		apply.SetOptions(applyOpts)
+	}
+	if origin := req.GetOptions()[originApplyIdentifierOption]; origin != "" {
+		applyOpts.OriginApplyIdentifier = origin
 		apply.SetOptions(applyOpts)
 	}
 

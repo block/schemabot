@@ -156,7 +156,8 @@ source. The apply log writes a line of the form
 for every table it quarantines. The quarantine log,
 `_pending_drops`.`schemabot_quarantine_log`, records the same pairing on the
 target itself, one row per copy with the apply that moved it and the copy's
-drop ID:
+drop ID. Every target of one apply records the same drop ID for a table, so one
+ID names that drop on all of them:
 
 ```sql
 SELECT quarantine_table, drop_identifier, source_schema, source_table, apply_identifier, quarantined_at

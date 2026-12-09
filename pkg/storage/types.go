@@ -2443,6 +2443,13 @@ type ApplyOptions struct {
 	// options.
 	ChangeEventApp string `json:"change_event_app,omitempty"`
 
+	// OriginApplyIdentifier names the apply as the control plane that
+	// dispatched it names it, so a resumed drive passes the engine the same
+	// origin as the first (engine.ApplyRequest.OriginApplyIdentifier). It is
+	// stored on the data plane's apply and kept out of engine options, and is
+	// empty when this server admitted the apply itself.
+	OriginApplyIdentifier string `json:"origin_apply_identifier,omitempty"`
+
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
 	AllowUnsafe bool `json:"allow_unsafe,omitempty"`
 

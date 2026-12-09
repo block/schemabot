@@ -3252,6 +3252,7 @@ func (c *GRPCClient) dispatchRemoteVSchemaOnly(ctx context.Context, apply *stora
 		driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
 		options := driveOptions.Map()
 		c.setChangeEventApp(options, apply.Database)
+		options[originApplyIdentifierOption] = apply.ApplyIdentifier
 		target := options["target"]
 		if target == "" {
 			target = apply.Database
@@ -4233,6 +4234,7 @@ func (c *GRPCClient) dispatchRemoteApply(ctx context.Context, apply *storage.App
 	driveOptions := effectiveCopyDriveOptions(apply, scope.multiOperation, scope.operation)
 	options := driveOptions.Map()
 	c.setChangeEventApp(options, apply.Database)
+	options[originApplyIdentifierOption] = apply.ApplyIdentifier
 	target := options["target"]
 	if target == "" {
 		target = apply.Database

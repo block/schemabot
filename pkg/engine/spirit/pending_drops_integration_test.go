@@ -1084,6 +1084,7 @@ func recordEarlierCopy(t *testing.T, db *sql.DB, table, quarantineTable string) 
 	_, err := pendingdrops.RecordQuarantines(t.Context(), db, slog.Default(), "apply-overtaken", []pendingdrops.QuarantinedTable{{
 		SchemaName: "testdb", TableName: table,
 		QuarantineSchema: pendingdrops.Database, QuarantineTable: quarantineTable,
+		DropID: engine.PendingDropID("apply-overtaken", "testdb", table),
 	}}, time.Now())
 	require.NoError(t, err, "record the earlier attempt's copy of %s", table)
 }
