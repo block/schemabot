@@ -42,7 +42,8 @@ is restored, every write to it fails, as it would without pending drops.
 ## Goals
 
 - An operator sees every quarantined table from the CLI, for one database or a
-  whole environment, without connecting to MySQL.
+  whole environment, without connecting to MySQL or PostgreSQL. PostgreSQL
+  support is planned.
 - An operator restores a dropped table with one SchemaBot command that names
   the drop ID and the environment, on every target the drop ran on. Nobody runs
   a `RENAME TABLE` by hand.
@@ -362,8 +363,8 @@ database does not quarantine drops, never that it has nothing quarantined.
 Nothing above the engine checks a database type.
 
 - **MySQL** implements it.
-- **PostgreSQL** can implement it the same way. Until it does, a drop there is
-  protected only by the consent gate (RV-3).
+- **PostgreSQL** support is planned, in the same shape. Until it ships, a drop
+  there is protected only by the consent gate (RV-3).
 - **PlanetScale**, where Vitess runs the drop, reports unsupported.
 
 ## Decision: roll out by deployment, not by database
