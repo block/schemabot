@@ -659,6 +659,35 @@ mirrored deployments, or removing all but the first, does not let the rollback
 through. An apply that ran one plan on every target is refused only if its
 targets are now each planned against their own schema.
 
+### Apply to some shards first
+
+A sharded target applies a schema change to every shard by default. When its
+engine can apply a plan to some shards before the rest, pass `--shard` to try
+the change on those shards first, then apply again without it to finish:
+
+```console
+$ schemabot apply -s ./schema -e production --shard=-80
+...
+Shards: -80 (an apply of this plan runs on these shards alone; apply again without --shard to finish)
+
+Do you want to apply these changes? Only 'yes' will be accepted: yes
+```
+
+Each `--shard` names one shard, and a shard name that starts with `-` is
+written `--shard=-80`. `plan` takes the same flag and needs `-e` with it. A
+shard name selects that shard in every namespace the plan changes it in.
+
+The apply runs on the named shards alone and holds back the work that has to
+wait until every shard has the change. The apply without `--shard` plans again,
+finds the first shards already done, and runs the rest of the shards and the
+held work. Like a narrowed target, a plan or apply narrowed to shards never
+records a passing GitHub check result.
+
+The server refuses `--shard` when the engine applies every shard together, when
+the environment has more than one target, together with `--target`, for a
+shard the plan does not change, and when the shards named are every shard the
+plan changes, since then nothing is left for a second apply.
+
 ### Understand a refusal
 
 Changes classified as unsafe require an explicit `--allow-unsafe` opt-in.

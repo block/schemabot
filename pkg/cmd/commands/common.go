@@ -800,10 +800,15 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 // writeNarrowedTo tells the operator a plan covers one rollout member, so a
 // plan with no changes is not read as the whole environment being up to date.
 func writeNarrowedTo(planResult *apitypes.PlanResponse) {
-	if planResult == nil || planResult.NarrowedTo == "" {
+	if planResult == nil {
 		return
 	}
-	fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	if planResult.NarrowedTo != "" {
+		fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
+	}
+	if len(planResult.NarrowedToShards) > 0 {
+		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(planResult.NarrowedToShards, ", "))
+	}
 }
 
 // applyAndWatch extracts a plan ID, calls the apply API, prints status, and

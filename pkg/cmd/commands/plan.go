@@ -27,18 +27,26 @@ import (
 
 // PlanCmd creates a schema change plan from schema files.
 type PlanCmd struct {
-	SchemaDir   string `short:"s" help:"Schema directory with schemabot.yaml and .sql files" default:"." name:"schema_dir"`
-	Environment string `short:"e" help:"Target environment (omit to show all environments)"`
-	Target      string `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous; requires -e" name:"target"`
-	Repository  string `help:"Repository name (optional, for tracking)"`
-	PullRequest int    `help:"Pull request number (optional, for tracking)" name:"pull-request"`
-	JSON        bool   `help:"Output as JSON"`
+	SchemaDir   string   `short:"s" help:"Schema directory with schemabot.yaml and .sql files" default:"." name:"schema_dir"`
+	Environment string   `short:"e" help:"Target environment (omit to show all environments)"`
+	Target      string   `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous; requires -e" name:"target"`
+	Shards      []string `help:"Plan the schema change for these shards of a sharded target first, so an apply of the plan runs on them alone; repeatable, and written --shard=-80 for a name that starts with -; requires -e" name:"shard" sep:"none"`
+	Repository  string   `help:"Repository name (optional, for tracking)"`
+	PullRequest int      `help:"Pull request number (optional, for tracking)" name:"pull-request"`
+	JSON        bool     `help:"Output as JSON"`
 }
 
 // Run executes the plan command.
 func (cmd *PlanCmd) Run(g *Globals) error {
 	if cmd.Target != "" && cmd.Environment == "" {
 		errMsg := "--target names a rollout member of one environment; pass -e with it"
+		if cmd.JSON {
+			return client.ExitWithJSON("invalid_request", errMsg)
+		}
+		return fmt.Errorf("%s", errMsg)
+	}
+	if len(cmd.Shards) > 0 && cmd.Environment == "" {
+		errMsg := "--shard names shards of one environment's target; pass -e with it"
 		if cmd.JSON {
 			return client.ExitWithJSON("invalid_request", errMsg)
 		}
@@ -110,7 +118,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 		var result *apitypes.PlanResponse
 		err := withLoading("Generating schema change plan...", !cmd.JSON, func() error {
 			var planErr error
-			result, ignoredByEnv[env], planErr = client.CallPlanAPIForTarget(ep, cfg.Database, cfg.Type, env, cfg.SchemaDir, cmd.Repository, cmd.PullRequest, cfg.PlanExclusions(), false, cmd.Target, true)
+			result, ignoredByEnv[env], planErr = client.CallPlanAPIForTarget(ep, cfg.Database, cfg.Type, env, cfg.SchemaDir, cmd.Repository, cmd.PullRequest, cfg.PlanExclusions(), false, client.PlanNarrowing{Target: cmd.Target, Shards: cmd.Shards}, true)
 			return planErr
 		})
 		if err != nil {
@@ -148,7 +156,7 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 
 	// Human-readable output for all environments
 	outputMultiEnvPlanResult(allResults, cfg.Database, cfg.SchemaDir)
-	if cmd.Target != "" {
+	if cmd.Target != "" || len(cmd.Shards) > 0 {
 		writeNarrowedTo(allResults[cmd.Environment])
 	}
 	return planRefusalExit(allResults)
