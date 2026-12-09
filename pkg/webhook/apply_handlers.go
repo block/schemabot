@@ -775,7 +775,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// The apply's --allow-unsafe was given against the plan the PR showed,
 		// so it does not consent to an unsafe change that plan did not have:
 		// the comment names each one and its apply-confirm asks for the flag
-		// again.
+		// again. This is the one pause here that can make the comparison;
+		// every other one leaves the flag out (see withholdsUnsafeConsent).
 		notShown := unsafeChangesNotShown(shown, storedPlan)
 		h.logger.Info("automatic apply downgraded: the database changed since the plan this PR showed",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
@@ -783,6 +784,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			"unsafe_changes_not_shown", len(notShown))
 		commentData.PendingManualConfirmation = true
 		commentData.PausedApplyCause = planChangedSincePRPlanCause(shown, storedPlan)
+		commentData.UnsafeConsentComparedWith = templates.UnsafeConsentGivenOnPRPlan
 		commentData.UnsafeChangesNotShown = notShown
 		return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
 			commentData, "PR plan drift")

@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,4 +260,84 @@ func TestUnsafeChangesNotShown(t *testing.T) {
 	require.Len(t, vschemaNotShown, 1)
 	assert.Equal(t, "app", vschemaNotShown[0].VSchemaNamespace)
 	assert.Equal(t, "removes vindex hash", vschemaNotShown[0].Reason)
+}
+
+// The rows below pin each part of what makes an unsafe change count as shown,
+// so dropping any one from the comparison carries an opt-in over a change the
+// operator never consented to.
+func TestUnsafeChangesNotShownMatchesEveryPartOfTheChange(t *testing.T) {
+	dropColumn := storage.TableChange{
+		Table: "users", Operation: "alter", DDL: "ALTER TABLE `users` DROP COLUMN `legacy`",
+		IsUnsafe: true, UnsafeReason: "DROP COLUMN legacy",
+		Metadata: map[string]string{"column_id": "7"},
+	}
+	plan := func(tables ...storage.TableChange) *storage.Plan {
+		return &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{"app": {Tables: tables}}}
+	}
+	shardsOf := func(namespace string, tc storage.TableChange, shards ...string) []storage.ShardPlan {
+		var plans []storage.ShardPlan
+		for _, shard := range shards {
+			plans = append(plans, storage.ShardPlan{Namespace: namespace, Shard: shard, Changes: []storage.TableChange{tc}})
+		}
+		return plans
+	}
+	vschema := func(namespace string, reasons ...string) *storage.Plan {
+		var deletions []string
+		for i, reason := range reasons {
+			deletions = append(deletions, fmt.Sprintf(`{"kind":"vindex","name":"v%d","reason":%q}`, i, reason))
+		}
+		return &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{namespace: {
+			Artifacts: map[string]string{storage.VSchemaArtifactName: "{}"},
+			Metadata: map[string]string{
+				storage.PlanMetadataVSchemaChanged:   "true",
+				storage.PlanMetadataVSchemaDeletions: "[" + strings.Join(deletions, ",") + "]",
+			},
+		}}}
+	}
+
+	t.Run("object metadata", func(t *testing.T) {
+		replaced := dropColumn
+		replaced.Metadata = map[string]string{"column_id": "9"}
+		assert.Len(t, unsafeChangesNotShown(plan(dropColumn), plan(replaced)), 1,
+			"the same statement dropping another object than the one shown is new")
+		assert.Empty(t, unsafeChangesNotShown(plan(dropColumn), plan(dropColumn)))
+	})
+
+	t.Run("statement text", func(t *testing.T) {
+		rewritten := dropColumn
+		rewritten.DDL = "ALTER TABLE `users` DROP COLUMN `legacy`, ADD COLUMN `note` text"
+		assert.Len(t, unsafeChangesNotShown(plan(dropColumn), plan(rewritten)), 1,
+			"another statement with the same findings is new")
+	})
+
+	t.Run("sharded namespace counts a statement once", func(t *testing.T) {
+		// A sharded plan stores a namespace-level representative of the
+		// statement beside the per-shard changes it stands for.
+		sharded := plan(dropColumn)
+		sharded.Shards = shardsOf("app", dropColumn, "-80", "80-")
+		notShown := unsafeChangesNotShown(plan(), sharded)
+		require.Len(t, notShown, 1, "a single new column drop is one unsafe change")
+		assert.Equal(t, []string{"-80", "80-"}, notShown[0].Shards)
+		assert.Empty(t, unsafeChangesNotShown(sharded, sharded))
+	})
+
+	t.Run("shard namespace", func(t *testing.T) {
+		unnamed := dropColumn
+		unnamed.Namespace = ""
+		shown := &storage.Plan{Shards: shardsOf("app", unnamed, "-80")}
+		current := &storage.Plan{Shards: shardsOf("other", unnamed, "-80")}
+		assert.Len(t, unsafeChangesNotShown(shown, current), 1,
+			"a shard change without its own namespace is keyed by its shard's namespace")
+	})
+
+	t.Run("VSchema finding repeats", func(t *testing.T) {
+		notShown := unsafeChangesNotShown(vschema("app", "removes a vindex"), vschema("app", "removes a vindex", "removes a vindex"))
+		assert.Len(t, notShown, 1, "a finding raised once more than shown is new")
+	})
+
+	t.Run("VSchema namespace", func(t *testing.T) {
+		notShown := unsafeChangesNotShown(vschema("app", "removes a vindex"), vschema("other", "removes a vindex"))
+		require.Len(t, notShown, 1, "the same finding in another namespace is new")
+		assert.Equal(t, "other", notShown[0].VSchemaNamespace)
+	})
 }

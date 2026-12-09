@@ -5799,6 +5799,50 @@ schemabot unlock
 </details>
 
 <details>
+<summary><a name="schema-change-apply-unsafe-changes-not-checked"></a><strong>Schema Change Apply (Unsafe Changes Not Checked)</strong></summary>
+
+
+## Schema Change Apply — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+🔒 **Lock acquired by** `acme/myapp#42` at 2026-03-14 10:30:00 UTC
+
+```sql
+DROP TABLE `legacy_audit`;
+```
+
+⚠️ **The plan this PR showed before this apply could not be read**
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `legacy_audit`: DROP TABLE removes all data
+
+📋 **Plan**: **1** table to drop
+
+
+---
+
+**Confirmation required** — review the plan above, then confirm manually.
+
+SchemaBot could not check this plan's unsafe changes against the plan the `--allow-unsafe` on this apply was given for, so the command below leaves it out.
+
+To confirm after reading them:
+1. Deploy application code that no longer reads from or writes to the dropped table.
+2. Add `--allow-unsafe` to confirm 1 unsafe change on `legacy_audit`:
+   ```
+   schemabot apply-confirm -e staging
+   ```
+
+🔓 To discard this plan and unlock, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
 <summary><a name="schema-change-apply-refused-by-a-change-gate"></a><strong>Schema Change Apply (Refused By A Change Gate)</strong></summary>
 
 
