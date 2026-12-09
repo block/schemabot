@@ -1488,6 +1488,14 @@ type ProgressResult struct {
 	// failure.
 	TargetHeld bool
 
+	// NoSessionAffinity reports that a failed result is the engine finding
+	// that its connection to the target does not keep one database session,
+	// as behind a transaction-mode pooler, so a lock or a session setting it
+	// relied on did not survive from one statement to the next. Retrying
+	// through the same endpoint finds the same pooler; the caller points the
+	// connection at a direct session endpoint instead.
+	NoSessionAffinity bool
+
 	// Metadata carries engine-specific display fields for the progress response
 	// (e.g. PlanetScale branch_name, deploy_request_url, is_instant). It lets the
 	// engine surface structured status to the renderer without core decoding the
