@@ -388,7 +388,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Error("plan execution failed", "repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment, "error", err)
 		if isTransientRemotePlanError(err) {
 			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyRemoteUnavailableMessage(err))
+				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, remoteUnavailableNotStartedMessage(err, "apply"))
 			}
 			return true, fmt.Errorf("apply command plan %s#%d: %w", repo, pr, err)
 		}
