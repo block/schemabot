@@ -2222,8 +2222,21 @@ Unsafe changes (error-severity lint findings such as table and column drops) blo
 `--allow-unsafe`. Changes that destroy work already done on the target, such as discarding an
 unfinished row copy, require the operator to confirm the specific consequences disclosed to
 them. The re-plan that runs just before execution re-checks that verdict, so a plan that changed
-after the confirmation stops rather than running something the operator never saw. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
-(`pkg/api/plan_handlers.go`, `pkg/webhook/apply_gating.go`, `pkg/webhook/apply_execute.go`), including the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
+after the confirmation stops rather than running something the operator never saw. An opt-in
+covers only the unsafe changes of the plan it was given against: the confirmation a paused apply
+offers carries the opt-in forward only when a comparison of its primary target's plan with that
+plan found no unsafe change that plan lacked. Otherwise it names each new one the comparison found
+and asks for the opt-in again, as it also does when no comparison could be made. *Enforced:* lint gates and the pull request apply flow, for both `apply` and `apply-confirm`
+(`pkg/api/plan_handlers.go`, `pkg/webhook/apply_gating.go`, `pkg/webhook/apply_execute.go`), including
+`apply-confirm` judging unsafe changes by its own `--allow-unsafe` alone (`blockUnsafeWithoutOptIn`
+in `pkg/webhook/apply_member_work.go`, called from `executeApply`) and every paused comment
+leaving the flag out of its `apply-confirm` unless a comparison proved its plan has no unsafe
+change the plan the flag was given against lacked (`withholdsUnsafeConsent` and
+`reasksUnsafeConsent` in `pkg/webhook/templates/plan.go`), the comparison being made against the
+plan the PR showed (`unsafeChangesNotShown` in `pkg/webhook/apply_pr_plan_drift.go`, called from
+`applyCommandCore` in `pkg/webhook/apply_handlers.go`) and against the plan an apply was started
+from or confirmed against (`compareUnsafeConsent`, called from `postAutoConfirmDowngrade` in
+`pkg/webhook/apply_execute.go`), the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
 primary target's included, is what the confirmation, or the comment an automatic apply posted,
 was given against and carries no consequence it did not disclose (`confirmedConvergedTargetRound`, `confirmationCoversPrimaryTarget`, `confirmationCoversMemberWork` and `memberWorkRefusal` in
 `pkg/webhook/apply_member_work.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDiscardedCopies`, `rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout
