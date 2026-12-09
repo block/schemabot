@@ -367,6 +367,10 @@ type ReleaseArtifactsRequest struct {
 	Database    string
 	Tables      []string
 	Credentials *Credentials
+	// ApplyIdentifier names the cancelled apply. An engine that keeps the
+	// rows an artifact holds records it beside them, so an operator can tell
+	// which apply left them.
+	ApplyIdentifier string
 	// AddedConstraints names, per table, the constraints the cancelled
 	// apply's own statements added: those of its tasks that ran. An engine
 	// removes a constraint a stopped change left only when the apply added

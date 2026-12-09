@@ -55,10 +55,14 @@ func writePendingDropCopy(copied apitypes.PendingDropCopy, cleanup string) {
 	if copied.DropID != "" {
 		fmt.Printf("    ID:          %s\n", ui.TerminalSafeLine(copied.DropID))
 	}
-	if copied.SourceTable != "" {
+	switch {
+	case copied.Reason == apitypes.PendingDropReasonCancel:
+		fmt.Printf("    Source:      %s.%s, left by a cancelled schema change, so it cannot be restored\n", ui.TerminalSafeLine(copied.SourceSchema), ui.TerminalSafeLine(copied.SourceTable))
+		fmt.Printf("    Apply:       %s\n", ui.TerminalSafeLine(copied.ApplyID))
+	case copied.SourceTable != "":
 		fmt.Printf("    Source:      %s.%s\n", ui.TerminalSafeLine(copied.SourceSchema), ui.TerminalSafeLine(copied.SourceTable))
 		fmt.Printf("    Apply:       %s\n", ui.TerminalSafeLine(copied.ApplyID))
-	} else {
+	default:
 		fmt.Println("    Source:      not recorded, so it cannot be restored")
 	}
 	quarantinedAt, quarantinedOK := parsePendingDropTime(copied.QuarantinedAt)

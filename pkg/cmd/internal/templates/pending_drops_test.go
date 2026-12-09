@@ -48,6 +48,27 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 	assert.NotContains(t, out, "Target ", "a single target is not labelled")
 }
 
+// A copy a cancelled schema change left names the apply that left it and says
+// it cannot be restored, so the operator does not try.
+func TestWritePendingDropsMarksCancelledCopies(t *testing.T) {
+	pinPendingDropsNow(t)
+	out := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{
+			Database: "shop", Environment: "staging",
+			Targets: []apitypes.PendingDropsTarget{{
+				QuarantineEnabled: true,
+				Cleanup:           apitypes.PendingDropsCleanupDrops,
+				Copies: []apitypes.PendingDropCopy{{
+					Table: "20261208143022123__orders_new", DropID: "drop-9a1c2e3f4b5d6e7f", Reason: apitypes.PendingDropReasonCancel,
+					QuarantinedAt: "2026-12-08T14:30:22.123Z", ExpiresAt: "2026-12-15T14:30:22Z",
+					SourceSchema: "shop", SourceTable: "_orders_new", ApplyID: "apply_abc", Rows: 1200, Bytes: 2 << 20,
+				}},
+			}},
+		})
+	})
+	assert.Contains(t, out, "  20261208143022123__orders_new\n    ID:          drop-9a1c2e3f4b5d6e7f\n    Source:      shop._orders_new, left by a cancelled schema change, so it cannot be restored\n    Apply:       apply_abc\n")
+}
+
 // A copy past its retention says what the deployment's cleaner will do with
 // it, since a dry-run or absent cleaner keeps it.
 func TestDueCleanupNote(t *testing.T) {

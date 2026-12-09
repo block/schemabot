@@ -114,7 +114,7 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 	// the table does not run, so no copy lands in pending drops that a later
 	// attempt cannot recognize as its own.
 	if applyIdentifier := e.runningApplyIdentifier(); applyIdentifier != "" {
-		recorded, err := pendingdrops.RecordQuarantines(ctx, db, e.changeLogger(), applyIdentifier, moved, time.Now())
+		recorded, err := pendingdrops.RecordQuarantines(ctx, db, e.changeLogger(), applyIdentifier, pendingdrops.ReasonDrop, moved, time.Now())
 		if err != nil {
 			return fmt.Errorf("record which apply quarantines the DROP TABLE targets before moving them: %w", err)
 		}

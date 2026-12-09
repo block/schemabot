@@ -145,3 +145,13 @@ func TestPendingDropCopyProto(t *testing.T) {
 	assert.Equal(t, int64(4096), got.GetBytes())
 	assert.Empty(t, pendingDropCopyProto(pendingdrops.Copy{Table: "hand_made"}).GetQuarantinedAt())
 }
+
+// The reason travels over the RPC so the control plane can tell a dropped
+// table from a cancelled change's leftovers. A reason this build does not
+// know is never reported as a drop.
+func TestPendingDropReasonProto(t *testing.T) {
+	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_DROP, pendingDropReasonProto(pendingdrops.ReasonDrop))
+	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_CANCEL, pendingDropReasonProto(pendingdrops.ReasonCancel))
+	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_UNSPECIFIED, pendingDropReasonProto(""))
+	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_UNSPECIFIED, pendingDropReasonProto("expired"))
+}

@@ -104,6 +104,12 @@ func recordedRefundsCopy() *ternv1.PendingDropCopy {
 	return &ternv1.PendingDropCopy{Table: restoreCopyName, QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceSchema: "shop", SourceTable: "refunds", ApplyIdentifier: "apply-drop"}
 }
 
+func cancelledCopy() *ternv1.PendingDropCopy {
+	copied := recordedRefundsCopy()
+	copied.Reason = ternv1.PendingDropReason_PENDING_DROP_REASON_CANCEL
+	return copied
+}
+
 func completedDropApply() *storage.Apply {
 	return &storage.Apply{ApplyIdentifier: "apply-drop", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", State: state.Apply.Completed}
 }
@@ -269,6 +275,17 @@ func TestHandlePendingDropRestoreRefusals(t *testing.T) {
 			name: "the target does not serve the source schema", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
 			err: fmt.Errorf("restore: %w", tern.ErrSourceSchemaNotServed), wantStatus: http.StatusForbidden, wantCode: apitypes.ErrCodePendingDropRefused, wantAsked: true,
 			wantMessage: "20261208143022123_refunds came from schema shop, which target shop-eu does not serve for shop, so SchemaBot will not restore it there.",
+		},
+		{
+			name: "the listed copy is what a cancelled change left", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{cancelledCopy()},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused,
+			wantMessage: "20261208143022123_refunds holds the unfinished work of cancelled apply apply-drop, not a dropped table, so there is no table to restore it to. Run 'schemabot pending-drops -d shop -e staging' to see when its retention expires and whether this deployment's cleanup drops it.",
+		},
+		{
+			name: "the target's record says a cancelled change left it", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},
+			resp:       &ternv1.RestorePendingDropResponse{Refusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY},
+			wantStatus: http.StatusConflict, wantCode: apitypes.ErrCodePendingDropRefused, wantAsked: true,
+			wantMessage: "20261208143022123_refunds holds the unfinished work of cancelled apply apply-drop, not a dropped table, so there is no table to restore it to. Run 'schemabot pending-drops -d shop -e staging' to see when its retention expires and whether this deployment's cleanup drops it.",
 		},
 		{
 			name: "the target fails", applies: []*storage.Apply{completedDropApply()}, copies: []*ternv1.PendingDropCopy{recordedRefundsCopy()},

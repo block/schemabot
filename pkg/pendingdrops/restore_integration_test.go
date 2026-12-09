@@ -128,6 +128,33 @@ func TestRestoreRefusals(t *testing.T) {
 		assert.True(t, tableExists(t, db, Database, req.Table))
 	})
 
+	t.Run("the copy is what a cancelled schema change left", func(t *testing.T) {
+		db := setupCleanerTest(t)
+		_, err := db.ExecContext(t.Context(), "CREATE TABLE `testdb`.`_restore_cancel_new` (id INT PRIMARY KEY)")
+		require.NoError(t, err)
+		now := time.Now().UTC()
+		moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: "_restore_cancel_new"}}, now)
+		require.NoError(t, err)
+		_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-cancelled", ReasonCancel, moved, now)
+		require.NoError(t, err)
+		require.NoError(t, MoveTablesTo(t.Context(), db, slog.Default(), moved))
+
+		copies, err := List(t.Context(), db)
+		require.NoError(t, err)
+		require.Len(t, copies, 1)
+		assert.Equal(t, ReasonCancel, copies[0].Reason, "the list says a cancelled change left the copy")
+		assert.Equal(t, "apply-cancelled", copies[0].ApplyIdentifier)
+
+		_, err = Restore(t.Context(), db, slog.Default(), RestoreRequest{
+			Database: "shop", Environment: "staging", Table: moved[0].QuarantineTable,
+			SourceSchema: "testdb", SourceTable: "_restore_cancel_new", ApplyIdentifier: "apply-cancelled",
+		})
+		require.ErrorIs(t, err, ErrCancelledCopy)
+		assert.True(t, tableExists(t, db, Database, moved[0].QuarantineTable), "the copy stays quarantined")
+		assert.False(t, tableExists(t, db, "testdb", "_restore_cancel_new"))
+		assert.True(t, logRecordExists(t, db, moved[0].QuarantineTable), "its record stays")
+	})
+
 	t.Run("the source schema is gone", func(t *testing.T) {
 		db := setupCleanerTest(t)
 		_, err := db.ExecContext(t.Context(), "CREATE DATABASE IF NOT EXISTS `restore_gone_schema`")

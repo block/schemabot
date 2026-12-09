@@ -80,13 +80,13 @@ func (e *Engine) ReleaseCancelledArtifacts(ctx context.Context, req *engine.Rele
 		return nil, fmt.Errorf("connect to database %s to release cancelled schema change artifacts: %w", database, err)
 	}
 
-	return e.releaseArtifacts(ctx, db, database, req.Tables)
+	return e.releaseArtifacts(ctx, db, database, req.Tables, req.ApplyIdentifier)
 }
 
 // releaseArtifacts is the disposal both cancel paths share, so a cancelled
 // copy is disposed of the same way whether or not the runner that made it is
 // still alive.
-func (e *Engine) releaseArtifacts(ctx context.Context, db *sql.DB, database string, tables []string) (*engine.ReleaseArtifactsResult, error) {
+func (e *Engine) releaseArtifacts(ctx context.Context, db *sql.DB, database string, tables []string, applyIdentifier string) (*engine.ReleaseArtifactsResult, error) {
 	result := &engine.ReleaseArtifactsResult{}
 	logger := e.changeLogger()
 
@@ -121,7 +121,7 @@ func (e *Engine) releaseArtifacts(ctx context.Context, db *sql.DB, database stri
 			return result, err
 		}
 	} else {
-		preserved, err := preserveArtifacts(ctx, db, logger, database, data)
+		preserved, err := preserveArtifacts(ctx, db, logger, database, data, applyIdentifier)
 		if err != nil {
 			return result, err
 		}
@@ -236,8 +236,11 @@ func isReleasableArtifactName(name string) bool {
 }
 
 // preserveArtifacts renames the given tables into the pending drops quarantine
-// so the rows they hold stay recoverable until retention expires.
-func preserveArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, database string, names []string) ([]engine.PreservedArtifact, error) {
+// so the rows they hold stay recoverable until retention expires. When the
+// cancelled apply is named, the quarantine log records it as the reason for
+// each move before the rename, as a drop's quarantine does, so the list can
+// say which apply left a copy and a restore knows it is not a dropped table.
+func preserveArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, database string, names []string, applyIdentifier string) ([]engine.PreservedArtifact, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
@@ -252,8 +255,21 @@ func preserveArtifacts(ctx context.Context, db *sql.DB, logger *slog.Logger, dat
 	// One atomic RENAME covers every table, so a name that no longer exists
 	// would fail the whole move — which is why only tables just confirmed
 	// present are passed.
-	moved, err := pendingdrops.MoveTables(ctx, db, logger, moves, time.Now())
+	now := time.Now()
+	moved, err := pendingdrops.Destinations(moves, now)
 	if err != nil {
+		return nil, fmt.Errorf("choose where to preserve cancelled schema change data from database %s: %w", database, err)
+	}
+	if applyIdentifier != "" {
+		moved, err = pendingdrops.RecordQuarantines(ctx, db, logger, applyIdentifier, pendingdrops.ReasonCancel, moved, now)
+		if err != nil {
+			return nil, fmt.Errorf("record which apply left the cancelled schema change data in database %s before preserving it: %w", database, err)
+		}
+	} else {
+		logger.Debug("release names no apply; the preserved copies are not recorded in the quarantine log",
+			"database", database, "tables", names)
+	}
+	if err := pendingdrops.MoveTablesTo(ctx, db, logger, moved); err != nil {
 		return nil, fmt.Errorf("preserve cancelled schema change data from database %s: %w", database, err)
 	}
 

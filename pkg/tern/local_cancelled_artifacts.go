@@ -368,6 +368,7 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		Database:             physical,
 		Tables:               artifacts.tables,
 		Credentials:          creds,
+		ApplyIdentifier:      apply.ApplyIdentifier,
 		AddedConstraints:     added,
 		ValidatedConstraints: artifacts.validatedConstraints,
 		LeftDefinitions:      leftDefinitions,

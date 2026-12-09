@@ -23,7 +23,7 @@ import (
 // and returns moved with each drop identifier set.
 func recordQuarantines(t *testing.T, db *sql.DB, applyIdentifier string, moved []QuarantinedTable, now time.Time) []QuarantinedTable {
 	t.Helper()
-	recorded, err := RecordQuarantines(t.Context(), db, slog.Default(), applyIdentifier, moved, now)
+	recorded, err := RecordQuarantines(t.Context(), db, slog.Default(), applyIdentifier, ReasonDrop, moved, now)
 	require.NoError(t, err)
 	return recorded
 }
@@ -102,14 +102,14 @@ func TestQuarantineLogAcceptsARepeatAndRefusesAnotherOwner(t *testing.T) {
 	assert.Equal(t, []string{moved[0].QuarantineTable}, recordedNames(t, db, "apply-a", "orders"))
 	assert.Equal(t, []string{moved[1].QuarantineTable}, recordedNames(t, db, "apply-a", "customers"))
 
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", moved, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", ReasonDrop, moved, now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), moved[0].QuarantineTable)
 	assert.Contains(t, err.Error(), "apply-a")
 	assert.Empty(t, recordedNames(t, db, "apply-b", "orders"))
 
 	otherSource := []QuarantinedTable{{SchemaName: "testdb", TableName: "invoices", QuarantineSchema: Database, QuarantineTable: moved[0].QuarantineTable}}
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", otherSource, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-a", ReasonDrop, otherSource, now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "testdb.orders")
 	assert.Empty(t, recordedNames(t, db, "apply-a", "invoices"))
@@ -143,8 +143,8 @@ func TestQuarantineLogWrittenBeforeDropIdentifiersExisted(t *testing.T) {
 	copies, err := List(t.Context(), db)
 	require.NoError(t, err)
 	require.Len(t, copies, 1)
-	assert.Equal(t, Copy{Table: earlier, QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-old"},
-		withoutSize(copies[0]), "a record written before drop identifiers is listed without one")
+	assert.Equal(t, Copy{Table: earlier, Reason: ReasonDrop, QuarantinedAt: now.Add(-time.Hour), SourceSchema: "testdb", SourceTable: "orders", ApplyIdentifier: "apply-old"},
+		withoutSize(copies[0]), "a record written before drop identifiers is listed without one, as a drop")
 
 	moved, err := Destinations([]TableMove{{SchemaName: "testdb", TableName: "customers"}}, now)
 	require.NoError(t, err)
@@ -198,7 +198,7 @@ func TestQuarantineLogTellsDestinationsApartAsMySQLDoes(t *testing.T) {
 	assert.Contains(t, quarantinedTables(t, db), moved[1].QuarantineTable)
 
 	folded := []QuarantinedTable{{SchemaName: "testdb", TableName: "cafe", QuarantineSchema: Database, QuarantineTable: strings.ToUpper(moved[0].QuarantineTable)}}
-	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", folded, now)
+	_, err = RecordQuarantines(t.Context(), db, slog.Default(), "apply-b", ReasonDrop, folded, now)
 	require.Error(t, err, "a destination differing only by case is the recorded copy")
 	assert.Contains(t, err.Error(), "apply-a")
 }

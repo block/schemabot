@@ -1081,7 +1081,7 @@ func quarantineOvertakenBy(t *testing.T, db *sql.DB, dsn, lockedTables, overtaki
 // attempt of apply-overtaken moved `testdb`.`table` to quarantineTable.
 func recordEarlierCopy(t *testing.T, db *sql.DB, table, quarantineTable string) {
 	t.Helper()
-	_, err := pendingdrops.RecordQuarantines(t.Context(), db, slog.Default(), "apply-overtaken", []pendingdrops.QuarantinedTable{{
+	_, err := pendingdrops.RecordQuarantines(t.Context(), db, slog.Default(), "apply-overtaken", pendingdrops.ReasonDrop, []pendingdrops.QuarantinedTable{{
 		SchemaName: "testdb", TableName: table,
 		QuarantineSchema: pendingdrops.Database, QuarantineTable: quarantineTable,
 	}}, time.Now())

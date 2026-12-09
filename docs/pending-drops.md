@@ -104,7 +104,10 @@ have spent days producing, so both go through the same quarantine as a table an
 operator deleted from a schema file, under the same retention. The metadata
 describing where the copy had got to (the checkpoint tables and the deferred
 cutover sentinel) is dropped outright, because a checkpoint whose shadow table
-is gone describes a copy that no longer exists.
+is gone describes a copy that no longer exists. The quarantine log records the
+copy with the apply that cancelled and the reason `cancel`, so
+`schemabot pending-drops` shows which change left it. Restore refuses such a
+copy: its source is the change's working table, not a table anyone dropped.
 
 The operational consequence is the one below: **cancelling no longer frees disk
 immediately.** Before the quarantine, cancelling dropped the shadow table and

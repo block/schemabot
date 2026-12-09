@@ -38,6 +38,9 @@ var (
 	// ErrSourceTableExists means a table already holds the source name, so
 	// the rename would fail and the existing table must be dealt with first.
 	ErrSourceTableExists = errors.New("a table with the source name already exists")
+	// ErrCancelledCopy means the copy is what a cancelled schema change left,
+	// not a dropped table, so there is no table to restore it to.
+	ErrCancelledCopy = errors.New("the copy is what a cancelled schema change left")
 	// ErrCleanupRunning means a cleanup pass held the database's cleanup lock
 	// for the whole wait.
 	ErrCleanupRunning = errors.New("a pending drops cleanup pass is running")
@@ -154,12 +157,12 @@ func checkRestorable(ctx context.Context, conn *sql.Conn, req RestoreRequest) (C
 	if err != nil {
 		return Copy{}, err
 	}
-	var recordedSchema, recordedTable, recordedApply string
+	var recordedSchema, recordedTable, recordedApply, recordedReason string
 	var recordedDropID sql.NullString
 	err = conn.QueryRowContext(ctx,
-		"SELECT source_schema, source_table, apply_identifier, "+dropIdentifierSelect(hasDropID)+
+		"SELECT source_schema, source_table, apply_identifier, "+dropIdentifierSelect(hasDropID)+", "+reasonSelect(hasDropID)+
 			" FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?",
-		copied.Table).Scan(&recordedSchema, &recordedTable, &recordedApply, &recordedDropID)
+		copied.Table).Scan(&recordedSchema, &recordedTable, &recordedApply, &recordedDropID, &recordedReason)
 	if isMissingLog(err) || errors.Is(err, sql.ErrNoRows) {
 		return Copy{}, fmt.Errorf("restore %s.%s: %w", Database, copied.Table, ErrCopyNotRecorded)
 	}
@@ -168,9 +171,13 @@ func checkRestorable(ctx context.Context, conn *sql.Conn, req RestoreRequest) (C
 	}
 	copied.SourceSchema, copied.SourceTable, copied.ApplyIdentifier = recordedSchema, recordedTable, recordedApply
 	copied.DropID = recordedDropID.String
+	copied.Reason = recordedReason
 	if recordedSchema != req.SourceSchema || recordedTable != req.SourceTable || recordedApply != req.ApplyIdentifier {
 		return Copy{}, fmt.Errorf("restore %s: expected the quarantine of %s.%s by apply %s, the log records %s.%s by apply %s: %w",
 			copied.Table, req.SourceSchema, req.SourceTable, req.ApplyIdentifier, recordedSchema, recordedTable, recordedApply, ErrRecordChanged)
+	}
+	if recordedReason == ReasonCancel {
+		return Copy{}, fmt.Errorf("restore %s: apply %s moved it when it cancelled: %w", copied.Table, recordedApply, ErrCancelledCopy)
 	}
 
 	var found int
