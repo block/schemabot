@@ -332,7 +332,7 @@ var (
 	blockedRollbackRejection = blockedRejection{
 		title:    "Schema Rollback Plan",
 		heading:  "Rollback rejected",
-		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.",
 		rollback: true,
 	}
 )
@@ -877,7 +877,7 @@ func RenderBaseSchemaFreshnessRejection(data BaseSchemaFreshnessRejectionData) s
 	switch {
 	case data.VerificationError:
 		sb.WriteString("SchemaBot could not verify whether this PR includes the current base branch's schema changes. The apply was rejected to avoid reverting a change that may already be on the base branch.\n\n")
-		sb.WriteString("Retry the command. If verification continues to fail, contact a SchemaBot operator.\n")
+		sb.WriteString("Retry the command. If verification continues to fail, contact whoever runs SchemaBot.\n")
 	case data.SharedSchemaPeer != "":
 		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, the schema of %s, which shares a schema with this database. This PR was compared with the older version of it.\n\n", ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")

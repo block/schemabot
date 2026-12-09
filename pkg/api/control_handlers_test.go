@@ -187,7 +187,7 @@ func TestControlRoutesAnswerForTernClientFailure(t *testing.T) {
 			dsn:        "file:" + missingDSNFile,
 			wantStatus: http.StatusInternalServerError,
 			wantMessage: `the server configuration for database "testdb" (deployment="brokendb", environment="staging") cannot produce a client for the schema change engine, so retrying will not help. ` +
-				"A SchemaBot operator can find the cause in the server log and fix the configuration",
+				"Whoever runs SchemaBot can find the cause in the server log and fix the configuration",
 			wantTerminal:  true,
 			wantInternal:  true,
 			wantLogged:    true,

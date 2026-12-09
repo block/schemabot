@@ -75,7 +75,7 @@ func TestProgressByApplyIDStorageFailuresAnswerFixedMessages(t *testing.T) {
 				return apply
 			},
 			client:  &mockTernClient{},
-			wantMsg: "progress for apply apply-no-deployment is unavailable: SchemaBot has no deployment recorded for it; a SchemaBot operator can find the cause in the server log",
+			wantMsg: "progress for apply apply-no-deployment is unavailable: SchemaBot has no deployment recorded for it; whoever runs SchemaBot can find the cause in the server log",
 			wantLog: "active apply is missing stored deployment metadata",
 		},
 	}

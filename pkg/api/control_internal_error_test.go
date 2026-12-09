@@ -559,7 +559,7 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           apply,
 			err:             wrappedCause,
-			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. A SchemaBot operator can find the cause in the server log.",
+			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. Whoever runs SchemaBot can find the cause in the server log.",
 			wantLogContains: "user:pass",
 		},
 		{
@@ -567,7 +567,7 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           nil,
 			err:             wrappedCause,
-			wantMsg:         "rollback plan failed: SchemaBot hit an internal error. No rollback was started. A SchemaBot operator can find the cause in the server log.",
+			wantMsg:         "rollback plan failed: SchemaBot hit an internal error. No rollback was started. Whoever runs SchemaBot can find the cause in the server log.",
 			wantLogContains: "user:pass",
 		},
 		{
@@ -583,7 +583,7 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           apply,
 			err:             terminalControlf("rollback plan for database %q: %v", "testdb", errors.New(sensitiveControlFailure)),
-			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. A SchemaBot operator can find the cause in the server log.",
+			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. Whoever runs SchemaBot can find the cause in the server log.",
 			wantLogContains: "user:pass",
 		},
 		{
@@ -591,7 +591,7 @@ func TestWriteControlError_FixedMessageVariants(t *testing.T) {
 			opName:          "rollback plan",
 			apply:           apply,
 			err:             terminalControlf("rollback plan for database %q: %w and %w", "testdb", errors.New("first"), errors.New(sensitiveControlFailure)),
-			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. A SchemaBot operator can find the cause in the server log.",
+			wantMsg:         "rollback plan failed for apply apply-internal-error: SchemaBot hit an internal error. No rollback was started. Whoever runs SchemaBot can find the cause in the server log.",
 			wantLogContains: "user:pass",
 		},
 		{

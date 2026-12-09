@@ -275,7 +275,7 @@ const databaseNotConfiguredTemplate = "## " + glyph.Attention + ` Database Not C
 
 This SchemaBot instance has no {{.DatabaseNameCode}} entry under ` + "`databases`" + ` in its server configuration, so it cannot plan or apply schema changes for it. A ` + "`schemabot.yaml`" + ` declaring {{.DatabaseDeclarationCode}} is not enough on its own: the database also has to be configured on the SchemaBot server.
 
-Check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves, or ask a SchemaBot operator to configure the database.`
+Check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves, or ask whoever runs SchemaBot to configure the database.`
 
 const databaseNotRegisteredTemplate = "## " + glyph.Attention + ` {{if .MultipleUnregisteredConfigs}}Databases Not Registered{{else}}Database Not Registered{{end}}
 
@@ -289,9 +289,9 @@ const databaseNotRegisteredTemplate = "## " + glyph.Attention + ` {{if .Multiple
 
 {{range .UnregisteredConfigLines}}- {{.}}
 {{end}}
-For each database that is new to SchemaBot, ask a SchemaBot operator to register it with its schema directory. For each one already registered, move its ` + "`schemabot.yaml`" + ` and schema files under the schema directory registered for it.{{else}}{{.DeploymentSubject}} has no {{.DatabaseNameCode}} entry under ` + "`databases`" + `, and this schema directory is not under any path it expects another deployment to report on.
+For each database that is new to SchemaBot, ask whoever runs SchemaBot to register it with its schema directory. For each one already registered, move its ` + "`schemabot.yaml`" + ` and schema files under the schema directory registered for it.{{else}}{{.DeploymentSubject}} has no {{.DatabaseNameCode}} entry under ` + "`databases`" + `, and this schema directory is not under any path it expects another deployment to report on.
 
-If {{.DatabaseNameCode}} is new to SchemaBot, ask a SchemaBot operator to register it with this schema directory. If it is already registered, move the ` + "`schemabot.yaml`" + ` and its schema files under the schema directory registered for it.{{end}}`
+If {{.DatabaseNameCode}} is new to SchemaBot, ask whoever runs SchemaBot to register it with this schema directory. If it is already registered, move the ` + "`schemabot.yaml`" + ` and its schema files under the schema directory registered for it.{{end}}`
 
 const databaseRepoNotAllowedTemplate = "## " + glyph.Attention + ` Database Not Available to This Repository
 
@@ -301,7 +301,7 @@ const databaseRepoNotAllowedTemplate = "## " + glyph.Attention + ` Database Not 
 
 The SchemaBot server configures {{.DatabaseNameCode}} to accept schema changes from other repositories only: this repository is not in the database's ` + "`allowed_repos`" + `, so no ` + "`schemabot.yaml`" + ` in it can manage the database and none was searched.
 
-Ask a SchemaBot operator to add this repository to the database's ` + "`allowed_repos`" + ` if it should manage the database, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, names the right database.`
+Ask whoever runs SchemaBot to add this repository to the database's ` + "`allowed_repos`" + ` if it should manage the database, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, names the right database.`
 
 const repositoryTreeTruncatedTemplate = "## " + glyph.Attention + ` Repository Too Large to Search
 
@@ -313,7 +313,7 @@ const repositoryTreeTruncatedTemplate = "## " + glyph.Attention + ` Repository T
 
 GitHub returned a truncated repository tree, so SchemaBot could not search this repository for ` + "`schemabot.yaml`" + ` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server{{if .DatabaseName}}, and it has none it can search exhaustively for {{.DatabaseNameCode}}: the database is not configured on this instance, or its ` + "`allowed_dirs`" + ` leave the location of its config open{{else}} for this repository's databases, and those do not bound where every config may live{{end}}.
 
-{{if .DatabaseName}}Ask a SchemaBot operator to configure the database with an ` + "`allowed_dirs`" + ` entry naming its schema directory, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves.{{else}}Ask a SchemaBot operator to give each of this repository's databases an ` + "`allowed_dirs`" + ` entry naming its schema directory.{{end}}`
+{{if .DatabaseName}}Ask whoever runs SchemaBot to configure the database with an ` + "`allowed_dirs`" + ` entry naming its schema directory, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves.{{else}}Ask whoever runs SchemaBot to give each of this repository's databases an ` + "`allowed_dirs`" + ` entry naming its schema directory.{{end}}`
 
 const invalidConfigTemplate = "## " + glyph.Attention + ` No Valid SchemaBot Configuration Found
 
@@ -386,7 +386,7 @@ SchemaBot found a ` + "`schemabot.yaml`" + ` configuration, but {{.DeploymentSub
 
 **Schema directory**: {{.SchemaPathCode}}
 
-Ask a SchemaBot operator to add this directory to {{.AllowedDirsKey}} in the server config, or move the schema config and files under an allowed directory.`
+Ask whoever runs SchemaBot to add this directory to {{.AllowedDirsKey}} in the server config, or move the schema config and files under an allowed directory.`
 
 const unmanagedSchemaConfigsNoticeTemplate = "## " + glyph.Attention + ` Schema Changes Not Managed by SchemaBot
 {{with .Environments}}
@@ -398,7 +398,7 @@ This PR changes schema under the following path(s), which SchemaBot is not confi
 {{end}}
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
-If SchemaBot should manage them, ask a SchemaBot operator to add the directory to the database's ` + "`allowed_dirs`" + ` in the server config. Otherwise, remove these schema changes from this PR.`
+If SchemaBot should manage them, ask whoever runs SchemaBot to add the directory to the database's ` + "`allowed_dirs`" + ` in the server config. Otherwise, remove these schema changes from this PR.`
 
 const multipleConfigsTemplate = "## " + glyph.Attention + ` Multiple Databases Detected
 
@@ -527,7 +527,7 @@ func RenderConfigNotAuthorizedLine(database, schemaPath string) string {
 	return strings.Join([]string{
 		"SchemaBot found a `schemabot.yaml` configuration, but this SchemaBot deployment is not configured to manage its schema directory.",
 		"Schema directory: " + ui.CodeSpan(schemaPath) + ".",
-		"Ask a SchemaBot operator to add this directory to " + allowedDirsKey(database) + " in the server config, or move the schema config and files under an allowed directory.",
+		"Ask whoever runs SchemaBot to add this directory to " + allowedDirsKey(database) + " in the server config, or move the schema config and files under an allowed directory.",
 	}, " ")
 }
 

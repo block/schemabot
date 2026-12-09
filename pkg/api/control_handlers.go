@@ -650,7 +650,7 @@ func controlInternalFailureMessage(opName string, apply *storage.Apply) string {
 		effect = "No rollback was started."
 	}
 	return subject + ": SchemaBot hit an internal error. " + effect +
-		" A SchemaBot operator can find the cause in the server log."
+		" Whoever runs SchemaBot can find the cause in the server log."
 }
 
 // controlNotAttemptedMessage is what a control request answers when SchemaBot
@@ -659,7 +659,7 @@ func controlInternalFailureMessage(opName string, apply *storage.Apply) string {
 // the request again.
 func controlNotAttemptedMessage(operation, applyIdentifier string) string {
 	return fmt.Sprintf("The %s was not attempted for apply %q because of an internal SchemaBot error, so nothing was changed. "+
-		"Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log.",
+		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.",
 		strings.ReplaceAll(operation, "_", "-"), applyIdentifier)
 }
 
@@ -668,7 +668,7 @@ func controlNotAttemptedMessage(operation, applyIdentifier string) string {
 // sending it again meets the same record, so it does not suggest a retry.
 func controlMissingDeploymentMessage(operation, applyIdentifier string) string {
 	return fmt.Sprintf("The %s was not attempted for apply %q because SchemaBot has no deployment recorded for it, so nothing was changed. "+
-		"Sending it again will fail the same way. A SchemaBot operator can find the apply in the server log.",
+		"Sending it again will fail the same way. Whoever runs SchemaBot can find the apply in the server log.",
 		strings.ReplaceAll(operation, "_", "-"), applyIdentifier)
 }
 
@@ -925,7 +925,7 @@ func (s *Service) controlTarget(ctx context.Context, operation, applyIdentifier,
 // requester. It is used only for a failure that a later attempt can clear,
 // such as a secrets backend call that failed.
 const controlEngineUnavailableMessage = "SchemaBot could not connect to the schema change engine for this deployment. " +
-	"Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log."
+	"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
 
 // controlTernClientFailure maps a failure to obtain the Tern client for an
 // apply's deployment to the error a control request answers with.
@@ -954,7 +954,7 @@ func controlTernClientFailure(apply *storage.Apply, deployment string, err error
 	}
 	if errors.Is(err, errTernClientConfig) {
 		return terminalControlf("the server configuration for database %q (deployment=%q, environment=%q) cannot produce a client for the schema change engine, so retrying will not help. "+
-			"A SchemaBot operator can find the cause in the server log and fix the configuration",
+			"Whoever runs SchemaBot can find the cause in the server log and fix the configuration",
 			apply.Database, deployment, apply.Environment)
 	}
 	return controlHTTPCodeErrorf(http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable,

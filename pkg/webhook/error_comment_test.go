@@ -156,7 +156,7 @@ func TestUserFacingError(t *testing.T) {
 		{
 			name: "config discovery on a truncated tree",
 			err:  fmt.Errorf("discover schemabot configs in repo octocat/hello-world ref abc123: %w", ghclient.ErrConfigDiscoveryTruncated),
-			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask a SchemaBot operator to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
+			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask whoever runs SchemaBot to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
 		},
 		{
 			name: "a peer that cannot be read names the databases and the authored reason",
@@ -246,12 +246,12 @@ func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
 		{
 			name: "config discovery on a truncated tree",
 			err:  ghclient.ErrConfigDiscoveryTruncated,
-			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask a SchemaBot operator to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
+			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask whoever runs SchemaBot to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
 		},
 		{
 			name: "schema directory past GitHub's directory listing cap",
 			err:  ghclient.ErrDirListingCapped,
-			want: "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. Keep `schemabot.yaml`, the `.sql` files, and their subdirectories there, move everything else out, then push a commit. If the schema files alone fill the listing, no commit can fix it; ask a SchemaBot operator.",
+			want: "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. Keep `schemabot.yaml`, the `.sql` files, and their subdirectories there, move everything else out, then push a commit. If the schema files alone fill the listing, no commit can fix it. Ask whoever runs SchemaBot.",
 		},
 		{
 			name: "no config",

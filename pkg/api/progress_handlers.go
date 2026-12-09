@@ -39,7 +39,7 @@ const (
 // retry will succeed, because the cause can also be a configuration error that
 // only an operator can fix.
 const progressEngineUnavailableMessage = "SchemaBot could not read this apply's progress from its schema change engine. " +
-	"Retry in a moment. If it keeps failing, a SchemaBot operator can find the cause in the server log."
+	"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
 
 // progressApplyLookupFailedMessage is what a progress request answers when
 // SchemaBot cannot read the apply from storage. The storage error can carry
@@ -60,7 +60,7 @@ func progressTasksReadFailedMessage(applyID string) string {
 // retryable storage_error code it has always carried, so the message names the
 // cause and who can fix it without telling the client whether to retry.
 func progressDeploymentMissingMessage(applyID string) string {
-	return fmt.Sprintf("progress for apply %s is unavailable: SchemaBot has no deployment recorded for it; a SchemaBot operator can find the cause in the server log", applyID)
+	return fmt.Sprintf("progress for apply %s is unavailable: SchemaBot has no deployment recorded for it; whoever runs SchemaBot can find the cause in the server log", applyID)
 }
 
 // changeTypeToString converts a proto change type for progress responses.

@@ -2100,10 +2100,10 @@ func schemaRefusalText(err error) (string, bool) {
 }
 
 // The closing sentences of the fixed 500 messages. The cause is in the server
-// log, which only a SchemaBot operator can read.
+// log, which only whoever runs SchemaBot can read.
 const (
-	internalFailureTail = "A SchemaBot operator can find the cause in the server log."
-	retryFailureTail    = "If it keeps failing, a SchemaBot operator can find the cause in the server log."
+	internalFailureTail = "Whoever runs SchemaBot can find the cause in the server log."
+	retryFailureTail    = "If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
 )
 
 // pullFailureMessage is the 500 body of a failed pull. The cause can be a
@@ -2212,7 +2212,7 @@ func (s *Service) writePlanBudgetExceeded(w http.ResponseWriter, req PlanRequest
 // within the plan budget.
 func planBudgetExceededMessage(operation, database, environment string, budget time.Duration) string {
 	return fmt.Sprintf("%s for database %q in environment %q did not finish within %s, the longest a plan may take. "+
-		"Retry it, and if it runs out again, contact your SchemaBot operators.", operation, database, environment, budget)
+		"Retry it, and if it runs out again, contact whoever runs SchemaBot.", operation, database, environment, budget)
 }
 
 // pullUnavailableMessage is the 503 body of a pull whose remote deployment
