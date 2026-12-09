@@ -2281,10 +2281,10 @@ func RecordWebhookInboxDispatchLag(ctx context.Context, appName, eventType, repo
 //     sustained rate means GitHub is unreachable and closed PRs keep their
 //     database locks until it answers.
 //   - "pr_not_found_deferred": a PR close cleanup got a 404 for the live
-//     pull request, its repository, or the App's installation, so it released
-//     no lock; the row waits and the claim's attempt was refunded. A 404 can
-//     pass, but a sustained rate for one PR means GitHub no longer shows it
-//     to the App, and its lock stays held until an operator releases it.
+//     pull request or its repository, so it released no lock; the row waits
+//     and the claim's attempt was refunded. A 404 can pass, but a sustained
+//     rate for one PR means GitHub no longer shows it to the App, and its
+//     lock stays held until an operator releases it.
 //   - "superseded": the claimed auto-plan delivery planned nothing, for one
 //     of two reasons. Either it was discarded without processing because a
 //     newer covering delivery exists for the same pull request, which

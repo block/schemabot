@@ -155,6 +155,62 @@ func TestDurablePRClosedChargesNotFoundPastTheUnchargedWindow(t *testing.T) {
 	require.NotNil(t, failure.retryAfter, "a charged failure under the attempt cap stays retryable")
 }
 
+// A 404 inside the uncharged window is refunded even when the delivery has
+// already spent all but one of its attempts, so a young delivery is never
+// ended by 404s. Once past the window the same delivery's next 404 ends it,
+// and the driver tells the operator the lock is held.
+func TestDurablePRClosedNotFoundEndsOnlyPastTheUnchargedWindow(t *testing.T) {
+	t.Run("inside the window at the attempt cap", func(t *testing.T) {
+		factory, _ := prClosedGitHub(t, "", http.StatusNotFound)
+		store, lockStore, _ := driveDurableClose(t, time.Hour, maxDurableWebhookAttempts-1, factory, io.Discard)
+
+		assert.Empty(t, lockStore.releasedRows)
+		require.Empty(t, store.failed, "a young delivery is not ended by a 404")
+		require.Len(t, store.failedUncharged, 1)
+	})
+	t.Run("past the window at the attempt cap", func(t *testing.T) {
+		factory, _ := prClosedGitHub(t, "", http.StatusNotFound)
+		var logs strings.Builder
+		store, lockStore, checkStore := driveDurableClose(t, unchargedRefusalWindow+time.Hour, maxDurableWebhookAttempts-1, factory, &logs)
+
+		assert.Empty(t, lockStore.releasedRows)
+		assert.Equal(t, 0, checkStore.deleteCalls)
+		require.Empty(t, store.failedUncharged)
+		require.Len(t, store.failed, 1)
+		failure := <-store.failed
+		assert.Nil(t, failure.retryAfter, "the delivery is terminal")
+		assert.Contains(t, logs.String(), "PR close cleanup gave up: the PR's locks and plan check state stay held until an operator releases them with schemabot unlock")
+	})
+}
+
+// failingTokenTransport fails every request the way the installation token
+// transport does when GitHub answers the token request with status.
+type failingTokenTransport struct{ status int }
+
+func (f failingTokenTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	tokenErr := &ghinstallation.HTTPError{
+		Message:        fmt.Sprintf("received non 2xx response status %d when fetching access token", f.status),
+		InstallationID: 12345,
+		Response:       &http.Response{StatusCode: f.status},
+	}
+	return nil, fmt.Errorf("could not refresh installation id 12345's token: %w", tokenErr)
+}
+
+// GitHub answers 404 when the close delivery's installation token is minted:
+// the installation is gone, and no retry of this delivery can read the PR. It
+// releases nothing and is charged like any other rejected read, not refunded
+// like a 404 for the PR.
+func TestDurablePRClosedChargesAMissingInstallation(t *testing.T) {
+	client := gh.NewClient(&http.Client{Transport: failingTokenTransport{status: http.StatusNotFound}})
+	factory := &fakeClientFactory{client: ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")}
+	store, lockStore, checkStore := driveDurableClose(t, time.Minute, 0, factory, io.Discard)
+
+	assert.Empty(t, lockStore.releasedRows)
+	assert.Equal(t, 0, checkStore.deleteCalls)
+	require.Empty(t, store.failedUncharged, "a missing installation is not refunded")
+	require.Len(t, store.failed, 1)
+}
+
 // installationTokenError is how a request reaches the caller when GitHub
 // answers the installation token request with status: the token transport's
 // error inside the HTTP client's url.Error.
@@ -180,7 +236,7 @@ func TestClosedPRLiveReadClassification(t *testing.T) {
 		notFound    bool
 	}{
 		{name: "pull request or repository not found", err: notFound, notFound: true},
-		{name: "installation not found", err: installationTokenError(http.StatusNotFound), notFound: true},
+		{name: "installation not found", err: installationTokenError(http.StatusNotFound)},
 		{name: "installation token 503", err: installationTokenError(http.StatusServiceUnavailable), unavailable: true},
 		{name: "installation token 429", err: installationTokenError(http.StatusTooManyRequests), unavailable: true},
 		{name: "installation suspended", err: installationTokenError(http.StatusForbidden)},

@@ -79,8 +79,9 @@ const (
 	// drive is rescheduled without spending an attempt for the same window,
 	// so a rolling deploy has time to bring up a pod that drives it, and a
 	// release that never arrives still ends the delivery. A PR close cleanup
-	// that cannot read the live PR because GitHub is unavailable waits for
-	// GitHub without spending an attempt for the same window.
+	// that cannot read the live PR because GitHub is unavailable, or because
+	// GitHub answered 404 for the PR, waits without spending an attempt for
+	// the same window.
 	unchargedRefusalWindow = 3 * time.Hour
 
 	// primaryRateLimitRetryJitter is the most a delivery that waited out a

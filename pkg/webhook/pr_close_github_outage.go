@@ -61,26 +61,25 @@ func closeCleanupGitHubUnavailable(err error) bool {
 }
 
 // errCloseCleanupPRNotFound marks a close cleanup whose live read of the PR
-// got a 404 for the PR, its repository, or the App's installation. Cleanup
-// released nothing (see closedPRLiveReadError). The durable driver retries
-// such a delivery without spending an attempt while it is young (see
-// closeCleanupWaitsForNotFound), so a passing 404 cannot use up the attempts
-// of a delivery whose lock it holds.
+// got a 404 for the PR or its repository. Cleanup released nothing (see
+// closedPRLiveReadError). The durable driver retries such a delivery without
+// spending an attempt while it is young (see closeCleanupWaitsForNotFound),
+// so a passing 404 cannot use up the attempts of a delivery whose lock it
+// holds.
 var errCloseCleanupPRNotFound = errors.New("close cleanup got a 404 for the live PR, so it cannot tell whether the PR reopened")
 
 // closeCleanupPRNotFound reports whether close cleanup failed only because
-// GitHub answered its live read of the PR with a 404, for the PR or its
-// repository, or for the App's installation when minting the token.
+// GitHub answered its live read of the PR with a 404 for the PR or its
+// repository, which can pass, such as during a permission fault on a private
+// repository. A 404 when minting the installation token is not one: it means
+// the installation the delivery names is gone, which no retry of the
+// delivery can change, so it is charged like any other rejected read.
 func closeCleanupPRNotFound(err error) bool {
 	var readErr *closedPRLiveReadError
 	if !errors.As(err, &readErr) {
 		return false
 	}
-	if ghclient.IsNotFoundError(readErr.err) {
-		return true
-	}
-	status, ok := ghclient.InstallationTokenStatus(readErr.err)
-	return ok && status == http.StatusNotFound
+	return ghclient.IsNotFoundError(readErr.err)
 }
 
 // closeCleanupWaitsForNotFound reports whether a close delivery whose live

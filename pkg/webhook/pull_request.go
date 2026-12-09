@@ -1427,7 +1427,10 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 // cleanup. A failed read never authorizes cleanup either, not even a 404
 // (see closedPRLiveReadError). A merged PR cannot
 // reopen, so merged skips the read and costs no GitHub request. Otherwise the
-// cost is one request per close delivery attempt.
+// cost is one request per claim of the close delivery. A claim whose read
+// fails for an outage or a 404 refunds its attempt for unchargedRefusalWindow,
+// so the reads per delivery are bounded by that window and the retry backoff,
+// not by the attempt count.
 func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, installationID int64, merged bool) (bool, error) {
 	if merged {
 		h.logger.Debug("PR close cleanup proceeds without a live read: a merged PR cannot reopen",
