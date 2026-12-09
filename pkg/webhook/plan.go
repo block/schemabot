@@ -1173,12 +1173,20 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 
 	// Who can apply is read only once the comment is certain to post, so a
 	// refresh that keeps the visible comment makes no team lookups.
+	authorizationStart := time.Now()
 	if multiEnvData.OffersApply() {
 		multiEnvData.ApplyAuthorization = h.applyAuthorizationForPlanComment(ctx, client, repo, pr, multiEnvData.Database, h.planCommentReader(ctx, client, repo, pr, requestedBy))
 	}
+	authorizationMS := time.Since(authorizationStart).Milliseconds()
 
 	// Post a single combined comment
-	h.postTrackedPlanComment(repo, pr, installationID, slot, templates.RenderMultiEnvPlanComment(multiEnvData))
+	renderStart := time.Now()
+	body := templates.RenderMultiEnvPlanComment(multiEnvData)
+	h.logger.Info("plan comment rendered",
+		"repo", repo, "pr", pr, "database", slot.Database, "database_type", slot.DatabaseType,
+		"head_sha", slot.HeadSHA, "environments", len(slot.Environments), "rendered_bytes", len(body),
+		"authorization_ms", authorizationMS, "render_ms", time.Since(renderStart).Milliseconds())
+	h.postTrackedPlanComment(repo, pr, installationID, slot, body)
 }
 
 // planCommentUpToDate reports whether the plan shows nothing to act on: no
