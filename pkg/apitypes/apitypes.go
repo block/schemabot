@@ -1169,11 +1169,16 @@ type PlanResponse struct {
 	// a narrowed plan was made for. Empty for a plan of the whole rollout. A
 	// narrowed plan says nothing about the environment's other members, so it
 	// is applied to that member alone and never passes a check.
-	NarrowedTo  string                   `json:"narrowed_to,omitempty"`
-	Engine      string                   `json:"engine"`
-	Changes     []*SchemaChangeResponse  `json:"changes"`
-	LintResults []*LintViolationResponse `json:"lint_violations"`
-	Errors      []string                 `json:"errors"`
+	NarrowedTo string `json:"narrowed_to,omitempty"`
+	// NarrowedToShards names, sorted, the shards a plan narrowed to some of
+	// its shards was made for. Empty for a plan of every shard. A plan
+	// narrowed this way says nothing about the other shards, so it is applied
+	// to those shards alone and never passes a check.
+	NarrowedToShards []string                 `json:"narrowed_to_shards,omitempty"`
+	Engine           string                   `json:"engine"`
+	Changes          []*SchemaChangeResponse  `json:"changes"`
+	LintResults      []*LintViolationResponse `json:"lint_violations"`
+	Errors           []string                 `json:"errors"`
 	// Shards carries the per-shard plan for a sharded engine: each changing shard
 	// and the changes it needs. The namespace-level Changes above collapse a
 	// keyspace to one entry, so a keyspace whose shards diverge is represented

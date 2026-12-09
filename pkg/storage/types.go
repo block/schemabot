@@ -1449,6 +1449,14 @@ type Plan struct {
 	// about the other members, so an apply of it runs on that member alone.
 	NarrowedTo string
 
+	// NarrowedToShards names, in sorted order, the shards a plan narrowed to
+	// some of its shards was made for, as a canary rollout plans its first
+	// step. Empty for a plan of every shard it changes. A shard named here is
+	// that shard of every namespace the plan changes it in. An apply of the
+	// plan changes those shards alone and holds each namespace's finalizer,
+	// which waits for the apply that brings every shard the change.
+	NarrowedToShards []string
+
 	// PostingAt is when a PR comment rendering this plan was first about to be
 	// posted, recorded before the post and cleared when the post fails. With
 	// ShownAt nil it means the comment is still posting, or posted without
@@ -2503,6 +2511,13 @@ type ApplyOptions struct {
 	// can tell an apply that changed one member from one that changed them all.
 	NarrowedTo string `json:"narrowed_to,omitempty"`
 
+	// NarrowedToShards names, in sorted order, the shards an apply narrowed to
+	// some of its plan's shards ran on. Empty for an apply of every shard the
+	// plan changes. It is recorded at creation from the plan and never read
+	// from caller options, so the apply's success is never read as the whole
+	// environment having the change.
+	NarrowedToShards []string `json:"narrowed_to_shards,omitempty"`
+
 	// OperationKeysLeadWithTarget marks an apply whose operations are each
 	// keyed behind their own target (storage.TargetOperationKey): a data-plane
 	// apply that the targets of one deployment share, one operation each. It is
@@ -3321,6 +3336,25 @@ func (op *ApplyOperation) ParseProgressMetadata() (map[string]string, error) {
 		metadata = make(map[string]string)
 	}
 	return metadata, nil
+}
+
+// Narrowed reports whether the apply ran on part of its environment: one
+// rollout member of several, or some shards of its one target. Either way its
+// success says nothing about the rest, so it never passes a check.
+func (o ApplyOptions) Narrowed() bool {
+	return o.NarrowedTo != "" || len(o.NarrowedToShards) > 0
+}
+
+// NormalizeShardNarrowing returns the shard names a plan or apply is narrowed
+// to in the form both record them: sorted, without repeats, and nil for a
+// narrowing to no shards, which is no narrowing at all.
+func NormalizeShardNarrowing(shards []string) []string {
+	if len(shards) == 0 {
+		return nil
+	}
+	normalized := slices.Clone(shards)
+	sort.Strings(normalized)
+	return slices.Compact(normalized)
 }
 
 // ParseApplyOptions parses the JSON options into ApplyOptions.

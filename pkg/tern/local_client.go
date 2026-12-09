@@ -1819,6 +1819,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 	if c.getEngine() == nil {
 		return nil, fmt.Errorf("no engine available for database type %q", c.config.Type)
 	}
+	if err := c.refuseUnsupportedShardNarrowing(req); err != nil {
+		return nil, err
+	}
 
 	// Convert schema files from proto to engine type.
 	schemaFiles, err := c.normalizeSchemaFiles(protoToSchemaFiles(req.SchemaFiles))
@@ -1913,7 +1916,11 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		Namespaces:     namespaces,
 		Shards:         allShardPlans,
 		HeadSHA:        req.HeadSha,
-		CreatedAt:      time.Now(),
+		// Recorded on the row the data plane stores, so a control plane that
+		// finds this row under the plan's identifier reads the same narrowing
+		// it asked for.
+		NarrowedToShards: storage.NormalizeShardNarrowing(req.GetNarrowToShards()),
+		CreatedAt:        time.Now(),
 	}
 	plan.RecordIgnoreTables(req.GetIgnoreTables())
 	plan.RecordDropTables(req.GetDropTables())
@@ -1949,6 +1956,21 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
 		AppliesShardSubsets:      engine.AppliesShardSubsets(c.getEngine()),
 	}, nil
+}
+
+// refuseUnsupportedShardNarrowing refuses a plan narrowed to some of its
+// shards when this data plane's engine cannot apply a plan that way. The
+// control plane checks the engine's answer on the response as well, since a
+// data plane that predates the narrowing plans every shard without refusing.
+func (c *LocalClient) refuseUnsupportedShardNarrowing(req *ternv1.PlanRequest) error {
+	shards := req.GetNarrowToShards()
+	if len(shards) == 0 || engine.AppliesShardSubsets(c.getEngine()) {
+		return nil
+	}
+	c.logger.Warn("plan refused: it is narrowed to some shards, and this engine applies a plan to every shard it changes together",
+		"database", c.config.Database, "database_type", c.config.Type, "environment", req.GetEnvironment(),
+		"repository", req.GetRepository(), "pull_request", req.GetPullRequest(), "narrow_to_shards", shards)
+	return &engine.PlanRefusedError{Err: fmt.Errorf("the %s engine cannot apply a schema change to shards %s before the rest of the shards", c.config.Type, strings.Join(shards, ", "))}
 }
 
 // ResolveNamespaces reports the schema each requested namespace addresses on

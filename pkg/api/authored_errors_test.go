@@ -88,6 +88,10 @@ var markedErrorTypes = map[string]authoredErrorCase{
 		contains:         "split schema file core/orders.sql",
 		quotesRepository: true,
 	},
+	"ShardNarrowingError": {
+		err:      &ShardNarrowingError{Reason: "This plan of `payments` does not change shard `c0-`. Name only shards the plan changes."},
+		contains: "does not change shard `c0-`",
+	},
 	"RemotePlanRefusalError": {
 		err: &RemotePlanRefusalError{Err: fmt.Errorf("plan app/staging: %w",
 			grpcstatus.Error(grpccodes.FailedPrecondition, "drop_tables entries were written in the last 24h"))},

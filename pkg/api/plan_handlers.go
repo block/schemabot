@@ -99,6 +99,15 @@ type PlanRequest struct {
 	// speaks for its one member only, so it never records stored check state.
 	Target string `json:"target,omitempty"`
 
+	// Shards narrows the plan to some of the shards it changes, as a canary
+	// rollout's first step: an apply of it changes those shards alone, and
+	// an apply of every shard finishes the rollout. A shard named here is that
+	// shard of every namespace the plan changes it in. Empty plans every
+	// shard together. Only an engine that applies a plan to some shards first
+	// can be narrowed this way (engine.ShardSubsetApply), only for a database
+	// with one target, and a narrowed plan never passes a check.
+	Shards []string `json:"shards,omitempty"`
+
 	// RendersRollout is the HTTP caller's capability flag: it reads the
 	// response's rollout block and shows the operator what applies on every
 	// member. It is not operator consent. POST /api/plan
@@ -833,6 +842,10 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if _, ok := errors.AsType[*ShardNarrowingError](err); ok {
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
+			return
+		}
 		if _, ok := errors.AsType[*RolloutMemberSelectionError](err); ok {
 			s.logger.Warn("plan rejected for a target that names no single rollout member", "database", req.Database, "environment", req.Environment, "selector", req.Target, "error", err)
 			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
@@ -1012,6 +1025,15 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		span.SetStatus(otelcodes.Error, "namespace coverage")
 		return nil, nil, err
 	}
+	if err := refuseShardNarrowingOfRollout(req, targets, narrowedTo); err != nil {
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, "shard narrowing")
+		s.logger.Warn("plan refused: its shard narrowing does not fit the environment's rollout",
+			"database", req.Database, "environment", req.Environment, "repository", req.Repository,
+			"pull_request", req.PullRequest, "shards", req.Shards, "narrowed_to", narrowedTo,
+			"rollout_targets", len(targets), "error", err)
+		return nil, nil, err
+	}
 	// The planned member (the primary, or for a narrowed plan the member it
 	// names) plans, and its plan row records, only the namespaces its targets
 	// entry selects. req is this call's copy, so narrowing it here leaves the
@@ -1077,6 +1099,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		// resolving an opaque target has no registration for the database to
 		// read a policy from, so an unstated one leaves it blocked there.
 		DirectExecution: tern.DirectExecutionPolicyProto(directExecution),
+		NarrowToShards:  storage.NormalizeShardNarrowing(req.Shards),
 	}
 	if req.PullRequest != nil {
 		ternReq.PullRequest = *req.PullRequest
@@ -1212,11 +1235,22 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	s.normalizeExecutionVerdicts(resp, req.Database, deployment)
 
 	route := storedPlanRoute{
-		DatabaseType:    resolvedTarget.DatabaseType,
-		Deployment:      deployment,
-		Target:          resolvedTarget.Target,
-		DirectExecution: resolvedDirectExecution(directExecution),
-		NarrowedTo:      narrowedTo,
+		DatabaseType:     resolvedTarget.DatabaseType,
+		Deployment:       deployment,
+		Target:           resolvedTarget.Target,
+		DirectExecution:  resolvedDirectExecution(directExecution),
+		NarrowedTo:       narrowedTo,
+		NarrowedToShards: storage.NormalizeShardNarrowing(req.Shards),
+	}
+	if err := refuseUnrunnablePlanShardNarrowing(req, resp, route); err != nil {
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, "shard narrowing")
+		s.logger.Warn("plan refused: an apply could not run it on the shards it is narrowed to",
+			"database", req.Database, "environment", req.Environment, "deployment", deployment,
+			"target", resolvedTarget.Target, "repository", req.Repository, "pull_request", prInt,
+			"plan_id", resp.PlanId, "shards", route.NarrowedToShards,
+			"applies_shard_subsets", resp.GetAppliesShardSubsets(), "error", err)
+		return nil, nil, err
 	}
 	if client.IsRemote() {
 		if err := s.refuseOversizedApplyRequest(req, resp, route); err != nil {
@@ -1238,6 +1272,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	planResp.Target = resolvedTarget.Target
 	planResp.SelectedNamespaces = slices.Clone(resolvedTarget.Namespaces)
 	planResp.NarrowedTo = narrowedTo
+	planResp.NarrowedToShards = route.NarrowedToShards
 	status = "success"
 	return resp, planResp, nil
 }
@@ -1368,6 +1403,11 @@ type storedPlanRoute struct {
 	// made for, stamped on the row so apply creation can hold the plan to that
 	// member. Empty for a plan of the whole rollout.
 	NarrowedTo string
+
+	// NarrowedToShards names, sorted, the shards a plan narrowed to some of
+	// its shards was made for, stamped on the row so apply creation changes
+	// those shards alone. Empty for a plan of every shard.
+	NarrowedToShards []string
 }
 
 // refuseDropsOfWithheldTables refuses a plan that proposes dropping a table the
@@ -1614,6 +1654,7 @@ func planRow(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaCha
 		PrimaryPlanIdentifier: route.PrimaryPlanIdentifier,
 		DirectExecution:       route.DirectExecution,
 		NarrowedTo:            route.NarrowedTo,
+		NarrowedToShards:      route.NarrowedToShards,
 		CreatedAt:             time.Now(),
 	}
 	storedPlan.RecordIgnoreTables(req.IgnoreTables)
@@ -1657,6 +1698,15 @@ func (s *Service) keepStoredPlanOnRoute(ctx context.Context, plan *storage.Plan)
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment,
 			"narrowed_to", plan.NarrowedTo, "stored_narrowed_to", existing.NarrowedTo)
 		return fmt.Errorf("plan %s narrowed to %q collides with a stored plan narrowed to %q; plan again", plan.PlanIdentifier, plan.NarrowedTo, existing.NarrowedTo)
+	}
+	// The data plane records the shard narrowing on the row it stores, so a row
+	// recording another is a different plan under the same identifier, and is
+	// never restamped into this one.
+	if shardsNarrowingConflicts(existing.NarrowedToShards, plan.NarrowedToShards) {
+		s.logger.Error("plan refused: the row already stored under its identifier records a different shard narrowing, so it is not this plan",
+			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment,
+			"narrowed_to_shards", plan.NarrowedToShards, "stored_narrowed_to_shards", existing.NarrowedToShards)
+		return fmt.Errorf("plan %s narrowed to shards %v collides with a stored plan narrowed to shards %v; plan again", plan.PlanIdentifier, plan.NarrowedToShards, existing.NarrowedToShards)
 	}
 	if existing.Deployment == plan.Deployment && existing.Target == plan.Target && existing.NarrowedTo == plan.NarrowedTo {
 		return nil
@@ -1801,6 +1851,11 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "apply rejected: "+err.Error())
 			return
 		}
+		if _, ok := errors.AsType[*ShardNarrowingError](err); ok {
+			s.logger.Warn("apply rejected: its plan is narrowed to shards this apply cannot run on alone", "plan_id", req.PlanID, "environment", req.Environment, "selector", req.Target, "error", err)
+			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "apply rejected: "+err.Error())
+			return
+		}
 		if _, ok := errors.AsType[*PlanMemberMismatchError](err); ok {
 			s.logger.Warn("apply rejected because its plan was made for a different rollout member than the apply would run on", "plan_id", req.PlanID, "environment", req.Environment, "selector", req.Target, "error", err)
 			s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "apply rejected: "+err.Error())
@@ -1868,6 +1923,10 @@ func applyMetricStatusForError(err error) string {
 	}
 	// So is a deferred cutover wider than the drivers that can run it.
 	if _, ok := errors.AsType[*DeferredCutoverCapacityError](err); ok {
+		return applyMetricStatusRejected
+	}
+	// So is a shard narrowing the apply cannot run.
+	if _, ok := errors.AsType[*ShardNarrowingError](err); ok {
 		return applyMetricStatusRejected
 	}
 	// So is a drop of another apply's working table, until that apply settles.
@@ -2855,6 +2914,13 @@ func (s *Service) createStoredApply(
 	// A narrowed apply records the member it ran on, so a later rollback can
 	// tell it changed that member alone and not the whole rollout.
 	applyOpts.NarrowedTo = narrowedTo
+	// An apply of a plan narrowed to some shards changes those shards alone,
+	// and records them so its success is never read as every shard having the
+	// change.
+	if err := refuseShardNarrowedApplyOfRollout(plan, targets, narrowedTo); err != nil {
+		return nil, 0, err
+	}
+	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
 	// A pinned rollback is recorded so its later start or cutover passes the
 	// change gates as its creation did.
 	applyOpts.PinnedRollback = isPinnedRollback(plan, req)
@@ -3599,6 +3665,9 @@ func buildApplyOperationGroups(
 			return nil, false, err
 		}
 	}
+	if err := refuseShardNarrowingOutsideShape(plan, applyOpts.NarrowedToShards, shape); err != nil {
+		return nil, false, err
+	}
 	if shape == operationShapeSharded {
 		groups, err := buildShardedApplyOperationGroups(plan, members, keys, environment, applyOpts, cutoverPolicy, onFailure, now)
 		if err != nil {
@@ -3943,6 +4012,9 @@ func buildShardedApplyOperationGroups(
 		// of a mirrored environment carries the apply's plan, so this is the same
 		// shard set for every member there.
 		shardsByNamespace := changingShardsByNamespace(member.Plan.Shards)
+		if len(applyOpts.NarrowedToShards) > 0 {
+			shardsByNamespace = shardsNamed(shardsByNamespace, applyOpts.NarrowedToShards)
+		}
 		namespaces := make([]string, 0, len(shardsByNamespace))
 		for namespace := range shardsByNamespace {
 			namespaces = append(namespaces, namespace)
@@ -3991,6 +4063,12 @@ func buildShardedApplyOperationGroups(
 					group.Tasks = append(group.Tasks, task)
 				}
 			}
+		}
+		// A namespace's finalizer runs once every shard has the change, so an
+		// apply narrowed to some shards holds it for the apply that finishes
+		// the rollout, which plans the shards changed here as having none.
+		if len(applyOpts.NarrowedToShards) > 0 {
+			continue
 		}
 		finalizers, err := buildNamespaceFinalizerOperations(applyPlan, member, keys, cutoverPolicy, onFailure, now)
 		if err != nil {

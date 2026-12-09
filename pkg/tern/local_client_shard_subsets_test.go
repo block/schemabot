@@ -70,3 +70,35 @@ func TestPlanStatesWhetherTheEngineAppliesShardSubsets(t *testing.T) {
 		})
 	}
 }
+
+// A data plane whose engine applies every shard together refuses a plan
+// narrowed to some shards before planning, so the refusal names the engine's
+// limit rather than a plan that would run on every shard.
+func TestPlanNarrowedToShardsIsRefusedByAnEngineThatAppliesEveryShardTogether(t *testing.T) {
+	store := &fakePlanStore{createErr: assert.AnError}
+	client := exemptTablesClient(store, exemptTablesEngine{changes: []engine.SchemaChange{{Namespace: "app", TableChanges: alterUsersEmail()}}})
+
+	_, err := client.Plan(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles(), NarrowToShards: []string{"-80"}})
+	require.Error(t, err)
+	assert.True(t, engine.IsPlanRefused(err), "the narrowing is refused as a plan refusal: %v", err)
+	assert.Contains(t, err.Error(), "the postgres engine cannot apply a schema change to shards -80 before the rest of the shards")
+	assert.Nil(t, store.created, "a refused plan is not stored")
+}
+
+// The data plane stores the plan before the control plane does, so the row it
+// stores records the narrowing the control plane asked for, sorted and without
+// repeats; the control plane then finds the same narrowing on the row.
+func TestPlanNarrowedToShardsRecordsTheNarrowingOnTheStoredPlan(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 4}
+	client := exemptTablesClient(store, exemptTablesEngine{})
+	client.postgresEngine = shardSubsetEngine{
+		exemptTablesEngine: exemptTablesEngine{changes: []engine.SchemaChange{{Namespace: "app", TableChanges: alterUsersEmail()}}},
+		applies:            true,
+	}
+
+	resp, err := client.Plan(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles(), NarrowToShards: []string{"c0-", "-80", "c0-"}})
+	require.NoError(t, err)
+	assert.True(t, resp.GetAppliesShardSubsets())
+	require.NotNil(t, store.created)
+	assert.Equal(t, []string{"-80", "c0-"}, store.created.NarrowedToShards)
+}
