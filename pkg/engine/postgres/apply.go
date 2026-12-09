@@ -178,7 +178,10 @@ type nativeApply struct {
 	database string
 	// droppedTable is the definition the plan recorded for a table the
 	// statement drops whole, which pg-sprite checks under the table's lock.
-	droppedTable               string
+	droppedTable string
+	// quarantineDrop moves the table droppedTable names into a quarantine
+	// schema of its own, where it stays recoverable, instead of dropping it.
+	quarantineDrop             bool
 	concurrentIndexMaxDuration time.Duration
 	// validateMaxDuration bounds the scan of a statement that validates a
 	// constraint; it is set only for such a statement.
@@ -353,6 +356,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 	}
 	conn := targetConn{dsn: req.Credentials.DSN, caCertPath: caPath}
 	change.applyIdentifier = req.ApplyIdentifier
+	change.quarantineDrop = change.droppedTable != "" && e.pendingDrops
 	e.wg.Go(func() {
 		defer close(done)
 		defer cancelApply()
@@ -2333,6 +2337,13 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "dropped-table-has-dependents",
 			cause:  fmt.Sprintf("a view or other object depends on table %s", quotedTable(table)),
 			remedy: "drop or change the objects that depend on the table, then apply again"}, true
+	case executor.CodeQuarantineSchemaExists:
+		// quarantineTable tries the next name on this code, so an apply
+		// never ends on it; this arm keeps the switch total. Nothing was
+		// moved, and a new attempt chooses a new name.
+		return &refusal{reason: "quarantine-schema-exists",
+			cause:  fmt.Sprintf("the schema table %s was to be quarantined in already exists", quotedTable(table)),
+			remedy: "apply again, so the quarantine chooses a new schema name"}, true
 	case executor.CodeAdoptedIndexDrift, executor.CodeValidatedConstraintDrift,
 		executor.CodeRenamedIndexDrift, executor.CodeDroppedIndexDrift:
 		// The index or constraint the planned statement names changed after
