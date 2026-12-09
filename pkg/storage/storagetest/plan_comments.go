@@ -267,6 +267,29 @@ func TestPlanComments(t *testing.T, h Harness) {
 		assert.Equal(t, second.ID, comments[0].ID)
 	})
 
+	t.Run("UnmarkDeleted", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		first := InsertPlanComment(t, store, "org/repo", 42, "orders", "mysql", "staging", "sha1", 100)
+
+		require.NoError(t, store.PlanComments().MarkDeleted(ctx, first.ID))
+		comments, err := store.PlanComments().ListUnretiredForSlot(ctx, "org/repo", 42, "orders", "mysql")
+		require.NoError(t, err)
+		require.Empty(t, comments, "the marked comment drops out of the unretired list")
+
+		require.NoError(t, store.PlanComments().UnmarkDeleted(ctx, first.ID))
+		comments, err = store.PlanComments().ListUnretiredForSlot(ctx, "org/repo", 42, "orders", "mysql")
+		require.NoError(t, err)
+		require.Len(t, comments, 1, "clearing the mark lists the comment as unretired again")
+		assert.Equal(t, first.ID, comments[0].ID)
+		assert.Nil(t, comments[0].DeletedAt)
+
+		// Clearing a row that is not marked, or a missing row, is a no-op.
+		require.NoError(t, store.PlanComments().UnmarkDeleted(ctx, first.ID))
+		require.NoError(t, store.PlanComments().UnmarkDeleted(ctx, 99999))
+	})
+
 	t.Run("ExistsForDatabaseHead", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

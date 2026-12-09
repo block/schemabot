@@ -198,9 +198,13 @@ func RecordPlan(ctx context.Context, repo, database, deployment, environment, st
 // "guard_error" (apply-ownership lookup failed, comment left untouched fail
 // closed — investigate storage), "minimize_error" / "delete_error" (the
 // GitHub call failed; retried on the next supersede — investigate GitHub API
-// health), "minimize_mark_error" / "delete_mark_error" (GitHub succeeded but
-// the storage mark failed; the next supersede retries the mark idempotently —
-// investigate storage).
+// health), "minimize_mark_error" (GitHub succeeded but the storage mark
+// failed; the next supersede retries the mark idempotently — investigate
+// storage), "delete_mark_error" (the storage mark made before the GitHub
+// delete failed, so nothing was deleted and the next supersede retries —
+// investigate storage), "delete_unmark_error" (the mark could not be cleared
+// for a comment that stays on the timeline, so it was minimized or keeps both
+// marks — investigate storage).
 func RecordPlanCommentRetirement(ctx context.Context, repo, outcome string) {
 	addCounter(ctx, "schemabot.plan_comment_retirement.total",
 		"Total number of superseded plan-comment retirement attempts by outcome", "{comment}",
