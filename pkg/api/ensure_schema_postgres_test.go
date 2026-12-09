@@ -236,8 +236,11 @@ func TestPostgresStorageConvergenceRefusal(t *testing.T) {
 			IsUnsafe: true, ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "the table holds rows",
 		},
 	}
+	// No storage file declares these tables here, so the refused locks file
+	// cannot be shown to hold back nothing and needs an operator; the
+	// integration tests cover a refused file on a declared table.
 	for _, change := range changes {
-		require.NoError(t, plan.sort(parser, nil, sc, change))
+		require.NoError(t, plan.sortChange(t.Context(), nil, parser, nil, sc, change))
 	}
 
 	require.Len(t, plan.steps, 1)

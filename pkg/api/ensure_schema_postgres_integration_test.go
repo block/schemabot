@@ -88,6 +88,60 @@ func TestEnsureSchemaPostgres_ConvergesMissingColumn(t *testing.T) {
 	assert.True(t, columns["caller"])
 }
 
+// An operator tunes autovacuum on webhook_events by hand, and a later release
+// adds a column to applies. The engine cannot plan webhook_events as written,
+// because its storage parameters differ from its file, but the table already
+// has everything the file declares. Startup adds the column to applies and
+// leaves the tuning in place, rather than crashlooping until the tuning is
+// reset.
+func TestEnsureSchemaPostgres_LeavesHandTunedStorageParametersAlone(t *testing.T) {
+	ctx := t.Context()
+	dsn, db := startPostgresStorage(t)
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+	_, err := db.ExecContext(ctx, "ALTER TABLE webhook_events SET (autovacuum_vacuum_scale_factor = 0.01)")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "ALTER TABLE applies DROP COLUMN caller")
+	require.NoError(t, err)
+
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+
+	columns, err := postgresTableColumns(ctx, db, "applies")
+	require.NoError(t, err)
+	assert.True(t, columns["caller"], "the column the files add is added")
+	var options string
+	require.NoError(t, db.QueryRowContext(ctx,
+		"SELECT coalesce(array_to_string(reloptions, ','), '') FROM pg_class WHERE oid = 'webhook_events'::regclass").Scan(&options))
+	assert.Equal(t, "autovacuum_vacuum_scale_factor=0.01", options, "the hand tuning is left in place")
+}
+
+// The same drift on a table that also lacks a column its file declares does
+// stop startup: the engine's refusal holds back an addition the files need,
+// and the refusal names what the engine could not plan.
+func TestEnsureSchemaPostgres_RefusesWhenARefusedTableLacksAColumn(t *testing.T) {
+	ctx := t.Context()
+	dsn, db := startPostgresStorage(t)
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	require.NoError(t, EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres)))
+	_, err := db.ExecContext(ctx, "ALTER TABLE applies SET (autovacuum_vacuum_scale_factor = 0.01)")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "ALTER TABLE applies DROP COLUMN caller")
+	require.NoError(t, err)
+
+	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot converge without an operator")
+	assert.Contains(t, err.Error(), `storage table "applies" is missing expected columns: caller`)
+	assert.Contains(t, err.Error(), "storage parameters")
+	assert.Contains(t, err.Error(), "or add what is missing by hand, then restart")
+
+	columns, err := postgresTableColumns(ctx, db, "applies")
+	require.NoError(t, err)
+	assert.False(t, columns["caller"], "nothing runs once a change needs an operator")
+}
+
 // A storage database converged by a binary that did not record lock acquirers
 // gains the nullable acquirer columns on the next startup — both are
 // metadata-only, so they converge without manual remediation — and the locks

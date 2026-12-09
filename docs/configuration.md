@@ -1791,8 +1791,11 @@ storage:
 ```
 
 On PostgreSQL, the schema user also needs `CREATE` on the storage database
-whenever a release changes the storage schema. SchemaBot plans those changes
-in a scratch schema that it creates and drops.
+whenever the live storage differs from the storage schema files: after an
+upgrade that changes them, and also after an index was dropped by hand or left
+invalid by a failed build. SchemaBot plans the convergence in a scratch schema
+that it creates and drops. Grant it permanently rather than only for upgrades,
+or a plain restart can fail.
 
 `schema_dsn` is used only to read and converge the storage schema: at startup,
 through the storage schema API, and by the `schemabot storage` commands. The

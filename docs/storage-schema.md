@@ -127,9 +127,8 @@ account for — in practice, something a newer release added.
 Say `v1.4.0` adds a `cancelled_by` column to `applies` and rolls out, and the
 fleet is then rolled back to `v1.3.0`. Every `v1.3.0` pod now boots against a
 database holding a column its own schema files never mention, so its diff emits
-`ALTER TABLE applies DROP COLUMN cancelled_by`. On MySQL the boot refuses that
-statement, logs it, and converges the rest; on PostgreSQL the diff never emits
-it at all. Either way the column stays and the pod serves traffic beside it,
+`ALTER TABLE applies DROP COLUMN cancelled_by`. On both dialects the boot refuses
+that statement, logs it, and converges the rest. The column stays and the pod serves traffic beside it,
 which is what keeps the rollback reversible: roll `v1.4.0` forward again and
 the column is already there, with its data. [What is never
 automatic](#what-is-never-automatic) covers which statements get refused.
@@ -167,6 +166,12 @@ earlier binary safe: what a newer binary added stays where it is, so
 `allow_destructive_schema_changes` has no effect there. A change the engine
 plans to an existing column or index is logged and left alone, so a type,
 length, or nullability change to an existing column has to be made by hand.
+The same holds for a table the engine cannot plan at all because of a change
+made to it by hand, such as tuned storage parameters or a changed collation:
+when the table already has every column and index its file declares, the boot
+logs the table and leaves it alone. If the table also lacks a column or index,
+the boot stops and names both, because the addition cannot run until the
+hand-made change is undone or the addition is made by hand.
 
 ## What is never automatic
 

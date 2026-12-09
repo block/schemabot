@@ -284,7 +284,7 @@ func planPostgresStorageConvergence(ctx context.Context, eng *postgresengine.Eng
 	plan := &postgresStorageConvergence{warnings: result.Warnings()}
 	for _, sc := range result.Changes {
 		for _, tc := range sc.TableChanges {
-			if err := plan.sort(parser, declared, sc, tc); err != nil {
+			if err := plan.sortChange(ctx, db, parser, declared, sc, tc); err != nil {
 				return nil, err
 			}
 		}
@@ -297,12 +297,50 @@ func planPostgresStorageConvergence(ctx context.Context, eng *postgresengine.Eng
 	return plan, nil
 }
 
-// sort files one planned statement under what the bootstrap does with it.
-func (p *postgresStorageConvergence) sort(parser ddl.StatementParser, declared map[string]postgresTableExpectations, sc engine.SchemaChange, tc engine.TableChange) error {
+// sortChange files one change from the engine's plan: a file the engine could
+// not plan through sortRefusedFile, and a planned statement through sort.
+func (p *postgresStorageConvergence) sortChange(ctx context.Context, db *sql.DB, parser ddl.StatementParser, declared map[string]postgresTableExpectations, sc engine.SchemaChange, tc engine.TableChange) error {
 	if tc.RefusesFile() {
+		return p.sortRefusedFile(ctx, db, declared, tc)
+	}
+	return p.sort(parser, declared, sc, tc)
+}
+
+// sortRefusedFile files a storage table whose file the engine could not plan
+// as written. The engine refuses a table whose existing shape differs from
+// its file in a way it does not change online, such as storage parameters an
+// operator tuned by hand or a column's collation. When the table already has
+// every column and index its file declares, the refusal is about that drift
+// and nothing the boot would add is held back, so the table is left alone and
+// logged like any other drift (AV-9). Otherwise the refusal holds back an
+// addition the files need, and only an operator can resolve it.
+func (p *postgresStorageConvergence) sortRefusedFile(ctx context.Context, db *sql.DB, declared map[string]postgresTableExpectations, tc engine.TableChange) error {
+	expected, ok := declared[tc.Table]
+	if !ok {
 		p.manual = append(p.manual, StorageSchemaStatement{Table: tc.Table, Reason: tc.ModeReason})
 		return nil
 	}
+	problem, err := postgresTableShapeProblem(ctx, db, tc.Table, expected)
+	if err != nil {
+		return fmt.Errorf("check whether storage table %q already has what its file declares: %w", tc.Table, err)
+	}
+	if problem != "" {
+		p.manual = append(p.manual, StorageSchemaStatement{Table: tc.Table, Reason: fmt.Sprintf(
+			"%s, and the engine cannot plan the table's file as written (%s). "+
+				"Undo the change by hand that the engine names, or add what is missing by hand, then restart",
+			problem, strings.TrimSuffix(strings.TrimSpace(tc.ModeReason), "."))})
+		return nil
+	}
+	p.withheld = append(p.withheld, StorageSchemaStatement{
+		Table: tc.Table,
+		Reason: "the engine cannot plan this table's file as written, and the table already has every column and index the file declares: " +
+			tc.ModeReason,
+	})
+	return nil
+}
+
+// sort files one planned statement under what the bootstrap does with it.
+func (p *postgresStorageConvergence) sort(parser ddl.StatementParser, declared map[string]postgresTableExpectations, sc engine.SchemaChange, tc engine.TableChange) error {
 	disposition, err := postgresStorageDisposition(parser, declared, tc)
 	if err != nil {
 		return err
@@ -771,44 +809,58 @@ func verifyPostgresSchemaShape(ctx context.Context, db *sql.DB, tables []string,
 		if err != nil {
 			return err
 		}
-		existing, err := postgresTableColumns(ctx, db, table)
+		problem, err := postgresTableShapeProblem(ctx, db, table, expected)
 		if err != nil {
 			return err
 		}
-
-		var missing []string
-		for _, column := range expected.columns {
-			if !existing[column] {
-				missing = append(missing, column)
-			}
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("storage table %q is missing expected columns: %s", table, strings.Join(missing, ", "))
-		}
-
-		existingIndexes, err := postgresTableIndexes(ctx, db, table)
-		if err != nil {
-			return err
-		}
-		// Each unsatisfied expectation carries its own cause: an absent index
-		// and a present-but-unusable one need different operator action, and
-		// this error is the only thing the crashloop shows.
-		var unsatisfied []string
-		for _, index := range expected.indexes {
-			live, present := existingIndexes[index.name]
-			if !present {
-				unsatisfied = append(unsatisfied, index.name+" (missing)")
-				continue
-			}
-			if reason := postgresLiveIndexManualReason(index, live); reason != "" {
-				unsatisfied = append(unsatisfied, fmt.Sprintf("%s (%s)", index.name, reason))
-			}
-		}
-		if len(unsatisfied) > 0 {
-			return fmt.Errorf("storage table %q has expected indexes that are missing, invalid, or mismatched: %s", table, strings.Join(unsatisfied, "; "))
+		if problem != "" {
+			return errors.New(problem)
 		}
 	}
 	return nil
+}
+
+// postgresTableShapeProblem describes what the live table lacks of what its
+// file declares, or returns "" when it has every declared column and every
+// declared index in a usable state. A table that does not exist lacks every
+// column. The error is reserved for a failed read.
+func postgresTableShapeProblem(ctx context.Context, db *sql.DB, table string, expected postgresTableExpectations) (string, error) {
+	existing, err := postgresTableColumns(ctx, db, table)
+	if err != nil {
+		return "", err
+	}
+	var missing []string
+	for _, column := range expected.columns {
+		if !existing[column] {
+			missing = append(missing, column)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Sprintf("storage table %q is missing expected columns: %s", table, strings.Join(missing, ", ")), nil
+	}
+
+	existingIndexes, err := postgresTableIndexes(ctx, db, table)
+	if err != nil {
+		return "", err
+	}
+	// Each unsatisfied expectation carries its own cause: an absent index
+	// and a present-but-unusable one need different operator action, and
+	// this error is the only thing the crashloop shows.
+	var unsatisfied []string
+	for _, index := range expected.indexes {
+		live, present := existingIndexes[index.name]
+		if !present {
+			unsatisfied = append(unsatisfied, index.name+" (missing)")
+			continue
+		}
+		if reason := postgresLiveIndexManualReason(index, live); reason != "" {
+			unsatisfied = append(unsatisfied, fmt.Sprintf("%s (%s)", index.name, reason))
+		}
+	}
+	if len(unsatisfied) > 0 {
+		return fmt.Sprintf("storage table %q has expected indexes that are missing, invalid, or mismatched: %s", table, strings.Join(unsatisfied, "; ")), nil
+	}
+	return "", nil
 }
 
 func postgresTableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {
