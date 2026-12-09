@@ -63,3 +63,28 @@ type PendingDropCopy struct {
 	Rows  int64 `json:"rows"`
 	Bytes int64 `json:"bytes"`
 }
+
+// PendingDropRestoreRequest asks to restore one quarantined table of a
+// database's environment to the table it was dropped from.
+type PendingDropRestoreRequest struct {
+	Database    string `json:"database"`
+	Environment string `json:"environment"`
+	// Table is the copy's name in the pending drops database, as the list
+	// reports it.
+	Table string `json:"table"`
+}
+
+// PendingDropRestoreResponse reports a completed restore.
+type PendingDropRestoreResponse struct {
+	Database     string `json:"database"`
+	Environment  string `json:"environment"`
+	Deployment   string `json:"deployment,omitempty"`
+	Target       string `json:"target,omitempty"`
+	Table        string `json:"table"`
+	SourceSchema string `json:"source_schema"`
+	SourceTable  string `json:"source_table"`
+	ApplyID      string `json:"apply_id"`
+	// LogRecordKept is true when the table was restored but its quarantine log
+	// record could not be deleted. The cleaner deletes it after retention.
+	LogRecordKept bool `json:"log_record_kept,omitempty"`
+}

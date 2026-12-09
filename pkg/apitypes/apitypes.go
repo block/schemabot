@@ -130,6 +130,7 @@ const (
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
 	ErrCodeRouteNotConfigured      = "route_not_configured"      // Plan or pull names a database or environment this server does not configure; the message says where the configured ones are
 	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
+	ErrCodePendingDropRefused      = "pending_drop_refused"      // Pending drop restore refused: the target or the copy is in a state that makes the rename unsafe; nothing changed, and the message says what to fix
 )
 
 var retryableErrorCodes = map[string]bool{

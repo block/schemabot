@@ -78,7 +78,10 @@ what ties a copy back to the database that dropped it: the control plane looks
 that apply up in its own storage to decide whether a caller may see or restore
 the copy. In split mode the log holds the data plane's apply identifier, not the
 control plane's, so the control plane first maps it to its own apply through
-`ApplyOperations().ApplyIdentifierForRemoteApply`, then loads that apply.
+`ApplyOperations().ApplyIdentifierForRemoteApply`, then loads that apply. The
+mapping reads `external_id` on the apply and on its operations: a whole-apply
+drive records the data plane's identifier on the apply, and an operation-scoped
+drive on each operation.
 
 The log row is written before the rename, so a copy never exists without its
 record unless the rename was not a `DROP TABLE`. The one such case today is the

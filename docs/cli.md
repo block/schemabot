@@ -339,16 +339,19 @@ Pending drops for orders (staging): 2 quarantined tables
 
   20261208143022123_refunds
     Source:      orders.refunds
-    Apply:       apply_7f3c9a21
+    Apply:       apply-7f3c9a21e4b05d6c
     Quarantined: 1 hour ago
     Expires:     in 6d 22h (2026-12-15 14:30 UTC)
     Size:        ~48.2k rows, ~9.4 MB
 
   20261201090000000__line_items_new
-    Source:      not recorded
+    Source:      not recorded, so it cannot be restored
     Quarantined: 7 days ago
     Expires:     due now (2026-12-08 09:00 UTC); the cleaner drops it on its next pass
     Size:        ~0 rows, ~16.4 KB
+
+To restore a table:
+  schemabot pending-drops restore <table> -d orders -e staging
 ```
 
 `Source` and `Apply` come from the quarantine log. A copy with no log row, such
@@ -356,6 +359,18 @@ as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once 
 past retention, `Expires` says whether the cleaner drops it, keeps it in
 dry-run mode, or does not reap the server at all. Pass `--json` for the same
 list in a script. The list covers MySQL databases only.
+
+Restore a copy to the table it was dropped from:
+
+```console
+$ schemabot pending-drops restore 20261208143022123_refunds -d orders -e staging
+Restored orders.refunds from _pending_drops.20261208143022123_refunds.
+Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
+```
+
+A restore refuses while an apply of the database in that environment can still
+run, and when a table already holds the source name. [Recovering a dropped
+table](pending-drops.md#recovering-a-dropped-table) lists every refusal.
 
 ## Plan and apply a change
 

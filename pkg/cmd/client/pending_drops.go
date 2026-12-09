@@ -20,3 +20,17 @@ func ListPendingDrops(endpoint, database, environment string) (*apitypes.Pending
 	}
 	return &result, nil
 }
+
+// RestorePendingDrop renames a quarantined table of database's environment back
+// to the table it was dropped from.
+func RestorePendingDrop(endpoint, database, environment, table string) (*apitypes.PendingDropRestoreResponse, error) {
+	if database == "" || environment == "" || table == "" {
+		return nil, fmt.Errorf("database, environment, and table are required")
+	}
+	var result apitypes.PendingDropRestoreResponse
+	req := apitypes.PendingDropRestoreRequest{Database: database, Environment: environment, Table: table}
+	if err := doPostInto(endpoint, "/api/pending-drops/restore", req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}

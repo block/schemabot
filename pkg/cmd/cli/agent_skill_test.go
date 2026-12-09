@@ -332,7 +332,7 @@ var cliCommandKinds = map[string]cliKind{
 	"logs":          cliReadsOnly,
 	"status":        cliReadsOnly,
 	"list-plans":    cliReadsOnly,
-	"pending-drops": cliReadsOnly,
+	"pending-drops": cliChangesSchemaBot,
 	"preview":       cliWorksLocally,
 	"configure":     cliWorksLocally,
 	"login":         cliWorksLocally,

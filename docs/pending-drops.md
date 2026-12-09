@@ -17,9 +17,9 @@
 Dropping a table destroys data instantly and irreversibly. SchemaBot's pending
 drops quarantine makes `DROP TABLE` recoverable: instead of dropping the table,
 the Spirit engine renames it into a `_pending_drops` database on the same MySQL
-server. The table keeps all of its data and can be restored with a single
-`RENAME TABLE` until a background cleaner permanently drops it after the
-retention period (7 days by default).
+server. The table keeps all of its data and can be restored with
+`schemabot pending-drops restore` until a background cleaner permanently drops
+it after the retention period (7 days by default).
 
 **Pending drops is opt-in and off by default.** With no `pending_drops` block,
 `DROP TABLE` executes as written and the table is gone, recoverable only from
@@ -116,9 +116,10 @@ to reclaim space from a quarantined `DROP TABLE`.
 
 ## Recovering a dropped table
 
-Within the retention period, restore a quarantined table by renaming it back.
-`schemabot pending-drops` lists each quarantined copy with its source table,
-the apply that moved it, and when the cleaner drops it, so start there:
+Within the retention period, restore a quarantined table with
+`schemabot pending-drops restore`. `schemabot pending-drops` lists each
+quarantined copy with its source table, the apply that moved it, and when the
+cleaner drops it, so start there:
 
 ```console
 $ schemabot pending-drops -d app -e staging
@@ -126,59 +127,60 @@ Pending drops for app (staging): 1 quarantined table
 
   20260610143022123_users
     Source:      app.users
-    Apply:       apply_7f3c9a21
+    Apply:       apply-7f3c9a21e4b05d6c
     Quarantined: 1 hour ago
     Expires:     in 6d 22h (2026-06-17 14:30 UTC)
     Size:        ~48.2k rows, ~9.4 MB
+
+To restore a table:
+  schemabot pending-drops restore <table> -d app -e staging
 ```
 
-Without the CLI, find the copy and rename it back directly:
+Restore a copy by its quarantined name:
 
-```sql
--- Find the quarantined table (newest timestamp prefix wins). The filter leaves
--- out the quarantine log, which is the one table in `_pending_drops` whose
--- name carries no timestamp prefix.
-SELECT table_name FROM information_schema.tables
-WHERE table_schema = '_pending_drops' AND table_name REGEXP '^[0-9]{17}_'
-ORDER BY table_name DESC;
-
--- Restore it.
-RENAME TABLE `_pending_drops`.`20260610143022123_users` TO `app`.`users`;
+```console
+$ schemabot pending-drops restore 20260610143022123_users -d app -e staging
+Restored app.users from _pending_drops.20260610143022123_users.
+Now restore users.sql in the schema repository. Without it, the next plan drops the table again.
 ```
+
+The restore renames the copy back to the table its quarantine log record
+names, then deletes the record. It refuses, and changes nothing, when:
+
+- an apply of the database in that environment has not finished, because the
+  apply could drop the table again. Wait for it or cancel it.
+- a table already holds the source name, for example one a plan created again,
+  empty. Remove its `.sql` file from the schema repository and apply that
+  change first.
+- the copy has no quarantine log record, so its source is unknown.
+- the apply the record names belongs to another database. The quarantine
+  belongs to the server, so databases that share a server share it. Restore
+  the copy through the database that dropped it.
+- the source schema no longer exists. Create it again first.
 
 A quarantined name does not record which schema the table came from, and a
 name that was shortened to fit the 64-character limit (one ending in `_<hash>`)
-does not carry the full table name either, so neither can be mapped back to
-its source from `information_schema` alone. Two records pair each copy with its
+does not carry the full table name either. Two records pair each copy with its
 source. The apply log writes a line of the form
 ``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users`; recoverable until the pending drops retention period expires``
 for every table it quarantines. The quarantine log,
 `_pending_drops`.`schemabot_quarantine_log`, records the same pairing on the
-target itself, one row per copy with the apply that moved it:
-
-```sql
-SELECT quarantine_table, source_schema, source_table, apply_identifier, quarantined_at
-FROM `_pending_drops`.`schemabot_quarantine_log`
-WHERE source_schema = 'app' AND source_table = 'users'
-ORDER BY quarantined_at DESC;
-```
+target itself, one row per copy with the apply that moved it. Restore reads
+this record, which is why a copy without one cannot be restored.
 
 The quarantine log is written before the `RENAME`, so a row can name a copy
-that does not exist when the rename never landed; check that the copy is there
-before restoring it. A resumed DROP phase reads this log, so an attempt of the
-same apply on another server, or after a restart, recognizes a table it already
-quarantined instead of reporting the drop as lost. Leave the log in place: it is
+that does not exist when the rename never landed; the list leaves such rows
+out. A resumed DROP phase reads this log, so an attempt of the same apply on
+another server, or after a restart, recognizes a table it already quarantined
+instead of reporting the drop as lost. Leave the log in place: it is
 SchemaBot's durable record of which apply made each copy, the cleaner never
 drops it, and the cleaner deletes a row on its own once that row's copy is gone
-and past retention.
-
-Also restore the table's `.sql` file in the schema repository, otherwise the
-next plan will produce another `DROP TABLE` for it.
+and past retention. `schemabot pending-drops restore` deletes the row of the
+copy it restores.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty
-> table**. Always `RENAME TABLE` the quarantined table back first, then make the
-> schema files match.
+> table**. Restore the quarantined table first, then restore its `.sql` file.
 
 After the retention period the cleaner drops the table permanently and the data
 is unrecoverable (outside of database backups).
