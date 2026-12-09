@@ -85,12 +85,67 @@ In split mode, with two data planes and three databases on two servers:
   is due. Its storage records every pending drop and where its copies are. Its
   drivers run every restore and every cleanup drop.
 - **A data plane** is the only process that connects to a target. It rechecks
-  every request against the target before it changes anything, and runs no
-  cleanup of its own.
+  every request against the target before it changes anything. It keeps no
+  pending drop rows and runs no cleanup of its own.
 - **The target** holds the copies and a log of where each came from. When
   SchemaBot's storage and the log disagree, the log wins.
 
 In bundled mode one process is both planes.
+
+### Who drives what
+
+In split mode an apply has a driver on each plane: the control plane's drives
+the apply and dispatches it, and the data plane's drives the schema change on
+the target. A pending drop is different. Once the apply settles, only the
+control plane runs a driver. The data plane answers one Tern RPC at a time and
+holds no lease and no rows.
+
+An apply drops `users` from `app` in staging, and an operator later restores it
+or lets it expire:
+
+```
+ control plane                   data plane                      target server
+ ──────────────────────────────  ──────────────────────────────  ──────────────────────────────
+ 1. The apply. Both planes run drivers, as for every apply.
+
+ apply driver, apply lease       apply driver, its own lease
+ creates the apply, the drop
+ row, and an expected row
+ dispatches, with its own ─────► creates its own apply,
+ apply ID                        writes no drop rows
+                                 runs the DROP phase ──────────► writes the log row,
+                                                                 renames users into
+                                                                 _pending_drops
+ sees the apply settle ◄──────── reports it settled
+
+ 2. The pending drop. Only the control plane runs a driver.
+
+ drop driver, drop lease         no driver, no lease, no rows
+ confirm: ListPendingDrops ────► reads the target ─────────────► log row and copy
+ records quarantined ◄────────── returns the copy
+
+ API records a restore
+ restore: RestorePendingDrop ──► takes the server lock, ───────► renames the copy back,
+                                 rechecks the log                marks the log row restored
+ records restored ◄───────────── answers once
+
+ or, past retention:
+ expiry: DropPendingDrop ──────► takes the server lock, ───────► DROP TABLE, marks the
+                                 rechecks the age by             log row dropped
+                                 its own clock
+ records dropped ◄────────────── answers once
+```
+
+- **The DROP phase is the apply's.** The data plane's apply driver moves the
+  table under the apply's lease, as it runs every other step of the apply.
+- **Everything after it is the drop's.** Confirming, restoring, and expiring a
+  copy run under the drop's lease on the control plane. One drop can have
+  targets behind several data planes, and only the control plane sees all of
+  them, so only it can hold one lease over the whole drop.
+- **A data plane call is one step, not a drive.** It takes the server lock,
+  rechecks the log, changes one copy or refuses, and answers. A pod roll in the
+  middle of a call fails that call, and the control plane's driver, or the one
+  that takes over its lease, asks the target what landed before it acts again.
 
 ## Where the state lives
 
@@ -134,6 +189,10 @@ such as `drop-3e9b0c7d21a4f586`.
 - **The ID is derived from the apply and the table.** Every pod, retry, and
   resumed drive derives the same one, and the control plane knows it before
   anything runs.
+- **The apply is the control plane's.** In split mode a data plane drives the
+  apply under an apply ID of its own. The dispatch carries the control plane's
+  apply ID, and the data plane derives every drop ID from it, so both planes
+  arrive at the same ID with no mapping between them.
 - **One ID covers every target.** A drop across 100 shards is one ID, one list
   entry, and one restore.
 - **A restore names the ID, never a table name.** A drop leaves a copy under a
@@ -153,6 +212,12 @@ lease goes stale, and the next driver claims the drop and finishes the step.
 and its tasks also writes a `pending_drops` row for each `DROP TABLE` and an
 `expected` row for each target it will run on. No table moves before SchemaBot
 has a row for it, the same rule the target log follows.
+
+**Only the plane that admits the apply writes them.** That is the control plane
+in split mode, and the one server in bundled mode. A data plane creates an apply
+of its own when the control plane dispatches to it, and that apply writes no
+pending drop rows: the data plane's only record of a drop is the log on the
+target. If both planes held rows, each would run drivers for the same drop.
 
 **Work comes from state.** A driver claims a drop when one of these holds and
 no live lease is on it:
@@ -408,7 +473,8 @@ pins it: a target that holds copies never shows a `_pending_drops` table.
   fails closed). Upheld: a restore derives the database from the apply, and a
   copy whose apply SchemaBot cannot find is refused.
 - **New:** a pending drop's rows are written with the apply that will drop the
-  table, and its target rows change only under the drop's lease.
+  table, only by the plane that admitted the apply, and its target rows change
+  only under the drop's lease.
 
 ## Non-goals
 
