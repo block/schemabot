@@ -37,6 +37,12 @@ type Part struct {
 	// RunningLabel is the word for the part while it works on its change,
 	// RunningCopying when empty (RunningWord).
 	RunningLabel string
+	// Throttled reports that the engine's throttler is pausing the part's
+	// work, and ThrottleReason names the signal when the surface shows it.
+	// A table's shards can sit on different hosts, so each one says whether
+	// it is the one held back.
+	Throttled      bool
+	ThrottleReason string
 }
 
 // runningLabel is the word p is named by while it works on its change.
@@ -462,8 +468,22 @@ func PartGlyph(status string) string {
 // rows a complete part copied, how far a copying part is, pendingWord for a
 // part still to run, how far a stopped or cancelled part got, or its phase.
 // Progress reads the way a table's own does, the percent and then its rows:
-// "62.00% · 620 / 1,000 rows".
+// "62.00% · 620 / 1,000 rows". A part the throttler is holding back while it
+// works ends with "throttled" and the signal when the part names one:
+// "62.00% · 620 / 1,000 rows · throttled: replica lag 12s >= 10s".
 func PartDetail(p Part, pendingWord string) string {
+	detail := partStateDetail(p, pendingWord)
+	if !p.Throttled || !state.IsInFlightTaskState(p.Status) {
+		return detail
+	}
+	if p.ThrottleReason == "" {
+		return detail + " · throttled"
+	}
+	return detail + " · throttled: " + p.ThrottleReason
+}
+
+// partStateDetail is PartDetail without the throttle.
+func partStateDetail(p Part, pendingWord string) string {
 	status := state.NormalizeTaskStatus(p.Status)
 	switch status {
 	case state.Task.Completed:

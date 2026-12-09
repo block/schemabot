@@ -1232,7 +1232,12 @@ CLI and the PR comment name the coverage, as in the example below. A shard
 that failed or stopped before it reported adds nothing. A shard sets `copies_no_rows: true` when every
 change it runs on the table copies no rows (a `CREATE TABLE`, a `DROP TABLE`,
 or an instant `ALTER`), so a running shard reads as applying rather than as a
-table copy. `estimated_bytes` is the table's planned size
+table copy. A shard the engine's throttler is holding back sets
+`throttled: true` and its own `throttle_reason`. The table's `throttled` and
+`throttle_reason` name only its first throttled shard, so the shards say which
+ones are held back: the CLI ends each such shard's line with
+`throttled: <reason>`, and the PR comment ends it with `throttled`.
+`estimated_bytes` is the table's planned size
 across all its shards, and `planned_shards` the number of shards the plan
 recorded it spanning. A shard whose wave has not started reports its
 operation's state and no rows. A table on its keyspace's only shard keeps its

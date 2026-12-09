@@ -62,6 +62,30 @@ func shardedProgress(t *testing.T, ops []*storage.ApplyOperation, tasks []*stora
 	return resp
 }
 
+// A table copying on two shards, one of them throttled, reports the throttle
+// on that shard alone, so the CLI can name the shard whose host is under load
+// rather than one reason for the whole table.
+func TestProgressByApplyIDReportsEachShardsThrottle(t *testing.T) {
+	ops := []*storage.ApplyOperation{
+		shardOp(1, "shop_001/-80/orders", state.ApplyOperation.Running),
+		shardOp(2, "shop_001/80-/orders", state.ApplyOperation.Running),
+	}
+	throttled := shardTask(1, state.Task.Running, 300, 1000)
+	throttled.Throttled, throttled.ThrottleReason = true, "replica lag 12s >= 10s"
+
+	resp := shardedProgress(t, ops, []*storage.Task{throttled, shardTask(2, state.Task.Running, 700, 1000)}, &staticPlanStore{})
+
+	require.Len(t, resp.Tables, 1)
+	shards := resp.Tables[0].Shards
+	require.Len(t, shards, 2)
+	assert.Equal(t, "-80", shards[0].Shard)
+	assert.True(t, shards[0].Throttled)
+	assert.Equal(t, "replica lag 12s >= 10s", shards[0].ThrottleReason)
+	assert.Equal(t, "80-", shards[1].Shard)
+	assert.False(t, shards[1].Throttled)
+	assert.Empty(t, shards[1].ThrottleReason)
+}
+
 func shardOp(id int64, key, opState string) *storage.ApplyOperation {
 	return &storage.ApplyOperation{ID: id, OperationKey: key, State: opState}
 }

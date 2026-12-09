@@ -117,6 +117,7 @@ func shardPart(s ShardProgress) presentation.Part {
 		Name: s.Shard, Status: s.Status, PercentComplete: s.PercentComplete, RowsCopied: s.RowsCopied, RowsTotal: s.RowsTotal,
 		ChecksumRowsChecked: s.ChecksumRowsChecked, ChecksumRowsTotal: s.ChecksumRowsTotal,
 		ETASeconds: s.ETASeconds, PlannedRows: s.PlannedRows,
+		Throttled: s.Throttled, ThrottleReason: s.ThrottleReason,
 	}
 }
 
