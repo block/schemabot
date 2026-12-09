@@ -49,6 +49,8 @@ is restored, every write to it fails, as it would without pending drops.
 - A restore calls only the targets that hold a copy. Nothing searches the
   servers of an environment to find them.
 - A pod roll at any point loses no restore and leaves no copy unaccounted for.
+- A restore across hundreds of shards never waits on a request that can time
+  out, and running it again finishes whatever is left.
 - Everything works the same in bundled mode and split mode, and on targets a
   data plane resolves at request time.
 - Plan comments never show `_pending_drops` tables.
@@ -125,14 +127,15 @@ or lets it expire:
  records quarantined ◄────────── returns the copy
 
  API records a restore
- restore: RestorePendingDrop ──► takes the server lock, ───────► renames the copy back,
-                                 rechecks the log                marks the log row restored
+ restore: RestorePendingDrop ──► takes the server lock, ───────► marks the log row restoring,
+                                 rechecks the log                renames the copy back,
+                                                                 marks the row restored
  records restored ◄───────────── answers once
 
  or, past retention:
- expiry: DropPendingDrop ──────► takes the server lock, ───────► DROP TABLE, marks the
-                                 rechecks the age by             log row dropped
-                                 its own clock
+ expiry: DropPendingDrop ──────► takes the server lock, ───────► marks the log row dropping,
+                                 rechecks the age by             DROP TABLE,
+                                 its own clock                   marks the row dropped
  records dropped ◄────────────── answers once
 ```
 
@@ -258,10 +261,13 @@ pod roll could lose.
 
 - **One driver per drop.** The lease is on the drop, so one driver owns all of
   its targets and two drivers never work different shards of one restore.
-- **The target says what landed.** A driver that takes over asks each target
-  before it acts. The target marks its log row restored or dropped rather than
-  deleting it, so the driver can tell a finished rename from a table someone
-  created by hand.
+- **The target says what landed.** A target marks a copy's log row
+  `restoring` or `dropping` before it renames or drops the copy, and `restored`
+  or `dropped` after. A rename or a drop commits on its own, so a crash can fall
+  between it and the second mark. A driver that takes over asks each target
+  before it acts. A row still marked `restoring`, with the copy gone and the
+  source table back, is a rename that landed, which the driver can tell apart
+  from a table someone created by hand.
 - **A restore beats expiry.** A drop with a restore request is never claimed
   for expiry, and an expiry driver checks for a request before each copy.
 - **A target that cannot be read changes none of its rows.**
@@ -280,7 +286,8 @@ A pod roll in the middle of a restore across 100 shards:
    │ ✗ killed by the roll
    │                                        lease goes stale, claims the drop
    │                                        refuses if an apply is running
-   │                                        shard-041: log says restored
+   │                                        shard-041: log says restoring,
+   │                                          the rename landed: restored
    │                                        shard-042 ... shard-100: restored
    │                                        clears the request
    ▼
@@ -330,9 +337,27 @@ Now restore users.sql in the schema repository. Without it, the next plan drops 
   nothing. Each refusal says what to do next.
 - **A rename that fails after the checks leaves the rest restored.** Renaming
   back is the safe direction. The result names each target still holding its
-  copy, and running the command again restores those.
+  copy.
 - **A request resolves once.** The driver tries each copy one time and reports
   the outcome. It never retries forever.
+- **Running the command again restores what is left.** A restore is
+  idempotent: it renames only the copies that are still quarantined, and
+  changes nothing that is already done. A copy already restored is reported as
+  restored and is not checked again, so the table it put back never counts as
+  a taken name. A copy whose log row says `restoring` is settled first, as
+  restored if the rename landed and as quarantined if it did not.
+- **One restore request per drop at a time.** Running the command while a
+  restore of the drop is open waits on that request instead of recording a
+  second one.
+
+A restore of 100 shards stops after 40. What the operator sees depends on what
+stopped it:
+
+| What stopped it | What happens | Running the command again |
+|---|---|---|
+| The control plane pod running the restore rolled | Its lease goes stale, and another driver restores the other 60 | Waits on the open request, then reports all 100 restored |
+| The data plane in front of the other 60 went down | The request resolves with 40 restored and 60 not | Records a new request, skips the 40, and restores the 60 |
+| A target crashed between its rename and the second mark | Its log row still says `restoring` | Records the copy as restored, because the rename landed |
 
 ```console
 $ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
@@ -341,7 +366,63 @@ Not restored:
   app-shard-017   the target could not be reached
   app-shard-063   the target could not be reached
 Run the same command again to restore the rest.
+
+$ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
+Restored app.orders on the 2 remaining targets. All 100 targets are restored.
+Now restore orders.sql in the schema repository. Without it, the next plan drops the table again.
 ```
+
+### Restore at scale
+
+A restore of `orders` across 512 shards takes far longer than any one request
+should stay open, so no step of it waits on one long call:
+
+```
+ CLI                     control plane API           drop driver, drop lease     512 targets
+  │                       │                           │                           │
+  │ restore <id>          │                           │                           │
+  ├──────────────────────►│ record the request        │                           │
+  │◄──────────────────────┤ answer at once            │                           │
+  │                       │                           │ claim the drop            │
+  │                       │                           │ check every copy,         │
+  │                       │                           │ N targets at a time       │
+  │                       │                           ├──────────────────────────►│
+  │                       │                           │ rename every copy,        │
+  │                       │                           │ N targets at a time       │
+  │                       │                           ├──────────────────────────►│
+  │                       │                           │ record each copy as       │
+  │ poll                  │                           │ it lands, heartbeat       │
+  ├──────────────────────►│ read the target rows      │ the lease                 │
+  │◄──────────────────────┤ 140 of 512 restored       │                           │
+  │                       │                           │                           │
+  │ poll                  │                           │                           │
+  ├──────────────────────►│                           │                           │
+  │◄──────────────────────┤ 512 of 512 restored       │ clear the request         │
+```
+
+- **The API answers at once.** The restore request is recorded and the API
+  returns. The CLI polls the drop and prints progress from its target rows, so
+  no HTTP request lasts as long as the restore and no client or proxy timeout
+  can cut one short. Stopping the CLI stops the watching, not the restore, and
+  `schemabot pending-drops -d app -e staging` shows the drop as restoring, with
+  how many targets are done.
+- **Each target call has its own deadline.** A check or a rename on one target
+  is one short call, and the rename waits only briefly for the table's metadata
+  lock. A target that does not answer in time fails its own call. In the
+  checks, that refuses the restore before anything is renamed, naming the
+  target. In the renames, it leaves that copy quarantined for the next run. The
+  restore as a whole has no deadline, because its length grows with the number
+  of shards.
+- **The driver works a bounded number of targets at a time.** A restore of 512
+  shards neither opens 512 connections at once nor waits on them one by one.
+- **The lease is heartbeated, not sized to the restore.** The driver renews it
+  between target calls, so a live driver keeps it however long the restore
+  runs, and a dead driver's lease goes stale on the usual schedule.
+- **Each copy is recorded as it lands,** so the CLI's progress and a driver
+  that takes over both see exactly which copies are done.
+
+The confirm and expiry arms run the same way: a bounded number of targets at a
+time, a deadline on each call, and a heartbeated lease.
 
 ## Workflow: list
 
