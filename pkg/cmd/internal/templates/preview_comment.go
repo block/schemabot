@@ -131,6 +131,7 @@ func previewCommentAllOutput() {
 		{"ROLLOUT PLANS (DISTINCT PLANS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutDistinctPlans()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWide()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
+		{"ROLLOUT PLANS (200 TARGETS, ONE ROW EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutTargetRows()) }},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
 		}},
@@ -315,6 +316,7 @@ func previewCommentPlanAllOutput() {
 		{"ROLLOUT PLANS (DISTINCT PLANS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutDistinctPlans()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWide()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
+		{"ROLLOUT PLANS (200 TARGETS, ONE ROW EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutTargetRows()) }},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
 		}},

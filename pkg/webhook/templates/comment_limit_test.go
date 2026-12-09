@@ -866,3 +866,26 @@ func TestFairShareGivesNoBlockLessWhileAnotherLeavesRoomUnused(t *testing.T) {
 		})
 	}
 }
+
+// A rollout of 200 targets that each hold the database under their own schema
+// runs 200 distinct plans. A section per target overflows one comment, so the
+// comment lists each target as a row instead of being replaced by the
+// oversized notice. Every target stays reviewable from its row, and what a
+// section would have disclosed beyond the row still renders: the copy applying
+// discards on one target and the consent the unsafe changes need.
+func TestPlanCommentListsTargetsByRowWhenTheirSectionsDoNotFit(t *testing.T) {
+	sections := previewPlanRolloutTargetRows(3)
+	assert.NotContains(t, sections, "| Target | Schemas | Changes | Plan |", "a rollout that fits keeps a section per target")
+
+	body := previewPlanRolloutTargetRows(200)
+	assert.Less(t, len(body), GitHubIssueCommentMaxChars)
+	assert.Contains(t, body, "| Target | Schemas | Changes | Plan |")
+	for _, n := range []int{1, 7, 200} {
+		assert.Contains(t, body, fmt.Sprintf("| `us/shop_%03d` | `shop_%03d` | 1 create, 1 alter · 1 unsafe | `plan_%03d` |", n, n, n))
+	}
+	assert.Equal(t, 200, strings.Count(body, "| 1 create, 1 alter · 1 unsafe |"), "every target has exactly one row")
+	assert.Contains(t, body, "#### Target `us/shop_007`\n\n⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target\n- `orders` in `shop_007`",
+		"the copy applying discards on us/shop_007 is still disclosed under its target")
+	assert.Contains(t, body, "Add `--allow-unsafe` to confirm 200 unsafe changes on `orders`")
+	assert.NotContains(t, body, "This comment was too large to post")
+}

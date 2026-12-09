@@ -3714,6 +3714,10 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 	if !headed {
 		namespaceLabelsInline = data.namespaceLabelsInline
 	}
+	if !budget.listsTargetPlans() {
+		writeTargetPlanRows(sb, data, plans, level, budget)
+		return
+	}
 	for _, g := range plans {
 		if !g.showsPlan() {
 			if g.Primary {
@@ -3764,6 +3768,103 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 		}
 		writeTargetDiscardedCopies(sb, data, g)
 	}
+}
+
+// writeTargetPlanRows writes a rollout's target plans as a table with one row
+// per target, for a comment too large to hold a section per target group. A
+// row names the target, its schemas, what its plan changes, and the stored
+// plan that holds its DDL, so the reader can still review every target from
+// the comment and print any target's DDL by the ID in its row. What a section
+// would disclose beyond that still follows the table under a heading for the
+// group: the changes the engine refuses (RV-4), the changes that run as
+// direct DDL, and the unfinished copies applying discards, which an apply
+// asks consent for copy by copy (RV-3). Unsafe changes are counted in each
+// row; the apply instructions name them and ask for `--allow-unsafe`.
+func writeTargetPlanRows(sb *strings.Builder, data PlanCommentData, plans []DeploymentPlanGroup, level string, budget *ddlBlockBudget) {
+	fmt.Fprintf(sb, "%s Target plans\n\n", level)
+	fmt.Fprintf(sb, "The targets' plans are too large to show in one comment, so each target is listed with what its plan changes. %s prints a target's full plan.\n\n",
+		inlineCode(cliCommand(data.CLIName, "list-plans "+environmentFlag(data.Environment)+" PLAN")))
+	namespaces := "Keyspaces"
+	if data.IsMySQL || schema.DialectForDatabaseType(data.DatabaseType) == schema.DialectPostgres {
+		namespaces = "Schemas"
+	}
+	fmt.Fprintf(sb, "| Target | %s | Changes | Plan |\n|---|---|---|---|\n", namespaces)
+	for _, g := range plans {
+		if !g.showsPlan() {
+			continue
+		}
+		group := data
+		group.Changes = targetPlanChanges(g, data)
+		if !g.Primary {
+			group.BlockedChanges = g.BlockedChanges
+		}
+		changes := SummarizeChanges(group)
+		if unsafe := targetGroupUnsafeCount(data, g); unsafe > 0 {
+			changes += fmt.Sprintf(" · %d unsafe", unsafe)
+		}
+		schemas := tableCellText(strings.Join(inlineCodeList(planNamespaces(group.Changes)), ", "))
+		plan := tableCellText(inlineCode(targetPlanID(g, data)))
+		for _, member := range g.Members {
+			fmt.Fprintf(sb, "| %s | %s | %s | %s |\n", tableCellText(inlineCode(member)), schemas, tableCellText(changes), plan)
+		}
+	}
+	sb.WriteString("\n")
+	for _, g := range plans {
+		if !targetGroupHasRowDisclosures(data, g) {
+			continue
+		}
+		writeTargetGroupHeading(sb, level+"#", g.Members, changingTargetCount(data.DeploymentDrift))
+		if g.Primary {
+			writeExistingCopies(sb, data)
+		}
+		if len(g.BlockedChanges) > 0 {
+			writeBlockedChanges(sb, g.BlockedChanges, budget)
+		}
+		if len(g.DirectChanges) > 0 {
+			writeDirectChanges(sb, g.DirectChanges, data.DatabaseType, data.IsMySQL, data.directNotesDeferCutover())
+		}
+		writeTargetDiscardedCopies(sb, data, g)
+	}
+}
+
+// targetGroupUnsafeCount counts the unsafe changes a target group's plan
+// carries: the primary plan's own and those its other targets add for the
+// primary target's group, and the group's own for any other.
+func targetGroupUnsafeCount(data PlanCommentData, g DeploymentPlanGroup) int {
+	count := len(g.unsafeBeyondPrimaryPlan())
+	if g.Primary && data.HasUnsafeChanges {
+		count += len(data.UnsafeChanges)
+	}
+	return count
+}
+
+// targetGroupHasRowDisclosures reports whether a target group listed by row
+// has more to disclose than its rows say: refusals, direct changes, or copies
+// already on its targets.
+func targetGroupHasRowDisclosures(data PlanCommentData, g DeploymentPlanGroup) bool {
+	if g.Primary && hasExistingCopies(data) {
+		return true
+	}
+	if len(g.BlockedChanges) > 0 || len(g.DirectChanges) > 0 {
+		return true
+	}
+	for _, c := range data.DeploymentDrift.DiscardedCopies {
+		if slices.Contains(g.Members, c.Target) {
+			return true
+		}
+	}
+	return false
+}
+
+// planNamespaces lists, in order, the namespaces a plan's changes name.
+func planNamespaces(changes []KeyspaceChangeData) []string {
+	var names []string
+	for _, ks := range changes {
+		if ks.Keyspace != "" && !slices.Contains(names, ks.Keyspace) {
+			names = append(names, ks.Keyspace)
+		}
+	}
+	return names
 }
 
 // writeTargetDiscardedCopies writes, under a target group's plan, the

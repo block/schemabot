@@ -1472,6 +1472,79 @@ func previewPlanRolloutWide(total int) string {
 	})
 }
 
+// PreviewCommentPlanRolloutTargetRows renders a plan comment for a rollout of
+// 200 independent targets that each hold the database under a schema of their
+// own, so no two targets share a plan. A section per target would not fit in
+// one comment, so each target is a row naming its schema, what its plan
+// changes, and the stored plan to print, and the copy applying discards on one
+// target is still disclosed under that target's heading.
+func PreviewCommentPlanRolloutTargetRows() string {
+	return previewPlanRolloutTargetRows(200)
+}
+
+// previewPlanRolloutTargetRows renders a rollout of total targets where
+// target n holds the database as schema shop_n and runs its own plan: a new
+// table and an index drop, which is unsafe.
+func previewPlanRolloutTargetRows(total int) string {
+	changes := func(n int) []KeyspaceChangeData {
+		return []KeyspaceChangeData{{
+			Keyspace: fmt.Sprintf("shop_%03d", n),
+			Statements: []string{
+				"CREATE TABLE `refunds` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `order_id` bigint unsigned NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+				"ALTER TABLE `orders` DROP INDEX `idx_legacy_status`;",
+			},
+		}}
+	}
+	unsafe := []UnsafeChangeData{{
+		Table:      "orders",
+		Reason:     "Index `idx_legacy_status` should be made invisible before dropping",
+		DDL:        "ALTER TABLE `orders` DROP INDEX `idx_legacy_status`",
+		ChangeType: "drop",
+	}}
+	var deployments []DeploymentDriftEntry
+	var plans []DeploymentPlanGroup
+	for n := 1; n <= total; n++ {
+		target := fmt.Sprintf("shop_%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		plans = append(plans, DeploymentPlanGroup{
+			Members:       []string{"us/" + target},
+			Primary:       n == 1,
+			Changes:       changes(n),
+			PlanID:        fmt.Sprintf("plan_%03d", n),
+			UnsafeChanges: unsafe,
+		})
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:         "shop",
+		SchemaName:       "shop_001",
+		Environment:      "production",
+		HeadSHA:          previewHeadSHA,
+		Repository:       previewRepository,
+		RequestedBy:      previewRequestedBy,
+		IsMySQL:          true,
+		DatabaseType:     "mysql",
+		Changes:          changes(1),
+		PlanID:           "plan_001",
+		HasUnsafeChanges: true,
+		UnsafeChanges:    unsafe,
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans:       plans,
+			DiscardedCopies: []TargetExistingCopy{{
+				Target: "us/shop_007",
+				Copy: ExistingCopyData{
+					Namespace: "shop_007",
+					Tables:    []string{"orders"},
+					Reason:    "statement_differs",
+					Age:       "3h 12m",
+					Statement: "ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`)",
+				},
+			}},
+		},
+	})
+}
+
 // PreviewCommentPlanRolloutDistinctPlans renders a plan comment for a rollout of
 // independent targets that need different work: the primary target and one
 // other need the email column, and the third needs it with an index as well.
