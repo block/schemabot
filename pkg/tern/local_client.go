@@ -2291,7 +2291,11 @@ func reportsVSchemaWorkWithoutGeneratedOnly(sc engine.SchemaChange) bool {
 	return reportsWork && sc.Metadata[engine.MetadataVSchemaGeneratedOnly] != "true"
 }
 
-func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanRequest, database string, schemaFiles schema.SchemaFiles) (*engine.PlanResult, error) {
+// planWithEngine plans the schema files against this deployment's target.
+// Naming shards restricts the plan to them on a sharded engine that can plan
+// part of a target (see engine.PlanRequest.Shards); the result may still hold
+// every shard, so a caller selects the ones it asked for.
+func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanRequest, database string, schemaFiles schema.SchemaFiles, shards ...string) (*engine.PlanResult, error) {
 	eng := c.getEngine()
 	if eng == nil {
 		return nil, fmt.Errorf("no engine configured for type: %s", c.config.Type)
@@ -2306,6 +2310,7 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 			}
 		}
 		planReq := c.enginePlanRequest(req, database, engineSchemaFiles, c.credentials())
+		planReq.Shards = shards
 		// A PostgreSQL file that leaves out structure the target has can mean
 		// "leave it alone" rather than "remove it", so the engine can look up
 		// what SchemaBot last applied to tell a removed declaration from one

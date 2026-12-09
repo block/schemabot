@@ -204,7 +204,7 @@ func (c *LocalClient) verifyMaterializedPlanMatchesLiveSchema(ctx context.Contex
 		}
 	}
 
-	result, err := c.replanForDispatch(ctx, req, schemaFiles)
+	result, err := c.replanForDispatch(ctx, req, schemaFiles, targetShard)
 	if err != nil {
 		return replannedChanges{}, err
 	}
@@ -253,7 +253,19 @@ func (c *LocalClient) verifyMaterializedPlanMatchesLiveSchema(ctx context.Contex
 // replanForDispatch recomputes this deployment's plan of the dispatch's
 // reviewed schema files against its own live schema, under the settings the
 // reviewed plan was made with.
-func (c *LocalClient) replanForDispatch(ctx context.Context, req *ternv1.ApplyRequest, schemaFiles schema.SchemaFiles) (*engine.PlanResult, error) {
+//
+// A shard dispatch is judged against its own shard alone, so its re-plan asks
+// the engine for that shard only. A sharded engine fans one apply out into one
+// dispatch per shard, and a whole-database re-plan on each would read every
+// shard once per shard: on a database of hundreds of shards that is enough
+// concurrent reads to exhaust the target's connection limits while the apply
+// attaches. targetShard is empty for a whole-deployment dispatch, which
+// re-plans everything.
+func (c *LocalClient) replanForDispatch(ctx context.Context, req *ternv1.ApplyRequest, schemaFiles schema.SchemaFiles, targetShard string) (*engine.PlanResult, error) {
+	var shards []string
+	if targetShard != "" {
+		shards = []string{targetShard}
+	}
 	result, err := c.planWithEngine(ctx, &ternv1.PlanRequest{
 		Database:    c.config.Database,
 		Type:        c.config.Type,
@@ -279,7 +291,7 @@ func (c *LocalClient) replanForDispatch(ctx context.Context, req *ternv1.ApplyRe
 		// different one a statement the reviewed plan routed directly comes
 		// back blocked, and the guard reads that as drift.
 		DirectExecution: req.GetDirectExecution(),
-	}, c.config.Database, schemaFiles)
+	}, c.config.Database, schemaFiles, shards...)
 	if err != nil {
 		return nil, fmt.Errorf("recompute local plan: %w", err)
 	}
@@ -320,7 +332,7 @@ func (c *LocalClient) verifyShardDispatchAgainstLiveSchema(ctx context.Context, 
 	if err != nil {
 		return fmt.Errorf("normalize schema files: %w", err)
 	}
-	result, err := c.replanForDispatch(ctx, req, schemaFiles)
+	result, err := c.replanForDispatch(ctx, req, schemaFiles, scope.shard)
 	if err != nil {
 		return err
 	}
