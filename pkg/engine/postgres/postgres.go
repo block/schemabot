@@ -2680,7 +2680,7 @@ func destructiveReason(statement pgplan.Statement, table string, addsColumn bool
 		}
 		return reason
 	case schemadiff.DroppedNotNull:
-		return fmt.Sprintf("statement lets column %s of table %s hold NULL: once NULLs are written, making it NOT NULL again means fixing those rows first", findingName(name), findingName(table))
+		return fmt.Sprintf("statement lets column %s of table %s hold `NULL`. Once rows hold `NULL`, making it `NOT NULL` again means fixing those rows first", findingName(name), findingName(table))
 	case schemadiff.DroppedConstraint:
 		if strings.HasPrefix(dropped.Definition, "UNIQUE ") {
 			if reason, ok := keptByReason(statement, "unique constraint", name, table, true); ok {

@@ -217,7 +217,7 @@ func TestLocalClientPostgresFailedValidationRemovesTheSetNotNullHelper(t *testin
 
 	apply := waitForTerminalApply(t, stor, applyID)
 	assert.Equal(t, state.Apply.Failed, apply.State, "a broken check ends the apply instead of retrying it")
-	assert.Contains(t, apply.ErrorMessage, `existing rows in "public"."users" hold NULL in column "name", which NOT NULL does not allow. `+
+	assert.Contains(t, apply.ErrorMessage, "existing rows in \"public\".\"users\" hold `NULL` in column \"name\", which `NOT NULL` does not allow. "+
 		"List them with `SELECT * FROM public.users WHERE name IS NULL LIMIT 20`. Give each of them a value, then apply again")
 	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
 	require.NoError(t, err)

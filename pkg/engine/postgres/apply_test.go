@@ -1291,8 +1291,8 @@ func TestPartitionedKeyAndDetachOutcomesNameTheirRemedies(t *testing.T) {
 			cause:  `a partition of "users" already has a key constraint that conflicts with the planned one. Nothing was added`,
 			remedy: "drop or change the partition's key, or change the key in the schema file, then re-plan against the current schema"},
 		{code: executor.CodePartitionedKeyNullableColumn, reason: "partitioned-key-nullable-column",
-			cause:  `the planned primary key on "users" covers a column a partition allows to be NULL. Nothing was built`,
-			remedy: "make the column NOT NULL on every partition, then re-plan against the current schema"},
+			cause:  "the planned primary key on \"users\" covers a column a partition allows to be `NULL`. Nothing was built",
+			remedy: "make the column `NOT NULL` on every partition, then re-plan against the current schema"},
 		{code: executor.CodePartitionedKeyUnsupportedShape, reason: "unsupported-statement-shape",
 			cause:  `the key on partitioned table "users" has no name or a clause its partitions cannot carry`,
 			remedy: "name the key and drop that clause in the schema file, then re-plan against the current schema"},
@@ -4969,14 +4969,14 @@ func TestFindViolatingRowsNamesEachFaultAndItsRows(t *testing.T) {
 			err:  &pgconn.PgError{Code: sqlstateCheckViolation, ConstraintName: "users_name_not_null"},
 			step: failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users VALIDATE CONSTRAINT users_name_not_null",
 				validates: &schemadiff.ConstraintValidation{Constraint: "users_name_not_null", Def: "CHECK ((name IS NOT NULL)) NOT VALID"}},
-			detail: `existing rows in "app"."users" hold NULL in column "name", which NOT NULL does not allow. ` +
+			detail: "existing rows in \"app\".\"users\" hold `NULL` in column \"name\", which `NOT NULL` does not allow. " +
 				"List them with `SELECT * FROM app.users WHERE name IS NULL LIMIT 20`. Give each of them a value, then apply again",
 		},
 		{
 			name: "NULLs under SET NOT NULL",
 			err:  &pgconn.PgError{Code: sqlstateNotNullViolation, ColumnName: "name"},
 			step: failedStep{schema: "app", table: "users", sql: "ALTER TABLE app.users ALTER COLUMN name SET NOT NULL"},
-			detail: `existing rows in "app"."users" hold NULL in column "name", which NOT NULL does not allow. ` +
+			detail: "existing rows in \"app\".\"users\" hold `NULL` in column \"name\", which `NOT NULL` does not allow. " +
 				"List them with `SELECT * FROM app.users WHERE name IS NULL LIMIT 20`. Give each of them a value, then apply again",
 		},
 	}

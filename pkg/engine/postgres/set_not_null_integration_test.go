@@ -195,7 +195,7 @@ var setNotNullOverANullRowFiles = map[string]string{
 // nullDisplayNameDetail is the failure of the NOT NULL helper's validation
 // over the row with no display name: it names the column and hands the owner
 // a query that lists the rows.
-const nullDisplayNameDetail = `existing rows in "public"."accounts" hold NULL in column "display_name", which NOT NULL does not allow. ` +
+const nullDisplayNameDetail = "existing rows in \"public\".\"accounts\" hold `NULL` in column \"display_name\", which `NOT NULL` does not allow. " +
 	"List them with `SELECT * FROM public.accounts WHERE display_name IS NULL LIMIT 20`. Give each of them a value, then apply again"
 
 // failSetNotNullOverANullRow plans display_name NOT NULL over a table where

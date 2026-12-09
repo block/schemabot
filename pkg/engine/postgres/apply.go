@@ -1167,7 +1167,7 @@ func rowFaultDetail(rows violatingRows, step failedStep, lead string) string {
 		cause = fmt.Sprintf("existing rows in %s break check constraint %s", relation, quoteName(rows.constraint))
 		fix = "fix those rows, then apply again"
 	case rowFaultNullColumn:
-		cause = fmt.Sprintf("existing rows in %s hold NULL in column %s, which NOT NULL does not allow", relation, quoteName(rows.column))
+		cause = fmt.Sprintf("existing rows in %s hold `NULL` in column %s, which `NOT NULL` does not allow", relation, quoteName(rows.column))
 		fix = "give each of them a value, then apply again"
 	}
 	return detailWithFinder(lead+cause, rows.query, "", nextSentence(fix), presentation.MaxErrorLen)
@@ -2209,7 +2209,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 			remedy: "drop or rename the constraint that holds the name, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionColumnMissing:
 		return &refusal{reason: "attach-partition-column-missing",
-			cause:  fmt.Sprintf("the table to attach to %s lacks a column the parent declares NOT NULL", quotedTable(table)),
+			cause:  fmt.Sprintf("the table to attach to %s lacks a column the parent declares `NOT NULL`", quotedTable(table)),
 			remedy: "add the column to the table, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionNotNullNotValid:
 		// Setting the column NOT NULL would validate the constraint under
@@ -2219,8 +2219,8 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 			remedy: "validate the constraint on the table, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionColumnRowType:
 		return &refusal{reason: "attach-partition-column-row-type",
-			cause:  fmt.Sprintf("a composite-type column of the table to attach to %s must become NOT NULL, which needs a scan", quotedTable(table)),
-			remedy: "set the column NOT NULL outside SchemaBot, then " + replanRemedy}, true
+			cause:  fmt.Sprintf("a composite-type column of the table to attach to %s must become `NOT NULL`, which needs a scan", quotedTable(table)),
+			remedy: "set the column `NOT NULL` outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAttachPartitionIndexUnsupported:
 		// Such as an EXCLUDE constraint's index or a DEFERRABLE key's.
 		return &refusal{reason: "attach-partition-index-unsupported",
@@ -2250,8 +2250,8 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 			remedy: "drop or change the partition's key, or change the key in the schema file, then " + replanRemedy}, true
 	case executor.CodePartitionedKeyNullableColumn:
 		return &refusal{reason: "partitioned-key-nullable-column",
-			cause:  fmt.Sprintf("the planned primary key on %s covers a column a partition allows to be NULL. Nothing was built", quotedTable(table)),
-			remedy: "make the column NOT NULL on every partition, then " + replanRemedy}, true
+			cause:  fmt.Sprintf("the planned primary key on %s covers a column a partition allows to be `NULL`. Nothing was built", quotedTable(table)),
+			remedy: "make the column `NOT NULL` on every partition, then " + replanRemedy}, true
 	case executor.CodePartitionedKeyUnsupportedShape:
 		return &refusal{reason: "unsupported-statement-shape",
 			cause:  fmt.Sprintf("the key on partitioned table %s has no name or a clause its partitions cannot carry", quotedTable(table)),
