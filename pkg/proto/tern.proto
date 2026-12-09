@@ -120,6 +120,21 @@ service Tern {
     };
   }
 
+  // RestorePendingDrop renames a copy in the pending drops quarantine back to
+  // the table its quarantine log record names, and deletes the record.
+  //
+  // The caller makes sure no apply can run on the database while it restores.
+  // A refusal changes nothing and is reported in the response, not as an
+  // error. A target whose engine has no pending drops quarantine returns
+  // FAILED_PRECONDITION, and a data plane that predates this RPC returns
+  // UNIMPLEMENTED.
+  rpc RestorePendingDrop(RestorePendingDropRequest) returns (RestorePendingDropResponse) {
+    option (google.api.http) = {
+      post: "/v1/pending-drops/restore"
+      body: "*"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -528,6 +543,56 @@ message PendingDropCopy {
   int64 rows = 6;
   // bytes is the space the copy's data and indexes take on disk.
   int64 bytes = 7;
+}
+
+// RestorePendingDropRequest names the copy to restore and the quarantine log
+// record the caller expects it to have.
+message RestorePendingDropRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to restore on.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+  // table is the copy's name in the pending drops database.
+  string table = 5;
+  // source_schema, source_table, and apply_identifier are the record the
+  // caller read for the copy. The restore is refused when the log no longer
+  // holds that record.
+  string source_schema = 6;
+  string source_table = 7;
+  string apply_identifier = 8;
+}
+
+// RestorePendingDropRefusal says why a restore changed nothing.
+enum RestorePendingDropRefusal {
+  // The restore was not refused.
+  RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED = 0;
+  // The pending drops database holds no table by that name.
+  RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND = 1;
+  // The quarantine log has no record of the copy.
+  RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_RECORDED = 2;
+  // The copy's record no longer names the source and apply the caller read.
+  RESTORE_PENDING_DROP_REFUSAL_RECORD_CHANGED = 3;
+  // The schema the copy came from no longer exists.
+  RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING = 4;
+  // A table already holds the source name.
+  RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS = 5;
+  // A cleanup pass held the cleanup lock for the whole wait.
+  RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING = 6;
+}
+
+// RestorePendingDropResponse reports a restore or the refusal that stopped it.
+message RestorePendingDropResponse {
+  // refusal is set when nothing changed.
+  RestorePendingDropRefusal refusal = 1;
+  // restored is the copy as it was before the rename, when the restore ran.
+  PendingDropCopy restored = 2;
+  // log_record_kept is true when the table was restored but its quarantine
+  // log record could not be deleted. The cleaner deletes it after retention.
+  bool log_record_kept = 3;
 }
 
 // PullSchemaRequest requests a live schema export for a database route.
