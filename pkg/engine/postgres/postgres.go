@@ -1816,7 +1816,7 @@ func undeclaredTableKept(name string, ignored engine.IgnoredTables) undeclaredTa
 	if ignored.Withholds(name) {
 		return undeclaredTableWithheld
 	}
-	if engine.IsArchiveTable(name) {
+	if utils.IsArchiveTable(name) {
 		return undeclaredTableArchived
 	}
 	return undeclaredTableDropped

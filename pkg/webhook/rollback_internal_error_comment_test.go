@@ -47,7 +47,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "apply lookup failure comment")
-		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not look up the apply to roll back, so the rollback did not start. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -62,7 +62,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "lock status failure comment")
-		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the rollback did not start. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -77,7 +77,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "lock acquire failure comment")
-		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -96,7 +96,7 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "source apply check failure comment")
-		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not check that the apply can be rolled back, so the rollback did not start. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 
@@ -161,7 +161,7 @@ func TestRollbackFailureLineKeepsDatabaseInOneCodeSpan(t *testing.T) {
 			require.Error(t, err)
 			assert.True(t, retry)
 			body := requireComment(t, comments, "lock status failure comment")
-			assert.Contains(t, body, "SchemaBot could not check the lock for "+tc.span+", so the rollback did not start. "+rollbackRetryAdvice)
+			assert.Contains(t, body, "SchemaBot could not check the lock for "+tc.span+", so the rollback did not start. "+rerunAdvice)
 		})
 	}
 }
@@ -238,7 +238,7 @@ func TestRollbackCommentsKeepRefusalsReadable(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, retry)
 		body := requireComment(t, comments, "pending rollback read failure comment")
-		assert.Contains(t, body, "SchemaBot could not read the pending rollback for this pull request in `staging`, so nothing was confirmed and nothing ran. "+rollbackRetryAdvice)
+		assert.Contains(t, body, "SchemaBot could not read the pending rollback for this pull request in `staging`, so nothing was confirmed and nothing ran. "+rerunAdvice)
 		assertNoInternalFailureText(t, body)
 	})
 }
@@ -250,7 +250,7 @@ func TestRollbackLockFailureMessage(t *testing.T) {
 	step := "save the rollback plan on the lock for `orders`"
 
 	assert.Equal(t,
-		"SchemaBot could not save the rollback plan on the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice,
+		"SchemaBot could not save the rollback plan on the lock for `orders`, so the rollback did not start. "+rerunAdvice,
 		rollbackLockFailureMessage(errors.New(rollbackInternalFailureText), "orders", step))
 	assert.Equal(t,
 		"Someone else took the lock for `orders` while this command ran, so the rollback did not start. "+
@@ -301,20 +301,17 @@ func TestRollbackConfirmPlanFailureMessageShowsOnlyAuthoredText(t *testing.T) {
 	assertNoInternalFailureText(t, got)
 }
 
-// pinLockTakenStore takes the command's lock on the first Acquire and reports
-// the lock held by someone else on the second, which pins the rollback plan.
+// pinLockTakenStore takes the command's lock and reports the lock held by
+// someone else on the conditional acquire that pins the rollback plan.
 type pinLockTakenStore struct {
 	*rollbackTestLockStore
 }
 
-func (s *pinLockTakenStore) Acquire(ctx context.Context, lock *storage.Lock) error {
-	if err := s.rollbackTestLockStore.Acquire(ctx, lock); err != nil {
+func (s *pinLockTakenStore) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observed string) error {
+	if err := s.rollbackTestLockStore.AcquireIfPendingPlanID(ctx, lock, observed); err != nil {
 		return err
 	}
-	if s.acquireCalls > 1 {
-		return storage.ErrLockHeld
-	}
-	return nil
+	return storage.ErrLockHeld
 }
 
 // planStoringPlanStore accepts the rollback plan the engine generated.
@@ -363,13 +360,13 @@ func TestRollbackPlanPinLockTakenIsTerminal(t *testing.T) {
 // step and the rerun advice, and the command stays retryable.
 func TestRollbackLockAcquireStorageFailureMessage(t *testing.T) {
 	assert.Equal(t,
-		"SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rollbackRetryAdvice,
+		"SchemaBot could not take the lock for `orders`, so the rollback did not start. "+rerunAdvice,
 		rollbackLockFailureMessage(errors.New(rollbackInternalFailureText), "orders", "take the lock for `orders`"))
 }
 
 // A remote deployment the rollback plan request could not reach is named by the
 // parts of it the error carries, and never with empty backticks.
-func TestRemoteDeploymentUnavailableForRollbackMessage(t *testing.T) {
+func TestRemoteUnavailableNotStartedMessageForRollback(t *testing.T) {
 	const retry = " healthy; if it fails again, the SchemaBot server logs have the cause."
 
 	for name, tc := range map[string]struct {
@@ -393,7 +390,7 @@ func TestRemoteDeploymentUnavailableForRollbackMessage(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := remoteDeploymentUnavailableForRollbackMessage(tc.err)
+			got := remoteUnavailableNotStartedMessage(tc.err, "rollback")
 			assert.Equal(t, tc.want, got)
 			assert.NotContains(t, got, "``")
 		})
