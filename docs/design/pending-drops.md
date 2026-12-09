@@ -16,6 +16,7 @@
 - [Decision: list across databases](#decision-list-across-databases)
 - [Cleaner](#cleaner)
 - [Decision: reap by server](#decision-reap-by-server)
+- [Decision: roll out by deployment, not by database](#decision-roll-out-by-deployment-not-by-database)
 - [Plans never show the quarantine](#plans-never-show-the-quarantine)
 - [Invariants](#invariants)
 - [Delivery](#delivery)
@@ -525,6 +526,40 @@ Two gaps remain in the shipped cleaner.
 - Once a data plane reaps resolver targets, `serverEngineMetadata` reports the
   real cleanup mode instead of `off`.
 
+## Decision: roll out by deployment, not by database
+
+The quarantine is turned on per deployment, with the existing
+`pending_drops.enabled`, in the order dev, staging, production. There is no
+per-database opt-in.
+
+- **It never risks more data than a drop.** A quarantined table survives the
+  drop instead of being destroyed. A rename that cannot run, for want of a
+  privilege or because the table has triggers, fails the apply and leaves the
+  table in place.
+- **Staging is the canary for every database.** Every schema change runs in
+  staging before production, so each production drop under the quarantine
+  follows the same drop in staging.
+- **An opt-in would add a policy to scope and forward.** A per-database key
+  would need the control plane to decide and state the quarantine on every
+  apply, refuse it on an engine without one, and record it on the apply so a
+  resumed drive keeps it. The deployment's own config already decides, for
+  every engine.
+
+Three gates come before production, because each covers what an opt-in would
+otherwise have contained:
+
+1. **Every server is reaped.** Production waits until the sweep reaches every
+   target and the list shows a deployment reaping each server. Staging's tables
+   are smaller, so it does not test disk.
+2. **A plan blocks a drop the target cannot quarantine.** The plan checks that
+   the target account can create `_pending_drops` and rename tables into it,
+   and that the dropped table has no triggers, and blocks the drop with the
+   reason otherwise. The failure shows on the PR, not part-way through an apply.
+3. **A plan blocks dropping a referenced parent.** MySQL refuses to drop a
+   table other tables still reference, but renames one, and the references
+   then follow the copy and block its final drop. The plan blocks such a drop
+   unless the same change drops the references.
+
 ## Plans never show the quarantine
 
 `_pending_drops` and `schemabot` are reserved namespaces
@@ -579,6 +614,9 @@ nothing to drop. The cleaner drops only copies past their retention, so the
 recovery window RV-5 requires is honored either way. The same holds while
 servers from before layer 8 are still running.
 9. End-to-end tests of list and restore in bundled and gRPC modes.
+10. The plan-time checks that block a drop the target cannot quarantine and the
+    drop of a referenced parent.
+11. Turning the quarantine on in dev, then staging, then production.
 
 ## Non-goals
 
