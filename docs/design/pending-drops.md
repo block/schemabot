@@ -111,9 +111,9 @@ uses on the target therefore needs the privileges to create that database and
 to rename tables into it.
 
 The log row is written before the rename, so a copy never exists without its
-record unless the rename was not a `DROP TABLE`. The one such case today is the
-shadow table a cancelled schema change leaves, which is moved into the
-quarantine with no log row.
+record unless the rename was not a `DROP TABLE`. The one such case is the
+original table a completed cutover swapped out before its schema change was
+cancelled, which is moved into the quarantine with no log row.
 
 ## Deployment modes
 
@@ -286,24 +286,36 @@ A pending drop is what one apply's `DROP TABLE` did to one table, on every targe
 the apply ran on. It gets one ID in the same format as apply and task IDs:
 `drop-` followed by 16 hex characters. Example: `drop-3e9b0c7d21a4f586`.
 
-- The control plane derives the ID from the apply and the table: the first 16
-  hex characters of the SHA-256 of the apply ID, the namespace, and the table
-  name (`engine.PendingDropID`). Every pod, retry, and resumed drive of the apply
+- The ID is derived from the apply and the table: the first 16 hex characters
+  of the SHA-256 of the apply ID as the control plane names it, the namespace
+  as the schema repository names it, and the table name
+  (`engine.PendingDropID`). Every pod, retry, and resumed drive of the apply
   derives the same ID, so nothing stores it, and it is as unguessable as the
   apply ID it comes from.
-- The ID travels on the table change of each `DROP TABLE` the control plane
-  dispatches (`TableChange.drop_id`), in both modes. The target writes it into
-  its log row before the rename, and the apply log line carries it. A dispatch
-  from a control plane older than drop IDs carries none, and the target derives
-  one from its own apply the same way, so that copy is restorable by ID too.
-- The quarantine log gains a `drop_identifier` column, unique on the server: one
-  drop leaves at most one copy on a server. The next write to an existing log
-  adds the column with an instant `ALTER TABLE ... ADD COLUMN`, and gives every
-  row written before it an ID of its own, so every recorded copy has one.
-- The shadow table a cancelled schema change moves into the quarantine gets a
-  log row and an ID too, so the list can say which apply left it. Restore
-  refuses a copy whose source is a Spirit internal table
-  (`ddl.IsSpiritInternalTable`), because there is nothing to restore it to.
+- In split mode each data plane drives the apply under an apply ID of its own,
+  so the control plane names its apply in the dispatch options, and the data
+  plane stores that name with its apply, so a resumed drive derives from it
+  too. A target whose schema overrides give the namespace a physical name of
+  its own, such as `bikeshare_eu_qa`, derives from the repository's name,
+  `bikeshare`. A dispatch from a control plane older than drop IDs carries no
+  name, and the target derives the ID from its own apply, so that copy is
+  restorable by ID too, under an ID of its own.
+- The target writes the ID into its log row before the rename, and the apply
+  log line carries it.
+- The quarantine log gains an indexed `drop_identifier` column. The ID names
+  the drop, not the row: each attempt of the apply writes a row for its own
+  destination, and two targets that share a server under physical schemas of
+  their own each write theirs, all under the one ID. A schema holds at most one
+  copy of a drop, and the restore refuses one that holds two. The next write
+  to an existing log, or the next cleanup pass that is not a dry run, adds the
+  column and the index in one `ALTER TABLE`, and gives every row written before
+  it an ID of its own, so every recorded copy has one.
+- A cancelled schema change drops its shadow table outright instead of moving
+  it into the quarantine. The shadow table is a partial copy of a table that
+  still exists, so there is no table to restore it to, and a copy no restore
+  can name would only hold its disk until retention. The cancel frees that
+  space at once. The original table a completed cutover swapped out stays
+  quarantined, with no log row and no ID.
 
 A restore names the drop by its ID and nothing else. The copy's name in
 `_pending_drops` is not accepted: one drop leaves a copy under a different name
@@ -364,9 +376,10 @@ in the requested environment.
 Two locks keep it safe. The control plane holds the environment's apply target,
 so no apply can start, or resume a DROP phase that would drop the table again,
 until the restore returns. Each target takes the cleanup lock, so a cleaner pass
-cannot drop the copy between its checks and the rename. The request carries the
-record the control plane read, and the target refuses if the log no longer says
-the same thing.
+cannot drop the copy between its checks and the rename. The check returns the
+copies a restore would rename, and the restore names exactly those, so a target
+whose copies changed since the check refuses instead of renaming one no check
+saw.
 
 Every refusal changes nothing and says what to do next:
 
@@ -376,6 +389,9 @@ Every refusal changes nothing and says what to do next:
 | Apply unknown to SchemaBot | `drop-3e9b0c7d21a4f586 was quarantined by apply <id>, which SchemaBot has no record of, so it cannot confirm which database the table belongs to.` |
 | Source schema gone | `Schema app, which drop-3e9b0c7d21a4f586 came from, no longer exists on app-staging. Create the schema again, then retry.` |
 | Source name taken | `Table app.users already exists on app-staging, so drop-3e9b0c7d21a4f586 was not restored. Check whether app.users holds rows you need. Then remove users.sql from the schema repository, apply that change, and retry.` |
+| Two copies in one schema | `Schema app on app-staging holds two copies of drop-3e9b0c7d21a4f586, so SchemaBot cannot tell which to restore. Nothing was restored.` |
+| Copies changed after the check | `The copies of drop-3e9b0c7d21a4f586 on app-staging changed after the check. Nothing was restored there. Run the same command again.` |
+| Target unreachable during the check | `SchemaBot could not reach app-shard-017, so it cannot check its copy of drop-3e9b0c7d21a4f586. Nothing was restored. Try again once it answers.` |
 
 A copy with no log record has no ID, so no restore can name it. The list shows it
 with `Source: not recorded, so it cannot be restored`.
@@ -417,8 +433,10 @@ shards:
   move, so the copies of one drop expire within the span of the rollout that
   made them. A restore that finds some copies already dropped restores the
   rest and names the targets whose copy is gone.
-- **One server, one copy.** Two target names that reach the same server report
-  the same server identity, so the restore renames that copy once.
+- **One schema, one copy.** Two target names that reach the same schema on
+  the same server report the same server identity, so the restore renames that
+  copy once. Two targets that share a server under physical schemas of their
+  own each hold a copy, and the restore renames each.
 
 ```console
 $ schemabot pending-drops -d app -e staging
@@ -596,8 +614,8 @@ Each layer is a draft PR under about a thousand lines, stacked with `gh stack`:
 2. The `ListPendingDrops` Tern RPC, with the cleanup mode reported in both
    modes.
 3. `GET /api/pending-drops/{database}` and `schemabot pending-drops`.
-4. Drop IDs, derived on the control plane and carried to every target, and the
-   shadow-table log row.
+4. Drop IDs, derived on the control plane and carried to every target, and a
+   cancel that drops its shadow table outright.
 5. The `RestorePendingDrop` Tern RPC, with its check-only mode.
 6. `POST /api/pending-drops/restore` and `schemabot pending-drops restore`, by
    drop ID across every target.
