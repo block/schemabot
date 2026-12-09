@@ -234,7 +234,7 @@ func TestE2EAutoPlanRefusesSharedSchemaMissingIgnoreEntry(t *testing.T) {
 	}, sharedSchemaBaseFiles)
 
 	body := p.open(t)
-	assert.Contains(t, body, "`"+sharedSchemaShardedDB+"` declares `refunds` in namespace `shop_0`, which `"+sharedSchemaUnshardedDB+"` shares on target \"shop-001\"")
+	assert.Contains(t, body, "`"+sharedSchemaShardedDB+"` declares `refunds` in namespace `shop_0`, which `"+sharedSchemaUnshardedDB+"` shares on target `shop-001`")
 	assert.Contains(t, body, "Add `refunds` to ignore_tables in schema/shop/schemabot.yaml")
 	assert.Nil(t, p.production.planNamespaces, "production plans nothing while the ignore lists disagree")
 
