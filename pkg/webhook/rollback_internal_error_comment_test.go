@@ -140,7 +140,9 @@ func TestRollbackCommentsKeepInternalFailuresOutOfThePR(t *testing.T) {
 
 // A rollback failure line names the database as one code span whatever the
 // name holds: a backtick in the name widens the span's delimiter instead of
-// closing it early, and an ordinary name keeps its single backticks.
+// closing it early, a line break flattens to a space so the span stays on one
+// line, a bidi override is removed, and an ordinary name keeps its single
+// backticks.
 func TestRollbackFailureLineKeepsDatabaseInOneCodeSpan(t *testing.T) {
 	for _, tc := range []struct {
 		database string
@@ -148,6 +150,8 @@ func TestRollbackFailureLineKeepsDatabaseInOneCodeSpan(t *testing.T) {
 	}{
 		{database: "orders", span: "`orders`"},
 		{database: "ord`ers", span: "`` ord`ers ``"},
+		{database: "ord\ners", span: "`ord ers`"},
+		{database: "ord\u202Eers", span: "`orders`"},
 	} {
 		t.Run(tc.database, func(t *testing.T) {
 			client, mux := setupGitHubServer(t)

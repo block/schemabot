@@ -255,6 +255,7 @@ func TestFitSQLBlock(t *testing.T) {
 
 func TestInlineCodeCellEscapesColumnSeparator(t *testing.T) {
 	assert.Equal(t, "`a\\|b`", inlineCodeCell("a|b"))
+	assert.Equal(t, "`` a`\\|b ``", inlineCodeCell("a`|b"), "a backtick widens the delimiter and the pipe is still escaped")
 }
 
 func TestDDLBlocksContainHostileIdentifier(t *testing.T) {
