@@ -2311,18 +2311,21 @@ without explicit approval (RV-3). Whether the dropped data is *also* recoverable
 depends on the engine and the configuration, so read this entry as two separate guarantees.
 
 On Vitess the drop rides Vitess's native table lifecycle, which holds dropped tables before
-purging them. On MySQL the Spirit quarantine is **opt-in and off by default**: unless pending
-drops is enabled in server config, a `DROP TABLE` executes and the data is gone, which is
-exactly why the consent gate rather than the recovery window is the protection you can count
+purging them. On MySQL and PostgreSQL the quarantine is **opt-in and off by default**: unless
+pending drops is enabled in server config, a `DROP TABLE` executes and the data is gone, which
+is exactly why the consent gate rather than the recovery window is the protection you can count
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
-rename into `_pending_drops` carrying a UTC timestamp prefix, a table without a valid timestamp
-prefix is never auto-dropped because its age cannot be established, and cleanup passes are
-serialized per target under an advisory lock.
+move into a quarantine named with a UTC timestamp prefix (a rename into `_pending_drops` on
+MySQL, a schema of its own on PostgreSQL), a quarantine without a valid timestamp prefix is
+never auto-dropped because its age cannot be established, and cleanup passes are serialized per
+target under an advisory lock.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
-lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)) on Spirit,
-gated on `PendingDropsEnabled()` (`pkg/api/config.go`); the table lifecycle native to Vitess
-online DDL on PlanetScale.
+lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)), gated on
+`PendingDropsEnabled()` (`pkg/api/config.go`), on Spirit and on the PostgreSQL engine
+(`quarantineTable` in `pkg/engine/postgres/table_drop.go`, reaped by `cleanPostgresTarget` in
+`pkg/pendingdrops/cleaner_postgres.go`); the table lifecycle native to Vitess online DDL on
+PlanetScale.
 
 ### RV-6: Every statement parses under its own dialect, or it is an error
 

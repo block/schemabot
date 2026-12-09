@@ -251,10 +251,12 @@ that no longer matches, and PostgreSQL rejects a value that does not fit the new
 SchemaBot adds no check of its own on any engine, so review a narrowing change against the
 data the column already holds before applying it.
 
-For MySQL/Spirit databases, an applied `DROP TABLE` can additionally be
-quarantined instead of executed: the table is renamed into a `_pending_drops`
-database and stays recoverable until a background cleaner drops it after the
-retention period. The quarantine is opt-in per deployment and off by default.
+For MySQL and PostgreSQL databases, an applied `DROP TABLE` can additionally
+be quarantined instead of executed: the table is renamed into a
+`_pending_drops` database on MySQL, or moved into a quarantine schema of its
+own on PostgreSQL, and stays recoverable until a background cleaner drops it
+after the retention period. The quarantine is opt-in per deployment and off by
+default.
 See [Pending Drops](pending-drops.md).
 
 `HasErrors()` on the plan result checks if any lint warning has error severity. The CLI, webhook check runs, and PR comments all use this to gate applies and surface warnings to reviewers.

@@ -228,9 +228,10 @@ type ServerConfig struct {
 	// SchemaBot checks.
 	SkipUnrequiredBranches bool `yaml:"skip_unrequired_branches,omitempty"`
 
-	// PendingDrops configures the pending drops quarantine for MySQL/Spirit
-	// databases. When enabled, DROP TABLE statements rename the table into the
-	// _pending_drops database instead of dropping it, and the background cleaner
+	// PendingDrops configures the pending drops quarantine for MySQL and
+	// PostgreSQL databases. When enabled, DROP TABLE statements move the table
+	// into the _pending_drops database on MySQL, or into a quarantine schema of
+	// its own on PostgreSQL, instead of dropping it, and the background cleaner
 	// removes it once the retention period expires. The quarantine is off by
 	// default: enable it only on a deployment whose cleaner can reach its own
 	// targets, because a quarantine no cleaner reaps grows on the target server
@@ -362,8 +363,8 @@ type RateLimitBudgetConfig struct {
 	Burst int `yaml:"burst,omitempty"`
 }
 
-// PendingDropsConfig configures the pending drops quarantine for MySQL/Spirit
-// databases.
+// PendingDropsConfig configures the pending drops quarantine for MySQL and
+// PostgreSQL databases.
 type PendingDropsConfig struct {
 	// Enabled controls the quarantine.
 	// Defaults to false when not configured (nil = disabled), so a DROP TABLE
