@@ -1588,6 +1588,81 @@ type ExistingCopyResponse struct {
 
 // ShardPlanResponse is one changing shard's plan: the keyspace it belongs to and
 // the table changes that shard needs.
+// KeepNarrowedShards holds a plan narrowed to some of its shards to the work
+// its apply runs, so every surface that renders or gates on the plan sees only
+// that work: Shards keeps the named shards alone, and a sharded namespace's
+// Changes keep only the tables a named shard changes, each carrying that
+// shard's statement. A plan of every shard is left as it is. The stored plan
+// keeps every shard, so the checks that judge a narrowing still see the shards
+// it leaves for later.
+func (r *PlanResponse) KeepNarrowedShards() {
+	if r == nil || len(r.NarrowedToShards) == 0 {
+		return
+	}
+	named := make(map[string]bool, len(r.NarrowedToShards))
+	for _, shard := range r.NarrowedToShards {
+		named[shard] = true
+	}
+	sharded := make(map[string]bool)
+	runs := make(map[string]map[string]*TableChangeResponse)
+	var kept []*ShardPlanResponse
+	for _, sp := range r.Shards {
+		if sp == nil {
+			continue
+		}
+		sharded[sp.Namespace] = true
+		if !named[sp.Shard] {
+			continue
+		}
+		kept = append(kept, sp)
+		for _, tc := range sp.Changes {
+			if tc == nil {
+				continue
+			}
+			if runs[sp.Namespace] == nil {
+				runs[sp.Namespace] = make(map[string]*TableChangeResponse)
+			}
+			if _, seen := runs[sp.Namespace][tc.TableName]; !seen {
+				runs[sp.Namespace][tc.TableName] = tc
+			}
+		}
+	}
+	r.Shards = kept
+	for _, sc := range r.Changes {
+		if sc == nil || !sharded[sc.Namespace] {
+			continue
+		}
+		var tables []*TableChangeResponse
+		for _, tc := range sc.TableChanges {
+			if tc == nil {
+				continue
+			}
+			run, ok := runs[sc.Namespace][tc.TableName]
+			if !ok {
+				continue
+			}
+			tables = append(tables, narrowedTableChange(tc, run))
+		}
+		sc.TableChanges = tables
+	}
+}
+
+// narrowedTableChange is a namespace's entry for a table as a narrowed plan
+// shows it: the entry itself when a named shard runs its statement, and
+// otherwise the named shard's own change, keeping the entry's table sizes.
+func narrowedTableChange(entry, run *TableChangeResponse) *TableChangeResponse {
+	if entry.DDL == run.DDL {
+		return entry
+	}
+	change := *run
+	change.Namespace = entry.Namespace
+	change.EstimatedRows = entry.EstimatedRows
+	change.ShardCount = entry.ShardCount
+	change.LargestShardRows = entry.LargestShardRows
+	change.EstimatedBytes = entry.EstimatedBytes
+	return &change
+}
+
 type ShardPlanResponse struct {
 	Namespace string                 `json:"namespace,omitempty"`
 	Shard     string                 `json:"shard"`

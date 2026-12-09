@@ -344,6 +344,7 @@ func PlanContentFromStorage(plan *storage.Plan) *apitypes.PlanResponse {
 		}
 		resp.Shards = append(resp.Shards, apiShard)
 	}
+	resp.KeepNarrowedShards()
 	return resp
 }
 
