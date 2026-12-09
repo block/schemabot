@@ -3,6 +3,7 @@ package tern
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
@@ -10,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/block/schemabot/pkg/pendingdrops"
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -82,9 +83,9 @@ func TestGRPCClientListPendingDrops(t *testing.T) {
 	})
 }
 
-// The quarantine is built for MySQL, so a local client of any other type
-// refuses to list one rather than open its target.
-func TestLocalClientListPendingDropsRefusesOtherTypes(t *testing.T) {
+// The PlanetScale and PostgreSQL engines have no quarantine, so a local client
+// of either type refuses to list one rather than open its target.
+func TestLocalClientListPendingDropsRefusesEnginesWithoutAQuarantine(t *testing.T) {
 	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
@@ -139,19 +140,66 @@ func TestLocalClientPendingDropsCleanup(t *testing.T) {
 // without it, so the control plane never invents an expiry.
 func TestPendingDropCopyProto(t *testing.T) {
 	at := time.Date(2026, 12, 8, 14, 30, 22, 123_000_000, time.FixedZone("PHT", 8*3600))
-	got := pendingDropCopyProto(pendingdrops.Copy{Table: "20261208063022123_users", QuarantinedAt: at, SourceSchema: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", DropID: "drop-3e9b0c7d21a4f586", Rows: 3, Bytes: 4096})
+	got := pendingDropCopyProto(engine.PendingDrop{Table: "20261208063022123_users", QuarantinedAt: at, SourceSchema: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", DropID: "drop-3e9b0c7d21a4f586", Rows: 3, Bytes: 4096})
 	assert.Equal(t, "2026-12-08T06:30:22.123Z", got.GetQuarantinedAt())
 	assert.Equal(t, "drop-3e9b0c7d21a4f586", got.GetDropId())
 	assert.Equal(t, int64(4096), got.GetBytes())
-	assert.Empty(t, pendingDropCopyProto(pendingdrops.Copy{Table: "hand_made"}).GetQuarantinedAt())
+	assert.Empty(t, pendingDropCopyProto(engine.PendingDrop{Table: "hand_made"}).GetQuarantinedAt())
 }
 
 // The reason travels over the RPC so the control plane can tell a dropped
 // table from a cancelled change's leftovers. A reason this build does not
 // know is never reported as a drop.
 func TestPendingDropReasonProto(t *testing.T) {
-	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_DROP, pendingDropReasonProto(pendingdrops.ReasonDrop))
-	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_CANCEL, pendingDropReasonProto(pendingdrops.ReasonCancel))
+	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_DROP, pendingDropReasonProto(engine.PendingDropReasonDrop))
+	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_CANCEL, pendingDropReasonProto(engine.PendingDropReasonCancel))
 	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_UNSPECIFIED, pendingDropReasonProto(""))
 	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_UNSPECIFIED, pendingDropReasonProto("expired"))
+}
+
+// quarantineEngine is an engine of a type SchemaBot does not build in that
+// implements the quarantine.
+type quarantineEngine struct {
+	engine.Engine
+	creds    *engine.Credentials
+	restored *engine.RestorePendingDropRequest
+}
+
+func (e *quarantineEngine) ListPendingDrops(_ context.Context, creds *engine.Credentials) ([]engine.PendingDrop, error) {
+	e.creds = creds
+	return []engine.PendingDrop{{Table: "20261203140509_shop_refunds", DropID: "drop-3e9b0c7d21a4f586", Reason: engine.PendingDropReasonDrop, SourceSchema: "shop", SourceTable: "refunds", ApplyIdentifier: "apply-abc"}}, nil
+}
+
+func (e *quarantineEngine) RestorePendingDrop(_ context.Context, req *engine.RestorePendingDropRequest) (*engine.RestorePendingDropResult, error) {
+	e.restored = req
+	return nil, fmt.Errorf("restore %s: %w", req.Table, engine.ErrPendingDropSourceTableExists)
+}
+
+// Whether a target quarantines drops is its engine's to say, not its database
+// type's: an engine of any type that implements the quarantine lists and
+// restores through it, and its refusals reach the caller as the RPC's.
+func TestLocalClientPendingDropsUseTheEnginesQuarantine(t *testing.T) {
+	eng := &quarantineEngine{}
+	client := newResolveTestClient("examplesql", "examplesql://shop", nil)
+	client.customEngine = eng
+
+	resp, err := client.ListPendingDrops(t.Context(), &ternv1.ListPendingDropsRequest{Database: "shop"})
+	require.NoError(t, err)
+	require.Len(t, resp.GetCopies(), 1)
+	assert.Equal(t, "drop-3e9b0c7d21a4f586", resp.GetCopies()[0].GetDropId())
+	assert.Equal(t, ternv1.PendingDropReason_PENDING_DROP_REASON_DROP, resp.GetCopies()[0].GetReason())
+	require.NotNil(t, eng.creds)
+	assert.Equal(t, "examplesql://shop", eng.creds.DSN)
+
+	restore, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{
+		Database: "shop", Environment: "staging", Table: "20261203140509_shop_refunds",
+		SourceSchema: "shop", SourceTable: "refunds", ApplyIdentifier: "apply-abc", DropId: "drop-3e9b0c7d21a4f586",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS, restore.GetRefusal())
+	require.NotNil(t, eng.restored)
+	assert.Equal(t, "shop", eng.restored.Database)
+	assert.Equal(t, "staging", eng.restored.Environment)
+	assert.Equal(t, "drop-3e9b0c7d21a4f586", eng.restored.DropID)
+	assert.Equal(t, "examplesql://shop", eng.restored.Credentials.DSN)
 }
