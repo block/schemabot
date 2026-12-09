@@ -281,7 +281,7 @@ A pod roll in the middle of a restore across 100 shards:
  API: authorize, record the restore request, wake the drivers
    │
  pod-1 driver (lease)                     pod-2 driver
-   │ claims the drop, checks all 100 copies
+   │ claims the drop
    │ shard-001 ... shard-040: restored
    │ ✗ killed by the roll
    │                                        lease goes stale, claims the drop
@@ -315,15 +315,13 @@ Now restore users.sql in the schema repository. Without it, the next plan drops 
   │                       │ hold app's apply target, refuse     │
   │                       │ while an apply of app is running    │
   │                       │                                     │
-  │                       │ check every copy                    │
+  │                       │ restore each copy, N targets at a   │
+  │                       │ time: the target checks its copy,   │
+  │                       │ then renames it back                │
   │                       ├────────────────────────────────────►│
   │                       │◄────────────────────────────────────┤
-  │                       │ any refusal: rename nothing         │
-  │                       │                                     │
-  │                       │ rename every copy back              │
-  │                       ├────────────────────────────────────►│
-  │                       │◄────────────────────────────────────┤
-  │                       │ record each target restored         │
+  │                       │ record each copy restored, or the   │
+  │                       │ reason its target skipped it        │
   │ waits for the result  │                                     │
   │◄──────────────────────┤                                     │
 ```
@@ -332,12 +330,16 @@ Now restore users.sql in the schema repository. Without it, the next plan drops 
   caller is authorized against that database.
 - **The restore holds the database's apply target**, so no apply can start, or
   resume a DROP phase that would drop the table again, until it is done.
-- **Every copy is checked before any is renamed.** A refusal that can be known
-  in advance, such as `app.users` already existing on one shard, restores
-  nothing. Each refusal says what to do next.
-- **A rename that fails after the checks leaves the rest restored.** Renaming
-  back is the safe direction. The result names each target still holding its
-  copy.
+- **One shard's failure never stops the others.** Each target checks its own
+  copy and renames it back, or refuses and changes nothing. A target that is
+  down, or where `app.users` already exists, skips its copy, and the rest go
+  on. The result names each skipped target, why, and what to do next.
+- **This is the opposite of an apply, on purpose.** A multi-target apply halts
+  on the first failure, because the failure may come from a problem that would
+  hurt the other targets too. A restore only puts data back. Stopping at one
+  unavailable shard would leave the table missing on every shard after it for
+  no gain, so a restore puts back all it can and leaves the few that failed to
+  be looked at one by one.
 - **A request resolves once.** The driver tries each copy one time and reports
   the outcome. It never retries forever.
 - **Running the command again restores what is left.** A restore is
@@ -384,12 +386,11 @@ should stay open, so no step of it waits on one long call:
   ├──────────────────────►│ record the request        │                           │
   │◄──────────────────────┤ answer at once            │                           │
   │                       │                           │ claim the drop            │
-  │                       │                           │ check every copy,         │
+  │                       │                           │ restore every copy,       │
   │                       │                           │ N targets at a time       │
   │                       │                           ├──────────────────────────►│
-  │                       │                           │ rename every copy,        │
-  │                       │                           │ N targets at a time       │
-  │                       │                           ├──────────────────────────►│
+  │                       │                           │ a target that fails       │
+  │                       │                           │ skips its own copy        │
   │                       │                           │ record each copy as       │
   │ poll                  │                           │ it lands, heartbeat       │
   ├──────────────────────►│ read the target rows      │ the lease                 │
@@ -406,13 +407,11 @@ should stay open, so no step of it waits on one long call:
   can cut one short. Stopping the CLI stops the watching, not the restore, and
   `schemabot pending-drops -d app -e staging` shows the drop as restoring, with
   how many targets are done.
-- **Each target call has its own deadline.** A check or a rename on one target
-  is one short call, and the rename waits only briefly for the table's metadata
-  lock. A target that does not answer in time fails its own call. In the
-  checks, that refuses the restore before anything is renamed, naming the
-  target. In the renames, it leaves that copy quarantined for the next run. The
-  restore as a whole has no deadline, because its length grows with the number
-  of shards.
+- **Each target call has its own deadline.** Restoring one copy is one short
+  call, in which the target checks the copy and renames it, and the rename waits only briefly for the table's metadata
+  lock. A target that does not answer in time skips its own copy, which stays
+  quarantined for the next run. The restore as a whole has no deadline, because
+  its length grows with the number of shards.
 - **The driver works a bounded number of targets at a time.** A restore of 512
   shards neither opens 512 connections at once nor waits on them one by one.
 - **The lease is heartbeated, not sized to the restore.** The driver renews it
