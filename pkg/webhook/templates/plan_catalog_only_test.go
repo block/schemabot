@@ -56,7 +56,7 @@ func TestRenderPlanComment_ShowsAMultiStepChangeAsOneBlock(t *testing.T) {
 		"ALTER TABLE app.orders\n    VALIDATE CONSTRAINT orders_coupon_code_not_null_check;\n"+
 		"ALTER TABLE app.orders\n    ALTER COLUMN coupon_code SET NOT NULL;\n"+
 		"ALTER TABLE app.orders\n    DROP CONSTRAINT orders_coupon_code_not_null_check;\n"+
-		"```\n\n"+glyph.Info+" Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.\n")
+		"```\n\n"+glyph.Info+" Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten.\n")
 	assert.NotContains(t, out, "Changes the catalog only")
 }
 

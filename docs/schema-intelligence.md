@@ -2333,7 +2333,7 @@ build fails while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "Builds the index while reads and writes continue; the table is not rewritten.",
+    "Builds the index while reads and writes continue. The table is not rewritten.",
     "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
@@ -2342,7 +2342,7 @@ build fails while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
-       ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+       ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
        ℹ️ Rebuilds invalid index `public.events_name_key`:
           - Once no build is running on it, the apply drops the invalid copy and builds it again.
           - The build fails while rows repeat its key (`name`).

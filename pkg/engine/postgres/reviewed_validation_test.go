@@ -75,7 +75,7 @@ func TestValidateOptimisticApplyReadsTheReviewedValidation(t *testing.T) {
 
 	_, err := validateOptimisticApply(request(map[string]string{reviewedValidationMetadataKey: "{"}))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan's record of the constraint this statement validates is unreadable; re-plan and apply again`)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan's record of the constraint this statement validates is unreadable. Re-plan and apply again`)
 
 	_, err = validateOptimisticApply(request(map[string]string{reviewedValidationMetadataKey: `{"Constraint":"orders_user_id_fkey"}`}))
 	require.Error(t, err)
@@ -92,5 +92,5 @@ func TestValidateOptimisticApplyReadsTheReviewedValidation(t *testing.T) {
 
 	_, err = validateOptimisticApply(request(nil))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan has no record of the constraint this statement validates; re-plan and apply again`)
+	assert.Contains(t, err.Error(), `apply PostgreSQL table "orders": the plan has no record of the constraint this statement validates. Re-plan and apply again`)
 }

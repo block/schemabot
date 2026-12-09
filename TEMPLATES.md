@@ -749,7 +749,7 @@ CREATE INDEX CONCURRENTLY events_note_idx
     ON app.events USING btree (note);
 ```
 
-ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
 
 📋 **Plan**: **1** table to alter, **1** index to create
 
@@ -785,7 +785,7 @@ ALTER TABLE app.orders
     DROP CONSTRAINT orders_coupon_code_not_null_check;
 ```
 
-ℹ️ Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.
+ℹ️ Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten.
 
 📋 **Plan**: **1** table to alter
 
@@ -9250,7 +9250,7 @@ schemabot apply -e staging
 
 *Applied by @jackjackbits at 2026-03-15 14:29:00 UTC*
 
-> ❌ **Error:** existing rows in &#34;orders&#34; hold NULL in column &#34;coupon_code&#34;, which NOT NULL does not allow; list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again
+> ❌ **Error:** existing rows in &#34;orders&#34; hold `NULL` in column &#34;coupon_code&#34;, which `NOT NULL` does not allow. List them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`. Give each of them a value, then apply again
 
 1 of 5 statements completed before failure.
 
