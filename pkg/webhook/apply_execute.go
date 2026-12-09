@@ -97,6 +97,14 @@ func (h *Handler) executeApply(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", disclosedPlan.NarrowedTo)
 	}
+	// The same holds for a plan narrowed to some shards: the confirm applies
+	// those shards and no others.
+	if len(result.Shards) == 0 && disclosedPlan != nil && len(disclosedPlan.NarrowedToShards) > 0 {
+		result.Shards = disclosedPlan.NarrowedToShards
+		h.logger.Info("apply narrowed to the shards its confirmed plan was made for",
+			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to_shards", disclosedPlan.NarrowedToShards)
+	}
 	// Re-plan for drift detection
 	prNumber := int32(pr)
 	planReq := api.PlanRequest{
@@ -118,6 +126,7 @@ func (h *Handler) executeApply(
 		// command carrying that decision is already resolved here.
 		GroupedExecution: storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover),
 		Target:           result.Target,
+		Shards:           result.Shards,
 	}
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
@@ -352,10 +361,10 @@ func (h *Handler) executeApply(
 		// the schema check reflects that the target is up to date, the same as the
 		// no-change plan path. A narrowed re-plan speaks for one target only, so
 		// it records nothing.
-		if planResp.NarrowedTo != "" {
-			h.logger.Info("narrowed target already has the change; stored check state is left unchanged",
+		if planNarrowed(planResp) {
+			h.logger.Info("narrowed re-plan has no changes; stored check state is left unchanged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
 			h.logger.Info("no-changes check after apply not stored because the PR is closed; the aggregate check is left alone",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
@@ -931,7 +940,7 @@ func (h *Handler) rejectBlockedChanges(
 	database, dbType := schemaResult.Database, schemaResult.Type
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.logger.Info("apply rejected: re-plan contains engine-blocked changes",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 		"action", actionName, "plan_id", planResp.PlanID)
@@ -1195,7 +1204,7 @@ func (h *Handler) postAutoConfirmDowngrade(
 ) error {
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)
 	commentData.IsLocked = true
 	commentData.LockOwner = fmt.Sprintf("%s#%d", repo, pr)

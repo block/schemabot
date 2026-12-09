@@ -128,6 +128,11 @@ func planNarrowed(planResp *apitypes.PlanResponse) bool {
 	return planResp.NarrowedTo != "" || len(planResp.NarrowedToShards) > 0
 }
 
+// storedPlanNarrowed is planNarrowed for a stored plan.
+func storedPlanNarrowed(plan *storage.Plan) bool {
+	return plan.NarrowedTo != "" || len(plan.NarrowedToShards) > 0
+}
+
 // narrowedPlanScope is the scope a narrowed plan was made for.
 func (h *Handler) narrowedPlanScope(planResp *apitypes.PlanResponse, database, environment string) narrowedScope {
 	if len(planResp.NarrowedToShards) > 0 {

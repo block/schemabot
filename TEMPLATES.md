@@ -3344,6 +3344,66 @@ schemabot plan -e staging
 </details>
 
 <details>
+<summary><a name="plan-narrowed-to-some-shards"></a><strong>Plan Narrowed To Some Shards</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp` | **Shards**: `-80`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+```sql
+CREATE TABLE `users` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `email` varchar(255) NOT NULL,
+    `created_at` timestamp DEFAULT current_timestamp(),
+    PRIMARY KEY(`id`),
+    INDEX `idx_email`(`email`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint NOT NULL,
+    `total_cents` bigint NOT NULL,
+    `status` varchar(50) NOT NULL DEFAULT 'pending',
+    PRIMARY KEY(`id`),
+    INDEX `idx_user_id`(`user_id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
+```
+
+📊 **Table sizes**:
+- `products`: ~1.1 GB
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
+2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
+
+📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production --shard=-80
+```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-converging"></a><strong>Rollout Plans (Converging)</strong></summary>
 
 
@@ -4347,7 +4407,7 @@ schemabot apply -e staging --allow-unsafe
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -4379,7 +4439,7 @@ That command wasn't recognized. Available commands:
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->
@@ -4994,7 +5054,7 @@ That command wasn't recognized. Available commands:
 | `schemabot rollback-confirm -e <env> [-t <tenant>]` | Execute a rollback |
 | `schemabot freeze approve <ovr-id>` | Approve a freeze override request asked for on this PR |
 
-**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
+**Options**: `-e <env>` environment, `-d <db>` database, `-t, --tenant <name>` deployment routing, `--defer-cutover`, `--allow-unsafe`, `--skip-revert` (Vitess), `--target <target>` one target of the rollout (plan and apply), `--shard=<shards>` some shards of the target, as a comma-separated list (plan and apply), `--override "<reason>"` override a freeze with a reason (apply, apply-confirm, start and cutover)
 
 **Quick start**: `plan` → `apply`
 <!-- schemabot:offer-support-channel -->

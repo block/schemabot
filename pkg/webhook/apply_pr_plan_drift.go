@@ -171,7 +171,8 @@ func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool 
 		plan.Environment == current.Environment &&
 		plan.Deployment == current.Deployment &&
 		plan.Target == current.Target &&
-		plan.NarrowedTo == current.NarrowedTo
+		plan.NarrowedTo == current.NarrowedTo &&
+		slices.Equal(plan.NarrowedToShards, current.NarrowedToShards)
 }
 
 // prPlanChanged reports whether the plan the apply would run differs from the

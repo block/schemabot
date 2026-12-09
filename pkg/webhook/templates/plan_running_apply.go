@@ -41,7 +41,7 @@ func (d PlanCommentData) waitingOnRunningApply() bool {
 // own.
 func writeWaitingOnRunningApply(sb *strings.Builder, data PlanCommentData, namesEnvironment bool) {
 	notice := data.RunningApply
-	replan := AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant)
+	replan := AppendTenantFlag(appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot plan -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards), data.Tenant)
 	environment := ""
 	if namesEnvironment {
 		environment = escapeProse(data.Environment)

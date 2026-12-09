@@ -695,8 +695,9 @@ Do you want to apply these changes? Only 'yes' will be accepted: yes
 
 `--shard` takes a comma-separated list, as in `--shard=-80,80-c0`, and can
 also be repeated. A shard name that starts with `-` is joined to the flag with
-`=`. `plan` takes the same flag and needs `-e` with it. A
-shard name selects that shard in every namespace the plan changes it in.
+`=`. `plan` takes the same flag and needs `-e` with it. A shard name selects
+that shard in every namespace the plan changes it in. The PR comment commands
+take it the same way: `schemabot apply -e production --shard=-80,80-c0`.
 
 The apply runs on the named shards alone and holds back the work that has to
 wait until every shard has the change. The apply without `--shard` plans again,
