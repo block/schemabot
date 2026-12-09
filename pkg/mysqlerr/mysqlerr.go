@@ -34,6 +34,22 @@ import (
 // error with the target identifiers.
 const Generic = "The schema change failed on the target. See the server logs for the reason."
 
+// storedGeneric is an earlier wording of Generic. A failure reason is stored
+// on the apply and its operations as written, so a reason recorded under that
+// wording is still rendered and must still be recognized as the generic one.
+const storedGeneric = "The schema change failed on the target; see the server logs for the reason."
+
+// trimGeneric returns what follows the generic sentence in reason, in either
+// its current or its stored wording, and whether reason starts with it.
+func trimGeneric(reason string) (string, bool) {
+	for _, generic := range []string{Generic, storedGeneric} {
+		if rest, ok := strings.CutPrefix(reason, generic); ok {
+			return rest, true
+		}
+	}
+	return "", false
+}
+
 // GenericRenderedLogs is what an unrecognized failure reports on a surface
 // that carries the engine's own lines with it. It says the same thing Generic
 // says — this package still has no account of the code — but sends the reader
@@ -49,10 +65,11 @@ const GenericRenderedLogs = "The schema change failed on the target. The engine'
 // a failure the engine never got far enough to describe. A reason this package
 // did not write, or one that points somewhere else, is returned unchanged.
 func PointToRenderedLogs(reason string) string {
-	if !strings.HasPrefix(reason, Generic) {
+	rest, ok := trimGeneric(reason)
+	if !ok {
 		return reason
 	}
-	return GenericRenderedLogs + strings.TrimPrefix(reason, Generic)
+	return GenericRenderedLogs + rest
 }
 
 // GenericOnShard is Generic for one shard of a sharded apply. A sharded apply
@@ -65,10 +82,11 @@ const GenericOnShard = "The schema change failed on the shard. See the server lo
 // reason this package did not write, or a sentence chosen by code, is
 // returned unchanged.
 func OnShard(reason string) string {
-	if !strings.HasPrefix(reason, Generic) {
+	rest, ok := trimGeneric(reason)
+	if !ok {
 		return reason
 	}
-	return GenericOnShard + strings.TrimPrefix(reason, Generic)
+	return GenericOnShard + rest
 }
 
 // Unreachable is what a failure to reach the target at all reports. It is kept

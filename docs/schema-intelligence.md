@@ -2131,7 +2131,7 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 ```json
 {
-  "error": "starting_after apply apply-example-76 is in environment staging, not production; repeat the previous page's filters"
+  "error": "starting_after apply apply-example-76 is in environment staging, not production. Repeat the previous page's filters"
 }
 ```
 
@@ -3005,7 +3005,7 @@ target that logged nothing:
 
 ```json
 {
-  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\"; its targets are shop-001, shop-002",
+  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\". Its targets are shop-001, shop-002",
   "error_code": ""
 }
 ```
@@ -3035,7 +3035,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&target=shop-002
     "operations": [{"operation_key": "shop-002", "target": "shop-002", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one target's logs; upgrade it or omit --target."
+    "message": "The selected data plane does not support reading one target's logs. Upgrade it or omit --target."
   }]
 }
 ```
@@ -3075,7 +3075,7 @@ unsharded target's, returns `400` too, rather than its whole log:
 
 ```json
 {
-  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\"; its shards are -80, 80-",
+  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\". Its shards are -80, 80-",
   "error_code": ""
 }
 ```
@@ -3105,7 +3105,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&shard=-80
     "operations": [{"operation_key": "main/-80/orders", "target": "shop-production", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard."
+    "message": "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard."
   }]
 }
 ```
@@ -3215,7 +3215,7 @@ The successful source below has no log entries yet:
     "operations": [{"target": "archive-production", "operation_kind": "work"}],
     "code": "RemoteLogReadFailed",
     "reason": "remote_log_read_failed",
-    "message": "Data-plane logs could not be read; check server logs and retry."
+    "message": "Data-plane logs could not be read. Check server logs and retry."
   }]
 }
 ```

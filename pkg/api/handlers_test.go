@@ -1593,7 +1593,7 @@ func TestHandleLogsScopesToTarget(t *testing.T) {
 	w = httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in apply \"apply-control\"; its targets are shop-001, shop-002`)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in apply \"apply-control\". Its targets are shop-001, shop-002`)
 }
 
 // An apply whose operations name no target has no per-target history to read,
@@ -1615,13 +1615,13 @@ func TestHandleLogsRefusesTargetOnUntargetedApply(t *testing.T) {
 	w := httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `apply \"apply-control\" has no per-target operations; omit target`)
+	assert.Contains(t, w.Body.String(), `apply \"apply-control\" has no per-target operations. Omit target`)
 
 	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a&target=shop-001", nil)
 	w = httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `deployment \"region-a\" of apply \"apply-control\" has no per-target operations; omit target`)
+	assert.Contains(t, w.Body.String(), `deployment \"region-a\" of apply \"apply-control\" has no per-target operations. Omit target`)
 	assert.Empty(t, client.logsReqs, "a refused target fetches nothing")
 }
 
@@ -1659,7 +1659,7 @@ func TestHandleDeploymentLogsScopesToTarget(t *testing.T) {
 	w = httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in deployment \"region-a\" of apply \"apply-control\"; its targets are shop-001, shop-002`)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" has no operations in deployment \"region-a\" of apply \"apply-control\". Its targets are shop-001, shop-002`)
 	assert.Len(t, client.logsReqs, 1, "a refused target fetches nothing")
 }
 
@@ -1693,7 +1693,7 @@ func TestHandleDeploymentLogsRefusesUnnarrowedTargetRead(t *testing.T) {
 	assert.Equal(t, "shop-002", response.Errors[0].Target)
 	assert.Equal(t, "UnsupportedCapability", response.Errors[0].Code)
 	assert.Equal(t, "upgrade_required", response.Errors[0].Reason)
-	assert.Equal(t, "The selected data plane does not support reading one target's logs; upgrade it or omit --target.", response.Errors[0].Message)
+	assert.Equal(t, "The selected data plane does not support reading one target's logs. Upgrade it or omit --target.", response.Errors[0].Message)
 
 	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/logs?apply_id=apply-control&deployment=region-a", nil)
 	w = httptest.NewRecorder()
@@ -1744,11 +1744,11 @@ func TestHandleLogsScopesToShard(t *testing.T) {
 
 	w = read("target=shop-002&shard=80-")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `shard \"80-\" has no operations in target \"shop-002\" of apply \"apply-control\"; its shards are -80`)
+	assert.Contains(t, w.Body.String(), `shard \"80-\" has no operations in target \"shop-002\" of apply \"apply-control\". Its shards are -80`)
 
 	w = read("target=shop-003&shard=-80")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `target \"shop-003\" of apply \"apply-control\" runs no per-shard operations; omit shard`)
+	assert.Contains(t, w.Body.String(), `target \"shop-003\" of apply \"apply-control\" runs no per-shard operations. Omit shard`)
 }
 
 // A sharded apply on a single target keys its operations by shard alone, with
@@ -1783,7 +1783,7 @@ func TestHandleLogsScopesSingleTargetApplyToShard(t *testing.T) {
 
 	w = read("shard=c0-")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in apply \"apply-control\"; its shards are -80, 80-`)
+	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in apply \"apply-control\". Its shards are -80, 80-`)
 }
 
 // A deployment read scoped to one shard asks the shared data-plane apply for
@@ -1820,7 +1820,7 @@ func TestHandleDeploymentLogsScopesToShard(t *testing.T) {
 	w = httptest.NewRecorder()
 	service.handleLogsWithoutDatabase(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in deployment \"region-a\" of apply \"apply-control\"; its shards are -80, 80-`)
+	assert.Contains(t, w.Body.String(), `shard \"c0-\" has no operations in deployment \"region-a\" of apply \"apply-control\". Its shards are -80, 80-`)
 	assert.Len(t, client.logsReqs, 1, "a refused shard fetches nothing")
 }
 
@@ -1853,7 +1853,7 @@ func TestHandleDeploymentLogsRefusesUnnarrowedShardRead(t *testing.T) {
 	assert.Equal(t, "remote-a", response.Errors[0].ExternalID)
 	assert.Equal(t, "UnsupportedCapability", response.Errors[0].Code)
 	assert.Equal(t, "upgrade_required", response.Errors[0].Reason)
-	assert.Equal(t, "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard.", response.Errors[0].Message)
+	assert.Equal(t, "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard.", response.Errors[0].Message)
 }
 
 func TestDeploymentLogEntryRejectsMalformedRecords(t *testing.T) {
@@ -1888,12 +1888,12 @@ func TestDeploymentLogErrorIsSanitizedAndIncludesProvenance(t *testing.T) {
 	got = deploymentLogError(fetch, logScope{shard: "-80"}, status.Error(codes.NotFound, "apply remote-a runs no per-shard operations on target cluster-a"))
 	assert.Equal(t, "RemoteLogNotFound", got.Code)
 	assert.Equal(t, "remote_log_not_found", got.Reason)
-	assert.Equal(t, "The selected data plane records no operation on this shard; read the log without --shard.", got.Message)
+	assert.Equal(t, "The selected data plane records no operation on this shard. Read the log without --shard.", got.Message)
 	assert.NotContains(t, got.Message, "retry")
 
 	got = deploymentLogError(fetch, logScope{}, status.Error(codes.NotFound, "apply remote-a not found"))
 	assert.Equal(t, "RemoteLogNotFound", got.Code)
-	assert.Equal(t, "The selected data plane has no log for this apply; check server logs.", got.Message)
+	assert.Equal(t, "The selected data plane has no log for this apply. Check server logs.", got.Message)
 
 	// The gRPC client wraps Unimplemented with upgrade guidance before it
 	// reaches this mapping; detection must see through the wrapping.

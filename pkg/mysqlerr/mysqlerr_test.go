@@ -288,6 +288,8 @@ func TestEveryKnownReasonRendersWithItsCode(t *testing.T) {
 func TestPointToRenderedLogsRedirectsTheGenericReason(t *testing.T) {
 	assert.Equal(t, GenericRenderedLogs+" (error 1105)", PointToRenderedLogs(ReasonFromText("Error 1105 (HY000): something went wrong")))
 	assert.Equal(t, GenericRenderedLogs, PointToRenderedLogs(Generic))
+	assert.Equal(t, GenericRenderedLogs+" (error 1105)", PointToRenderedLogs(storedGeneric+" (error 1105)"),
+		"a reason stored under the earlier wording is still the generic one")
 }
 
 // Only the generic sentence is rewritten. A reason chosen by code already says
@@ -314,6 +316,8 @@ func TestPointToRenderedLogsLeavesEveryOtherReasonAlone(t *testing.T) {
 func TestOnShardNamesTheShardInTheGenericReason(t *testing.T) {
 	assert.Equal(t, GenericOnShard, OnShard(Generic))
 	assert.Equal(t, GenericOnShard+" (error 1105)", OnShard(ReasonFromText("Error 1105 (HY000): something went wrong")))
+	assert.Equal(t, GenericOnShard+" (error 1105)", OnShard(storedGeneric+" (error 1105)"),
+		"a reason stored under the earlier wording is still the generic one")
 }
 
 // Every other reason already says what failed and what to do, so it reads the

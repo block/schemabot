@@ -1218,14 +1218,14 @@ func (s *Service) statusListAnchor(ctx context.Context, applyIdentifier string, 
 		return 0, http.StatusInternalServerError, fmt.Errorf("failed to look up starting_after apply %s", applyIdentifier)
 	}
 	if anchor == nil {
-		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s does not exist; pass the last apply ID from the previous page", applyIdentifier)
+		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s does not exist. Pass the last apply ID from the previous page", applyIdentifier)
 	}
 	if filter.Environment != "" && storage.CanonicalKey(anchor.Environment) != filter.Environment {
-		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s is in environment %s, not %s; repeat the previous page's filters",
+		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s is in environment %s, not %s. Repeat the previous page's filters",
 			applyIdentifier, anchor.Environment, filter.Environment)
 	}
 	if filter.Database != "" && storage.CanonicalKey(anchor.Database) != filter.Database {
-		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s is for database %s, not %s; repeat the previous page's filters",
+		return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s is for database %s, not %s. Repeat the previous page's filters",
 			applyIdentifier, anchor.Database, filter.Database)
 	}
 	if filter.Deployment != "" {
@@ -1236,7 +1236,7 @@ func (s *Service) statusListAnchor(ctx context.Context, applyIdentifier string, 
 			return 0, http.StatusInternalServerError, fmt.Errorf("failed to check the deployments of starting_after apply %s", applyIdentifier)
 		}
 		if !inDeployment {
-			return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s does not touch deployment %s; repeat the previous page's filters",
+			return 0, http.StatusBadRequest, fmt.Errorf("starting_after apply %s does not touch deployment %s. Repeat the previous page's filters",
 				applyIdentifier, filter.Deployment)
 		}
 	}
