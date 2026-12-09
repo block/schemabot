@@ -3,8 +3,10 @@
 package webhook
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -27,6 +29,7 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/storage/mysqlstore"
 	"github.com/block/schemabot/pkg/tern"
+	"github.com/block/spirit/pkg/utils"
 )
 
 // planCommentFakeGitHub captures comment creates (returning REST id and
@@ -226,6 +229,14 @@ func setupFakeGitHubForPlanComments(t *testing.T) (*ghclient.InstallationClient,
 // opts the server out to the minimize-based policy.
 func setupPlanCommentHandler(t *testing.T, repo string, deleteUnactioned bool) (*Handler, storage.Storage, *planCommentFakeGitHub) {
 	t.Helper()
+	return setupPlanCommentHandlerOver(t, repo, deleteUnactioned, func(st storage.Storage) storage.Storage { return st })
+}
+
+// setupPlanCommentHandlerOver is setupPlanCommentHandler with the handler's
+// storage wrapped by wrap, so a test can make some of its reads fail. The
+// storage it returns is the unwrapped one.
+func setupPlanCommentHandlerOver(t *testing.T, repo string, deleteUnactioned bool, wrap func(storage.Storage) storage.Storage) (*Handler, storage.Storage, *planCommentFakeGitHub) {
+	t.Helper()
 	ctx := t.Context()
 
 	schemabotDB, err := sql.Open("block-mysql", e2eSchemabotDSN)
@@ -251,7 +262,7 @@ func setupPlanCommentHandler(t *testing.T, repo string, deleteUnactioned bool) (
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 
 	cfg := &api.ServerConfig{DeleteUnactionedPlanComments: &deleteUnactioned}
-	svc := api.New(st, cfg, map[string]tern.Client{}, logger)
+	svc := api.New(wrap(st), cfg, map[string]tern.Client{}, logger)
 	t.Cleanup(func() { _ = svc.Close() })
 
 	return NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification()), st, fake
@@ -261,12 +272,19 @@ func setupPlanCommentHandler(t *testing.T, repo string, deleteUnactioned bool) (
 // head, making any plan comment rendered at that head apply-owned.
 func createRunningApplyForHead(t *testing.T, st storage.Storage, repo string, pr int, database, environment, headSHA string) {
 	t.Helper()
+	createRunningApplyOfType(t, st, repo, pr, database, "mysql", environment, headSHA)
+}
+
+// createRunningApplyOfType is createRunningApplyForHead for a database of
+// databaseType.
+func createRunningApplyOfType(t *testing.T, st storage.Storage, repo string, pr int, database, databaseType, environment, headSHA string) {
+	t.Helper()
 	ctx := t.Context()
 
 	planID, err := st.Plans().Create(ctx, &storage.Plan{
 		PlanIdentifier: fmt.Sprintf("plan_%s_%s", database, headSHA),
 		Database:       database,
-		DatabaseType:   "mysql",
+		DatabaseType:   databaseType,
 		Repository:     repo,
 		PullRequest:    pr,
 		Environment:    environment,
@@ -276,20 +294,20 @@ func createRunningApplyForHead(t *testing.T, st storage.Storage, repo string, pr
 	require.NoError(t, err)
 	lock := &storage.Lock{
 		DatabaseName: database,
-		DatabaseType: "mysql",
+		DatabaseType: databaseType,
 		Repository:   repo,
 		PullRequest:  pr,
 		Owner:        fmt.Sprintf("%s#%d", repo, pr),
 	}
 	require.NoError(t, st.Locks().Acquire(ctx, lock))
-	lock, err = st.Locks().Get(ctx, database, "mysql")
+	lock, err = st.Locks().Get(ctx, database, databaseType)
 	require.NoError(t, err)
 	_, err = st.Applies().Create(ctx, &storage.Apply{
 		ApplyIdentifier: fmt.Sprintf("apply_%s_%s", database, headSHA),
 		LockID:          lock.ID,
 		PlanID:          planID,
 		Database:        database,
-		DatabaseType:    "mysql",
+		DatabaseType:    databaseType,
 		Repository:      repo,
 		PullRequest:     pr,
 		Environment:     environment,
@@ -428,12 +446,141 @@ func TestPlanCommentApplyOwnedHeadIsMinimizedNotDeleted(t *testing.T) {
 // those comments posted, rather than in the same second.
 func backdatePlanComments(t *testing.T, repo string) {
 	t.Helper()
+	shiftRecordedTimes(t, repo, "UPDATE plan_comments SET created_at = created_at - INTERVAL 1 MINUTE WHERE repository = ?")
+}
+
+// shiftRecordedTimes runs update, an UPDATE that moves recorded times of the
+// repository's rows, so a test can order events that happen within one
+// second of each other. update takes the canonical repository as its only
+// parameter.
+func shiftRecordedTimes(t *testing.T, repo, update string) {
+	t.Helper()
 	db, err := sql.Open("block-mysql", e2eSchemabotDSN)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	_, err = db.ExecContext(t.Context(),
-		"UPDATE plan_comments SET created_at = created_at - INTERVAL 1 MINUTE WHERE repository = ?", storage.CanonicalKey(repo))
+	defer utils.CloseAndLog(db)
+	_, err = db.ExecContext(t.Context(), update, storage.CanonicalKey(repo))
 	require.NoError(t, err)
+}
+
+// planCommentEvidenceFailingStorage fails the reads that decide whether an
+// apply at a later head relied on a superseded plan comment: the PR's
+// applies, its plans, and the full list of the database's plan comments.
+// Every other read and write passes through.
+type planCommentEvidenceFailingStorage struct {
+	storage.Storage
+	failApplies, failPlans, failComments bool
+}
+
+func (s *planCommentEvidenceFailingStorage) Applies() storage.ApplyStore {
+	return &evidenceFailingApplyStore{ApplyStore: s.Storage.Applies(), fail: s.failApplies}
+}
+
+func (s *planCommentEvidenceFailingStorage) Plans() storage.PlanStore {
+	return &evidenceFailingPlanStore{PlanStore: s.Storage.Plans(), fail: s.failPlans}
+}
+
+func (s *planCommentEvidenceFailingStorage) PlanComments() storage.PlanCommentStore {
+	return &evidenceFailingPlanCommentStore{PlanCommentStore: s.Storage.PlanComments(), fail: s.failComments}
+}
+
+type evidenceFailingApplyStore struct {
+	storage.ApplyStore
+	fail bool
+}
+
+func (s *evidenceFailingApplyStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storage.Apply, error) {
+	if s.fail {
+		return nil, errors.New("list applies of the PR: injected failure")
+	}
+	return s.ApplyStore.GetByPR(ctx, repo, pr)
+}
+
+type evidenceFailingPlanStore struct {
+	storage.PlanStore
+	fail bool
+}
+
+func (s *evidenceFailingPlanStore) GetByPR(ctx context.Context, repo string, pr int) ([]*storage.Plan, error) {
+	if s.fail {
+		return nil, errors.New("list plans of the PR: injected failure")
+	}
+	return s.PlanStore.GetByPR(ctx, repo, pr)
+}
+
+type evidenceFailingPlanCommentStore struct {
+	storage.PlanCommentStore
+	fail bool
+}
+
+func (s *evidenceFailingPlanCommentStore) ListForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*storage.PlanComment, error) {
+	if s.fail {
+		return nil, errors.New("list plan comments of the slot: injected failure")
+	}
+	return s.PlanCommentStore.ListForSlot(ctx, repo, pr, database, databaseType)
+}
+
+// SchemaBot cannot tell whether an apply relied on a superseded plan comment
+// when a storage read that decides it fails. The comment then stays on the PR
+// exactly as it is, neither deleted nor minimized, and its row stays
+// unretired so a later sweep decides again. Each read is failed on its own,
+// in a scenario where the read succeeding would retire the comment.
+func TestPlanCommentUnreadableApplyRecordLeavesTheSupersededComment(t *testing.T) {
+	// An apply at shaB ran while the shaA comment was the PR's plan, so
+	// reading the applies or the comments would minimize it.
+	reliedOnAtLaterHead := func(t *testing.T, repo, database string, failing *planCommentEvidenceFailingStorage) {
+		h, st, fake := setupPlanCommentHandlerOver(t, repo, true, func(st storage.Storage) storage.Storage {
+			failing.Storage = st
+			return failing
+		})
+		slot := planCommentSlot{Database: database, DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		fake.setCurrentHead("shaB")
+		backdatePlanComments(t, repo)
+		createRunningApplyForHead(t, st, repo, 42, database, "staging", "shaB")
+
+		slot.HeadSHA = "shaC"
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+
+		assert.Empty(t, fake.deletedCommentIDs(), "a comment whose apply record could not be read must not be deleted")
+		assert.Empty(t, fake.minimizedNodes(), "a comment whose apply record could not be read is left as it is")
+		assert.Equal(t, []string{"shaA", "shaC"}, unretiredHeads(t, st, repo, 42, database, "mysql"))
+	}
+
+	t.Run("the PR's applies", func(t *testing.T) {
+		reliedOnAtLaterHead(t, "org/plan-retire-unreadable-applies", "unreadable_apply_orders", &planCommentEvidenceFailingStorage{failApplies: true})
+	})
+
+	t.Run("the database's plan comments", func(t *testing.T) {
+		reliedOnAtLaterHead(t, "org/plan-retire-unreadable-comments", "unreadable_comment_orders", &planCommentEvidenceFailingStorage{failComments: true})
+	})
+
+	t.Run("the PR's plans", func(t *testing.T) {
+		// The apply was recorded before the shaA comment's row, so only the
+		// plans can say whether the comment was already on the PR.
+		const repo = "org/plan-retire-unreadable-plans"
+		failing := &planCommentEvidenceFailingStorage{failPlans: true}
+		h, st, fake := setupPlanCommentHandlerOver(t, repo, true, func(st storage.Storage) storage.Storage {
+			failing.Storage = st
+			return failing
+		})
+		createRunningApplyForHead(t, st, repo, 42, "unreadable_plan_orders", "staging", "shaX")
+		shiftRecordedTimes(t, repo, "UPDATE applies SET created_at = created_at - INTERVAL 1 MINUTE WHERE repository = ?")
+
+		slot := planCommentSlot{Database: "unreadable_plan_orders", DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		slot.HeadSHA = "shaC"
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+
+		assert.Empty(t, fake.deletedCommentIDs(), "a comment whose posting time could not be bounded must not be deleted")
+		assert.Empty(t, fake.minimizedNodes())
+		assert.Equal(t, []string{"shaA", "shaC"}, unretiredHeads(t, st, repo, 42, "unreadable_plan_orders", "mysql"))
+	})
 }
 
 // A plan comment posts for shaA. The author pushes shaB without touching a
@@ -467,6 +614,153 @@ func TestPlanCommentAnApplyAtALaterHeadReliedOnIsMinimizedNotDeleted(t *testing.
 		"the shaA comment the shaB apply relied on is minimized, keeping it expandable")
 	assert.Empty(t, fake.deletedCommentIDs(), "a comment an apply relied on must never be deleted")
 	assert.Equal(t, []string{"shaC"}, unretiredHeads(t, st, repo, 42, "carried_orders", "mysql"))
+}
+
+// The shaA comment is the plan an apply at a later head relied on, but the
+// record of it is uncertain or easy to misread: its row was recorded only
+// after the apply started, its environment is configured in mixed case, a
+// newer comment covers only other environments, an older comment whose delete
+// failed is still on the PR, or a newer comment was deleted before the apply.
+// Each time the comment the apply relied on is minimized, never deleted.
+func TestPlanCommentAnApplyReliedOnIsMinimizedWhateverTheRecordShows(t *testing.T) {
+	t.Run("its row was recorded after the apply started", func(t *testing.T) {
+		const repo = "org/plan-retire-delayed-tracking"
+		h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+		_, err := st.Plans().Create(t.Context(), &storage.Plan{
+			PlanIdentifier: "plan_delayed_shaA", Database: "delayed_orders", DatabaseType: "mysql",
+			Repository: repo, PullRequest: 42, Environment: "staging", HeadSHA: "shaA", CreatedAt: time.Now(),
+		})
+		require.NoError(t, err)
+		slot := planCommentSlot{Database: "delayed_orders", DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA",
+			PlanIDs: []string{"plan_delayed_shaA"}}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+		shiftRecordedTimes(t, repo, "UPDATE plans SET posting_at = posting_at - INTERVAL 1 MINUTE, shown_at = shown_at - INTERVAL 1 MINUTE WHERE repository = ?")
+
+		fake.setCurrentHead("shaB")
+		createRunningApplyForHead(t, st, repo, 42, "delayed_orders", "staging", "shaB")
+		// The comment was on the PR before the apply, but its row landed after.
+		shiftRecordedTimes(t, repo, "UPDATE plan_comments SET created_at = created_at + INTERVAL 1 MINUTE WHERE repository = ?")
+
+		slot.HeadSHA, slot.PlanIDs = "shaC", nil
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+
+		assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes(),
+			"the shaA comment began posting before the apply, so the apply relied on it")
+		assert.Empty(t, fake.deletedCommentIDs())
+	})
+
+	t.Run("an environment configured in mixed case", func(t *testing.T) {
+		const repo = "org/plan-retire-mixed-case-environment"
+		h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+		slot := planCommentSlot{Database: "mixed_case_orders", DatabaseType: "mysql", Environments: []string{"Staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		fake.setCurrentHead("shaB")
+		backdatePlanComments(t, repo)
+		createRunningApplyForHead(t, st, repo, 42, "mixed_case_orders", "Staging", "shaB")
+
+		slot.HeadSHA = "shaC"
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+
+		assert.Equal(t, []string{"IC_node1001"}, fake.minimizedNodes(),
+			"the apply's environment matches the comment's whatever the casing")
+		assert.Empty(t, fake.deletedCommentIDs())
+	})
+
+	t.Run("a newer comment covers only other environments", func(t *testing.T) {
+		const repo = "org/plan-retire-newer-other-environment"
+		h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+		slot := planCommentSlot{Database: "split_orders", DatabaseType: "mysql", Environments: []string{"production", "staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		fake.setDeleteFails(1001, true)
+		productionOnly := planCommentSlot{Database: "split_orders", DatabaseType: "mysql", Environments: []string{"production"}, HeadSHA: "shaB"}
+		fake.setCurrentHead("shaB")
+		h.postTrackedPlanComment(repo, 42, 12345, productionOnly, "production plan at shaB")
+		require.Equal(t, []string{"shaA", "shaB"}, unretiredHeads(t, st, repo, 42, "split_orders", "mysql"))
+
+		backdatePlanComments(t, repo)
+		createRunningApplyForHead(t, st, repo, 42, "split_orders", "staging", "shaB")
+
+		fake.setDeleteFails(1001, false)
+		slot.HeadSHA = "shaC"
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+
+		assert.Equal(t, []string{"IC_node1001", "IC_node1002"}, fake.minimizedNodes(),
+			"the staging apply relied on the shaA comment, the newest covering staging; the shaB comment renders the apply's head")
+		assert.Empty(t, fake.deletedCommentIDs())
+	})
+
+	t.Run("an older comment is still on the PR", func(t *testing.T) {
+		const repo = "org/plan-retire-older-comment-visible"
+		h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+		slot := planCommentSlot{Database: "layered_orders", DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		fake.setDeleteFails(1001, true)
+		slot.HeadSHA = "shaB"
+		fake.setCurrentHead("shaB")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+		require.Equal(t, []string{"shaA", "shaB"}, unretiredHeads(t, st, repo, 42, "layered_orders", "mysql"))
+
+		fake.setCurrentHead("shaB2")
+		backdatePlanComments(t, repo)
+		createRunningApplyForHead(t, st, repo, 42, "layered_orders", "staging", "shaB2")
+
+		fake.setDeleteFails(1001, false)
+		slot.HeadSHA = "shaC"
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+
+		assert.Equal(t, []string{"IC_node1002"}, fake.minimizedNodes(), "the shaB2 apply relied on the shaB comment")
+		assert.Equal(t, []int64{1001}, fake.deletedCommentIDs(), "the shaB comment replaced shaA's before the apply")
+	})
+
+	t.Run("a newer comment was deleted before the apply", func(t *testing.T) {
+		const repo = "org/plan-retire-newer-deleted-before-apply"
+		h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+		slot := planCommentSlot{Database: "outlasting_orders", DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		fake.setDeleteFails(1001, true)
+		slot.HeadSHA = "shaB"
+		fake.setCurrentHead("shaB")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+		// A production-only plan at shaC deletes the shaB comment, which no
+		// apply acted on, and leaves the shaA comment as the newest covering
+		// staging.
+		productionOnly := planCommentSlot{Database: "outlasting_orders", DatabaseType: "mysql", Environments: []string{"production"}, HeadSHA: "shaC"}
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, productionOnly, "production plan at shaC")
+		require.Equal(t, []int64{1002}, fake.deletedCommentIDs())
+		require.Equal(t, []string{"shaA", "shaC"}, unretiredHeads(t, st, repo, 42, "outlasting_orders", "mysql"))
+
+		backdatePlanComments(t, repo)
+		createRunningApplyForHead(t, st, repo, 42, "outlasting_orders", "staging", "shaC")
+
+		fake.setDeleteFails(1001, false)
+		slot.HeadSHA, slot.Environments = "shaD", []string{"production", "staging"}
+		fake.setCurrentHead("shaD")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaD")
+
+		assert.Equal(t, []string{"IC_node1001", "IC_node1003"}, fake.minimizedNodes(),
+			"the staging apply relied on the shaA comment once the shaB comment was gone; the shaC comment renders the apply's head")
+		assert.Equal(t, []int64{1002}, fake.deletedCommentIDs())
+	})
 }
 
 // An apply relies only on the plan the PR showed for its own environment at
@@ -522,6 +816,82 @@ func TestPlanCommentAnApplyDidNotRelyOnIsStillDeleted(t *testing.T) {
 		assert.Equal(t, []int64{1001}, fake.deletedCommentIDs(), "the shaB apply relied on the shaB comment, not on shaA's")
 		assert.Equal(t, []string{"IC_node1002"}, fake.minimizedNodes(), "the shaB comment the apply relied on is minimized")
 		assert.Equal(t, []string{"shaC"}, unretiredHeads(t, st, repo, 42, "replaced_orders", "mysql"))
+	})
+
+	t.Run("the apply was made before the comment posted", func(t *testing.T) {
+		const repo = "org/plan-retire-apply-before-comment"
+		h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+		createRunningApplyForHead(t, st, repo, 42, "earlier_orders", "staging", "shaX")
+		shiftRecordedTimes(t, repo, "UPDATE applies SET created_at = created_at - INTERVAL 1 MINUTE WHERE repository = ?")
+
+		slot := planCommentSlot{Database: "earlier_orders", DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		slot.HeadSHA = "shaC"
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+
+		assert.Equal(t, []int64{1001}, fake.deletedCommentIDs(), "an apply made before the shaA comment posted cannot have relied on it")
+		assert.Empty(t, fake.minimizedNodes())
+	})
+
+	t.Run("the apply is to a database of another type", func(t *testing.T) {
+		const repo = "org/plan-retire-other-database-type"
+		h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+		slot := planCommentSlot{Database: "typed_orders", DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		fake.setCurrentHead("shaB")
+		backdatePlanComments(t, repo)
+		createRunningApplyOfType(t, st, repo, 42, "typed_orders", "vitess", "staging", "shaB")
+
+		slot.HeadSHA = "shaC"
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+
+		assert.Equal(t, []int64{1001}, fake.deletedCommentIDs(), "an apply to the Vitess database did not rely on the MySQL database's comment")
+		assert.Empty(t, fake.minimizedNodes())
+	})
+
+	t.Run("the newer comment the apply relied on was minimized since", func(t *testing.T) {
+		const repo = "org/plan-retire-relied-on-comment-retired"
+		h, st, fake := setupPlanCommentHandler(t, repo, true)
+
+		slot := planCommentSlot{Database: "retired_orders", DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+		fake.setCurrentHead("shaA")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+
+		fake.setDeleteFails(1001, true)
+		slot.HeadSHA = "shaB"
+		fake.setCurrentHead("shaB")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+
+		// The shaB2 apply runs while the shaB comment is the plan the PR shows.
+		backdatePlanComments(t, repo)
+		fake.setCurrentHead("shaB2")
+		createRunningApplyForHead(t, st, repo, 42, "retired_orders", "staging", "shaB2")
+		shiftRecordedTimes(t, repo, "UPDATE applies SET created_at = created_at - INTERVAL 30 SECOND WHERE repository = ?")
+
+		slot.HeadSHA = "shaC"
+		fake.setCurrentHead("shaC")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaC")
+		require.Equal(t, []string{"IC_node1002"}, fake.minimizedNodes(), "the shaB comment the apply relied on is minimized")
+		require.Equal(t, []string{"shaA", "shaC"}, unretiredHeads(t, st, repo, 42, "retired_orders", "mysql"),
+			"the injected failure still leaves the shaA comment on the PR")
+
+		fake.setDeleteFails(1001, false)
+		slot.HeadSHA = "shaD"
+		fake.setCurrentHead("shaD")
+		h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaD")
+
+		assert.Equal(t, []int64{1001, 1003}, fake.deletedCommentIDs(),
+			"the apply relied on the shaB comment, minimized since, so the shaA comment is still deleted")
+		assert.Equal(t, []string{"IC_node1002"}, fake.minimizedNodes())
+		assert.Equal(t, []string{"shaD"}, unretiredHeads(t, st, repo, 42, "retired_orders", "mysql"))
 	})
 }
 

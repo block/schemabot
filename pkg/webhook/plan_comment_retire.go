@@ -442,6 +442,7 @@ func (h *Handler) planSweepHeadIsCurrent(ctx context.Context, client *ghclient.I
 // Every failure leaves the comment as it is and its row unretired, so the
 // next sweep retries it.
 func (h *Handler) retireSupersededPlanCommentRows(ctx context.Context, client *ghclient.InstallationClient, priors []*storage.PlanComment, headSHA string, posted *storage.PlanComment) {
+	evidence := newPlanCommentApplyEvidence()
 	for _, prior := range priors {
 		// Skip the comment that was just posted (its row is in the list too).
 		if posted != nil && (prior.ID == posted.ID || prior.GitHubCommentID == posted.GitHubCommentID) {
@@ -467,17 +468,21 @@ func (h *Handler) retireSupersededPlanCommentRows(ctx context.Context, client *g
 			continue
 		}
 
-		actioned, err := h.planCommentIsActioned(ctx, prior)
+		actioned, reliedOn, err := h.planCommentIsActioned(ctx, evidence, prior)
 		if err != nil {
 			h.logger.Error("failed to check whether an apply acted on superseded plan comment; leaving it untouched",
 				append(priorAttrs, "error", err)...)
 			metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "guard_error")
 			continue
 		}
+		var actionAttrs []any
+		if reliedOn != nil {
+			actionAttrs = []any{"relied_on_by_apply_id", reliedOn.ApplyIdentifier, "relied_on_by_apply_environment", reliedOn.Environment}
+		}
 
 		if h.service.Config().DeletesUnactionedPlanComments() {
 			if actioned {
-				h.minimizeSupersededPlanComment(ctx, client, prior)
+				h.minimizeSupersededPlanComment(ctx, client, prior, actionAttrs...)
 			} else {
 				h.deleteUnactionedPlanComment(ctx, client, prior)
 			}
@@ -488,12 +493,88 @@ func (h *Handler) retireSupersededPlanCommentRows(ctx context.Context, client *g
 		// — the apply makes it the operational record of what ran, and hiding
 		// it costs more than the noise it saves.
 		if actioned {
-			h.logger.Info("keeping superseded plan comment expanded: an apply acted on it", priorAttrs...)
+			h.logger.Info("keeping superseded plan comment expanded: an apply acted on it", append(priorAttrs, actionAttrs...)...)
 			metrics.RecordPlanCommentRetirement(ctx, prior.Repository, "apply_owned")
 			continue
 		}
 		h.minimizeSupersededPlanComment(ctx, client, prior)
 	}
+}
+
+// planCommentApplyEvidence caches what one sweep reads from storage to decide
+// whether an apply relied on each superseded comment: the PR's applies and
+// plans, and every comment recorded for a database, retired ones included.
+// Each is read at most once per sweep, and only when a comment needs it.
+type planCommentApplyEvidence struct {
+	applies  map[planCommentPR][]*storage.Apply
+	plans    map[planCommentPR][]*storage.Plan
+	comments map[planCommentDatabase][]*storage.PlanComment
+}
+
+// planCommentPR names the pull request a plan comment was posted on.
+type planCommentPR struct {
+	repo string
+	pr   int
+}
+
+// planCommentDatabase names the database slot of a pull request's plan
+// comments.
+type planCommentDatabase struct {
+	planCommentPR
+	database, databaseType string
+}
+
+func newPlanCommentApplyEvidence() *planCommentApplyEvidence {
+	return &planCommentApplyEvidence{
+		applies:  map[planCommentPR][]*storage.Apply{},
+		plans:    map[planCommentPR][]*storage.Plan{},
+		comments: map[planCommentDatabase][]*storage.PlanComment{},
+	}
+}
+
+func (e *planCommentApplyEvidence) appliesOf(ctx context.Context, store storage.ApplyStore, comment *storage.PlanComment) ([]*storage.Apply, error) {
+	key := planCommentPR{repo: comment.Repository, pr: comment.PullRequest}
+	if applies, ok := e.applies[key]; ok {
+		return applies, nil
+	}
+	applies, err := store.GetByPR(ctx, comment.Repository, comment.PullRequest)
+	if err != nil {
+		return nil, fmt.Errorf("list applies of %s#%d to check whether one relied on plan comment %d: %w",
+			comment.Repository, comment.PullRequest, comment.GitHubCommentID, err)
+	}
+	e.applies[key] = applies
+	return applies, nil
+}
+
+func (e *planCommentApplyEvidence) plansOf(ctx context.Context, store storage.PlanStore, comment *storage.PlanComment) ([]*storage.Plan, error) {
+	key := planCommentPR{repo: comment.Repository, pr: comment.PullRequest}
+	if plans, ok := e.plans[key]; ok {
+		return plans, nil
+	}
+	plans, err := store.GetByPR(ctx, comment.Repository, comment.PullRequest)
+	if err != nil {
+		return nil, fmt.Errorf("list plans of %s#%d to bound when plan comment %d began posting: %w",
+			comment.Repository, comment.PullRequest, comment.GitHubCommentID, err)
+	}
+	e.plans[key] = plans
+	return plans, nil
+}
+
+func (e *planCommentApplyEvidence) commentsOf(ctx context.Context, store storage.PlanCommentStore, comment *storage.PlanComment) ([]*storage.PlanComment, error) {
+	key := planCommentDatabase{
+		planCommentPR: planCommentPR{repo: comment.Repository, pr: comment.PullRequest},
+		database:      comment.DatabaseName, databaseType: comment.DatabaseType,
+	}
+	if comments, ok := e.comments[key]; ok {
+		return comments, nil
+	}
+	comments, err := store.ListForSlot(ctx, comment.Repository, comment.PullRequest, comment.DatabaseName, comment.DatabaseType)
+	if err != nil {
+		return nil, fmt.Errorf("list plan comments of %s#%d database %s to check whether an apply relied on plan comment %d: %w",
+			comment.Repository, comment.PullRequest, comment.DatabaseName, comment.GitHubCommentID, err)
+	}
+	e.comments[key] = comments
+	return comments, nil
 }
 
 // planCommentIsActioned reports whether an apply acted on the plan comment,
@@ -502,99 +583,156 @@ func (h *Handler) retireSupersededPlanCommentRows(ctx context.Context, client *g
 // one made at a later head while the comment was still the plan the PR showed
 // for the apply's environment. The second happens when a push leaves the
 // schema inputs unchanged, so the comment carries over to the new head and is
-// what the author approved.
-func (h *Handler) planCommentIsActioned(ctx context.Context, prior *storage.PlanComment) (bool, error) {
+// what the author approved; it is returned so the caller can log it.
+func (h *Handler) planCommentIsActioned(ctx context.Context, evidence *planCommentApplyEvidence, prior *storage.PlanComment) (bool, *storage.Apply, error) {
 	ownHead, err := h.service.Storage().Applies().ExistsForDatabaseHead(ctx,
 		prior.Repository, prior.PullRequest, prior.DatabaseName, prior.DatabaseType, prior.HeadSHA)
 	if err != nil {
-		return false, fmt.Errorf("check applies from plan comment %d's head %s: %w", prior.GitHubCommentID, prior.HeadSHA, err)
+		return false, nil, fmt.Errorf("check applies from plan comment %d's head %s: %w", prior.GitHubCommentID, prior.HeadSHA, err)
 	}
 	if ownHead {
-		return true, nil
+		return true, nil, nil
 	}
-	apply, err := h.applyThatReliedOnPlanComment(ctx, prior)
+	apply, err := h.applyThatReliedOnPlanComment(ctx, evidence, prior)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	if apply == nil {
-		return false, nil
-	}
-	h.logger.Info("treating superseded plan comment as actioned: an apply at a later head ran while it was the plan the PR showed",
-		append(planCommentAttrs(prior), "apply_id", apply.ApplyIdentifier, "apply_environment", apply.Environment)...)
-	return true, nil
+	return apply != nil, apply, nil
 }
 
 // applyThatReliedOnPlanComment returns an apply of the comment's PR and
 // database that was made, at any head, while the comment was the plan the PR
 // showed for the apply's environment, or nil when there is none. The plan the
-// PR showed is the newest visible comment of the database whose environments
-// include the apply's. The comment is visible now, so it was visible when the
-// apply was made; it was the newest one unless a comment still visible and
-// covering the same environment was posted after it and before the apply.
-// Timestamps carry whole seconds on some storage engines, so a comment posted
-// in the same second as the apply does not count as posted before it: a tie
-// keeps the older comment rather than deleting it.
-func (h *Handler) applyThatReliedOnPlanComment(ctx context.Context, prior *storage.PlanComment) (*storage.Apply, error) {
-	applies, err := h.service.Storage().Applies().GetByPR(ctx, prior.Repository, prior.PullRequest)
+// PR showed is the newest comment of the database, neither minimized nor
+// deleted, whose environments include the apply's.
+//
+// Recorded times only bound the real ones, so each comparison leans toward
+// keeping the comment. The comment is visible now, so it was visible when the
+// apply was made, and it counts as posted by the time its first plan began
+// posting (planCommentPostedBy). It was the newest one unless a newer comment
+// covering the same environment was surely on the PR when the apply was made
+// (newerPlanCommentShownAtApply). Timestamps carry whole seconds on some
+// storage engines, so every tie counts toward keeping the comment.
+func (h *Handler) applyThatReliedOnPlanComment(ctx context.Context, evidence *planCommentApplyEvidence, prior *storage.PlanComment) (*storage.Apply, error) {
+	applies, err := evidence.appliesOf(ctx, h.service.Storage().Applies(), prior)
 	if err != nil {
-		return nil, fmt.Errorf("list applies of %s#%d to check whether one relied on plan comment %d: %w",
-			prior.Repository, prior.PullRequest, prior.GitHubCommentID, err)
+		return nil, err
 	}
 	var candidates []*storage.Apply
 	for _, apply := range applies {
-		if applyMadeWhilePlanCommentCoveredIt(apply, prior) {
+		if applyTargetsPlanCommentScope(apply, prior) {
 			candidates = append(candidates, apply)
 		}
 	}
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	comments, err := h.service.Storage().PlanComments().ListUnretiredForSlot(ctx,
-		prior.Repository, prior.PullRequest, prior.DatabaseName, prior.DatabaseType)
+	postedBy, err := h.planCommentPostedBy(ctx, evidence, prior, candidates)
 	if err != nil {
-		return nil, fmt.Errorf("list plan comments of %s#%d database %s to check whether an apply relied on plan comment %d: %w",
-			prior.Repository, prior.PullRequest, prior.DatabaseName, prior.GitHubCommentID, err)
+		return nil, err
+	}
+	comments, err := evidence.commentsOf(ctx, h.service.Storage().PlanComments(), prior)
+	if err != nil {
+		return nil, err
 	}
 	for _, apply := range candidates {
-		if !newerPlanCommentShownBeforeApply(comments, prior, apply) {
+		if apply.CreatedAt.Before(postedBy) {
+			continue
+		}
+		if !newerPlanCommentShownAtApply(comments, prior, apply) {
 			return apply, nil
 		}
 	}
 	return nil, nil
 }
 
-// applyMadeWhilePlanCommentCoveredIt reports whether the apply targets the
-// comment's database in an environment the comment renders, and was made no
-// earlier than the comment was posted.
-func applyMadeWhilePlanCommentCoveredIt(apply *storage.Apply, comment *storage.PlanComment) bool {
-	sameDatabase := storage.CanonicalKey(apply.Database) == storage.CanonicalKey(comment.DatabaseName) &&
-		storage.CanonicalKey(apply.DatabaseType) == storage.CanonicalKey(comment.DatabaseType)
-	return sameDatabase && planCommentCoversEnvironment(comment, apply.Environment) && !apply.CreatedAt.Before(comment.CreatedAt)
+// planCommentPostedBy returns a time no later than when the comment appeared
+// on the PR, truncated to the second. The comment's row is recorded after
+// GitHub publishes it, so an apply made in between would look made before the
+// comment. The comment's plans are stamped as posting before the post, so the
+// earliest such stamp among the plans of its head, database and environments
+// bounds the publication from below. The plans are read only when an apply
+// was recorded before the comment's row.
+func (h *Handler) planCommentPostedBy(ctx context.Context, evidence *planCommentApplyEvidence, comment *storage.PlanComment, candidates []*storage.Apply) (time.Time, error) {
+	postedBy := comment.CreatedAt
+	if !slices.ContainsFunc(candidates, func(apply *storage.Apply) bool { return apply.CreatedAt.Before(postedBy) }) {
+		return postedBy.Truncate(time.Second), nil
+	}
+	plans, err := evidence.plansOf(ctx, h.service.Storage().Plans(), comment)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, plan := range plans {
+		if plan.PostingAt == nil || !planRenderedByPlanComment(plan, comment) {
+			continue
+		}
+		if plan.PostingAt.Before(postedBy) {
+			postedBy = *plan.PostingAt
+		}
+	}
+	return postedBy.Truncate(time.Second), nil
 }
 
-// newerPlanCommentShownBeforeApply reports whether a visible comment posted
-// after prior, and covering the apply's environment, was already on the PR
-// when the apply was made, so the apply relied on it rather than on prior.
-func newerPlanCommentShownBeforeApply(comments []*storage.PlanComment, prior *storage.PlanComment, apply *storage.Apply) bool {
+// planRenderedByPlanComment reports whether the plan is one the comment could
+// render: the same database and head, in an environment the comment covers.
+func planRenderedByPlanComment(plan *storage.Plan, comment *storage.PlanComment) bool {
+	return storage.CanonicalKey(plan.Database) == storage.CanonicalKey(comment.DatabaseName) &&
+		storage.CanonicalKey(plan.DatabaseType) == storage.CanonicalKey(comment.DatabaseType) &&
+		plan.HeadSHA == comment.HeadSHA &&
+		planCommentCoversStoredEnvironment(comment, plan.Environment)
+}
+
+// applyTargetsPlanCommentScope reports whether the apply targets the
+// comment's database in an environment the comment renders.
+func applyTargetsPlanCommentScope(apply *storage.Apply, comment *storage.PlanComment) bool {
+	return storage.CanonicalKey(apply.Database) == storage.CanonicalKey(comment.DatabaseName) &&
+		storage.CanonicalKey(apply.DatabaseType) == storage.CanonicalKey(comment.DatabaseType) &&
+		planCommentCoversStoredEnvironment(comment, apply.Environment)
+}
+
+// newerPlanCommentShownAtApply reports whether a comment recorded after
+// prior, and covering the apply's environment, was surely on the PR when the
+// apply was made, so the apply relied on it rather than on prior. That
+// comment's row was recorded before the apply, and the comment was neither
+// minimized nor deleted by then; a comment retired since still counts.
+func newerPlanCommentShownAtApply(comments []*storage.PlanComment, prior *storage.PlanComment, apply *storage.Apply) bool {
 	for _, c := range comments {
-		if c.ID > prior.ID && planCommentCoversEnvironment(c, apply.Environment) && c.CreatedAt.Before(apply.CreatedAt) {
+		if c.ID <= prior.ID || !planCommentCoversStoredEnvironment(c, apply.Environment) {
+			continue
+		}
+		if c.CreatedAt.Before(apply.CreatedAt) && planCommentStillShownAt(c, apply.CreatedAt) {
 			return true
 		}
 	}
 	return false
 }
 
-// planCommentCoversEnvironment reports whether the comment renders the plan
-// for environment.
-func planCommentCoversEnvironment(comment *storage.PlanComment, environment string) bool {
-	return slices.Contains(strings.Split(comment.EnvironmentScope, ","), environment)
+// planCommentStillShownAt reports whether the comment was surely neither
+// minimized nor deleted at t. A retirement recorded in the same second as t
+// may have happened before it.
+func planCommentStillShownAt(comment *storage.PlanComment, t time.Time) bool {
+	for _, retiredAt := range []*time.Time{comment.MinimizedAt, comment.DeletedAt} {
+		if retiredAt != nil && !retiredAt.After(t) {
+			return false
+		}
+	}
+	return true
+}
+
+// planCommentCoversStoredEnvironment reports whether the comment renders the
+// plan for an environment read from storage. Applies and plans store their
+// environment folded to lower case while the comment keeps the configured
+// casing, so both sides are folded before planCommentScopeCovers compares them.
+func planCommentCoversStoredEnvironment(comment *storage.PlanComment, environment string) bool {
+	return planCommentScopeCovers(storage.CanonicalKey(comment.EnvironmentScope), storage.CanonicalKey(environment))
 }
 
 // minimizeSupersededPlanComment collapses a superseded plan comment in the PR
 // timeline. The comment stays expandable, so nothing is lost — minimizing
-// hides the noise while keeping the record.
-func (h *Handler) minimizeSupersededPlanComment(ctx context.Context, client *ghclient.InstallationClient, prior *storage.PlanComment) {
-	priorAttrs := planCommentAttrs(prior)
+// hides the noise while keeping the record. attrs say why, when an apply
+// relied on the comment.
+func (h *Handler) minimizeSupersededPlanComment(ctx context.Context, client *ghclient.InstallationClient, prior *storage.PlanComment, attrs ...any) {
+	priorAttrs := append(planCommentAttrs(prior), attrs...)
 	if err := client.MinimizeComment(ctx, prior.Repository, prior.GitHubNodeID); err != nil {
 		h.logger.Error("failed to minimize superseded plan comment; it stays expanded and is retried on the next supersede sweep",
 			append(priorAttrs, "error", err)...)
