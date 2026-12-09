@@ -317,7 +317,7 @@ func TestEnsureSchemaPostgres_StorageRoleWithoutCreateOnTheDatabase(t *testing.T
 	_, err = db.ExecContext(ctx, "DROP INDEX idx_settings_setting_key")
 	require.NoError(t, err)
 	err = EnsureSchema(ownerDSN.String(), logger, WithDialect(schema.DialectPostgres))
-	require.ErrorContains(t, err, fmt.Sprintf("run `GRANT CREATE ON DATABASE %q TO \"storage_owner\"`", database))
+	require.ErrorContains(t, err, fmt.Sprintf("Run `GRANT CREATE ON DATABASE %q TO \"storage_owner\"`", database))
 	indexes, err := postgresTableIndexes(ctx, db, "settings")
 	require.NoError(t, err)
 	assert.NotContains(t, indexes, "idx_settings_setting_key", "a refused plan runs no DDL")
@@ -626,7 +626,7 @@ func TestEnsureSchemaPostgres_ReportsIndexBuildInProgress(t *testing.T) {
 
 	err = EnsureSchema(dsn, logger, WithDialect(schema.DialectPostgres))
 	require.ErrorContains(t, err, `an invalid index "public"."idx_settings_setting_key" occupies the name and backend`)
-	require.ErrorContains(t, err, "is still building it; wait for that build to finish or fail, then retry")
+	require.ErrorContains(t, err, "is still building it. Wait for that build to finish or fail, then retry")
 	require.NotContains(t, err.Error(), "DROP INDEX")
 
 	require.NoError(t, writer.Commit())
