@@ -873,6 +873,15 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 			"repo", event.Repository, "pr", event.PullRequest, "received_at", event.ReceivedAt)
 		return
 	}
+	if errors.Is(processErr, errAnswerNotPosted) {
+		// The command already reached its answer; GitHub is what refused it on
+		// every attempt. A generic failure comment would claim the command
+		// failed and would be refused the same way.
+		h.logger.Error("durable issue_comment delivery ended because GitHub refused the command's answer on every attempt; the PR got no answer, so redeliver it from GitHub once GitHub is reachable",
+			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
+			"repo", event.Repository, "pr", event.PullRequest, "attempts", event.Attempts, "error", processErr)
+		return
+	}
 	result, repo, pr, installationID, requestedBy, err := durableIssueCommentCommand(event)
 	if err != nil {
 		h.logger.Warn("durable webhook driver could not prepare terminal command comment",
