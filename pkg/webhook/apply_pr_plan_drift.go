@@ -98,9 +98,12 @@ func lastPostedPlanOfChange(plans []*storage.Plan, current *storage.Plan) *stora
 }
 
 // planCommentScopeCovers reports whether a plan comment's environment scope,
-// the sorted comma-joined environments it covers, includes environment.
+// the sorted comma-joined environments it covers, includes environment. Plans
+// and applies store their environment folded to lower case while the comment
+// keeps the configured casing, so both sides are folded before they are
+// compared.
 func planCommentScopeCovers(scope, environment string) bool {
-	return slices.Contains(strings.Split(scope, ","), environment)
+	return slices.Contains(strings.Split(storage.CanonicalKey(scope), ","), storage.CanonicalKey(environment))
 }
 
 // lastPostedPlanOfChangeAtEarlierHead returns, of the plans made for heads
