@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -795,6 +796,15 @@ func resolveControlFlags(endpoint, profile, applyID, environment string) (string
 		return "", err
 	}
 	return ep, nil
+}
+
+// refuseEmptyShardNames refuses a --shard list with an empty name in it, such
+// as --shard=-80,,80-c0 or a trailing comma, which names no shard.
+func refuseEmptyShardNames(shards []string) error {
+	if slices.Contains(shards, "") {
+		return fmt.Errorf("--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0")
+	}
+	return nil
 }
 
 // writeNarrowedTo tells the operator a plan covers one rollout member, so a

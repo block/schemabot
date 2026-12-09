@@ -673,8 +673,9 @@ Shards: -80 (an apply of this plan runs on these shards alone; apply again witho
 Do you want to apply these changes? Only 'yes' will be accepted: yes
 ```
 
-Each `--shard` names one shard, and a shard name that starts with `-` is
-written `--shard=-80`. `plan` takes the same flag and needs `-e` with it. A
+`--shard` takes a comma-separated list, as in `--shard=-80,80-c0`, and can
+also be repeated. A shard name that starts with `-` is joined to the flag with
+`=`. `plan` takes the same flag and needs `-e` with it. A
 shard name selects that shard in every namespace the plan changes it in.
 
 The apply runs on the named shards alone and holds back the work that has to

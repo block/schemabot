@@ -27,7 +27,7 @@ type ApplyCmd struct {
 	SchemaDir    string        `short:"s" required:"" help:"Schema directory with schemabot.yaml and .sql files" name:"schema_dir"`
 	Environment  string        `short:"e" required:"" help:"Target environment"`
 	Target       string        `help:"Plan and apply only this rollout member of the environment: its target, or deployment/target when the name is ambiguous" name:"target"`
-	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first; apply again without --shard to finish; repeatable, and written --shard=-80 for a name that starts with -" name:"shard" sep:"none"`
+	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first; apply again without --shard to finish; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -" name:"shard"`
 	Repository   string        `help:"Repository name (optional, for tracking)"`
 	PullRequest  int           `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
@@ -56,6 +56,9 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	}
 	if cmd.NoLock && cmd.Yield {
 		return fmt.Errorf("--yield requires locking to release after completion. Remove --no-lock to use it")
+	}
+	if err := refuseEmptyShardNames(cmd.Shards); err != nil {
+		return err
 	}
 
 	// Load config from schema directory
@@ -738,8 +741,14 @@ func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, 
 	if target != "" {
 		retry = append(retry, "--target", initShellArg(target))
 	}
-	for _, shard := range planResult.NarrowedToShards {
-		retry = append(retry, "--shard="+initShellArg(shard))
+	if len(planResult.NarrowedToShards) > 0 {
+		// Each name is quoted on its own, so a comma, which the shell leaves
+		// alone, still separates them.
+		shards := make([]string, len(planResult.NarrowedToShards))
+		for i, shard := range planResult.NarrowedToShards {
+			shards[i] = initShellArg(shard)
+		}
+		retry = append(retry, "--shard="+strings.Join(shards, ","))
 	}
 	retry = append(retry, "--allow-unsafe")
 	switch {

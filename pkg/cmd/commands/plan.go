@@ -30,7 +30,7 @@ type PlanCmd struct {
 	SchemaDir   string   `short:"s" help:"Schema directory with schemabot.yaml and .sql files" default:"." name:"schema_dir"`
 	Environment string   `short:"e" help:"Target environment (omit to show all environments)"`
 	Target      string   `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous; requires -e" name:"target"`
-	Shards      []string `help:"Plan the schema change for these shards of a sharded target first, so an apply of the plan runs on them alone; repeatable, and written --shard=-80 for a name that starts with -; requires -e" name:"shard" sep:"none"`
+	Shards      []string `help:"Plan the schema change for these shards of a sharded target first, so an apply of the plan runs on them alone; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -; requires -e" name:"shard"`
 	Repository  string   `help:"Repository name (optional, for tracking)"`
 	PullRequest int      `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	JSON        bool     `help:"Output as JSON"`
@@ -51,6 +51,12 @@ func (cmd *PlanCmd) Run(g *Globals) error {
 			return client.ExitWithJSON("invalid_request", errMsg)
 		}
 		return fmt.Errorf("%s", errMsg)
+	}
+	if err := refuseEmptyShardNames(cmd.Shards); err != nil {
+		if cmd.JSON {
+			return client.ExitWithJSON("invalid_request", err.Error())
+		}
+		return err
 	}
 
 	// Load config from schema directory

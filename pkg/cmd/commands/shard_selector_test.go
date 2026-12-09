@@ -12,7 +12,8 @@ import (
 )
 
 // A shard name can start with a dash, so it is written --shard=-80; a name
-// that does not can follow the flag as its own word. Each --shard adds one.
+// that does not can follow the flag as its own word. --shard takes a
+// comma-separated list, and each --shard adds its shards to the rest.
 func TestPlanAndApplyCmdsParseShards(t *testing.T) {
 	var cli struct {
 		Plan  PlanCmd  `cmd:""`
@@ -25,9 +26,54 @@ func TestPlanAndApplyCmdsParseShards(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"-80", "80-"}, cli.Plan.Shards)
 
-	_, err = parser.Parse([]string{"apply", "-s", ".", "-e", "production", "--shard=-80,c0-"})
+	_, err = parser.Parse([]string{"apply", "-s", ".", "-e", "production", "--shard=-80,80-c0,c0-"})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"-80,c0-"}, cli.Apply.Shards, "a comma does not split a shard name")
+	assert.Equal(t, []string{"-80", "80-c0", "c0-"}, cli.Apply.Shards, "a comma separates shard names")
+
+	_, err = parser.Parse([]string{"plan", "-e", "production", "--shard=-80,80-c0", "--shard=c0-"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"-80", "80-c0", "c0-"}, cli.Plan.Shards, "a list and a repeated flag add up")
+}
+
+// A list with an empty name in it, from a doubled or trailing comma, names
+// no shard, so plan and apply refuse it before anything is sent.
+func TestPlanAndApplyCmdsRefuseAnEmptyShardName(t *testing.T) {
+	var cli struct {
+		Plan PlanCmd `cmd:""`
+	}
+	parser, err := kong.New(&cli, kong.Vars{"cli_name": "schemabot"})
+	require.NoError(t, err)
+	_, err = parser.Parse([]string{"plan", "-e", "production", "--shard=-80,,c0-"})
+	require.NoError(t, err)
+	require.Contains(t, cli.Plan.Shards, "", "kong keeps the empty name for the command to refuse")
+
+	want := "--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0"
+	plan := PlanCmd{SchemaDir: writeTestSchemaDir(t), Environment: "production", Shards: cli.Plan.Shards}
+	assert.EqualError(t, plan.Run(&Globals{Endpoint: "http://unreachable.invalid"}), want)
+
+	apply := ApplyCmd{SchemaDir: writeTestSchemaDir(t), Environment: "production", Shards: []string{"-80", ""}}
+	assert.EqualError(t, apply.Run(t.Context(), &Globals{Endpoint: "http://unreachable.invalid"}), want)
+}
+
+// The unsafe-change retry names every shard of the plan in one list, so the
+// operator re-runs the change on the same shards.
+func TestBlockUnsafeApplyRetryListsEveryShard(t *testing.T) {
+	recorded, endpoint := newNarrowedPlanServer(t, shardNarrowedPlanOf([]string{"-80", "80-c0"}, &apitypes.TableChangeResponse{
+		DDL: "DROP TABLE users", ChangeType: "DROP", TableName: "users", IsUnsafe: true,
+	}))
+
+	cmd := shardNarrowedApplyCmd(t)
+	cmd.Shards = []string{"-80", "80-c0"}
+	var runErr error
+	out := stripAnsi(captureStdout(func() {
+		runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint})
+	}))
+
+	require.ErrorIs(t, runErr, ErrSilent)
+	assert.Contains(t, out, "-e production --shard=-80,80-c0 --allow-unsafe")
+	recorded.mu.Lock()
+	defer recorded.mu.Unlock()
+	assert.Equal(t, []string{"-80", "80-c0"}, recorded.planReq.Shards)
 }
 
 // Shards belong to one environment's target, so planning every environment
@@ -41,9 +87,14 @@ func TestPlanCmd_ShardsRequireEnvironment(t *testing.T) {
 
 // shardNarrowedPlan is a plan the server narrowed to shard -80.
 func shardNarrowedPlan(tables ...*apitypes.TableChangeResponse) *apitypes.PlanResponse {
+	return shardNarrowedPlanOf([]string{"-80"}, tables...)
+}
+
+// shardNarrowedPlanOf is a plan the server narrowed to the given shards.
+func shardNarrowedPlanOf(shards []string, tables ...*apitypes.TableChangeResponse) *apitypes.PlanResponse {
 	plan := planWithTablesAndEngine("mysql", tables...)
 	plan.PlanID = "plan-canary"
-	plan.NarrowedToShards = []string{"-80"}
+	plan.NarrowedToShards = shards
 	return plan
 }
 
