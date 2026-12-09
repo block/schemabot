@@ -4315,7 +4315,7 @@ func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storag
 	// The kept changes come from the source plan alone, so they are listed
 	// before the rollback plan is stored: a source plan that cannot be read
 	// refuses the rollback without leaving a stored plan behind.
-	kept, err := rollbackKeptChanges(plan)
+	kept, err := RollbackKeptChanges(plan)
 	if err != nil {
 		return nil, fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
 	}
@@ -4671,11 +4671,12 @@ func rollbackPlanFailure(client tern.Client, apply *storage.Apply, deployment, t
 	return failure
 }
 
-// rollbackKeptChanges lists the source plan's changes that a rollback of its
+// RollbackKeptChanges lists the source plan's changes that a rollback of its
 // apply leaves in place, so the rollback says what it does not undo rather
 // than reading as a full restore, or as no change at all when nothing else
-// needs undoing.
-func rollbackKeptChanges(plan *storage.Plan) ([]*apitypes.RollbackKeptChange, error) {
+// needs undoing. It is exported so a rollback command that posts a stored
+// rollback plan again lists them as the first post did.
+func RollbackKeptChanges(plan *storage.Plan) ([]*apitypes.RollbackKeptChange, error) {
 	var kept []*apitypes.RollbackKeptChange
 	keptChanges, err := plan.RollbackKeptChanges()
 	if err != nil {

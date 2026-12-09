@@ -321,7 +321,8 @@ drained on shutdown so a rolling deploy loses nothing. A row that proves unproce
 terminated visibly rather than retried forever or dropped in silence. *Enforced:* the durable
 webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` and
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
-(`pkg/storage/internal/sqlstore/webhook_events.go`).
+(`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
+(`resumeRollbackCommand`, `pkg/webhook/rollback.go`).
 
 ### AV-8: Untrusted text never reaches operator surfaces raw
 
@@ -1030,7 +1031,9 @@ write that moves a failed apply to an active state (ST-1); a start on a stopped 
 operation holds a failed task is refused with that failure (`failedTaskRefusingStart`,
 `pkg/tern/local_control_resume.go`); and a rollback-confirm whose pinned rollback plan already
 produced an apply names that apply instead of storing another (`answerRollbackAlreadyConfirmed`,
-`pkg/webhook/rollback.go`); storage refuses a second apply from a pinned rollback plan in the
+`pkg/webhook/rollback.go`); a rollback command never replaces a pin it did not read
+(`rollbackCommandCore` and `resumeRollbackCommand`, `pkg/webhook/rollback.go`); storage refuses
+a second apply from a pinned rollback plan in the
 transaction that creates it, so two concurrent confirms store one apply between them
 (`refuseConsumedRollbackPlan`, `pkg/storage/internal/sqlstore/applies.go`).
 An operation row carries no terminal-state guard in storage: the lease fence of OW-2, not a state
