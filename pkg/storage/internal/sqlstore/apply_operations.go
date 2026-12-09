@@ -765,11 +765,15 @@ func (s *applyOperationStore) ApplyIdentifierForRemoteApply(ctx context.Context,
 		return "", nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT DISTINCT a.apply_identifier
+		SELECT a.apply_identifier
+		FROM applies a
+		WHERE a.external_id = ?
+		UNION
+		SELECT a.apply_identifier
 		FROM apply_operations o
 		JOIN applies a ON a.id = o.apply_id
 		WHERE o.external_id = ?
-	`, externalID)
+	`, externalID, externalID)
 	if err != nil {
 		return "", fmt.Errorf("query apply identifier for remote apply %q: %w", externalID, err)
 	}

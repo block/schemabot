@@ -2856,6 +2856,23 @@ func TestApplyOperations(t *testing.T, h Harness) {
 		assert.Equal(t, "apply_operation_holder_lookup", identifier)
 	})
 
+	// ApplyIdentifierForRemoteApply_NamesAWholeApplyDispatchedRemotely verifies
+	// the correlation for an apply driven as one unit: its remote identifier is
+	// recorded on the apply row, not on an operation, and still turns back into
+	// this plane's handle.
+	t.Run("ApplyIdentifierForRemoteApply_NamesAWholeApplyDispatchedRemotely", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLock(t, store, "whole_apply_remote_lookup_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_whole_remote_lookup", 925)
+		apply.ExternalID = "remote-whole-apply"
+		require.NoError(t, store.Applies().Update(ctx, apply))
+
+		identifier, err := store.ApplyOperations().ApplyIdentifierForRemoteApply(ctx, "remote-whole-apply")
+		require.NoError(t, err)
+		assert.Equal(t, "apply_whole_remote_lookup", identifier)
+	})
+
 	// ApplyIdentifierForRemoteApply_OffersNoHandleForWorkThisPlaneDidNotStart
 	// verifies the empty answer stays empty. A remote apply this control plane
 	// never dispatched belongs to a direct engine run or another control plane,
