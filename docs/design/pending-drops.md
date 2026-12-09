@@ -4,6 +4,7 @@
 
 ## Table of Contents
 
+- [Why pending drops exist](#why-pending-drops-exist)
 - [Goals](#goals)
 - [Where the state lives](#where-the-state-lives)
 - [Deployment modes](#deployment-modes)
@@ -29,6 +30,21 @@ maintainers. It describes where that state lives, the API and Tern RPCs that let
 an operator see and restore it from the CLI, how the cleaner works in each
 deployment mode, and the decisions still to build. The operator guide is
 [pending-drops.md](../pending-drops.md).
+
+## Why pending drops exist
+
+A `DROP TABLE` destroys the table and every row in it. When a schema change
+drops a table by mistake, because a bad merge removed it from the schema files
+or because something still reads it, the only way back is a backup restore. On
+a large database that takes hours, and it loses every write made since the
+backup.
+
+Pending drops makes that mistake reversible. The drop renames the table into a
+holding database instead of destroying it, so the table and its rows survive
+for a retention window. Restoring it is a rename back, which is instant whatever
+the table's size. The retention window is the time an operator has to notice
+the mistake. Once it passes, the copy is dropped for real, so the feature costs
+disk for the window and nothing after it.
 
 ## Goals
 
@@ -79,6 +95,15 @@ that apply up in its own storage to decide whether a caller may see or restore
 the copy. In split mode the log holds the data plane's apply identifier, not the
 control plane's, so the control plane first maps it to its own apply through
 `ApplyOperations().ApplyIdentifierForRemoteApply`, then loads that apply.
+
+SchemaBot creates `_pending_drops` itself, and nobody provisions it ahead of
+time. Every quarantine runs `CREATE DATABASE IF NOT EXISTS` and creates the log
+table if it is missing, before it writes the log row and renames the table, so
+the first drop on a server creates both and every later drop finds them there.
+Listing and restoring never create it. A server where nothing has been
+quarantined has no `_pending_drops` and lists as empty. The account SchemaBot
+uses on the target therefore needs the privileges to create that database and
+to rename tables into it.
 
 The log row is written before the rename, so a copy never exists without its
 record unless the rename was not a `DROP TABLE`. The one such case today is the
@@ -136,6 +161,10 @@ over the Tern RPC rather than guessing it from its own config.
 
 ```
  apply DROP phase for app.users
+   │
+   ▼
+ CREATE DATABASE IF NOT EXISTS _pending_drops
+ CREATE TABLE IF NOT EXISTS _pending_drops.schemabot_quarantine_log
    │
    ▼
  INSERT INTO _pending_drops.schemabot_quarantine_log
