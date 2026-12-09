@@ -1,6 +1,8 @@
 package webhook
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -8,9 +10,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 func TestFormatProgressComment(t *testing.T) {
@@ -431,4 +435,73 @@ func TestTableProgressFromTasks_KeepsATableRunningWhileAShardOfItsKeyspaceHasNot
 	require.Len(t, rows, 2)
 	assert.Equal(t, "orders", rows[0].TableName)
 	assert.Equal(t, state.Task.Running, rows[0].Status, "shard 80- of the keyspace has not reported for orders")
+}
+
+// The PR comment reads a table waiting for the shared cutover the same way
+// whether it is built from the apply's stored tasks or from a progress
+// response (UX-8): both scope a keyspace's shards alike, so a table reads as
+// waiting only when every shard of its keyspace is known and waits.
+func TestSharedCutoverTableReadsTheSameFromStoredTasksAndFromProgress(t *testing.T) {
+	waiting, copying := state.Task.WaitingForCutover, state.Task.Running
+	type table struct {
+		keyspace, name string
+		shards         map[string]string
+	}
+	for _, tc := range []struct {
+		name   string
+		tables []table
+		want   []string
+	}{
+		{
+			name:   "every shard waits",
+			tables: []table{{"commerce_sharded", "orders", map[string]string{"-80": waiting, "80-": waiting}}},
+			want:   []string{waiting},
+		},
+		{
+			name:   "a shard no table has reported",
+			tables: []table{{"commerce_sharded", "orders", map[string]string{"-80": waiting}}},
+			want:   []string{copying},
+		},
+		{
+			name: "a shard only a sibling has reported",
+			tables: []table{
+				{"commerce_sharded", "orders", map[string]string{"-80": waiting}},
+				{"commerce_sharded", "customers", map[string]string{"-80": copying, "80-": copying}},
+			},
+			want: []string{copying, copying},
+		},
+		{
+			name: "two keyspaces kept apart",
+			tables: []table{
+				{"commerce", "orders_seq", map[string]string{"-": waiting}},
+				{"commerce_sharded", "orders", map[string]string{"-80": waiting, "80-": waiting}},
+			},
+			want: []string{waiting, waiting},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tasks []*storage.Task
+			shardsByTable := map[string][]*storage.Task{}
+			resp := &apitypes.ProgressResponse{Database: "commerce", Environment: "staging", Engine: "planetscale", State: state.Apply.Running}
+			for _, tbl := range tc.tables {
+				tasks = append(tasks, &storage.Task{Namespace: tbl.keyspace, TableName: tbl.name, State: copying, DDLAction: "alter"})
+				row := &apitypes.TableProgressResponse{Keyspace: tbl.keyspace, TableName: tbl.name, ChangeType: "alter", Status: copying}
+				for _, shard := range slices.Sorted(maps.Keys(tbl.shards)) {
+					key := shardCommentTableKey(nil, tbl.keyspace, tbl.name)
+					shardsByTable[key] = append(shardsByTable[key], &storage.Task{Namespace: tbl.keyspace, TableName: tbl.name, Shard: shard, State: tbl.shards[shard]})
+					row.Shards = append(row.Shards, &apitypes.ShardProgressResponse{Shard: shard, Status: tbl.shards[shard]})
+				}
+				resp.Tables = append(resp.Tables, row)
+			}
+
+			fromTasks := tableProgressFromTasks("commerce", tasks, shardsByTable)
+			fromProgress := templates.ApplyStatusFromProgress(resp, "octocat").Tables
+			require.Len(t, fromTasks, len(tc.want))
+			require.Len(t, fromProgress, len(tc.want))
+			for i, want := range tc.want {
+				assert.Equal(t, want, fromTasks[i].Status, "%s from stored tasks", fromTasks[i].TableName)
+				assert.Equal(t, want, fromProgress[i].Status, "%s from the progress response", fromProgress[i].TableName)
+			}
+		})
+	}
 }

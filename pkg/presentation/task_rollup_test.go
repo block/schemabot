@@ -65,6 +65,8 @@ func TestShardedTableStatusesNeedEveryShardOfTheKeyspace(t *testing.T) {
 		{"a shard no table has reported", []ShardedTableRow{row("ks", 0, "-80")}, []string{copying}},
 		{"a shard in the middle missing", []ShardedTableRow{row("ks", 0, "-40", "80-")}, []string{copying}},
 		{"overlapping shards", []ShardedTableRow{row("ks", 0, "-80", "40-")}, []string{copying}},
+		{"an unsharded keyspace's shard named 0", []ShardedTableRow{row("ks", 0, "0")}, []string{waiting}},
+		{"a shard named 0 beside another", []ShardedTableRow{row("ks", 0, "0", "1")}, []string{copying}},
 		{"a shard name that is not a key range", []ShardedTableRow{row("ks", 0, "main")}, []string{copying}},
 		{"the plan counts more shards than reported", []ShardedTableRow{row("ks", 4, "-80", "80-")}, []string{copying}},
 		{"the plan's count, without key ranges", []ShardedTableRow{row("ks", 2, "a", "b")}, []string{waiting}},

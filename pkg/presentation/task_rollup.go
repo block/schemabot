@@ -154,13 +154,21 @@ func expectedTableShards(keyspaceShards map[string]bool, plannedShards int) int 
 	return 0
 }
 
+// unshardedShardName is the name Vitess gives the one shard of an unsharded
+// keyspace when it does not name it "-".
+const unshardedShardName = "0"
+
 // coversWholeKeyRange reports whether the shards' key ranges, put end to
 // end, cover the keyspace's whole key range. A shard name is its key range,
 // start and end in hex around a dash, as Vitess names shards; "-" is the one
-// shard of a keyspace with a single shard. A set with a name that is not a
-// key range, a gap, or an overlap does not cover it, so the shard count stays
-// unknown.
+// shard of a keyspace with a single shard, and so is a lone shard named "0",
+// which Vitess reads as no key range at all. A set with any other name that
+// is not a key range, a gap, or an overlap does not cover it, so the shard
+// count stays unknown.
 func coversWholeKeyRange(shards map[string]bool) bool {
+	if len(shards) == 1 && shards[unshardedShardName] {
+		return true
+	}
 	ranges := make([]*topodatapb.KeyRange, 0, len(shards))
 	for name := range shards {
 		start, end, ok := strings.Cut(name, "-")
