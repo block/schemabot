@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 )
@@ -45,6 +46,17 @@ func PartlyRetryingState(applyState string, ops []ProgressOperation, tables []Ta
 		shards[i] = s.Presentation
 	}
 	return presentation.PartlyRetryingLabel(applyState, shards)
+}
+
+// PartlyRetryingStatusLabel is PartlyRetryingState for an apply's progress
+// response, for a surface such as the status list that holds only the apply's
+// stored state.
+func PartlyRetryingStatusLabel(result *apitypes.ProgressResponse) string {
+	data := ParseProgressResponse(result)
+	if !data.Sharded {
+		return ""
+	}
+	return PartlyRetryingState(data.State, data.Operations, data.Tables, data.Released)
 }
 
 // ShardedStoppedAtCutoverNote explains the work of a sharded apply that

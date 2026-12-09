@@ -1258,6 +1258,28 @@ type ActiveApplyData struct {
 	StartedAt           string
 	CompletedAt         string
 	UpdatedAt           string
+	// StateLabel replaces the stored state in the STATE column when the apply
+	// reads differently from it, such as a sharded apply that is retrying while
+	// other shards still work ("Running · 3 shards waiting to retry"). Empty
+	// means the stored state's own label stands.
+	StateLabel string
+}
+
+// stateCell is what the STATE column shows for a.
+func (a ActiveApplyData) stateCell() string {
+	if a.StateLabel != "" {
+		return a.StateLabel
+	}
+	return state.Label(a.State)
+}
+
+// displayState is the state a's row is colored by: running for an apply that
+// reads as running, otherwise its stored state.
+func (a ActiveApplyData) displayState() string {
+	if a.StateLabel != "" {
+		return state.Apply.Running
+	}
+	return a.State
 }
 
 // StatusListData contains data for rendering the status list.
@@ -1361,7 +1383,7 @@ func WriteStatusList(data StatusListData) {
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
 
-	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.displayState() })
 
 	writeStatusListFooter(data)
 }
@@ -1382,7 +1404,7 @@ func writeSectionedStatusList(data StatusListData) {
 		} else {
 			writeActiveStatusHeader(data, len(data.Active))
 			fmt.Println()
-			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.State })
+			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.displayState() })
 			if data.ActiveHasMore {
 				fmt.Printf("\n%sShowing the %d most recent active schema changes.%s\n", ANSIDim(), len(data.Active), ANSIReset())
 			}
@@ -1398,7 +1420,7 @@ func writeSectionedStatusList(data StatusListData) {
 	fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
-	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.displayState() })
 	writeStatusListFooter(data)
 }
 
@@ -1571,7 +1593,7 @@ func statusListColumns(data StatusListData, rows []ActiveApplyData) []statusColu
 		)
 	}
 	columns = append(columns,
-		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return state.Label(a.State) }},
+		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return a.stateCell() }},
 		statusColumn[ActiveApplyData]{header: "STARTED", value: func(a ActiveApplyData) string { return formatStartedAt(a.StartedAt) }},
 	)
 	columns = append(columns,

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/block/schemabot/pkg/apitypes"
@@ -99,7 +100,9 @@ func (cmd *StatusCmd) Run(g *Globals) error {
 		if err != nil {
 			return err
 		}
-		templates.WriteStatusList(cmd.statusListData(result))
+		data := cmd.statusListData(result)
+		cmd.labelPartlyRetrying(ep, data.Applies)
+		templates.WriteStatusList(data)
 		return nil
 	}
 	return cmd.showSectionedStatus(ep, opts)
@@ -158,9 +161,33 @@ func (cmd *StatusCmd) showSectionedStatus(endpoint string, opts client.StatusOpt
 	if active != nil {
 		data.Active = activeApplyDataFromResponses(active.Applies)
 		data.ActiveHasMore = active.HasMore
+		cmd.labelPartlyRetrying(endpoint, data.Active)
 	}
 	templates.WriteStatusList(data)
 	return nil
+}
+
+// labelPartlyRetrying sets the STATE label of each retrying apply in applies
+// whose other shards still work, so the list reads it as running with the
+// retries beside it, as its progress view does. The stored state stays
+// retrying. Only a retrying row costs a progress read, and a read that fails
+// leaves the stored state's label with a warning. A --deployment list shows
+// one deployment's operation state, which this does not relabel.
+func (cmd *StatusCmd) labelPartlyRetrying(endpoint string, applies []templates.ActiveApplyData) {
+	if cmd.Deployment != "" {
+		return
+	}
+	for i := range applies {
+		if !state.IsState(applies[i].State, state.Apply.FailedRetryable) {
+			continue
+		}
+		progress, err := client.GetProgress(endpoint, applies[i].ApplyID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not read the progress of %s, so it shows its stored state: %s\n", applies[i].ApplyID, ui.TerminalSafeLine(err.Error()))
+			continue
+		}
+		applies[i].StateLabel = templates.PartlyRetryingStatusLabel(progress)
+	}
 }
 
 func (cmd *StatusCmd) statusListData(result *apitypes.StatusResponse) templates.StatusListData {

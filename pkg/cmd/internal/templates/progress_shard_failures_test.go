@@ -367,3 +367,22 @@ func TestPartlyRetryingApplyReadsAsRunningOnEverySurface(t *testing.T) {
 	assert.Contains(t, cli, "Running · 3 shards waiting to retry")
 	assert.Contains(t, pr, "**Status**: Running · 3 shards waiting to retry — ")
 }
+
+// The status list reads a retrying sharded apply whose other shards still
+// copy as running, from the same progress the progress view reads. When no
+// other shard is moving, the row keeps the stored retrying state.
+func TestStatusListReadsAPartlyRetryingApplyAsRunning(t *testing.T) {
+	retrying := shardFailure{reason: timeoutReason, retrying: true}
+	label := PartlyRetryingStatusLabel(shardFailureResponse(state.Apply.FailedRetryable, 4, retrying, retrying, retrying))
+	assert.Equal(t, "Running · 3 shards waiting to retry", label)
+	assert.Empty(t, PartlyRetryingStatusLabel(shardFailureResponse(state.Apply.FailedRetryable, 0, retrying, retrying)))
+
+	output := ansiEscape.ReplaceAllString(captureStdout(t, func() {
+		WriteStatusList(StatusListData{Applies: []ActiveApplyData{{
+			ApplyID: "apply-a1b2c3d4e5f6", Database: "shop", Environment: "production", Engine: "spirit",
+			State: state.Apply.FailedRetryable, StateLabel: label,
+		}}})
+	}), "")
+	assert.Contains(t, output, "Running · 3 shards waiting to retry")
+	assert.NotContains(t, output, state.Label(state.Apply.FailedRetryable))
+}
