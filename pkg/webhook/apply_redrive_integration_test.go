@@ -225,6 +225,8 @@ func TestE2EApplyRedriveAfterThePendingConfirmationPostedCompletesSilently(t *te
 	require.NotNil(t, progress, "the paused apply records its pinned plan")
 	require.NotNil(t, progress.CommentPostedAt, "the first attempt records its post")
 	assert.Equal(t, "octocat/hello-world#1", progress.LockOwner)
+	assert.Equal(t, storage.WebhookCommandCommentPendingConfirmation, progress.CommentKind,
+		"the post is recorded as a confirmation still to be answered")
 	pinned := f.lock(t)
 	require.NotNil(t, pinned)
 	assert.Equal(t, pinned.PendingPlanID, progress.PlanID, "the record names the plan the lock pins")

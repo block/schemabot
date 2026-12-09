@@ -918,10 +918,10 @@ type WebhookEventStore interface {
 
 	// ClearCommandPlan clears the plan, comment progress, and hand-over mark
 	// recorded on this delivery, so a later attempt finds no record and starts
-	// the command afresh. A command calls it when the recorded plan stops describing what
-	// a later attempt should resume, such as when it moves on to running the
-	// apply. It is guarded by the lease token like RecordCommandPlan and
-	// returns the same errors.
+	// the command afresh. A command calls it when the recorded plan stops
+	// describing what a later attempt should resume, such as when it moves on
+	// to running the apply. It is guarded by the lease token like
+	// RecordCommandPlan and returns the same errors.
 	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkCommandCommentPosting records that the command is about to post

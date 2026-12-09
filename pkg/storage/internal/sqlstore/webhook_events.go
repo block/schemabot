@@ -723,8 +723,8 @@ func (s *webhookEventStore) RecordCommandPlan(ctx context.Context, id int64, lea
 
 // ClearCommandPlan clears the command's plan, comment progress, and hand-over
 // mark in one statement guarded by the lease token, so a displaced attempt
-// changes nothing. A repeat with the same token that changes no value is told apart
-// from a lost lease by checkWebhookEventLeaseResult.
+// changes nothing. A repeat with the same token that changes no value is told
+// apart from a lost lease by checkWebhookEventLeaseResult.
 func (s *webhookEventStore) ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events

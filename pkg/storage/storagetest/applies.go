@@ -181,6 +181,14 @@ func TestApplies(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"apply_users_p1"}, identifiers(found))
 
+		// A second apply against the same pin comes back first, so a caller
+		// that takes the first row takes the newest.
+		_, err = store.Applies().Create(ctx, pinnedApply("apply_users_p1_again", "pin_lookup_users", "production", "plan-p1"))
+		require.NoError(t, err)
+		found, err = store.Applies().GetByLockAndPendingPlan(ctx, usersLock.ID, "plan-p1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"apply_users_p1_again", "apply_users_p1"}, identifiers(found), "newest first")
+
 		found, err = store.Applies().GetByLockAndPendingPlan(ctx, ordersLock.ID, "plan-p3")
 		require.NoError(t, err)
 		assert.Empty(t, found, "no apply was created against a pin the lock never held")
