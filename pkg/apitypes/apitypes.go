@@ -132,6 +132,7 @@ const (
 	ErrCodePendingDropsUnsupported = "pending_drops_unsupported" // Pending drops request refused: the database's engine has no pending drops quarantine
 	ErrCodeDataPlaneOutdated       = "data_plane_outdated"       // Refused: the data plane runs a SchemaBot version without the request's RPC; upgrade it and try again
 	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
+	ErrCodePendingDropRefused      = "pending_drop_refused"      // Pending drop restore refused: the target or the copy is in a state that makes the rename unsafe; nothing changed, and the message says what to fix
 )
 
 var retryableErrorCodes = map[string]bool{

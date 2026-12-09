@@ -141,6 +141,7 @@ var unmarkedErrorTypes = map[string]string{
 	"terminalControlError":            "answers a control request",
 	"RepoGitHubAppNotConfiguredError": "answers a webhook delivery or a webhook operator request, which names it in a message of its own",
 	"controlOperationHTTPError":       "answers a control request",
+	"pendingDropRestoreRefusal":       "answers a pending drop restore",
 	"configError":                     "stops server startup on a bad config",
 }
 

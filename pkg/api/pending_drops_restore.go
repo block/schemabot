@@ -1,0 +1,576 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+
+	"github.com/block/schemabot/pkg/apitypes"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/routing"
+	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
+)
+
+// pendingDropRestoreHoldTimeout bounds how long a restore holds the apply
+// target. Every apply competing for the target waits behind it, and a restore
+// is a check and a RENAME TABLE on each target of the database.
+const pendingDropRestoreHoldTimeout = 2 * time.Minute
+
+// pendingDropIDPattern is the form of a drop ID: drop- and 16 hex characters.
+var pendingDropIDPattern = regexp.MustCompile(`^drop-[0-9a-f]{16}$`)
+
+// pendingDropRestoreRefusal is a restore SchemaBot declined because a copy or
+// the database is in a state that makes the rename unsafe. Nothing changed.
+type pendingDropRestoreRefusal struct {
+	status  int
+	code    string
+	message string
+}
+
+func (r *pendingDropRestoreRefusal) Error() string { return r.message }
+
+func refuseRestore(code string, status int, format string, args ...any) error {
+	return &pendingDropRestoreRefusal{status: status, code: code, message: fmt.Sprintf(format, args...)}
+}
+
+// pendingDrop is a drop found in an environment's quarantines: its ID and the
+// apply, and so the database, that made it.
+type pendingDrop struct {
+	DropID      string
+	Database    string
+	Environment string
+	Apply       *storage.Apply
+}
+
+// handlePendingDropRestore handles POST /api/pending-drops/restore. It renames
+// every copy of a drop back to the tables their quarantine log records name,
+// on every target of the database that made the drop.
+func (s *Service) handlePendingDropRestore(w http.ResponseWriter, r *http.Request) {
+	var req apitypes.PendingDropRestoreRequest
+	if err := decodeStrictJSONBody(r, &req); err != nil {
+		s.writeBodyDecodeError(w, err)
+		return
+	}
+	req.Environment = storage.CanonicalKey(req.Environment)
+	req.DropID = strings.TrimSpace(req.DropID)
+	switch {
+	case req.Environment == "":
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "environment is required")
+		return
+	case req.DropID == "":
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, "drop_id is required")
+		return
+	case !pendingDropIDPattern.MatchString(req.DropID):
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest,
+			fmt.Sprintf("%q is not a drop ID. A drop ID is drop- followed by 16 hex characters, as 'schemabot pending-drops' lists it.", req.DropID))
+		return
+	}
+
+	drop, err := s.findPendingDrop(r.Context(), req.Environment, req.DropID)
+	if err != nil {
+		s.writeRestoreError(w, req, "", err)
+		return
+	}
+	if !s.authorizeDirectWrite(w, r, "restore_pending_drop", drop.Database, drop.Environment) {
+		return
+	}
+	resp, err := s.RestorePendingDrop(r.Context(), *drop)
+	if err != nil {
+		s.writeRestoreError(w, req, drop.Database, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) writeRestoreError(w http.ResponseWriter, req apitypes.PendingDropRestoreRequest, database string, err error) {
+	attrs := []any{"database", database, "environment", req.Environment, "drop_id", req.DropID, "error", err}
+	if refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err); ok {
+		s.logger.Warn("restore pending drop refused", attrs...)
+		s.writeErrorCode(w, refusal.status, refusal.code, refusal.message)
+		return
+	}
+	switch {
+	case requestedRouteNotConfigured(err):
+		s.logger.Warn("restore pending drop rejected for unconfigured database route", attrs...)
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeRouteNotConfigured, s.unconfiguredRouteMessage(err))
+	case errors.Is(err, tern.ErrPendingDropsUnsupported):
+		s.logger.Warn("restore pending drop rejected for a database without the quarantine", attrs...)
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest,
+			fmt.Sprintf("Database %s has no pending drops quarantine. Pending drops applies to MySQL databases only.", database))
+	case errors.Is(err, tern.ErrPendingDropsUnimplemented), errors.Is(err, tern.ErrPendingDropRestoreUnimplemented):
+		s.logger.Warn("restore pending drop failed because a data plane predates it; nothing was restored", attrs...)
+		s.writeError(w, http.StatusNotImplemented,
+			fmt.Sprintf("A data plane for %s runs a SchemaBot version that cannot restore pending drops. Nothing was restored. Upgrade it and try again.", req.Environment))
+	default:
+		s.logger.Error("restore pending drop failed; nothing was restored", attrs...)
+		s.writeError(w, http.StatusInternalServerError,
+			fmt.Sprintf("Restoring %s in %s failed before any table was renamed. See the server logs.", req.DropID, req.Environment))
+	}
+}
+
+// findPendingDrop finds the drop with dropID in environment and the database
+// whose apply made it.
+//
+// The pending drops database belongs to a server, not to a SchemaBot database,
+// so the drop is looked for in the quarantine of every MySQL database the
+// environment executes against. Routes with the same deployment and target
+// reach the same server, so that server is listed once. The database comes
+// from the apply the copies' records name, never from the caller or from where
+// a copy was listed, so the caller is authorized against the database that
+// owns the table. Any quarantine that cannot be read fails the search: a
+// partial search could find the copies of one database and miss those of the
+// database the drop belongs to.
+func (s *Service) findPendingDrop(ctx context.Context, environment, dropID string) (*pendingDrop, error) {
+	recordedApplies := map[string]bool{}
+	searched := map[string]bool{}
+	databases := s.config.DatabaseConfigs()
+	for _, database := range slices.Sorted(maps.Keys(databases)) {
+		dbConfig := databases[database]
+		if dbConfig.Type != storage.DatabaseTypeMySQL {
+			continue
+		}
+		if _, ok := dbConfig.Environments[environment]; !ok {
+			continue
+		}
+		targets, err := s.config.ResolveDatabaseTargets(database, environment)
+		if err != nil {
+			return nil, fmt.Errorf("resolve targets for %s/%s to find pending drop %s: %w", database, environment, dropID, err)
+		}
+		for _, target := range targets {
+			server := target.Deployment + "/" + target.Target
+			if searched[server] {
+				s.logger.Debug("quarantine already searched through another database on the same route",
+					"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target, "drop_id", dropID)
+				continue
+			}
+			listed, err := s.listTargetPendingDrops(ctx, database, environment, target)
+			if err != nil {
+				s.logger.Error("restore pending drop failed because a quarantine could not be read; nothing was restored",
+					"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target,
+					"drop_id", dropID, "error", err)
+				return nil, refuseRestore(apitypes.ErrCodeEngineUnavailable, http.StatusServiceUnavailable,
+					"SchemaBot could not read the quarantine of %s, so it cannot tell where %s is. Nothing was restored. Try again once it answers.",
+					restoreTargetName(target), dropID)
+			}
+			searched[server] = true
+			for _, copied := range listed.Copies {
+				if copied.DropID == dropID {
+					recordedApplies[copied.ApplyID] = true
+				}
+			}
+		}
+	}
+	s.logger.Info("looked up pending drop by ID",
+		"environment", environment, "drop_id", dropID, "servers_searched", len(searched), "recorded_applies", len(recordedApplies))
+	if len(recordedApplies) == 0 {
+		return nil, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
+			"No quarantined table has ID %s in %s. Run 'schemabot pending-drops -e %s' to list them.", dropID, environment, environment)
+	}
+
+	var made *storage.Apply
+	for _, recorded := range slices.Sorted(maps.Keys(recordedApplies)) {
+		apply, err := s.applyOfQuarantineRecord(ctx, recorded)
+		if err != nil {
+			return nil, fmt.Errorf("read apply %s that quarantined pending drop %s: %w", recorded, dropID, err)
+		}
+		if apply == nil {
+			return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+				"%s was quarantined by apply %s, which SchemaBot has no record of, so it cannot confirm which database the table belongs to.", dropID, recorded)
+		}
+		if made != nil && made.ApplyIdentifier != apply.ApplyIdentifier {
+			s.logger.Error("copies of one pending drop name two applies; nothing was restored",
+				"environment", environment, "drop_id", dropID, "apply_id", made.ApplyIdentifier, "other_apply_id", apply.ApplyIdentifier)
+			return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+				"The copies of %s were quarantined by two applies, %s and %s, so SchemaBot cannot tell which drop to restore. Nothing was restored.",
+				dropID, made.ApplyIdentifier, apply.ApplyIdentifier)
+		}
+		made = apply
+	}
+	if storage.CanonicalKey(made.Environment) != environment {
+		return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"%s was quarantined by apply %s in %s, not %s. Restore it with -e %s.", dropID, made.ApplyIdentifier, made.Environment, environment, made.Environment)
+	}
+	return &pendingDrop{DropID: dropID, Database: storage.CanonicalKey(made.Database), Environment: environment, Apply: made}, nil
+}
+
+// applyOfQuarantineRecord returns the apply a quarantine log record names, or
+// nil when this server has no record of it. The log carries the identifier of
+// the apply on the server that executed it: this server's own when it
+// executes against the target, and the data plane's when it dispatched the
+// apply over Tern, which external_id on the apply or its operation maps back.
+func (s *Service) applyOfQuarantineRecord(ctx context.Context, identifier string) (*storage.Apply, error) {
+	if identifier == "" {
+		return nil, nil
+	}
+	apply, err := s.storage.Applies().GetByApplyIdentifier(ctx, identifier)
+	if err != nil {
+		return nil, fmt.Errorf("read apply %s: %w", identifier, err)
+	}
+	if apply != nil {
+		return apply, nil
+	}
+	local, err := s.storage.ApplyOperations().ApplyIdentifierForRemoteApply(ctx, identifier)
+	if err != nil {
+		return nil, fmt.Errorf("map remote apply %s: %w", identifier, err)
+	}
+	if local == "" {
+		return nil, nil
+	}
+	apply, err = s.storage.Applies().GetByApplyIdentifier(ctx, local)
+	if err != nil {
+		return nil, fmt.Errorf("read apply %s dispatched as remote apply %s: %w", local, identifier, err)
+	}
+	return apply, nil
+}
+
+// RestorePendingDrop restores a drop on every target of its database's
+// environment that holds a copy of it.
+//
+// It holds the environment's apply target throughout, so no apply is created
+// or claimed until it returns, and refuses while any apply of the database in
+// the environment is unsettled: a DROP phase that ran again would drop the
+// restored tables. It checks every target before it renames on any, so a
+// refusal that can be known in advance restores nothing anywhere. A rename
+// that fails after the checks leaves the copies already renamed restored, and
+// the response names each target that still holds one.
+func (s *Service) RestorePendingDrop(ctx context.Context, drop pendingDrop) (*apitypes.PendingDropRestoreResponse, error) {
+	targets, err := s.config.ResolveDatabaseTargets(drop.Database, drop.Environment)
+	if err != nil {
+		return nil, fmt.Errorf("resolve targets for %s/%s: %w", drop.Database, drop.Environment, err)
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("database %s has no targets in %s", drop.Database, drop.Environment)
+	}
+	databaseType := targets[0].DatabaseType
+	for _, target := range targets {
+		if target.DatabaseType != storage.DatabaseTypeMySQL {
+			return nil, fmt.Errorf("restore pending drop on %s/%s target %q of type %s: %w", drop.Database, drop.Environment, target.Target, target.DatabaseType, tern.ErrPendingDropsUnsupported)
+		}
+	}
+
+	holdCtx, cancel := context.WithTimeout(ctx, pendingDropRestoreHoldTimeout)
+	defer cancel()
+	var resp *apitypes.PendingDropRestoreResponse
+	err = s.storage.Applies().WithTargetHeld(holdCtx, drop.Database, databaseType, drop.Environment, func(ctx context.Context) error {
+		if err := s.refuseRestoreWhileApplyUnsettled(ctx, drop, databaseType); err != nil {
+			return err
+		}
+		checked, err := s.checkPendingDropRestore(ctx, drop, targets)
+		if err != nil {
+			return err
+		}
+		resp = s.renamePendingDropCopies(ctx, drop, checked)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// refuseRestoreWhileApplyUnsettled refuses while an apply of the database in
+// the environment can still change it. Terminal is not enough: a stopped apply
+// can be started again, and a settled parent's operation can still be running
+// and reopen it. It reads under the held target, so no apply is created or
+// claimed between the read and the renames.
+func (s *Service) refuseRestoreWhileApplyUnsettled(ctx context.Context, drop pendingDrop, databaseType string) error {
+	work, err := s.storage.Applies().UnsettledWorkOnTarget(ctx, drop.Database, databaseType, drop.Environment)
+	if err != nil {
+		return fmt.Errorf("read unsettled applies of %s/%s to restore %s: %w", drop.Database, drop.Environment, drop.DropID, err)
+	}
+	if work == nil {
+		return nil
+	}
+	s.logger.Info("refused to restore pending drop while an apply can still change the database",
+		"database", drop.Database, "environment", drop.Environment, "drop_id", drop.DropID,
+		"apply_id", work.ApplyIdentifier, "apply_state", work.ApplyState,
+		"operation_deployment", work.OperationDeployment, "operation_state", work.OperationState)
+	if work.OperationDeployment != "" {
+		return refuseRestore(apitypes.ErrCodeActiveApplyExists, http.StatusConflict,
+			"Apply %s is %s, but its work on deployment %s is still %s on %s/%s. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for that work to finish or cancel the apply, then try again.",
+			work.ApplyIdentifier, work.ApplyState, work.OperationDeployment, work.OperationState, drop.Database, drop.Environment)
+	}
+	return refuseRestore(apitypes.ErrCodeActiveApplyExists, http.StatusConflict,
+		"Apply %s is %s on %s/%s. A table cannot be restored while an apply can still run, because the apply could drop it again. Wait for the apply to finish or cancel it, then try again.",
+		work.ApplyIdentifier, work.ApplyState, drop.Database, drop.Environment)
+}
+
+// checkedTarget is one target's answer to the check: the copies its restore
+// renames, or the outcome that leaves it out of the renames.
+type checkedTarget struct {
+	target  routing.ExecutionTarget
+	copies  []*ternv1.PendingDropCopy
+	outcome string
+}
+
+// checkPendingDropRestore checks the drop on every target and returns each
+// target's copies. Any refusal, and any target that cannot be checked, fails
+// the whole restore before anything is renamed, so no command restores a table
+// on some targets and leaves it on others it could have known about.
+func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop, targets []routing.ExecutionTarget) ([]checkedTarget, error) {
+	checked := make([]checkedTarget, 0, len(targets))
+	// servers maps each server identity to the copies a target on it already
+	// covers, so a second target that reaches the same schemas restores them
+	// once.
+	servers := map[string][]string{}
+	holding := 0
+	for _, target := range targets {
+		resp, err := s.restoreOnTarget(ctx, drop, target, &ternv1.RestorePendingDropRequest{CheckOnly: true})
+		if err != nil {
+			if isRemoteDeploymentUnavailable(err) {
+				s.logger.Error("could not check a target's copy of a pending drop; nothing was restored",
+					"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target,
+					"drop_id", drop.DropID, "error", err)
+				return nil, refuseRestore(apitypes.ErrCodeEngineUnavailable, http.StatusServiceUnavailable,
+					"SchemaBot could not reach %s, so it cannot check its copy of %s. Nothing was restored. Try again once it answers.",
+					restoreTargetName(target), drop.DropID)
+			}
+			return nil, err
+		}
+		switch resp.GetRefusal() {
+		case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED:
+		case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND:
+			s.logger.Info("target holds no copy of the pending drop",
+				"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target, "drop_id", drop.DropID)
+			checked = append(checked, checkedTarget{target: target, outcome: apitypes.PendingDropRestoreNoCopy})
+			continue
+		default:
+			return nil, checkRefusalError(drop, target, resp.GetRefusal(), resp.GetRefusedCopy())
+		}
+		if err := s.checkCopiesBelongToDrop(ctx, drop, target, resp.GetCopies()); err != nil {
+			return nil, err
+		}
+
+		tables := copyTables(resp.GetCopies())
+		if covered, ok := servers[resp.GetServerIdentity()]; ok && resp.GetServerIdentity() != "" {
+			switch {
+			case slices.Equal(covered, tables):
+				s.logger.Info("target reaches the same server and copies as an earlier target; restoring them once",
+					"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target, "drop_id", drop.DropID)
+				checked = append(checked, checkedTarget{target: target, outcome: apitypes.PendingDropRestoreSameServer})
+				continue
+			case slicesOverlap(covered, tables):
+				s.logger.Error("two targets on one server cover overlapping copies of a pending drop; nothing was restored",
+					"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target,
+					"drop_id", drop.DropID, "covered", covered, "tables", tables)
+				return nil, refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+					"%s shares a server with another target of %s/%s, and the two cover some of the same copies of %s, so SchemaBot cannot tell which target restores them. Nothing was restored.",
+					restoreTargetName(target), drop.Database, drop.Environment, drop.DropID)
+			}
+		}
+		servers[resp.GetServerIdentity()] = append(servers[resp.GetServerIdentity()], tables...)
+		slices.Sort(servers[resp.GetServerIdentity()])
+		holding++
+		checked = append(checked, checkedTarget{target: target, copies: resp.GetCopies(), outcome: apitypes.PendingDropRestoreRestored})
+	}
+	if holding == 0 {
+		return nil, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
+			"No target of %s/%s holds a copy of %s any more. The cleaner may have dropped them. Run 'schemabot pending-drops -d %s -e %s' to list them.",
+			drop.Database, drop.Environment, drop.DropID, drop.Database, drop.Environment)
+	}
+	return checked, nil
+}
+
+// checkCopiesBelongToDrop refuses a copy whose record names an apply other
+// than the one that made the drop. A drop ID is derived from its apply, so a
+// copy under the same ID from another apply is not one SchemaBot can vouch for.
+func (s *Service) checkCopiesBelongToDrop(ctx context.Context, drop pendingDrop, target routing.ExecutionTarget, copies []*ternv1.PendingDropCopy) error {
+	for _, copied := range copies {
+		apply, err := s.applyOfQuarantineRecord(ctx, copied.GetApplyIdentifier())
+		if err != nil {
+			return fmt.Errorf("read apply %s that quarantined %s on %s: %w", copied.GetApplyIdentifier(), copied.GetTable(), restoreTargetName(target), err)
+		}
+		if apply == nil || apply.ApplyIdentifier != drop.Apply.ApplyIdentifier {
+			s.logger.Error("a copy of a pending drop names another apply; nothing was restored",
+				"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target,
+				"drop_id", drop.DropID, "apply_id", drop.Apply.ApplyIdentifier, "quarantine_table", copied.GetTable(), "recorded_apply", copied.GetApplyIdentifier())
+			return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+				"A copy of %s on %s was quarantined by apply %s, not %s, so SchemaBot cannot confirm it belongs to this drop. Nothing was restored.",
+				drop.DropID, restoreTargetName(target), copied.GetApplyIdentifier(), drop.Apply.ApplyIdentifier)
+		}
+	}
+	return nil
+}
+
+// renamePendingDropCopies renames the checked copies back on every target that
+// holds them. A failure on one target leaves it holding its copy and goes on
+// to the next, since every target was checked and renaming back is the safe
+// direction; running the restore again restores what is left.
+func (s *Service) renamePendingDropCopies(ctx context.Context, drop pendingDrop, checked []checkedTarget) *apitypes.PendingDropRestoreResponse {
+	resp := &apitypes.PendingDropRestoreResponse{
+		Database:    drop.Database,
+		Environment: drop.Environment,
+		DropID:      drop.DropID,
+		ApplyID:     drop.Apply.ApplyIdentifier,
+		Complete:    true,
+		Targets:     make([]apitypes.PendingDropRestoreTarget, 0, len(checked)),
+	}
+	for _, entry := range checked {
+		outcome := apitypes.PendingDropRestoreTarget{Deployment: entry.target.Deployment, Target: entry.target.Target, Outcome: entry.outcome}
+		if entry.outcome == apitypes.PendingDropRestoreRestored {
+			outcome = s.renameOnTarget(ctx, drop, entry)
+		}
+		if outcome.Outcome == apitypes.PendingDropRestoreNotRestored {
+			resp.Complete = false
+		}
+		resp.Targets = append(resp.Targets, outcome)
+	}
+	s.logger.Info("restored pending drop",
+		"database", drop.Database, "environment", drop.Environment, "drop_id", drop.DropID, "apply_id", drop.Apply.ApplyIdentifier,
+		"targets", len(resp.Targets), "complete", resp.Complete)
+	return resp
+}
+
+func (s *Service) renameOnTarget(ctx context.Context, drop pendingDrop, entry checkedTarget) apitypes.PendingDropRestoreTarget {
+	out := apitypes.PendingDropRestoreTarget{Deployment: entry.target.Deployment, Target: entry.target.Target}
+	tables := copyTables(entry.copies)
+	attrs := []any{"database", drop.Database, "environment", drop.Environment, "deployment", entry.target.Deployment,
+		"target", entry.target.Target, "drop_id", drop.DropID, "tables", tables}
+	notRestored := func(table, reason string) apitypes.PendingDropRestoreTarget {
+		out.Outcome = apitypes.PendingDropRestoreNotRestored
+		out.NotRestored = table
+		out.Reason = reason
+		return out
+	}
+
+	resp, err := s.restoreOnTarget(ctx, drop, entry.target, &ternv1.RestorePendingDropRequest{Tables: tables})
+	if err != nil {
+		if isRemoteDeploymentUnavailable(err) {
+			s.logger.Error("could not reach a target to restore its copy of a pending drop; it still holds it", append(attrs, "error", err)...)
+			return notRestored(tables[0], "the target could not be reached")
+		}
+		s.logger.Error("restoring a target's copy of a pending drop failed; it still holds it", append(attrs, "error", err)...)
+		return notRestored(tables[0], "the restore failed; see the server logs")
+	}
+	if refusal := resp.GetRefusal(); refusal != ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED {
+		s.logger.Warn("target refused to restore its copy of a pending drop after the check; it still holds it", append(attrs, "refusal", refusal.String())...)
+		return notRestored(tables[0], renameRefusalReason(refusal))
+	}
+	for _, copied := range resp.GetCopies() {
+		out.Restored = append(out.Restored, pendingDropCopyFromProto(copied))
+	}
+	out.LogRecordsKept = resp.GetLogRecordsKept()
+	if resp.GetIncomplete() {
+		s.logger.Error("a target restored part of its copies of a pending drop; it still holds the rest",
+			append(attrs, "failed_table", resp.GetFailedTable(), "restored", len(resp.GetCopies()))...)
+		return notRestored(resp.GetFailedTable(), "a rename failed; see the server logs")
+	}
+	out.Outcome = apitypes.PendingDropRestoreRestored
+	return out
+}
+
+// restoreOnTarget sends req, with the drop and the target filled in, to the
+// deployment that executes against target.
+func (s *Service) restoreOnTarget(ctx context.Context, drop pendingDrop, target routing.ExecutionTarget, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
+	client, err := s.ternClientContext(ctx, target.Deployment, drop.Environment)
+	if err != nil {
+		return nil, fmt.Errorf("database %q (%s) deployment %q: %w", drop.Database, drop.Environment, target.Deployment, err)
+	}
+	req.Database = drop.Database
+	req.Type = target.DatabaseType
+	req.Environment = drop.Environment
+	req.Target = target.Target
+	req.DropId = drop.DropID
+	resp, err := tern.RestorePendingDropWith(ctx, client, req)
+	if err != nil {
+		if client.IsRemote() && grpcstatus.Code(err) == grpccodes.Unavailable {
+			return nil, &RemoteDeploymentUnavailableError{Deployment: target.Deployment, Target: target.Target, Err: err}
+		}
+		return nil, fmt.Errorf("restore pending drop %s for %s/%s deployment %q target %q (check only: %t): %w",
+			drop.DropID, drop.Database, drop.Environment, target.Deployment, target.Target, req.GetCheckOnly(), err)
+	}
+	return resp, nil
+}
+
+// checkRefusalError says why a target refused the check and what to do.
+func checkRefusalError(drop pendingDrop, target routing.ExecutionTarget, refusal ternv1.RestorePendingDropRefusal, copied *ternv1.PendingDropCopy) error {
+	on := restoreTargetName(target)
+	schema, table := copied.GetSourceSchema(), copied.GetSourceTable()
+	switch refusal {
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING:
+		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"Schema %s, which %s came from, no longer exists on %s. Nothing was restored. Create the schema again, then retry.", schema, drop.DropID, on)
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS:
+		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"Table %s.%s already exists on %s, so %s was not restored. Check whether %s.%s holds rows you need. Then remove %s.sql from the schema repository, apply that change, and retry.",
+			schema, table, on, drop.DropID, schema, table, table)
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES:
+		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"Schema %s on %s holds two copies of %s, so SchemaBot cannot tell which to restore. Nothing was restored.", schema, on, drop.DropID)
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED:
+		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"The copies of %s on %s changed during the check. Nothing was restored. Run the same command again.", drop.DropID, on)
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
+		return refuseRestore(apitypes.ErrCodePendingDropRefused, http.StatusConflict,
+			"The pending drops cleaner is running on %s. Nothing was restored. Try again in a minute.", on)
+	default:
+		return fmt.Errorf("check pending drop %s for %s/%s on %s: target refused with unknown reason %s", drop.DropID, drop.Database, drop.Environment, on, refusal)
+	}
+}
+
+// renameRefusalReason says, in a few words, why a target that passed the check
+// refused the rename. Something changed on the target in between.
+func renameRefusalReason(refusal ternv1.RestorePendingDropRefusal) string {
+	switch refusal {
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND:
+		return "its copy left the quarantine after the check"
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED:
+		return "its copies changed after the check"
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES:
+		return "a schema gained a second copy after the check"
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING:
+		return "the source schema was dropped after the check"
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS:
+		return "a table took the source name after the check"
+	case ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING:
+		return "the cleaner was running"
+	default:
+		return "the target refused the restore; see the server logs"
+	}
+}
+
+// restoreTargetName names a target for messages: its target name, or its
+// deployment for a target configured without one.
+func restoreTargetName(target routing.ExecutionTarget) string {
+	if target.Target != "" {
+		return target.Target
+	}
+	return target.Deployment
+}
+
+// copyTables returns the copies' names, sorted, as a restore names them.
+func copyTables(copies []*ternv1.PendingDropCopy) []string {
+	tables := make([]string, 0, len(copies))
+	for _, copied := range copies {
+		tables = append(tables, copied.GetTable())
+	}
+	slices.Sort(tables)
+	return tables
+}
+
+func slicesOverlap(a, b []string) bool {
+	return slices.ContainsFunc(a, func(table string) bool { return slices.Contains(b, table) })
+}
+
+func pendingDropCopyFromProto(copied *ternv1.PendingDropCopy) apitypes.PendingDropCopy {
+	return apitypes.PendingDropCopy{
+		Table:         copied.GetTable(),
+		DropID:        copied.GetDropId(),
+		QuarantinedAt: copied.GetQuarantinedAt(),
+		SourceSchema:  copied.GetSourceSchema(),
+		SourceTable:   copied.GetSourceTable(),
+		ApplyID:       copied.GetApplyIdentifier(),
+		Rows:          copied.GetRows(),
+		Bytes:         copied.GetBytes(),
+	}
+}
