@@ -6,11 +6,16 @@ package tern
 // one stops the apply.
 //
 // The request carries the schema files of every namespace the plan covers, not
-// only the ones a pull request changes, so changing less or planning fewer
-// namespaces does not bring a later plan under the limit; only a higher limit
-// does. The Tern gRPC server serve.Run starts fixes the limit at
-// DefaultMaxRecvMsgBytes with no setting for it, so the higher limit comes
-// from a gRPC server that embeds the Tern service and chooses its own.
-const ApplySizeRemedy = "Every apply carries the schema files of every namespace it plans, not only the ones this pull request changes. " +
-	"The gRPC server SchemaBot starts for its data plane has no setting for that limit, " +
-	"so ask whoever runs SchemaBot to host the data plane's Tern service in a gRPC server with a higher `grpc.MaxRecvMsgSize`."
+// only the ones that changed, so changing less does not bring a later plan
+// under the limit. The limit is DefaultMaxRecvMsgBytes on both sides: the Tern
+// gRPC server serve.Run starts receives at most that much, and the plan-time
+// check measures against the same value, with no setting for either. So the
+// remedy says the limit is fixed and that applying the database needs a
+// SchemaBot change, rather than naming a setting that would leave the plan
+// refused. A multi-target database whose namespaces live on separate targets
+// already plans each target's namespaces alone; that is a property of where
+// the namespaces live, not a step an operator takes, so the remedy leaves it
+// out.
+const ApplySizeRemedy = "Every apply carries the schema files of every namespace it plans, not only the ones that changed. " +
+	"This release of SchemaBot has no setting that raises the limit, so these schema changes cannot be applied until a release raises it. " +
+	"Tell whoever runs SchemaBot that this database has outgrown the limit."

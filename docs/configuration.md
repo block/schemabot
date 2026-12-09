@@ -673,6 +673,8 @@ must be lowercase. The server refuses to start otherwise.
 
 In gRPC mode, `target` is an opaque identifier understood by the remote Tern service. SchemaBot stores the resolved `target` and `deployment` on each plan, then reuses that stored route during apply. Callers do not send target or deployment in plan/apply requests.
 
+An apply request carries the schema files of every namespace the plan covers and the plan's changes, and the Tern gRPC server accepts at most 16 MiB per request. A plan whose apply request would not fit is refused while it is under review, with its size and the limit, so nobody approves an apply that cannot start. This release has no setting for the limit: raising it is a change to SchemaBot itself.
+
 The example above is a single SchemaBot deployment that owns both environments. In environment-isolated deployments, each SchemaBot config should contain only the targets for the environments that instance owns. Use `allowed_environments` to scope each instance.
 
 ## Multi-Deployment Environments

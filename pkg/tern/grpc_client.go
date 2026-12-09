@@ -232,9 +232,11 @@ type Config struct {
 // memory, and a control plane serves every database it routes for, so an
 // unbounded limit would let one oversized schema exhaust it. The value clears
 // the widest schemas seen in practice with room to spare while keeping that
-// bound meaningful. A database that outgrows it is narrowed per namespace
-// rather than answered by raising this further, since the API server's write
-// timeout becomes the real limit well before memory does.
+// bound meaningful. The Tern gRPC server serve.Run starts receives at most this
+// much, and the plan-time apply size check measures against it, so a database
+// whose apply request outgrows it is refused at plan time (ApplySizeRemedy).
+// Raising it is a SchemaBot change, weighed against the API server's write
+// timeout, which becomes the real limit well before memory does.
 const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 
 // retryServiceConfig enables client-side retries for idempotent RPCs.
