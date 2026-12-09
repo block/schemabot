@@ -117,10 +117,12 @@ func TestListParts(t *testing.T) {
 			}
 		}
 		add(12, Part{Status: task.Failed})
-		add(5, Part{Status: task.WaitingForCutover})
+		add(5, Part{Status: task.Checksumming})
 		for i := range 7 {
 			add(1, Part{Status: task.Running, RowsCopied: int64(100 * (7 - i)), RowsTotal: 1000})
 		}
+		// Targets waiting for the cutover are counted by the heading alone.
+		add(4, Part{Status: task.WaitingForCutover})
 		add(3, Part{Status: task.Completed})
 		add(2, Part{Status: task.Pending})
 		got := ListParts(len(parts), func(i int) Part { return parts[i] }, TargetNoun)
@@ -480,4 +482,28 @@ func manyTargets(n int, first ...Part) []Part {
 	}
 	copy(parts, first)
 	return parts
+}
+
+// A table waiting for the cutover leaves its statement out only while another
+// table is still being worked on, whether copying or past its copy. When every
+// table waits or has finished, the statements show for the cutover decision.
+func TestOmitsWaitingStatements(t *testing.T) {
+	task := state.Task
+	for _, tc := range []struct {
+		name     string
+		statuses []string
+		omits    bool
+	}{
+		{name: "a table still copying", statuses: []string{task.WaitingForCutover, task.Running}, omits: true},
+		{name: "a table checksumming", statuses: []string{task.WaitingForCutover, task.Checksumming}, omits: true},
+		{name: "a table cutting over", statuses: []string{task.WaitingForCutover, task.CuttingOver}, omits: true},
+		{name: "every table waits", statuses: []string{task.WaitingForCutover, task.WaitingForCutover}},
+		{name: "the rest finished or queued", statuses: []string{task.WaitingForCutover, task.Completed, task.Pending}},
+		{name: "another table waits for its deploy", statuses: []string{task.WaitingForCutover, task.WaitingForDeploy}},
+		{name: "another table stopped", statuses: []string{task.WaitingForCutover, task.Stopped}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.omits, OmitsWaitingStatements(tc.statuses))
+		})
+	}
 }

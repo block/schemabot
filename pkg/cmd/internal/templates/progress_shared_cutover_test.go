@@ -120,6 +120,54 @@ func TestTheCLIAndThePRCommentLeadWithTheKeyspaceStillCopying(t *testing.T) {
 	}
 }
 
+// While `customers` still copies, the tables waiting for the shared cutover
+// show their state and shard count without their statements, on the terminal
+// and the PR comment alike, so the copy is not pushed down the view. Once every
+// table waits, the cutover is the operator's next decision, and both surfaces
+// show each statement it runs (UX-8).
+func TestWaitingTablesShowTheirStatementOnlyWhenNothingElseIsInFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		customers  string
+		statements bool
+	}{
+		{name: "a table still copying", customers: state.Task.Running},
+		{name: "every table waits", customers: state.Task.WaitingForCutover, statements: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			progress := sharedCutoverProgress()
+			progress.Engine = "planetscale"
+			for _, tbl := range progress.Tables {
+				if tbl.TableName != "customers" {
+					continue
+				}
+				for _, shard := range tbl.Shards {
+					shard.Status = tc.customers
+				}
+			}
+			cli := ansiEscape.ReplaceAllString(captureStdout(t, func() { WriteProgress(ParseProgressResponse(progress)) }), "")
+			pr := webhooktemplates.RenderApplyStatusComment(webhooktemplates.ApplyStatusFromProgress(progress, "octocat"))
+
+			for surface, output := range map[string]string{"CLI": cli, "PR comment": pr} {
+				for _, statement := range []string{"CREATE TABLE `orders_seq`", "CREATE TABLE `orders`"} {
+					if tc.statements {
+						assert.Contains(t, output, statement, "%s shows the waiting table's statement:\n%s", surface, output)
+					} else {
+						assert.NotContains(t, output, statement, "%s leaves the waiting table's statement out:\n%s", surface, output)
+					}
+				}
+				assert.Contains(t, output, "Shards: 2 (2 waiting for cutover)", "%s counts the waiting table's shards:\n%s", surface, output)
+			}
+			if !tc.statements {
+				assert.Contains(t, cli, "ADD COLUMN `tier`", "the copying table keeps its statement")
+				assert.Contains(t, pr, "ADD COLUMN `tier`", "the copying table keeps its statement")
+				assert.Contains(t, cli, "+ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover\n       • Shards: 2 (2 waiting for cutover)\n",
+					"the shard count follows the waiting table's line directly:\n%s", cli)
+			}
+		})
+	}
+}
+
 // A table whose shard rows are only partly persisted keeps its running status
 // in the progress view: its keyspace has reported a shard the table has not,
 // and that shard may still be copying.

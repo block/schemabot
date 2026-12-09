@@ -921,11 +921,11 @@ func TestRenderApplyStatusComment_ShardSummary(t *testing.T) {
 		Tables: []TableProgressData{{TableName: "orders", Status: "running", PercentComplete: 70, Shards: many}},
 	})
 	// Past the inline limit only failures, the slowest copiers and the shards
-	// working past the copy are named; the heading counts the rest.
+	// working past the copy are named; the heading counts the rest, the shard
+	// waiting for the cutover among them.
 	assert.Contains(t, collapsed, "- Shards: 13 (2 copying, 1 waiting for cutover, 1 queued, 9 complete)\n"+
 		"  - ◉ `slow1`: 12%\n"+
-		"  - ◉ `fast1`: 80%\n"+
-		"  - ● `ready1`: waiting for cutover\n\n")
+		"  - ◉ `fast1`: 80%\n\n")
 
 	// A table waiting on its deploy request, or reverting, is still in flight,
 	// so it lists its shards too.

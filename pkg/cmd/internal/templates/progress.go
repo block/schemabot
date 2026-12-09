@@ -647,6 +647,12 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Task.WaitingForCutover:
 		bar := ui.ProgressBarWaitingCutover()
 		writeTableLine(&b, t, "%s Waiting for cutover", bar)
+		if t.StatementOmitted {
+			// The shard count follows the table's line directly: the blank
+			// line below sets a statement apart, and there is none.
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
 		}

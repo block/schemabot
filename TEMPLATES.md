@@ -10978,11 +10978,6 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
            ◉ fc-fd: 11.00% · 110,440 / 1,004,000 rows · ETA: 4m 38s
            ◉ fd-fe: 11.00% · 110,660 / 1,006,000 rows · ETA: 4m 38s
            ... 222 more copying shards
-           ● -01: waiting for cutover
-           ● 01-02: waiting for cutover
-           ● 02-03: waiting for cutover
-           ● 03-04: waiting for cutover
-           ... 26 more shards past copying
 
 ```
 </details>
@@ -11015,11 +11010,6 @@ Press Enter to deploy or proceed via the PlanetScale console (ESC to detach)
            ◉ e8-f0: 29.00% · 432,100 / 1,490,000 rows · ETA: 2m 31s
            ◉ e0-e8: 32.00% · 473,600 / 1,480,000 rows · ETA: 2m 28s
            ... 16 more copying shards
-           ● -08: waiting for cutover
-           ● 08-10: waiting for cutover
-           ● 10-18: waiting for cutover
-           ● 18-20: waiting for cutover
-           ... 8 more shards past copying
 
   ── commerce_001 ──
 
@@ -14789,8 +14779,6 @@ ESC detach • s stop
   External apply ID: remote-apply-us-east-001
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
-       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
-
 
 🔄 eu-west — running table copy (orders-eu-west)
   External operation ID: remote-op-eu-west-001

@@ -26,15 +26,19 @@ type TableProgressData struct {
 	// ContinuesStep marks a row after the first of a step that runs several
 	// statements as one transaction. It shares the first row's state, and
 	// the step's progress and lock waits render only on that first row.
-	ContinuesStep   bool
-	Namespace       string
-	TableName       string
-	DDL             string
-	Status          string // canonical lowercase: "pending", "running", "completed", etc.
-	RowsCopied      int64
-	RowsTotal       int64
-	PercentComplete int
-	ETASeconds      int64
+	ContinuesStep bool
+	// StatementOmitted marks a table waiting for the cutover while another
+	// table is still in flight, which leaves its statement out
+	// (presentation.OmitsWaitingStatements). writeTableProgressSection sets it.
+	StatementOmitted bool
+	Namespace        string
+	TableName        string
+	DDL              string
+	Status           string // canonical lowercase: "pending", "running", "completed", etc.
+	RowsCopied       int64
+	RowsTotal        int64
+	PercentComplete  int
+	ETASeconds       int64
 	// EstimatedBytes is the table's on-disk size when it was planned, shown
 	// beside the row counts. Nil when the plan had no estimate.
 	EstimatedBytes *int64
@@ -993,6 +997,12 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 
 	dialect := dialectForEngine(data.Engine, data.ApplyID)
 
+	statuses := make([]string, len(data.Tables))
+	for i, table := range data.Tables {
+		statuses[i] = state.NormalizeTaskStatus(table.Status)
+	}
+	omitsWaitingStatements := presentation.OmitsWaitingStatements(statuses)
+
 	for _, group := range groupTablesByNamespace(sortProgressRows(data.Tables)) {
 		// Label the group by namespace when one is set. The bold metadata-style
 		// header and the row block below it stand in for a generic section header.
@@ -1001,6 +1011,7 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 		}
 
 		for _, table := range group.tables {
+			table.StatementOmitted = omitsWaitingStatements && state.NormalizeTaskStatus(table.Status) == state.Task.WaitingForCutover
 			// While the apply is resuming, the data plane has not yet reported whether
 			// the schema change continues from its checkpoint or restarts from scratch,
 			// so the row-copy percent is indeterminate. Render state-only until the
@@ -1201,7 +1212,9 @@ func renderTableProgress(sb *strings.Builder, dialect schema.Dialect, table Tabl
 
 	case state.Task.WaitingForCutover:
 		fmt.Fprintf(sb, "**%s**: %s Waiting for cutover\n", inlineCode(table.TableName), ui.ProgressBarWaitingCutover())
-		writeDDLLine(sb, dialect, table.DDL, budget)
+		if !table.StatementOmitted {
+			writeDDLLine(sb, dialect, table.DDL, budget)
+		}
 
 	case state.Task.WaitingForDeploy:
 		fmt.Fprintf(sb, "**%s**: %s\n", inlineCode(table.TableName), ui.WaitingForDeploy)

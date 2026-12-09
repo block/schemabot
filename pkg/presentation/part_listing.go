@@ -355,7 +355,8 @@ type PartListLine struct {
 // where it sits. Past it, only the failed parts, the slowest copying parts and
 // the parts working past the copy are named, each followed by a count of the
 // ones of its kind left unnamed; the heading already counts every other
-// state, so the listing does not repeat the rest.
+// state, the parts waiting for the cutover among them, so the listing does not
+// repeat the rest.
 func ListParts(n int, part func(int) Part, noun Noun) []PartListLine {
 	if n <= partListInlineLimit {
 		lines := make([]PartListLine, n)
@@ -398,17 +399,45 @@ func ListParts(n int, part func(int) Part, noun Noun) []PartListLine {
 }
 
 // workingPastCopy is the parts among n an engine is working on past the row
-// copy (checksumming, waiting for or cutting over, recovering, reverting), in
-// order.
+// copy (checksumming, cutting over, recovering, reverting), in order. A part
+// waiting for the cutover has finished its work until the cutover runs, so its
+// line would only repeat what the heading already counts.
 func workingPastCopy(n int, part func(int) Part) []int {
 	var working []int
 	for i := range n {
-		status := state.NormalizeTaskStatus(part(i).Status)
-		if status != state.Task.Running && state.IsInFlightTaskState(status) {
+		if WorksPastCopy(part(i).Status) {
 			working = append(working, i)
 		}
 	}
 	return working
+}
+
+// WorksPastCopy reports whether a table, shard or target in status is being
+// worked on past its row copy: anything in flight except the copy itself and
+// the waits for a cutover or a deploy, during which nothing runs on it.
+func WorksPastCopy(status string) bool {
+	switch s := state.NormalizeTaskStatus(status); s {
+	case state.Task.Running, state.Task.WaitingForCutover, state.Task.WaitingForDeploy:
+		return false
+	default:
+		return state.IsInFlightTaskState(s)
+	}
+}
+
+// OmitsWaitingStatements reports whether the tables waiting for a cutover leave
+// their statement out, given the status of every table in the apply. While
+// another table is still being worked on, a waiting table has nothing to show
+// beyond its state, and its statement, which the plan already showed, would
+// push the table in flight down the view. Once every table waits or has
+// finished, the cutover is the operator's next decision, so each waiting table
+// shows the statement that decision runs.
+func OmitsWaitingStatements(statuses []string) bool {
+	for _, s := range statuses {
+		if state.NormalizeTaskStatus(s) == state.Task.Running || WorksPastCopy(s) {
+			return true
+		}
+	}
+	return false
 }
 
 // copyingFurthestBehindFirst is the copying parts among n, the one furthest
