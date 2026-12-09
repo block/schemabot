@@ -1893,6 +1893,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			// A plan with nothing to run can still carry a finding, such as
 			// an enum label the file dropped that stays on the type.
 			LintViolations: protoLintViolations(result.LintViolations),
+			// Stated on every plan, so the control plane reads the engine's
+			// answer rather than a data plane's silence.
+			AppliesShardSubsets: engine.AppliesShardSubsets(c.getEngine()),
 		}, nil
 	}
 
@@ -1944,6 +1947,7 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		ExemptTables:             protoExemptTables(result.ExemptTables),
 		UnmatchedDropTables:      result.UnmatchedDropTables,
 		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
+		AppliesShardSubsets:      engine.AppliesShardSubsets(c.getEngine()),
 	}, nil
 }
 
