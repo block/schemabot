@@ -214,3 +214,53 @@ func TestChangeSetFingerprint_AgreesWithCompareChangeSets(t *testing.T) {
 		})
 	}
 }
+
+// Targets that each hold the database under a schema name of their own run the
+// same work when their DDL matches, the way every shard of one keyspace does.
+// The work key leaves the sole namespace out so they group, while the plan key
+// keeps it, since drift and dedupe compare which namespace runs the change.
+func TestChangeSetWorkFingerprint_GroupsTheSameDDLUnderDifferentSchemaNames(t *testing.T) {
+	under := func(namespace string) ChangeSet {
+		change := protoAlterUsersEmail()
+		change.Namespace = namespace
+		return ChangeSet{Changes: []*ternv1.SchemaChange{{Namespace: namespace, TableChanges: []*ternv1.TableChange{change}}}}
+	}
+	first, second := under("shop_1_production"), under("shop_2_production")
+
+	firstWork, firstNamespace, err := ChangeSetWorkFingerprint(schema.DialectMySQL, first)
+	require.NoError(t, err)
+	secondWork, secondNamespace, err := ChangeSetWorkFingerprint(schema.DialectMySQL, second)
+	require.NoError(t, err)
+
+	assert.Equal(t, firstWork, secondWork)
+	assert.Equal(t, "shop_1_production", firstNamespace)
+	assert.Equal(t, "shop_2_production", secondNamespace)
+	assert.NotEqual(t, fingerprint(t, first), fingerprint(t, second), "the plan key still names the namespace")
+
+	phone := protoAlterUsersPhone()
+	phone.Namespace = "shop_2_production"
+	different := ChangeSet{Changes: []*ternv1.SchemaChange{{Namespace: "shop_2_production", TableChanges: []*ternv1.TableChange{phone}}}}
+	differentWork, _, err := ChangeSetWorkFingerprint(schema.DialectMySQL, different)
+	require.NoError(t, err)
+	assert.NotEqual(t, firstWork, differentWork, "different DDL never groups")
+}
+
+// A change set that spans several namespaces keeps every name in its work key:
+// which namespace runs which change is part of the work.
+func TestChangeSetWorkFingerprint_KeepsNamesAcrossSeveralNamespaces(t *testing.T) {
+	spanning := func(emailOn, phoneOn string) ChangeSet {
+		email, phone := protoAlterUsersEmail(), protoAlterUsersPhone()
+		email.Namespace, phone.Namespace = emailOn, phoneOn
+		return ChangeSet{Changes: []*ternv1.SchemaChange{
+			{Namespace: emailOn, TableChanges: []*ternv1.TableChange{email}},
+			{Namespace: phoneOn, TableChanges: []*ternv1.TableChange{phone}},
+		}}
+	}
+
+	forward, namespace, err := ChangeSetWorkFingerprint(schema.DialectMySQL, spanning("orders", "billing"))
+	require.NoError(t, err)
+	assert.Empty(t, namespace)
+	swapped, _, err := ChangeSetWorkFingerprint(schema.DialectMySQL, spanning("billing", "orders"))
+	require.NoError(t, err)
+	assert.NotEqual(t, forward, swapped)
+}

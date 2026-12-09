@@ -461,8 +461,14 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 	settled := len(work) > 0 && !slices.ContainsFunc(work, func(w planWork) bool { return !w.empty() }) && len(rollout.Attention) == 0
 	var rolloutWork []planWork
 	for _, i := range order {
+		group := rollout.Groups[i]
+		members := group.Members
+		if len(group.MemberNamespaces) > 0 {
+			plans[i] = planUnderEachMembersSchema(plans[i])
+			members = membersWithSchemas(group.Members, group.MemberNamespaces)
+		}
 		opensOnHeader := !work[i].empty() && opensOnNamespaceHeader(plans[i], work[i])
-		fmt.Print(templates.FormatRolloutGroupHeading(noun, rollout.Groups[i].Members, rollout.Members, opensOnHeader))
+		fmt.Print(templates.FormatRolloutGroupHeading(noun, members, rollout.Members, opensOnHeader))
 		if work[i].empty() {
 			if !settled {
 				templates.WriteRolloutGroupNoChanges()
@@ -495,6 +501,30 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 	// A rollout reports no rollback blockers: rollback is refused for an
 	// environment with more than one target whatever each member saved, so
 	// naming tables as the reason would point the reader at the wrong cause.
+}
+
+// planUnderEachMembersSchema is a group's plan as it reads when its members
+// each run it under a schema of their own. The plan names its first member's
+// schema, which is not every member's, so it renders without a schema header,
+// as a plan of the one schema named for its database does: the heading names
+// each member's own, which is the database that member holds.
+func planUnderEachMembersSchema(plan *apitypes.PlanResponse) *apitypes.PlanResponse {
+	if len(plan.Changes) != 1 {
+		return plan
+	}
+	under := *plan
+	under.Database = plan.Changes[0].Namespace
+	return &under
+}
+
+// membersWithSchemas names each member beside the schema it runs its group's
+// plan under.
+func membersWithSchemas(members, namespaces []string) []string {
+	named := make([]string, len(members))
+	for i, member := range members {
+		named[i] = fmt.Sprintf("%s (%s)", member, namespaces[i])
+	}
+	return named
 }
 
 // rolloutLint is the advisory lint a rollout's plan lists. Members planned

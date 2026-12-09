@@ -252,8 +252,9 @@ func addMemberLint(group []templates.LintViolationData, member []*ternv1.LintVio
 // deploymentPlanGroups groups the rollout's members by the plan each would run,
 // one entry per distinct plan.
 //
-// Members are grouped on api.ChangeLabelsKey: the plan fingerprint, which two
-// members share exactly when their plans are the same work, together with the
+// Members are grouped on api.ChangeLabelsKey: the work fingerprint, which two
+// members share exactly when their plans are the same work, wherever each
+// member's schema name is its own, together with the
 // catalog-only label and the notes of each change, which each member derives
 // from its own catalog — so a group can be described once and attributed to all of its
 // members without comparing every pair. Groups come out
@@ -271,6 +272,9 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// establishes that, in a package of its own — a later caller that groups a
 	// rollup that did not pass has to key the members itself.
 	byPlan := make(map[string]int, len(rollup.Entries))
+	// groupNamespaces is the namespace each group's first member runs its plan
+	// under, which the group's Changes name.
+	var groupNamespaces []string
 	for i, e := range rollup.Entries {
 		// A group renders its first member's catalog-only labels and notes, so
 		// members whose labels or notes differ are kept apart.
@@ -284,7 +288,15 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 			})
 			at = len(groups) - 1
 			byPlan[key] = at
-		} else {
+			groupNamespaces = append(groupNamespaces, e.WorkNamespace)
+		}
+		groups[at].MemberNamespaces = append(groups[at].MemberNamespaces, e.WorkNamespace)
+		// The merges below match a member's refusals, verdicts, and findings
+		// to the group's by namespace and table, and a member grouped under a
+		// schema of its own names that schema, so it is read under the
+		// group's first.
+		e = e.InNamespace(groupNamespaces[at])
+		if ok {
 			// The group renders its first member's DDL, and a later member
 			// can refuse a statement the first runs, so the summary counts
 			// it as refused for the whole group.
@@ -315,6 +327,9 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 	// A change every target in the group carries needs no names beside it: the
 	// group heading already lists them.
 	for gi := range groups {
+		if sharesNamespace(groups[gi].MemberNamespaces) {
+			groups[gi].MemberNamespaces = nil
+		}
 		qualifyModeTables(groups[gi].BlockedChanges)
 		qualifyModeTables(groups[gi].DirectChanges)
 		members := len(groups[gi].Members)
@@ -345,6 +360,17 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 		}
 	})
 	return groups
+}
+
+// sharesNamespace reports whether every member of a group runs its plan under
+// the same namespace, so the group's changes name each member's own.
+func sharesNamespace(namespaces []string) bool {
+	for _, ns := range namespaces {
+		if ns != namespaces[0] {
+			return false
+		}
+	}
+	return true
 }
 
 // targetTableSizes lists every rollout target's size estimate for each table

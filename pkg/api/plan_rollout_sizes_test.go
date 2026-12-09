@@ -36,8 +36,8 @@ func TestPlanRolloutResponse_ListsEachMembersOwnTableSizes(t *testing.T) {
 	rollup := PlanRollup{
 		Planning: PlanIndependent,
 		Entries: []DeploymentRollupEntry{
-			{DatabaseType: "mysql", Deployment: "prod", Target: "orders-001", Class: DeploymentMatch, PlanFingerprint: "fp", ChangeSet: ordersMemberPlan(310_000_000_000)},
-			{DatabaseType: "mysql", Deployment: "prod", Target: "orders-002", Class: DeploymentPlanned, PlanFingerprint: "fp", ChangeSet: ordersMemberPlan(41_000_000_000)},
+			{DatabaseType: "mysql", Deployment: "prod", Target: "orders-001", Class: DeploymentMatch, PlanFingerprint: "fp", WorkFingerprint: "fp", ChangeSet: ordersMemberPlan(310_000_000_000)},
+			{DatabaseType: "mysql", Deployment: "prod", Target: "orders-002", Class: DeploymentPlanned, PlanFingerprint: "fp", WorkFingerprint: "fp", ChangeSet: ordersMemberPlan(41_000_000_000)},
 			{DatabaseType: "mysql", Deployment: "prod", Target: "orders-003", Class: DeploymentErrored, Err: errors.New("dial orders-003: connection refused")},
 		},
 	}
@@ -61,7 +61,7 @@ func TestPlanRolloutResponse_LeavesDivergedMemberOutOfTableSizes(t *testing.T) {
 	rollup := PlanRollup{
 		Planning: PlanMirrored,
 		Entries: []DeploymentRollupEntry{
-			{DatabaseType: "mysql", Deployment: "prod", Target: "orders-001", Class: DeploymentMatch, PlanFingerprint: "fp", ChangeSet: ordersMemberPlan(310_000_000_000)},
+			{DatabaseType: "mysql", Deployment: "prod", Target: "orders-001", Class: DeploymentMatch, PlanFingerprint: "fp", WorkFingerprint: "fp", ChangeSet: ordersMemberPlan(310_000_000_000)},
 			{DatabaseType: "mysql", Deployment: "prod", Target: "orders-002", Class: DeploymentDiverged, ChangeSet: ordersMemberPlan(41_000_000_000)},
 		},
 	}

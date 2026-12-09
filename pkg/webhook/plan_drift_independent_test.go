@@ -696,3 +696,63 @@ func TestMemberBlockedChangesNameTheOneRefusedStatement(t *testing.T) {
 	assert.Equal(t, []string{refused}, got[0].Statements)
 	assert.Equal(t, 1, got[0].Unrefused)
 }
+
+// schemaMemberDiff builds one rollout member's diff that runs ddl on the
+// `orders` table under schemaName, the schema that target holds the database
+// under.
+func schemaMemberDiff(target, schemaName, ddl string, blocked bool) api.DeploymentPlanDiff {
+	d := independentMemberDiff(target, ddl, blocked)
+	d.Changes[0].Namespace = schemaName
+	d.Changes[0].TableChanges[0].Namespace = schemaName
+	return d
+}
+
+// Targets that each hold the database under a schema of their own, and run
+// the same DDL, render as one plan the way every shard of a keyspace does: the
+// DDL once, with a table naming each target's schema instead of a label that
+// would claim the first target's schema for all of them. A refusal on some of
+// them merges into the one disclosure, naming the targets it is refused on,
+// rather than splitting the group by schema name.
+func TestReviewDriftComment_SameDDLUnderOwnSchemasGroupsOnce(t *testing.T) {
+	email := "ALTER TABLE `orders` ADD COLUMN `email` varchar(255)"
+	diffs := []api.DeploymentPlanDiff{
+		schemaMemberDiff("orders-001", "orders_1_production", email, false),
+		schemaMemberDiff("orders-002", "orders_2_production", email, true),
+		schemaMemberDiff("orders-003", "orders_3_production", email, false),
+	}
+
+	rollup, out := renderDriftComment(t, diffs, api.PlanIndependent)
+	require.True(t, rollup.Clean)
+
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1, "the same DDL is one plan whatever each target names its schema")
+	assert.Equal(t, []string{"commerce/orders-001", "commerce/orders-002", "commerce/orders-003"}, groups[0].Members)
+	assert.Equal(t, []string{"orders_1_production", "orders_2_production", "orders_3_production"}, groups[0].MemberNamespaces)
+	require.Len(t, groups[0].BlockedChanges, 1, "the refusal is one disclosure, not one per schema")
+	assert.Equal(t, "orders", groups[0].BlockedChanges[0].Table, "the table is named without one target's schema")
+	assert.Equal(t, []string{"commerce/orders-002"}, groups[0].BlockedChanges[0].Targets)
+
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `email`"), "the DDL renders once:\n%s", out)
+	assert.Contains(t, out, "| Target | Schema Name |\n|---|---|\n"+
+		"| `commerce/orders-001` | `orders_1_production` |\n"+
+		"| `commerce/orders-002` | `orders_2_production` |\n"+
+		"| `commerce/orders-003` | `orders_3_production` |\n")
+	assert.NotContains(t, out, "Schema Name**: `orders_1_production`", "no label claims one target's schema for all")
+	assert.NotContains(t, out, "#### Schema Name: `orders_1_production`", "no label claims one target's schema for all")
+}
+
+// Targets whose schemas share a name already read correctly under the group's
+// schema label, so they get no per-target table.
+func TestReviewDriftComment_SameSchemaNameKeepsItsLabel(t *testing.T) {
+	email := "ALTER TABLE `orders` ADD COLUMN `email` varchar(255)"
+	diffs := []api.DeploymentPlanDiff{
+		schemaMemberDiff("orders-001", "orders", email, false),
+		schemaMemberDiff("orders-002", "orders", email, false),
+	}
+
+	rollup, out := renderDriftComment(t, diffs, api.PlanIndependent)
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1)
+	assert.Nil(t, groups[0].MemberNamespaces)
+	assert.NotContains(t, out, "| Target | Schema Name |")
+}

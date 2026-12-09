@@ -8,6 +8,7 @@ import (
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
 
@@ -113,6 +114,16 @@ type DeploymentRollupEntry struct {
 	// is the outcome keying nothing was meant to prevent. Check Class before
 	// grouping, and leave an errored member out.
 	PlanFingerprint string
+	// WorkFingerprint keys ChangeSet by its work with the member's sole
+	// namespace left out (tern.ChangeSetWorkFingerprint), so members that each
+	// hold the database under a namespace of their own group when they run the
+	// same DDL. It is for display grouping only: drift and dedupe compare
+	// PlanFingerprint. Empty exactly when PlanFingerprint is.
+	WorkFingerprint string
+	// WorkNamespace is the one namespace every change in ChangeSet names, which
+	// WorkFingerprint leaves out. Empty when the change set names several
+	// namespaces, or none.
+	WorkNamespace string
 
 	// PlanIdentifier names the stored plan this member will run, set when the
 	// member was planned on its own and its plan was persisted as a row of its
@@ -159,6 +170,8 @@ func (e *DeploymentRollupEntry) markErrored(err error) {
 	e.Err = err
 	e.ChangeSet = tern.ChangeSet{}
 	e.PlanFingerprint = ""
+	e.WorkFingerprint = ""
+	e.WorkNamespace = ""
 	e.LintViolations = nil
 	e.UnmatchedDropTables = nil
 	e.IgnoredManagedNamespaces = nil
@@ -346,9 +359,33 @@ func recordMemberPlan(entry *DeploymentRollupEntry, dialect schema.Dialect, cs t
 		entry.markErrored(fmt.Errorf("member plan could not be keyed for grouping: %w", err))
 		return false
 	}
+	work, namespace := fingerprint, ""
+	if namespacesAreTheTargetsDatabase(entry.DatabaseType) {
+		work, namespace, err = tern.ChangeSetWorkFingerprint(dialect, cs)
+		if err != nil {
+			entry.markErrored(fmt.Errorf("member plan could not be keyed for grouping: %w", err))
+			return false
+		}
+	}
 	entry.ChangeSet = cs
 	entry.PlanFingerprint = fingerprint
+	entry.WorkFingerprint = work
+	entry.WorkNamespace = namespace
 	return true
+}
+
+// namespacesAreTheTargetsDatabase reports whether a namespace of this database
+// type is the schema a target holds the database under, which each target can
+// name for itself, so members that run the same DDL under schemas of their own
+// run the same work. A keyspace is a unit of the database's own layout that
+// every target shares by name, so a keyspace keeps its name in the grouping key.
+func namespacesAreTheTargetsDatabase(databaseType string) bool {
+	switch databaseType {
+	case storage.DatabaseTypeMySQL, storage.DatabaseTypePostgres:
+		return true
+	default:
+		return false
+	}
 }
 
 // rollupIndependentMembers classifies members that were each planned against

@@ -568,6 +568,10 @@ type PlanCommentData struct {
 	// already sits at the namespace heading's level, so the label never
 	// outranks the heading it sits under.
 	namespaceLabelsInline bool
+	// namespacePerTarget leaves out the label naming the changes' schema, for
+	// a target group whose targets each run the changes under a schema of
+	// their own that the comment lists beside them.
+	namespacePerTarget bool
 }
 
 // ExemptTablesData describes live tables exempt from a plan verdict.
@@ -677,6 +681,11 @@ type DeploymentPlanGroup struct {
 	// Members names the group's members the way an operator addresses them, in
 	// rollout order.
 	Members []string
+	// MemberNamespaces names, parallel to Members, the schema each member holds
+	// the database under, set when the members run the same DDL under schemas
+	// that are not all the same. Changes then name the first member's schema,
+	// so the comment names each member's own instead of that one.
+	MemberNamespaces []string
 	// Primary marks the group the primary target belongs to. Exactly one group
 	// carries it. The primary is planned first and its plan is what the
 	// comment's plan-wide sections describe, but it is no more reviewed than
@@ -2663,6 +2672,9 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 	// Skip the schema/keyspace heading when there's only one and it matches
 	// the database name — it's redundant with the metadata line.
 	singleKeyspace := len(data.Changes) == 1 && schemaNamespaces && data.Changes[0].Keyspace == data.Database
+	if data.namespacePerTarget && len(data.Changes) == 1 {
+		singleKeyspace = true
+	}
 
 	// The VSchema diff budget is per comment, not per keyspace: split it
 	// across the keyspaces that will render a diff so a multi-keyspace plan
@@ -3267,7 +3279,11 @@ func writeNamespaceLabel(sb *strings.Builder, data PlanCommentData, label, value
 // however many targets the group holds; the names follow one per line, or as
 // a collapsed grid when too many to read inline. The names stay whole, as an
 // operator addresses each target.
-func writeTargetGroupHeading(sb *strings.Builder, level string, members []string, total int) {
+//
+// When the targets run the plan under schemas of their own, namespaces names
+// each one's, parallel to members, and the names are listed beside them
+// instead (writeTargetSchemaNames).
+func writeTargetGroupHeading(sb *strings.Builder, level string, members, namespaces []string, total int) {
 	if len(members) == 1 {
 		fmt.Fprintf(sb, "%s Target %s\n\n", level, inlineCode(members[0]))
 		return
@@ -3277,6 +3293,10 @@ func writeTargetGroupHeading(sb *strings.Builder, level string, members []string
 		count = fmt.Sprintf("%d %s", total, targetNoun.Plural)
 	}
 	fmt.Fprintf(sb, "%s %s\n\n", level, count)
+	if len(namespaces) > 0 {
+		writeTargetSchemaNames(sb, members, namespaces)
+		return
+	}
 	if len(members) <= shardNamesInlineLimit {
 		for _, name := range inlineCodeList(members) {
 			fmt.Fprintf(sb, "- %s\n", name)
@@ -3285,6 +3305,25 @@ func writeTargetGroupHeading(sb *strings.Builder, level string, members []string
 		return
 	}
 	writeCollapsedNameGrid(sb, "", "Target names", members)
+}
+
+// writeTargetSchemaNames lists each target of a group beside the schema it
+// runs the group's plan under, as a table, collapsed when there are too many
+// targets to read inline. The group's DDL is the same on every target, so the
+// comment shows it once and this table says where it runs.
+func writeTargetSchemaNames(sb *strings.Builder, members, namespaces []string) {
+	collapsed := len(members) > shardNamesInlineLimit
+	if collapsed {
+		sb.WriteString("<details>\n<summary>Schema Name of each target</summary>\n\n")
+	}
+	sb.WriteString("| Target | Schema Name |\n|---|---|\n")
+	for i, member := range members {
+		fmt.Fprintf(sb, "| %s | %s |\n", tableCellText(inlineCode(member)), tableCellText(inlineCode(namespaces[i])))
+	}
+	sb.WriteString("\n")
+	if collapsed {
+		sb.WriteString("</details>\n\n")
+	}
 }
 
 func writeGroupHeading(sb *strings.Builder, noun presentation.Noun, members []string, total int) {
@@ -3721,11 +3760,20 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 			}
 			continue
 		}
-		if headed {
-			writeTargetGroupHeading(sb, level, g.Members, changingTargetCount(drift))
+		switch {
+		case headed:
+			writeTargetGroupHeading(sb, level, g.Members, g.MemberNamespaces, changingTargetCount(drift))
+		case len(g.MemberNamespaces) > 0:
+			// A sole plan has no heading to list its targets under, so the
+			// schema each runs it under is listed above its DDL.
+			writeTargetSchemaNames(sb, g.Members, g.MemberNamespaces)
 		}
 		group := data
 		group.namespaceLabelsInline = namespaceLabelsInline
+		// The DDL names the first target's schema, which is not every
+		// target's, so it carries no schema label: the table above names
+		// each target's own.
+		group.namespacePerTarget = len(g.MemberNamespaces) > 0
 		group.Changes = targetPlanChanges(g, data)
 		group.PlanID = targetPlanID(g, data)
 		statements, vschema := countChanges(group.Changes)

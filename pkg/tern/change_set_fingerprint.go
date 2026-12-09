@@ -41,24 +41,82 @@ func ChangeSetFingerprint(dialect schema.Dialect, cs ChangeSet) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("fingerprint change set: %w", err)
 	}
+	return digestChangeSet(ms, vschema, changeSetFinalizeNamespaces(cs), ""), nil
+}
 
+// ChangeSetWorkFingerprint keys a change set by its work alone. When every
+// change names the same namespace, the key leaves that name out and the name
+// is returned, so targets that each hold the database under a namespace of
+// their own still share a key when they run the same DDL, the way the shards
+// of one keyspace do. A change set that names several namespaces, or none,
+// keeps every name in its key, since which namespace runs which change is
+// then part of the work, and the returned name is empty.
+//
+// It errors exactly where ChangeSetFingerprint does, and like it the key is a
+// grouping key for one rollup only. It is for display grouping: drift and
+// dedupe compare ChangeSetFingerprint, for which the namespace is part of the
+// work.
+func ChangeSetWorkFingerprint(dialect schema.Dialect, cs ChangeSet) (fingerprint, namespace string, err error) {
+	parser, err := ddl.ParserForDialect(dialect)
+	if err != nil {
+		return "", "", err
+	}
+	ms, vschema, err := changeSetMultiset(parser, cs)
+	if err != nil {
+		return "", "", fmt.Errorf("fingerprint change set: %w", err)
+	}
+	finalize := changeSetFinalizeNamespaces(cs)
+	namespace = soleNamespace(ms, vschema, finalize)
+	return digestChangeSet(ms, vschema, finalize, namespace), namespace, nil
+}
+
+// soleNamespace returns the namespace every entry of a change set names, or
+// an empty string when the entries name several namespaces or none.
+func soleNamespace(ms driftChangeMultiset, vschema, finalize map[string]bool) string {
+	names := map[string]bool{}
+	for key := range ms {
+		names[key.namespace] = true
+	}
+	for ns := range vschema {
+		names[ns] = true
+	}
+	for ns := range finalize {
+		names[ns] = true
+	}
+	if len(names) != 1 {
+		return ""
+	}
+	for ns := range names {
+		return ns
+	}
+	return ""
+}
+
+// digestChangeSet hashes a change set's multiset, VSchema set, and finalize
+// set. Every record naming elide is hashed as if it named no namespace.
+func digestChangeSet(ms driftChangeMultiset, vschema, finalize map[string]bool, elide string) string {
+	name := func(ns string) string {
+		if elide != "" && ns == elide {
+			return ""
+		}
+		return ns
+	}
 	// A multiset and a set are both unordered, so the digest has to consume them
 	// in an order neither one carries. Sorting the rendered lines is what makes
 	// the fingerprint depend on the change set's content and not on the order the
 	// engine happened to return it in.
-	finalize := changeSetFinalizeNamespaces(cs)
 	lines := make([]string, 0, len(ms)+len(vschema)+len(finalize))
 	for key, count := range ms {
 		lines = append(lines, "c"+fingerprintRecord(
-			key.namespace, key.shard, key.table, key.operation, key.ddl, strconv.Itoa(count)))
+			name(key.namespace), key.shard, key.table, key.operation, key.ddl, strconv.Itoa(count)))
 	}
 	for ns := range vschema {
-		lines = append(lines, "v"+fingerprintRecord(ns))
+		lines = append(lines, "v"+fingerprintRecord(name(ns)))
 	}
 	// A requested finalize carries no table DDL either, and CompareChangeSets
 	// reports it as a difference, so it has to split a group the same way.
 	for ns := range finalize {
-		lines = append(lines, "f"+fingerprintRecord(ns))
+		lines = append(lines, "f"+fingerprintRecord(name(ns)))
 	}
 	sort.Strings(lines)
 
@@ -70,7 +128,7 @@ func ChangeSetFingerprint(dialect schema.Dialect, cs ChangeSet) (string, error) 
 		digest.Write([]byte(line))
 		digest.Write([]byte{0x1e})
 	}
-	return hex.EncodeToString(digest.Sum(nil)), nil
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
 // fingerprintRecord renders one multiset entry's fields so that no pair of

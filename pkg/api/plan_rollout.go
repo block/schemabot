@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
+	"google.golang.org/protobuf/proto"
 )
 
 // unplannedMemberDetail is the detail a plan response gives for a member that
@@ -221,6 +222,9 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		MultiTarget: IsMultiTargetRollout(members),
 	}
 	byPlan := make(map[string]*apitypes.PlanMemberGroupResponse, len(rollup.Entries))
+	// groupNamespace is the namespace each group's first member runs its plan
+	// under, which the group's Changes name.
+	groupNamespace := make(map[*apitypes.PlanMemberGroupResponse]string, len(rollup.Entries))
 	var lint rolloutLintMerge
 	for i, e := range rollup.Entries {
 		switch e.Class {
@@ -242,11 +246,22 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 			plan := planResponseFromProto(&ternv1.PlanResponse{Changes: e.ChangeSet.Changes, Shards: e.ChangeSet.Shards})
 			group = &apitypes.PlanMemberGroupResponse{Primary: i == 0, Changes: plan.Changes, Shards: plan.Shards}
 			byPlan[key] = group
+			groupNamespace[group] = e.WorkNamespace
 			resp.Groups = append(resp.Groups, group)
 		}
 		group.Members = append(group.Members, names[i])
+		group.MemberNamespaces = append(group.MemberNamespaces, e.WorkNamespace)
 		resp.TableSizes = append(resp.TableSizes, memberTableSizes(names[i], e, logAttrs...)...)
-		lint.add(names[i], e)
+		// A finding names the namespace it was raised in, and a member grouped
+		// under a schema of its own raised it in that schema, so it is read
+		// under the group's before the findings merge.
+		lint.add(names[i], e.InNamespace(groupNamespace[group]))
+	}
+	for _, g := range resp.Groups {
+		if !membersShareNamespace(g.MemberNamespaces) {
+			continue
+		}
+		g.MemberNamespaces = nil
 	}
 	// Each member was planned against its own live schema, so each raised its
 	// own findings. A mirrored rollout runs the primary's plan everywhere, and
@@ -268,6 +283,17 @@ func planRolloutResponse(rollup PlanRollup, logAttrs ...any) *apitypes.PlanRollo
 		}
 	})
 	return resp
+}
+
+// membersShareNamespace reports whether every member of a group runs its plan
+// under the same namespace, so the group's changes name each member's own.
+func membersShareNamespace(namespaces []string) bool {
+	for _, ns := range namespaces {
+		if ns != namespaces[0] {
+			return false
+		}
+	}
+	return true
 }
 
 // rolloutLintMerge collects the advisory lint findings of every planned member
@@ -505,7 +531,7 @@ func planGroupKey(e DeploymentRollupEntry) string {
 			if tc.GetExecutionMode() == "" {
 				continue
 			}
-			verdicts = append(verdicts, strings.Join([]string{namespace, shard, tc.GetTableName(), tc.GetExecutionMode(), tc.GetModeReason()}, "\x00"))
+			verdicts = append(verdicts, strings.Join([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), tc.GetExecutionMode(), tc.GetModeReason()}, "\x00"))
 		}
 	}
 	for _, sc := range e.ChangeSet.Changes {
@@ -531,10 +557,10 @@ func ChangeLabelsKey(e DeploymentRollupEntry) string {
 	record := func(namespace, shard string, changes []*ternv1.TableChange) {
 		for _, tc := range changes {
 			if apitypes.LabelsCatalogOnly(tc.GetCatalogOnly(), tc.GetExecutionMode()) {
-				labeled = append(labeled, strings.Join([]string{namespace, shard, tc.GetTableName(), tc.GetDdl()}, "\x00"))
+				labeled = append(labeled, strings.Join([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), tc.GetDdl()}, "\x00"))
 			}
 			if len(tc.GetNotes()) > 0 {
-				labeled = append(labeled, strings.Join(append([]string{namespace, shard, tc.GetTableName(), tc.GetDdl(), "notes"}, tc.GetNotes()...), "\x00"))
+				labeled = append(labeled, strings.Join(append([]string{e.groupedNamespace(namespace), shard, tc.GetTableName(), tc.GetDdl(), "notes"}, tc.GetNotes()...), "\x00"))
 			}
 		}
 	}
@@ -545,7 +571,84 @@ func ChangeLabelsKey(e DeploymentRollupEntry) string {
 		record(sp.GetNamespace(), sp.GetShard(), sp.GetChanges())
 	}
 	slices.Sort(labeled)
-	return e.PlanFingerprint + "\x1d" + strings.Join(labeled, "\x1d")
+	return e.WorkFingerprint + "\x1d" + strings.Join(labeled, "\x1d")
+}
+
+// groupedNamespace is how a grouping key names one of the entry's namespaces:
+// the entry's sole namespace is left out, the way WorkFingerprint leaves it
+// out, so members that each hold the database under a namespace of their own
+// key the same when they run the same work.
+func (e DeploymentRollupEntry) groupedNamespace(namespace string) string {
+	if e.WorkNamespace != "" && namespace == e.WorkNamespace {
+		return ""
+	}
+	return namespace
+}
+
+// InNamespace returns the entry as it reads with its sole namespace renamed to
+// namespace: its change set and its lint findings name namespace wherever they
+// named WorkNamespace. A display group merges each member's refusals, verdicts,
+// and findings into its first member's by namespace and table, so a member
+// grouped under a namespace of its own is read under the first member's before
+// it is merged. The entry itself is not changed: its messages are cloned.
+func (e DeploymentRollupEntry) InNamespace(namespace string) DeploymentRollupEntry {
+	from := e.WorkNamespace
+	if from == "" || from == namespace {
+		return e
+	}
+	rename := func(ns string) string {
+		if ns == from {
+			return namespace
+		}
+		return ns
+	}
+	renameTables := func(changes []*ternv1.TableChange) []*ternv1.TableChange {
+		out := make([]*ternv1.TableChange, len(changes))
+		for i, tc := range changes {
+			if tc == nil {
+				continue
+			}
+			c := proto.CloneOf(tc)
+			c.Namespace = rename(c.GetNamespace())
+			out[i] = c
+		}
+		return out
+	}
+	cs := tern.ChangeSet{
+		Changes: make([]*ternv1.SchemaChange, len(e.ChangeSet.Changes)),
+		Shards:  make([]*ternv1.ShardPlan, len(e.ChangeSet.Shards)),
+	}
+	for i, sc := range e.ChangeSet.Changes {
+		if sc == nil {
+			continue
+		}
+		c := proto.CloneOf(sc)
+		c.Namespace = rename(c.GetNamespace())
+		c.TableChanges = renameTables(sc.GetTableChanges())
+		cs.Changes[i] = c
+	}
+	for i, sp := range e.ChangeSet.Shards {
+		if sp == nil {
+			continue
+		}
+		c := proto.CloneOf(sp)
+		c.Namespace = rename(c.GetNamespace())
+		c.Changes = renameTables(sp.GetChanges())
+		cs.Shards[i] = c
+	}
+	e.ChangeSet = cs
+	lint := make([]*ternv1.LintViolation, len(e.LintViolations))
+	for i, v := range e.LintViolations {
+		if v == nil {
+			continue
+		}
+		c := proto.CloneOf(v)
+		c.Namespace = rename(c.GetNamespace())
+		lint[i] = c
+	}
+	e.LintViolations = lint
+	e.WorkNamespace = namespace
+	return e
 }
 
 // RolloutUnrenderedError refuses a rollout-wide plan or apply of an
