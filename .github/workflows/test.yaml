@@ -249,7 +249,7 @@ jobs:
           #
           # Its storage bootstrap tests (EnsureSchema, ApplyStorageSchema,
           # DiffStorageSchema) each converge a fresh storage database, one at
-          # a time, and take about two thirds of the binary's wall clock. They
+          # a time, and take most of the binary's wall clock. They
           # run on a runner of their own, so neither half nears go test's
           # per-binary timeout.
           - shard: pkg/api
@@ -376,6 +376,18 @@ jobs:
           if [ -z "$pkgs" ]; then
             echo "::error::shard '$SHARD' selected no packages"
             exit 1
+          fi
+          # A shard that selects tests by name would pass on "no tests to run"
+          # once its tests were renamed, and the split would quietly undo
+          # itself, so it fails when its pattern lists no test.
+          if [ -n "${test_filters[$SHARD]:-}" ] && [ "${filter[0]#-run=}" != "${filter[0]}" ]; then
+            list=$(go test -tags=integration -list "${filter[0]#-run=}" $pkgs)
+            listed=$(printf '%s\n' "$list" | grep -c '^Test' || true)
+            if [ "$listed" -eq 0 ]; then
+              echo "::error::shard '$SHARD' pattern ${filter[0]#-run=} lists no tests; update it to the tests' current names"
+              exit 1
+            fi
+            echo "shard '$SHARD' selects $listed tests by name"
           fi
           # Print the selection so a reader can confirm which shard owns a given
           # test from the log itself, rather than inferring it from the shard
