@@ -392,7 +392,8 @@ needing manual remediation aborts the pass rather than leaving storage half-conv
 violated:* the first instance of a rolling deploy drops state the rest of the fleet is still
 reading: a table, a column, or an index the fleet's live queries plan around. *Enforced:* the
 per-dialect bootstrappers (`pkg/api/ensure_schema.go`, `pkg/api/ensure_schema_postgres.go`), over
-the unsafe verdict the engine's plan reports (`pkg/engine/spirit/spirit.go`) and the clause
+the verdict each engine's plan reports (`pkg/engine/spirit/spirit.go`, and `pkg/engine/postgres`, whose
+plan `planPostgresStorageConvergence` sorts into what runs and what is held) and the clause
 partition that reduces a flagged statement to its additions (`pkg/ddl/additive.go`), which the
 operator-facing storage schema surface reads rather than reimplements (`pkg/api/storage_schema.go`);
 the instance's own storage is the only target a remote caller can address, and the deployment's
