@@ -222,7 +222,7 @@ var pulledBaseline = baselinePolicy{
 	refuseInheritance:  true,
 	includeRowSecurity: true,
 	includeForeignKeys: true,
-	unwrittenKeyRemedy: "on a table the pull cannot write, such as one an extension owns; remove the key",
+	unwrittenKeyRemedy: "on a table the pull cannot write, such as one an extension owns. Remove the key",
 }
 
 // rollbackBaseline is read only by a rollback re-plan, which manages the
@@ -251,7 +251,7 @@ func rollbackBaseline(declared, rowSecurityDeclared map[string]bool, ignored eng
 		skipUndeclaredArchiveTables: true,
 		declaredTables:              declared,
 		ignoredTables:               ignored,
-		unwrittenKeyRemedy:          "on a table without a schema file, such as one an extension owns or one the repository ignores; declare that table in a schema file or remove the key",
+		unwrittenKeyRemedy:          "on a table without a schema file, such as one an extension owns or one the repository ignores. Declare that table in a schema file or remove the key",
 	}
 }
 
@@ -482,7 +482,7 @@ func unwrittenIncomingForeignKeys(ctx context.Context, pool *pgxpool.Pool, names
 		name := foreignKeyName(namespace, fk)
 		switch {
 		case fk.Schema != namespace:
-			unwritten = append(unwritten, name+" (in another schema; a schema file cannot reference it)")
+			unwritten = append(unwritten, name+" (in another schema, which a schema file cannot reference)")
 		case written[fk.Table]:
 			// The key is declared in its referencing table's file, which this pull writes.
 		default:
@@ -491,7 +491,7 @@ func unwrittenIncomingForeignKeys(ctx context.Context, pool *pgxpool.Pool, names
 				return nil, err
 			}
 			if partition {
-				unwritten = append(unwritten, name+" (on a partition; declare the key on the partitioned parent)")
+				unwritten = append(unwritten, name+" (on a partition, so declare the key on the partitioned parent)")
 			} else {
 				unwritten = append(unwritten, name+" ("+remedy+")")
 			}

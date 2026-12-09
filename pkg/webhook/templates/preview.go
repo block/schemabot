@@ -185,7 +185,7 @@ func PreviewCommentPlanCatalogOnly() string {
 			Keyspace:    "app",
 			Statements:  []string{add, index},
 			CatalogOnly: map[string]bool{add: true},
-			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue; the table is not rewritten."}},
+			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue. The table is not rewritten."}},
 		}},
 	})
 }
@@ -208,7 +208,7 @@ func PreviewCommentPlanSetNotNull() string {
 			Keyspace:    "app",
 			Statements:  []string{add, validate, setNotNull, drop},
 			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
-			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }
@@ -1128,6 +1128,21 @@ func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
 func PreviewCommentPlanBaseSchemaChanged() string {
 	data := previewPlanData()
 	data.BaseSchema = &BaseSchemaData{BaseBranch: "main", ChangedPaths: []string{"schema/staging"}}
+	return RenderPlanComment(data)
+}
+
+// PreviewCommentPlanReplanChanged renders the plan comment the merge gate
+// posts when another PR's apply changed what this PR's plan would run: it
+// replaces the PR's earlier plan comment for the environment and says what
+// differs from it.
+func PreviewCommentPlanReplanChanged() string {
+	data := previewPlanData()
+	data.RequestedBy = ""
+	data.ScopedDatabase = data.Database
+	data.PlanChangedCause = &PausedApplyCauseData{
+		Heading: "The database changed since this PR's plan at 2026-03-14 10:30 UTC, so this plan differs from it",
+		Entries: []string{"`products` (alter) is new"},
+	}
 	return RenderPlanComment(data)
 }
 
