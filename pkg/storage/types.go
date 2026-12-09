@@ -4178,3 +4178,58 @@ type WebhookCommandProgress struct {
 	// CommentPostedAt is set.
 	CommentID int64
 }
+
+// PendingDropState is where a table SchemaBot quarantined stands.
+type PendingDropState string
+
+const (
+	// PendingDropQuarantined is a table held in the target's pending drops
+	// database, which the sweep drops once its retention passes.
+	PendingDropQuarantined PendingDropState = "quarantined"
+	// PendingDropRestored is a table an operator restored to the table it
+	// was moved from.
+	PendingDropRestored PendingDropState = "restored"
+	// PendingDropDropped is a table the sweep dropped after its retention
+	// passed.
+	PendingDropDropped PendingDropState = "dropped"
+	// PendingDropMissing is a table the target no longer holds, though
+	// SchemaBot neither restored nor dropped it: another cleaner, or someone
+	// on the server, removed it.
+	PendingDropMissing PendingDropState = "missing"
+)
+
+// PendingDrop is one row in pending_drops: SchemaBot's index of a table it
+// moved into a target's pending drops database instead of dropping it. The
+// target's quarantine log is the record a restore acts on; this row is what
+// finds the target from a drop ID alone, and what ties the table to the apply
+// that moved it on the server that drove the apply.
+type PendingDrop struct {
+	// DropIdentifier is the table's drop ID, which the target's quarantine
+	// log records too.
+	DropIdentifier string
+	// ApplyID points to applies.id: the apply whose schema change moved the
+	// table.
+	ApplyID      int64
+	Database     string
+	DatabaseType string
+	Environment  string
+	// Deployment and Target are the execution target that holds the table:
+	// the server whose pending drops database the sweep read it from.
+	Deployment string
+	Target     string
+	// QuarantineTable is the table's name in the pending drops database.
+	QuarantineTable string
+	// SourceSchema and SourceTable are the table it was moved from.
+	SourceSchema string
+	SourceTable  string
+	// Reason is why it was moved: "drop" for a dropped table, "cancel" for
+	// the copy a cancelled schema change left.
+	Reason        string
+	State         PendingDropState
+	QuarantinedAt time.Time
+	RestoredAt    *time.Time
+	// RestoredBy is who restored the table.
+	RestoredBy string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
