@@ -1,0 +1,69 @@
+package templates
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/block/schemabot/pkg/apitypes"
+)
+
+func restoredTarget(target, table, schema string) apitypes.PendingDropRestoreTarget {
+	return apitypes.PendingDropRestoreTarget{
+		Deployment: "dataplane", Target: target, Outcome: apitypes.PendingDropRestoreRestored,
+		Restored: []apitypes.PendingDropCopy{{Table: table, DropID: "drop-3e9b0c7d21a4f586", SourceSchema: schema, SourceTable: "users"}},
+	}
+}
+
+// A database on one target restores its table and the operator is told to put
+// the schema file back, since the next plan would otherwise drop it again.
+func TestWritePendingDropRestoreOneTarget(t *testing.T) {
+	out := captureStdout(t, func() {
+		WritePendingDropRestore(&apitypes.PendingDropRestoreResponse{
+			Database: "app", Environment: "staging", DropID: "drop-3e9b0c7d21a4f586", Complete: true,
+			Targets: []apitypes.PendingDropRestoreTarget{restoredTarget("app-staging", "20261208143022123_users", "app")},
+		})
+	})
+	assert.Equal(t, "Restored app.users.\n"+
+		"Now restore users.sql in the schema repository. Without it, the next plan drops the table again.\n", out)
+}
+
+// On a database with several targets, a rename that failed after the checks
+// leaves that target holding its copy. The operator sees which targets still
+// hold one and why, and that the same command restores the rest.
+func TestWritePendingDropRestoreNamesTheTargetsLeft(t *testing.T) {
+	out := captureStdout(t, func() {
+		WritePendingDropRestore(&apitypes.PendingDropRestoreResponse{
+			Database: "app", Environment: "staging", DropID: "drop-3e9b0c7d21a4f586",
+			Targets: []apitypes.PendingDropRestoreTarget{
+				restoredTarget("app-shard-001", "20261208143022123_users", "app"),
+				{Deployment: "dataplane", Target: "app-shard-017", Outcome: apitypes.PendingDropRestoreNotRestored, NotRestored: "20261208143022456_users", Reason: "the target could not be reached"},
+				restoredTarget("app-shard-063", "20261208143022789_users", "app"),
+			},
+		})
+	})
+	assert.Equal(t, "Restored app.users on 2 of 3 targets.\n"+
+		"Not restored:\n"+
+		"  dataplane/app-shard-017   the target could not be reached\n"+
+		"Run the same command again to restore the rest.\n", out)
+}
+
+// Targets whose copy the cleaner already dropped are named, so the operator
+// knows the restore covered every copy that was left. Targets that use their
+// own schema each restore the table into it.
+func TestWritePendingDropRestoreNamesTargetsWithNoCopyLeft(t *testing.T) {
+	out := captureStdout(t, func() {
+		WritePendingDropRestore(&apitypes.PendingDropRestoreResponse{
+			Database: "app", Environment: "staging", DropID: "drop-3e9b0c7d21a4f586", Complete: true,
+			Targets: []apitypes.PendingDropRestoreTarget{
+				restoredTarget("app-shard-001", "20261208143022123_users", "app_001"),
+				restoredTarget("app-shard-002", "20261208143022456_users", "app_002"),
+				{Deployment: "dataplane", Target: "app-shard-003", Outcome: apitypes.PendingDropRestoreNoCopy},
+				{Deployment: "dataplane", Target: "app-shard-004", Outcome: apitypes.PendingDropRestoreSameServer},
+			},
+		})
+	})
+	assert.Equal(t, "Restored users in app on 2 of 2 targets.\n"+
+		"No copy left on dataplane/app-shard-003, so nothing was restored there.\n"+
+		"Now restore users.sql in the schema repository. Without it, the next plan drops the table again.\n", out)
+}

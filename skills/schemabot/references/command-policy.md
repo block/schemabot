@@ -68,7 +68,7 @@ A terminal `unlock --force` is the same decision as the `unlock --force` comment
 
 A watching `progress` is not read-only: its keys stop or cancel the apply, run its cutover, or close the revert window. To follow an apply, use `status`, `progress --no-watch`, or `progress --json`, which print once and exit.
 
-The CLI also has commands with no PR comment form, which change SchemaBot for every team on the server rather than one change: `freeze`, `unfreeze`, `settings` given a value, `checks backfill`, and the `storage` commands other than `storage plan`. They are for SchemaBot's operators. Hand them over, in every environment. So is `github create-app`, which creates the GitHub App a SchemaBot server runs as and needs the user to click Create and Install in their browser. Their read-only forms, such as `freeze list`, `settings` with no value, `checks show`, and `storage plan`, you can run.
+The CLI also has commands with no PR comment form, which change SchemaBot for every team on the server rather than one change: `freeze`, `unfreeze`, `settings` given a value, `checks backfill`, and the `storage` commands other than `storage plan`. They are for SchemaBot's operators. Hand them over, in every environment. So is `github create-app`, which creates the GitHub App a SchemaBot server runs as and needs the user to click Create and Install in their browser. So is `pending-drops restore`, which renames a quarantined table back into the live database. Their read-only forms, such as `freeze list`, `settings` with no value, `checks show`, `storage plan`, and `pending-drops` with no subcommand, you can run.
 
 ## When SchemaBot blocks or refuses a change
 
