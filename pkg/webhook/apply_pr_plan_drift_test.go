@@ -68,6 +68,30 @@ func TestShowsTheSameChangeAs(t *testing.T) {
 	assert.False(t, publicationUnrecorded(earlier(nil)))
 }
 
+// An apply narrowed to some shards is compared with the plan the PR showed
+// for those shards. The PR's plan of every shard shows them, so it counts, and
+// so does a plan narrowed to the same shards or to more of them. A plan
+// narrowed to other shards does not show the apply's work, and a plan narrowed
+// to some shards does not show the work of an apply of every shard.
+func TestShowsTheSameChangeAsComparesTheShardsTheApplyRuns(t *testing.T) {
+	plan := func(id int64, shards ...string) *storage.Plan {
+		postingAt := time.Date(2026, 11, 30, 1, 40, 59, 0, time.UTC)
+		return &storage.Plan{
+			ID: id, PlanIdentifier: fmt.Sprintf("plan_%d", id), HeadSHA: "abc123",
+			Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging",
+			Deployment: "default", Target: "orders-primary",
+			NarrowedToShards: shards, PostingAt: &postingAt,
+		}
+	}
+	narrowed := plan(20, "-80")
+
+	assert.True(t, showsTheSameChangeAs(plan(10), narrowed), "the plan of every shard shows shard -80")
+	assert.True(t, showsTheSameChangeAs(plan(10, "-80"), narrowed), "a plan narrowed the same way")
+	assert.True(t, showsTheSameChangeAs(plan(10, "-80", "80-"), narrowed), "a plan narrowed to more shards shows -80 too")
+	assert.False(t, showsTheSameChangeAs(plan(10, "80-"), narrowed), "a plan of shard 80- does not show -80")
+	assert.False(t, showsTheSameChangeAs(plan(10, "-80"), plan(20)), "a plan of shard -80 does not show every shard")
+}
+
 // Two plans of one head can post their comments in the other order from the
 // one they were made in. The PR shows the plan whose comment posted last, so
 // that is the one an automatic apply compares with, whichever was made last.
