@@ -537,6 +537,13 @@ type PlanCommentData struct {
 	// schema after the PR branched off it. Nil when it was not checked.
 	BaseSchema *BaseSchemaData
 
+	// PlanChangedCause says why this comment replaces the PR's earlier plan
+	// comment for the environment when nothing on the PR changed: what differs
+	// from the plan that comment showed, such as columns another PR's apply
+	// added that this branch would now drop. It leads the comment, in the shape
+	// of the other disclosures. Nil on every other plan comment.
+	PlanChangedCause *PausedApplyCauseData
+
 	// MemberApplyRefusal says why a PR apply cannot run the plan of
 	// MemberApplyRefusalTarget, one of the targets' plans this comment
 	// renders, whether or not the primary target has work of its own, naming
@@ -963,6 +970,11 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// A branch missing newer base-branch schema changes is shown first, since
 	// it says the plan below may not be the change the PR means to make.
 	writeBaseSchema(&sb, data.BaseSchema)
+	// Why this comment replaced the PR's earlier one comes next, so a reader
+	// learns why the statements differ before reading them.
+	if data.PlanChangedCause != nil {
+		writePausedApplyCause(&sb, data.PlanChangedCause)
+	}
 	writePlanFreezesIfApplyOffered(&sb, data)
 	// Review-time deployment drift is shown before the change list — and before
 	// the no-changes short-circuit — because a non-primary deployment can drift
