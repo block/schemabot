@@ -60,6 +60,39 @@ func closeCleanupGitHubUnavailable(err error) bool {
 	return false
 }
 
+// errCloseCleanupPRNotFound marks a close cleanup whose live read of the PR
+// got a 404 for the PR, its repository, or the App's installation. Cleanup
+// released nothing (see closedPRLiveReadError). The durable driver retries
+// such a delivery without spending an attempt while it is young (see
+// closeCleanupWaitsForNotFound), so a passing 404 cannot use up the attempts
+// of a delivery whose lock it holds.
+var errCloseCleanupPRNotFound = errors.New("close cleanup got a 404 for the live PR, so it cannot tell whether the PR reopened")
+
+// closeCleanupPRNotFound reports whether close cleanup failed only because
+// GitHub answered its live read of the PR with a 404, for the PR or its
+// repository, or for the App's installation when minting the token.
+func closeCleanupPRNotFound(err error) bool {
+	var readErr *closedPRLiveReadError
+	if !errors.As(err, &readErr) {
+		return false
+	}
+	if ghclient.IsNotFoundError(readErr.err) {
+		return true
+	}
+	status, ok := ghclient.InstallationTokenStatus(readErr.err)
+	return ok && status == http.StatusNotFound
+}
+
+// closeCleanupWaitsForNotFound reports whether a close delivery whose live
+// read got a 404 goes back to the inbox without spending an attempt: it does
+// while the delivery is within unchargedRefusalWindow of being received, as
+// for a GitHub outage. After the window each 404 is charged like any other
+// failure, so a PR that is really gone still ends the delivery, and its lock
+// stays held for the operator.
+func closeCleanupWaitsForNotFound(retry bool, processErr error, event *storage.WebhookEvent, now time.Time) bool {
+	return retry && errors.Is(processErr, errCloseCleanupPRNotFound) && refusalIsUncharged(event, now)
+}
+
 // closeCleanupWaitsForGitHub reports whether a close delivery that could not
 // read the live PR because GitHub is unavailable goes back to the inbox
 // without spending an attempt: it does while the delivery is within
