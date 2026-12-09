@@ -111,9 +111,7 @@ uses on the target therefore needs the privileges to create that database and
 to rename tables into it.
 
 The log row is written before the rename, so a copy never exists without its
-record unless the rename was not a `DROP TABLE`. The one such case is the
-original table a completed cutover swapped out before its schema change was
-cancelled, which is moved into the quarantine with no log row.
+record unless someone moved it there by hand.
 
 ## Deployment modes
 
@@ -314,8 +312,10 @@ the apply ran on. It gets one ID in the same format as apply and task IDs:
   it into the quarantine. The shadow table is a partial copy of a table that
   still exists, so there is no table to restore it to, and a copy no restore
   can name would only hold its disk until retention. The cancel frees that
-  space at once. The original table a completed cutover swapped out stays
-  quarantined, with no log row and no ID.
+  space at once. A cancel is refused once the apply has completed, but in an
+  apply of several tables one table can finish its cutover before another is
+  cancelled. That table's change is complete, so the original it swapped out
+  is dropped the way every completed cutover drops it.
 
 A restore names the drop by its ID and nothing else. The copy's name in
 `_pending_drops` is not accepted: one drop leaves a copy under a different name
