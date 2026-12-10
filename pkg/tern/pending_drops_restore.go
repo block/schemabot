@@ -75,10 +75,10 @@ func restoreRefusalOf(err error) (ternv1.RestorePendingDropRefusal, *ternv1.Pend
 
 // RestorePendingDrop checks, or renames back, the copies of a drop in the
 // MySQL server's pending drops quarantine that come from schemas this target
-// serves. It takes the cleanup lock of this client's database in the
-// request's environment, the lock the cleaner takes, so a cleanup pass cannot
-// drop a copy mid-restore. The caller holds the apply target, so no apply
-// runs while it restores.
+// serves. It takes the server's cleanup lock, the one lock every cleaner on
+// the server takes whichever database it cleans, so no cleanup pass can drop
+// a copy mid-restore. The caller holds the apply target, so no apply runs
+// while it restores.
 func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
 	if c.config.Type != storage.DatabaseTypeMySQL {
 		return nil, fmt.Errorf("restore pending drop for database %s type %s: %w", c.config.Database, c.config.Type, ErrPendingDropsUnsupported)
