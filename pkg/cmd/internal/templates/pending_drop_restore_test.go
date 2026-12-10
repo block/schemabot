@@ -109,6 +109,16 @@ func TestWritePendingDropRestoreCountsTargetsAnEarlierRunRestored(t *testing.T) 
 				"  dataplane/app-shard-063   20261208143022789_users   the target could not be reached\n" +
 				"Run the same command again to restore the rest.\n",
 		},
+		"none is restored this time": {
+			targets: []apitypes.PendingDropRestoreTarget{
+				earlier("app-shard-001", "20261208143022123_users"),
+				{Deployment: "dataplane", Target: "app-shard-017", Outcome: apitypes.PendingDropRestoreNotRestored, NotRestored: []string{"20261208143022456_users"}, Reason: "the target could not be reached"},
+			},
+			want: "Did not restore app.users on the 1 target left. 1 of 2 targets are restored.\n" +
+				"Not restored:\n" +
+				"  dataplane/app-shard-017   20261208143022456_users   the target could not be reached\n" +
+				"Run the same command again to restore the rest.\n",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -151,7 +161,7 @@ func TestWritePendingDropRestoreNamesTheTableWhenNothingWasRestored(t *testing.T
 				{Deployment: "dataplane", Target: "app-shard-001", Outcome: apitypes.PendingDropRestoreNotRestored, NotRestored: []string{"20261208143022123_users"}, Reason: "the target could not be reached"},
 				{Deployment: "dataplane", Target: "app-shard-017", Outcome: apitypes.PendingDropRestoreNotRestored, Reason: "its copy left the quarantine after the check"},
 			},
-			want: "Did not restore users in app on any of the 2 targets that hold a copy.\n" +
+			want: "Did not restore users in app on any of the 2 targets checked.\n" +
 				"Not restored:\n" +
 				"  dataplane/app-shard-001   20261208143022123_users   the target could not be reached\n" +
 				"  dataplane/app-shard-017                             its copy left the quarantine after the check\n" +

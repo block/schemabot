@@ -176,10 +176,14 @@ rename the copy back by hand. This is the last resort, because it skips the
 checks a restore makes: nothing holds the apply target, and nothing confirms the
 copy belongs to the drop.
 
-First confirm the copy is still in the quarantine and that its source name is
-free, then rename it:
+First confirm that no apply of the database is running in that environment
+(`schemabot status` lists none), since a running apply could drop the table
+again, and that no cleaner is in a pass on the server (`IS_USED_LOCK` returns
+`NULL`). Then confirm the copy is still in the quarantine and that its source
+name is free, and rename it:
 
 ```sql
+SELECT IS_USED_LOCK('schemabot_pending_drops');
 SHOW TABLES FROM `_pending_drops` LIKE '%\_users';
 SHOW TABLES FROM `app` LIKE 'users';
 RENAME TABLE `_pending_drops`.`20260610143022123_users` TO `app`.`users`;
@@ -187,6 +191,13 @@ RENAME TABLE `_pending_drops`.`20260610143022123_users` TO `app`.`users`;
 
 Then restore `users.sql` in the schema repository, as after a restore. The
 copy's log row stays behind, and the cleaner deletes it after retention.
+
+When the drop left two copies in one schema, the apply dropped the table more
+than once, so each copy is the table as it stood at one drop. The timestamp at
+the front of each name says when it moved. Compare the two before you choose,
+for example by their row counts and newest rows. Rename back the one you
+choose, usually the later one, and leave the other in the quarantine until you
+are sure.
 
 Two records pair each copy with its source, since a quarantined name does not
 record which schema the table came from. The apply log writes a line of the
