@@ -2199,7 +2199,7 @@ func TestLocalClient_ProcessPendingStopControlRequest(t *testing.T) {
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Stop requested: 1 tasks stopped, 0 skipped (caller: cli:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Stop requested: 1 table stopped, 0 skipped (caller: cli:alice)"))
 }
 
 // TestLocalClient_StopSupersedesPendingCutover covers a deferred-cutover apply
@@ -2405,7 +2405,7 @@ func TestLocalClient_ProcessPendingCancelControlRequest(t *testing.T) {
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationCancel)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel requested: 1 tasks cancelled, 0 skipped (caller: cli:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel requested: 1 table cancelled, 0 skipped (caller: cli:alice)"))
 }
 
 // unsettledControlEngine reports a stop or cancel as not settled for its
@@ -2596,7 +2596,7 @@ func TestLocalClient_ProcessPendingCancelSettlesCompletedEngineChange(t *testing
 		RequestedBy: "github:alice",
 	}}}
 	fakeEngine := &fakeControlEngine{
-		cancelErr: engine.NewAlreadyCompletedError("cancel deploy request #121 rejected: the deploy request completed before the cancel arrived"),
+		cancelErr: engine.NewAlreadyCompletedError("Cancel rejected: deploy request #121 on database `mydb` had already completed."),
 	}
 	logs := &mockApplyLogStore{}
 	client := &LocalClient{
@@ -2667,7 +2667,7 @@ func TestLocalClient_ProcessPendingStopSettlesCompletedEngineChange(t *testing.T
 		RequestedBy: "github:alice",
 	}}}
 	fakeEngine := &fakeControlEngine{
-		stopErr: engine.NewAlreadyCompletedError("cancel deploy request #121 rejected: the deploy request completed before the cancel arrived"),
+		stopErr: engine.NewAlreadyCompletedError("Cancel rejected: deploy request #121 on database `mydb` had already completed."),
 	}
 	logs := &mockApplyLogStore{}
 	client := &LocalClient{
@@ -2733,7 +2733,7 @@ func TestLocalClient_ProcessPendingCancelFailsClosedWhenSettleWriteRefused(t *te
 		RequestedBy: "github:alice",
 	}}}
 	fakeEngine := &fakeControlEngine{
-		cancelErr: engine.NewAlreadyCompletedError("cancel deploy request #121 rejected: the deploy request completed before the cancel arrived"),
+		cancelErr: engine.NewAlreadyCompletedError("Cancel rejected: deploy request #121 on database `mydb` had already completed."),
 	}
 	logs := &mockApplyLogStore{}
 	client := &LocalClient{

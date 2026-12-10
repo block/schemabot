@@ -14,10 +14,21 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
+
+// setColors pins whether stdout takes color for the test, so assertions on
+// styled or plain output don't depend on where the test runs.
+func setColors(t *testing.T, on bool) {
+	t.Helper()
+	prev := ui.Colors
+	ui.Colors = on
+	t.Cleanup(func() { ui.Colors = prev })
+}
 
 // captureOutput captures stdout during fn execution.
 func captureOutput(t *testing.T, fn func()) string {
@@ -138,7 +149,8 @@ func TestLogEmitter_Emit(t *testing.T) {
 		require.Regexp(t, `^\d{2}:\d{2}:\d{2} `, plain)
 	})
 
-	t.Run("contains ANSI color codes", func(t *testing.T) {
+	t.Run("contains ANSI color codes when stdout takes color", func(t *testing.T) {
+		setColors(t, true)
 		e := &logEmitter{}
 		output := captureOutput(t, func() {
 			e.emit("msg", "Table complete", "table", "users")
@@ -522,6 +534,24 @@ func TestWatchApplyProgressLogNamesTheRetryReasonOnce(t *testing.T) {
 		assert.NotRegexp(t, `Table retrying[^\n]*reason=`, output, "no table is given the apply's reason")
 	})
 
+	t.Run("a reason naming the table by its schema", func(t *testing.T) {
+		inSchema := func(schema string, status string) *apitypes.TableProgressResponse {
+			return &apitypes.TableProgressResponse{TableName: "dup", Keyspace: schema, TaskID: "task-" + schema, Status: status}
+		}
+		frames := []*apitypes.ProgressResponse{
+			waiting(presentation.TableFailedReason("bulk.dup", reason), inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.FailedRetryable)),
+			waiting(reason, inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.FailedRetryable)),
+			done(inSchema("public", state.Task.Completed), inSchema("bulk", state.Task.Completed)),
+		}
+		for _, frame := range frames {
+			frame.Engine = "PostgreSQL" // the name the progress API reports
+		}
+		output := runLogProgress(t, frames...)
+		assert.Equal(t, 1, strings.Count(output, "Retrying reason="), output)
+		assert.Contains(t, output, `Retrying reason="`+reason+`"`)
+		assert.NotContains(t, output, "bulk.dup failed", "the qualified form reads the same as the bare error")
+	})
+
 	t.Run("several tables retrying", func(t *testing.T) {
 		output := runLogProgress(t,
 			waiting(presentation.TableFailedReason("orders", reason), retrying("orders"), retrying("users")),
@@ -659,7 +689,13 @@ func TestWatchApplyProgressLog_SeparateTasks(t *testing.T) {
 
 			assert.Equal(t, 2, strings.Count(output, "Table started table=orders"), output)
 			assert.Equal(t, 2, strings.Count(output, "Table complete table=orders"), output)
-			assert.Contains(t, output, `tables="2/2 succeeded"`)
+			// Two steps on the same member's table are one table to the
+			// summary; the same table on two members or namespaces is two.
+			wantSummary := `tables="2/2 succeeded"`
+			if tt.first.Keyspace == tt.second.Keyspace && tt.first.Deployment == tt.second.Deployment && tt.first.Target == tt.second.Target {
+				wantSummary = `tables="1/1 succeeded"`
+			}
+			assert.Contains(t, output, wantSummary)
 			assert.NotContains(t, output, "Table status changed")
 			for _, tbl := range []*apitypes.TableProgressResponse{&tt.first, &tt.second} {
 				if tbl.Deployment != "" {
@@ -781,20 +817,21 @@ func TestCollapseDDL(t *testing.T) {
 }
 
 func TestMsgColor(t *testing.T) {
-	assert.Equal(t, ansiGreen, msgColor("Table complete"))
-	assert.Equal(t, ansiGreen, msgColor("Apply completed"))
-	assert.Equal(t, ansiRed, msgColor("Table failed"))
-	assert.Equal(t, ansiRed, msgColor("Table stopped"))
-	assert.Equal(t, ansiYellow, msgColor("Table started"))
-	assert.Equal(t, ansiYellow, msgColor("Cutting over"))
+	assert.Equal(t, templates.SGRGreen, msgColor("Table complete"))
+	assert.Equal(t, templates.SGRGreen, msgColor("Apply completed"))
+	assert.Equal(t, templates.SGRRed, msgColor("Table failed"))
+	assert.Equal(t, templates.SGRRed, msgColor("Table stopped"))
+	assert.Equal(t, templates.SGRYellow, msgColor("Table started"))
+	assert.Equal(t, templates.SGRYellow, msgColor("Cutting over"))
 	assert.Equal(t, "", msgColor("Copying rows"))
 }
 
 // An apply that created an enum type, a table that uses it and an index in
 // one transaction finished two seconds after it started. Replaying its log
 // prints one row per statement, as the terminal view and the PR comment do,
-// stamps each line with the time the apply recorded, and reports the two
-// seconds it ran rather than the time since it started.
+// stamps each line with the time the apply recorded, counts the set as the
+// one table it is stored under, and reports the two seconds it ran rather than
+// the time since it started.
 func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes(t *testing.T) {
 	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
 	output := runLogProgress(t, &apitypes.ProgressResponse{
@@ -811,10 +848,35 @@ func TestWatchApplyProgressLog_ReplaysAFinishedSetPerStatementAtItsRecordedTimes
 		assert.Equal(t, 1, strings.Count(output, "Table started table="+object+" "), "one started line per statement: %s", output)
 		assert.Equal(t, 1, strings.Count(output, "Table complete table="+object+" "), "one complete line per statement: %s", output)
 	}
-	assert.Contains(t, output, `tables="3/3 succeeded"`)
+	assert.Contains(t, output, `tables="1/1 succeeded"`, "the type, table and index are one step on orders")
 	assert.Contains(t, output, "10:00:00 Table started table=order_kind")
 	assert.Contains(t, output, "10:00:02 Table complete table=orders_kind_idx duration=2s")
 	assert.Regexp(t, `10:00:02 Apply completed duration=2s`, output, "the summary reports how long the apply ran")
+}
+
+// An apply created an enum type, a table that uses it and an index as one
+// set, and made a column NOT NULL on another table in two steps. The plan
+// called that one table to create and one to alter, and the apply summary
+// counts the same two tables, not one per statement or per step.
+func TestWatchApplyProgressLog_CountsASetAndAMultiStepTableAsTheirTables(t *testing.T) {
+	const started, finished = "2026-12-04T10:00:00Z", "2026-12-04T10:00:02Z"
+	done := func(task, table, change, ddl string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{
+			TaskID: task, TableName: table, Status: state.Apply.Completed, ChangeType: change,
+			StartedAt: started, CompletedAt: finished, DDL: ddl,
+		}
+	}
+	output := runLogProgress(t, &apitypes.ProgressResponse{
+		ApplyID: "apply-mixed", State: state.Apply.Completed, DatabaseType: storage.DatabaseTypePostgres,
+		StartedAt: started, CompletedAt: finished,
+		Tables: []*apitypes.TableProgressResponse{
+			done("task-001", "orders", "create", "CREATE TYPE app.order_kind AS ENUM ('x', 'y'); CREATE TABLE app.orders (id bigint PRIMARY KEY, kind app.order_kind NOT NULL); CREATE INDEX orders_kind_idx ON app.orders (kind);"),
+			done("task-002", "users", "alter", "ALTER TABLE app.users ADD CONSTRAINT users_email_not_null CHECK (email IS NOT NULL) NOT VALID"),
+			done("task-003", "users", "alter", "ALTER TABLE app.users VALIDATE CONSTRAINT users_email_not_null"),
+		},
+	})
+
+	assert.Contains(t, output, `tables="2/2 succeeded"`, output)
 }
 
 // Replaying a finished PlanetScale apply keeps its deploy request URL, stamped
@@ -870,4 +932,87 @@ func TestWatchApplyProgressLog_ReplayLeavesOutADurationWithoutARecordedStart(t *
 
 	assert.Contains(t, output, "Apply completed", output)
 	assert.NotContains(t, output, "duration=", "neither the step nor the apply recorded a start")
+}
+
+// A staged table shows a row per step, and the summary counts it once: t1's
+// two steps both completed, t2's one step and t3's two steps were cancelled,
+// and a table whose first step completed before a later one was cancelled
+// counts as cancelled, not as a success.
+func TestLogEmitter_EmitApplySummaryCountsTablesNotSteps(t *testing.T) {
+	t1, t2, t3 := `"public"/""/""/"t1"`, `"public"/""/""/"t2"`, `"public"/""/""/"t3"`
+	cases := map[string]struct {
+		states map[string]*tableLogState
+		want   []string
+	}{
+		"cancelled while t1 validates": {
+			states: map[string]*tableLogState{
+				"task:1": {table: t1, status: state.Apply.Completed},
+				"task:2": {table: t1, status: state.Apply.Completed},
+				"task:3": {table: t2, status: state.Apply.Cancelled},
+				"task:4": {table: t3, status: state.Apply.Cancelled},
+				"task:5": {table: t3, status: state.Apply.Cancelled},
+			},
+			want: []string{`tables="1/3 succeeded"`, "cancelled=2"},
+		},
+		"cancelled after t1's first step": {
+			states: map[string]*tableLogState{
+				"task:1": {table: t1, status: state.Apply.Completed},
+				"task:2": {table: t1, status: state.Apply.Cancelled},
+				"task:3": {table: t2, status: state.Apply.Cancelled},
+				"task:4": {table: t3, status: state.Apply.Cancelled},
+				"task:5": {table: t3, status: state.Apply.Cancelled},
+			},
+			want: []string{`tables="0/3 succeeded"`, "cancelled=3"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := &logEmitter{applyID: "apply-test"}
+			plain := stripANSI(captureOutput(t, func() {
+				e.emitApplySummary("cancelled", tc.states, time.Now().Add(-time.Minute), time.Time{}, time.Time{}, "")
+			}))
+			for _, want := range tc.want {
+				assert.Contains(t, plain, want)
+			}
+		})
+	}
+}
+
+// A stop and the apply log count the same tables. The apply alters orders on
+// two targets, with a staged change of two steps on the first: the stop counts
+// two tables, and the apply log of that stopped apply ends with the same two.
+func TestStopAndApplyLogCountTheSameTables(t *testing.T) {
+	ops := []*storage.ApplyOperation{
+		{ID: 10, Deployment: "commerce-a", Target: "shop-001"},
+		{ID: 11, Deployment: "commerce-a", Target: "shop-002"},
+	}
+	task := func(id, operationID int64) *storage.Task {
+		return &storage.Task{ID: id, ApplyOperationID: &operationID, Namespace: "app", TableName: "orders", State: state.Task.Running}
+	}
+	stopped, skipped := storage.ControlTableCounts([]*storage.Task{task(1, 10), task(2, 10), task(3, 11)}, ops)
+	assert.Equal(t, int64(2), stopped)
+	assert.Equal(t, int64(0), skipped)
+
+	row := func(taskID, target string) *apitypes.TableProgressResponse {
+		return &apitypes.TableProgressResponse{
+			TaskID: taskID, Keyspace: "app", Deployment: "commerce-a", Target: target,
+			TableName: "orders", DDL: "ALTER TABLE orders ADD COLUMN status INT", Status: state.Apply.Stopped,
+		}
+	}
+	frame := &apitypes.ProgressResponse{
+		ApplyID: "apply-test", State: state.Apply.Stopped,
+		Tables: []*apitypes.TableProgressResponse{row("1", "shop-001"), row("2", "shop-001"), row("3", "shop-002")},
+	}
+	poller := &progressPoller{
+		ctx: t.Context(), applyID: "apply-test", environment: "staging",
+		fetch: func() (*apitypes.ProgressResponse, error) { return frame, nil },
+		sleep: func(time.Duration) {},
+	}
+	var watchErr error
+	output := stripANSI(captureOutput(t, func() {
+		watchErr = watchApplyProgressLog(poller, logHeartbeatDefault)
+	}))
+	require.ErrorContains(t, watchErr, "was stopped", "a stopped apply ends the watch with the resume command")
+	assert.Contains(t, output, `tables="0/2 succeeded"`, output)
+	assert.Contains(t, output, "stopped=2", output)
 }

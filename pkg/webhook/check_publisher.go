@@ -214,6 +214,7 @@ func (h *Handler) applyAggregateFoldFollowUp(ctx context.Context, client *ghclie
 //   - NO applicable contributions → verified no-work success
 func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, headSHA string) (aggregateFoldFollowUp, error) {
 	if !h.shouldPublishChecks(ctx, repo, "aggregate_check_sync") {
+		recordAggregateUngated(ctx)
 		return aggregateFoldNoFollowUp, nil
 	}
 	// The fold reads trees and config files to decide what the aggregate says,
@@ -234,6 +235,7 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 		// instead of stranding an aggregate waiting on a participant re-read.
 		// verifyHeadSHACurrency already logged the reason.
 		if errors.Is(err, errPRTargetExcluded) {
+			recordAggregateUngated(ctx)
 			return aggregateFoldNoFollowUp, nil
 		}
 		return aggregateFoldScheduleRefold, err
@@ -371,6 +373,7 @@ func (h *Handler) updateAggregateCheckOnce(ctx context.Context, client *ghclient
 		}
 		if h.isAggregateParticipant(repo) && !scope.participantSelected && !hasBlockingCheckForEnvironment(dbChecks, aggregateSentinel) {
 			h.logger.Debug("aggregate participant has no selected paths; staying silent", "repo", repo, "pr", pr, "head_sha", headSHA)
+			recordAggregateUngated(ctx)
 			return aggregateFoldNoFollowUp, nil
 		}
 		fresh, err := h.service.Storage().Checks().GetByPR(ctx, repo, pr)
@@ -780,6 +783,69 @@ func hasStoredRowFor(stored []*storage.Check, placeholder *storage.Check) bool {
 	})
 }
 
+type aggregatePublicationKey struct{}
+
+// aggregatePublication records what one fold did to the aggregate Check Runs,
+// for a caller that has to know whether a Check Run now shows stored check
+// state. Each environment key is the aggregate's storage environment:
+// aggregateSentinel for the aggregate that spans every environment.
+type aggregatePublication struct {
+	// written holds the aggregates whose Check Run the fold wrote, and held
+	// those it left alone because a stored guard block holds them.
+	written map[string]bool
+	held    map[string]bool
+	// ungated is set when SchemaBot deliberately gates nothing on the PR:
+	// checks are off for the repository, the PR target is excluded, or the
+	// deployment is a participant the PR selects no paths of. No fold will
+	// ever publish there.
+	ungated bool
+}
+
+// withAggregatePublication returns a context under which the fold records
+// what it published into the returned report.
+func withAggregatePublication(ctx context.Context) (context.Context, *aggregatePublication) {
+	p := &aggregatePublication{written: map[string]bool{}, held: map[string]bool{}}
+	return context.WithValue(ctx, aggregatePublicationKey{}, p), p
+}
+
+// aggregatePublicationFrom returns the report ctx carries, or nil when the
+// fold's caller asked for none.
+func aggregatePublicationFrom(ctx context.Context) *aggregatePublication {
+	p, _ := ctx.Value(aggregatePublicationKey{}).(*aggregatePublication)
+	return p
+}
+
+func recordAggregateWritten(ctx context.Context, environment string) {
+	if p := aggregatePublicationFrom(ctx); p != nil {
+		p.written[environment] = true
+	}
+}
+
+func recordAggregateHeld(ctx context.Context, environment string) {
+	if p := aggregatePublicationFrom(ctx); p != nil {
+		p.held[environment] = true
+	}
+}
+
+func recordAggregateUngated(ctx context.Context) {
+	if p := aggregatePublicationFrom(ctx); p != nil {
+		p.ungated = true
+	}
+}
+
+// shows reports whether the aggregate Check Run that gates environment shows
+// the stored check state the fold read: the fold wrote it and no stored guard
+// block held it, or SchemaBot deliberately gates nothing on the PR.
+func (p *aggregatePublication) shows(environment string) bool {
+	if p.ungated {
+		return true
+	}
+	if p.held[environment] || p.held[aggregateSentinel] {
+		return false
+	}
+	return p.written[environment] || p.written[aggregateSentinel]
+}
+
 // aggregateFold is what one fold published from: the contributions after
 // stale-commit normalization, and the stopped applies it read. Both are empty
 // when the fold published nothing.
@@ -849,6 +915,7 @@ func (h *Handler) foldAggregateCheckRun(
 			"blocked_head_sha", existing.HeadSHA,
 			"blocking_reason", existing.BlockingReason,
 			"check_run_id", existing.CheckRunID)
+		recordAggregateHeld(ctx, environment)
 		return aggregateFold{}, nil
 	}
 
@@ -1063,6 +1130,7 @@ func (h *Handler) foldAggregateCheckRun(
 		"environment", environment, "check_run_id", checkRunID,
 		"check_status", status, "conclusion", conclusion,
 		"per_database_checks", len(dbChecks))
+	recordAggregateWritten(ctx, environment)
 	return aggregateFold{contributions: contributions, stopped: stopped, progress: render.Progress}, nil
 }
 
@@ -1445,7 +1513,10 @@ func (h *Handler) postFailingAggregateTargetsWithBlock(ctx context.Context, clie
 					"blocking_reason", blockingReason)
 			}
 		}
-		title, conclusion := planFailedCheckText, checkConclusionFailure
+		// The title follows the block this call posts, never one carried
+		// forward from storage: a carried block sits under a new failure's
+		// summary, and that failure is what the title has to name.
+		title, conclusion := block.checkTitle(), checkConclusionFailure
 		if block == prSchemaCapBlock {
 			title, conclusion = prSchemaCapTitle, checkConclusionActionRequired
 			existing, err := h.service.Storage().Checks().Get(ctx, repo, pr, ec.environment, aggregateSentinel, aggregateSentinel)

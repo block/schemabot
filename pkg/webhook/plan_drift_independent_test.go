@@ -598,7 +598,7 @@ func TestDeploymentPlanGroups_MatchRefusalsAcrossTargetsOnNamespaceAndSteps(t *t
 // table, whichever target is the primary. When no target has the table, the
 // comment says the entry drops nothing, once.
 func TestReviewDriftComment_UnmatchedDropTablesOnlyWhenNoTargetHasTheTable(t *testing.T) {
-	const line = "`drop_tables` entry `legacy_orders` names no table on the target"
+	const line = "`drop_tables` entry `legacy_orders` names no table on any target"
 	hasTable := func(target string) api.DeploymentPlanDiff {
 		return api.DeploymentPlanDiff{
 			DatabaseType: "mysql", Deployment: "commerce", Target: target,
