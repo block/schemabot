@@ -1586,6 +1586,128 @@ type ExistingCopyResponse struct {
 	Running bool `json:"running,omitempty"`
 }
 
+// KeepNarrowedShards holds a plan narrowed to some of its shards to the work
+// its apply runs, so every surface that renders or gates on the plan sees only
+// that work: Shards keeps the named shards alone, and a sharded namespace's
+// Changes keep only the tables a named shard changes, each carrying every
+// statement that shard runs on it. A narrowed apply holds back each
+// namespace's finalizer, its VSchema change included, for the apply that
+// finishes every shard, so the narrowed plan carries no finalizer or VSchema
+// work either. A plan of every shard is left as it is. The stored plan keeps
+// every shard, so the checks that judge a narrowing still see the shards it
+// leaves for later.
+func (r *PlanResponse) KeepNarrowedShards() {
+	if r == nil || len(r.NarrowedToShards) == 0 {
+		return
+	}
+	named := make(map[string]bool, len(r.NarrowedToShards))
+	for _, shard := range r.NarrowedToShards {
+		named[shard] = true
+	}
+	sharded := make(map[string]bool)
+	runs := make(map[string]map[string][]*TableChangeResponse)
+	var kept []*ShardPlanResponse
+	for _, sp := range r.Shards {
+		if sp == nil {
+			continue
+		}
+		sharded[sp.Namespace] = true
+		if !named[sp.Shard] {
+			continue
+		}
+		kept = append(kept, sp)
+		if runs[sp.Namespace] == nil {
+			runs[sp.Namespace] = make(map[string][]*TableChangeResponse)
+		}
+		for table, statements := range tableStatements(sp.Changes) {
+			if _, seen := runs[sp.Namespace][table]; !seen {
+				runs[sp.Namespace][table] = statements
+			}
+		}
+	}
+	r.Shards = kept
+	changes := r.Changes[:0]
+	for _, sc := range r.Changes {
+		if sc == nil {
+			continue
+		}
+		dropHeldBackNamespaceWork(sc)
+		if sharded[sc.Namespace] {
+			sc.TableChanges = narrowedTableChanges(sc.TableChanges, runs[sc.Namespace])
+		}
+		if len(sc.TableChanges) == 0 && len(sc.Metadata) == 0 && len(sc.RollbackBlockers) == 0 {
+			continue
+		}
+		changes = append(changes, sc)
+	}
+	r.Changes = changes
+}
+
+// tableStatements groups a shard's changes by table, each table's statements
+// in the order the shard runs them.
+func tableStatements(changes []*TableChangeResponse) map[string][]*TableChangeResponse {
+	byTable := make(map[string][]*TableChangeResponse)
+	for _, tc := range changes {
+		if tc == nil {
+			continue
+		}
+		byTable[tc.TableName] = append(byTable[tc.TableName], tc)
+	}
+	return byTable
+}
+
+// dropHeldBackNamespaceWork removes the finalizer and VSchema work from a
+// namespace of a narrowed plan, since its apply holds that work back.
+func dropHeldBackNamespaceWork(sc *SchemaChangeResponse) {
+	for _, key := range []string{NeedsFinalizerMetadataKey, VSchemaChangedMetadataKey, VSchemaDiffMetadataKey, VSchemaGeneratedOnlyMetadataKey} {
+		delete(sc.Metadata, key)
+	}
+	if len(sc.Metadata) == 0 {
+		sc.Metadata = nil
+	}
+}
+
+// narrowedTableChanges is a sharded namespace's table list as a narrowed plan
+// shows it: each table a named shard changes, in the namespace's order, with
+// every statement that shard runs on it.
+func narrowedTableChanges(entries []*TableChangeResponse, runs map[string][]*TableChangeResponse) []*TableChangeResponse {
+	var tables []*TableChangeResponse
+	listed := make(map[string]bool)
+	for _, tc := range entries {
+		if tc == nil || listed[tc.TableName] {
+			continue
+		}
+		statements, ok := runs[tc.TableName]
+		if !ok {
+			continue
+		}
+		listed[tc.TableName] = true
+		for _, run := range statements {
+			tables = append(tables, narrowedTableChange(entries, tc, run))
+		}
+	}
+	return tables
+}
+
+// narrowedTableChange is a namespace's entry for one statement a named shard
+// runs: the namespace's own entry for that statement when it has one, and
+// otherwise the shard's change, carrying the table's sizes from first, the
+// namespace's first entry for the table.
+func narrowedTableChange(entries []*TableChangeResponse, first, run *TableChangeResponse) *TableChangeResponse {
+	for _, entry := range entries {
+		if entry != nil && entry.TableName == run.TableName && entry.DDL == run.DDL {
+			return entry
+		}
+	}
+	change := *run
+	change.Namespace = first.Namespace
+	change.EstimatedRows = first.EstimatedRows
+	change.ShardCount = first.ShardCount
+	change.LargestShardRows = first.LargestShardRows
+	change.EstimatedBytes = first.EstimatedBytes
+	return &change
+}
+
 // ShardPlanResponse is one changing shard's plan: the keyspace it belongs to and
 // the table changes that shard needs.
 type ShardPlanResponse struct {

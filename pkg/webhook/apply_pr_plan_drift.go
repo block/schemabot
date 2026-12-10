@@ -19,8 +19,9 @@ import (
 
 // planThisPRShowedBefore returns the plan the PR showed last for the same
 // change before the automatic apply planned again: the same database,
-// environment, head commit, deployment, target and narrowing, as a primary plan
-// rather than a rollout member's. Only a plan whose comment was posted counts,
+// environment, head commit, deployment and target, covering the shards the
+// apply runs (see showsTheShardsOf), as a primary plan rather than a rollout
+// member's. Only a plan whose comment was posted counts,
 // and the last one is the last to post, not the last to be made: two plans of
 // one head can post in the other order. A plan is stored before its comment, so
 // one whose comment failed to post, or was held back because the visible
@@ -153,7 +154,7 @@ func publicationUnrecorded(plan *storage.Plan) bool {
 // showsTheSameChangeAs reports whether plan is an earlier plan of the change
 // current plans, whose comment began posting: made for the same head of the
 // same PR, against the same database, environment and rollout member, and
-// narrowed the same way.
+// covering the shards current runs (see showsTheShardsOf).
 func showsTheSameChangeAs(plan, current *storage.Plan) bool {
 	return showsTheSameChangeAtHead(plan, current, current.HeadSHA)
 }
@@ -171,7 +172,30 @@ func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool 
 		plan.Environment == current.Environment &&
 		plan.Deployment == current.Deployment &&
 		plan.Target == current.Target &&
-		plan.NarrowedTo == current.NarrowedTo
+		plan.NarrowedTo == current.NarrowedTo &&
+		showsTheShardsOf(plan, current)
+}
+
+// showsTheShardsOf reports whether plan showed the work current runs on its
+// shards. A plan of every shard shows every shard's work, so it counts for a
+// plan narrowed to some shards as well as for another plan of every shard: an
+// apply narrowed to shards the PR showed only in its plan of every shard is
+// compared with that plan, and asks again for what it did not show. A plan
+// narrowed to some shards shows only theirs, so it counts only for a plan
+// narrowed within them.
+func showsTheShardsOf(plan, current *storage.Plan) bool {
+	if len(plan.NarrowedToShards) == 0 {
+		return true
+	}
+	if len(current.NarrowedToShards) == 0 {
+		return false
+	}
+	for _, shard := range current.NarrowedToShards {
+		if !slices.Contains(plan.NarrowedToShards, shard) {
+			return false
+		}
+	}
+	return true
 }
 
 // prPlanChanged reports whether the plan the apply would run differs from the
@@ -179,7 +203,35 @@ func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool 
 // table changes and each shard's own changes, the objects each statement acts
 // on, how each runs, its unsafe verdict, and the finalizers and VSchema.
 func prPlanChanged(shown, current *storage.Plan) bool {
+	shown, current = narrowedApplyWork(shown, current)
 	return memberWorkDifference(shown, current) != workUnchanged
+}
+
+// narrowedApplyWork returns shown and current as the work an apply of current
+// runs. An apply narrowed to some shards runs only those shards' own changes,
+// which are what it builds its operations from, and holds back the namespace
+// finalizers, so a plan of it is compared by those shards alone: a change on a
+// shard it leaves for later neither pauses it nor asks again for
+// --allow-unsafe. A plan of every shard is returned as it is.
+func narrowedApplyWork(shown, current *storage.Plan) (*storage.Plan, *storage.Plan) {
+	if len(current.NarrowedToShards) == 0 {
+		return shown, current
+	}
+	return shardWorkOf(shown, current.NarrowedToShards), shardWorkOf(current, current.NarrowedToShards)
+}
+
+// shardWorkOf is plan reduced to the named shards' own changes, with no
+// namespace-level entries or finalizers.
+func shardWorkOf(plan *storage.Plan, shards []string) *storage.Plan {
+	work := *plan
+	work.Namespaces = nil
+	work.Shards = nil
+	for _, sp := range plan.Shards {
+		if slices.Contains(shards, sp.Shard) {
+			work.Shards = append(work.Shards, sp)
+		}
+	}
+	return &work
 }
 
 // planChangedSincePRPlanCause names how the plan the apply would run differs
@@ -189,6 +241,7 @@ func prPlanChanged(shown, current *storage.Plan) bool {
 // another object. A difference outside those, such as how a statement runs,
 // is named once for the whole plan.
 func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.PausedApplyCauseData {
+	shown, current = narrowedApplyWork(shown, current)
 	entries := planDriftEntries(planDriftStatements(storedPlanIdentities(current)), planDriftStatements(storedPlanIdentities(shown)), "")
 	entries = append(entries, shardStatementEntries(shown, current)...)
 	entries = append(entries, changedObjectEntries(objectsChangedSinceReview(shown, current), "")...)
@@ -219,6 +272,7 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 // per-shard change, whose namespace-level entries only represent those
 // shards, and from the namespace-level entries everywhere else.
 func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChangeData {
+	shown, current = narrowedApplyWork(shown, current)
 	type statementKey struct{ namespace, shard, table, operation, ddl string }
 	eachUnsafeStatement := func(plan *storage.Plan, fn func(key statementKey, tc storage.TableChange)) {
 		type shardChange struct {

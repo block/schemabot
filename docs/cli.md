@@ -695,8 +695,9 @@ Do you want to apply these changes? Only 'yes' will be accepted: yes
 
 `--shard` takes a comma-separated list, as in `--shard=-80,80-c0`, and can
 also be repeated. A shard name that starts with `-` is joined to the flag with
-`=`. `plan` takes the same flag and needs `-e` with it. A
-shard name selects that shard in every namespace the plan changes it in.
+`=`. `plan` takes the same flag and needs `-e` with it. A shard name selects
+that shard in every namespace the plan changes it in. The PR comment commands
+take it the same way: `schemabot apply -e production --shard=-80,80-c0`.
 
 The apply runs on the named shards alone and holds back the work that has to
 wait until every shard has the change. The apply without `--shard` plans again,
@@ -709,8 +710,10 @@ the environment has more than one target, together with `--target`, for a
 shard the plan does not change, and when the shards named are every shard the
 plan changes, since then nothing is left for a second apply. The CLI refuses
 `plan --shard` and `apply --shard` together with `--repository` and
-`--pull-request` before anything is sent, since nothing would keep the pull request's check blocked until every
-shard has the change. A space after a comma in the list is not part of a
+`--pull-request` before anything is sent, and names the PR comment to use
+instead, since only an apply from the comment keeps the pull request's check
+blocked until every shard has the change. A space after a comma in the list is
+not part of a
 shard name.
 
 An apply narrowed to shards cannot be rolled back. To undo it, take the change

@@ -1273,6 +1273,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	planResp.SelectedNamespaces = slices.Clone(resolvedTarget.Namespaces)
 	planResp.NarrowedTo = narrowedTo
 	planResp.NarrowedToShards = route.NarrowedToShards
+	planResp.KeepNarrowedShards()
 	status = "success"
 	return resp, planResp, nil
 }

@@ -1442,6 +1442,16 @@ func PreviewCommentPlanRolloutCopyDiscardedPaused() string {
 	})
 }
 
+// PreviewCommentPlanNarrowedToShards renders a plan of production narrowed to
+// shard -80 with --shard: the metadata line names the shard, and the apply it
+// offers carries the same --shard.
+func PreviewCommentPlanNarrowedToShards() string {
+	data := previewPlanData()
+	data.Environment = "production"
+	data.Shards = []string{"-80"}
+	return RenderPlanComment(data)
+}
+
 // PreviewCommentPlanRolloutWide renders a plan comment for a 32-target rollout
 // where 4 targets already hold the tables and 28 new targets are about to
 // create them. The 28 targets' names sit in a collapsed grid. Lint names the

@@ -222,6 +222,7 @@ When applying, users can pass options that control execution:
 | `--skip-revert` | Skip the revert window that normally opens after cutover (Vitess only), finalizing the change immediately. |
 | `--allow-unsafe` | Permit destructive changes (see [Unsafe Changes](#unsafe-changes) below). |
 | `--target <target>` | Plan and apply one target of the environment's rollout only (see [Apply to one target of a rollout](cli.md#apply-to-one-target-of-a-rollout)). `plan` takes it too. |
+| `--shard=<shards>` | Plan and apply some shards of the environment's one target first, as a comma-separated list such as `--shard=-80,80-c0`, on an engine that can (see [Apply to some shards first](cli.md#apply-to-some-shards-first)). `plan` takes it too. |
 
 ### Unsafe Changes
 

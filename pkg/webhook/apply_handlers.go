@@ -374,6 +374,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// A --target apply plans, and then applies, only the rollout member it
 		// names; the other targets are neither planned nor ordered against it.
 		Target: result.Target,
+		// A --shard apply plans every shard but applies only those it names;
+		// the plan records them, and apply creation reads them from there.
+		Shards: result.Shards,
 	}
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
@@ -479,15 +482,15 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	case !primaryTargetConverged:
 		h.logger.Debug("apply: only the primary target's own plan runs",
 			"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planResp.PlanID)
-	case planResp.NarrowedTo != "":
+	case planNarrowed(planResp):
 		// The named target already has the change. Its empty plan says nothing
 		// about the other targets, so it records no stored check state.
 		h.logger.Info("apply: the target the apply was narrowed to has no changes; posting its plan without updating stored check state",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		commentData := h.commandPlanCommentData(schemaResult, planResp, nil, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
-		commentData.Target = result.Target
+		narrowPlanComment(&commentData, planResp, result.Target)
 		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		return false, nil
 	default:
@@ -527,7 +530,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	if planResp.HasBlockedChanges() {
 		commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
-		commentData.Target = narrowedTarget(planResp, result.Target)
+		narrowPlanComment(&commentData, planResp, result.Target)
 		h.logger.Info("apply rejected: plan contains engine-blocked changes",
 			"repo", repo, "pr", pr, "database", database, "environment", environment)
 		h.postComment(repo, pr, installationID, templates.RenderBlockedChangesApplyRejected(commentData))
@@ -659,7 +662,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// disclosure coaches is no longer open.
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)
 	commentData.IsLocked = true
 	commentData.LockOwner = lockOwner
@@ -1349,6 +1352,7 @@ func applyLockIntentChangedRefusal(commandName, database, environment, requested
 func applyCommandOptionsOf(result CommandResult) templates.ApplyCommandOptions {
 	return templates.ApplyCommandOptions{
 		Target:       result.Target,
+		Shards:       result.Shards,
 		Tenant:       result.Tenant,
 		AllowUnsafe:  result.AllowUnsafe,
 		DeferCutover: result.DeferCutover,
@@ -2085,6 +2089,11 @@ func (h *Handler) activeApplyAppliesLatestCommit(ctx context.Context, environmen
 	if plan.NarrowedTo != "" {
 		h.logger.Debug("active apply's plan was narrowed to one target, leaving the others to a later apply; the comment offers the apply again",
 			append(active.LogAttrs(), "head_sha", headSHA, "narrowed_to", plan.NarrowedTo)...)
+		return false
+	}
+	if len(plan.NarrowedToShards) > 0 {
+		h.logger.Debug("active apply's plan was narrowed to some shards, leaving the others to a later apply; the comment offers the apply again",
+			append(active.LogAttrs(), "head_sha", headSHA, "narrowed_to_shards", plan.NarrowedToShards)...)
 		return false
 	}
 	return plan.HeadSHA != "" && plan.HeadSHA == headSHA

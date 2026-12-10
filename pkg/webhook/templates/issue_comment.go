@@ -54,6 +54,12 @@ func RenderUnsupportedTargetFlag(action string) string {
 	return fmt.Sprintf("The `--target` flag is not supported for `%s`. Only `plan` and `apply` take it.", action)
 }
 
+// RenderUnsupportedShardFlag renders the message posted when `--shard` is
+// supplied to a command that cannot be narrowed to some shards.
+func RenderUnsupportedShardFlag(action string) string {
+	return fmt.Sprintf("The `--shard` flag is not supported for `%s`. Only `plan` and `apply` take it.", action)
+}
+
 // RenderUnsupportedOverrideFlag renders the message posted when `--override`
 // is supplied to a command that no freeze can refuse.
 func RenderUnsupportedOverrideFlag(action string) string {
@@ -65,6 +71,16 @@ func RenderUnsupportedOverrideFlag(action string) string {
 // which names only lengths.
 func RenderInvalidOverrideReason(action, problem string) string {
 	return fmt.Sprintf("Could not read `--override` on `%s`: %s. Give the reason in quotes, like `--override \"fix the index\"`.", action, problem)
+}
+
+// RenderShardMissingEnv renders the message posted when `--shard` is given
+// without `-e`. Shards belong to one environment's target, so the usage line
+// keeps the shards the caller typed and asks only for the environment. Each
+// shard is unvalidated text from the comment, so the usage line is a code span
+// it cannot break out of.
+func RenderShardMissingEnv(action string, shards []string) string {
+	return "`--shard` picks shards inside one environment, so it needs `-e` too.\n\n" +
+		"**Usage**: " + ui.CodeSpan(AppendShardFlags(fmt.Sprintf("schemabot %s -e <environment>", action), shards))
 }
 
 // RenderTargetMissingEnv renders the message posted when `--target` is given
