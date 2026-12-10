@@ -1511,6 +1511,8 @@ func TestGRPCClient_ResumeApplyDispatchesQueuedRemoteApply(t *testing.T) {
 	assert.Equal(t, "testdb-target", req.Target)
 	assert.Equal(t, "true", req.Options["defer_cutover"])
 	assert.Equal(t, "managed-app", req.Options[changeEventAppOption])
+	assert.Equal(t, apply.ApplyIdentifier, req.Options[originApplyIdentifierOption],
+		"the dispatch names the control plane's apply, so every target derives the same drop IDs")
 	require.Len(t, req.DdlChanges, 1)
 	assert.Equal(t, "users", req.DdlChanges[0].TableName)
 	assert.Equal(t, ternv1.ChangeType_CHANGE_TYPE_ALTER, req.DdlChanges[0].ChangeType)
@@ -6144,8 +6146,8 @@ func TestGRPCClient_RemoteRetryablePauseKeepsDrivePollingToCompletion(t *testing
 		assert.False(t, state.IsState(update.State, state.Apply.Failed, state.Apply.FailedRetryable),
 			"a retryable pause must never persist a failed or failed_retryable apply row while the drive polls, got %s", update.State)
 	}
-	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.Pending, state.Task.FailedRetryable),
-		"the task row must mirror the data-plane pause")
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state: failed to execute chunklet insert: Error 1041 (HY000): Out of memory", state.Task.Pending, state.Task.FailedRetryable),
+		"the task row must mirror the data-plane pause, with its cause")
 	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.FailedRetryable, state.Task.Running),
 		"the task row must follow the data plane's next recovery attempt")
 }
@@ -6226,8 +6228,8 @@ func TestGRPCClient_FailedRetryableWireStateKeepsDrivePollingToCompletion(t *tes
 		assert.False(t, state.IsState(update.State, state.Apply.Failed, state.Apply.FailedRetryable),
 			"a retryable pause must never persist a failed or failed_retryable apply row while the drive polls, got %s", update.State)
 	}
-	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.Pending, state.Task.FailedRetryable),
-		"the task row must mirror the data-plane pause")
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state: failed to execute chunklet insert: Error 1041 (HY000): Out of memory", state.Task.Pending, state.Task.FailedRetryable),
+		"the task row must mirror the data-plane pause, with its cause")
 	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.FailedRetryable, state.Task.Running),
 		"the task row must follow the data plane's next recovery attempt")
 }
@@ -10902,16 +10904,18 @@ func TestGRPCMethodDeadlineCoversEveryTernRPC(t *testing.T) {
 		ternv1.Tern_StorageSchemaPlan_FullMethodName:       true,
 	}
 	control := map[string]bool{
-		ternv1.Tern_Progress_FullMethodName:          true,
-		ternv1.Tern_BatchProgress_FullMethodName:     true,
-		ternv1.Tern_Logs_FullMethodName:              true,
-		ternv1.Tern_Cutover_FullMethodName:           true,
-		ternv1.Tern_Health_FullMethodName:            true,
-		ternv1.Tern_Stop_FullMethodName:              true,
-		ternv1.Tern_Cancel_FullMethodName:            true,
-		ternv1.Tern_Start_FullMethodName:             true,
-		ternv1.Tern_DriverCapacity_FullMethodName:    true,
-		ternv1.Tern_ResolveNamespaces_FullMethodName: true,
+		ternv1.Tern_Progress_FullMethodName:           true,
+		ternv1.Tern_BatchProgress_FullMethodName:      true,
+		ternv1.Tern_Logs_FullMethodName:               true,
+		ternv1.Tern_Cutover_FullMethodName:            true,
+		ternv1.Tern_Health_FullMethodName:             true,
+		ternv1.Tern_Stop_FullMethodName:               true,
+		ternv1.Tern_Cancel_FullMethodName:             true,
+		ternv1.Tern_Start_FullMethodName:              true,
+		ternv1.Tern_DriverCapacity_FullMethodName:     true,
+		ternv1.Tern_ResolveNamespaces_FullMethodName:  true,
+		ternv1.Tern_ListPendingDrops_FullMethodName:   true,
+		ternv1.Tern_RestorePendingDrop_FullMethodName: true,
 	}
 
 	require.Empty(t, ternv1.Tern_ServiceDesc.Streams, "streaming RPCs bypass the unary deadline interceptor")
@@ -11198,4 +11202,18 @@ func TestRemoteTaskStateChangeMessageNamesTheShard(t *testing.T) {
 		remoteTaskStateChangeMessage(&storage.Task{TableName: "users"}))
 	assert.Equal(t, "Remote task users on shard 80-c0 changed state",
 		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0"}))
+}
+
+// A remote task that fails, or waits for SchemaBot to retry it, carries its
+// cause in the apply's log, so the log alone says why the shard stopped. A
+// task that moves on keeps the bare line even when an earlier error is still
+// stored on it.
+func TestRemoteTaskStateChangeMessageCarriesTheFailureCause(t *testing.T) {
+	const cause = "Error 1226 (42000): User 'ddl' has exceeded the 'max_user_connections' resource"
+	assert.Equal(t, "Remote task users on shard 80-c0 changed state: "+cause,
+		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0", State: state.Task.FailedRetryable, ErrorMessage: cause}))
+	assert.Equal(t, "Remote task users changed state: "+cause,
+		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", State: state.Task.Failed, ErrorMessage: cause}))
+	assert.Equal(t, "Remote task users on shard 80-c0 changed state",
+		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0", State: state.Task.Running, ErrorMessage: cause}))
 }

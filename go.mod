@@ -15,7 +15,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sqs v1.53.3
 	github.com/aws/aws-sdk-go-v2/service/sts v1.54.0
 	github.com/block/mysql v1.11.1-0.20261207231013-8d633964df76
-	github.com/block/pg-sprite v0.5.10-0.20261207044457-c002bf918946
+	github.com/block/pg-sprite v0.5.11-0.20261210063923-b70fdd386d1d
 	github.com/block/spirit v0.21.0
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0
 	github.com/charmbracelet/colorprofile v0.4.3

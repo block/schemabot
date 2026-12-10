@@ -1215,18 +1215,18 @@ func TestRenderShardedApplySummaryComment_DivergentOutcomePromotesShardTable(t *
 			Shards: []ShardStatus{
 				{Shard: "-40", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
 				{Shard: "40-80", Emoji: "✅", Label: "completed", State: state.ApplyOperation.Completed},
-				{Shard: "80-c0", Emoji: "⊘", Label: "cancelled", State: state.ApplyOperation.Cancelled},
-				{Shard: "c0-", Emoji: "⊘", Label: "cancelled", State: state.ApplyOperation.Cancelled},
+				{Shard: "80-c0", Emoji: "🚫", Label: "cancelled", State: state.ApplyOperation.Cancelled},
+				{Shard: "c0-", Emoji: "🚫", Label: "cancelled", State: state.ApplyOperation.Cancelled},
 			},
 			Cells: []ShardCell{mutesCell("-40"), mutesCell("40-80"), mutesCell("80-c0"), mutesCell("c0-")},
 		}},
 	})
 
-	assert.Contains(t, summary, "**`mutes`**: ⊘ Cancelled — applied on 2 of 4 shards")
+	assert.Contains(t, summary, "**`mutes`**: 🚫 Cancelled — applied on 2 of 4 shards")
 	assert.NotContains(t, summary, "(not started)", "the change is live on the landed shards")
 	assert.Contains(t, summary, "| Shard | Status |", "divergent outcomes promote the per-shard table")
 	assert.Contains(t, summary, "| `-40` | ✅ completed |")
-	assert.Contains(t, summary, "| `80-c0` | ⊘ cancelled |")
+	assert.Contains(t, summary, "| `80-c0` | 🚫 cancelled |")
 }
 
 // A failure in one keyspace promotes every keyspace's per-shard status table:
@@ -1483,7 +1483,7 @@ func TestRenderShardedApplySummary_FirstFailureSkipsShardsStoppedAtCutover(t *te
 		State: state.Apply.Failed, Environment: "production", Database: "shop",
 		Keyspaces: []ShardedKeyspace{
 			{Keyspace: "shop_a", Shards: []ShardStatus{
-				{Shard: "-", Emoji: "⏹️", Label: "stopped at cutover — shop_b/-80 failed; copy saved", State: state.ApplyOperation.Failed, StoppedAtCutover: true, EndedBy: "shop_b/-80"},
+				{Shard: "-", Emoji: "⏹️", Label: "stopped at cutover — copy saved after shop_b/-80 failed", State: state.ApplyOperation.Failed, StoppedAtCutover: true, EndedBy: "shop_b/-80"},
 			}},
 			{Keyspace: "shop_b", Shards: []ShardStatus{
 				{Shard: "-80", Emoji: "❌", Label: "failed", State: state.ApplyOperation.Failed, Error: "duplicate key name"},
@@ -1528,4 +1528,22 @@ func TestRenderShardedApplyComment_ChangeThatCopiesNoRowsReadsAsApplying(t *test
 
 	alter := RenderShardedApplyComment(data(false))
 	assert.Contains(t, alter, "**`mutes`**: 🔄 Row copy in progress\n")
+}
+
+// An apply across two unsharded keyspaces renders the sharded comment when it
+// carries a VSchema change, but it has no ranged shard to count, so a retrying
+// apply keeps its own status word, as the CLI reads it.
+func TestShardedStatusLine_FullRangeKeyspacesKeepRetrying(t *testing.T) {
+	data := ShardedApplyData{
+		State: state.Apply.FailedRetryable, Environment: "staging", Database: "shop", ApplyID: "apply-a1b2c3d4e5f6",
+		Keyspaces: []ShardedKeyspace{
+			{Keyspace: "shop", Shards: []ShardStatus{{Shard: state.FullKeyRangeShard, State: state.ApplyOperation.FailedRetryable, Presentation: presentation.StateRetrying}},
+				Tables: []ShardedTableStatus{{Table: "orders", Status: state.Task.FailedRetryable}}},
+			{Keyspace: "shop_lookup", Shards: []ShardStatus{{Shard: state.FullKeyRangeShard, State: state.ApplyOperation.Running, Presentation: presentation.StateRunningCopy}},
+				Tables: []ShardedTableStatus{{Table: "orders_lookup", Status: state.Task.Running}}},
+		},
+	}
+	out := RenderShardedApplyComment(data)
+	assert.Contains(t, out, "**Status**: Retrying — ")
+	assert.NotContains(t, out, "waiting to retry")
 }

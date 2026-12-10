@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -12,6 +13,11 @@ import (
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
+
+// errStorageNotConfigured reports a command that needs SchemaBot's storage on
+// a server that has none. It is a setup problem, not a transient failure, so
+// its PR comment line is storageNotConfiguredMessage.
+var errStorageNotConfigured = errors.New("SchemaBot storage is not configured")
 
 type schemaChangeReconciliationRecord struct {
 	check *storage.Check
@@ -188,7 +194,7 @@ func prHasCurrentSchemaBotFiles(files []ghclient.PRFile) bool {
 
 func (h *Handler) schemaChangeReconciliationRecords(ctx context.Context, repo string, pr int, environment, databaseName string) ([]schemaChangeReconciliationRecord, error) {
 	if h.service == nil || h.service.Storage() == nil {
-		return nil, fmt.Errorf("SchemaBot storage is not configured for schema change reconciliation checks")
+		return nil, fmt.Errorf("schema change reconciliation checks: %w", errStorageNotConfigured)
 	}
 
 	checks, err := h.service.Storage().Checks().GetByPR(ctx, repo, pr)

@@ -391,7 +391,7 @@ func TestPlanRollout_MirroredMemberBehindAConvergedPrimaryNamesTheNarrowedApply(
 	require.Len(t, rollout.Attention, 1)
 	assert.Equal(t, "us", rollout.Attention[0].Member)
 	assert.Equal(t, apitypes.PlanMemberDiverged, rollout.Attention[0].Reason)
-	assert.Contains(t, rollout.Attention[0].Detail, "apply each target on its own with --target until they match (this one is --target us/testapp)")
+	assert.Contains(t, rollout.Attention[0].Detail, "Apply each target on its own with --target until they match (this one is --target us/testapp)")
 
 	out := logs.String()
 	assert.Contains(t, out, `msg="rollout member diverged from the primary it mirrors; the plan lists it as needing attention, and the CLI refuses a rollout-wide apply until it matches"`)
@@ -442,7 +442,7 @@ func TestPlanRollout_ListsTheOtherMembersAsNotPlannedBesideAPrimaryPlanWithError
 	assert.Empty(t, rollout.Refused)
 	assert.Equal(t, []*apitypes.PlanMemberAttentionResponse{{
 		Member: "eu/testapp-002", Reason: apitypes.PlanMemberUnplanned,
-		Detail: "not planned, because the primary's plan reported errors; fix them, then plan again",
+		Detail: "not planned, because the primary's plan reported errors. Fix them, then plan again",
 	}}, rollout.Attention)
 }
 

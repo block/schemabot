@@ -89,6 +89,61 @@ func TestRenderBaseSchemaFreshnessRejection(t *testing.T) {
 		require.NotContains(t, out, "schema directory")
 	})
 
+	t.Run("the change is under a symlink target the schema directory reads", func(t *testing.T) {
+		out := RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
+			Database:    "orders",
+			Environment: "staging",
+			SchemaPath:  "db/staging",
+			LinkTarget:  "shared/orders",
+		})
+
+		require.Contains(t, out, "The base branch contains newer changes to `shared/orders` that are not included in this PR. The schema directory `db/staging` reads those files through a symlink, so applying this branch could revert those changes.")
+		require.Contains(t, out, "could revert those changes")
+		require.Contains(t, out, "Merge or rebase")
+		require.NotContains(t, out, "newer changes to the schema directory")
+	})
+
+	t.Run("a database sharing the schema changed under a symlink target", func(t *testing.T) {
+		out := RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
+			Database:         "shop_sharded",
+			Environment:      "production",
+			SchemaPath:       "schema/shop",
+			LinkTarget:       "shared/shop",
+			SharedSchemaPeer: "shop",
+		})
+
+		require.Contains(t, out, "newer changes to `shared/shop`, which `schema/shop`, the schema of `shop`, reads through a symlink")
+		require.Contains(t, out, "shares a schema with this one")
+		require.Contains(t, out, "compared with the older version")
+		require.Contains(t, out, "Merge or rebase")
+	})
+
+	// A link target is a path the repository chose, so it stays inside one code
+	// span: no backtick closes it early, no newline starts a new block, and a
+	// mention or HTML tag in it renders as text.
+	t.Run("a hostile link target stays in one code span", func(t *testing.T) {
+		out := RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
+			Database:    "orders",
+			Environment: "staging",
+			SchemaPath:  "db/staging",
+			LinkTarget:  "a`b\n@octocat <img src=x> |x",
+		})
+
+		require.Contains(t, out, "newer changes to `` a`b @octocat <img src=x> |x `` that are not included in this PR")
+		require.NotContains(t, out, "\n@octocat")
+	})
+
+	t.Run("a change to the schema directory itself names no link target", func(t *testing.T) {
+		out := RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
+			Database:    "orders",
+			Environment: "staging",
+			SchemaPath:  "db/staging",
+		})
+
+		require.Contains(t, out, "newer changes to the schema directory `db/staging`")
+		require.NotContains(t, out, "symlink")
+	})
+
 	t.Run("verification failure is sanitized", func(t *testing.T) {
 		out := RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
 			Database:          "orders",
