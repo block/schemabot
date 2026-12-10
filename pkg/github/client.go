@@ -2225,11 +2225,11 @@ func (ic *InstallationClient) SchemaPathsChangedSinceMergeBase(ctx context.Conte
 			changed = append(changed, schemaPath)
 			continue
 		}
-		changedTarget, err := follow.linkTargetsChanged(ctx, schemaPath, baseTip)
+		changedTarget, targetChanged, err := follow.linkTargetsChanged(ctx, schemaPath, baseTip)
 		if err != nil {
 			return changed, changedLinkTargets, baseTipSHA, fmt.Errorf("follow symlinks of schema path %s: %w", schemaPath, err)
 		}
-		if changedTarget != "" {
+		if targetChanged {
 			changed = append(changed, schemaPath)
 			if changedLinkTargets == nil {
 				changedLinkTargets = make(map[string]string)
@@ -2266,14 +2266,15 @@ func (f *schemaSymlinkFollower) sideAt(ctx context.Context, ref, p string) (gitS
 	return gitSide{entry: entry, found: found}, nil
 }
 
-// linkTargetsChanged returns the first target of a link discovery reads for
-// schemaPath, at the base tip or at the head, that differs between the merge
-// base and the base tip, or "" when none does. baseTip is schemaPath at the
-// base tip, which the caller has found identical at the merge base.
-func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPath string, baseTip gitSide) (string, error) {
+// linkTargetsChanged reports whether a target of a link discovery reads for
+// schemaPath, at the base tip or at the head, differs between the merge base
+// and the base tip, and returns the first such target. The decision is the
+// boolean, never the target text. baseTip is schemaPath at the base tip,
+// which the caller has found identical at the merge base.
+func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPath string, baseTip gitSide) (string, bool, error) {
 	head, err := f.sideAt(ctx, f.headSHA, schemaPath)
 	if err != nil {
-		return "", fmt.Errorf("resolve at head %s: %w", f.headSHA, err)
+		return "", false, fmt.Errorf("resolve at head %s: %w", f.headSHA, err)
 	}
 	// Targets are compared once per schema path, so a path whose links share
 	// a target with another path's is still reported changed itself.
@@ -2289,12 +2290,12 @@ func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPa
 		}
 		links, err := f.discoveredLinks(ctx, side.ref, schemaPath, side.entry.entry)
 		if err != nil {
-			return "", fmt.Errorf("list symlinks at %s: %w", side.ref, err)
+			return "", false, fmt.Errorf("list symlinks at %s: %w", side.ref, err)
 		}
 		for _, link := range links {
 			target, err := f.symlinkTarget(ctx, link)
 			if err != nil {
-				return "", err
+				return "", false, err
 			}
 			if compared[target] {
 				continue
@@ -2302,17 +2303,17 @@ func (f *schemaSymlinkFollower) linkTargetsChanged(ctx context.Context, schemaPa
 			compared[target] = true
 			targetChanged, err := f.targetChanged(ctx, link.Path, target)
 			if err != nil {
-				return "", err
+				return "", false, err
 			}
 			if targetChanged {
 				f.ic.logger.Info("base schema freshness: symlink target changed on base branch",
 					"repo", f.repo, "schema_path", schemaPath, "symlink", link.Path, "symlink_commit", side.ref,
 					"target", target, "merge_base_sha", f.mergeBaseSHA, "base_tip_sha", f.baseTipSHA, "head_sha", f.headSHA)
-				return target, nil
+				return target, true, nil
 			}
 		}
 	}
-	return "", nil
+	return "", false, nil
 }
 
 // discoveredLinks returns the symlinks schema discovery reads through for

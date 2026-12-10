@@ -118,6 +118,21 @@ func TestRenderBaseSchemaFreshnessRejection(t *testing.T) {
 		require.Contains(t, out, "Merge or rebase")
 	})
 
+	// A link target is a path the repository chose, so it stays inside one code
+	// span: no backtick closes it early, no newline starts a new block, and a
+	// mention or HTML tag in it renders as text.
+	t.Run("a hostile link target stays in one code span", func(t *testing.T) {
+		out := RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
+			Database:    "orders",
+			Environment: "staging",
+			SchemaPath:  "db/staging",
+			LinkTarget:  "a`b\n@octocat <img src=x> |x",
+		})
+
+		require.Contains(t, out, "newer changes to `` a`b @octocat <img src=x> |x `` that are not included in this PR")
+		require.NotContains(t, out, "\n@octocat")
+	})
+
 	t.Run("a change to the schema directory itself names no link target", func(t *testing.T) {
 		out := RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
 			Database:    "orders",

@@ -97,6 +97,8 @@ func TestMetricActionKey(t *testing.T) {
 // was changed through a symlink, so a direct change to the schema directory
 // never reads as a link target change, and a peer's path carries its own.
 func TestStalePathToShowNamesTheChangedLinkTarget(t *testing.T) {
+	// The PR repoints the environment link db/staging-link at db/staging, the
+	// resolved schema directory; at the base tip it pointed elsewhere.
 	schema := &ghclient.SchemaRequestResult{SchemaPath: "db/staging", SchemaLinkPath: "db/staging-link"}
 	peerOfPath := map[string]string{"db/peer": "peerdb"}
 
@@ -121,11 +123,18 @@ func TestStalePathToShowNamesTheChangedLinkTarget(t *testing.T) {
 			wantLinkTarget: "shared/orders",
 		},
 		{
-			name:           "environment link changed under a link target",
+			// The link, not the directory it resolves to at the head, read the
+			// target, so the rejection must not say db/staging reads it.
+			name:           "environment link changed under a link target names the link",
 			changed:        []string{"db/staging-link"},
 			linkTargets:    map[string]string{"db/staging-link": "shared/orders"},
-			wantPath:       "db/staging",
+			wantPath:       "db/staging-link",
 			wantLinkTarget: "shared/orders",
+		},
+		{
+			name:     "environment link retargeted directly names the schema directory",
+			changed:  []string{"db/staging-link"},
+			wantPath: "db/staging",
 		},
 		{
 			name:        "a direct change leads a link target change of the same database",

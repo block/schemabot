@@ -210,11 +210,17 @@ func baseFreshnessPaths(schema *ghclient.SchemaRequestResult, sharedSchemaPeers 
 // linkTarget is the changed target of a symlink the named path reads through,
 // and is empty when the path itself changed. The database's own change is
 // named by the first of its paths that changed, so a direct change to the
-// schema directory is never described as a link target change.
+// schema directory is never described as a link target change. A link target
+// change is named against the path whose symlink reads it: the environment's
+// link may point somewhere else at the head, so the resolved schema directory
+// would name a directory that never read the target.
 func stalePathToShow(schema *ghclient.SchemaRequestResult, changed []string, peerOfPath, changedLinkTargets map[string]string) (path, peer, linkTarget string) {
 	for _, p := range environmentSchemaPaths(schema) {
 		if slices.Contains(changed, p) {
-			return schema.SchemaPath, "", changedLinkTargets[p]
+			if target := changedLinkTargets[p]; target != "" {
+				return p, "", target
+			}
+			return schema.SchemaPath, "", ""
 		}
 	}
 	return changed[0], peerOfPath[changed[0]], changedLinkTargets[changed[0]]
@@ -291,6 +297,9 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 				}
 			}
 		}
+		// The plan comment names only the changed schema path. The changed
+		// link target is for the apply rejection, which has to say where the
+		// files to merge are.
 		changed, _, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, headSHA, paths)
 		if err != nil && len(changed) == 0 {
 			report("plan comment will say the base branch could not be checked for newer schema changes; apply checks again before it runs",
