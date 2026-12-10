@@ -3,10 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +19,11 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/auth"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 const restoreDropID = "drop-3e9b0c7d21a4f586"
@@ -82,6 +86,10 @@ type restoreTarget struct {
 	// not answer, and stopsAnswering fails only the calls after the search.
 	unreachable    bool
 	stopsAnswering bool
+	// outdated answers the search as a data plane that predates listing.
+	outdated bool
+	// expires drops the target's copies between the check and the rename.
+	expires bool
 	// incomplete fails the rename of the last table.
 	incomplete bool
 }
@@ -107,6 +115,9 @@ func (c *restoreTernClient) ListPendingDrops(_ context.Context, req *ternv1.List
 	}
 	if target.unreachable {
 		return nil, grpcstatus.Error(grpccodes.Unavailable, "connection refused")
+	}
+	if target.outdated {
+		return nil, fmt.Errorf("list pending drops on %s: %w", req.GetTarget(), tern.ErrPendingDropsUnimplemented)
 	}
 	return &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: target.copies}, nil
 }
@@ -140,6 +151,10 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 		}
 		return &ternv1.RestorePendingDropResponse{Copies: copies, ServerIdentity: target.server}, nil
 	}
+	if target.expires {
+		target.copies = nil
+		return &ternv1.RestorePendingDropResponse{Refusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND, ServerIdentity: target.server}, nil
+	}
 	if target.renameRefusal != ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED {
 		return &ternv1.RestorePendingDropResponse{Refusal: target.renameRefusal, RefusedCopy: copies[0], ServerIdentity: target.server}, nil
 	}
@@ -154,7 +169,8 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 	return &ternv1.RestorePendingDropResponse{Copies: copies, ServerIdentity: target.server}, nil
 }
 
-// renames returns the targets each rename, not check, was sent to.
+// renames returns the targets each rename, not check, was sent to, sorted,
+// since a restore renames on its targets concurrently.
 func (c *restoreTernClient) renames() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -164,6 +180,7 @@ func (c *restoreTernClient) renames() []string {
 			out = append(out, req.GetTarget()+":"+strings.Join(req.GetTables(), ","))
 		}
 	}
+	slices.Sort(out)
 	return out
 }
 
@@ -306,8 +323,8 @@ func TestRestorePendingDropReportsATargetLeftHoldingItsCopy(t *testing.T) {
 	assert.False(t, resp.Complete)
 	require.Len(t, resp.Targets, 2)
 	assert.Equal(t, apitypes.PendingDropRestoreNotRestored, resp.Targets[0].Outcome)
-	assert.Equal(t, "20261208143022123_refunds", resp.Targets[0].NotRestored)
-	assert.Equal(t, "a rename failed; see the server logs", resp.Targets[0].Reason)
+	assert.Equal(t, []string{"20261208143022123_refunds"}, resp.Targets[0].NotRestored)
+	assert.Equal(t, "the server logs say why a rename failed", resp.Targets[0].Reason)
 	assert.Equal(t, apitypes.PendingDropRestoreRestored, resp.Targets[1].Outcome)
 }
 
@@ -337,6 +354,53 @@ func TestRestorePendingDropRetryRenamesOnlyWhatIsLeft(t *testing.T) {
 	require.Len(t, resp.Targets[1].Restored, 1)
 	assert.Equal(t, "20261208143022456_refunds", resp.Targets[1].Restored[0].Table)
 	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, client.renames())
+}
+
+// A target whose rename fails as a whole still holds every copy it was asked
+// to rename, and the response names each of them. A target whose copy expired
+// between the check and the rename names none, since running the restore again
+// cannot bring it back.
+func TestRestorePendingDropNamesEveryCopyATargetStillHolds(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"shop-001": {server: "uuid-1", renameRefusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS, copies: []*ternv1.PendingDropCopy{
+			refundsCopy("20261208143022123_refunds", "shop_eu", "apply-drop"), refundsCopy("20261208143022124_refunds", "shop_us", "apply-drop"),
+		}},
+		"shop-002": {server: "uuid-2", expires: true, copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022456_refunds", "shop", "apply-drop")}},
+	}}
+	svc := newRestoreService(t, applies, nil, client)
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.False(t, resp.Complete)
+	require.Len(t, resp.Targets, 2)
+	assert.Equal(t, apitypes.PendingDropRestoreNotRestored, resp.Targets[0].Outcome)
+	assert.Equal(t, []string{"20261208143022123_refunds", "20261208143022124_refunds"}, resp.Targets[0].NotRestored)
+	assert.Equal(t, "a table took the source name after the check", resp.Targets[0].Reason)
+	assert.Equal(t, apitypes.PendingDropRestoreNotRestored, resp.Targets[1].Outcome)
+	assert.Empty(t, resp.Targets[1].NotRestored)
+	assert.Equal(t, "its copy left the quarantine after the check", resp.Targets[1].Reason)
+}
+
+// A drop ID names no database, so the restore finds the database from the
+// apply that made the drop before it can authorize the caller. A refusal that
+// names that apply, such as a drop made in another environment, waits for the
+// authorization, so a caller scoped to another database learns nothing about
+// it.
+func TestRestorePendingDropAuthorizesBeforeNamingTheApply(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{{ApplyIdentifier: "apply-1", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "production", State: state.Apply.Completed}}}
+	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{}}, scopedWriteConfig(), nil, slog.New(slog.DiscardHandler))
+	svc.RegisterTernClient("orders", "staging", sweepQuarantine())
+	svc.RegisterTernClient("payments", "staging", &pendingDropsTernClient{resp: &ternv1.ListPendingDropsResponse{QuarantineEnabled: true}})
+	mux := http.NewServeMux()
+	svc.ConfigureRoutes(mux)
+	ctx := auth.WithUser(t.Context(), &auth.User{Subject: "bob", Groups: []string{"payments-team"}})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/pending-drops/restore", strings.NewReader(restoreBody(restoreDropID))))
+
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "apply-1")
+	assert.NotContains(t, rec.Body.String(), "production")
 }
 
 // Anything the check can know refuses the whole restore before a single table
@@ -402,7 +466,15 @@ func TestRestorePendingDropRefusesBeforeRenamingAnything(t *testing.T) {
 				"shop-001": {server: "uuid-1", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-gone")}},
 			},
 			status:   http.StatusConflict,
-			contains: "quarantined by apply apply-gone, which SchemaBot has no record of",
+			contains: "SchemaBot has no record of the apply that quarantined drop-3e9b0c7d21a4f586",
+		},
+		"a data plane predates listing the quarantine": {
+			targets: map[string]*restoreTarget{
+				"shop-001": {server: "uuid-1", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-drop")}},
+				"shop-002": {outdated: true},
+			},
+			status:   http.StatusNotImplemented,
+			contains: "A data plane for staging runs a SchemaBot version that cannot restore pending drops.",
 		},
 		"the drop was made in another environment": {
 			applies: []*storage.Apply{{ApplyIdentifier: "apply-drop", Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "production", State: state.Apply.Completed}},
