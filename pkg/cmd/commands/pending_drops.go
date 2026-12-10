@@ -68,9 +68,14 @@ func (cmd *PendingDropsRestoreCmd) Run(g *Globals) error {
 		return fmt.Errorf("restore pending drop: %w", err)
 	}
 	if cmd.JSON {
-		return writeJSON(resp)
+		if err := writeJSON(resp); err != nil {
+			return err
+		}
+	} else {
+		templates.WritePendingDropRestore(resp)
 	}
-	templates.WritePendingDropRestore(resp)
+	// A partial restore fails in both modes, so a script cannot take it for
+	// success.
 	if !resp.Complete {
 		return ErrSilent
 	}

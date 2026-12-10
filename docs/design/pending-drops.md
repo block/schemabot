@@ -459,6 +459,7 @@ Not restored:
   app-shard-017   the target could not be reached
   app-shard-063   the target could not be reached
 Run the same command again to restore the rest.
+Now restore orders.sql in the schema repository. Without it, the next plan drops the table again.
 ```
 
 ## Decision: list across databases
