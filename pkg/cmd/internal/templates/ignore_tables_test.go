@@ -55,6 +55,20 @@ func TestWriteExemptTablesSharesOneLineAcrossIdenticalNamespaces(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(cli, "Tables in "))
 	assert.Contains(t, cli, "Tables in 4 namespaces (app_1, app_2, app_3, and 1 more) excluded by ignore_tables: schema_versions\n")
 	assert.Contains(t, pr, "Tables in 4 namespaces (`app_1`, `app_2`, `app_3`, and 1 more) excluded by `ignore_tables`: `schema_versions`\n")
+	assert.Contains(t, cli, "\n   Namespaces: app_1, app_2, app_3, app_4\n", "the namespaces the line counts are listed beneath it")
+}
+
+// Namespaces SchemaBot no longer manages keep a line each in the CLI, as on the
+// PR comment, since each line ends with the way forward for its own namespace.
+func TestWriteExemptTablesKeepsUnmanagedNamespacesApart(t *testing.T) {
+	groups := []*apitypes.ExemptTablesResponse{
+		{Namespace: "ns1", Tables: []string{"orders"}, Reason: "unmanaged namespace"},
+		{Namespace: "ns2", Tables: []string{"orders"}, Reason: "unmanaged namespace"},
+	}
+	cli := captureStdout(t, func() { WriteExemptTables(groups, "staging") })
+	assert.Contains(t, cli, `Restore "ns1/"`)
+	assert.Contains(t, cli, `Restore "ns2/"`)
+	assert.NotContains(t, cli, "2 namespaces")
 }
 
 // The CLI and the PR comment give an exemption's reason in the same words,

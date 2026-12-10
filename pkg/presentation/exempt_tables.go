@@ -2,6 +2,7 @@ package presentation
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -44,12 +45,20 @@ func GroupExemptNamespaces[T any](groups []T, exemption func(T) (reason string, 
 			runs = append(runs, []T{group})
 			continue
 		}
-		key := reason + "\x00" + strings.Join(tables, "\x00")
-		if i, ok := index[key]; ok {
+		// Each part is quoted, so no table name can make two different
+		// exemptions share a key: ["p\x00q"] and ["p", "q"], or [] and [""],
+		// stay apart.
+		var key strings.Builder
+		key.WriteString(strconv.Quote(reason))
+		for _, table := range tables {
+			key.WriteByte(' ')
+			key.WriteString(strconv.Quote(table))
+		}
+		if i, ok := index[key.String()]; ok {
 			runs[i] = append(runs[i], group)
 			continue
 		}
-		index[key] = len(runs)
+		index[key.String()] = len(runs)
 		runs = append(runs, []T{group})
 	}
 	return runs
@@ -57,7 +66,10 @@ func GroupExemptNamespaces[T any](groups []T, exemption func(T) (reason string, 
 
 // ExemptNamespacesLabel names the namespaces a disclosure covers, worded to
 // follow "Tables in": one namespace by name, several by their count, the first
-// few names, and how many more. code formats each name for the surface.
+// few names, and how many more. code formats each name for the surface. When
+// the label counts names it leaves out, the surface lists every namespace
+// beneath the line (see ExemptNamespacesUnnamed), so a reviewer can still
+// check any one of them.
 func ExemptNamespacesLabel(namespaces []string, code func(string) string) string {
 	if len(namespaces) == 1 {
 		return code(namespaces[0])
@@ -75,6 +87,12 @@ func ExemptNamespacesLabel(namespaces []string, code func(string) string) string
 		list += fmt.Sprintf(", and %d more", more)
 	}
 	return fmt.Sprintf("%d namespaces (%s)", len(namespaces), list)
+}
+
+// ExemptNamespacesUnnamed reports whether ExemptNamespacesLabel leaves some of
+// these namespaces unnamed, so the surface must list them all.
+func ExemptNamespacesUnnamed(namespaces []string) bool {
+	return len(namespaces) > ExemptNamespacesListLimit
 }
 
 // ExemptCause says why a plan left a namespace's undeclared live tables in

@@ -2095,6 +2095,10 @@ func writeExemptTablesGroup(sb *strings.Builder, run []ExemptTablesData, env, en
 		if cause.UnmanagedNamespace {
 			fmt.Fprintf(sb, "%s\n\n", presentation.UnmanagedNamespaceAction(group.Namespace, environment, ui.CodeSpan))
 		}
+		if presentation.ExemptNamespacesUnnamed(namespaces) {
+			fmt.Fprintf(sb, "<details>\n<summary>All %d namespaces</summary>\n\n%s\n\n</details>\n\n",
+				len(namespaces), strings.Join(inlineCodeList(namespaces), ", "))
+		}
 		return
 	}
 
@@ -2105,6 +2109,9 @@ func writeExemptTablesGroup(sb *strings.Builder, run []ExemptTablesData, env, en
 		prefix = fmt.Sprintf("<b>%s</b>: ", html.EscapeString(capitalizeFirst(env)))
 	}
 	body := names
+	if presentation.ExemptNamespacesUnnamed(namespaces) {
+		body = "Namespaces: " + strings.Join(inlineCodeList(namespaces), ", ") + "\n\nTables: " + names
+	}
 	if cause.UnmanagedNamespace {
 		body += "\n\n" + presentation.UnmanagedNamespaceAction(group.Namespace, environment, ui.CodeSpan)
 	}

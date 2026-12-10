@@ -312,7 +312,30 @@ func TestRenderPlanComment_IdenticalExemptionsAcrossNamespacesShareOneLine(t *te
 	out := RenderPlanComment(data)
 	assert.Equal(t, 1, strings.Count(out, "excluded by `ignore_tables`"))
 	assert.Contains(t, out, "ℹ️ Tables in 16 namespaces (`app_1`, `app_2`, `app_3`, and 13 more) excluded by `ignore_tables`: `schema_versions`\n")
-	assert.NotContains(t, out, "`app_4`")
+	assert.Contains(t, out, "<details>\n<summary>All 16 namespaces</summary>\n\n`app_1`, `app_2`, `app_3`, `app_4`, ",
+		"the line counts the namespaces it leaves unnamed, so every one is listed beneath it")
+	assert.Contains(t, out, ", `app_16`\n\n</details>")
+}
+
+// Three namespaces are all named on the line, so no list follows it.
+func TestRenderPlanComment_ThreeIdenticalExemptionsNeedNoNamespaceList(t *testing.T) {
+	out := RenderPlanComment(PlanCommentData{Database: "testapp", Environment: "staging", IsMySQL: true, ExemptTables: shardExemptions(3)})
+	assert.Contains(t, out, "ℹ️ Tables in 3 namespaces (`app_1`, `app_2`, `app_3`) excluded by `ignore_tables`: `schema_versions`\n")
+	assert.NotContains(t, out, "All 3 namespaces")
+}
+
+// When environments exempt different tables, each environment's disclosure
+// still merges the namespaces within it that exempt the same tables.
+func TestRenderMultiEnvPlanComment_DivergentEnvironmentsStillShareLinesWithinEach(t *testing.T) {
+	staging := PlanCommentData{Database: "testapp", Environment: "staging", IsMySQL: true, ExemptTables: shardExemptions(2)}
+	production := PlanCommentData{Database: "testapp", Environment: "production", IsMySQL: true, ExemptTables: shardExemptions(3)}
+	out := RenderMultiEnvPlanComment(MultiEnvPlanCommentData{
+		Database: "testapp", Environments: []string{"staging", "production"},
+		Plans: map[string]*PlanCommentData{"staging": &staging, "production": &production},
+	})
+	assert.Contains(t, out, "ℹ️ **Staging**: tables in 2 namespaces (`app_1`, `app_2`) excluded by `ignore_tables`: `schema_versions`\n")
+	assert.Contains(t, out, "ℹ️ **Production**: tables in 3 namespaces (`app_1`, `app_2`, `app_3`) excluded by `ignore_tables`: `schema_versions`\n")
+	assert.Equal(t, 2, strings.Count(out, "excluded by `ignore_tables`"))
 }
 
 // Namespaces that exempt different tables, or the same tables for a different
@@ -354,4 +377,18 @@ func TestRenderPlanComment_IdenticalLongExemptionsShareOneCollapsedBlock(t *test
 	out := RenderPlanComment(PlanCommentData{Database: "testapp", Environment: "staging", IsMySQL: true, ExemptTables: groups})
 	assert.Equal(t, 1, strings.Count(out, "<details>\n<summary>ℹ️ 6 tables in"))
 	assert.Contains(t, out, "6 tables in 2 namespaces (<code>app_1</code>, <code>app_2</code>) excluded by <code>ignore_tables</code>")
+}
+
+// A collapsed block shared by more namespaces than its summary names lists
+// every namespace in its body. Namespace names come from the catalog, so a
+// name that looks like markup stays inert in the HTML summary.
+func TestRenderPlanComment_CollapsedBlockListsEveryNamespace(t *testing.T) {
+	tables := []string{"t1", "t2", "t3", "t4", "t5", "t6"}
+	var groups []ExemptTablesData
+	for _, ns := range []string{"a</code><b>x", "app_2", "app_3", "app_4"} {
+		groups = append(groups, ExemptTablesData{Namespace: ns, Tables: tables, Reason: "ignore_tables"})
+	}
+	out := RenderPlanComment(PlanCommentData{Database: "testapp", Environment: "staging", IsMySQL: true, ExemptTables: groups})
+	assert.Contains(t, out, "6 tables in 4 namespaces (<code>a&lt;/code&gt;&lt;b&gt;x</code>, <code>app_2</code>, <code>app_3</code>, and 1 more)")
+	assert.Contains(t, out, "</summary>\n\nNamespaces: `a</code><b>x`, `app_2`, `app_3`, `app_4`\n\nTables: `t1`, ")
 }

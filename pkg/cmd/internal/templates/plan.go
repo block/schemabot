@@ -735,6 +735,9 @@ func WriteExemptTables(groups []*apitypes.ExemptTablesResponse, environment stri
 		if cause.UnmanagedNamespace {
 			fmt.Println("   " + presentation.UnmanagedNamespaceAction(group.Namespace, environment, strconv.Quote))
 		}
+		if presentation.ExemptNamespacesUnnamed(namespaces) {
+			fmt.Println("   Namespaces: " + strings.Join(namespaces, ", "))
+		}
 		wrote = true
 	}
 	if wrote {
