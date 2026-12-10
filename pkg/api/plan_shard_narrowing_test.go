@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
@@ -277,7 +279,7 @@ func TestRefuseHTTPApplyOfPullRequestShardNarrowing(t *testing.T) {
 	err := refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{viaHTTP: true})
 	var refusal *ShardNarrowingError
 	require.ErrorAs(t, err, &refusal)
-	assert.Equal(t, "Plan `plan-1` is narrowed to shard `-40` and belongs to pull request #42 in `octo/app`. Apply it with a comment on the pull request, which keeps the pull request's check blocked until every shard has the change.", refusal.Reason)
+	assert.Equal(t, "Plan `plan-1` is narrowed to shard `-40` and belongs to pull request #42 in `octo/app`. A pull request's plan cannot be applied to some of its shards yet, because nothing would keep the pull request's check blocked until every shard has the change. Plan it again for every shard.", refusal.Reason)
 
 	assert.NoError(t, refuseHTTPApplyOfPullRequestShardNarrowing(plan, ApplyRequest{}), "the pull request comment applies in process")
 
@@ -301,4 +303,74 @@ func TestRefuseShardNarrowedRollback(t *testing.T) {
 	assert.Equal(t, "Apply `apply-canary` changed only shard `-40`, so it cannot be rolled back. Undo the change in the schema files, then plan and apply it to the same shards.", err.Error())
 
 	assert.NoError(t, refuseShardNarrowedRollback(&storage.Apply{ApplyIdentifier: "apply-every-shard"}))
+}
+
+// shardedPaymentsPlan is a data plane's plan that changes users on shards -40
+// and 40-, stating whether its engine can apply it to some shards first.
+func shardedPaymentsPlan(appliesShardSubsets bool) *ternv1.PlanResponse {
+	alter := []*ternv1.TableChange{{
+		TableName: "users", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+		Ddl: "ALTER TABLE `users` ADD COLUMN `note` varchar(50)",
+	}}
+	return &ternv1.PlanResponse{
+		PlanId:              "plan-canary",
+		Changes:             []*ternv1.SchemaChange{{Namespace: "payments", TableChanges: alter}},
+		Shards:              []*ternv1.ShardPlan{{Shard: "-40", Namespace: "payments", Changes: alter}, {Shard: "40-", Namespace: "payments", Changes: alter}},
+		AppliesShardSubsets: appliesShardSubsets,
+	}
+}
+
+// A plan request narrowed to shard -40 runs through the plan handler. A data
+// plane that does not say its engine applies some shards first gets a 400 and
+// no plan is stored or returned; one that does gets a plan narrowed to -40.
+// A row already stored under the plan's identifier with another shard
+// narrowing is a different plan, so the request fails rather than taking it.
+func TestPlanHandlerNarrowsAPlanToShards(t *testing.T) {
+	request := PlanRequest{
+		Database:    "payments",
+		Environment: "staging",
+		Type:        storage.DatabaseTypeMySQL,
+		SchemaFiles: map[string]*ternv1.SchemaFiles{
+			"payments": {Files: map[string]string{"users.sql": "CREATE TABLE users (id bigint primary key, note varchar(50))"}},
+		},
+		Shards: []string{"-40"},
+	}
+
+	t.Run("engine does not apply shard subsets", func(t *testing.T) {
+		plans := &capturingPlanStore{}
+		rec := postJSON(t, withheldDropService(plans, &mockTernClient{planResp: shardedPaymentsPlan(false)}).handlePlan, "/api/plan", request)
+
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), apitypes.ErrCodeInvalidRequest)
+		assert.Contains(t, rec.Body.String(), "applies a schema change to every shard together")
+		assert.NotContains(t, rec.Body.String(), "plan-canary", "a refused plan returns no plan ID")
+		assert.Nil(t, plans.created, "a refused plan is not stored")
+	})
+
+	t.Run("engine applies shard subsets", func(t *testing.T) {
+		plans := &capturingPlanStore{}
+		rec := postJSON(t, withheldDropService(plans, &mockTernClient{planResp: shardedPaymentsPlan(true)}).handlePlan, "/api/plan", request)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp apitypes.PlanResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "plan-canary", resp.PlanID)
+		assert.Equal(t, []string{"-40"}, resp.NarrowedToShards)
+		require.NotNil(t, plans.created)
+		assert.Equal(t, []string{"-40"}, plans.created.NarrowedToShards)
+	})
+
+	t.Run("stored row with another shard narrowing", func(t *testing.T) {
+		plans := &capturingPlanStore{
+			mockPlanLookupStore: mockPlanLookupStore{plan: &storage.Plan{
+				PlanIdentifier: "plan-canary", Database: "payments", Environment: "staging",
+				NarrowedToShards: []string{"40-"},
+			}},
+			createErr: storage.ErrPlanIDExists,
+		}
+		_, err := withheldDropService(plans, &mockTernClient{planResp: shardedPaymentsPlan(true)}).ExecutePlan(t.Context(), request)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "plan plan-canary narrowed to shards [-40] collides with a stored plan narrowed to shards [40-]")
+	})
 }
