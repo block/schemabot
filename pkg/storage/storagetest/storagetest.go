@@ -88,6 +88,7 @@ var parityFamilies = []parityFamily{
 	{storageMethod: "MergeGateRequests", test: TestMergeGateRequests},
 	{storageMethod: "DriverPools", test: TestDriverPools},
 	{storageMethod: "ArtifactReleases", test: TestArtifactReleases},
+	{storageMethod: "PendingDrops", test: TestPendingDrops},
 	{storageMethod: "WriteCutoff", test: TestWriteCutoff},
 }
 

@@ -18,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
 	"github.com/block/schemabot/pkg/glyph"
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -399,7 +398,7 @@ func initUnmanagedSummary(objects []initUnmanagedObject) string {
 	}
 	for _, namespace := range namespaces {
 		for _, line := range templates.UnmanagedObjectLines(byNamespace[namespace]) {
-			fmt.Fprintf(&b, "    %s: %s\n", presentation.StripControlText(namespace), line)
+			fmt.Fprintf(&b, "    %s: %s\n", ui.StripControlText(namespace), line)
 		}
 	}
 	b.WriteString("\n")
@@ -416,7 +415,7 @@ func initSkippedSummary(skipped []initSkippedTable) string {
 	fmt.Fprintf(&b, "  %s  Not managed: %d %s no schema file, so schemabot.yaml lists %s in ignore_tables:\n",
 		glyph.Attention, len(skipped), ui.PluralizeLabel("table has", "tables have", len(skipped)), ui.PluralizeLabel("it", "them", len(skipped)))
 	for _, table := range skipped {
-		fmt.Fprintf(&b, "    %s.%s: %s\n", presentation.StripControlText(table.Namespace), presentation.StripControlText(table.Table), table.Reason)
+		fmt.Fprintf(&b, "    %s.%s: %s\n", ui.StripControlText(table.Namespace), ui.StripControlText(table.Table), table.Reason)
 	}
 	b.WriteString("\n")
 	return b.String()
