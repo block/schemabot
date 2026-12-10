@@ -2,9 +2,7 @@ package pendingdrops
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,10 +16,13 @@ import (
 	"github.com/block/schemabot/pkg/postgresconn"
 )
 
-const (
-	lockNamePrefix = "schemabot_pending_drops_"
-	lockHashLen    = 16
-)
+// serverLockName is the cleanup lock, one name for the whole server. The
+// pending drops database belongs to the server, not to any one SchemaBot
+// database, and a cleaner for one database drops every expired copy in it, so
+// every cleaner and every restore on the server takes this one lock. A MySQL
+// named lock is held across the whole server, so the name needs no server in
+// it.
+const serverLockName = "schemabot_pending_drops"
 
 // Target is one database the cleaner inspects. The DSN must be resolved
 // (no secret references) and reachable from this process.
@@ -145,7 +146,7 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	}
 	defer utils.CloseAndLog(conn)
 
-	lockName := targetLockName(target)
+	lockName := serverLockName
 	acquired, err := target.Locker.Acquire(ctx, conn, lockName, 0)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
@@ -381,11 +382,6 @@ func (c *Cleaner) pruneQuarantineLog(ctx context.Context, conn *sql.Conn, target
 		pruned++
 	}
 	return pruned, nil
-}
-
-func targetLockName(target Target) string {
-	sum := sha256.Sum256([]byte(target.Database + "\x00" + target.Environment))
-	return lockNamePrefix + hex.EncodeToString(sum[:])[:lockHashLen]
 }
 
 func pendingDropsDatabaseExists(ctx context.Context, conn *sql.Conn) (bool, error) {

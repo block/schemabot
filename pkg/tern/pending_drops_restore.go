@@ -103,11 +103,20 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 	if err != nil {
 		return nil, fmt.Errorf("identify the server of database %s to restore pending drop %s: %w", c.config.Database, req.GetDropId(), err)
 	}
+	schemas, err := c.restoreSchemas(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the schemas database %s serves to restore pending drop %s: %w", c.config.Database, req.GetDropId(), err)
+	}
+	if len(schemas) == 0 {
+		// An empty list would let the restore write into any schema, so a
+		// target that serves none restores nothing.
+		return nil, fmt.Errorf("restore pending drop %s for database %s: the target serves no schema to restore into", req.GetDropId(), c.config.Database)
+	}
 	result, err := pendingdrops.Restore(ctx, db, c.logger, pendingdrops.RestoreRequest{
 		Database:    c.config.Database,
 		Environment: req.GetEnvironment(),
 		DropID:      req.GetDropId(),
-		Schemas:     c.restoreSchemas(),
+		Schemas:     schemas,
 		CheckOnly:   req.GetCheckOnly(),
 		Tables:      req.GetTables(),
 	})
@@ -125,33 +134,43 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
 			"restored", len(result.Copies), "failed_table", failed, "error", err)
 		return &ternv1.RestorePendingDropResponse{
-			Copies:         pendingDropCopiesProto(result.Copies),
-			Incomplete:     true,
-			FailedTable:    failed,
-			LogRecordsKept: result.LogRecordsKept,
-			ServerIdentity: serverIdentity,
+			Copies:          pendingDropCopiesProto(result.Copies),
+			Incomplete:      true,
+			FailedTable:     failed,
+			LogRecordsKept:  result.LogRecordsKept,
+			ServerIdentity:  serverIdentity,
+			AlreadyRestored: pendingDropCopiesProto(result.AlreadyRestored),
 		}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetDropId(), c.config.Database, err)
 	}
 	return &ternv1.RestorePendingDropResponse{
-		Copies:         pendingDropCopiesProto(result.Copies),
-		LogRecordsKept: result.LogRecordsKept,
-		ServerIdentity: serverIdentity,
+		Copies:          pendingDropCopiesProto(result.Copies),
+		LogRecordsKept:  result.LogRecordsKept,
+		ServerIdentity:  serverIdentity,
+		AlreadyRestored: pendingDropCopiesProto(result.AlreadyRestored),
 	}, nil
 }
 
 // restoreSchemas returns the source schemas a restore on this target may
-// write into: with schema overrides, the physical schemas they map to, since
-// the quarantine log proves where a copy came from, not that this target may
-// write there. A target without overrides serves the schemas as they are
-// named, so any.
-func (c *LocalClient) restoreSchemas() []string {
-	if len(c.config.SchemaOverrides) == 0 {
-		return nil
+// write into, which are the schemas the target serves, since the quarantine
+// log proves where a copy came from, not that this target may write there.
+// With schema overrides they are the physical schemas the overrides map to.
+// Without them they are the ones a pull reads: the database the DSN names, or
+// else every schema the target's session can see.
+func (c *LocalClient) restoreSchemas(ctx context.Context) ([]string, error) {
+	if len(c.config.SchemaOverrides) > 0 {
+		return slices.Sorted(maps.Values(c.config.SchemaOverrides)), nil
 	}
-	return slices.Sorted(maps.Values(c.config.SchemaOverrides))
+	database, err := mysqlDSNDatabase(c.config.TargetDSN)
+	if err != nil {
+		return nil, fmt.Errorf("inspect the target DSN of database %s: %w", c.config.Database, err)
+	}
+	if database != "" {
+		return []string{database}, nil
+	}
+	return c.listMySQLPullNamespaces(ctx, c.config.TargetDSN)
 }
 
 func pendingDropCopiesProto(copies []pendingdrops.Copy) []*ternv1.PendingDropCopy {
@@ -204,13 +223,14 @@ func (c *GRPCClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restore
 func (s *Server) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
 	resp, err := RestorePendingDropWith(ctx, s.client, req)
 	if err != nil {
-		code := codes.Internal
-		if errors.Is(err, ErrPendingDropsUnsupported) {
-			code = codes.FailedPrecondition
-		}
 		s.logger.WarnContext(ctx, "restore pending drop failed",
 			"database", req.GetDatabase(), "environment", req.GetEnvironment(), "target", req.GetTarget(), "drop_id", req.GetDropId(), "error", err)
-		return nil, status.Error(code, err.Error())
+		if errors.Is(err, ErrPendingDropsUnsupported) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		// The raw error can name the server's address, account, or driver
+		// internals, so the caller is told only where to look.
+		return nil, status.Error(codes.Internal, "restore pending drop failed; see data plane logs")
 	}
 	return resp, nil
 }

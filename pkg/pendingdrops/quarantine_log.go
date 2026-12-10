@@ -35,6 +35,7 @@ const createLogTableSQL = "CREATE TABLE IF NOT EXISTS `" + Database + "`.`" + Lo
 	"`apply_identifier` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, " +
 	"`quarantined_at` datetime(3) NOT NULL, " +
 	"`" + dropIdentifierColumn + "` " + dropIdentifierColumnType + ", " +
+	"`" + statusColumn + "` " + statusColumnType + ", " +
 	"PRIMARY KEY (`quarantine_table`), " +
 	"KEY `" + dropIdentifierIndex + "` (`" + dropIdentifierColumn + "`), " +
 	"KEY `idx_apply_source` (`apply_identifier`, `source_schema`, `source_table`)" +
@@ -44,20 +45,39 @@ const createLogTableSQL = "CREATE TABLE IF NOT EXISTS `" + Database + "`.`" + Lo
 // same on every target the apply ran on (engine.PendingDropID). It names the
 // drop, not the record, so it is indexed rather than unique: every attempt of
 // the apply records its own destination under it, and two targets that share
-// a server under physical schemas of their own each record theirs. A log
-// created before it existed gains it on its next write (see ensureLogTable),
-// which also gives each record already in it the identifier its own columns
-// derive.
+// a server under physical schemas of their own each record theirs. The
+// status is quarantined until a restore marks it restoring before it renames
+// the copy back and restored after (see Restore), so a record whose copy is
+// gone says whether a restore moved it. A log created before either existed
+// gains both on its next write (see
+// ensureLogTable), which also gives each record already in it the identifier
+// its own columns derive.
 const (
 	dropIdentifierColumn     = "drop_identifier"
 	dropIdentifierIndex      = "idx_drop_identifier"
 	dropIdentifierColumnType = "varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL"
+	statusColumn             = "status"
+	statusColumnType         = "varchar(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '" + statusQuarantined + "'"
+)
+
+// The statuses a record moves through.
+const (
+	// statusQuarantined is a copy no restore has marked.
+	statusQuarantined = "quarantined"
+	// statusRestoring is set before the rename. A record that still
+	// says it once its copy is gone and the source table is back is a rename
+	// that landed and was not marked after.
+	statusRestoring = "restoring"
+	// statusRestored is set after the rename.
+	statusRestored = "restored"
 )
 
 // upgradeLogSQL brings a log created before drop identifiers up to the current
-// shape in one statement, so a log never has the identifier without its index.
+// shape in one statement, so a log never has some of the columns without the
+// others, or the identifier without its index.
 const upgradeLogSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
 	"ADD COLUMN `" + dropIdentifierColumn + "` " + dropIdentifierColumnType + ", " +
+	"ADD COLUMN `" + statusColumn + "` " + statusColumnType + ", " +
 	"ADD KEY `" + dropIdentifierIndex + "` (`" + dropIdentifierColumn + "`)"
 
 // erDupFieldName is ER_DUP_FIELDNAME, what the server returns when another
@@ -126,8 +146,8 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 }
 
 // ensureLogTable creates the pending drops database and the quarantine log
-// when they are missing, adds drop identifiers to a log created before they
-// existed, and gives every record that has no identifier the one its columns
+// when they are missing, adds drop identifiers and statuses to a log
+// created before they existed, and gives every record that has no identifier the one its columns
 // derive. Each statement runs through ExecKillOnCancel, so a stopped schema
 // change leaves none of them queued on the server to take effect after it
 // exits.
@@ -141,8 +161,8 @@ func ensureLogTable(ctx context.Context, db *sql.DB, logger *slog.Logger) error 
 	return upgradeLog(ctx, db, logger)
 }
 
-// upgradeLog adds drop identifiers to a quarantine log created before they
-// existed, and gives every record that has no identifier the one its columns
+// upgradeLog adds drop identifiers and statuses to a quarantine log
+// created before they existed, and gives every record that has no identifier the one its columns
 // derive. The log must exist.
 func upgradeLog(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 	hasDropID, err := logHasDropIdentifier(ctx, db)
@@ -150,7 +170,7 @@ func upgradeLog(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 		return err
 	}
 	if !hasDropID {
-		logger.Info("pending drops: adding drop identifiers to a quarantine log created before they existed",
+		logger.Info("pending drops: adding drop identifiers and statuses to a quarantine log created before they existed",
 			"quarantine_log", Database+"."+LogTable)
 		err = dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(upgradeLogSQL))
 		if mysqlerr.Is(err, erDupFieldName) {
@@ -158,7 +178,7 @@ func upgradeLog(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 			logger.Info("pending drops: another writer upgraded the quarantine log first",
 				"quarantine_log", Database+"."+LogTable)
 		} else if err != nil {
-			return fmt.Errorf("add %s to %s.%s: %w", dropIdentifierColumn, Database, LogTable, err)
+			return fmt.Errorf("add %s and %s to %s.%s: %w", dropIdentifierColumn, statusColumn, Database, LogTable, err)
 		}
 	}
 	return identifyUnidentifiedRecords(ctx, db, logger)
@@ -249,8 +269,9 @@ func (r unidentifiedRecord) dropID() string {
 }
 
 // logHasDropIdentifier reports whether the quarantine log has the drop
-// identifier column. A log created before it existed lacks it until its next
-// write adds it, so a reader that selects it checks first.
+// identifier column, and with it the status, which the same statement
+// adds. A log created before they existed lacks both until its next write
+// adds them, so a reader that selects them checks first.
 func logHasDropIdentifier(ctx context.Context, q rowQuerier) (bool, error) {
 	var found int
 	err := q.QueryRowContext(ctx,

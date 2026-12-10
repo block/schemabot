@@ -17,7 +17,7 @@ import (
 )
 
 // restoreLockWait is how long a restore waits for a cleanup pass on the same
-// database and environment to finish before refusing. A pass is a few
+// server to finish before refusing. A pass is a few
 // metadata statements, so waiting longer means the cleaner is stuck rather
 // than busy. Tests shorten it.
 var restoreLockWait = 10 * time.Second
@@ -42,7 +42,7 @@ var (
 	// so the rename would fail and the existing table must be dealt with
 	// first.
 	ErrSourceTableExists = errors.New("a table with the source name already exists")
-	// ErrCleanupRunning means a cleanup pass held the database's cleanup lock
+	// ErrCleanupRunning means a cleanup pass held the server's cleanup lock
 	// for the whole wait.
 	ErrCleanupRunning = errors.New("a pending drops cleanup pass is running")
 )
@@ -70,7 +70,7 @@ func (e *RefusedError) Unwrap() error { return e.Reason }
 // be restored.
 type RestoreRequest struct {
 	// Database and Environment are the SchemaBot database and environment
-	// whose cleanup lock the restore takes.
+	// the restore is for, which its logs name.
 	Database    string
 	Environment string
 	// DropID names the drop.
@@ -101,18 +101,28 @@ type RestoreResult struct {
 	// Failed is the copy whose rename failed, when Incomplete.
 	Failed Copy
 	// LogRecordsKept names the restored copies whose quarantine log records
-	// could not be deleted. Those tables are restored, and the cleaner
-	// deletes the records once they are past retention.
+	// could not be marked restored. Those tables are restored, their records
+	// still say restoring, which a later restore reads as restored, and the
+	// cleaner deletes the records once they are past retention.
 	LogRecordsKept []string
+	// AlreadyRestored are the copies of the drop in the request's schemas
+	// that an earlier restore renamed back: the copy is gone and its record
+	// says so. A retry after a lost response or a crash between a rename and
+	// its mark reports them here, so it can tell them from copies the cleaner
+	// dropped, which leave ErrCopyNotFound.
+	AlreadyRestored []Copy
 }
 
 // Restore renames the copies of a drop in the request's schemas back to the
-// tables the quarantine log records they came from, and deletes their records.
-// It holds the database's cleanup lock throughout, so a cleanup pass cannot
-// drop a copy between the checks and the renames. It checks every copy before
-// it renames any, and refuses, changing nothing, when the server holds no
-// copy, a schema holds two, the copies are not the ones the caller checked, a
-// source schema is gone, or a table already holds a source name.
+// tables the quarantine log records they came from. It marks each record
+// restoring before the rename and restored after, so a record whose copy is
+// gone says whether a restore moved it. It holds the server's cleanup lock
+// throughout, the one every cleaner on the server takes, so no cleanup pass
+// can drop a copy between the checks and the renames. It checks every copy
+// before it renames any, and refuses, changing nothing, when the server holds
+// no copy and no record of a restore, a schema holds two, the copies are not
+// the ones the caller checked, a source schema is gone, or a table already
+// holds a source name.
 //
 // It does not know about applies. A caller must make sure no apply on the
 // database can run while it restores, because a DROP phase that resumes
@@ -128,7 +138,7 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 	defer utils.CloseAndLog(conn)
 
 	locker := namedlock.MySQL{}
-	lockName := targetLockName(Target{Database: req.Database, Environment: req.Environment})
+	lockName := serverLockName
 	acquired, err := locker.Acquire(ctx, conn, lockName, restoreLockWait)
 	if err != nil {
 		return nil, fmt.Errorf("acquire pending drops cleanup lock %s to restore %s: %w", lockName, req.DropID, err)
@@ -138,16 +148,29 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 	}
 	defer releaseRestoreLock(ctx, logger, conn, locker, lockName, req)
 
-	copies, err := checkRestorable(ctx, db, logger, req)
+	copies, landed, err := checkRestorable(ctx, db, logger, req)
 	if err != nil {
 		return nil, err
 	}
 	if req.CheckOnly {
-		return &RestoreResult{Copies: copies}, nil
+		return &RestoreResult{Copies: copies, AlreadyRestored: landed.copies}, nil
 	}
 
-	result := &RestoreResult{}
+	result := &RestoreResult{AlreadyRestored: landed.copies}
+	for _, table := range landed.unmarked {
+		// The rename landed and the mark after it did not, so it is made now.
+		// A failure leaves the record saying restoring, which reads the same.
+		if err := markRestoreState(ctx, db, logger, table, statusRestored); err != nil {
+			logger.Warn("pending drops: could not mark a quarantine log record restored after its rename landed; a later restore reads it the same",
+				"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", table, "error", err)
+		}
+	}
 	for _, copied := range copies {
+		if err := markRestoreState(ctx, db, logger, copied.Table, statusRestoring); err != nil {
+			result.Incomplete = true
+			result.Failed = copied
+			return result, fmt.Errorf("mark the record of %s.%s restoring: %w", Database, copied.Table, err)
+		}
 		// RENAME TABLE refuses on its own when the destination exists, so a
 		// table created after the check fails the rename instead of being
 		// replaced.
@@ -167,8 +190,8 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 			"apply_id", copied.ApplyIdentifier,
 		)
 		result.Copies = append(result.Copies, copied)
-		if _, err := conn.ExecContext(ctx, "DELETE FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?", copied.Table); err != nil {
-			logger.Warn("pending drops: restored a table but could not delete its quarantine log record; the cleaner deletes it after retention",
+		if err := markRestoreState(ctx, db, logger, copied.Table, statusRestored); err != nil {
+			logger.Warn("pending drops: restored a table but could not mark its quarantine log record restored; it still says restoring, which a later restore reads the same",
 				"database", req.Database,
 				"environment", req.Environment,
 				"drop_id", req.DropID,
@@ -183,18 +206,18 @@ func Restore(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRe
 
 // checkRestorable reads the drop's copies under the cleanup lock and returns
 // the ones in the request's schemas when every precondition of renaming each
-// back holds.
-func checkRestorable(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRequest) ([]Copy, error) {
+// back holds, with the copies an earlier restore already renamed back.
+func checkRestorable(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRequest) ([]Copy, landedRestores, error) {
 	all, err := List(ctx, db)
 	if err != nil {
-		return nil, fmt.Errorf("list the copies of %s: %w", req.DropID, err)
+		return nil, landedRestores{}, fmt.Errorf("list the copies of %s: %w", req.DropID, err)
 	}
 	var copies []Copy
 	for _, copied := range all {
 		if copied.DropID != req.DropID {
 			continue
 		}
-		if len(req.Schemas) > 0 && !slices.Contains(req.Schemas, copied.SourceSchema) {
+		if !restoreCovers(req, copied.SourceSchema) {
 			logger.Info("pending drops: leaving a copy of the drop from a schema this restore does not cover",
 				"database", req.Database, "environment", req.Environment, "drop_id", req.DropID,
 				"quarantine_table", copied.Table, "source_schema", copied.SourceSchema, "schemas", req.Schemas)
@@ -202,19 +225,21 @@ func checkRestorable(ctx context.Context, db *sql.DB, logger *slog.Logger, req R
 		}
 		copies = append(copies, copied)
 	}
-	if len(copies) == 0 {
-		return nil, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Reason: ErrCopyNotFound})
+	landed, err := restoredCopies(ctx, db, logger, req)
+	if err != nil {
+		return nil, landedRestores{}, err
+	}
+	if len(copies) == 0 && len(landed.copies) == 0 {
+		return nil, landedRestores{}, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Reason: ErrCopyNotFound})
 	}
 	slices.SortFunc(copies, func(a, b Copy) int { return strings.Compare(a.Table, b.Table) })
 
-	for i := 1; i < len(copies); i++ {
-		if copies[i].SourceSchema == copies[i-1].SourceSchema {
-			return nil, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Copy: copies[i], Reason: ErrDuplicateCopies})
-		}
+	if duplicate, found := secondCopyInASchema(copies); found {
+		return nil, landedRestores{}, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Copy: duplicate, Reason: ErrDuplicateCopies})
 	}
 	if !req.CheckOnly {
-		if err := checkSameCopies(req, copies); err != nil {
-			return nil, err
+		if err := checkSameCopies(req, copies, landed.copies); err != nil {
+			return nil, landedRestores{}, err
 		}
 	}
 
@@ -222,46 +247,177 @@ func checkRestorable(ctx context.Context, db *sql.DB, logger *slog.Logger, req R
 		var found int
 		err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?", copied.SourceSchema).Scan(&found)
 		if err != nil {
-			return nil, fmt.Errorf("look up schema %s: %w", copied.SourceSchema, err)
+			return nil, landedRestores{}, fmt.Errorf("look up schema %s: %w", copied.SourceSchema, err)
 		}
 		if found == 0 {
-			return nil, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Copy: copied, Reason: ErrSourceSchemaMissing})
+			return nil, landedRestores{}, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Copy: copied, Reason: ErrSourceSchemaMissing})
 		}
-		err = db.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
-			copied.SourceSchema, copied.SourceTable).Scan(&found)
+		exists, err := serverHasTable(ctx, db, copied.SourceSchema, copied.SourceTable)
 		if err != nil {
-			return nil, fmt.Errorf("look up %s.%s: %w", copied.SourceSchema, copied.SourceTable, err)
+			return nil, landedRestores{}, err
 		}
-		if found > 0 {
-			return nil, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Copy: copied, Reason: ErrSourceTableExists})
+		if exists {
+			return nil, landedRestores{}, fmt.Errorf("restore %s: %w", req.DropID, &RefusedError{Copy: copied, Reason: ErrSourceTableExists})
 		}
 	}
-	return copies, nil
+	return copies, landed, nil
 }
 
-// checkSameCopies refuses a restore whose checked copies are not exactly the
-// drop's copies now, so it never renames a copy no check saw.
-func checkSameCopies(req RestoreRequest, copies []Copy) error {
-	now := make([]string, 0, len(copies))
+// restoreCovers reports whether the restore may write into schema.
+func restoreCovers(req RestoreRequest, schema string) bool {
+	return len(req.Schemas) == 0 || slices.Contains(req.Schemas, schema)
+}
+
+// secondCopyInASchema returns a copy from a schema another copy of the drop
+// also came from, whatever order the copies are in, so a stale copy an
+// earlier attempt of the apply left is never the one restored.
+func secondCopyInASchema(copies []Copy) (Copy, bool) {
+	seen := make(map[string]bool, len(copies))
 	for _, copied := range copies {
-		now = append(now, strings.ToLower(copied.Table))
+		if seen[copied.SourceSchema] {
+			return copied, true
+		}
+		seen[copied.SourceSchema] = true
 	}
-	slices.Sort(now)
+	return Copy{}, false
+}
+
+// landedRestores are the copies of a drop an earlier restore renamed back.
+type landedRestores struct {
+	copies []Copy
+	// unmarked are the quarantine tables of the ones whose records still say
+	// restoring: the rename landed and the mark after it did not.
+	unmarked []string
+}
+
+// restoredCopies reads the records of the drop that a restore marked, and
+// returns the ones whose rename landed: a record marked restored, or one
+// still marked restoring whose copy is gone and whose source table is back.
+// A record marked restoring whose copy is still there is a rename that did
+// not land, and List returns that copy for the restore to rename.
+func restoredCopies(ctx context.Context, db *sql.DB, logger *slog.Logger, req RestoreRequest) (landedRestores, error) {
+	hasDropID, err := logHasDropIdentifier(ctx, db)
+	if err != nil {
+		return landedRestores{}, err
+	}
+	if !hasDropID {
+		logger.Debug("pending drops: the quarantine log has no statuses, so no restore has marked a record",
+			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID)
+		return landedRestores{}, nil
+	}
+	rows, err := db.QueryContext(ctx,
+		"SELECT quarantine_table, source_schema, source_table, apply_identifier, quarantined_at, "+statusColumn+
+			" FROM `"+Database+"`.`"+LogTable+"` WHERE "+dropIdentifierColumn+" = ? AND "+statusColumn+" IN (?, ?) ORDER BY quarantine_table",
+		req.DropID, statusRestoring, statusRestored)
+	if err != nil {
+		return landedRestores{}, fmt.Errorf("read the restored records of %s: %w", req.DropID, err)
+	}
+	type marked struct {
+		copied Copy
+		state  string
+	}
+	var records []marked
+	for rows.Next() {
+		var record marked
+		if err := rows.Scan(&record.copied.Table, &record.copied.SourceSchema, &record.copied.SourceTable,
+			&record.copied.ApplyIdentifier, &record.copied.QuarantinedAt, &record.state); err != nil {
+			utils.CloseAndLog(rows)
+			return landedRestores{}, fmt.Errorf("scan a restored record of %s: %w", req.DropID, err)
+		}
+		record.copied.DropID = req.DropID
+		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		utils.CloseAndLog(rows)
+		return landedRestores{}, fmt.Errorf("read the restored records of %s: %w", req.DropID, err)
+	}
+	utils.CloseAndLog(rows)
+
+	var landed landedRestores
+	for _, record := range records {
+		attrs := []any{"database", req.Database, "environment", req.Environment, "drop_id", req.DropID,
+			"quarantine_table", record.copied.Table, "source_schema", record.copied.SourceSchema, "status", record.state}
+		if !restoreCovers(req, record.copied.SourceSchema) {
+			logger.Debug("pending drops: leaving a restored record from a schema this restore does not cover", attrs...)
+			continue
+		}
+		copyThere, err := serverHasTable(ctx, db, Database, record.copied.Table)
+		if err != nil {
+			return landedRestores{}, err
+		}
+		if copyThere {
+			logger.Info("pending drops: a record says restoring but its copy is still quarantined, so the rename did not land", attrs...)
+			continue
+		}
+		if record.state == statusRestored {
+			landed.copies = append(landed.copies, record.copied)
+			continue
+		}
+		sourceBack, err := serverHasTable(ctx, db, record.copied.SourceSchema, record.copied.SourceTable)
+		if err != nil {
+			return landedRestores{}, err
+		}
+		if !sourceBack {
+			logger.Warn("pending drops: a record says restoring, but its copy is gone and its source table is not back, so the copy was lost outside a restore", attrs...)
+			continue
+		}
+		landed.copies = append(landed.copies, record.copied)
+		landed.unmarked = append(landed.unmarked, record.copied.Table)
+	}
+	return landed, nil
+}
+
+// markRestoreState sets the status of the record of the copy named
+// table.
+func markRestoreState(ctx context.Context, db *sql.DB, logger *slog.Logger, table, state string) error {
+	if err := dbconn.ExecKillOnCancel(ctx, db, logger,
+		"UPDATE %n.%n SET "+statusColumn+" = %? WHERE quarantine_table = %?",
+		Database, LogTable, state, table); err != nil {
+		return fmt.Errorf("mark the %s.%s record of %s %s: %w", Database, LogTable, table, state, err)
+	}
+	return nil
+}
+
+// serverHasTable reports whether schema.table exists on the server.
+func serverHasTable(ctx context.Context, db *sql.DB, schema, table string) (bool, error) {
+	var found int
+	err := db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+		schema, table).Scan(&found)
+	if err != nil {
+		return false, fmt.Errorf("look up %s.%s: %w", schema, table, err)
+	}
+	return found > 0, nil
+}
+
+// checkSameCopies refuses a restore whose checked copies are not the drop's
+// copies now, so it never renames a copy no check saw. Every copy still
+// quarantined must have been checked, and every checked copy must still be
+// quarantined or already restored, which a retry of a restore that renamed
+// some of them finds.
+func checkSameCopies(req RestoreRequest, copies, landed []Copy) error {
 	checked := make([]string, 0, len(req.Tables))
 	for _, table := range req.Tables {
 		checked = append(checked, strings.ToLower(table))
 	}
 	slices.Sort(checked)
-	if slices.Equal(now, checked) {
-		return nil
-	}
+	known := make([]string, 0, len(copies)+len(landed))
 	for _, copied := range copies {
 		if !slices.Contains(checked, strings.ToLower(copied.Table)) {
 			return fmt.Errorf("restore %s: checked %v: %w", req.DropID, req.Tables, &RefusedError{Copy: copied, Reason: ErrCopyChanged})
 		}
+		known = append(known, strings.ToLower(copied.Table))
 	}
-	return fmt.Errorf("restore %s: checked %v, the drop's copies are now %v: %w", req.DropID, req.Tables, now, &RefusedError{Reason: ErrCopyChanged})
+	for _, copied := range landed {
+		known = append(known, strings.ToLower(copied.Table))
+	}
+	for _, table := range checked {
+		if !slices.Contains(known, table) {
+			slices.Sort(known)
+			return fmt.Errorf("restore %s: checked %v, the drop's copies are now %v: %w", req.DropID, req.Tables, known, &RefusedError{Reason: ErrCopyChanged})
+		}
+	}
+	return nil
 }
 
 func releaseRestoreLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, req RestoreRequest) {
