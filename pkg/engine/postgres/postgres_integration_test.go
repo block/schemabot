@@ -2512,7 +2512,7 @@ func TestEngineApplyRefusedByAnEventTriggerFailsAtOnce(t *testing.T) {
 	failed := awaitPostgresProgress(t, eng, "accounts")
 	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
 	assert.False(t, failed.Retryable, "the trigger refuses the statement the same way on every retry")
-	assert.Equal(t, `a trigger or function in the database refused the statement on "accounts" (SQLSTATE P0001); `+
+	assert.Equal(t, `a trigger or function in the database refused the statement on "public"."accounts" (SQLSTATE P0001); `+
 		`its message is in the server log; change or disable it, then apply again`, failed.ErrorMessage)
 	assert.NotContains(t, failed.ErrorMessage, "DBA policy")
 }
@@ -2542,7 +2542,7 @@ func TestEngineApplyColumnAddOnATableAtTheColumnLimitFailsAtOnce(t *testing.T) {
 	failed := awaitPostgresProgress(t, eng, "events")
 	require.Equal(t, engine.StateFailed, failed.State, "progress: %+v", failed)
 	assert.False(t, failed.Retryable, "the table stays at the limit until someone rebuilds it")
-	assert.Equal(t, `"events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
+	assert.Equal(t, `"public"."events", or one of its partitions or child tables, has reached PostgreSQL's limit of 1,600 columns, which counts dropped columns until the table is rebuilt (SQLSTATE 54011); `+
 		`copy whichever table is full into a new one to reclaim them (VACUUM FULL does not), then apply again`, failed.ErrorMessage)
 }
 

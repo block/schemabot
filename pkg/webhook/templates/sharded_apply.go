@@ -848,7 +848,7 @@ func shardedTableStatusPhrase(status string) string {
 	case state.Task.Failed:
 		return glyph.Failed + " Failed"
 	case state.Task.FailedRetryable:
-		return "🔄 Interrupted — retrying automatically"
+		return presentation.InterruptedRetryingLabel
 	case state.Task.Stopped:
 		return "⏹️ Stopped"
 	case state.Task.Cancelled:

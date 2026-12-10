@@ -464,6 +464,86 @@ func TestQuotaReserveIgnoresUnusableQuotaReports(t *testing.T) {
 	})
 }
 
+// A 5xx server error or 401 response can carry GitHub's unauthenticated
+// IP-bucket headers (limit 60, remaining 60) with a later reset time than the
+// installation's real window. The reserve must ignore those responses so they
+// neither arm the reserve nor pin it to the later reset window, while 403 and
+// 429 primary quota errors still arm the reserve.
+func TestQuotaReserveIgnoresUntrustworthyStatusResponses(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	installReset := now.Add(30 * time.Minute)
+	fallbackReset := now.Add(time.Hour)
+
+	observeStatus := func(rt *quotaReserveTransport, statusCode int, remaining string, resetAt time.Time) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.github.com/rate_limit", nil)
+		resp := &http.Response{StatusCode: statusCode, Header: http.Header{}}
+		resp.Header.Set(headerRateLimitResource, "core")
+		resp.Header.Set(headerRateLimitRemaining, remaining)
+		resp.Header.Set(headerRateLimitReset, strconv.FormatInt(resetAt.Unix(), 10))
+		rt.observe(req, resp)
+	}
+
+	for _, statusCode := range []int{
+		http.StatusUnauthorized,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+	} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			t.Run("cold start does not arm reserve", func(t *testing.T) {
+				rt, ok := newQuotaReserveTransport(http.DefaultTransport, 100, 42, nil).(*quotaReserveTransport)
+				require.True(t, ok)
+				rt.now = func() time.Time { return now }
+
+				observeStatus(rt, statusCode, "60", fallbackReset)
+				refusal, _ := rt.admit(metrics.GitHubOperationFetchFileContent, true)
+				assert.Nil(t, refusal, "untrustworthy %d response on cold start must not arm the reserve", statusCode)
+
+				// A real exhaustion report in an earlier reset window still takes effect.
+				observeStatus(rt, http.StatusForbidden, "0", installReset)
+				refusal, _ = rt.admit(metrics.GitHubOperationFetchFileContent, true)
+				require.NotNil(t, refusal)
+				assert.Zero(t, refusal.Remaining)
+				assert.True(t, installReset.Equal(refusal.ResetAt))
+			})
+
+			t.Run("does not overwrite existing window", func(t *testing.T) {
+				rt, ok := newQuotaReserveTransport(http.DefaultTransport, 100, 42, nil).(*quotaReserveTransport)
+				require.True(t, ok)
+				rt.now = func() time.Time { return now }
+
+				// Establish the installation's real window, then feed the untrustworthy
+				// response with remaining below reserve and a later reset window.
+				observeStatus(rt, http.StatusOK, "49620", installReset)
+				observeStatus(rt, statusCode, "60", fallbackReset)
+
+				refusal, _ := rt.admit(metrics.GitHubOperationFetchFileContent, true)
+				assert.Nil(t, refusal, "untrustworthy %d response must not arm the reserve", statusCode)
+
+				// A real exhaustion report in the installation's earlier reset window
+				// still takes effect (the later fallback reset was not stored).
+				observeStatus(rt, http.StatusForbidden, "0", installReset)
+				refusal, _ = rt.admit(metrics.GitHubOperationFetchFileContent, true)
+				require.NotNil(t, refusal)
+				assert.Zero(t, refusal.Remaining)
+				assert.True(t, installReset.Equal(refusal.ResetAt))
+			})
+		})
+	}
+
+	t.Run("429 primary quota exhaustion arms reserve", func(t *testing.T) {
+		rt, ok := newQuotaReserveTransport(http.DefaultTransport, 100, 42, nil).(*quotaReserveTransport)
+		require.True(t, ok)
+		rt.now = func() time.Time { return now }
+
+		observeStatus(rt, http.StatusTooManyRequests, "0", installReset)
+		refusal, _ := rt.admit(metrics.GitHubOperationFetchFileContent, true)
+		require.NotNil(t, refusal)
+		assert.Zero(t, refusal.Remaining)
+		assert.True(t, installReset.Equal(refusal.ResetAt))
+	})
+}
+
 // Concurrent reads that start before any of them is answered all see the same
 // reported count, so the reserve also subtracts the requests in flight. Two
 // requests above the reserve, eight concurrent tree reads send two and refuse

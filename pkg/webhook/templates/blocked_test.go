@@ -6,7 +6,6 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
-	"github.com/block/schemabot/pkg/presentation"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -75,7 +74,6 @@ func TestRenderPlanComment_BlockedShownOnPlanAndApply(t *testing.T) {
 	plan := RenderPlanComment(data)
 	assert.Contains(t, plan, "⛔ **Cannot apply**: 1 change the engine refuses to execute")
 	assert.Contains(t, plan, "`users`: dropping primary key is not supported")
-	assert.Contains(t, plan, "An apply will fail on these statements.")
 
 	data.IsLocked = true
 	apply := RenderPlanComment(data)
@@ -132,7 +130,6 @@ func TestRenderPlanComment_BlockedForeignKey(t *testing.T) {
 
 	assert.Contains(t, out, "⛔ **Cannot apply**: 1 change the engine refuses to execute")
 	assert.Contains(t, out, "`orders`: adding foreign key constraints is not supported")
-	assert.Contains(t, out, "An apply will fail on these statements.")
 }
 
 // A blocked change confined to specific shards names them, matching the unsafe
@@ -197,8 +194,7 @@ func TestRenderPlanCommentNamesTheOneRefusedStatement(t *testing.T) {
 // A plan that refuses one of three statements on `posts` and the only
 // statement on `users` says only that the other two `posts` statements are not
 // refused. It promises nothing about them applying, since `users` still blocks
-// the apply, and the remedy tells the reader to fix each refusal and plan
-// again.
+// the apply.
 func TestBlockedChangeOthersUnrefusedPromisesNoApplyWhileAnotherTableIsBlocked(t *testing.T) {
 	refused := previewBlockedChange("posts", "the change needs a full copy of the table")
 	refused.DDL = "ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()"
@@ -213,8 +209,7 @@ func TestBlockedChangeOthersUnrefusedPromisesNoApplyWhileAnotherTableIsBlocked(t
 	assert.Equal(t, "⛔ **Cannot apply**: 2 changes the engine refuses to execute\n"+
 		"- `posts` (`ALTER TABLE public.posts ADD COLUMN ext_id uuid DEFAULT uuid_generate_v4()`): the change needs a full copy of the table\n"+
 		"  - The other 2 statements on `posts` are not refused.\n"+
-		"- `users`: retyping the key rewrites the table\n\n"+
-		presentation.BlockedChangesRemedy+"\n\n", sb.String())
+		"- `users`: retyping the key rewrites the table\n\n", sb.String())
 }
 
 // A table whose only statement is refused keeps the plain table label. Two

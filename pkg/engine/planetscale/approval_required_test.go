@@ -65,10 +65,10 @@ func TestDeployDeployRequest_ApprovalRequiredIsPermanent(t *testing.T) {
 	assert.ErrorIs(t, err, refusal)
 	assert.False(t, engine.IsRetryable(err))
 	assert.False(t, engine.IsOutcomeUnknown(err))
-	assert.Contains(t, err.Error(), "deploy request #9 could not be deployed")
-	assert.Contains(t, err.Error(), "PlanetScale deploy request approvals are not supported")
-	assert.Contains(t, err.Error(), "Turn off 'Require administrator approval for deploy requests'")
-	assert.Contains(t, err.Error(), "then re-plan and apply")
+	assert.Contains(t, err.Error(), "Deploy request #9 couldn't deploy")
+	assert.Contains(t, err.Error(), "SchemaBot doesn't support deploy request approvals")
+	assert.Contains(t, err.Error(), "Turn off \"Require administrator approval for deploy requests\"")
+	assert.Contains(t, err.Error(), "then plan and apply again")
 	assert.NotContains(t, err.Error(), "Deploy request must be approved before deploying.", "the API's answer stays on the chain but out of the message")
 	assert.Equal(t, 1, client.deployCalls)
 	assert.Equal(t, 0, client.getCalls)
@@ -180,7 +180,7 @@ func TestResumeExistingDeployRequest_ApprovalRequiredIsPermanent(t *testing.T) {
 	assert.False(t, errors.Is(err, engine.ErrReattachFailed))
 	assert.False(t, engine.IsRetryable(err))
 	assert.False(t, engine.IsOutcomeUnknown(err))
-	assert.Contains(t, err.Error(), "deploy request #42 could not be deployed: PlanetScale deploy request approvals are not supported")
+	assert.Contains(t, err.Error(), "Deploy request #42 couldn't deploy, because SchemaBot doesn't support deploy request approvals")
 	assert.Equal(t, 1, client.deployCalls)
 }
 
@@ -251,7 +251,7 @@ func readyDeployRequest121() ps.DeployRequest {
 	return ps.DeployRequest{Number: 121, State: deployRequestOpen, DeploymentState: deployState.Ready}
 }
 
-const approvalRefusal121 = "deploy request #121 could not be deployed: PlanetScale deploy request approvals are not supported"
+const approvalRefusal121 = "Deploy request #121 couldn't deploy, because SchemaBot doesn't support deploy request approvals"
 
 // Starting a deferred deploy shares the deploy call with a fresh apply, so an
 // approval refusal reaches the caller of Start as the same permanent error.
@@ -306,7 +306,7 @@ func TestStart_ApprovalRefusalWhoseCloseFailsNamesTheOpenDeployRequest(t *testin
 	assert.ErrorIs(t, err, closeErr)
 	assert.False(t, engine.IsRetryable(err))
 	assert.Contains(t, err.Error(), approvalRefusal121)
-	assert.Contains(t, err.Error(), "SchemaBot could not close deploy request #121 on database mydb (https://example.test/deploys/121), so it is still open; close it in PlanetScale so it cannot be deployed")
+	assert.Contains(t, err.Error(), "SchemaBot could not close deploy request #121 on database `mydb` (https://example.test/deploys/121), so it is still open. Close it in PlanetScale so it cannot deploy.")
 	assert.NotContains(t, err.Error(), "upstream close exploded", "the close failure stays on the chain but out of the message")
 	assert.Equal(t, []uint64{121}, client.closes)
 }
@@ -327,7 +327,7 @@ func TestStart_ApprovalRefusalLeavesAnAdoptedDeployRequestOpen(t *testing.T) {
 	require.ErrorAs(t, err, &permanent)
 	assert.ErrorIs(t, err, refusal)
 	assert.Contains(t, err.Error(), approvalRefusal121)
-	assert.Contains(t, err.Error(), "SchemaBot did not open deploy request #121 on database mydb (https://example.test/deploys/121), so it left it open; close it in PlanetScale if it should not deploy")
+	assert.Contains(t, err.Error(), "SchemaBot did not open deploy request #121 on database `mydb` (https://example.test/deploys/121), so it left it open. Close it in PlanetScale if it should not deploy.")
 	assert.Empty(t, client.closes, "an adopted deploy request is never closed")
 	assert.Zero(t, client.getCalls)
 }
@@ -363,7 +363,7 @@ func TestStart_ApprovalRefusalOverARunningDeployRequestAdvisesCheckingIt(t *test
 	var permanent *engine.PermanentError
 	require.ErrorAs(t, err, &permanent)
 	assert.Empty(t, client.closes, "a deploy request that reads as deployed is never closed")
-	assert.Contains(t, err.Error(), "PlanetScale reports deploy request #121 on database mydb (https://example.test/deploys/121) may have started deploying; check in PlanetScale whether the change landed before applying again")
+	assert.Contains(t, err.Error(), "PlanetScale reports deploy request #121 on database `mydb` (https://example.test/deploys/121) may have started deploying. Check in PlanetScale whether the change landed before you apply again.")
 	assert.NotContains(t, err.Error(), "close it in PlanetScale")
 }
 
@@ -389,7 +389,7 @@ func TestStart_ApprovalRefusalWithAnEmptyResponseNamesTheOpenDeployRequest(t *te
 			var permanent *engine.PermanentError
 			require.ErrorAs(t, err, &permanent)
 			assert.Contains(t, err.Error(), approvalRefusal121)
-			assert.Contains(t, err.Error(), "SchemaBot could not close deploy request #121 on database mydb (https://example.test/deploys/121), so it is still open")
+			assert.Contains(t, err.Error(), "SchemaBot could not close deploy request #121 on database `mydb` (https://example.test/deploys/121), so it is still open.")
 			assert.Equal(t, tc.wantCloses, tc.client.closes)
 		})
 	}

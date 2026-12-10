@@ -593,10 +593,6 @@ func pullNamespaces(ctx context.Context, pool *pgxpool.Pool, requested string) (
 	return namespaces, nil
 }
 
-// unpullableNamespaceListed is how many schemas a refusal of a requested
-// namespace names before it counts the rest.
-const unpullableNamespaceListed = 10
-
 // missingNamespaceRefusal refuses a requested namespace that does not exist
 // and names the schemas the pull can read, so the caller picks one rather than
 // retrying a name that is refused every time. The refusal carries a
@@ -617,9 +613,9 @@ func missingNamespaceRefusal(ctx context.Context, pool *pgxpool.Pool, requested 
 	}
 	listed := available
 	more := ""
-	if len(available) > unpullableNamespaceListed {
-		listed = available[:unpullableNamespaceListed]
-		more = fmt.Sprintf(", and %d more", len(available)-unpullableNamespaceListed)
+	if len(available) > engine.MissingNamespaceListed {
+		listed = available[:engine.MissingNamespaceListed]
+		more = fmt.Sprintf(", and %d more", len(available)-engine.MissingNamespaceListed)
 	}
 	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(missing,
 		"schema %q does not exist. Pull one of %s%s, or pull without a namespace to get every schema", requested, strings.Join(listed, ", "), more)}
