@@ -240,8 +240,9 @@ and its tasks also writes a `pending_drops` row for each `DROP TABLE` and an
 where a keyed or sharded apply runs several operations against one target. No
 table a `DROP TABLE` moves has a row in SchemaBot before it moves, the same rule
 the target log follows. A cancel's copies are the one exception, since the cancel
-is not known at admission. Their log rows are written first, and the confirm
-arm records their storage rows when the apply settles.
+is not known at admission: the transaction that cancels the apply writes their
+rows, as the cancel decision above says, and the target writes their log rows
+before it moves them.
 
 **Only the plane that admits the apply writes them.** That is the control plane
 in split mode, and the one server in bundled mode. A data plane creates an apply
