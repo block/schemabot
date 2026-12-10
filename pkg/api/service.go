@@ -261,6 +261,9 @@ type Service struct {
 	strandedReaperEvery  time.Duration
 	// operatorHeartbeatEvery overrides OperatorHeartbeatInterval in tests.
 	operatorHeartbeatEvery time.Duration
+	// dataPlaneDriverCapTimeout overrides dataPlaneDriverCapRefreshTimeout in
+	// tests.
+	dataPlaneDriverCapTimeout time.Duration
 	// operatorHeartbeatDeadline overrides operatorHeartbeatTimeout in tests.
 	operatorHeartbeatDeadline time.Duration
 	retryableExpiryEvery      time.Duration
@@ -270,6 +273,12 @@ type Service struct {
 	// operatorDrivers is the driver pool size StartOperator resolved, read by
 	// each driver to decide whether it is the reserved one.
 	operatorDrivers atomic.Int64
+	// dataPlaneDriverCaps is the max_drivers_per_apply each remote deployment
+	// last reported, keyed by deployment and environment. The operator's
+	// claims hold each deployment to the lower of it and this server's cap;
+	// see refreshDataPlaneDriverCaps.
+	dataPlaneDriverCapsMu sync.Mutex
+	dataPlaneDriverCaps   map[deploymentCapKey]int
 	// webhookEventPurgeCursor is how far the storage retention pass has walked
 	// through the webhook inbox. Only that pass reads and writes it, under
 	// webhookEventPurgeMu; see purgeWebhookEventBatch for when it moves and

@@ -1135,7 +1135,7 @@ func TestUserFacingErrorHidesTheTransportErrorOfAnUnreachableRemoteDeployment(t 
 			Err:        status.Error(codes.Unavailable, dialFailure),
 		})
 
-		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie` for target `orders-staging`. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.", got)
 		assert.NotContains(t, got, "10.1.2.3")
 	})
 	t.Run("a deployment without a target", func(t *testing.T) {
@@ -1144,13 +1144,13 @@ func TestUserFacingErrorHidesTheTransportErrorOfAnUnreachableRemoteDeployment(t 
 			Err:        status.Error(codes.Unavailable, dialFailure),
 		})
 
-		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie`. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.Equal(t, "SchemaBot could not reach the remote deployment `pie`. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.", got)
 		assert.NotContains(t, got, "10.1.2.3")
 	})
 	t.Run("a gRPC unavailable status", func(t *testing.T) {
 		got := userFacingError(fmt.Errorf("plan orders/staging: %w", status.Error(codes.Unavailable, dialFailure)))
 
-		assert.Equal(t, "SchemaBot could not reach the remote schema change service. Run the command again once the service is healthy; if it fails again, the SchemaBot server logs have the cause.", got)
+		assert.Equal(t, "SchemaBot could not reach the remote schema change service. Run the command again once the service is healthy. If it fails again, the SchemaBot server logs have the cause.", got)
 		assert.NotContains(t, got, "10.1.2.3")
 	})
 }
@@ -1167,7 +1167,7 @@ func TestUserFacingErrorHidesTheCauseOfAFailedDropTablesCheck(t *testing.T) {
 
 	got := userFacingError(err)
 
-	assert.Equal(t, dropTablesCheckFailedMessage, got)
+	assert.Equal(t, "SchemaBot could not check whether an apply that may still resume needs a table listed under `drop_tables`, so the plan was refused. Run the command again. If it fails again, the SchemaBot server logs have the cause.", got)
 	assert.NotContains(t, got, "10.1.2.3")
 }
 

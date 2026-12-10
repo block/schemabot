@@ -141,19 +141,17 @@ at the databases command:
 A PostgreSQL target that SchemaBot cannot run against also answers `400` with
 `invalid_request`, because every retry meets the same target. Here the fix is
 on the target, not in the request: the message says what to change. The usual
-case is a DSN that points at a PgBouncer with its default
-`ignore_startup_parameters`, which refuses SchemaBot's login in every pool
-mode:
+case is a DSN that points at a transaction-mode pooler, which cannot keep the
+session SchemaBot sets its timeouts on:
 
 ```json
 {
-  "error": "pull schema failed: the connection pooler in front of the target refused a setting SchemaBot sends when it connects. On a session-mode pooler, add lock_timeout, statement_timeout and extra_float_digits to its ignore_startup_parameters (and IntervalStyle too on PgBouncer older than 1.20). A transaction-mode or statement-mode pooler is not supported either way: point the target's DSN at the direct endpoint or a session-mode endpoint. Then try again",
+  "error": "pull schema failed: the connection to the target does not keep one PostgreSQL session, which is how a transaction-mode or statement-mode connection pooler behaves (PgBouncer in transaction mode, or a hosted platform's pooled endpoint). SchemaBot keeps its lock and statement timeouts on that session, so it does not run through one. Point the target's DSN at the direct endpoint or a session-mode endpoint (on hosted PostgreSQL usually the same host on a different port), then try again",
   "error_code": "invalid_request"
 }
 ```
 
-A transaction-mode pooler that accepts the login gets a refusal that names the
-direct or session-mode endpoint instead. `POST /api/plan` refuses the same
+`POST /api/plan` refuses the same
 target with the same text, answered as `422` with `error_code`
 `schema_refused`; see
 [Refused at plan time](apply-lifecycle.md#refused-at-plan-time).
@@ -894,7 +892,7 @@ Retry-After: 3
 
 ```json
 {
-  "error": "too many pull requests for this database and environment; retry in 3s",
+  "error": "too many pull requests for this database and environment. Retry in 3s",
   "error_code": "rate_limited",
   "retry_after_seconds": 3
 }
@@ -1211,7 +1209,9 @@ several operations when a rollout goes table by table.
 A sharded apply lists one operation per shard and table it changes, plus each
 keyspace's finalizer, and the response sets `sharded: true`. An apply that
 runs more than one operation, sharded or across several targets, also carries
-`max_operations_at_once`: how many of its operations the server runs at once.
+`max_operations_at_once`: how many of its operations run at once. That is the
+server's `max_drivers_per_apply`, lowered where a deployment's data plane runs
+fewer of one apply's operations at once.
 While the apply runs, the CLI and the PR comment state it beside the counts
 while more operations are running or queued for a slot than that, as "3
 queued (1 at a time)", so the queued operations read as waiting their turn.
@@ -2133,7 +2133,7 @@ GET /api/status?environment=production&limit=2&starting_after=apply-example-76
 
 ```json
 {
-  "error": "starting_after apply apply-example-76 is in environment staging, not production; repeat the previous page's filters"
+  "error": "starting_after apply apply-example-76 is in environment staging, not production. Repeat the previous page's filters"
 }
 ```
 
@@ -2313,7 +2313,7 @@ carries it gets no size line. A change the engine refuses carries
      ~ orders
        ALTER TABLE public.orders
            ADD COLUMN note text;
-       ℹ️ Changes the catalog only; no table rewrite.
+       ℹ️ Changes the catalog only. The table is not rewritten.
 ```
 
 A table change can also carry `notes`: facts about running it that its DDL
@@ -2335,7 +2335,7 @@ build fails while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "Builds the index while reads and writes continue; the table is not rewritten.",
+    "Builds the index while reads and writes continue. The table is not rewritten.",
     "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
@@ -2344,7 +2344,7 @@ build fails while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
-       ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+       ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
        ℹ️ Rebuilds invalid index `public.events_name_key`:
           - Once no build is running on it, the apply drops the invalid copy and builds it again.
           - The build fails while rows repeat its key (`name`).
@@ -3007,7 +3007,7 @@ target that logged nothing:
 
 ```json
 {
-  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\"; its targets are shop-001, shop-002",
+  "error": "target \"shop-009\" has no operations in apply \"apply-example-73\". Its targets are shop-001, shop-002",
   "error_code": ""
 }
 ```
@@ -3037,7 +3037,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&target=shop-002
     "operations": [{"operation_key": "shop-002", "target": "shop-002", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one target's logs; upgrade it or omit --target."
+    "message": "The selected data plane does not support reading one target's logs. Upgrade it or omit --target."
   }]
 }
 ```
@@ -3077,7 +3077,7 @@ unsharded target's, returns `400` too, rather than its whole log:
 
 ```json
 {
-  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\"; its shards are -80, 80-",
+  "error": "shard \"c0-\" has no operations in target \"shop-002\" of apply \"apply-example-73\". Its shards are -80, 80-",
   "error_code": ""
 }
 ```
@@ -3107,7 +3107,7 @@ GET /api/logs?apply_id=apply-example-73&deployment=us-east&shard=-80
     "operations": [{"operation_key": "main/-80/orders", "target": "shop-production", "operation_kind": "work"}],
     "code": "UnsupportedCapability",
     "reason": "upgrade_required",
-    "message": "The selected data plane does not support reading one shard's logs; upgrade it or omit --shard."
+    "message": "The selected data plane does not support reading one shard's logs. Upgrade it or omit --shard."
   }]
 }
 ```
@@ -3217,7 +3217,7 @@ The successful source below has no log entries yet:
     "operations": [{"target": "archive-production", "operation_kind": "work"}],
     "code": "RemoteLogReadFailed",
     "reason": "remote_log_read_failed",
-    "message": "Data-plane logs could not be read; check server logs and retry."
+    "message": "Data-plane logs could not be read. Check server logs and retry."
   }]
 }
 ```

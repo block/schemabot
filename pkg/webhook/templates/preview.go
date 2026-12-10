@@ -185,7 +185,7 @@ func PreviewCommentPlanCatalogOnly() string {
 			Keyspace:    "app",
 			Statements:  []string{add, index},
 			CatalogOnly: map[string]bool{add: true},
-			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue; the table is not rewritten."}},
+			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue. The table is not rewritten."}},
 		}},
 	})
 }
@@ -208,7 +208,7 @@ func PreviewCommentPlanSetNotNull() string {
 			Keyspace:    "app",
 			Statements:  []string{add, validate, setNotNull, drop},
 			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
-			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }
@@ -620,7 +620,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 				"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
 				"Commit, then plan again.",
 			}),
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -1051,7 +1051,7 @@ func PreviewCommentApplyBlockedRejected() string {
 		},
 		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ADD COLUMN order_ref text UNIQUE", engine.JoinBlockedCauses([]string{
 			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change`,
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -1128,6 +1128,21 @@ func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
 func PreviewCommentPlanBaseSchemaChanged() string {
 	data := previewPlanData()
 	data.BaseSchema = &BaseSchemaData{BaseBranch: "main", ChangedPaths: []string{"schema/staging"}}
+	return RenderPlanComment(data)
+}
+
+// PreviewCommentPlanReplanChanged renders the plan comment the merge gate
+// posts when another PR's apply changed what this PR's plan would run: it
+// replaces the PR's earlier plan comment for the environment and says what
+// differs from it.
+func PreviewCommentPlanReplanChanged() string {
+	data := previewPlanData()
+	data.RequestedBy = ""
+	data.ScopedDatabase = data.Database
+	data.PlanChangedCause = &PausedApplyCauseData{
+		Heading: "The database changed since this PR's plan at 2026-03-14 10:30 UTC, so this plan differs from it",
+		Entries: []string{"`products` (alter) is new"},
+	}
 	return RenderPlanComment(data)
 }
 
@@ -1292,7 +1307,7 @@ func PreviewCommentPlanDriftDetected() string {
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "eu", Primary: true, Class: "match"},
 				{Deployment: "au", Class: "diverged", Detail: "1 unexpected, 2 missing change(s) vs this plan"},
-				{Deployment: "us", Class: "errored", Detail: "diff failed; see server logs"},
+				{Deployment: "us", Class: "errored", Detail: "diff failed (see the server logs)"},
 			},
 		},
 	})
@@ -1472,6 +1487,43 @@ func previewPlanRolloutWide(total int) string {
 	})
 }
 
+// PreviewCommentPlanRolloutOwnSchemas renders a plan comment for a rollout of
+// 40 targets that each hold the database under a schema of their own and run
+// the same DDL. The DDL renders once, and a collapsed table names the schema
+// each target runs it under, the way every shard of a keyspace shares one plan.
+func PreviewCommentPlanRolloutOwnSchemas() string {
+	var deployments []DeploymentDriftEntry
+	var members, namespaces []string
+	for n := 1; n <= 40; n++ {
+		target := fmt.Sprintf("shop-%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		members = append(members, "us/"+target)
+		namespaces = append(namespaces, fmt.Sprintf("shop_%d_production", n))
+	}
+	alter := []KeyspaceChangeData{{
+		Keyspace:   namespaces[0],
+		Statements: []string{"ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;"},
+	}}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "shop",
+		SchemaName:   "shop",
+		Environment:  "production",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes:      alter,
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans: []DeploymentPlanGroup{
+				{Members: members, MemberNamespaces: namespaces, Primary: true, Changes: alter},
+			},
+		},
+	})
+}
+
 // PreviewCommentPlanRolloutDistinctPlans renders a plan comment for a rollout of
 // independent targets that need different work: the primary target and one
 // other need the email column, and the third needs it with an index as well.
@@ -1540,7 +1592,7 @@ func PreviewCommentPlanRolloutTableSizes() string {
 func PreviewCommentPlanRolloutPrimaryTargetTableSizes() string {
 	members := previewRolloutMembers()
 	members[2].Class = "errored"
-	members[2].Detail = "diff failed; see server logs"
+	members[2].Detail = "diff failed (see the server logs)"
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
 		SchemaName:   "testapp",
@@ -1927,7 +1979,7 @@ func PreviewCommentStoppedAfterStartResumed() string {
 		Timestamp:   "2026-01-15 14:30:00",
 		Environment: "staging",
 		CommandName: action.Start,
-		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.",
+		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.",
 	})
 }
 
@@ -2214,7 +2266,7 @@ func PreviewCommentReviewGateError() string {
 		RequestedBy: previewRequestedBy,
 		Environment: "staging",
 		CommandName: action.Apply,
-		ErrorDetail: "Review gate check failed; see server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.",
+		ErrorDetail: "Review gate check failed. See the server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.",
 	})
 }
 
@@ -2754,6 +2806,79 @@ func PreviewCommentApplyPlanDowngraded() string {
 				"`products` (alter) is new",
 				"`shipments` (create) is no longer planned",
 			},
+		},
+	})
+}
+
+// PreviewCommentApplyPlanGainedUnsafeChanges renders a locked apply-plan that
+// carried --allow-unsafe for a table drop the PR's plan showed and paused
+// because the plan changed since: it now also drops two columns, which the
+// comment names as new, and its apply-confirm asks for the flag again.
+func PreviewCommentApplyPlanGainedUnsafeChanges() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	dropColumns := UnsafeChangeData{
+		Table:      "users",
+		Reason:     "DROP COLUMN created_by; DROP COLUMN published_by",
+		DDL:        "ALTER TABLE `users` DROP COLUMN `created_by`, DROP COLUMN `published_by`",
+		ChangeType: "alter",
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";", dropColumns.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable, dropColumns},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The database changed since this PR's plan at 2026-03-14 09:00 UTC, so the apply plans different changes",
+			Entries: []string{"`users` (alter) is new"},
+		},
+		UnsafeConsentComparedWith: UnsafeConsentGivenOnPRPlan,
+		UnsafeChangesNotShown:     []UnsafeChangeData{dropColumns},
+	})
+}
+
+// PreviewCommentApplyPlanUnsafeConsentUnchecked renders a locked apply-plan
+// that carried --allow-unsafe for a table drop and paused because the plan the
+// PR showed could not be read, so SchemaBot could not check its unsafe changes
+// against that plan: its apply-confirm leaves the flag out.
+func PreviewCommentApplyPlanUnsafeConsentUnchecked() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The plan this PR showed before this apply could not be read",
 		},
 	})
 }

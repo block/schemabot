@@ -195,8 +195,8 @@ var setNotNullOverANullRowFiles = map[string]string{
 // nullDisplayNameDetail is the failure of the NOT NULL helper's validation
 // over the row with no display name: it names the column and hands the owner
 // a query that lists the rows.
-const nullDisplayNameDetail = `existing rows in "public"."accounts" hold NULL in column "display_name", which NOT NULL does not allow; ` +
-	"list them with `SELECT * FROM public.accounts WHERE display_name IS NULL LIMIT 20`; give each of them a value, then apply again"
+const nullDisplayNameDetail = "existing rows in \"public\".\"accounts\" hold `NULL` in column \"display_name\", which `NOT NULL` does not allow. " +
+	"List them with `SELECT * FROM public.accounts WHERE display_name IS NULL LIMIT 20`. Give each of them a value, then apply again"
 
 // failSetNotNullOverANullRow plans display_name NOT NULL over a table where
 // one row holds a null, applies the plan, and checks it stops at the helper's
@@ -278,6 +278,6 @@ func TestEngineApplySetNotNullRefusesToDropAReplacedHelper(t *testing.T) {
 
 	progress := applyStep(t, eng, dsn, plan.Changes[0].Namespace, "replaced-helper-3", steps[3])
 	assert.Equal(t, engine.StateFailed, progress.State)
-	assert.Equal(t, `the object the planned drop on "accounts" removes changed after planning; re-plan against the current schema`, progress.ErrorMessage)
+	assert.Equal(t, `the object the planned drop on "accounts" removes changed after planning. Re-plan against the current schema`, progress.ErrorMessage)
 	assert.Equal(t, 1, constraintCount(t, db, "accounts", "accounts_display_name_not_null_check"), "the replacement is not dropped")
 }
