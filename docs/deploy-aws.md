@@ -154,8 +154,11 @@ permissions:
   id-token: write # to assume the AWS role
   contents: read
 
+# Applies run one at a time and are never cancelled. A waiting apply gives
+# way only to a newer one, which applies a later commit of main. Plans have
+# a group per pull request, so a plan never displaces an apply.
 concurrency:
-  group: schemabot-terraform # one run at a time; never cancel an apply
+  group: schemabot-terraform-${{ github.event_name == 'push' && 'apply' || github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
@@ -175,9 +178,9 @@ jobs:
           aws-region: us-west-2
       - uses: hashicorp/setup-terraform@v3
       - run: terraform init -input=false
-      - run: terraform plan -input=false
+      - run: terraform plan -input=false -lock-timeout=10m
         if: github.event_name == 'pull_request'
-      - run: terraform apply -input=false -auto-approve
+      - run: terraform apply -input=false -auto-approve -lock-timeout=10m
         if: github.event_name == 'push'
 ```
 
@@ -193,8 +196,9 @@ module "schemabot" {
 }
 ```
 
-- **Private subnets in at least two Availability Zones**, with a NAT gateway: SchemaBot calls GitHub's API, reads Secrets Manager and pulls its image. Pass `vpc_id` and `subnet_ids` together, or neither.
-- **The load balancer stays public**, because GitHub delivers webhooks to `/webhook`. GitHub signs every webhook, and the API turns away requests without a token once `api_tokens` is set.
+- **Public subnets in at least two Availability Zones.** ECS Express puts its load balancer in the subnets you pass, and GitHub delivers webhooks to `/webhook` on it. In private subnets the load balancer is internal, GitHub cannot reach it, and the `webhook_url` output is empty. Pass `vpc_id` and `subnet_ids` together, or neither.
+- **The tasks run in the same subnets** and need a route out: SchemaBot calls GitHub's API, reads Secrets Manager and pulls its image.
+- **The load balancer is public.** GitHub signs every webhook, and the API turns away requests without a token once `api_tokens` is set.
 - **The tasks' security group** is the one your databases let in.
 
 Changing the network moves the module's database server to the new subnets, which replaces it. Do it now, while it holds only the demo; later it needs [a planned stop](#move-storage-or-network-later).
@@ -281,10 +285,17 @@ Network the account's VPC as above, then share each DSN secret with SchemaBot's 
 
 1. **Encrypt the secret with a customer managed KMS key.** Secrets Manager's default key cannot be shared across accounts.
 2. **Allow the task role** in the secret's resource policy (`secretsmanager:GetSecretValue`) and in the key's policy (`kms:Decrypt`).
-3. **Refer to the secret by its full ARN,** in the reference and in `secret_arns`:
+3. **Refer to the secret by its full ARN,** in the reference and in `secret_arns`, and **list its key** in `kms_key_arns`, so the task role's own policy allows `kms:Decrypt` with it too:
 
    ```hcl
    dsn = "secretsmanager:arn:aws:secretsmanager:us-west-2:210987654321:secret:orders-production-dsn-XyZ123"
+   ```
+
+   ```hcl
+   module "schemabot" {
+     secret_arns  = ["arn:aws:secretsmanager:us-west-2:210987654321:secret:orders-production-dsn-XyZ123"]
+     kms_key_arns = ["arn:aws:kms:us-west-2:210987654321:key/1234abcd-12ab-34cd-56ef-1234567890ab"]
+   }
    ```
 
 The secret must be in SchemaBot's region.
@@ -297,7 +308,7 @@ The secret must be in SchemaBot's region.
    schemabot github create-app --org acme
    ```
 
-   Save its credentials as the CI secrets above, and point its webhook at the `webhook_url` output.
+   Save its credentials as the CI secrets above, set `github_app.app_id` in `main.tf` to its App ID (on the App's settings page), and point its webhook at the `webhook_url` output. The ID and the private key have to belong to the same App, or SchemaBot cannot sign in to GitHub.
 
 2. **Install it** on the repositories that hold your schema files.
 
@@ -353,18 +364,36 @@ otlp = {
 Once SchemaBot has real applies behind it, moving its storage, or moving the network when the module runs the storage server, needs a short stop so nothing writes to the old server after you copy it. Plan for a few minutes without plans or applies.
 
 1. **Wait for a quiet moment.** `schemabot status` shows no apply in progress, including stopped ones and ones waiting for cutover.
-2. **Stop SchemaBot.** Apply `task_count = 0`.
-3. **Copy the `schemabot` database** to the new server, from a host that reaches both:
+2. **Stop SchemaBot.** Apply `task_count = 0`, then wait until the service runs no tasks. With the module's default `name`, this prints `0` once the last task has stopped:
+
+   ```bash
+   aws ecs describe-services --cluster schemabot --services schemabot --query 'services[0].runningCount'
+   ```
+
+3. **Copy the `schemabot` database to a file**, from a host that reaches the old server:
 
    ```bash
    # MySQL
-   mysqldump --single-transaction --set-gtid-purged=OFF --databases schemabot -h OLD -u admin -p | mysql -h NEW -u admin -p
+   mysqldump --single-transaction --set-gtid-purged=OFF --databases schemabot -h OLD -u admin -p > schemabot.sql
 
    # PostgreSQL
-   pg_dump -Fc -h OLD -U admin schemabot | pg_restore --no-owner --role=schemabot -h NEW -U admin -d schemabot
+   pg_dump -Fc -h OLD -U admin -f schemabot.dump schemabot
    ```
 
-4. **Point SchemaBot at the copy** and start it in one change: `config.storage` (or the new network), and `task_count = 1`. If this change removes the module's server, apply `deletion_protection = false` first; its final snapshot is your way back.
-5. **Check it.** `schemabot status` lists the applies you had before.
+4. **Restore it on the new server**, with SchemaBot still stopped:
 
-While SchemaBot is stopped, pull requests get no plan, and their required check keeps them from merging. Push a commit or comment `schemabot plan` on one afterwards to plan it.
+   - **Your own server:** restore the file there, then apply `config.storage` pointing at it and `database = null`. That change removes the module's server, so apply `deletion_protection = false` first; its final snapshot is your way back.
+   - **A new network for the module's server:** apply `deletion_protection = false`, then the new network. The module replaces its server with an empty one in the new subnets. Restore the file into it, at the host the `database` output names, with the password from its secret.
+
+   ```bash
+   # MySQL
+   mysql -h NEW -u admin -p < schemabot.sql
+
+   # PostgreSQL
+   pg_restore --no-owner --role=schemabot -h NEW -U admin -d schemabot schemabot.dump
+   ```
+
+5. **Start SchemaBot.** Apply `task_count = 1`, or the count it ran before.
+6. **Check it.** `schemabot status` lists the applies you had before.
+
+While SchemaBot is stopped, it plans nothing, and a pull request whose latest commit has no passing check cannot merge. A pull request whose latest commit already passed SchemaBot's check can still merge. If nothing should merge during the stop, block merges to the default branch in your rulesets until SchemaBot is back. Push a commit or comment `schemabot plan` on a pull request afterwards to plan it.

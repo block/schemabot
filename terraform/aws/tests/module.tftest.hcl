@@ -171,12 +171,17 @@ run "runs_one_task" {
     error_message = "the service runs exactly one task"
   }
   assert {
+    condition     = aws_appautoscaling_target.tasks.resource_id == "service/schemabot/schemabot" && aws_appautoscaling_target.tasks.min_capacity == 1 && aws_appautoscaling_target.tasks.max_capacity == 1
+    error_message = "Application Auto Scaling holds the service at one task"
+  }
+  assert {
     condition     = length([for env in aws_ecs_express_gateway_service.main.primary_container[0].environment : env if startswith(env.name, "OTEL_")]) == 0
     error_message = "no OpenTelemetry export without otlp"
   }
 }
 
-# task_count fixes how many tasks run; zero stops SchemaBot.
+# task_count fixes how many tasks run; zero stops SchemaBot. A change to it
+# alone reaches the running service through Application Auto Scaling.
 run "stops_with_zero_tasks" {
   command = plan
   variables {
@@ -187,6 +192,26 @@ run "stops_with_zero_tasks" {
   assert {
     condition     = aws_ecs_express_gateway_service.main.scaling_target[0].min_task_count == 0 && aws_ecs_express_gateway_service.main.scaling_target[0].max_task_count == 0
     error_message = "zero tasks run"
+  }
+  assert {
+    condition     = aws_appautoscaling_target.tasks.min_capacity == 0 && aws_appautoscaling_target.tasks.max_capacity == 0
+    error_message = "Application Auto Scaling drains every task"
+  }
+}
+
+# A secret in another account is decrypted with its account's key, which the
+# task role's own policy has to allow.
+run "decrypts_with_another_accounts_key" {
+  command = plan
+  variables {
+    database     = { engine = "postgres" }
+    secret_arns  = ["arn:aws:secretsmanager:us-west-2:210987654321:secret:orders-production-dsn-XyZ123"]
+    kms_key_arns = ["arn:aws:kms:us-west-2:210987654321:key/1234abcd-12ab-34cd-56ef-1234567890ab"]
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.task_kms[0].policy).Statement[0].Action == "kms:Decrypt" && jsondecode(aws_iam_role_policy.task_kms[0].policy).Statement[0].Resource == ["arn:aws:kms:us-west-2:210987654321:key/1234abcd-12ab-34cd-56ef-1234567890ab"]
+    error_message = "the task role decrypts with the other account's key"
   }
 }
 

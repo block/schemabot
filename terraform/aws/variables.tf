@@ -129,6 +129,12 @@ variable "secret_arns" {
   default     = []
 }
 
+variable "kms_key_arns" {
+  description = "KMS keys that encrypt secrets in var.secret_arns, for a secret in another account whose key the task role must be allowed to decrypt with"
+  type        = list(string)
+  default     = []
+}
+
 variable "log_retention_days" {
   description = "How long CloudWatch keeps the service's logs"
   type        = number

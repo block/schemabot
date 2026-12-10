@@ -282,7 +282,7 @@ resource "aws_iam_role_policy" "execution_secrets" {
 
 # The task role lets the running server resolve secretsmanager: references.
 resource "aws_iam_role" "task" {
-  count = length(var.secret_arns) == 0 ? 0 : 1
+  count = length(var.secret_arns) == 0 && length(var.kms_key_arns) == 0 ? 0 : 1
   name  = "${var.name}-task"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -304,6 +304,22 @@ resource "aws_iam_role_policy" "task_secrets" {
       Effect   = "Allow"
       Action   = "secretsmanager:GetSecretValue"
       Resource = var.secret_arns
+    }]
+  })
+}
+
+# A key in another account decrypts only for a role that both the key's
+# policy and the role's own policy allow.
+resource "aws_iam_role_policy" "task_kms" {
+  count = length(var.kms_key_arns) == 0 ? 0 : 1
+  name  = "decrypt-secrets"
+  role  = aws_iam_role.task[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "kms:Decrypt"
+      Resource = var.kms_key_arns
     }]
   })
 }
@@ -351,7 +367,9 @@ resource "aws_ecs_express_gateway_service" "main" {
   wait_for_steady_state   = true
 
   # A fixed number of tasks: an apply runs on whichever task claims it, and
-  # another task takes it over if that one stops. Zero stops SchemaBot.
+  # another task takes it over if that one stops. These bounds apply when
+  # the service is created; aws_appautoscaling_target.tasks moves them when
+  # task_count changes.
   scaling_target {
     min_task_count            = var.task_count
     max_task_count            = var.task_count
@@ -413,7 +431,21 @@ resource "aws_ecs_express_gateway_service" "main" {
     aws_iam_role_policy_attachment.execution,
     aws_iam_role_policy.execution_secrets,
     aws_iam_role_policy.task_secrets,
+    aws_iam_role_policy.task_kms,
     aws_iam_role_policy_attachment.infrastructure,
     aws_secretsmanager_secret_version.config,
   ]
+}
+
+# Express Mode registers the service with Application Auto Scaling, which
+# keeps its task count within these bounds. The AWS provider sends the
+# service's scaling_target to ECS only alongside another change to the
+# service, so a change to task_count alone moves the running service
+# through this target instead. Zero drains every task.
+resource "aws_appautoscaling_target" "tasks" {
+  service_namespace  = "ecs"
+  scalable_dimension = "ecs:service:DesiredCount"
+  resource_id        = "service/${aws_ecs_cluster.main.name}/${aws_ecs_express_gateway_service.main.service_name}"
+  min_capacity       = var.task_count
+  max_capacity       = var.task_count
 }

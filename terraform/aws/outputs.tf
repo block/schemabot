@@ -26,7 +26,7 @@ output "execution_role_arn" {
 }
 
 output "task_role_arn" {
-  description = "Role the running server uses to read the secrets in var.secret_arns; null when there are none. Grant it a secret in another account to reach that account's databases"
+  description = "Role the running server uses to read the secrets in var.secret_arns; null when there are none and no var.kms_key_arns. Grant it a secret in another account to reach that account's databases"
   value       = try(aws_iam_role.task[0].arn, null)
 }
 

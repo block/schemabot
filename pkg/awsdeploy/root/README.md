@@ -17,7 +17,7 @@ Each step is a change to `main.tf` that `terraform plan` shows before you apply 
 
 1. **Pin a release.** Set the module's `?ref=` and its `image` to the same release tag, and move both together when you upgrade.
 2. **Keep the database safe.** The state server has deletion protection and keeps a final snapshot when deleted. Leave both on. Raise `backup_retention_period` if you need more than seven days of backups.
-3. **Use your own network.** Set `vpc_id`, `subnet_ids` (private subnets in at least two Availability Zones) and `security_group_ids`. With no network set, the module uses the default VPC.
+3. **Use your own network.** Set `vpc_id`, `subnet_ids` (public subnets in at least two Availability Zones, so GitHub reaches the webhook on the load balancer there) and `security_group_ids`. With no network set, the module uses the default VPC.
 4. **Give each database its own server.** The state server is for SchemaBot. Add your databases under `config.databases`, each on its own server, so no one database's server holds the state of every other.
 5. **Keep credentials out of the config.** Write each database's DSN as a `secretsmanager:` reference and list those secrets in `secret_arns`. A reference keeps the value out of the Terraform state and lets you rotate it without a Terraform run.
 6. **Connect a GitHub App your organization owns.** Create it with `schemabot github create-app --org <org>` and pass its credentials in `github_app`. Point its webhook at the `webhook_url` output.
