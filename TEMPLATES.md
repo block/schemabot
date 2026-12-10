@@ -881,6 +881,30 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-ignore-tables-across-shards"></a><strong>MySQL Plan (Ignore Tables Across Shards)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+ℹ️ Tables in 8 namespaces (`testapp_01`, `testapp_02`, `testapp_03`, and 5 more) excluded by `ignore_tables`: `flyway_schema_history`
+
+<details>
+<summary>All 8 namespaces</summary>
+
+`testapp_01`, `testapp_02`, `testapp_03`, `testapp_04`, `testapp_05`, `testapp_06`, `testapp_07`, `testapp_08`
+
+</details>
+
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-drop-tables"></a><strong>MySQL Plan (Drop Tables)</strong></summary>
 
 

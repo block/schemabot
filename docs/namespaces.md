@@ -535,6 +535,14 @@ leaves `_` tables out without disclosing them, and does not skip archive
 tables. The PR comment and CLI name the first 50 tables of a group and count
 the rest.
 
+Namespaces that withhold the same tables for the same reason share one line,
+so a sharded database whose every shard holds an ignored table reads
+`` ℹ️ Tables in 8 namespaces (`app_01`, `app_02`, `app_03`, and 5 more) excluded by `ignore_tables`: … ``.
+The line names up to three namespaces. When it counts more, the PR comment
+lists every one in a collapsed block beneath it, and the CLI prints them on
+the next line. A namespace SchemaBot no longer manages keeps its own line,
+since that line ends with the way forward for that namespace.
+
 A schema file that declares a live table one of these conventions skips is
 refused on MySQL, naming the table: the planner never sees the live table, so
 it would propose creating a table that already exists.

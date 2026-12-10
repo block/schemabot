@@ -289,6 +289,32 @@ func PreviewCommentPlanIgnoreTables() string {
 	})
 }
 
+// PreviewCommentPlanIgnoreTablesSharded renders a clean plan for a sharded
+// database whose shard schemas each hold the table the config ignores. The
+// shards share one disclosure line that names the first three, and the full
+// list of shards follows it, collapsed.
+func PreviewCommentPlanIgnoreTablesSharded() string {
+	var exempt []ExemptTablesData
+	for i := 1; i <= 8; i++ {
+		exempt = append(exempt, ExemptTablesData{
+			Namespace: fmt.Sprintf("testapp_%02d", i),
+			Tables:    []string{"flyway_schema_history"},
+			Reason:    engine.ExemptReasonIgnoreTables,
+		})
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		ExemptTables: exempt,
+	})
+}
+
 // PreviewCommentPlanDropTables renders the plan a repository gets once its
 // config names a leftover table from an earlier online schema change under
 // drop_tables. The MySQL planner otherwise skips the table by its leading
