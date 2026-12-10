@@ -84,6 +84,8 @@ type PendingDropRestoreResponse struct {
 	DropID      string `json:"drop_id"`
 	// ApplyID is the apply whose drop was restored.
 	ApplyID string `json:"apply_id"`
+	// SourceTable is the table the drop dropped, as its copies record it.
+	SourceTable string `json:"source_table,omitempty"`
 	// Complete is true when every copy the check found was restored. When it
 	// is false, each target whose outcome is PendingDropRestoreNotRestored
 	// names the copies it still holds, which running the restore again

@@ -565,6 +565,7 @@ func (s *Service) renamePendingDropCopies(ctx context.Context, drop pendingDrop,
 		}
 	}
 	wg.Wait()
+	resp.SourceTable = checkedSourceTable(checked)
 	for _, outcome := range outcomes {
 		if outcome.Outcome == apitypes.PendingDropRestoreNotRestored {
 			resp.Complete = false
@@ -712,6 +713,19 @@ func copyTables(copies []*ternv1.PendingDropCopy) []string {
 	}
 	slices.Sort(tables)
 	return tables
+}
+
+// checkedSourceTable returns the table the checked copies were dropped from.
+// A drop is of one table, so every copy names the same one.
+func checkedSourceTable(checked []checkedTarget) string {
+	for _, entry := range checked {
+		for _, copied := range slices.Concat(entry.copies, entry.restored) {
+			if copied.GetSourceTable() != "" {
+				return copied.GetSourceTable()
+			}
+		}
+	}
+	return ""
 }
 
 // stillHeld returns the tables a target was asked to rename that are not among

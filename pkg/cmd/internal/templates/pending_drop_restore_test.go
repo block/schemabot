@@ -38,14 +38,14 @@ func TestWritePendingDropRestoreNamesTheTargetsLeft(t *testing.T) {
 			Database: "app", Environment: "staging", DropID: "drop-3e9b0c7d21a4f586",
 			Targets: []apitypes.PendingDropRestoreTarget{
 				restoredTarget("app-shard-001", "20261208143022123_users", "app"),
-				{Deployment: "dataplane", Target: "app-shard-017", Outcome: apitypes.PendingDropRestoreNotRestored, NotRestored: "20261208143022456_users", Reason: "the target could not be reached"},
+				{Deployment: "dataplane", Target: "app-shard-017", Outcome: apitypes.PendingDropRestoreNotRestored, NotRestored: []string{"20261208143022456_users"}, Reason: "the target could not be reached"},
 				restoredTarget("app-shard-063", "20261208143022789_users", "app"),
 			},
 		})
 	})
 	assert.Equal(t, "Restored app.users on 2 of 3 targets.\n"+
 		"Not restored:\n"+
-		"  dataplane/app-shard-017   the target could not be reached\n"+
+		"  dataplane/app-shard-017   20261208143022456_users   the target could not be reached\n"+
 		"Run the same command again to restore the rest.\n"+
 		"Now restore users.sql in the schema repository. Without it, the next plan drops the table again.\n", out)
 }
@@ -102,11 +102,11 @@ func TestWritePendingDropRestoreCountsTargetsAnEarlierRunRestored(t *testing.T) 
 			targets: []apitypes.PendingDropRestoreTarget{
 				earlier("app-shard-001", "20261208143022123_users"),
 				restoredTarget("app-shard-017", "20261208143022456_users", "app"),
-				{Deployment: "dataplane", Target: "app-shard-063", Outcome: apitypes.PendingDropRestoreNotRestored, NotRestored: "20261208143022789_users", Reason: "the target could not be reached"},
+				{Deployment: "dataplane", Target: "app-shard-063", Outcome: apitypes.PendingDropRestoreNotRestored, NotRestored: []string{"20261208143022789_users"}, Reason: "the target could not be reached"},
 			},
 			want: "Restored app.users on 1 more target. 2 of 3 targets are restored.\n" +
 				"Not restored:\n" +
-				"  dataplane/app-shard-063   the target could not be reached\n" +
+				"  dataplane/app-shard-063   20261208143022789_users   the target could not be reached\n" +
 				"Run the same command again to restore the rest.\n",
 		},
 	}
@@ -134,5 +134,67 @@ func TestWritePendingDropRestoreSaysATableWasAlreadyRestored(t *testing.T) {
 		})
 	})
 	assert.Equal(t, "app.users was already restored.\n"+
+		"Now restore users.sql in the schema repository. Without it, the next plan drops the table again.\n", out)
+}
+
+// A restore that renamed nothing names the table it was restoring, never the
+// drop ID, and says it did not restore it. Each target names the copies it
+// still holds, and one whose copy expired after the check names none and is
+// not offered a second run.
+func TestWritePendingDropRestoreNamesTheTableWhenNothingWasRestored(t *testing.T) {
+	cases := map[string]struct {
+		targets []apitypes.PendingDropRestoreTarget
+		want    string
+	}{
+		"no target restored its copy": {
+			targets: []apitypes.PendingDropRestoreTarget{
+				{Deployment: "dataplane", Target: "app-shard-001", Outcome: apitypes.PendingDropRestoreNotRestored, NotRestored: []string{"20261208143022123_users"}, Reason: "the target could not be reached"},
+				{Deployment: "dataplane", Target: "app-shard-017", Outcome: apitypes.PendingDropRestoreNotRestored, Reason: "its copy left the quarantine after the check"},
+			},
+			want: "Did not restore users in app on any of the 2 targets that hold a copy.\n" +
+				"Not restored:\n" +
+				"  dataplane/app-shard-001   20261208143022123_users   the target could not be reached\n" +
+				"  dataplane/app-shard-017                             its copy left the quarantine after the check\n" +
+				"Run the same command again to restore the rest.\n",
+		},
+		"the only target's copy expired after the check": {
+			targets: []apitypes.PendingDropRestoreTarget{
+				{Deployment: "dataplane", Target: "app-staging", Outcome: apitypes.PendingDropRestoreNotRestored, Reason: "its copy left the quarantine after the check"},
+			},
+			want: "Did not restore users in app.\n" +
+				"Not restored:\n" +
+				"  dataplane/app-staging   its copy left the quarantine after the check\n",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			out := captureStdout(t, func() {
+				WritePendingDropRestore(&apitypes.PendingDropRestoreResponse{
+					Database: "app", Environment: "staging", DropID: "drop-3e9b0c7d21a4f586", SourceTable: "users", Targets: tc.targets,
+				})
+			})
+			assert.Equal(t, tc.want, out)
+		})
+	}
+}
+
+// A target that serves several schemas holds a copy in each. When it renames
+// some and then fails, the headline counts the schemas it restored and the
+// reminder still asks for the schema file, since those tables are live again.
+func TestWritePendingDropRestoreCountsTheSchemasOfAPartlyRestoredTarget(t *testing.T) {
+	partial := restoredTarget("app-staging", "20261208143022123_users", "app_eu")
+	partial.Outcome = apitypes.PendingDropRestoreNotRestored
+	partial.NotRestored = []string{"20261208143022124_users"}
+	partial.Reason = "the server logs say why a rename failed"
+	out := captureStdout(t, func() {
+		WritePendingDropRestore(&apitypes.PendingDropRestoreResponse{
+			Database: "app", Environment: "staging", DropID: "drop-3e9b0c7d21a4f586", SourceTable: "users",
+			Targets: []apitypes.PendingDropRestoreTarget{partial},
+		})
+	})
+	assert.Equal(t, "Restored app_eu.users in 1 of 2 schemas.\n"+
+		"Not restored:\n"+
+		"  dataplane/app-staging   20261208143022124_users   the server logs say why a rename failed\n"+
+		"Run the same command again to restore the rest.\n"+
 		"Now restore users.sql in the schema repository. Without it, the next plan drops the table again.\n", out)
 }
