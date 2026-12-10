@@ -86,7 +86,7 @@ func savedWithRealKey(t *testing.T) Saved {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), PrivateKeyFile)
 	require.NoError(t, os.WriteFile(path, realKeyPEM(t), 0o600))
-	return Saved{App: App{ID: 123456, Slug: "schemabot-acme"}, PrivateKey: path}
+	return Saved{App: App{ID: 123456, Slug: "schemabot-acme", HTMLURL: "https://github.com/apps/schemabot-acme"}, PrivateKey: path}
 }
 
 // An installation on chosen repositories is confirmed as the App and names
