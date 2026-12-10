@@ -45,7 +45,7 @@ func TestEnginePlanRefusesARoleWithoutCreateOnTheDatabase(t *testing.T) {
 			Credentials: &engine.Credentials{DSN: engineDSN.String()},
 		})
 	}
-	const createGrant = "run `GRANT CREATE ON DATABASE \"planning_grants_test\" TO \"lp_engine\"`, then plan again"
+	const createGrant = "Run `GRANT CREATE ON DATABASE \"planning_grants_test\" TO \"lp_engine\"`, then plan again"
 	files := map[string]string{
 		"a new column": "CREATE TABLE orders (id bigint PRIMARY KEY, note text)",
 		"row security": "CREATE TABLE orders (id bigint PRIMARY KEY);\nALTER TABLE orders ENABLE ROW LEVEL SECURITY;\nCREATE POLICY own ON orders USING (true)",
@@ -56,7 +56,7 @@ func TestEnginePlanRefusesARoleWithoutCreateOnTheDatabase(t *testing.T) {
 			var refused *engine.PlanRefusedError
 			require.True(t, errors.As(err, &refused), "want a plan refusal, got %v", err)
 			text, quotesRepository := refused.AuthoredText()
-			assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs; "+createGrant, text)
+			assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs. "+createGrant, text)
 			assert.False(t, quotesRepository, "the refusal is SchemaBot's own wording")
 		})
 	}
@@ -66,7 +66,7 @@ func TestEnginePlanRefusesARoleWithoutCreateOnTheDatabase(t *testing.T) {
 		var refused *engine.PlanRefusedError
 		require.True(t, errors.As(err, &refused), "want a plan refusal, got %v", err)
 		text, _ := refused.AuthoredText()
-		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs; run `GRANT USAGE ON SCHEMA \"bulk\" TO \"lp_engine\"`, then plan again", text)
+		assert.Equal(t, "the database role SchemaBot connects as lacks a grant planning needs. Run `GRANT USAGE ON SCHEMA \"bulk\" TO \"lp_engine\"`, then plan again", text)
 	})
 
 	_, err = db.ExecContext(t.Context(), `GRANT CREATE ON DATABASE planning_grants_test TO lp_engine`)

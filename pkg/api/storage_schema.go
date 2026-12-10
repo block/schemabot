@@ -9,6 +9,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/engine/spirit"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/schema"
@@ -29,7 +30,8 @@ import (
 // (see StorageSchemaSource).
 //
 // The diff is the bootstrap's own diff, not a second implementation of it. On
-// MySQL that is Spirit's differ; on PostgreSQL it is postgresSchemaDriftFor.
+// MySQL that is Spirit's differ; on PostgreSQL it is the PostgreSQL engine's
+// plan, sorted by planPostgresStorageConvergence.
 // A statement this reports against this binary's own embedded schema is a
 // statement a boot of this binary would plan, because it came from the same
 // call.
@@ -362,8 +364,9 @@ func mysqlBootRemovalPolicy(deployment DeploymentDestructivePolicy) apitypes.Boo
 // whole convergence pass rather than being skipped.
 func planPostgresStorageSchema(ctx context.Context, dsn string, desired *StorageSchemaSource, o ensureSchemaOptions) (*StorageSchemaReport, error) {
 	// DestructiveAllowed stays false and the boot policy is preservation, and
-	// neither reads the deployment's standing policy. An additive convergence
-	// computes no removal, so there is nothing for a policy to permit: a
+	// neither reads the deployment's standing policy. The PostgreSQL
+	// convergence never runs a removal the engine plans, so there is nothing
+	// for a policy to permit: a
 	// deployment that configured the allowance still boots pods that leave
 	// surplus storage state alone. This is also why the answer here is known
 	// even when the policy is not — the dialect settles it on its own.
@@ -383,6 +386,9 @@ func planPostgresStorageSchema(ctx context.Context, dsn string, desired *Storage
 		return nil, fmt.Errorf("open storage database: %w", err)
 	}
 	defer utils.CloseAndLog(db)
+	// The engine plans on sessions of its own, so this pool keeps none idle
+	// for the same reason the bootstrap's does (see ensurePostgresSchema).
+	db.SetMaxIdleConns(0)
 	if err := db.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("ping storage database: %w", err)
 	}
@@ -396,28 +402,32 @@ func planPostgresStorageSchema(ctx context.Context, dsn string, desired *Storage
 		return nil, fmt.Errorf("read storage target identity: %w", err)
 	}
 
-	drift, err := postgresSchemaDriftFor(ctx, db, tables, files)
+	target, err := readPostgresStorageTarget(ctx, db)
 	if err != nil {
-		return nil, fmt.Errorf("inspect storage schema on database %q: %w", report.Database, err)
+		return nil, err
 	}
-	// Walk tables rather than the drift map so the statements come out in the
-	// order the convergence would run them, which is the order they are safe
-	// to paste and run by hand.
-	for _, table := range tables {
-		for _, change := range drift[table] {
-			statement := StorageSchemaStatement{
-				Table:     table,
-				Operation: change.operation,
-				DDL:       change.ddl,
-			}
-			if change.manualReason == "" {
-				report.Outstanding = append(report.Outstanding, statement)
-				continue
-			}
-			statement.Reason = postgresManualProblem(table, change)
-			report.Manual = append(report.Manual, statement)
-		}
+
+	// Storage that already matches its files is reported as converged without
+	// the engine's plan, as a boot treats it, so the report needs no privilege
+	// the boot does not (see ensurePostgresSchema).
+	shapeErr := verifyPostgresSchemaShape(ctx, db, tables, files)
+	if shapeErr == nil {
+		slog.Debug("storage schema matches its files; reporting it converged without planning",
+			"database", target.database)
+		return report, nil
 	}
+	slog.Debug("storage schema differs from its files; planning the convergence",
+		"database", target.database, "difference", shapeErr)
+
+	// The same plan a boot sorts, so the report says what a boot would run.
+	// Statements a boot leaves alone are not reported: they are drift the
+	// bootstrap tolerates by design, not work outstanding.
+	plan, err := planPostgresStorageConvergence(ctx, postgresengine.New(), db, dsn, target, tables, files)
+	if err != nil {
+		return nil, err
+	}
+	report.Outstanding = plan.outstanding
+	report.Manual = plan.manual
 	return report, nil
 }
 

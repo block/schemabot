@@ -206,7 +206,7 @@ func TestSummaryWithFailureLogsPointsTheGenericErrorAtTheFold(t *testing.T) {
 		func(apply *storage.Apply) string { return "Error: " + apply.ErrorMessage + "\n" })
 
 	assert.Contains(t, rendered, "Error: "+mysqlerr.GenericRenderedLogs+" (error 1265)")
-	assert.NotContains(t, rendered, "see the server logs for the reason")
+	assert.NotContains(t, rendered, "See the server logs for the reason")
 	assert.Equal(t, mysqlerr.Generic+" (error 1265)", apply.ErrorMessage, "the stored error is the record of what the target reported")
 }
 
@@ -339,7 +339,7 @@ func TestSummaryCommentFromOpsReadsEachSectionOnce(t *testing.T) {
 	// The summary escapes the reason for markdown, so the rendered sentence is
 	// matched by the part of it that carries no apostrophe.
 	assert.Contains(t, body, "account of it is in the logs below.", "the second render is what points at the fold")
-	assert.NotContains(t, body, "see the server logs for the reason")
+	assert.NotContains(t, body, "See the server logs for the reason")
 	assert.Contains(t, body, "== engine logs: region-a ==")
 }
 
