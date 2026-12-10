@@ -81,14 +81,14 @@ func (c *noticeControlRequests) UpdateMetadata(_ context.Context, _ int64, opera
 }
 
 // startNoticeState decodes the notice state recorded on the start request.
-func (c *noticeControlRequests) startNoticeState(t *testing.T) startNotice {
+func (c *noticeControlRequests) startNoticeState(t *testing.T) prNotice {
 	t.Helper()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var fields map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(c.rows[storage.ControlOperationStart].Metadata, &fields))
-	var notice startNotice
-	require.NoError(t, json.Unmarshal(fields[startNoticeMetadataKey], &notice))
+	var notice prNotice
+	require.NoError(t, json.Unmarshal(fields[prNoticeMetadataKey], &notice))
 	return notice
 }
 
@@ -189,7 +189,7 @@ func TestReportQueuedStartWithdrawnTellsThePR(t *testing.T) {
 	h.reportQueuedStartWithdrawn(startWithdrawnApply(), "cli:bob@laptop.local")
 
 	assert.Equal(t, []string{renderedWithdrawal("")}, posted(), "one comment, with no stopper named for a caller that is not a GitHub user")
-	assert.Equal(t, startNotice{Withdrawn: true, Acknowledged: true, Notified: true}, controls.startNoticeState(t))
+	assert.Equal(t, prNotice{Withdrawn: true, Acknowledged: true, Notified: true}, controls.startNoticeState(t))
 }
 
 // A caller supplied by an API client is not trusted to be a well-formed
@@ -261,12 +261,12 @@ func TestStartWithdrawnBeforeItsAcknowledgementPostsOnceAfterIt(t *testing.T) {
 	h.reportQueuedStartWithdrawn(startWithdrawnApply(), "github:bob@octocat/other#3")
 	assert.Empty(t, posted(), "the notice waits for the start's acknowledgement")
 
-	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart)
+	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart, "")
 	h.reportQueuedStartWithdrawn(startWithdrawnApply(), "github:bob@octocat/other#3")
-	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart)
+	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart, "")
 
 	assert.Equal(t, []string{renderedWithdrawal("bob")}, posted(), "one notice, posted after the acknowledgement, naming the stopper")
-	assert.Equal(t, startNotice{Withdrawn: true, Acknowledged: true, Notified: true}, controls.startNoticeState(t))
+	assert.Equal(t, prNotice{Withdrawn: true, Acknowledged: true, Notified: true}, controls.startNoticeState(t))
 }
 
 // Alice's acknowledgement lands first and Bob's stop withdraws the start after
@@ -278,17 +278,17 @@ func TestStartWithdrawnAfterItsAcknowledgementPostsOnce(t *testing.T) {
 	start.Status = storage.ControlRequestPending
 	h, controls, posted := startWithdrawnHandler(t, startWithdrawnApply(), start, nil)
 
-	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart)
+	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart, "")
 	assert.Empty(t, posted(), "no stop has withdrawn the start yet")
 
 	controls.mu.Lock()
 	start.Status = storage.ControlRequestCompleted
 	controls.mu.Unlock()
 	h.reportQueuedStartWithdrawn(startWithdrawnApply(), "cli:bob@laptop.local")
-	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart)
+	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart, "")
 
 	assert.Equal(t, []string{renderedWithdrawal("")}, posted())
-	assert.Equal(t, startNotice{Withdrawn: true, Acknowledged: true, Notified: true}, controls.startNoticeState(t))
+	assert.Equal(t, prNotice{Withdrawn: true, Acknowledged: true, Notified: true}, controls.startNoticeState(t))
 }
 
 // A driver ran Alice's start and a later stop settled the apply back at
@@ -298,10 +298,10 @@ func TestStartADriverRanIsNotReportedAsWithdrawn(t *testing.T) {
 	aliceStart := formatGitHubCaller("alice", "octocat/hello-world", 7)
 	h, controls, posted := startWithdrawnHandler(t, startWithdrawnApply(), withdrawnStart(aliceStart), stopRequest("cli:bob@laptop.local"))
 
-	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart)
+	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", aliceStart, "")
 
 	assert.Empty(t, posted())
-	assert.Equal(t, startNotice{Acknowledged: true}, controls.startNoticeState(t))
+	assert.Equal(t, prNotice{Acknowledged: true}, controls.startNoticeState(t))
 }
 
 // The start request already belongs to Carol's later start, so Alice's
@@ -311,7 +311,7 @@ func TestStartAcknowledgementLeavesAnotherCallersStart(t *testing.T) {
 	carolStart.Status = storage.ControlRequestPending
 	h, controls, posted := startWithdrawnHandler(t, startWithdrawnApply(), carolStart, nil)
 
-	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", formatGitHubCaller("alice", "octocat/hello-world", 7))
+	h.recordStartAcknowledged(t.Context(), "octocat/hello-world", 7, 42, "apply-a1b2c3d4e5f67890", "production", formatGitHubCaller("alice", "octocat/hello-world", 7), "")
 
 	assert.Empty(t, posted())
 	controls.mu.Lock()

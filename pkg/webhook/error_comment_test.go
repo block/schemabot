@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -217,6 +219,99 @@ func TestPostPlanCommandErrorShowsTheFixedLineForAnUnwrittenError(t *testing.T) 
 	assert.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "10.1.2.3")
 	assert.NotContains(t, body, "load schema files")
+}
+
+// A failed read of the repository that the author can act on reaches the pull
+// request as SchemaBot's line saying what to do, both from userFacingError and
+// in the posted plan failure comment. The wrap around the error, which names
+// paths and refs, and the error's own text stay in the server log.
+func TestGitHubReadErrorsTellTheAuthorWhatToDo(t *testing.T) {
+	const wrap = "fetch schema files from services/orders in repo octocat/hello-world ref abc123"
+	resetAt := time.Date(2026, 5, 26, 13, 4, 30, 0, time.UTC)
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "pull request past GitHub's changed-file cap",
+			err:  ghclient.ErrPRFilesIncomplete,
+			want: "SchemaBot could not complete this command. This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. Running the command again returns the same list. Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request.",
+		},
+		{
+			name: "truncated listing of a discovered config's schema files",
+			err:  ghclient.ErrGitTreeTruncated,
+			want: "GitHub returned a truncated file listing, so SchemaBot could not read every schema file for this database. Running the command again returns the same listing. Move the database's `schemabot.yaml` and `.sql` files into a directory that holds nothing else, then push a commit.",
+		},
+		{
+			name: "config discovery on a truncated tree",
+			err:  ghclient.ErrConfigDiscoveryTruncated,
+			want: "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. Ask a SchemaBot operator to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.",
+		},
+		{
+			name: "schema directory past GitHub's directory listing cap",
+			err:  ghclient.ErrDirListingCapped,
+			want: "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. Keep `schemabot.yaml`, the `.sql` files, and their subdirectories there, move everything else out, then push a commit. If the schema files alone fill the listing, no commit can fix it; ask a SchemaBot operator.",
+		},
+		{
+			name: "no config",
+			err:  ghclient.ErrNoConfig,
+			want: "No `schemabot.yaml` configuration file was found in this repository. Add one in the directory that holds the `.sql` files declaring your tables, or use `-d` to name a database that already has one.",
+		},
+		{
+			name: "invalid config",
+			err:  ghclient.ErrInvalidConfig,
+			want: "A `schemabot.yaml` in this repository is not valid. It must include the `database` and `type` fields; fix the file and push a commit.",
+		},
+		{
+			name: "multiple configs",
+			err:  ghclient.ErrMultipleConfigs,
+			want: "This repository has more than one `schemabot.yaml`, so SchemaBot cannot tell which database you mean. Use `-d` with the database name.",
+		},
+		{
+			name: "reads held back by the quota reserve",
+			err:  &ghclient.QuotaReservedError{Operation: "fetch_file_content", Remaining: 42, Reserve: 500, ResetAt: resetAt},
+			want: "SchemaBot could not complete this command because it is holding back its remaining GitHub API quota for check runs. Comment the command again after the quota resets at 13:05 UTC.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("%s: %w", wrap, tc.err)
+
+			assert.Equal(t, tc.want, userFacingError(err))
+
+			client, mux := setupGitHubServer(t)
+			bodies := make(chan string, 1)
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", commentRecorder(t, bodies))
+			h := &Handler{
+				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, testLogger())}),
+				logger:    testLogger(),
+			}
+			h.postPlanCommandError("octocat/hello-world", 1, 12345, "staging", "alice", "mysql", err)
+
+			body := requireComment(t, bodies, "plan failure comment")
+			// The comment template escapes HTML, so an apostrophe arrives as &#39;,
+			// which GitHub renders as an apostrophe.
+			assert.Contains(t, body, "> "+html.EscapeString(tc.want))
+			assert.NotContains(t, body, "services/orders")
+			assert.NotContains(t, body, "abc123")
+			assert.NotContains(t, body, tc.err.Error())
+
+			// A multi-environment plan shows the same line in the section of
+			// the environment that failed.
+			multi := templates.RenderMultiEnvPlanComment(templates.MultiEnvPlanCommentData{
+				Database:     "orders",
+				DatabaseType: "mysql",
+				IsMySQL:      true,
+				Environments: []string{"staging", "production"},
+				Errors:       map[string]string{"production": userFacingError(err)},
+				Plans:        map[string]*templates.PlanCommentData{},
+			})
+			assert.Contains(t, multi, "### Production\n\n\n> "+glyph.Failed+" **Error:** "+html.EscapeString(tc.want))
+			assert.NotContains(t, multi, "services/orders")
+			assert.NotContains(t, multi, tc.err.Error())
+		})
+	}
 }
 
 // A shared schema check that cannot learn which schemas a database's

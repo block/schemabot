@@ -28,7 +28,7 @@ type SchemaPullFailure struct {
 // and error code are shown separately from the message so a machine-readable
 // code an operator can look up is not buried in prose.
 func WriteSchemaPullFailure(failure SchemaPullFailure) {
-	fmt.Printf("%s%s failed%s\n", ANSIRed, failure.Operation, ANSIReset)
+	fmt.Printf("%s%s failed%s\n", ANSIRed(), failure.Operation, ANSIReset())
 	fmt.Printf("  Database: %s\n", failure.Database)
 	fmt.Printf("  Environment: %s\n", failure.Environment)
 	if failure.Status != 0 {
