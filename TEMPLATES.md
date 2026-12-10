@@ -3695,6 +3695,81 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="rollout-plans-40-targets-each-under-its-own-schema"></a><strong>Rollout Plans (40 Targets, Each Under Its Own Schema)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `shop` | **Type**: `MySQL` | **Schema Name**: `shop`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+<details>
+<summary>Schema Name of each target</summary>
+
+| Target | Schema Name |
+|---|---|
+| `us/shop-001` | `shop_1_production` |
+| `us/shop-002` | `shop_2_production` |
+| `us/shop-003` | `shop_3_production` |
+| `us/shop-004` | `shop_4_production` |
+| `us/shop-005` | `shop_5_production` |
+| `us/shop-006` | `shop_6_production` |
+| `us/shop-007` | `shop_7_production` |
+| `us/shop-008` | `shop_8_production` |
+| `us/shop-009` | `shop_9_production` |
+| `us/shop-010` | `shop_10_production` |
+| `us/shop-011` | `shop_11_production` |
+| `us/shop-012` | `shop_12_production` |
+| `us/shop-013` | `shop_13_production` |
+| `us/shop-014` | `shop_14_production` |
+| `us/shop-015` | `shop_15_production` |
+| `us/shop-016` | `shop_16_production` |
+| `us/shop-017` | `shop_17_production` |
+| `us/shop-018` | `shop_18_production` |
+| `us/shop-019` | `shop_19_production` |
+| `us/shop-020` | `shop_20_production` |
+| `us/shop-021` | `shop_21_production` |
+| `us/shop-022` | `shop_22_production` |
+| `us/shop-023` | `shop_23_production` |
+| `us/shop-024` | `shop_24_production` |
+| `us/shop-025` | `shop_25_production` |
+| `us/shop-026` | `shop_26_production` |
+| `us/shop-027` | `shop_27_production` |
+| `us/shop-028` | `shop_28_production` |
+| `us/shop-029` | `shop_29_production` |
+| `us/shop-030` | `shop_30_production` |
+| `us/shop-031` | `shop_31_production` |
+| `us/shop-032` | `shop_32_production` |
+| `us/shop-033` | `shop_33_production` |
+| `us/shop-034` | `shop_34_production` |
+| `us/shop-035` | `shop_35_production` |
+| `us/shop-036` | `shop_36_production` |
+| `us/shop-037` | `shop_37_production` |
+| `us/shop-038` | `shop_38_production` |
+| `us/shop-039` | `shop_39_production` |
+| `us/shop-040` | `shop_40_production` |
+
+</details>
+
+```sql
+ALTER TABLE `orders`
+    ADD COLUMN `gift_note` varchar(255) NULL;
+```
+
+📋 **Plan**: **1** table to alter · rolling out to all 40 targets
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e production
+```
+
+</details>
+
+<details>
 <summary><a name="rollout-plans-copy-discarded-on-another-target-paused"></a><strong>Rollout Plans (Copy Discarded On Another Target, Paused)</strong></summary>
 
 

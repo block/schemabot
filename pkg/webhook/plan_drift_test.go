@@ -286,6 +286,7 @@ func plannedMember(deployment, target string, ddl ...string) api.DeploymentRollu
 		Class:           api.DeploymentPlanned,
 		ChangeSet:       cs,
 		PlanFingerprint: fp,
+		WorkFingerprint: fp,
 	}
 }
 
