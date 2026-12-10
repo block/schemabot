@@ -1,0 +1,87 @@
+package templates
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/ui"
+)
+
+func pinPendingDropsNow(t *testing.T) {
+	t.Helper()
+	original := ui.NowFunc
+	ui.NowFunc = func() time.Time { return time.Date(2026, 12, 8, 16, 30, 0, 0, time.UTC) }
+	t.Cleanup(func() { ui.NowFunc = original })
+}
+
+// An operator reads each copy's source, the apply that made it, when the
+// cleaner drops it and how much it holds.
+func TestWritePendingDropsListsEachCopy(t *testing.T) {
+	pinPendingDropsNow(t)
+	out := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{
+			Database: "shop", Environment: "staging",
+			Targets: []apitypes.PendingDropsTarget{{
+				QuarantineEnabled: true,
+				Cleanup:           apitypes.PendingDropsCleanupDrops,
+				Copies: []apitypes.PendingDropCopy{
+					{
+						Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z", ExpiresAt: "2026-12-15T14:30:22Z",
+						SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 1200, Bytes: 2 << 20,
+					},
+					{Table: "20261201090000000__orders_new", QuarantinedAt: "2026-12-01T09:00:00Z", ExpiresAt: "2026-12-08T09:00:00Z"},
+					{Table: "hand_made"},
+				},
+			}},
+		})
+	})
+	assert.Contains(t, out, "Pending drops on the server for shop (staging): 3 quarantined tables\nThe quarantine belongs to the server, so it can hold other databases' tables.\n")
+	assert.Contains(t, out, "  20261208143022123_users\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
+	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded\n")
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). The cleaner drops it on its next pass.\n")
+	assert.Contains(t, out, "  hand_made\n    Source:      not recorded\n    Quarantined: unknown\n    Expires:     never. The name has no timestamp, so the cleaner leaves it for you to drop.\n")
+	assert.NotContains(t, out, "RENAME TABLE", "the list never asks for a hand-run rename")
+	assert.NotContains(t, out, "Target ", "a single target is not labelled")
+}
+
+// A copy past its retention says what the deployment's cleaner will do with
+// it, since a dry-run or absent cleaner keeps it.
+func TestDueCleanupNote(t *testing.T) {
+	for cleanup, want := range map[string]string{
+		apitypes.PendingDropsCleanupDrops:  ". The cleaner drops it on its next pass.",
+		apitypes.PendingDropsCleanupDryRun: ". This deployment's cleanup runs in dry-run mode, so it keeps the table.",
+		apitypes.PendingDropsCleanupOff:    ". This deployment does not drop it.",
+		"":                                 "",
+	} {
+		assert.Equal(t, want, dueCleanupNote(cleanup), cleanup)
+	}
+}
+
+// With nothing quarantined, the operator also learns when the quarantine is
+// off, because then a DROP TABLE is not recoverable at all.
+func TestWritePendingDropsEmpty(t *testing.T) {
+	out := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{Database: "shop", Environment: "staging", Targets: []apitypes.PendingDropsTarget{{QuarantineEnabled: false}}})
+	})
+	assert.Equal(t, "No quarantined tables on the server for shop (staging).\nPending drops is off, so DROP TABLE runs as written.\n", out)
+}
+
+// A database with several targets lists each target's copies under its name
+// with that target's own count. Targets can share a server and list the same
+// copies, so the heading sums nothing across them.
+func TestWritePendingDropsLabelsEachTarget(t *testing.T) {
+	pinPendingDropsNow(t)
+	out := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{Database: "shop", Environment: "staging", Targets: []apitypes.PendingDropsTarget{
+			{Deployment: "eu", Target: "shop-eu", QuarantineEnabled: true, Copies: []apitypes.PendingDropCopy{{Table: "hand_made"}}},
+			{Deployment: "us", Target: "shop-us", QuarantineEnabled: false},
+		}})
+	})
+	assert.Contains(t, out, "Pending drops on the servers for shop (staging)\nThe quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.\n")
+	assert.Contains(t, out, "Target eu/shop-eu: 1 quarantined table\n\n  hand_made\n")
+	assert.Contains(t, out, "Target us/shop-us: 0 quarantined tables\n  Pending drops is off on target us/shop-us, so DROP TABLE runs as written.\n")
+	assert.NotContains(t, out, "These tables were quarantined", "a target with no copies has none to explain")
+}

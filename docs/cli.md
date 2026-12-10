@@ -8,6 +8,7 @@ to see what is changing across your fleet.
 |---|---|
 | Try SchemaBot for the first time | [Initialize your database](#initialize-your-database) or [try the demo](../README.md#quick-start) |
 | See what is in a database | [Read the live schema](#read-the-live-schema) |
+| Recover a dropped table | [List quarantined tables](#list-quarantined-tables) |
 | Make a schema change | [Plan and apply a change](#plan-and-apply-a-change) |
 | Check an ongoing change | [Follow progress and control the apply](#follow-and-control-a-change) |
 | Manage a PlanetScale deploy request | [Deploy, follow shards, and control cutover](#manage-planetscale-deploy-requests) |
@@ -325,6 +326,39 @@ Recent plans
 Read [a stored plan](schema-intelligence.md#inspect-a-stored-plan) to see
 its DDL, or [change history](schema-intelligence.md#what-changed-in-this-database)
 to follow what actually ran. A plan and an apply have separate identifiers.
+
+### List quarantined tables
+
+When [pending drops](pending-drops.md) is on, a `DROP TABLE` moves the table
+into the `_pending_drops` database instead of dropping it. List what the
+quarantine holds for a database in one environment:
+
+```console
+$ schemabot pending-drops -d orders -e staging
+Pending drops on the server for orders (staging): 2 quarantined tables
+The quarantine belongs to the server, so it can hold other databases' tables.
+
+  20261208143022123_refunds
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 22h (2026-12-15 14:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+  20261201090000000__line_items_new
+    Source:      not recorded
+    Quarantined: 7 days ago
+    Expires:     due now (2026-12-08 09:00 UTC). The cleaner drops it on its next pass.
+    Size:        ~0 rows, ~16.4 KB
+```
+
+`Source` and `Apply` come from the quarantine log. A copy with no log row, such
+as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
+past retention, `Expires` says whether the cleaner drops it, keeps it in
+dry-run mode, or does not reap this target. The quarantine belongs to the
+server, so the list shows every database's copies there, and targets that
+share a server list the same copies under each target's own count. Pass `--json` for the same
+list in a script. The list covers MySQL databases only.
 
 ## Plan and apply a change
 
