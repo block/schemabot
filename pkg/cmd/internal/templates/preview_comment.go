@@ -401,6 +401,9 @@ func previewCommentApplyFlowAllOutput() {
 		{"APPLY BLOCKED: PR CLOSED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedClosedPR()) }},
 		{"APPLY BLOCKED: PR MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedMergedPR()) }},
 		{"APPLY BLOCKED: BASE SCHEMA CHANGED SINCE PR DIVERGED", func() { fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejected()) }},
+		{"APPLY BLOCKED: SYMLINK TARGET CHANGED SINCE PR DIVERGED", func() {
+			fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejectedLinkTarget())
+		}},
 		{"APPLY BLOCKED: SHARED SCHEMA CHANGED SINCE PR DIVERGED", func() {
 			fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejectedSharedSchemaPeer())
 		}},
