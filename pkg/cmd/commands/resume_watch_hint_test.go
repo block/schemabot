@@ -160,6 +160,7 @@ func TestDetachedView_ReattachNamesEnvironment(t *testing.T) {
 // it stop or wait for cutover. Each command the footer offers carries the
 // profile, so pasting it acts on the apply on that control plane.
 func TestWatchFooter_ControlHintsCarryRouting(t *testing.T) {
+	setColors(t, true)
 	recordRoute(t, Globals{Profile: "prod"})
 	render := func(applyState, taskState string) string {
 		m := NewWatchModel("http://schemabot.test", "orders", "production", false)
@@ -171,7 +172,7 @@ func TestWatchFooter_ControlHintsCarryRouting(t *testing.T) {
 		return updated.(WatchModel).View().Content
 	}
 
-	assert.Contains(t, render(state.Apply.Stopped, state.Task.Stopped), "To resume from where it stopped:\n  "+templates.ANSICyan+"schemabot start apply-7c2e -e production --profile prod"+templates.ANSIReset+"\n")
+	assert.Contains(t, render(state.Apply.Stopped, state.Task.Stopped), "To resume from where it stopped:\n  "+templates.ANSICyan()+"schemabot start apply-7c2e -e production --profile prod"+templates.ANSIReset()+"\n")
 	assert.Contains(t, render(state.Apply.WaitingForCutover, state.Task.WaitingForCutover), "To proceed: schemabot cutover apply-7c2e -e production --profile prod\n")
 
 	m := NewWatchModel("http://schemabot.test", "orders", "production", false)

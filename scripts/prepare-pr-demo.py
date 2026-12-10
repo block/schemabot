@@ -12,12 +12,21 @@ ddl='ALTER TABLE `users`\n    ADD INDEX `idx_email_created`(`email`, `created_at
 def common(s):
  # The recording shows every comment at one demo time, whatever time the preview rendered.
  return re.sub(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC','2026-09-01 10:00:00 UTC',m['prepare'](s))
-comments={}
-for name,anchor in [('plan','mysql-plan'),('apply','schema-change-apply-automatic')]:
- s=common(sections[anchor]);s=re.sub(r'```sql\n.*?```','```sql\n'+ddl+'\n```',s,count=1,flags=re.S)
+def only_demo_change(s):
+ # The previews plan several tables, one SQL block each. The demo PR changes only users,
+ # so its plan and apply comments must show that one statement and nothing about other tables.
+ s=re.sub(r'```sql\n.*?```(?:\s*```sql\n.*?```)*','```sql\n'+ddl+'\n```',s,count=1,flags=re.S)
+ s=re.sub(r'📊 \*\*Table sizes\*\*.*?(?=💡|📋)','',s,flags=re.S)
  s=re.sub(r'💡 \*\*Lint Warnings\*\*.*?(?=📋)', '',s,flags=re.S)
  s=s.replace('**2** tables to create, **1** table to alter','**1** table to alter')
- comments[name]=m['render_markdown'](s,cache)
+ tables=set(re.findall(r'`(\w+)`',s))&{'orders','products'}
+ assert s.count('```sql')==1, f"demo comment has {s.count('```sql')} SQL blocks, expected only the users statement"
+ assert not tables, f'demo comment still names other tables: {sorted(tables)}'
+ assert '**1** table to alter' in s, 'demo comment lost its "**1** table to alter" plan count'
+ return s
+comments={}
+for name,anchor in [('plan','mysql-plan'),('apply','schema-change-apply-automatic')]:
+ comments[name]=m['render_markdown'](only_demo_change(common(sections[anchor])),cache)
 s=common(sections['single-table-running'])
 s=re.sub(r'🟦.*?48\.61%', 'DEMOVALUEBARTOKEN DEMOVALUEPERCENTTOKEN%',s)
 s=s.replace('3,500,000','DEMOVALUEROWSTOKEN').replace('5m 30s','DEMOVALUEETATOKEN')

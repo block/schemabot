@@ -57,7 +57,7 @@ func TestConfigDiscoveryThatRunsOutOfTimeSaysSo(t *testing.T) {
 			ctx, cancel := context.WithDeadline(withRunParent(t.Context()), deadline)
 			defer cancel()
 
-			h.postConfigDiscoveryFailure(ctx, client, "octocat/hello-world", 1, "abc123", deadlineErr, false)
+			h.postConfigDiscoveryFailure(ctx, client, "octocat/hello-world", 1, "abc123", deadlineErr, quotaResetQueuesReplan)
 
 			require.Len(t, checkRuns, 1)
 			posted := <-checkRuns

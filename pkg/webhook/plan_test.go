@@ -1605,7 +1605,7 @@ func TestCommandPlanCommentData_StampsRequestTime(t *testing.T) {
 	requestedAt := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	result := CommandResult{Tenant: "default", RequestedAt: requestedAt}
 
-	data := h.commandPlanCommentData(schema, planResp, "staging", "jdoe", result)
+	data := h.commandPlanCommentData(schema, planResp, nil, "staging", "jdoe", result)
 
 	assert.Equal(t, requestedAt, data.RequestedAt)
 	assert.Equal(t, "default", data.Tenant)

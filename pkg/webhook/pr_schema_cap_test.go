@@ -251,6 +251,60 @@ func TestPRSchemaCapLateReadTellsAPushFromARetarget(t *testing.T) {
 	}
 }
 
+// pushOnPublicationClaim pushes a commit to the PR as soon as a worker claims
+// the right to publish under the database limit, so that worker's last read of
+// the PR sees a head it did not plan.
+type pushOnPublicationClaim struct {
+	storage.SettingsStore
+	push func()
+}
+
+func (s *pushOnPublicationClaim) CompareAndSet(ctx context.Context, key string, previous *storage.Setting, value string) (bool, error) {
+	claimed, err := s.SettingsStore.CompareAndSet(ctx, key, previous, value)
+	if claimed && value != "" && strings.HasPrefix(key, "pr-schema-cap:publication:") {
+		s.push()
+	}
+	return claimed, err
+}
+
+// An auto-plan that sees a push plans nothing for its head, and reports that
+// the same way whichever check notices it: before discovery starts, or just
+// before it publishes. Its outcome, which the webhook response and a Check
+// Run backfill report, says the push's own delivery plans the new head,
+// since an auto-plan has no command for anyone to run again.
+func TestAutoPlanReportsAPushTheSameWayWhereverItIsNoticed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(f *schemaCapTestFixture)
+	}{
+		{
+			name:  "before discovery",
+			setup: func(f *schemaCapTestFixture) { f.head.Store("pushed") },
+		},
+		{
+			name: "just before publishing",
+			setup: func(f *schemaCapTestFixture) {
+				f.service.Storage().(*schemaCapTestStore).settings = &pushOnPublicationClaim{
+					SettingsStore: f.settings,
+					push:          func() { f.head.Store("pushed") },
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSchemaCapTestFixture(t, 1, 1, api.PRSchemaCapConfig{Label: schemaCapTestLabel}, nil)
+			tc.setup(f)
+
+			dispatch, err := f.dispatchAutoPlanForPR(t.Context(), f.client, schemaCapTestRepo, 1, "head", 42,
+				"pull_request", "synchronize", "", "delivery", autoPlanOptions{})
+
+			require.NoError(t, err)
+			assert.True(t, dispatch.headMoved, "a push means the delivery's head was never planned")
+			assert.Equal(t, "auto-plan discarded because a new commit was pushed during discovery; the push's own delivery plans it", dispatch.message)
+		})
+	}
+}
+
 type revokingSchemaCapPlanner struct {
 	tern.Client
 	revoke func()
@@ -611,7 +665,12 @@ func TestPlanRefusalCommentShowsOnlyAuthoredText(t *testing.T) {
 		{
 			name: "a refusal wrapped with more text shows only its own words",
 			err:  fmt.Errorf("admit plan: %w: %s", errPRSchemaMoved, rawInfrastructureError),
-			want: errPRSchemaMoved.Error(),
+			want: "The pull request or its database registrations changed during planning, so SchemaBot stopped. Run the command again.",
+		},
+		{
+			name: "a push refusal wrapped with more text shows only its own words",
+			err:  fmt.Errorf("admit plan: %w: %s", errPRSchemaHeadMoved, rawInfrastructureError),
+			want: "A new commit was pushed to the pull request during planning, so SchemaBot stopped. Run the command again.",
 		},
 		{
 			name: "any other failure shows the fixed line",

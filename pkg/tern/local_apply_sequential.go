@@ -355,7 +355,7 @@ func (c *LocalClient) runEngineTask(ctx context.Context, apply *storage.Apply, t
 		if wait.start.IsZero() {
 			wait.start, wait.lastLog = time.Now(), time.Now()
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-				fmt.Sprintf("Table %s is held by another run of a schema change; waiting for it to let go before starting", task.TableName), "", "")
+				fmt.Sprintf("Table %s is held by another run of a schema change; waiting for it to let go before starting", presentation.TaskReasonName(task)), "", "")
 		}
 		if action := c.waitOutHeldTarget(ctx, logger, apply, plan, task, tasks, &wait); action != taskStartAgain {
 			return action
@@ -401,7 +401,7 @@ func (c *LocalClient) waitOutHeldTarget(ctx context.Context, logger *slog.Logger
 			logger.Error("the target could not be re-planned after another run held the table; this driver exits without starting the task, leaving the apply for a later drive",
 				append(task.LogAttrs(), "consecutive_failures", verifyFailures, "error", err)...)
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventInfo, storage.LogSourceSchemaBot,
-				fmt.Sprintf("Table %s could not be checked after another run of a schema change released it; the task was not started. See server logs.", task.TableName), "", "")
+				fmt.Sprintf("Table %s could not be checked after another run of a schema change released it; the task was not started. See server logs.", presentation.TaskReasonName(task)), "", "")
 			return taskAbort
 		}
 		logger.Warn("could not re-plan the target after another run held the table; the task is not started, and the drive checks again after its next wait",
@@ -439,7 +439,7 @@ func (c *LocalClient) recheckTargetAfterHeldWait(ctx context.Context, logger *sl
 	if err != nil {
 		logger.Error("the re-plan no longer includes the task's reviewed statement; the task fails rather than run a statement planned against the table's old shape",
 			append(task.LogAttrs(), "error", err)...)
-		message := fmt.Sprintf("Table %s was released by another run of a schema change, but a fresh plan no longer includes this task's statement, so it was not run. Plan the schema change again.", task.TableName)
+		message := fmt.Sprintf("Table %s was released by another run of a schema change, but a fresh plan no longer includes this task's statement, so it was not run. Plan the schema change again.", presentation.TaskReasonName(task))
 		return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, task, message)), nil
 	}
 	if landed && !replanKeyedByTaskShard(task, replanKey) {
@@ -2140,11 +2140,11 @@ func adoptSequentialOutcome(apply *storage.Apply, failedTask *storage.Task, stop
 	switch {
 	case failedTask != nil && failedTask.State == state.Task.FailedRetryable:
 		apply.State = state.Apply.FailedRetryable
-		apply.ErrorMessage = presentation.TableFailedReason(failedTask.TableName, failedTask.ErrorMessage)
+		apply.ErrorMessage = presentation.TaskFailedReason(failedTask)
 		apply.CompletedAt = nil
 	case failedTask != nil:
 		apply.State = state.Apply.Failed
-		apply.ErrorMessage = presentation.TableFailedReason(failedTask.TableName, failedTask.ErrorMessage)
+		apply.ErrorMessage = presentation.TaskFailedReason(failedTask)
 		apply.CompletedAt = &now
 	case stoppedByUser:
 		apply.State = state.Apply.Stopped

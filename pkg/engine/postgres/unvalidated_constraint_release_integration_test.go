@@ -26,7 +26,7 @@ var brokenForeignKeyFiles = map[string]string{
 // brokenForeignKeyDetail is the failure of orders_user_id_fkey's validation
 // over the orphan row: it names the key and the missing parent, and hands
 // the owner a query that lists the rows.
-const brokenForeignKeyDetail = `existing rows in "orders" reference rows missing from public.users, so they break foreign key "orders_user_id_fkey"; ` +
+const brokenForeignKeyDetail = `existing rows in "public"."orders" reference rows missing from public.users, so they break foreign key "orders_user_id_fkey"; ` +
 	"list them with `SELECT c.user_id FROM ONLY public.orders c WHERE c.user_id IS NOT NULL AND NOT EXISTS (SELECT FROM public.users p WHERE p.id = c.user_id) LIMIT 20`; " +
 	"add the missing rows or change the references, then apply again"
 

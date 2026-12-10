@@ -217,7 +217,7 @@ func TestLocalClientPostgresFailedValidationRemovesTheSetNotNullHelper(t *testin
 
 	apply := waitForTerminalApply(t, stor, applyID)
 	assert.Equal(t, state.Apply.Failed, apply.State, "a broken check ends the apply instead of retrying it")
-	assert.Contains(t, apply.ErrorMessage, `existing rows in "users" hold NULL in column "name", which NOT NULL does not allow; `+
+	assert.Contains(t, apply.ErrorMessage, `existing rows in "public"."users" hold NULL in column "name", which NOT NULL does not allow; `+
 		"list them with `SELECT * FROM public.users WHERE name IS NULL LIMIT 20`; give each of them a value, then apply again")
 	tasks, err := stor.Tasks().GetByApplyID(t.Context(), apply.ID)
 	require.NoError(t, err)
@@ -439,7 +439,7 @@ func TestLocalClientPostgresCancelDuringCommitLeavesTheApplyFailed(t *testing.T)
 	t.Cleanup(func() { utils.CloseAndLog(client) })
 
 	const unknownOutcome = `whether the statement for "users" committed is unknown; inspect the target catalog before re-running`
-	reason := `cancel rejected: the PostgreSQL schema change failed before the cancel took effect: ` + unknownOutcome
+	reason := "Cancel rejected: the schema change for apply `task-add-column` had already failed: " + unknownOutcome
 	eng := &controlCaptureEngine{
 		cancelErr:      engine.NewSettledOutcomeError("%s", reason),
 		progressResult: &engine.ProgressResult{State: engine.StateFailed, ErrorMessage: unknownOutcome},
