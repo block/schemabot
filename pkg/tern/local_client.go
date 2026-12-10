@@ -714,29 +714,77 @@ func (c *LocalClient) remapsPostgresNamespaces() bool {
 }
 
 // applyRequestWithCanonicalSchemas returns req naming, for each physical
-// schema this target's schema overrides map to, the schema repository's name
-// for it (engine.ApplyRequest.CanonicalSchemas), so identifiers the engine
-// derives agree with every other target of the apply. A target without
-// overrides names its schemas as the repository does, and req is returned
-// unchanged. The request is copied rather than written through, as the
-// caller keeps it.
-func (c *LocalClient) applyRequestWithCanonicalSchemas(req *engine.ApplyRequest) *engine.ApplyRequest {
-	if len(c.config.SchemaOverrides) == 0 {
-		return req
-	}
-	canonical := make(map[string]string, len(c.config.SchemaOverrides))
+// schema this target names differently from the schema repository, the
+// repository's name for it (engine.ApplyRequest.CanonicalSchemas), so
+// identifiers the engine derives agree with every other target of the apply.
+// A target names a schema differently through its schema overrides, or
+// through a MySQL target DSN that names its database, which then runs the
+// request's namespace. A target that names its schemas as the repository
+// does gets req back unchanged. The request is copied rather than written
+// through, as the caller keeps it.
+func (c *LocalClient) applyRequestWithCanonicalSchemas(req *engine.ApplyRequest) (*engine.ApplyRequest, error) {
+	canonical := make(map[string]string, len(c.config.SchemaOverrides)+1)
 	for name, physical := range c.config.SchemaOverrides {
 		canonical[physical] = name
 	}
+	bound, namespace, err := c.dsnBoundNamespace(req)
+	if err != nil {
+		return nil, err
+	}
+	if bound != "" && bound != namespace {
+		canonical[bound] = namespace
+	}
+	if len(canonical) == 0 {
+		return req, nil
+	}
 	named := *req
 	named.CanonicalSchemas = canonical
-	return &named
+	return &named, nil
+}
+
+// dsnBoundNamespace returns, for a MySQL target whose DSN names its database,
+// that database and the namespace the request runs in it, as the request's
+// changes name it. It returns empty names for any other target, and for a
+// request whose changes name no namespace. Such a target runs every change in
+// the DSN's database, so changes that name more than one namespace are an
+// error.
+func (c *LocalClient) dsnBoundNamespace(req *engine.ApplyRequest) (string, string, error) {
+	if !usesPerNamespaceCredentials(c.config.Type) {
+		return "", "", nil
+	}
+	database, err := mysqlDSNDatabase(c.config.TargetDSN)
+	if err != nil {
+		return "", "", fmt.Errorf("inspect MySQL target DSN for the repository's schema names: %w", err)
+	}
+	if database == "" {
+		return "", "", nil
+	}
+	namespace := ""
+	for _, change := range req.Changes {
+		if change.Namespace == "" || change.Namespace == namespace {
+			continue
+		}
+		if namespace != "" {
+			return "", "", fmt.Errorf("target DSN names database %q, but the changes span namespaces %q and %q", database, namespace, change.Namespace)
+		}
+		namespace = change.Namespace
+	}
+	if namespace == "" {
+		c.logger.Debug("LocalClient: changes name no namespace, so the target DSN's database is the repository's name for it",
+			"database", c.config.Database, "dsn_database", database)
+		return "", "", nil
+	}
+	return database, namespace, nil
 }
 
 func (c *LocalClient) applyWithEngine(ctx context.Context, eng engine.Engine, req *engine.ApplyRequest) (*engine.ApplyResult, error) {
 	ctx = withDriveWorkOwner(ctx)
 	req = applyRequestWithStatedDirectExecution(req)
-	req = c.applyRequestWithCanonicalSchemas(req)
+	named, err := c.applyRequestWithCanonicalSchemas(req)
+	if err != nil {
+		return nil, fmt.Errorf("name the repository's schemas for apply %s: %w", req.ApplyIdentifier, err)
+	}
+	req = named
 	if !c.remapsPostgresNamespaces() {
 		c.observeOperationDispatch(ctx)
 		return eng.Apply(ctx, req)
