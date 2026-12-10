@@ -94,6 +94,9 @@ func (h *Handler) executeApply(
 			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", narrowed.Target, "narrowed_to_shards", narrowed.Shards)
 		result = narrowed
 	}
+	if disclosedPlan != nil {
+		result.DropHiddenTables = disclosedPlan.HiddenTableDrops()
+	}
 	// Re-plan for drift detection
 	prNumber := int32(pr)
 	planReq := api.PlanRequest{
@@ -109,6 +112,7 @@ func (h *Handler) executeApply(
 		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
 		IgnoreTables:      schemaResult.IgnoreTables,
 		DropTables:        schemaResult.DropTables,
+		DropHiddenTables:  result.DropHiddenTables,
 		SourceTrusted:     true,
 		// This re-plan is what the copy-discard gate below reads, so it has to
 		// predict the apply that is about to run, not the default shape. The
@@ -234,6 +238,16 @@ func (h *Handler) executeApply(
 	rollout, rolloutPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
 	rollout.planOrder = planOrder
 	if handleAdmissionError(rollout.admissionErr) {
+		return
+	}
+	if h.hiddenDropApplyRefused(repo, pr, installationID, environment, requestedBy, actionName, planResp, rollout) {
+		if storedPlan != nil {
+			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "hidden-table drop refused")
+		}
+		return
+	}
+	if len(result.DropHiddenTables) > 0 && !rollout.blocks() &&
+		h.pauseChangedHiddenDropConfirmation(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, rolloutPreview, disclosedPlan, expectedPendingPlanID) {
 		return
 	}
 
@@ -748,6 +762,9 @@ func (h *Handler) executeApply(
 	})
 	h.postInitialProgressComment(ctx, repo, pr, installationID, apply, progressBody)
 
+	if len(result.DropHiddenTables) > 0 {
+		return
+	}
 	// Update stored check state to in_progress (transitions action_required to in_progress).
 	if err := h.updateCheckRecordForApplyStart(ctx, client, repo, pr, schemaResult, environment, apply,
 		h.rolloutApplyChangeSummary(schemaResult, planResp, environment, rollout.work)); err != nil {

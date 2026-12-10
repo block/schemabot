@@ -556,7 +556,37 @@ from this PR onward.
 The MySQL planner leaves some live tables out of every plan by their names: an
 online schema change's leftover `_` tables and `<name>_archive_YYYY` tables
 (see the table above). Because the plan never sees them, removing a schema file
-cannot drop them. To drop one through SchemaBot, name it under `drop_tables` in
+cannot drop them.
+
+### One-time cleanup of hidden tables
+
+Use `--drop-hidden-tables` to preview and apply a one-time cleanup. On a PR,
+select the database with `-d` and the environment with `-e`. The preview
+includes the declarative diff, the requested drops, and the targets where each
+table is already absent.
+
+```text
+schemabot plan -d commerce -e staging --drop-hidden-tables _events_old,_persons_old
+schemabot apply -d commerce -e staging --drop-hidden-tables _events_old,_persons_old --allow-unsafe
+```
+
+The standalone CLI takes the database from the schema directory.
+
+```sh
+schemabot plan -s ./schema/commerce -e staging --drop-hidden-tables _events_old,_persons_old
+schemabot apply -s ./schema/commerce -e staging --drop-hidden-tables _events_old,_persons_old --allow-unsafe
+```
+
+List exact, case-sensitive names beginning with `_`. If a name is absent from
+every selected target or resolves to more than one namespace, the apply stops.
+PR apply requires a preview for the current commit, list, and target scope.
+If any of those differ, review the new plan and use the `apply-confirm`
+command from its comment. After a partial rollout, preview the names and
+targets that still need cleanup before starting another apply.
+
+### Drops in repository configuration
+
+To record a drop in the repository, name the table under `drop_tables` in
 `schemabot.yaml`:
 
 ```yaml

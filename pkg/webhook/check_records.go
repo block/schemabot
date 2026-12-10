@@ -42,9 +42,10 @@ const (
 // could not be confirmed to match). summary explains why for the check's Change
 // column and logs.
 type reviewDriftOutcome struct {
-	admissionErr error
-	state        reviewDriftState
-	summary      string
+	hiddenDropErr error
+	admissionErr  error
+	state         reviewDriftState
+	summary       string
 	// work is how many rollout members still need the change, read from the
 	// same rollup. The primary plan speaks only for the primary, so a
 	// primary already at the desired schema says nothing about members planned
@@ -283,6 +284,9 @@ var errPlanCheckHeadStale = errors.New("plan head is no longer the PR's current 
 // No per-database GitHub Check Run is created — only the aggregate is visible on the PR.
 // Returns the commit SHA used for the plan. Failures are non-fatal.
 func (h *Handler) storePlanCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, drift reviewDriftOutcome) (string, error) {
+	if len(planResp.HiddenTableDrops) > 0 {
+		return "", nil
+	}
 	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planResp, environment, drift, "")
 	return headSHA, err
 }
@@ -1011,6 +1015,9 @@ func checkHeldByApply(check *storage.Check, apply *storage.Apply) bool {
 }
 
 func (h *Handler) storeApplyResult(ctx context.Context, repo string, pr int, apply *storage.Apply, write applyResultWrite) (bool, error) {
+	if apply.GetOptions().HiddenTableCleanup {
+		return false, nil
+	}
 	markActionRequired := h.service.Storage().Checks().MarkActionRequiredForApply
 	if write == applyResultWhileHeld {
 		markActionRequired = h.service.Storage().Checks().MarkActionRequiredForHeldApply

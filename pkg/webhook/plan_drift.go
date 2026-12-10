@@ -88,6 +88,9 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 		return reviewDriftOutcome{admissionErr: err}, nil
 	}
 	if err != nil {
+		if len(planReq.DropHiddenTables) > 0 {
+			return reviewDriftOutcome{state: driftBlocked, hiddenDropErr: err}, nil
+		}
 		h.logger.Error("review-time drift rollup failed; the plan check will block the PR closed",
 			"repo", repo,
 			"pr", pr,
@@ -103,6 +106,7 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 			summary: "drift check failed (see the server logs)",
 		}, &templates.DeploymentDriftData{Computed: false}
 	}
+	planResp.HiddenTableDrops = rollup.HiddenTableDrops
 	if planResp.RunningApply != nil {
 		rollup = rollup.WithoutInvalidIndexRebuildNotes()
 	}

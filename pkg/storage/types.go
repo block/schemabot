@@ -1286,6 +1286,10 @@ type NamespacePlanData struct {
 	// the same list; Plan.DropTables reads their union.
 	DropTables []string `json:"drop_tables,omitempty"`
 
+	// DropHiddenTables records the one-time command list independently of the
+	// effective DropTables used by dispatch and resume.
+	DropHiddenTables []string `json:"drop_hidden_tables,omitempty"`
+
 	// Finalize records that the engine asked for this namespace's group
 	// finalizer to run once every shard's DDL has landed, independent of a
 	// VSchema change (engine.MetadataNeedsFinalizer). It is a typed field
@@ -2455,6 +2459,10 @@ func (op *ApplyOperation) Lease() OperationLease {
 // ApplyOptions contains durable user and engine options for an apply.
 // Stored as JSON in the database for flexibility across engine types.
 type ApplyOptions struct {
+	// HiddenTableCleanup identifies applies whose checks must be computed from
+	// a declarative re-plan and whose hidden drops recheck the write quiet period.
+	HiddenTableCleanup bool `json:"hidden_table_cleanup,omitempty"`
+
 	// ChangeEventApp is the managed app label forwarded to a remote worker for
 	// change events. It is stored on the worker's apply and kept out of engine
 	// options.
@@ -3222,13 +3230,14 @@ func (r *ApplyControlRequest) ReleasesPausedRollout() bool {
 // ApplyOptionsFromMap converts API/proto option strings into typed storage options.
 func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 	opts := ApplyOptions{
-		AllowUnsafe:  options["allow_unsafe"] == "true",
-		Branch:       options["branch"],
-		DeferCutover: options["defer_cutover"] == "true",
-		DeferDeploy:  options["defer_deploy"] == "true",
-		SkipRevert:   options["skip_revert"] == "true",
-		Target:       options["target"],
-		Rollback:     options["rollback"] == "true",
+		HiddenTableCleanup: options[engine.HiddenTableCleanupOption] == "true",
+		AllowUnsafe:        options["allow_unsafe"] == "true",
+		Branch:             options["branch"],
+		DeferCutover:       options["defer_cutover"] == "true",
+		DeferDeploy:        options["defer_deploy"] == "true",
+		SkipRevert:         options["skip_revert"] == "true",
+		Target:             options["target"],
+		Rollback:           options["rollback"] == "true",
 	}
 	opts.DirectExecution = directExecutionPolicyFromMap(options)
 	return opts
@@ -3303,6 +3312,9 @@ func GroupsEngineExecution(databaseType string, deferCutover bool) bool {
 // Map converts typed storage options back into API/proto option strings.
 func (opts ApplyOptions) Map() map[string]string {
 	options := make(map[string]string)
+	if opts.HiddenTableCleanup {
+		options[engine.HiddenTableCleanupOption] = "true"
+	}
 	if opts.AllowUnsafe {
 		options["allow_unsafe"] = "true"
 	}

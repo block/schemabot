@@ -387,6 +387,9 @@ func (e *Engine) executeAlterPhase(ctx context.Context, host, username, password
 // genuine failure transitions to StateFailed.
 func (e *Engine) executeDropStatements(ctx context.Context, host, username, password, database string, drops []string) bool {
 	return e.runStatementPhase(ctx, database, "DROP TABLE", "DROP TABLE phase", drops, func(ctx context.Context, stmt string) error {
+		if err := e.recheckHiddenTableDrop(ctx, host, username, password, database, stmt); err != nil {
+			return err
+		}
 		return e.executeDropStatement(ctx, host, username, password, database, stmt)
 	})
 }

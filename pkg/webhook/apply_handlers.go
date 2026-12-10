@@ -365,6 +365,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
 		IgnoreTables:      schemaResult.IgnoreTables,
 		DropTables:        schemaResult.DropTables,
+		DropHiddenTables:  result.DropHiddenTables,
 		SourceTrusted:     true,
 		// The copy disclosure in the comment this plan becomes is what the
 		// operator confirms, and the apply re-checks its own re-plan against
@@ -430,6 +431,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return true, rollout.admissionErr
 	}
 
+	if h.hiddenDropApplyRefused(repo, pr, installationID, environment, requestedBy, action.Apply, planResp, rollout) {
+		return false, nil
+	}
 	primaryTargetConverged := !planResp.HasChanges()
 	runsMemberWork := rolloutRunsMemberWork(rollout, rolloutPreview)
 	switch {
@@ -743,6 +747,21 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// waits the same way rather than skipping the comparison, and so does a PR
 	// plan whose comment began posting but was never recorded as posted.
 	shown, shownErr := h.planThisPRShowedBefore(ctx, storedPlan)
+	if len(result.DropHiddenTables) > 0 && shownErr == nil {
+		changed := true
+		if shown != nil && !publicationUnrecorded(shown) {
+			changed, shownErr = h.hiddenDropRoundChanged(ctx, shown.PlanIdentifier, storedPlan.PlanIdentifier, environment)
+		}
+		if changed || shownErr != nil {
+			commentData.PendingManualConfirmation = true
+			commentData.AllowUnsafe = false
+			commentData.PausedApplyCause = &templates.PausedApplyCauseData{
+				Heading: "Review this hidden-table drop plan and its target scope",
+			}
+			return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+				commentData, "hidden-table drop review required")
+		}
+	}
 	switch {
 	case errors.Is(shownErr, errShownPlanCommentUntracked):
 		h.logger.Warn("automatic apply downgraded: this PR showed a plan of an earlier head that no tracked plan comment accounts for, so which plan the PR shows is unknown",
@@ -1351,12 +1370,13 @@ func applyLockIntentChangedRefusal(commandName, database, environment, requested
 // did not choose.
 func applyCommandOptionsOf(result CommandResult) templates.ApplyCommandOptions {
 	return templates.ApplyCommandOptions{
-		Target:       result.Target,
-		Shards:       result.Shards,
-		Tenant:       result.Tenant,
-		AllowUnsafe:  result.AllowUnsafe,
-		DeferCutover: result.DeferCutover,
-		SkipRevert:   result.SkipRevert,
+		Target:           result.Target,
+		Shards:           result.Shards,
+		DropHiddenTables: result.DropHiddenTables,
+		Tenant:           result.Tenant,
+		AllowUnsafe:      result.AllowUnsafe,
+		DeferCutover:     result.DeferCutover,
+		SkipRevert:       result.SkipRevert,
 	}
 }
 

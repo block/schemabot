@@ -356,7 +356,7 @@ func (h *Handler) blockUnsafeWithoutOptIn(ctx context.Context, client *ghclient.
 	if runsMemberWork {
 		memberUnsafe = templates.TargetPlanUnsafeChanges(rolloutPreview)
 	}
-	if len(planResp.UnsafeChanges()) == 0 && len(memberUnsafe) == 0 {
+	if len(planResp.UnsafeChanges()) == 0 && len(memberUnsafe) == 0 && len(planResp.HiddenTableDrops) == 0 {
 		return false
 	}
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)

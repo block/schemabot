@@ -12,7 +12,7 @@ import (
 // a namespace's shards first exactly as the diff it was built from does.
 func TestRollbackPlanFromDiffKeepsTheShardSubsetCapability(t *testing.T) {
 	for _, applies := range []bool{true, false} {
-		plan := rollbackPlanFromDiff(&ternv1.PlanDiffResponse{AppliesShardSubsets: applies})
+		plan := planResponseForDiff(&ternv1.PlanDiffResponse{AppliesShardSubsets: applies})
 		assert.Equal(t, applies, plan.GetAppliesShardSubsets())
 		assert.NotEmpty(t, plan.GetPlanId(), "the rollback plan gets its own identifier")
 	}

@@ -278,13 +278,14 @@ var expectedPolicy = map[string]policyRule{
 // command runs, so the command's own row decides who may post it. Every other
 // flag the parser accepts needs a row of its own in expectedPolicy.
 var policyNeutralFlags = map[string]string{
-	"-e":              "names the environment, which the command's row already splits on",
-	"-d":              "picks one database of the PR",
-	"-t":              "picks one tenant of the environment",
-	"--target":        "narrows the command to one rollout member",
-	"--shard":         "narrows the command to some shards of the target",
-	"--defer-cutover": "waits for a separate cutover, which has its own row",
-	"-y":              "is refused on a PR comment",
+	"--drop-hidden-tables": "names tables for preview; applying them still requires --allow-unsafe",
+	"-e":                   "names the environment, which the command's row already splits on",
+	"-d":                   "picks one database of the PR",
+	"-t":                   "picks one tenant of the environment",
+	"--target":             "narrows the command to one rollout member",
+	"--shard":              "narrows the command to some shards of the target",
+	"--defer-cutover":      "waits for a separate cutover, which has its own row",
+	"-y":                   "is refused on a PR comment",
 }
 
 // cliSafeguardFlags are, per CLI command, the flags that drop a safeguard the

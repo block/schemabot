@@ -72,7 +72,7 @@ func (s *Service) resolveApplyMembers(ctx context.Context, plan *storage.Plan, e
 	}
 
 	members := make([]applyMember, 0, len(targets))
-	if len(memberPlans) == 0 {
+	if len(memberPlans) == 0 && len(plan.HiddenTableDrops()) == 0 {
 		planning, err := s.config.MemberPlanningFor(plan.Database, environment)
 		if err != nil {
 			// A database/environment the config no longer resolves cannot be shown
@@ -89,6 +89,9 @@ func (s *Service) resolveApplyMembers(ctx context.Context, plan *storage.Plan, e
 		}
 	}
 
+	if len(plan.HiddenTableDrops()) > 0 && len(memberPlans) != len(targets)-1 {
+		return nil, &blockedPlanError{cause: fmt.Errorf("--drop-hidden-tables plan does not cover the selected targets. Plan again before applying")}
+	}
 	primary := routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}
 	for _, target := range targets {
 		// The apply is created from the primary's plan, so the primary needs no

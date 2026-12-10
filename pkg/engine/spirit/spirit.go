@@ -138,20 +138,21 @@ type runningSchemaChange struct {
 	logger       *slog.Logger
 	spiritLogger *slog.Logger
 
-	database          string            // MySQL database name parsed from DSN
-	tableNamespace    map[string]string // table name → namespace (from ApplyRequest.Changes)
-	tables            []string
-	ddls              []string // DDL statement for each table
-	originalDDLs      []string // Full statement list from Apply, in execution order; never overwritten so resume can run the whole plan
-	combinedStatement string   // Original combined statement passed to Spirit (for checkpoint-safe restart)
-	runners           []*spiritmigration.Runner
-	progressCallback  func() string // returns Summary from Spirit's Progress API
-	state             engine.State
-	errorMessage      string // Error details when state is StateFailed
-	permanentFailure  bool   // The failure reproduces on every retry, so it is reported as not retryable
-	targetHeld        bool   // The run was refused the table because another run holds it (engine.ErrTargetHeld)
-	started           time.Time
-	deferCutover      bool // Whether to defer cutover until manual trigger
+	database           string            // MySQL database name parsed from DSN
+	tableNamespace     map[string]string // table name → namespace (from ApplyRequest.Changes)
+	tables             []string
+	ddls               []string // DDL statement for each table
+	originalDDLs       []string // Full statement list from Apply, in execution order; never overwritten so resume can run the whole plan
+	combinedStatement  string   // Original combined statement passed to Spirit (for checkpoint-safe restart)
+	runners            []*spiritmigration.Runner
+	progressCallback   func() string // returns Summary from Spirit's Progress API
+	state              engine.State
+	errorMessage       string // Error details when state is StateFailed
+	permanentFailure   bool   // The failure reproduces on every retry, so it is reported as not retryable
+	targetHeld         bool   // The run was refused the table because another run holds it (engine.ErrTargetHeld)
+	started            time.Time
+	deferCutover       bool // Whether to defer cutover until manual trigger
+	hiddenTableCleanup bool
 
 	// lastLiveTables is the most recent per-table progress built from a live
 	// runner poll. The runners are closed by the time a drained outcome is
@@ -1198,6 +1199,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 		state:                 engine.StateRunning,
 		started:               time.Now(),
 		deferCutover:          deferCutover,
+		hiddenTableCleanup:    req.Options[engine.HiddenTableCleanupOption] == "true",
 		directPolicy:          directExecPolicy,
 		host:                  host,
 		username:              username,

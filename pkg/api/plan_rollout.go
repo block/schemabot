@@ -119,6 +119,7 @@ func (s *Service) planRollout(ctx context.Context, req PlanRequest, primaryPlan 
 	if err != nil {
 		return nil, err
 	}
+	planResp.HiddenTableDrops = rollup.HiddenTableDrops
 	rollout := PlanRolloutResponse(rollup, "database", req.Database, "environment", req.Environment, "plan_id", primaryPlan.GetPlanId())
 	rollout.ShapeRefusal = rolloutShapeRefusal(req.Database, req.Environment, targets)
 	rollout.UnmatchedDropTables = rollup.UnmatchedDropTables()
@@ -858,7 +859,7 @@ func memberWorkARolloutWideAPIApplyCannotRun(primary, member *storage.Plan) (rea
 	if change, ok := firstUndisclosedMemberUnsafeChange(primary, member); ok {
 		return apitypes.PlanMemberNeedsTarget, change.description()
 	}
-	if table := firstDirectExecutionTable(member); table != "" {
+	if table := firstDirectExecutionTableExcept(member, primary.HiddenTableDrops()); table != "" {
 		return apitypes.PlanMemberNeedsTarget, fmt.Sprintf("runs table %q as direct-execution DDL, which a rollout-wide apply runs only from the pull request comment that discloses it under this target", table)
 	}
 	return "", ""

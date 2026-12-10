@@ -40,7 +40,7 @@ func (r PlanRollup) UnmatchedDropTables() []string {
 	for i, entry := range r.Entries {
 		lists[i] = entry.UnmatchedDropTables
 	}
-	return presentation.UnmatchedDropTablesInEveryPlan(lists)
+	return withoutHiddenDropNames(presentation.UnmatchedDropTablesInEveryPlan(lists), apitypes.HiddenTableDropNames(r.HiddenTableDrops))
 }
 
 // IgnoredManagedNamespaces returns, in name order, the namespaces
