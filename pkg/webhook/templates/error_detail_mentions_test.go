@@ -64,8 +64,23 @@ func TestErrorDetailMarkdown(t *testing.T) {
 		},
 		{
 			name: "HTML is still escaped",
-			in:   `<b>bold</b> & 'single' "double"`,
-			want: "&lt;b&gt;bold&lt;/b&gt; &amp; &#39;single&#39; &#34;double&#34;",
+			in:   `<b>bold</b> & 'single' "double quoted"`,
+			want: "&lt;b&gt;bold&lt;/b&gt; &amp; &#39;single&#39; &#34;double quoted&#34;",
+		},
+		{
+			name: "a quoted identifier reads as code",
+			in:   "existing rows in \"orders\" hold `NULL` in column \"coupon_code\"",
+			want: "existing rows in `orders` hold `NULL` in column `coupon_code`",
+		},
+		{
+			name: "a quoted schema-qualified name reads as code",
+			in:   `index "public"."users_email_idx" was not built`,
+			want: "index `public`.`users_email_idx` was not built",
+		},
+		{
+			name: "an identifier inside a code span is left as written",
+			in:   "list them with `SELECT * FROM \"orders\" LIMIT 20`",
+			want: "list them with `SELECT * FROM \"orders\" LIMIT 20`",
 		},
 		{
 			name: "a character reference stays text",

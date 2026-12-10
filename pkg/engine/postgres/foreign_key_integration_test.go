@@ -133,7 +133,7 @@ func TestEnginePlanForeignKeyToMissingTable(t *testing.T) {
 	assert.True(t, engine.IsPlanRefused(err))
 	assert.Contains(t, err.Error(), `plan PostgreSQL schema in "public"/"orders.sql"`)
 	assert.Contains(t, err.Error(), "public.customers")
-	assert.Contains(t, err.Error(), "; a foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table")
+	assert.Contains(t, err.Error(), ". A foreign key can reference a table on the target or a new table another file in this namespace declares, so add a schema file for the referenced table")
 }
 
 // executableDDL returns the DDL of the table's planned changes, in plan order,
@@ -287,7 +287,7 @@ func TestEngineApplyForeignKeyValidationPastItsBound(t *testing.T) {
 	assert.Equal(t, engine.StateCompleted, outcomes[0].State, outcomes[0].ErrorMessage)
 	assert.Equal(t, engine.StateFailed, outcomes[1].State)
 	assert.Contains(t, outcomes[1].ErrorMessage, `constraint "orders_user_id_fkey" ran past postgres.validate_max_duration (100ms)`)
-	assert.Contains(t, outcomes[1].ErrorMessage, "raise postgres.validate_max_duration and re-run")
+	assert.Contains(t, outcomes[1].ErrorMessage, "Raise postgres.validate_max_duration and re-run")
 	assert.False(t, foreignKeyValidated(t, db, "orders_user_id_fkey"), "the key stays in place, unvalidated")
 	_, err = db.ExecContext(t.Context(), `INSERT INTO public.orders VALUES (2000001, 5000)`)
 	require.Error(t, err, "new writes are checked before the key is validated")
@@ -377,7 +377,7 @@ func TestEngineApplyValidationBehindALockIsRetriedNotRefused(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.True(t, outcomes[0].Retryable, "lock contention is retried: %s", outcomes[0].ErrorMessage)
-	assert.Contains(t, outcomes[0].ErrorMessage, "retry once lock contention subsides")
+	assert.Contains(t, outcomes[0].ErrorMessage, "Retry once lock contention subsides")
 	assert.NotContains(t, outcomes[0].ErrorMessage, "validate_max_duration", "the scan never started, so the bound did not end it")
 	assert.False(t, foreignKeyValidated(t, db, "orders_user_id_fkey"))
 
@@ -427,7 +427,7 @@ func TestEngineApplyRefusesToValidateAReplacedForeignKey(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.Contains(t, outcomes[0].ErrorMessage, `the index or constraint the planned statement for "orders" names changed after planning`)
-	assert.Contains(t, outcomes[0].ErrorMessage, "re-plan against the current schema")
+	assert.Contains(t, outcomes[0].ErrorMessage, "Re-plan against the current schema")
 	assert.False(t, foreignKeyValidated(t, db, "orders_user_id_fkey"), "the replacement key is not validated")
 }
 
@@ -477,7 +477,7 @@ func TestEngineApplyResumedValidationRefusesAReplacedForeignKey(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.Contains(t, outcomes[0].ErrorMessage, `the index or constraint the planned statement for "orders" names changed after planning`)
-	assert.Contains(t, outcomes[0].ErrorMessage, "re-plan against the current schema")
+	assert.Contains(t, outcomes[0].ErrorMessage, "Re-plan against the current schema")
 	assert.False(t, foreignKeyValidated(t, db, "orders_user_id_fkey"), "the replacement key is not validated")
 }
 
@@ -650,7 +650,7 @@ func TestEngineApplyRefusesToDropAReplacedForeignKey(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
 	assert.False(t, outcomes[0].Retryable, "a retry would meet the same replacement key")
-	assert.Contains(t, outcomes[0].ErrorMessage, `the object the planned drop on "orders" removes changed after planning; re-plan against the current schema`)
+	assert.Contains(t, outcomes[0].ErrorMessage, `the object the planned drop on "orders" removes changed after planning. Re-plan against the current schema`)
 	var referenced string
 	require.NoError(t, db.QueryRowContext(t.Context(),
 		`SELECT confrelid::regclass::text FROM pg_constraint WHERE conname = 'orders_user_id_fkey'`).Scan(&referenced))

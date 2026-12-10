@@ -21,11 +21,11 @@ const freezeStopSweepListFailed = "SchemaBot could not list the schema changes i
 // freezeStopSweepOperationsUnreadable is what the sweep reports for an apply
 // whose operations it could not read, so it could not tell whether the
 // freeze covers it.
-const freezeStopSweepOperationsUnreadable = "SchemaBot could not read where this schema change runs, so it did not stop it; see server logs"
+const freezeStopSweepOperationsUnreadable = "SchemaBot could not read where this schema change runs, so it did not stop it. See server logs"
 
 // freezeStopSweepStopFailed is what the sweep reports for an apply whose
 // stop could not be recorded for a reason the server log holds.
-const freezeStopSweepStopFailed = "SchemaBot could not record the stop; see server logs"
+const freezeStopSweepStopFailed = "SchemaBot could not record the stop. See server logs"
 
 // freezeStopSweepWriteBudget is how long a create request that sweeps may
 // take to answer. The CLI sends it with its long-running operator client.

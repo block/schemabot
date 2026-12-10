@@ -749,7 +749,7 @@ func publicationsCause(kind pgstatement.OpKind, publications []string) refusalCa
 	takeOut := fmt.Sprintf("take the column out of %s column list and row filter outside SchemaBot with ALTER PUBLICATION ... SET TABLE",
 		plural(n, "the publication's", "each publication's"))
 	if kind == pgstatement.OpDropColumn {
-		return refusalCause{blocks: blocks + ". " + ui.CapitalizeFirst(takeOut)}
+		return refusalCause{blocks: blocks + nextSentence(takeOut)}
 	}
 	return refusalCause{
 		blocks: blocks + ":",

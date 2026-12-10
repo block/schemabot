@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // SchemaChangeReconciliationData contains the apply-owned PR state that must be
@@ -35,7 +36,7 @@ func RenderNoManagedSchemaChanges(data SchemaErrorData) string {
 	var sb strings.Builder
 	sb.WriteString("## " + glyph.Info + " No Schema Files Changed\n\n")
 	if data.Environment != "" {
-		fmt.Fprintf(&sb, "**Environment**: %s\n\n", inlineCode(data.Environment))
+		fmt.Fprintf(&sb, "**Environment**: %s\n\n", ui.CodeSpan(data.Environment))
 	}
 	writeRequestedLine(&sb, data.RequestedBy, data.Timestamp)
 	sb.WriteString("\nSchemaBot found no changes to managed schema files in this PR and no apply-owned state that requires live database reconciliation.\n")
@@ -102,12 +103,12 @@ func RenderSchemaChangeReconciliationRequired(data SchemaChangeReconciliationDat
 func writeReconciliationMetadata(sb *strings.Builder, items []SchemaChangeReconciliationItem) {
 	if len(items) == 1 {
 		item := items[0]
-		parts := []string{"**Database**: " + inlineCode(item.Database)}
+		parts := []string{"**Database**: " + ui.CodeSpan(item.Database)}
 		if item.Environment != "" {
-			parts = append(parts, "**Environment**: "+inlineCode(item.Environment))
+			parts = append(parts, "**Environment**: "+ui.CodeSpan(item.Environment))
 		}
 		if item.ApplyID != "" {
-			parts = append(parts, "**Apply ID**: "+inlineCode(item.ApplyID))
+			parts = append(parts, "**Apply ID**: "+ui.CodeSpan(item.ApplyID))
 		}
 		fmt.Fprintf(sb, "%s\n\n", strings.Join(parts, " | "))
 		return
