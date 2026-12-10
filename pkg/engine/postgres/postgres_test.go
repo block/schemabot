@@ -2069,6 +2069,7 @@ var optionalCapabilityVerdicts = map[reflect.Type]bool{
 	reflect.TypeFor[engine.CancelledResumeStateReclaimer]():   false,
 	reflect.TypeFor[engine.ControlResumeValidator]():          false,
 	reflect.TypeFor[engine.ShardKeyedPlanning]():              false,
+	reflect.TypeFor[engine.ShardSubsetApply]():                false,
 	reflect.TypeFor[engine.TargetDrainer]():                   false,
 }
 

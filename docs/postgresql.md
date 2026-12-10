@@ -251,7 +251,7 @@ any size, so the size limit does not apply to them.
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
 The plan comment and `schemabot plan` mark a change made only of these with
-`ℹ️ Changes the catalog only; no table rewrite.` beneath it.
+`ℹ️ Changes the catalog only. The table is not rewritten.` beneath it.
 
 A change SchemaBot runs in several steps, such as a `NOT NULL` or a foreign
 key added through a validation, shows as one SQL block holding every step in
@@ -2104,4 +2104,5 @@ A declined operation is refused at one of two layers:
 | `engine.CancelledResumeStateReclaimer.ReclaimCancelledResumeState` | Not applicable; not implemented | Each statement runs in this process against the target directly; nothing is set up in a remote service ahead of the work that owns its teardown, so a cancel that lands between drives finds no stored resume state naming work to reclaim. | [`pkg/engine/engine.go`](../pkg/engine/engine.go), [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.ControlResumeValidator.ValidateControlResumeState` | Not applicable; not implemented | Control requests use `ResumeState.MigrationContext` only as the in-memory apply key and have no opaque, operation-specific remote state to validate. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go), [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go) |
 | `engine.ShardKeyedPlanning.PlansEachShard` | Not applicable; not implemented | A PostgreSQL target is not sharded, so its tasks carry no shard and the plan never needs to speak for one. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
+| `engine.ShardSubsetApply.AppliesShardSubsets` | Not applicable; not implemented | A PostgreSQL target is not sharded, so there is no subset of shards to apply a plan to first. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
 | `engine.TargetDrainer.DrainTargetContext` | Not applicable; not implemented | The PostgreSQL engine tracks its in-flight work as a whole, so a drive waits for all of it through `DrainContext`. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |

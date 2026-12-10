@@ -759,7 +759,7 @@ func TestDurableIssueCommentDriverAnswersApplyThroughCore(t *testing.T) {
 	require.Empty(t, store.failed)
 	body := requireComment(t, comments, "environment-not-configured apply answer")
 	require.Contains(t, body, "## ❌ Apply Failed")
-	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+	require.Contains(t, body, "database `orders` environment `staging` is not configured on this server")
 }
 
 // A routed apply-confirm command must reach its own core, not apply's: the
@@ -779,7 +779,7 @@ func TestDurableIssueCommentDriverAnswersApplyConfirmThroughCore(t *testing.T) {
 	require.Empty(t, store.failed)
 	body := requireComment(t, comments, "environment-not-configured apply-confirm answer")
 	require.Contains(t, body, "## ❌ Apply-confirm Failed")
-	require.Contains(t, body, `database &#34;orders&#34; environment &#34;staging&#34; is not configured on this server`)
+	require.Contains(t, body, "database `orders` environment `staging` is not configured on this server")
 }
 
 // A routed unlock command must reach the command core through the driver: with
@@ -1852,7 +1852,7 @@ func TestDurableIssueCommentDriverFinalAttemptPostsOneRetryFailure(t *testing.T)
 	require.Nil(t, failure.retryAfter)
 	body := requireComment(t, comments, "terminal unlock failure")
 	require.Contains(t, body, "Unlock Failed")
-	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	require.Contains(t, body, "> SchemaBot could not complete the command. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	require.NotContains(t, body, "lock lookup failed")
 	require.Empty(t, comments, "the final attempt must post only one answer")
 }

@@ -332,7 +332,7 @@ var (
 	blockedRollbackRejection = blockedRejection{
 		title:    "Schema Rollback Plan",
 		heading:  "Rollback rejected",
-		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact your SchemaBot operators for help.",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.",
 		rollback: true,
 	}
 )
@@ -859,6 +859,10 @@ type BaseSchemaFreshnessRejectionData struct {
 	Environment       string
 	SchemaPath        string
 	VerificationError bool
+	// LinkTarget is the path the base branch changed when SchemaPath reads it
+	// through a symlink, so the schema directory's own files are unchanged.
+	// It is empty when the change is to SchemaPath itself.
+	LinkTarget string
 	// SharedSchemaPeer names the database whose files changed on the base
 	// branch when SchemaPath is that database's, not this one's. This
 	// database's ignore_tables were compared with that database's files.
@@ -877,9 +881,15 @@ func RenderBaseSchemaFreshnessRejection(data BaseSchemaFreshnessRejectionData) s
 	switch {
 	case data.VerificationError:
 		sb.WriteString("SchemaBot could not verify whether this PR includes the current base branch's schema changes. The apply was rejected to avoid reverting a change that may already be on the base branch.\n\n")
-		sb.WriteString("Retry the command. If verification continues to fail, contact a SchemaBot operator.\n")
+		sb.WriteString("Retry the command. If verification continues to fail, contact whoever runs SchemaBot.\n")
+	case data.SharedSchemaPeer != "" && data.LinkTarget != "":
+		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, which %s, the schema of %s, reads through a symlink. That database shares a schema with this one, and this PR was compared with the older version of it.\n\n", ui.CodeSpan(data.LinkTarget), ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
+		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
 	case data.SharedSchemaPeer != "":
 		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, the schema of %s, which shares a schema with this database. This PR was compared with the older version of it.\n\n", ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
+		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
+	case data.LinkTarget != "":
+		fmt.Fprintf(&sb, "The base branch contains newer changes to %s that are not included in this PR. The schema directory %s reads those files through a symlink, so applying this branch could revert those changes.\n\n", ui.CodeSpan(data.LinkTarget), ui.CodeSpan(data.SchemaPath))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
 	default:
 		fmt.Fprintf(&sb, "The base branch contains newer changes to the schema directory %s that are not included in this PR. Applying this branch could revert those changes.\n\n", ui.CodeSpan(data.SchemaPath))
@@ -1040,7 +1050,7 @@ func RenderApplyBlockedByCheckStatusError(environment string, err error, details
 			}
 			sb.WriteString("\nGrant or accept those permissions, then retry:\n")
 		case details != nil && details.ChecksReadable && details.CommitStatusesReadable:
-			sb.WriteString("Diagnostic REST probes could read both **Checks** and **Commit statuses**, so the check-status read failed even though the underlying permissions appear readable. Retry the command; if it keeps failing, inspect the SchemaBot logs for the exact GitHub API error:\n")
+			sb.WriteString("Diagnostic REST probes could read both **Checks** and **Commit statuses**, so the check-status read failed even though the underlying permissions appear readable. Retry the command. If it keeps failing, inspect the SchemaBot logs for the exact GitHub API error:\n")
 		default:
 			sb.WriteString("Verify the app installation has access to this repository and has permission to read both **Checks** and **Commit statuses**, then retry:\n")
 		}
@@ -1048,7 +1058,7 @@ func RenderApplyBlockedByCheckStatusError(environment string, err error, details
 		return sb.String()
 	}
 
-	sb.WriteString("Unable to verify PR check statuses; see server logs for details.\n\n")
+	sb.WriteString("Unable to verify PR check statuses. See server logs for details.\n\n")
 	sb.WriteString("Retry:\n")
 	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
 

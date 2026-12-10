@@ -394,6 +394,6 @@ func TestPlansListHandlerStorageError(t *testing.T) {
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeStorageError, resp.ErrorCode)
-	assert.Equal(t, "failed to list plans; see server logs", resp.Error)
+	assert.Equal(t, "failed to list plans. See server logs", resp.Error)
 	assert.NotContains(t, w.Body.String(), assert.AnError.Error())
 }

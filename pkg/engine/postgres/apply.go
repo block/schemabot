@@ -178,7 +178,10 @@ type nativeApply struct {
 	database string
 	// droppedTable is the definition the plan recorded for a table the
 	// statement drops whole, which pg-sprite checks under the table's lock.
-	droppedTable               string
+	droppedTable string
+	// quarantineDrop moves the table droppedTable names into a quarantine
+	// schema of its own, where it stays recoverable, instead of dropping it.
+	quarantineDrop             bool
 	concurrentIndexMaxDuration time.Duration
 	// validateMaxDuration bounds the scan of a statement that validates a
 	// constraint; it is set only for such a statement.
@@ -353,6 +356,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (*engine.A
 	}
 	conn := targetConn{dsn: req.Credentials.DSN, caCertPath: caPath}
 	change.applyIdentifier = req.ApplyIdentifier
+	change.quarantineDrop = change.droppedTable != "" && e.pendingDrops
 	e.wg.Go(func() {
 		defer close(done)
 		defer cancelApply()
@@ -2346,6 +2350,13 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "dropped-table-has-dependents",
 			cause:  fmt.Sprintf("a view or other object depends on table %s", quotedTable(table)),
 			remedy: "drop or change the objects that depend on the table, then apply again"}, true
+	case executor.CodeQuarantineSchemaExists:
+		// quarantineTable tries the next name on this code, so an apply
+		// never ends on it; this arm keeps the switch total. Nothing was
+		// moved, and a new attempt chooses a new name.
+		return &refusal{reason: "quarantine-schema-exists",
+			cause:  fmt.Sprintf("the quarantine schema for table %s already exists", quotedTable(table)),
+			remedy: "apply again, so the quarantine chooses a new schema name"}, true
 	case executor.CodeAdoptedIndexDrift, executor.CodeValidatedConstraintDrift,
 		executor.CodeRenamedIndexDrift, executor.CodeDroppedIndexDrift:
 		// The index or constraint the planned statement names changed after
@@ -2385,6 +2396,14 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// enumTypeRefusal decides on the typed error first and names the
 		// type; this arm keeps the switch total.
 		return enumTypeCreateMismatchRefusal(table), true
+	case executor.CodeSequenceCreateMismatch:
+		// The CREATE SEQUENCE did not create the sequence, parameters and
+		// owner the engine checked, and rolled back with nothing created.
+		// SchemaBot does not run a standalone CREATE SEQUENCE through the
+		// engine; this arm keeps the switch total.
+		return &refusal{reason: "engine-invariant-violation",
+			cause:  fmt.Sprintf("creating sequence %s did not produce the sequence, parameters and owner the engine checked, so nothing was created", quotedTable(table)),
+			remedy: invariantViolationRemedy}, true
 	case executor.CodeEnumLabelExists, executor.CodeEnumNeighborMissing:
 		// The enum type gained the label the ADD VALUE adds, or lost the
 		// label it is placed next to, after planning, and nothing was added.

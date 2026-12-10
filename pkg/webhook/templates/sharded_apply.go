@@ -200,6 +200,10 @@ type ShardStatus struct {
 	// another member, halted, or paused is not held back by the limit, so its
 	// operations do not count toward it.
 	CompetesForSlot bool
+	// Presentation is the shard's derived presentation state
+	// (presentation.DeriveShards), which the status line reads to tell a
+	// retrying apply whose other shards still work from one that has stalled.
+	Presentation presentation.PresentationState
 }
 
 // ShardCell is one (shard, table) operation: the statements that table runs
@@ -312,6 +316,22 @@ func writeShardedSummaryDetails(sb *strings.Builder, data ShardedApplyData, form
 	}
 }
 
+// shardPresentations is every shard's presentation state across keyspaces,
+// or nil when every keyspace runs on its only, full-range shard. The CLI
+// counts shards only for an apply with a ranged shard, so both surfaces read
+// the same apply the same way.
+func shardPresentations(keyspaces []ShardedKeyspace) []presentation.PresentationState {
+	shards := allShardStatuses(keyspaces)
+	if !slices.ContainsFunc(shards, func(s ShardStatus) bool { return s.Shard != state.FullKeyRangeShard }) {
+		return nil
+	}
+	out := make([]presentation.PresentationState, len(shards))
+	for i, s := range shards {
+		out[i] = s.Presentation
+	}
+	return out
+}
+
 // allShardStatuses flattens every keyspace's shards in resolved order, feeding
 // the rollup elements that span keyspaces — the count histogram and the
 // first-failure callout.
@@ -363,6 +383,9 @@ func writeShardedStatusLine(sb *strings.Builder, data ShardedApplyData) {
 	}
 	applied, total := shardedChangeFraction(data)
 	word := applyStatusDetail(data.State)
+	if label := presentation.PartlyRetryingLabel(data.State, shardPresentations(data.Keyspaces)); label != "" {
+		word = label
+	}
 	if data.Rollback && state.IsState(data.State, state.Apply.Completed) {
 		word = "Rolled Back"
 	}
@@ -505,11 +528,15 @@ func writeShardKeyspaceSections(sb *strings.Builder, data ShardedApplyData, form
 	vschemaBudget := vschemaDiffBudgetFor(data.VSchemaChanges)
 	placed := make(map[string]bool, len(keyspaces))
 	applyFailed := state.IsState(data.State, state.Apply.Failed)
-	for _, ks := range keyspaces {
+	statementsOmitted := shardedStatementsOmitted(keyspaces)
+	for k, ks := range keyspaces {
 		placed[ks.Keyspace] = true
 		fmt.Fprintf(sb, "\n#### Keyspace %s\n\n", ui.CodeSpan(ks.Keyspace))
-		for _, t := range ks.Tables {
+		for j, t := range ks.Tables {
 			writeShardedTableLine(sb, t, applyFailed, budget, func() {
+				if statementsOmitted[k][j] {
+					return
+				}
 				writeShardedTableDDL(sb, shardedTableDDLGroups(ks, t.Table), len(ks.Shards), formatter, budget)
 			})
 		}
@@ -525,6 +552,26 @@ func writeShardKeyspaceSections(sb *strings.Builder, data ShardedApplyData, form
 		}
 	}
 	writeVSchemaStatusWithin(sb, unplaced, vschemaBudget)
+}
+
+// shardedStatementsOmitted reports, per keyspace and table, whether the table
+// leaves its statement out (presentation.OmittedStatements). The comment is one
+// section, as the CLI reads a sharded apply, so a table waiting for the
+// cutover in one keyspace leaves its statement out while a table in another
+// keyspace still copies.
+func shardedStatementsOmitted(keyspaces []ShardedKeyspace) [][]bool {
+	var statuses []string
+	for _, ks := range keyspaces {
+		for _, t := range ks.Tables {
+			statuses = append(statuses, t.Status)
+		}
+	}
+	flat := presentation.OmittedStatements(statuses, func(int) string { return "" })
+	omitted := make([][]bool, len(keyspaces))
+	for k, ks := range keyspaces {
+		omitted[k], flat = flat[:len(ks.Tables)], flat[len(ks.Tables):]
+	}
+	return omitted
 }
 
 // writeShardDetail writes a keyspace's per-shard status tables when the
