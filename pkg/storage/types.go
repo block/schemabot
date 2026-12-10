@@ -2460,7 +2460,7 @@ func (op *ApplyOperation) Lease() OperationLease {
 // Stored as JSON in the database for flexibility across engine types.
 type ApplyOptions struct {
 	// HiddenTableCleanup identifies applies whose checks must be computed from
-	// a declarative re-plan and whose hidden drops recheck the write quiet period.
+	// a declarative re-plan.
 	HiddenTableCleanup bool `json:"hidden_table_cleanup,omitempty"`
 
 	// ChangeEventApp is the managed app label forwarded to a remote worker for
@@ -3230,14 +3230,13 @@ func (r *ApplyControlRequest) ReleasesPausedRollout() bool {
 // ApplyOptionsFromMap converts API/proto option strings into typed storage options.
 func ApplyOptionsFromMap(options map[string]string) ApplyOptions {
 	opts := ApplyOptions{
-		HiddenTableCleanup: options[engine.HiddenTableCleanupOption] == "true",
-		AllowUnsafe:        options["allow_unsafe"] == "true",
-		Branch:             options["branch"],
-		DeferCutover:       options["defer_cutover"] == "true",
-		DeferDeploy:        options["defer_deploy"] == "true",
-		SkipRevert:         options["skip_revert"] == "true",
-		Target:             options["target"],
-		Rollback:           options["rollback"] == "true",
+		AllowUnsafe:  options["allow_unsafe"] == "true",
+		Branch:       options["branch"],
+		DeferCutover: options["defer_cutover"] == "true",
+		DeferDeploy:  options["defer_deploy"] == "true",
+		SkipRevert:   options["skip_revert"] == "true",
+		Target:       options["target"],
+		Rollback:     options["rollback"] == "true",
 	}
 	opts.DirectExecution = directExecutionPolicyFromMap(options)
 	return opts
@@ -3312,9 +3311,6 @@ func GroupsEngineExecution(databaseType string, deferCutover bool) bool {
 // Map converts typed storage options back into API/proto option strings.
 func (opts ApplyOptions) Map() map[string]string {
 	options := make(map[string]string)
-	if opts.HiddenTableCleanup {
-		options[engine.HiddenTableCleanupOption] = "true"
-	}
 	if opts.AllowUnsafe {
 		options["allow_unsafe"] = "true"
 	}

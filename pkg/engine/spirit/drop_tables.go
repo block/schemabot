@@ -13,7 +13,6 @@ import (
 	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/engine"
-	"github.com/block/schemabot/pkg/mysqlconn"
 	"github.com/block/schemabot/pkg/mysqlerr"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -192,46 +191,4 @@ func refuseDropsNotQuiet(writes []dropTableWrite, uptime, quietPeriod time.Durat
 			strings.Join(unknown, ", "), period, ui.FormatHumanDuration(uptime), ui.FormatHumanDuration(quietPeriod-uptime))}
 	}
 	return nil
-}
-
-// recheckHiddenTableDrop closes the gap between a reviewed cleanup plan and
-// its DROP phase, including when an apply resumes after a deferred cutover.
-func (e *Engine) recheckHiddenTableDrop(ctx context.Context, host, username, password, database, ddlText string) error {
-	e.mu.Lock()
-	cleanup := e.runningSchemaChange != nil && e.runningSchemaChange.hiddenTableCleanup
-	e.mu.Unlock()
-	if !cleanup {
-		return nil
-	}
-	stmt, err := parseDropTableStatement(ddlText)
-	if err != nil {
-		return err
-	}
-	for _, target := range dropTableTargets(stmt, database) {
-		if !strings.HasPrefix(target.table, "_") {
-			continue
-		}
-		if err := e.recheckDropTarget(ctx, host, username, password, target); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (e *Engine) recheckDropTarget(ctx context.Context, host, username, password string, target dropTarget) error {
-	drops, err := engine.NewDroppedTables([]string{target.table})
-	if err != nil {
-		return err
-	}
-	db, err := mysqlconn.Open(targetDSN(host, username, password, target.schema))
-	if err != nil {
-		return err
-	}
-	defer utils.CloseAndLog(db)
-	err = e.requireQuietDropTables(ctx, db, target.schema, drops)
-	if engine.IsPlanRefused(err) {
-		return engine.OperatorErrorf(err, "Could not confirm that hidden table %q has gone %s without a write. Preview the cleanup again before retrying.",
-			target.table, ui.FormatHumanDuration(e.dropTablesQuietPeriod))
-	}
-	return err
 }
