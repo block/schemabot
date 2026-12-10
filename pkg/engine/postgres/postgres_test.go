@@ -82,7 +82,7 @@ func TestExecutionVerdict(t *testing.T) {
 			version:          pgplan.FormatVersion + 1,
 			statement:        pgplan.Statement{Disposition: router.DispositionExecute},
 			wantMode:         engine.ExecutionModeBlocked,
-			wantReason:       `statement for table "users" has an unrecognized plan contract`,
+			wantReason:       `statement for table "users" has an unrecognized plan contract` + refusalFixUpgrade,
 			wantUnrecognized: &unrecognizedPlannerVocabulary{kind: "plan_contract", value: strconv.Itoa(pgplan.FormatVersion + 1)},
 		},
 		{
@@ -148,7 +148,7 @@ func TestExecutionVerdict(t *testing.T) {
 			statement: pgplan.Statement{Route: planner.RouteNative, Backend: router.BackendNative,
 				Disposition: router.DispositionUnavailable},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users" requires an execution path SchemaBot's PostgreSQL support does not provide yet`,
+			wantReason: `statement for table "users" requires an execution path SchemaBot's PostgreSQL support does not provide yet` + refusalFixNoPath,
 		},
 		{
 			name:       "rewrite required",
@@ -160,13 +160,13 @@ func TestExecutionVerdict(t *testing.T) {
 			name:       "refuse",
 			statement:  pgplan.Statement{Route: planner.RouteRefuse, Disposition: router.DispositionRefuse},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users" is refused: it cannot be executed safely as written`,
+			wantReason: `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
 		},
 		{
 			name:             "unrecognized disposition",
 			statement:        pgplan.Statement{Disposition: router.Disposition("future")},
 			wantMode:         engine.ExecutionModeBlocked,
-			wantReason:       `statement for table "users" has an unrecognized planner verdict`,
+			wantReason:       `statement for table "users" has an unrecognized planner verdict` + refusalFixUpgrade,
 			wantUnrecognized: &unrecognizedPlannerVocabulary{kind: "disposition", value: "future"},
 		},
 		{
@@ -174,7 +174,7 @@ func TestExecutionVerdict(t *testing.T) {
 			statement: pgplan.Statement{Route: planner.RouteNative, Backend: router.BackendNative,
 				Disposition: router.DispositionExecute},
 			wantMode:         engine.ExecutionModeBlocked,
-			wantReason:       `statement for table "users" has an unrecognized planner verdict`,
+			wantReason:       `statement for table "users" has an unrecognized planner verdict` + refusalFixUpgrade,
 			wantUnrecognized: &unrecognizedPlannerVocabulary{kind: "execute_shape", value: "route=native backend=native steps=0"},
 		},
 	}
@@ -262,7 +262,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "users" is refused: it cannot be executed safely as written`,
+		reason:       `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "create_shape_cause", value: "unknown"},
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
@@ -275,7 +275,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: `statement for table "users" is refused: it cannot be executed safely as written`,
+		reason: `statement for table "users" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 	}, "public", "users", nil))
@@ -314,7 +314,7 @@ func TestExecutionVerdictBlocksPartitionedIndexShapeTheBuildRefuses(t *testing.T
 	statement.ExecSQL = []string{"CREATE INDEX a_idx ON public.events (a)", "CREATE INDEX b_idx ON public.events (b)"}
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "events" has an unrecognized planner verdict`,
+		reason:       `statement for table "events" has an unrecognized planner verdict` + refusalFixUpgrade,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "partitioned_index_build_steps", value: "2"},
 	}, executionVerdict(pgplan.FormatVersion, "", statement, "public", "events", nil))
 }
@@ -368,7 +368,7 @@ func TestExecutionContractVerdictCoversEveryExecution(t *testing.T) {
 	assert.False(t, runs)
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "users" has an unrecognized planner verdict`,
+		reason:       `statement for table "users" has an unrecognized planner verdict` + refusalFixUpgrade,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "execution", value: "unknown"},
 	}, verdict)
 }
@@ -471,33 +471,54 @@ func TestExecutionVerdictForeignKeyDropRefusal(t *testing.T) {
 
 // A changed stored generated expression is refused with its own remedy:
 // declaring the live expression plans no change, and changing it is a
-// rewrite the operator runs outside SchemaBot. The way to run it depends on
-// the server: SET EXPRESSION exists from PostgreSQL 17, so an older server is
-// told to drop the column and add it back, and an unread version keeps the
-// wording true on both.
+// rewrite the operator runs outside SchemaBot. SET EXPRESSION exists from
+// PostgreSQL 17; on an older server the planner shows the drop and re-add
+// instead, and the remedy says what that statement drops and that the next
+// plan adds back what the file declares.
 func TestExecutionVerdictGeneratedExpressionChange(t *testing.T) {
 	const prefix = `statement for table "events" changes a stored generated column's expression, which rewrites every row under a lock that blocks reads and writes, so SchemaBot does not apply it; to keep the live expression, declare it in the schema file and re-plan; to change it, declare the live expression to apply the rest of the plan first, then `
-	const suffix = ` and put the new expression back in the file`
+	const setExpression = "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process and put the new expression back in the file"
+	const dropAndAdd = `ALTER TABLE public.events DROP COLUMN search, ADD COLUMN search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED`
 	for _, tt := range []struct {
+		name          string
 		serverVersion string
+		dropAndAdd    string
 		change        string
 	}{
-		{serverVersion: "", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", change: "drop the column and add it back with the new expression (PostgreSQL 16 has no SET EXPRESSION) outside SchemaBot through a separately reviewed process"},
-		{serverVersion: "not a version", change: "run this statement (PostgreSQL 17 or later) outside SchemaBot through a separately reviewed process"},
+		{name: "unread version", serverVersion: "", change: setExpression},
+		{name: "PostgreSQL 17", serverVersion: "17.6 (Debian 17.6-1.pgdg13+1)", change: setExpression},
+		{name: "PostgreSQL 16", serverVersion: "16.14 (Debian 16.14-1.pgdg13+1)", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares"},
+		{name: "drop and re-add on an unread version", serverVersion: "not a version", dropAndAdd: dropAndAdd, change: "run this statement outside SchemaBot through a separately reviewed process and put the new expression back in the file; this server has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table, which drops the column's indexes and constraints too and fails while a view, policy, trigger, rule or another table's foreign key depends on the column, and the next plan adds back the indexes and constraints the file declares"},
 	} {
-		t.Run(tt.serverVersion, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, stepVerdict{
 				mode:   engine.ExecutionModeBlocked,
-				reason: prefix + tt.change + suffix,
+				reason: prefix + tt.change,
 			}, executionVerdict(pgplan.FormatVersion, tt.serverVersion, pgplan.Statement{
 				Kind:        schemadiff.ChangeSetGeneratedExpression,
 				Disposition: router.DispositionRefuse,
 				Reason:      verdict.ReasonUnsupportedStatement,
+				DropAndAdd:  tt.dropAndAdd,
 			}, "public", "events", nil))
 		})
 	}
+}
+
+// A step that shows a drop and re-add is blocked even when the planner routes
+// it to run natively: the statement drops the column and its data, so it is
+// only ever shown for the operator to run by hand.
+func TestExecutionVerdictBlocksADropAndAddWhateverItsDisposition(t *testing.T) {
+	const dropAndAdd = `ALTER TABLE public.events DROP COLUMN search, ADD COLUMN search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED`
+	got := executionVerdict(pgplan.FormatVersion, "16.14", pgplan.Statement{
+		Kind:        schemadiff.ChangeSetGeneratedExpression,
+		Disposition: router.DispositionExecute,
+		Route:       planner.RouteNative,
+		Backend:     router.BackendNative,
+		ExecSQL:     []string{dropAndAdd},
+		DropAndAdd:  dropAndAdd,
+	}, "public", "events", nil)
+	assert.Equal(t, engine.ExecutionModeBlocked, got.mode)
+	assert.Contains(t, got.reason, "PostgreSQL 16 has no SET EXPRESSION, so the statement drops the column and adds it back at the end of the table")
 }
 
 // A foreign key that references a table the target does not have fails the
@@ -877,7 +898,7 @@ func TestTableChangesDerivesTiersForBlockedSteps(t *testing.T) {
 	assert.Equal(t, []preflight.Tier{preflight.TierAlterInPlace, preflight.TierIndexBuild, tierUnderived}, tiers)
 	// The planner's own reason is the specific one, so a step it already
 	// blocked keeps it even when the shape has no tier of its own.
-	assert.Equal(t, `statement for table "users" requires an execution path SchemaBot's PostgreSQL support does not provide yet`, changes[2].ModeReason)
+	assert.Equal(t, `statement for table "users" requires an execution path SchemaBot's PostgreSQL support does not provide yet`+refusalFixNoPath, changes[2].ModeReason)
 }
 
 // TestTableChangesCarriesGuidancePerStatement proves each blocked step on a
@@ -1950,7 +1971,7 @@ func TestRefuseTableDeclaredTwice(t *testing.T) {
 			files: map[string]string{
 				"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY",
 			},
-			wantErr: `public/users.sql, line 1: The statement has a syntax error`,
+			wantErr: `public/users.sql, line 1: The parser stopped at column`,
 		},
 	}
 	for _, tc := range tests {
@@ -2779,7 +2800,7 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 			st := pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}
 			assert.Equal(t, stepVerdict{
 				mode:         engine.ExecutionModeBlocked,
-				reason:       `statement for table "orders" is refused: it cannot be executed safely as written`,
+				reason:       `statement for table "orders" is refused: it cannot be executed safely as written; ask your SchemaBot operators, whose server log says why`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
 			}, executionVerdict(pgplan.FormatVersion, "", st, "public", "orders", nil))
 		})

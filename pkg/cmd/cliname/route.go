@@ -44,6 +44,20 @@ func Route() []Flag {
 	return nil
 }
 
+// RouteValue returns the value of the recorded routing flag name, under any
+// spelling the CLI accepts for it, and whether one was recorded. A wrapper
+// that routes on -e records the environment this way, so a message can name
+// the environment the run reached.
+func RouteValue(name string) (string, bool) {
+	accepted := spellings(name)
+	for _, flag := range Route() {
+		if slices.Contains(accepted, flag.Name) {
+			return flag.Value, true
+		}
+	}
+	return "", false
+}
+
 // Command renders a pasteable command that reaches the server this run used:
 // the tool name, args, and the recorded routing flags. Args are rendered as
 // given, so a caller can pass a placeholder such as <environment>; the routing

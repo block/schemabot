@@ -65,6 +65,18 @@ func (f *fakeWebhookEventStore) RecordQuotaWaitNote(context.Context, int64, stri
 	return false, errors.New("unused")
 }
 
+func (f *fakeWebhookEventStore) RecordCommandPlan(context.Context, int64, string, storage.WebhookCommandPlan) error {
+	return errors.New("unused")
+}
+
+func (f *fakeWebhookEventStore) MarkCommandCommentPosting(context.Context, int64, string) error {
+	return errors.New("unused")
+}
+
+func (f *fakeWebhookEventStore) MarkCommandCommentPosted(context.Context, int64, string, int64) error {
+	return errors.New("unused")
+}
+
 func (f *fakeWebhookEventStore) MarkFailedPermanent(context.Context, int64, string, string) error {
 	return errors.New("unused")
 }

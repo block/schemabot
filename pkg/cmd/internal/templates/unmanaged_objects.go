@@ -65,7 +65,7 @@ func writePulledUnmanagedObjects(objects []apitypes.UnmanagedObject) {
 	if len(objects) == 0 {
 		return
 	}
-	fmt.Println(styled(ANSIYellow, fmt.Sprintf("-- %s Not in the output: %d %s schema files don't declare. A database built from these files won't have %s:",
+	fmt.Println(styled(ANSIYellow(), fmt.Sprintf("-- %s Not in the output: %d %s schema files don't declare. A database built from these files won't have %s:",
 		glyph.Attention, len(objects), ui.PluralizeLabel("object", "objects", len(objects)), ui.PluralizeLabel("it", "them", len(objects)))))
 	for _, line := range UnmanagedObjectLines(objects) {
 		writeCommented(line)

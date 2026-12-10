@@ -30,14 +30,9 @@ func (cmd *StartCmd) Run(ctx context.Context, g *Globals) error {
 	}
 
 	// Check current state first
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
 	if err != nil {
-		return fmt.Errorf("get progress: %w", err)
+		return err
 	}
 	populateControlDisplayFields(&cmd.Database, result)
 

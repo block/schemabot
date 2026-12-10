@@ -365,13 +365,13 @@ func writeTableErrorLine(sb *strings.Builder, severity, msg string) {
 // twice. The messages are compared in their sanitized form — the
 // representation actually rendered — so differences that sanitization erases
 // cannot defeat the suppression.
-func taskErrorAddsDetail(tableName, taskError, applyError string) bool {
+func taskErrorAddsDetail(postgres bool, namespace, tableName, taskError, applyError string) bool {
 	sanitized := sanitizeCommentError(taskError)
 	if sanitized == "" {
 		return false
 	}
 	shown := sanitizeCommentError(applyError)
-	return shown != sanitized && sanitizeCommentError(presentation.TableTaskError(applyError, tableName)) != sanitized
+	return shown != sanitized && sanitizeCommentError(presentation.TableTaskError(applyError, presentation.TableReasonNames(postgres, namespace, tableName)...)) != sanitized
 }
 
 // writeSuccessBlock writes a success message as a blockquote.
