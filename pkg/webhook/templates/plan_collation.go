@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // CollationChangeData is one existing column a plan moves onto another
@@ -85,7 +86,7 @@ func writeCollationChangesSection(sb *strings.Builder, data PlanCommentData) {
 	}
 	if len(groups) <= collationGroupsInlineLimit {
 		sb.WriteString("🔤 **Collation changes**")
-		if scope := primaryTargetSizeScope(data.DeploymentDrift, inlineCode); scope != "" {
+		if scope := primaryTargetSizeScope(data.DeploymentDrift, ui.CodeSpan); scope != "" {
 			fmt.Fprintf(sb, " (%s)", scope)
 		}
 		sb.WriteString(": these columns sort and compare under a new collation after the apply.\n")
@@ -148,9 +149,9 @@ func collationTotals(groups []collationGroup) (columns, tables int) {
 func writeCollationGroup(sb *strings.Builder, g collationGroup) {
 	to := "the server's default collation"
 	if g.to != "" {
-		to = inlineCode(g.to)
+		to = ui.CodeSpan(g.to)
 	}
-	fmt.Fprintf(sb, "- %s on %s: %s → %s\n", collationColumnList(g.columns), inlineCode(g.table), inlineCode(g.from), to)
+	fmt.Fprintf(sb, "- %s on %s: %s → %s\n", collationColumnList(g.columns), ui.CodeSpan(g.table), ui.CodeSpan(g.from), to)
 	if g.to == "" {
 		sb.WriteString("  - The statement leaves the collation to the server's default, which the plan could not read, so it cannot say how values will compare.\n")
 	} else {
@@ -165,7 +166,7 @@ func writeCollationGroup(sb *strings.Builder, g collationGroup) {
 			noun, collisionTarget = "unique indexes", "one of them"
 		}
 		fmt.Fprintf(sb, "  - %s is in %s %s: the apply fails if two existing rows collide in %s under the new collation.\n",
-			inlineCode(u.column), noun, strings.Join(inlineCodeList(u.indexes), ", "), collisionTarget)
+			ui.CodeSpan(u.column), noun, strings.Join(inlineCodeList(u.indexes), ", "), collisionTarget)
 	}
 	if hidden := len(g.unique) - len(shown); hidden > 0 {
 		fmt.Fprintf(sb, "  - …and %d more %s in unique indexes, where the apply fails if two existing rows collide under the new collation.\n",

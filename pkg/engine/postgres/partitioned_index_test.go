@@ -102,7 +102,7 @@ func TestBuildPartitionedIndexNamesItsOwnDeadline(t *testing.T) {
 	assert.Nil(t, classifyRefusal(err, "users"), "a run that finished a partition made progress a retry keeps")
 	failure := classifyApplyFailure(err, failedStep{table: "users"})
 	assert.True(t, failure.retryable)
-	assert.Equal(t, "the partitioned index build ran past postgres.concurrent_index_max_duration (10ms) before every partition had its index; the retry resumes from the partitions already built", failure.detail)
+	assert.Equal(t, "the partitioned index build ran past postgres.concurrent_index_max_duration (10ms) before every partition had its index. The retry resumes from the partitions already built", failure.detail)
 
 	driveCtx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -189,7 +189,7 @@ func TestPartitionedIndexBuildPastItsBoundIsRetried(t *testing.T) {
 	terminal := pollProgress(t, eng, key)
 	assert.Equal(t, engine.StateFailed, terminal.State)
 	assert.True(t, terminal.Retryable)
-	assert.Equal(t, "the partitioned index build ran past postgres.concurrent_index_max_duration (1h0m0s) before every partition had its index; the retry resumes from the partitions already built", terminal.ErrorMessage)
+	assert.Equal(t, "the partitioned index build ran past postgres.concurrent_index_max_duration (1h0m0s) before every partition had its index. The retry resumes from the partitions already built", terminal.ErrorMessage)
 }
 
 // A partitioned index build that runs past its bound before it finishes any
@@ -213,7 +213,7 @@ func TestPartitionedIndexBuildPastItsBoundWithNoPartitionFinishedFails(t *testin
 	assert.Equal(t, engine.StateFailed, terminal.State)
 	assert.False(t, terminal.Retryable, "a retry would spend the same bound on the same partition")
 	assert.Contains(t, terminal.ErrorMessage, "the partitioned index build ran past postgres.concurrent_index_max_duration (1h0m0s) before it finished any partition")
-	assert.Contains(t, terminal.ErrorMessage, "raise postgres.concurrent_index_max_duration and re-run")
+	assert.Contains(t, terminal.ErrorMessage, "Raise postgres.concurrent_index_max_duration and re-run")
 }
 
 // A leaf partition's build that fails on its rows leaves an invalid index on
@@ -242,41 +242,41 @@ func TestBuildPartitionedIndexDropsTheLeftoverAPartitionDataFaultLeft(t *testing
 	}{
 		"dropped": {
 			verdict: leaf(duplicate, executor.ErrBuildLeftInvalidIndex, "users_2026"), drop: droppedOneIndex, drops: 1,
-			detail: `index "public"."users_email_idx" on partition "users_2026" was not built: rows duplicate its key (23505), and its invalid leftover was dropped; correct the rows, then re-run`,
+			detail: `index "public"."users_email_idx" on partition "users_2026" was not built: rows duplicate its key (23505), and its invalid leftover was dropped. Correct the rows, then re-run`,
 		},
 		"drop failed after quarantining the leftover": {
 			verdict: leaf(duplicate, executor.ErrBuildLeftInvalidIndex, "users_2026"), drops: 1,
 			drop: dropFailed(&executor.InvalidIndexError{Schema: "public", Index: "pgsprite_abandoned_42", Table: "users_2026",
 				Cleanup: executor.ErrInvalidIndexBuilderUnobservable}),
-			detail: `index "public"."users_email_idx_p123" ("users_2026") was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key; ` +
-				`an operator must drop it, named "public"."pgsprite_abandoned_42" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+			detail: `index "public"."users_email_idx_p123" ("users_2026") was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key. ` +
+				`An operator must drop it, named "public"."pgsprite_abandoned_42" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 		"drop failed without saying where the leftover is": {
 			verdict: leaf(duplicate, executor.ErrBuildLeftInvalidIndex, "users_2026"), drops: 1,
 			drop: dropFailed(errors.New("lock not granted")),
-			detail: `index "public"."users_email_idx_p123" ("users_2026") was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key; ` +
-				`an operator must drop it, under this name or a pgsprite_abandoned_<oid> name (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+			detail: `index "public"."users_email_idx_p123" ("users_2026") was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key. ` +
+				`An operator must drop it, under this name or a pgsprite_abandoned_<oid> name (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 		"no drop statement for the partition": {
 			// A statement pg-sprite cannot make a partition's drop from
 			// leaves the leftover under the name its build gave it.
 			verdict: leaf(duplicate, executor.ErrBuildLeftInvalidIndex, "users_2026"),
 			sql:     "CREATE TABLE public.users_archive (id bigint)",
-			detail: `index "public"."users_email_idx_p123" ("users_2026") was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key; ` +
-				`an operator must drop it, named "public"."users_email_idx_p123" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+			detail: `index "public"."users_email_idx_p123" ("users_2026") was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key. ` +
+				`An operator must drop it, named "public"."users_email_idx_p123" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 		"not a data fault": {
 			verdict: leaf(&pgconn.PgError{Code: "40P01"}, executor.ErrBuildLeftInvalidIndex, "users_2026"),
 		},
 		"leftover not proven the build's own": {
 			verdict: leaf(duplicate, executor.ErrAbandonmentUnproven, "users_2026"),
-			detail: `index "public"."users_email_idx_p123" was not built: rows duplicate its key (23505), and an invalid index not proven its own holds the name; ` +
-				`correct the rows, then re-run; the rerun removes the invalid index once it proves no build holds it`,
+			detail: `index "public"."users_email_idx_p123" was not built: rows duplicate its key (23505), and an invalid index not proven its own holds the name. ` +
+				`Correct the rows, then re-run. The rerun removes the invalid index once it proves no build holds it`,
 		},
 		"no partition named": {
 			verdict: leaf(duplicate, executor.ErrBuildLeftInvalidIndex, ""),
-			detail: `index "public"."users_email_idx_p123" was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key; ` +
-				`correct the rows, then re-run; the rerun removes the invalid index once it proves no build holds it`,
+			detail: `index "public"."users_email_idx_p123" was not built: rows duplicate its key (23505), and its invalid leftover still rejects writes that duplicate its key. ` +
+				`Correct the rows, then re-run. The rerun removes the invalid index once it proves no build holds it`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -338,20 +338,20 @@ func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
 				Remaining: []string{`"public"."users_email_key_p123"`},
 				Unwind:    errors.New("lock not granted")},
 			detail: `index "public"."users_email_key_p123" ("users_2026") was not built: rows duplicate its key (23505), ` +
-				`and indexes it made remain, which a partition created later inherits as a valid unique index; ` +
-				`an operator must drop them, named "public"."users_email_key_p123" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+				`and indexes it made remain, which a partition created later inherits as a valid unique index. ` +
+				`An operator must drop them, named "public"."users_email_key_p123" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 		"a partition outside the parent's schema": {
 			unwind: &executor.PartitionedIndexUnwindError{Fault: &archived,
 				Removed: []string{`"public"."users_email_key"`, `"archive"."users_email_key_p123"`}},
 			detail: `index "public"."users_email_key" on partition "archive"."users_2026" was not built: rows duplicate its key (23505), ` +
-				`and the build removed every index it had made, so no partition created later inherits it; correct the rows, then re-run`,
+				`and the build removed every index it had made, so no partition created later inherits it. Correct the rows, then re-run`,
 		},
 		"every index removed": {
 			unwind: &executor.PartitionedIndexUnwindError{Fault: fault,
 				Removed: []string{`"public"."users_email_key"`, `"public"."users_email_key_p123"`}},
 			detail: `index "public"."users_email_key" on partition "users_2026" was not built: rows duplicate its key (23505), ` +
-				`and the build removed every index it had made, so no partition created later inherits it; correct the rows, then re-run`,
+				`and the build removed every index it had made, so no partition created later inherits it. Correct the rows, then re-run`,
 		},
 		"the parent's index remains": {
 			unwind: &executor.PartitionedIndexUnwindError{Fault: fault,
@@ -359,8 +359,8 @@ func TestBuildPartitionedIndexWordsTheUniqueBuildsUnwind(t *testing.T) {
 				Remaining: []string{`"public"."users_email_key"`},
 				Unwind:    errors.New("lock not granted")},
 			detail: `index "public"."users_email_key" on partition "users_2026" was not built: rows duplicate its key (23505), ` +
-				`and indexes it made remain, which a partition created later inherits as a valid unique index; ` +
-				`an operator must drop them, named "public"."users_email_key" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
+				`and indexes it made remain, which a partition created later inherits as a valid unique index. ` +
+				`An operator must drop them, named "public"."users_email_key" (see the PostgreSQL invalid-index recovery guidance), then correct the rows and re-run`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

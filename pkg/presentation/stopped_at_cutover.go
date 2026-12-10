@@ -24,7 +24,7 @@ func stoppedAtCutoverLabel(endedBy string) string {
 	if endedBy == "" {
 		return StoppedAtCutoverLabel + " — copy saved"
 	}
-	return fmt.Sprintf("%s — %s failed; copy saved", StoppedAtCutoverLabel, endedBy)
+	return fmt.Sprintf("%s — copy saved after %s failed", StoppedAtCutoverLabel, endedBy)
 }
 
 // resolveEndedBy sets each member's endedByName to the name of the member

@@ -770,15 +770,16 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	}
 
 	// Extract database name from DSN (DSN is the source of truth for actual database)
-	_, _, _, database, err := parseDSN(req.Credentials.DSN)
+	host, _, _, database, err := parseDSN(req.Credentials.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("parse DSN: %w", err)
 	}
 
-	e.logger.Info("computing plan",
-		"database", database,
-		"schema_files", len(req.SchemaFiles),
-	)
+	// Every line of this plan names the target and the server it read, so a
+	// slow plan in an environment with many targets can be traced to its
+	// target and its server's region from the log alone.
+	planLogAttrs := []any{"database", database, "target", req.Target, "target_addr", host}
+	e.logger.Info("computing plan", append(slices.Clone(planLogAttrs), "schema_files", len(req.SchemaFiles))...)
 	timings := planTimings{start: time.Now()}
 
 	// Fetch current schema from database (use database from DSN, not req.Database)
@@ -893,7 +894,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	timings.diff = time.Since(diffStart)
 
 	if !plan.HasChanges() {
-		e.logger.Info("plan computed", append([]any{"database", database, "table_changes", 0}, timings.noChangesLogAttrs()...)...)
+		e.logger.Info("plan computed", slices.Concat(planLogAttrs, []any{"table_changes", 0}, timings.noChangesLogAttrs())...)
 		// The exemption travels on a no-changes plan too: this is exactly where
 		// a reviewer needs to tell a withheld live table from an unchanged one.
 		// A plan with nothing to apply meets no copy, so it is checked by
@@ -1037,7 +1038,7 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	copiesStart := time.Now()
 	existingCopies, copiesChecked := e.plannedExistingCopies(ctx, target, database, changes, req.GroupedExecution)
 	timings.existingCopies = time.Since(copiesStart)
-	e.logger.Info("plan computed", append([]any{"database", database, "table_changes", len(changes)}, timings.logAttrs()...)...)
+	e.logger.Info("plan computed", slices.Concat(planLogAttrs, []any{"table_changes", len(changes)}, timings.logAttrs())...)
 	return &engine.PlanResult{
 		PlanID:                engine.NewPlanID(),
 		Changes:               schemaChanges,

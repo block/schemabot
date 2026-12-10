@@ -32,6 +32,18 @@ func PrimaryRateLimitResetAt(err error) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// IsPrimaryRateLimitError reports whether err is GitHub's primary rate limit
+// in either shape PrimaryRateLimitResetAt describes, whether or not GitHub
+// reported when it resets. A caller that only needs to know the limit will
+// clear uses this; one that waits for the reset uses PrimaryRateLimitResetAt.
+func IsPrimaryRateLimitError(err error) bool {
+	if _, ok := errors.AsType[*github_primary_ratelimit.RateLimitReachedError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*gh.RateLimitError](err)
+	return ok
+}
+
 // reportedResetTime reports whether resetAt is a reset time GitHub reported.
 // A missing or unreadable X-RateLimit-Reset header comes through as the zero
 // time or the Unix epoch.

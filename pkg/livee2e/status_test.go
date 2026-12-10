@@ -359,7 +359,7 @@ func TestRefusedAsFinishedReadsAStartRefusal(t *testing.T) {
 	cases := map[string]string{
 		"schema change already completed and cannot be started":                                         state.Apply.Completed,
 		"schema change failed and cannot be started":                                                    state.Apply.Failed,
-		"schema change was cancelled and cannot be started; open a new schema change to apply it again": state.Apply.Cancelled,
+		"schema change was cancelled and cannot be started. Open a new schema change to apply it again": state.Apply.Cancelled,
 		"schema change was reverted and cannot be started":                                              state.Apply.Reverted,
 	}
 	for detail, want := range cases {
