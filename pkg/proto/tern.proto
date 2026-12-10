@@ -107,6 +107,19 @@ service Tern {
     };
   }
 
+  // ListPendingDrops lists the tables held in the pending drops quarantine of
+  // the server a database's target runs on, with the source table and apply
+  // the quarantine log records for each copy.
+  //
+  // It is read-only. A target whose engine has no pending drops quarantine
+  // returns FAILED_PRECONDITION, and a data plane that predates this RPC
+  // returns UNIMPLEMENTED.
+  rpc ListPendingDrops(ListPendingDropsRequest) returns (ListPendingDropsResponse) {
+    option (google.api.http) = {
+      get: "/v1/pending-drops"
+    };
+  }
+
   // Apply executes a previously generated plan. Returns immediately with an
   // apply_id; execution happens asynchronously. Use Progress to track status.
   //
@@ -453,6 +466,70 @@ message ResolveNamespacesResponse {
   // empty when schema names are unique across the whole target, as MySQL
   // databases are. Two schemas are one only when scope and name both agree.
   string scope = 2;
+}
+
+// ListPendingDropsRequest selects the target whose server's pending drops
+// quarantine to list.
+message ListPendingDropsRequest {
+  // Database name from server-side config.
+  string database = 1;
+  // Database type from server-side config.
+  string type = 2;
+  // Environment whose target to read.
+  string environment = 3;
+  // Opaque target a data plane resolves; empty for a local target.
+  string target = 4;
+}
+
+// ListPendingDropsResponse is the tables in a server's pending drops
+// quarantine and the policy that governs them.
+message ListPendingDropsResponse {
+  // copies lists the quarantined tables, newest first.
+  repeated PendingDropCopy copies = 1;
+  // quarantine_enabled reports whether the deployment that executes against
+  // this target quarantines DROP TABLE. When it is false, a DROP TABLE runs as
+  // written and the copies listed predate the change.
+  bool quarantine_enabled = 2;
+  // retention_seconds is how long the deployment keeps a copy before its
+  // cleaner drops it. It is zero when the deployment does not report it.
+  int64 retention_seconds = 3;
+  // cleanup says what the deployment's cleaner does with a copy once its
+  // retention expires.
+  PendingDropsCleanup cleanup = 4;
+}
+
+// PendingDropsCleanup is what a deployment's cleaner does with an expired copy.
+enum PendingDropsCleanup {
+  // The deployment does not report its cleanup.
+  PENDING_DROPS_CLEANUP_UNSPECIFIED = 0;
+  // The cleaner drops expired copies.
+  PENDING_DROPS_CLEANUP_DROPS = 1;
+  // The cleaner runs in dry-run mode: it logs expired copies and keeps them.
+  PENDING_DROPS_CLEANUP_DRY_RUN = 2;
+  // This deployment does not reap the target. The quarantine belongs to the
+  // server, so another deployment's cleaner, or this one's for another target
+  // on the server, can still drop its copies.
+  PENDING_DROPS_CLEANUP_OFF = 3;
+}
+
+// PendingDropCopy is one table in a server's pending drops quarantine.
+message PendingDropCopy {
+  // table is the copy's name in the pending drops database.
+  string table = 1;
+  // quarantined_at is when the copy was made, read from its name, in RFC 3339
+  // UTC. It is empty for a name without a timestamp, which the cleaner never
+  // drops.
+  string quarantined_at = 2;
+  // source_schema and source_table name the table the copy was made from, and
+  // apply_identifier the apply that made it, as the quarantine log records
+  // them. They are empty when the log has no record of the copy.
+  string source_schema = 3;
+  string source_table = 4;
+  string apply_identifier = 5;
+  // rows is the server's estimate of the copy's row count.
+  int64 rows = 6;
+  // bytes is the space the copy's data and indexes take on disk.
+  int64 bytes = 7;
 }
 
 // PullSchemaRequest requests a live schema export for a database route.
