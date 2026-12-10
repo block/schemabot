@@ -22,7 +22,8 @@ func (e shardSubsetEngine) AppliesShardSubsets() bool { return e.applies }
 // The control plane refuses to narrow a plan to some of its shards unless the
 // engine that planned it says it can apply one that way, so every plan
 // response states the engine's answer: on a plan with changes, which is the
-// one a narrowing applies to, and on a clean plan alike.
+// one a narrowing applies to, and on a clean plan alike. A diff states it too,
+// since a rollout member's or a rollback's plan is built from one.
 func TestPlanStatesWhetherTheEngineAppliesShardSubsets(t *testing.T) {
 	cases := map[string]struct {
 		engine func(changes []engine.SchemaChange) engine.Engine
@@ -61,6 +62,10 @@ func TestPlanStatesWhetherTheEngineAppliesShardSubsets(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, withChanges, store.created != nil, "only a plan with changes is stored")
 				assert.Equal(t, tc.want, resp.GetAppliesShardSubsets(), "plan with changes: %t", withChanges)
+
+				diff, err := client.PlanDiff(t.Context(), &ternv1.PlanRequest{SchemaFiles: appSchemaFiles()})
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, diff.GetAppliesShardSubsets(), "a diff states the capability as Plan does, with changes: %t", withChanges)
 			}
 		})
 	}

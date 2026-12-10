@@ -4419,6 +4419,7 @@ func rollbackPlanFromDiff(diff *ternv1.PlanDiffResponse) *ternv1.PlanResponse {
 		ExemptTables:             diff.GetExemptTables(),
 		UnmatchedDropTables:      diff.GetUnmatchedDropTables(),
 		IgnoredManagedNamespaces: diff.GetIgnoredManagedNamespaces(),
+		AppliesShardSubsets:      diff.GetAppliesShardSubsets(),
 	}
 }
 
