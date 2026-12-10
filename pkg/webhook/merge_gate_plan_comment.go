@@ -241,6 +241,7 @@ func showsTheSameTargetAs(plan, current *storage.Plan) bool {
 		plan.PostingAt != nil &&
 		plan.ID < current.ID &&
 		plan.PrimaryPlanIdentifier == "" &&
+		len(plan.HiddenTableDrops()) == 0 &&
 		plan.Database == current.Database &&
 		plan.DatabaseType == current.DatabaseType &&
 		plan.Environment == current.Environment &&

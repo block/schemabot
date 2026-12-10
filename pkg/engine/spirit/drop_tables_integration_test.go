@@ -390,3 +390,36 @@ func TestEngine_Plan_DropTablesRefusesADropNoNamespaceOwns(t *testing.T) {
 	assert.Contains(t, err.Error(), `DROP TABLE "_jobs_old" cannot be placed: namespaces [app billing] all diff against database`)
 	assert.True(t, tableExists(t, db, "_jobs_old"))
 }
+
+func TestHiddenTableDropRechecksWritesBeforeExecution(t *testing.T) {
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+	cleanupPendingDropsDB(t, db)
+	_, err := db.ExecContext(t.Context(), "CREATE TABLE deliveries (id INT PRIMARY KEY); CREATE TABLE `_cleanup_old` (id INT PRIMARY KEY)")
+	require.NoError(t, err)
+
+	eng := newEngineWithShortQuietPeriod(t, db)
+	plan, err := eng.Plan(t.Context(), &engine.PlanRequest{
+		Database:    testDatabase,
+		SchemaFiles: testSchemaFiles(map[string]string{"deliveries.sql": "CREATE TABLE deliveries (id INT PRIMARY KEY)"}),
+		Credentials: &engine.Credentials{DSN: dsn},
+		DropTables:  []string{"_cleanup_old"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"_cleanup_old"}, droppedTables(plan))
+
+	eng.dropTablesQuietPeriod = defaultDropTablesQuietPeriod
+	_, err = db.ExecContext(t.Context(), "INSERT INTO `_cleanup_old` VALUES (1)")
+	require.NoError(t, err)
+	result, err := eng.Apply(t.Context(), &engine.ApplyRequest{
+		Database:    testDatabase,
+		Changes:     plan.Changes,
+		Credentials: &engine.Credentials{DSN: dsn},
+		Options:     map[string]string{engine.HiddenTableCleanupOption: "true", "allow_unsafe": "true"},
+	})
+	require.NoError(t, err)
+	require.True(t, result.Accepted)
+	progress := waitForTerminalOutcome(t, eng, engine.StateFailed)
+	assert.Contains(t, progress.ErrorMessage, `Could not confirm that hidden table "_cleanup_old" has gone 1d without a write`)
+	assert.True(t, tableExists(t, db, "_cleanup_old"))
+}

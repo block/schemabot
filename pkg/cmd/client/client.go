@@ -16,6 +16,7 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -265,6 +266,8 @@ func CallPlanAPI(endpoint, database, dbType, environment, schemaDir, repo string
 type PlanNarrowing struct {
 	Target string
 	Shards []string
+	// DropHiddenTables adds the one-time list to this plan request.
+	DropHiddenTables []string
 }
 
 // CallPlanAPIForTarget is CallPlanAPI narrowed as narrowing says.
@@ -331,6 +334,7 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 		IgnoreNamespaces:  ignoreNamespaces,
 		IgnoreTables:      ignoreTables,
 		DropTables:        dropTables,
+		DropHiddenTables:  narrowing.DropHiddenTables,
 		GroupedExecution:  groupedExecution,
 		Target:            narrowing.Target,
 		Shards:            narrowing.Shards,
@@ -350,6 +354,11 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 	// the CLI has no dialect to format the plan's statements in.
 	result.Database = cmp.Or(result.Database, database)
 	result.DatabaseType = cmp.Or(result.DatabaseType, dbType)
+	if len(narrowing.DropHiddenTables) > 0 {
+		if !slices.Equal(apitypes.HiddenTableDropNames(result.HiddenTableDrops), narrowing.DropHiddenTables) {
+			return nil, fmt.Errorf("control plane did not verify --drop-hidden-tables")
+		}
+	}
 	return &result, nil
 }
 

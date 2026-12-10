@@ -33,6 +33,9 @@ import (
 // terminal outcome must land on it, so only the manual plan command may
 // override that claim.
 func (h *Handler) storeApplyCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, rollout reviewDriftOutcome, runsMemberWork bool) (string, error) {
+	if len(planResp.HiddenTableDrops) > 0 {
+		return "", nil
+	}
 	if planNarrowed(planResp) {
 		return h.storeNarrowedApplyCheck(ctx, client, repo, pr, schema, planResp, environment)
 	}

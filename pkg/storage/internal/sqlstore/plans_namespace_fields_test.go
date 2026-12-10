@@ -24,6 +24,7 @@ func TestNamespacesWithShardPlansKeepsEveryNamespaceField(t *testing.T) {
 		Metadata:              map[string]string{storage.PlanMetadataVSchemaChanged: "true"},
 		IgnoreTables:          []string{"_archive"},
 		DropTables:            []string{"_refunds_old"},
+		DropHiddenTables:      []string{"_refunds_old"},
 		RollbackBlockers:      []storage.RollbackBlocker{{Table: "refunds", Reason: "rollback was not captured"}},
 		Restores:              []storage.PlanRestore{{Table: "refund_notes", DropID: "drop-3e9b0c7d21a4f586", SourceApply: "apply-7f3c9a21"}},
 		EmptyTables:           []storage.PlanEmptyTable{{Table: "refund_audit", Reason: "copy_dropped"}},

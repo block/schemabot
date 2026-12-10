@@ -79,6 +79,10 @@ func (h *Handler) publishOriginatingApplyOutcome(ctx context.Context, req *stora
 		return nil
 	}
 
+	if apply.GetOptions().HiddenTableCleanup {
+		return h.safeRefreshPRPlanForTarget(ctx, req, check, true, false, newDefaultTipMemo())
+	}
+
 	stored := false
 	if state.IsState(apply.State, state.Apply.Completed) {
 		stored, err = h.updateHeldCheckRecordForApplyResult(ctx, apply.Repository, apply.PullRequest, apply)

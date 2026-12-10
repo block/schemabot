@@ -329,6 +329,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// A --shard apply plans every shard but applies only those it names;
 	// the plan records them, and apply creation reads them from there.
 	planReq.Shards = result.Shards
+	planReq.DropHiddenTables = result.DropHiddenTables
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if isPRSchemaRefusal(err) {
@@ -381,6 +382,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return true, rollout.admissionErr
 	}
 
+	if h.hiddenDropApplyRefused(repo, pr, installationID, environment, requestedBy, action.Apply, planResp, rollout) {
+		return false, nil
+	}
 	primaryTargetConverged := !planResp.HasChanges()
 	runsMemberWork := rolloutRunsMemberWork(rollout, rolloutPreview)
 	switch {
@@ -716,6 +720,21 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// waits the same way rather than skipping the comparison, and so does a PR
 	// plan whose comment began posting but was never recorded as posted.
 	shown, shownErr := h.planThisPRShowedBefore(ctx, storedPlan)
+	if len(result.DropHiddenTables) > 0 && shownErr == nil {
+		changed := true
+		if shown != nil && !publicationUnrecorded(shown) {
+			changed, shownErr = h.hiddenDropRoundChanged(ctx, shown.PlanIdentifier, storedPlan.PlanIdentifier, environment)
+		}
+		if changed || shownErr != nil {
+			commentData.PendingManualConfirmation = true
+			commentData.AllowUnsafe = false
+			commentData.PausedApplyCause = &templates.PausedApplyCauseData{
+				Heading: "Review this hidden-table drop plan and its target scope",
+			}
+			return h.pauseAutomaticApply(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, runsMemberWork,
+				commentData, "hidden-table drop review required")
+		}
+	}
 	var changedTargets []changedRoundTarget
 	var changedTargetsErr error
 	if shown != nil && shownErr == nil && !publicationUnrecorded(shown) {
@@ -1468,13 +1487,14 @@ func applyLockIntentChangedRefusal(commandName, database, environment, requested
 // did not choose.
 func applyCommandOptionsOf(result CommandResult) templates.ApplyCommandOptions {
 	return templates.ApplyCommandOptions{
-		Target:       result.Target,
-		Shards:       result.Shards,
-		Tenant:       result.Tenant,
-		AllowUnsafe:  result.AllowUnsafe,
-		DeferCutover: result.DeferCutover,
-		SkipRevert:   result.SkipRevert,
-		Override:     result.OverrideGiven,
+		Target:           result.Target,
+		Shards:           result.Shards,
+		Tenant:           result.Tenant,
+		AllowUnsafe:      result.AllowUnsafe,
+		DeferCutover:     result.DeferCutover,
+		SkipRevert:       result.SkipRevert,
+		Override:         result.OverrideGiven,
+		DropHiddenTables: result.DropHiddenTables,
 	}
 }
 

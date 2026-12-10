@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
@@ -193,8 +194,9 @@ func (e *DeploymentRollupEntry) markErrored(err error) {
 // error, or the primary baseline itself being unusable makes it false so the
 // review gate fails closed.
 type PlanRollup struct {
-	Entries []DeploymentRollupEntry
-	Clean   bool
+	HiddenTableDrops []apitypes.HiddenTableDrop
+	Entries          []DeploymentRollupEntry
+	Clean            bool
 	// Planning is the contract the members were classified under, and decides
 	// what Clean means. Under PlanMirrored a clean rollup says every member
 	// would run the same plan. Under PlanIndependent it says every member

@@ -28,7 +28,9 @@ import (
 
 // handlePlanCommand handles the "schemabot plan -e <env>" command. A non-empty
 // target narrows the plan to that one rollout member of the environment.
-func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target string, shards []string, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
+func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, installationID int64, deliveryID, requestedBy string, result CommandResult) {
+	environment, databaseName, target, shards, tenant, commentID := result.Environment, result.Database, result.Target, result.Shards, result.Tenant, result.CommentID
+	hiddenCleanup := len(result.DropHiddenTables) > 0
 	ctx, cancel, client, err := h.commandBootstrap(context.Background(), repo, installationID)
 	if err != nil {
 		h.logger.Error("plan: failed to bootstrap command", "error", err)
@@ -155,6 +157,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	planReq := prPlanRequest(repo, pr, environment, schemaResult)
 	planReq.Target = target
 	planReq.Shards = shards
+	planReq.DropHiddenTables = result.DropHiddenTables
 
 	// The databases sharing this one's schema must agree on who owns each
 	// table before it plans. A disagreement is in the schema files, not in any
@@ -164,7 +167,9 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		h.logger.Error("shared schema ignore_tables check failed; the environment's check fails",
 			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
 			"deployment", deployment, "environment", environment, "target", target, "error", err)
-		h.recordPlanFailuresAndFold(ctx, client, repo, pr, schemaResult.HeadSHA, schemaResult, []string{environment})
+		if !hiddenCleanup {
+			h.recordPlanFailuresAndFold(ctx, client, repo, pr, schemaResult.HeadSHA, schemaResult, []string{environment})
+		}
 		h.postCommandError(repo, pr, installationID, action.Plan, environment, requestedBy, userFacingError(err))
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan failed"})
 		return
@@ -174,6 +179,10 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if _, refused := errors.AsType[*api.PRSchemaAdmissionError](err); refused {
 		h.answerPRSchemaPlanRefusal(w, repo, pr, installationID, environment, requestedBy, err)
+		return
+	}
+	if hiddenCleanup {
+		h.postHiddenTableDropPreview(ctx, client, w, repo, pr, installationID, requestedBy, schemaResult, result, planReq, planProto, planResp, err)
 		return
 	}
 	if planRefusedByNamespacePlacement(err) {
@@ -2036,6 +2045,7 @@ func buildPlanCommentData(schema *ghclient.SchemaRequestResult, planResp *apityp
 		IgnoredNamespaces:   schema.IgnoredNamespaces,
 		PlanID:              planResp.PlanID,
 		UnmatchedDropTables: planResp.UnmatchedDropTables,
+		HiddenTableDrops:    planResp.HiddenTableDrops,
 		RunningApply:        runningApplyNotice(planResp.RunningApply, schema.Repository, schema.PullRequest),
 	}
 	for _, change := range planResp.Changes {

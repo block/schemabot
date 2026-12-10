@@ -123,6 +123,9 @@ func (h *Handler) executeApply(
 			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", narrowed.Target, "narrowed_to_shards", narrowed.Shards)
 		result = narrowed
 	}
+	if disclosedPlan != nil {
+		result.DropHiddenTables = disclosedPlan.HiddenTableDrops()
+	}
 	// Re-plan for drift detection
 	planReq := prPlanRequest(repo, pr, environment, schemaResult)
 	// This re-plan is what the copy-discard gate below reads, so it has to
@@ -131,6 +134,7 @@ func (h *Handler) executeApply(
 	planReq.GroupedExecution = storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover)
 	planReq.Target = result.Target
 	planReq.Shards = result.Shards
+	planReq.DropHiddenTables = result.DropHiddenTables
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if err != nil && stoppedByCancelledRun("re-plan", err) {
@@ -268,6 +272,16 @@ func (h *Handler) executeApply(
 	rollout, rolloutPreview := h.reviewTimeDrift(ctx, planReq, planProto, planResp, repo, pr)
 	rollout.planOrder = planOrder
 	if handleAdmissionError(rollout.admissionErr) {
+		return
+	}
+	if h.hiddenDropApplyRefused(repo, pr, installationID, environment, requestedBy, actionName, planResp, rollout) {
+		if storedPlan != nil {
+			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "hidden-table drop refused")
+		}
+		return
+	}
+	if len(result.DropHiddenTables) > 0 && !rollout.blocks() &&
+		h.pauseChangedHiddenDropConfirmation(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, rolloutPreview, disclosedPlan, expectedPendingPlanID) {
 		return
 	}
 
@@ -792,6 +806,9 @@ func (h *Handler) executeApply(
 	})
 	h.postInitialProgressComment(ctx, repo, pr, installationID, apply, progressBody)
 
+	if len(result.DropHiddenTables) > 0 {
+		return
+	}
 	// Update stored check state to in_progress (transitions action_required to in_progress).
 	if err := h.updateCheckRecordForApplyStart(ctx, client, repo, pr, schemaResult, environment, apply,
 		h.rolloutApplyChangeSummary(schemaResult, planResp, environment, rollout.work)); err != nil {
