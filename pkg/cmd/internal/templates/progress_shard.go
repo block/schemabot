@@ -86,11 +86,12 @@ func listsTargets(t TableProgress) bool {
 // formatPartProgress renders the parts one table's change runs across — the
 // shards of a keyspace or the targets of a rollout — named by noun: a heading
 // counting them by state, then the lines presentation.ListParts picks, the
-// listing the PR comment shows too. pendingWord names the parts still
+// listing the PR comment shows too. A table on one part lists none
+// (presentation.ListsEachPart). pendingWord names the parts still
 // pending (presentation.PendingWord), and runningWord the parts working on the
 // change (runningWord).
 func formatPartProgress(shards []ShardProgress, noun presentation.Noun, pendingWord, runningWord string) string {
-	if len(shards) == 0 {
+	if !presentation.ListsEachPart(len(shards)) {
 		return ""
 	}
 	var b strings.Builder

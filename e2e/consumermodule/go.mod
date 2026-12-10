@@ -37,7 +37,7 @@ require (
 	github.com/aws/smithy-go v1.28.11 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/block/mysql v1.11.1-0.20261207231013-8d633964df76 // indirect
-	github.com/block/pg-sprite v0.5.10-0.20261207044457-c002bf918946 // indirect
+	github.com/block/pg-sprite v0.5.11-0.20261210063923-b70fdd386d1d // indirect
 	github.com/block/spirit v0.21.0 // indirect
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect

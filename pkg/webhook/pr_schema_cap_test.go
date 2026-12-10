@@ -161,7 +161,7 @@ func TestPRSchemaCapStopsPlanAndCachedApply(t *testing.T) {
 	planner := &flakyPlanTernClient{}
 	f := newSchemaCapTestFixture(t, 9, 6, api.PRSchemaCapConfig{Label: schemaCapTestLabel}, planner)
 	w := httptest.NewRecorder()
-	f.handlePlanCommand(w, schemaCapTestRepo, 1, "staging", "db0", "one-target", "", 42, "delivery", "author", 0)
+	f.handlePlanCommand(w, schemaCapTestRepo, 1, "staging", "db0", "one-target", nil, "", 42, "delivery", "author", 0)
 	require.Contains(t, w.Body.String(), errPRSchemaCapHeld.Error())
 	require.EqualValues(t, 1, f.fileReads.Load())
 
