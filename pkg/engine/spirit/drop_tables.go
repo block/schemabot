@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/block/spirit/pkg/dbconn/sqlescape"
-	"github.com/block/spirit/pkg/table"
 	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/engine"
@@ -28,24 +26,6 @@ const defaultDropTablesQuietPeriod = 24 * time.Hour
 // does not have. MySQL 5.7 has no information_schema_stats_expiry, and reads
 // UPDATE_TIME uncached, so the SET is not needed there.
 const mysqlErrUnknownSystemVariable = 1193
-
-// loadTableSchema reads one live table's definition the way the schema loader
-// reads every other, for a table the loader's naming filters left out.
-//
-// Spirit's loader cannot be asked to keep a named table its filters exclude.
-// A loader option that exempts named tables from the naming filters would
-// return these definitions with the rest and retire this read.
-func loadTableSchema(ctx context.Context, db *sql.DB, name string) (table.TableSchema, error) {
-	var tbl, createStmt string
-	if err := db.QueryRowContext(ctx, "SHOW CREATE TABLE "+sqlescape.EscapeIdentifier(name)).Scan(&tbl, &createStmt); err != nil {
-		return table.TableSchema{}, fmt.Errorf("read CREATE TABLE: %w", err)
-	}
-	createStmt, err := table.StripAutoIncrement(createStmt)
-	if err != nil {
-		return table.TableSchema{}, fmt.Errorf("strip AUTO_INCREMENT: %w", err)
-	}
-	return table.TableSchema{Name: tbl, Schema: createStmt}, nil
-}
 
 // dropTableWrite is what the target reports about the last write to one live
 // drop_tables entry.

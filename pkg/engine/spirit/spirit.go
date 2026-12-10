@@ -1643,16 +1643,21 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, d
 		return nil, fmt.Errorf("read lower_case_table_names: %w", err)
 	}
 
-	tables, excluded, err := table.LoadSchemaAndExcludedTablesFromDB(ctx, db, liveSchemaFilterOptions(ignored)...)
+	// The loader keeps the drop_tables entries its naming filters would hide,
+	// so the diff proposes DROP TABLE for them like any other undeclared table.
+	tables, excluded, err := table.LoadSchemaKeepingTablesFromDB(ctx, db, drops.Entries(), liveSchemaFilterOptions(ignored)...)
 	if err != nil {
 		return nil, fmt.Errorf("load schema: %w", err)
 	}
 	var underscore, archive, reclaimed []string
-	for _, ex := range excluded {
-		if drops.Names(ex.Name) {
-			reclaimed = append(reclaimed, ex.Name)
-			continue
+	for _, ts := range tables {
+		// A kept entry the leading-underscore filter would have hidden. The
+		// archive pass below records the archive-named ones.
+		if drops.Names(ts.Name) && strings.HasPrefix(ts.Name, "_") {
+			reclaimed = append(reclaimed, ts.Name)
 		}
+	}
+	for _, ex := range excluded {
 		switch ex.Filter {
 		case table.WithoutUnderscoreTables:
 			underscore = append(underscore, ex.Name)
@@ -1662,17 +1667,10 @@ func (e *Engine) fetchCurrentSchema(ctx context.Context, target *lazyTargetDB, d
 			return nil, fmt.Errorf("load schema: the loader excluded table %q under filter option %d, which the plan cannot disclose", ex.Name, ex.Filter)
 		}
 	}
-	for _, name := range reclaimed {
-		ts, err := loadTableSchema(ctx, db, name)
-		if err != nil {
-			return nil, fmt.Errorf("load schema of drop_tables entry %q: %w", name, err)
-		}
-		tables = append(tables, ts)
-	}
 	var unmatched []string
 	if !drops.Empty() {
-		// Every listed table that exists is in tables by now: the loader
-		// returned it, or it was read back in above.
+		// Every listed table that exists is in tables: the loader keeps it
+		// whatever its name.
 		liveNames := make([]string, 0, len(tables))
 		for _, ts := range tables {
 			liveNames = append(liveNames, ts.Name)
