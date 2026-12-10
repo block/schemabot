@@ -340,7 +340,7 @@ func TestCleaner_PassEndsWhenTheReleaseIsNeverAnswered(t *testing.T) {
 	require.NoError(t, err)
 	defer utils.CloseAndLog(conn)
 	require.Eventually(t, func() bool {
-		acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, targetLockName(target), 0)
+		acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, serverLockName, 0)
 		return err == nil && acquired
 	}, 10*time.Second, 100*time.Millisecond, "the cleanup lock must be free once the pass has closed its pool")
 }
@@ -410,7 +410,7 @@ func TestCleaner_SkipsATargetAnotherInstanceIsCleaning(t *testing.T) {
 	locker := &waitRecordingLocker{}
 	target := Target{Database: "testdb", Environment: "staging", DSN: sharedDSN, Locker: locker}
 	cleaner := NewCleaner([]Target{target}, DefaultRetention, false, logger)
-	lockName := targetLockName(target)
+	lockName := serverLockName
 
 	otherInstance, err := db.Conn(ctx)
 	require.NoError(t, err)

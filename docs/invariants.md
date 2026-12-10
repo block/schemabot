@@ -2388,7 +2388,7 @@ exactly why the consent gate rather than the recovery window is the protection y
 on. Where the quarantine *is* enabled, its own rules are invariant: the drop becomes an atomic
 rename into `_pending_drops` carrying a UTC timestamp prefix, a table without a valid timestamp
 prefix is never auto-dropped because its age cannot be established, and cleanup passes are
-serialized per target under an advisory lock.
+serialized per server under an advisory lock.
 
 *Breaks if violated:* an operator believes a drop is reversible and it is not. *Enforced:* the
 lint gate on drops; the pending-drops lifecycle ([pending-drops.md](pending-drops.md)) on Spirit,
