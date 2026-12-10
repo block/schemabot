@@ -98,6 +98,9 @@ const (
 	PreviewPullRateLimitedResponse PreviewType = "pull_rate_limited_response" // API: the 429 a service caller reads off the wire
 	PreviewRateLimitAll            PreviewType = "rate_limit_all"             // Show all rate limit previews
 
+	// Pending drops previews
+	PreviewPendingDropsAll PreviewType = "pending_drops_all" // CLI: the tables a database's servers hold in quarantine
+
 	// Lint and unsafe previews
 	PreviewLintViolations PreviewType = "lint_violations" // Lint violations output
 	PreviewUnsafeBlocked  PreviewType = "unsafe_blocked"  // Unsafe changes blocked

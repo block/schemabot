@@ -15245,6 +15245,74 @@ Retry-After: 1
 </details>
 
 
+## Pending Drops (CLI)
+
+<details>
+<summary><a name="one-target"></a><strong>One Target</strong></summary>
+
+```
+
+Pending drops on the server for orders (staging): 2 quarantined tables
+The quarantine belongs to the server, so it can hold other databases' tables.
+
+  20260115133000000_refunds
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+  20260108123000000__line_items_new
+    Source:      not recorded
+    Quarantined: 7 days ago
+    Expires:     due now (2026-01-15 12:30 UTC). The cleaner drops it on its next pass.
+    Size:        ~0 rows, ~16.4 KB
+
+
+```
+</details>
+
+<details>
+<summary><a name="targets-that-share-a-server"></a><strong>Targets That Share A Server</strong></summary>
+
+```
+
+Pending drops on the servers for orders (staging)
+The quarantine belongs to the server, so it can hold other databases' tables. Targets that share a server list the same tables.
+
+Target default/orders-eu: 1 quarantined table
+
+  20260115133000000_refunds
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+Target default/orders-us: 1 quarantined table
+
+  20260115133000000_refunds
+    Source:      orders.refunds
+    Apply:       apply_7f3c9a21
+    Quarantined: 1 hour ago
+    Expires:     in 6d 23h (2026-01-22 13:30 UTC)
+    Size:        ~48.2k rows, ~9.4 MB
+
+
+```
+</details>
+
+<details>
+<summary><a name="nothing-quarantined-quarantine-off"></a><strong>Nothing Quarantined, Quarantine Off</strong></summary>
+
+```
+
+No quarantined tables on the server for orders (staging).
+Pending drops is off, so DROP TABLE runs as written.
+```
+</details>
+
+
 ## Interactive TUI (CLI)
 
 ```
