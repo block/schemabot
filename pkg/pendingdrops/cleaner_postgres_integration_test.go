@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/block/spirit/pkg/utils"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
@@ -109,16 +110,19 @@ func TestCleanerDropsExpiredPostgresQuarantineSchemas(t *testing.T) {
 }
 
 // After their quarantine expired, someone made a view in another schema
-// read one quarantined table and created a second table in another table's
-// quarantine schema. The cleaner never cascades, so it removes neither: both
-// tables, the view, and the extra table remain, and the pass reports that it
-// was incomplete.
+// read one quarantined table, gave a live table a foreign key into a second,
+// and created another table in a third table's quarantine schema. The
+// cleaner never cascades, so it removes none of them: every quarantined
+// table, the view, the foreign key, and the extra table remain, and the pass
+// reports that it was incomplete.
 func TestCleanerLeavesAPostgresQuarantineSchemaThatHoldsMoreThanItsTable(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_cleaner_refuse")
 	read := quarantinePostgresTable(t, dsn, db, "legacy_users", pgCleanerNow.Add(-8*24*time.Hour))
+	referenced := quarantinePostgresTable(t, dsn, db, "legacy_invoices", pgCleanerNow.Add(-8*24*time.Hour))
 	crowded := quarantinePostgresTable(t, dsn, db, "legacy_orders", pgCleanerNow.Add(-8*24*time.Hour))
 	_, err := db.ExecContext(t.Context(),
 		"CREATE VIEW public.recovered AS SELECT email FROM "+pgx.Identifier{read, "legacy_users"}.Sanitize()+
+			"; CREATE TABLE public.payments (id int, invoice_id bigint REFERENCES "+pgx.Identifier{referenced, "legacy_invoices"}.Sanitize()+" (id))"+
 			"; CREATE TABLE "+pgx.Identifier{crowded, "scratch"}.Sanitize()+" (id int)")
 	require.NoError(t, err)
 
@@ -126,11 +130,71 @@ func TestCleanerLeavesAPostgresQuarantineSchemaThatHoldsMoreThanItsTable(t *test
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrQuarantineSchemaHoldsOtherObjects)
 	assert.ErrorContains(t, err, "drop quarantined table "+read+".legacy_users", "the refused drop of the table the view reads is reported too")
+	assert.ErrorContains(t, err, "drop quarantined table "+referenced+".legacy_invoices", "the refused drop of the table a foreign key references is reported too")
 	assert.True(t, testutil.PostgresTableExists(t, db, read, "legacy_users"), "a table a view reads is not dropped")
+	assert.True(t, testutil.PostgresTableExists(t, db, referenced, "legacy_invoices"), "a table a live foreign key references is not dropped")
 	assert.True(t, testutil.PostgresTableExists(t, db, crowded, "legacy_orders"))
 	assert.True(t, testutil.PostgresTableExists(t, db, crowded, "scratch"), "a table the quarantine did not put there is not dropped")
-	var views int
+	var views, foreignKeys int
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM pg_catalog.pg_views WHERE viewname = 'recovered'").Scan(&views))
 	assert.Equal(t, 1, views)
-	assert.ElementsMatch(t, []string{read, crowded}, postgresLogRecordNames(t, db), "records of schemas that remain are kept")
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT count(*) FROM pg_catalog.pg_constraint WHERE contype = 'f' AND conrelid = 'public.payments'::regclass").Scan(&foreignKeys))
+	assert.Equal(t, 1, foreignKeys, "the live table keeps its foreign key")
+	assert.ElementsMatch(t, []string{read, referenced, crowded}, postgresLogRecordNames(t, db), "records of schemas that remain are kept")
+}
+
+// Someone made a schema that looks exactly like an expired quarantine, with a
+// valid timestamp and one table nothing depends on, but no apply quarantined
+// anything there, so the quarantine log has no record of it. The cleaner
+// keeps it and drops only the expired quarantine the log records.
+func TestCleanerKeepsAPostgresQuarantineSchemaTheLogDoesNotRecord(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_cleaner_unrecorded")
+	recorded := quarantinePostgresTable(t, dsn, db, "legacy_users", pgCleanerNow.Add(-8*24*time.Hour))
+	lookalike := QuarantineSchemaName("public", "app_archive", pgCleanerNow.Add(-30*24*time.Hour), 0)
+	_, err := db.ExecContext(t.Context(), "CREATE SCHEMA "+pgx.Identifier{lookalike}.Sanitize()+
+		"; CREATE TABLE "+pgx.Identifier{lookalike, "app_archive"}.Sanitize()+" (id int)")
+	require.NoError(t, err)
+
+	require.NoError(t, postgresCleaner(dsn, false).Run(t.Context()))
+
+	assert.False(t, schemaExists(t, db, recorded), "the expired quarantine the log records is dropped")
+	assert.True(t, testutil.PostgresTableExists(t, db, lookalike, "app_archive"), "a schema the log does not record is never dropped")
+}
+
+// Another instance holds this target's cleanup lock when the pass starts.
+// The pass skips the target without error and drops nothing, so two
+// instances never drop on one target at once.
+func TestCleanerSkipsAPostgresTargetWhoseCleanupLockIsHeld(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "pending_drops_cleaner_locked")
+	expired := quarantinePostgresTable(t, dsn, db, "legacy_users", pgCleanerNow.Add(-8*24*time.Hour))
+	cleaner := postgresCleaner(dsn, false)
+
+	holder, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer utils.CloseAndLog(holder)
+	acquired, err := namedlock.Postgres{}.Acquire(t.Context(), holder, targetLockName(cleaner.targets[0]), 0)
+	require.NoError(t, err)
+	require.True(t, acquired, "the other instance takes the cleanup lock first")
+
+	require.NoError(t, cleaner.Run(t.Context()))
+	assert.True(t, schemaExists(t, db, expired), "a target whose cleanup lock another instance holds is left alone")
+}
+
+// The target is reached through a transaction-mode pooler, where the
+// session-scoped cleanup lock does not exclude another instance. The pass
+// refuses the target before taking the lock and drops nothing.
+func TestCleanerRefusesAPostgresTargetBehindTransactionPooling(t *testing.T) {
+	pooledDSN, directDSN := testutil.StartPostgresBehindPgBouncer(t, "pending_drops_pooled", testutil.PgBouncerTransactionPooling)
+	db, err := sql.Open("pgx", directDSN)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	require.NoError(t, db.PingContext(t.Context()))
+	expired := quarantinePostgresTable(t, directDSN, db, "legacy_users", pgCleanerNow.Add(-8*24*time.Hour))
+
+	err = postgresCleaner(pooledDSN, false).Run(t.Context())
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, namedlock.ErrNoSessionAffinity)
+	assert.True(t, schemaExists(t, db, expired), "nothing is dropped without the cleanup lock's exclusion")
 }
