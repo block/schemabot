@@ -991,7 +991,7 @@ func (s *queuedOperationClaimStore) capturedOperation() *storage.ApplyOperation 
 	return &op
 }
 
-func (s *queuedOperationClaimStore) FindNextApplyOperationCutover(context.Context, string) (*storage.ApplyOperation, error) {
+func (s *queuedOperationClaimStore) FindNextApplyOperationCutover(context.Context, string, ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	return nil, nil
 }
 

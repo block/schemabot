@@ -734,7 +734,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 		Database:         database,
 		Environment:      environment,
 		RequestedBy:      requestedBy,
-		OperationsAtOnce: h.operationsAtOnce(),
+		OperationsAtOnce: h.plannedOperationsAtOnce(environment, plannedDeployments(planResp, nil)...),
 		DatabaseType:     dbType,
 		IsMySQL:          dbType == "mysql",
 		ApplyID:          sourceApplyID,
