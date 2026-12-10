@@ -13,7 +13,6 @@ func TestIdentifierMintsPrefixAndRandomSuffix(t *testing.T) {
 		"plan-":  NewPlanID,
 		"apply-": NewApplyID,
 		"task-":  NewTaskID,
-		"drop-":  NewPendingDropID,
 	}
 	for prefix, mint := range mints {
 		seen := map[string]bool{}

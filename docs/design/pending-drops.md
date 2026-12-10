@@ -199,12 +199,16 @@ such as `drop-3e9b0c7d21a4f586`.
   apply that drops `orders` in two of them makes two drops, each listed and
   restored on its own, and the restore names the table as `schema.table`.
 - **The apply is the control plane's.** In split mode a data plane drives the
-  apply under an apply ID of its own. The dispatch will carry the control
-  plane's apply ID, where today it carries only a hash of it, and the data plane
-  will derive every drop ID from it, so both planes arrive at the same ID with
-  no mapping between them. A copy a data plane moved before then names the data
-  plane's apply, which the control plane maps back to its own through the
-  operation's external ID (see *Copies with no row*).
+  apply under an apply ID of its own. The dispatch carries the control plane's
+  apply ID, and the data plane derives every drop ID from it, so both planes
+  arrive at the same ID with no mapping between them. The log row still
+  records the data plane's apply, which ties back to the control plane's
+  through the drop ID, or for a copy moved before the dispatch carried it,
+  through the operation's external ID (see *Copies with no row*).
+- **A record older than drop IDs gets the one its columns derive.** A log
+  written before drop IDs existed has none, so the next write or cleanup pass
+  derives each record's ID from its own apply, schema, and table, the ID every
+  apply records. A record with no apply ID derives it from its copy's name.
 - **One ID covers every target.** A drop across 100 shards is one ID, one list
   entry, and one restore.
 - **A restore names the ID, never a table name.** A drop leaves a copy under a
