@@ -583,7 +583,9 @@ every selected target or resolves to more than one namespace, the apply stops.
 PR apply requires a preview for the current commit, list, and target scope.
 If any of those differ, review the new plan and use the `apply-confirm`
 command from its comment. After a partial rollout, preview the names and
-targets that still need cleanup before starting another apply.
+targets that still need cleanup before starting another apply. If the apply
+also runs regular schema changes, it holds the required PR check until a
+declarative plan verifies the current PR schema against the live database.
 
 ### Drops in repository configuration
 

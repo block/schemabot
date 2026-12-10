@@ -21,6 +21,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -86,8 +87,22 @@ func TestHiddenTableDropPRApplyMatchesItsPreviewAfterDeclarativePlan(t *testing.
 	apply := runRolloutCommand(t, svc, dbName, fmt.Sprintf("schemabot apply -d %s -e %s --drop-hidden-tables _users_old --allow-unsafe", dbName, driftEnv))
 	created := awaitRolloutApply(t, svc, dbName, apply)
 	assert.True(t, created.GetOptions().HiddenTableCleanup)
-	assert.Equal(t, "action_required", rolloutCheck(t, svc, dbName).Conclusion,
-		"the queued cleanup does not claim the declarative check")
+	require.True(t, created.GetOptions().HiddenTableCleanupOwnsCheck)
+	check = rolloutCheck(t, svc, dbName)
+	require.Equal(t, created.ID, check.ApplyID)
+	require.Equal(t, checkStatusInProgress, check.Status)
+
+	noOp := *check
+	noOp.HasChanges, noOp.Status, noOp.Conclusion = false, checkStatusCompleted, checkConclusionSuccess
+	recovered, err := svc.Storage().Checks().RecoverApplyOwnedCheckWithNoOpPlan(t.Context(), &noOp, storage.UnorderedPlan)
+	require.NoError(t, err)
+	assert.False(t, recovered, "a manual no-op plan cannot release a mixed apply while it runs")
+
+	check.BlockingReason = schemaRemovedAfterApplyBlock.blockingReason
+	blocked, err := svc.Storage().Checks().BlockStaleStartedApply(t.Context(), check, "next-head")
+	require.NoError(t, err)
+	require.True(t, blocked)
+	assert.Equal(t, checkStatusInProgress, rolloutCheck(t, svc, dbName).Status)
 	requireTaskDDLByDeployment(t, svc, created, map[string][]string{
 		"eu": {"ADD COLUMN `email`", "DROP TABLE `_users_old`"},
 	})
@@ -109,6 +124,7 @@ func TestHiddenTableDropPRConfirmationReadsThePinnedList(t *testing.T) {
 
 	confirm := runCleanupOnlyPRCommand(t, svc, dbName, "schemabot apply-confirm "+args+" --allow-unsafe")
 	created := awaitRolloutApply(t, svc, dbName, confirm)
+	assert.False(t, created.GetOptions().HiddenTableCleanupOwnsCheck)
 	plan, err := svc.Storage().Plans().GetByID(t.Context(), created.PlanID)
 	require.NoError(t, err)
 	require.NotNil(t, plan)
@@ -152,4 +168,51 @@ func TestHiddenTableDropPRRefusesUnmatchedNameWithOtherDDL(t *testing.T) {
 	assert.Contains(t, awaitCommentContaining(t, apply, "absent across the selected scope"), "_missing")
 	requireNoApplies(t, svc, dbName)
 	requireNoApplyLock(t, svc, dbName)
+}
+
+func TestHiddenTableDropMixedApplyVerifiesLiveSchemaBeforePassing(t *testing.T) {
+	for _, tc := range []struct {
+		name, dbName, liveSchema, conclusion string
+	}{
+		{"matches", "webhook_mixed_drop_matches", usersWithEmailSchema, checkConclusionSuccess},
+		{"has remaining schema work", "webhook_mixed_drop_pending", usersBaseSchema, checkConclusionActionRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := setupE2ERolloutService(t, tc.dbName, []deploymentSpec{{name: "eu", liveSchema: tc.liveSchema}}, api.PlanMirrored)
+			client, mux := setupGitHubServer(t)
+			setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": usersWithEmailSchema},
+				fmt.Sprintf("database: %s\ntype: mysql", tc.dbName), tc.dbName)
+			h := newE2EHandler(t, svc, client)
+			drainWebhookWorkOnCleanup(t, h)
+
+			apply := &storage.Apply{
+				ApplyIdentifier: fmt.Sprintf("apply_mixed_drop_%d", time.Now().UnixNano()),
+				Database:        tc.dbName, DatabaseType: "mysql", Engine: "spirit", Environment: driftEnv,
+				Repository: "octocat/hello-world", PullRequest: 1, InstallationID: 12345,
+				State: state.Apply.Completed, CheckClaimHeadSHA: "abc123",
+				Options: storage.MarshalApplyOptions(storage.ApplyOptions{
+					HiddenTableCleanup: true, HiddenTableCleanupOwnsCheck: true,
+				}),
+			}
+			groups := []*storage.ApplyOperationWithTasks{{
+				Operation: &storage.ApplyOperation{Deployment: "eu", State: state.ApplyOperation.Completed},
+			}}
+			id, err := svc.Storage().Applies().CreateWithGroupedOperations(t.Context(), apply, groups)
+			require.NoError(t, err)
+			apply.ID = id
+
+			updated, err := h.updateCheckRecordForApplyResult(t.Context(), apply.Repository, apply.PullRequest, apply)
+			require.NoError(t, err)
+			require.False(t, updated, "completion alone cannot publish a passing check")
+			require.NoError(t, h.publishOriginatingApplyOutcome(t.Context(), &storage.MergeGateRequest{
+				ApplyID: apply.ID, ApplyIdentifier: apply.ApplyIdentifier,
+				Environment: apply.Environment, DatabaseType: apply.DatabaseType, DatabaseName: apply.Database,
+				Repository: apply.Repository, ChangeKey: "1",
+			}))
+
+			check := rolloutCheck(t, svc, tc.dbName)
+			assert.Equal(t, checkStatusCompleted, check.Status)
+			assert.Equal(t, tc.conclusion, check.Conclusion)
+		})
+	}
 }

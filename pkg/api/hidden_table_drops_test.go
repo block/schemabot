@@ -91,3 +91,18 @@ func TestHiddenTableDropAllowsAMatchingMemberWhenPrimaryIsAbsent(t *testing.T) {
 	require.ErrorContains(t, validateHiddenDropApply(primary, scope, false), "--allow-unsafe")
 	require.NoError(t, validateHiddenDropApply(primary, scope, true))
 }
+
+func TestHiddenDropIncludesSchemaWorkAcrossOperations(t *testing.T) {
+	cleanup := &storage.ApplyOperationWithTasks{
+		Operation: &storage.ApplyOperation{},
+		Tasks:     []*storage.Task{{TableName: "_old", DDLAction: "drop"}},
+	}
+	member := &storage.ApplyOperationWithTasks{
+		Operation: &storage.ApplyOperation{},
+		Tasks:     []*storage.Task{{TableName: "users", DDLAction: "alter"}},
+	}
+
+	assert.False(t, hiddenDropIncludesSchemaWork([]*storage.ApplyOperationWithTasks{cleanup}, []string{"_old"}, nil))
+	assert.True(t, hiddenDropIncludesSchemaWork([]*storage.ApplyOperationWithTasks{cleanup, member}, []string{"_old"}, nil))
+	assert.True(t, hiddenDropIncludesSchemaWork([]*storage.ApplyOperationWithTasks{cleanup}, []string{"_old"}, []string{"_old"}))
+}

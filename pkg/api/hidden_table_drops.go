@@ -213,6 +213,40 @@ func collectStoredHiddenDrops(plan *storage.Plan, names []string, matches map[st
 	return nil
 }
 
+func (req ApplyRequest) prepareHiddenDropCheckClaim(apply *storage.Apply, plan *storage.Plan, groups []*storage.ApplyOperationWithTasks, opts *storage.ApplyOptions) error {
+	if !opts.HiddenTableCleanup || req.ExpectedLockOwner == "" {
+		return nil
+	}
+	if !hiddenDropIncludesSchemaWork(groups, plan.HiddenTableDrops(), req.RepositoryDropTables) {
+		return nil
+	}
+	if plan.HeadSHA == "" {
+		return &blockedPlanError{cause: fmt.Errorf("hidden-table apply with schema changes requires a PR head")}
+	}
+	opts.HiddenTableCleanupOwnsCheck = true
+	apply.CheckClaimHeadSHA = plan.HeadSHA
+	return nil
+}
+
+// hiddenDropIncludesSchemaWork examines the operations actually being queued,
+// including work on a member whose plan differs from the primary's.
+func hiddenDropIncludesSchemaWork(groups []*storage.ApplyOperationWithTasks, cleanup, configured []string) bool {
+	cleanupOnly := slices.DeleteFunc(slices.Clone(cleanup), func(name string) bool {
+		return slices.Contains(configured, name)
+	})
+	for _, group := range groups {
+		if group.Operation.OperationKind == storage.ApplyOperationKindGroupFinalizer {
+			return true
+		}
+		for _, task := range group.Tasks {
+			if task.DDLAction != "drop" || !slices.Contains(cleanupOnly, task.TableName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isRequestedHiddenDrop(names []string, change storage.TableChange) bool {
 	return strings.EqualFold(change.Operation, "drop") && slices.Contains(names, change.Table)
 }
