@@ -310,7 +310,7 @@ func TestK8sMultiTarget_RollbackOfIndependentRolloutIsRefused(t *testing.T) {
 	_, err := client.CallRollbackPlanAPI(ep, applyID, mtEnvironment)
 	require.Error(t, err, "rollback of an apply across multiple targets")
 	t.Log(err)
-	assert.Contains(t, err.Error(), "rollback isn't currently supported for schema changes across multiple targets; undo apply "+applyID+" by applying schema files without the change")
+	assert.Contains(t, err.Error(), "rollback isn't currently supported for schema changes across multiple targets. Undo apply "+applyID+" by applying schema files without the change")
 	for i, dsn := range dsns {
 		assert.True(t, testutil.ColumnExists(t, dsn, "users", "email"), "nothing was rolled back on %s", mtTargets[i])
 	}

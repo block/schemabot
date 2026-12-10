@@ -54,7 +54,7 @@ func WriteRollbackLeavesAlone(plan *apitypes.PlanResponse, sourceApplyID string)
 	}
 	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackLeavesAlone(sourceApplyID))
 	for _, table := range plan.RollbackLeavesAlone {
-		fmt.Printf("  - %s\n", presentation.StripControlText(table.Namespace+"."+table.Name))
+		fmt.Printf("  - %s\n", ui.StripControlText(table.Namespace+"."+table.Name))
 	}
 }
 
@@ -69,7 +69,7 @@ func WriteRollbackKeeps(plan *apitypes.PlanResponse, sourceApplyID string) {
 	}
 	fmt.Printf("\n%s  %s\n\n", glyph.Attention, presentation.RollbackKeeps(sourceApplyID))
 	for _, change := range plan.RollbackKeeps {
-		typeName := presentation.StripControlText(change.Namespace + "." + change.Name)
+		typeName := ui.StripControlText(change.Namespace + "." + change.Name)
 		if change.Label == "" {
 			fmt.Printf("  - %s\n", presentation.RollbackKeptTypeItem(typeName))
 			continue
@@ -94,7 +94,7 @@ func WriteRejectedRollbackLabels(plan *apitypes.PlanResponse) {
 		return
 	}
 	name := func(change *apitypes.RollbackKeptChange) string {
-		return presentation.StripControlText(change.Namespace + "." + change.Name)
+		return ui.StripControlText(change.Namespace + "." + change.Name)
 	}
 	if len(labels) == 1 {
 		fmt.Printf("%s  %s\n\n", glyph.Attention, presentation.RejectedRollbackKeptLabel(labels[0].Label, name(labels[0])))

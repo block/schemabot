@@ -132,7 +132,7 @@ func TestImmediateControlSkippedForUndispatchedRemoteApply(t *testing.T) {
 		pending, err := stores.controls.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 		require.NoError(t, err)
 		assert.NotNil(t, pending, "the durable stop request stays queued for the operation's drive")
-		assert.True(t, hasApplyLogMessageContaining(stores.applyLogs.logs, "Stop queued; the apply owner delivers the durable stop request to the engine"),
+		assert.True(t, hasApplyLogMessageContaining(stores.applyLogs.logs, "Stop queued. The apply owner delivers the durable stop request to the engine"),
 			"the apply log says the stop is on its way to the engine")
 		assert.False(t, hasApplyLogMessageContaining(stores.applyLogs.logs, "has not been sent to the engine yet"),
 			"an apply that is running remotely is not reported as unsent")
@@ -151,7 +151,7 @@ func TestImmediateControlSkippedForUndispatchedRemoteApply(t *testing.T) {
 		pending, err := stores.controls.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 		require.NoError(t, err)
 		assert.NotNil(t, pending, "the durable stop request stays queued for the apply owner")
-		assert.True(t, hasApplyLogMessageContaining(stores.applyLogs.logs, "Stop queued; the apply owner completes the durable stop request"),
+		assert.True(t, hasApplyLogMessageContaining(stores.applyLogs.logs, "Stop queued. The apply owner completes the durable stop request"),
 			"the apply log says the stop is queued")
 		assert.False(t, hasApplyLogMessageContaining(stores.applyLogs.logs, "has not been sent to the engine yet"),
 			"dispatch state that could not be read is not asserted")

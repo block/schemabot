@@ -63,8 +63,12 @@ func (h *Handler) executeApply(
 	database := schemaResult.Database
 	dbType := schemaResult.Type
 	actionName := action.ApplyConfirm
+	// The plan the apply's --allow-unsafe was given against is disclosedPlan,
+	// as a stop for confirmation words it.
+	consentGivenOn := templates.UnsafeConsentGivenOnConfirmedPlan
 	if storedPlan != nil {
 		actionName = action.Apply
+		consentGivenOn = templates.UnsafeConsentGivenOnStartedPlan
 	}
 
 	// A refused automatic apply has no pending confirmation to resume.
@@ -84,14 +88,11 @@ func (h *Handler) executeApply(
 		return true
 	}
 
-	// apply-confirm names no target: it confirms the plan its apply posted, so
-	// a plan narrowed to one rollout member narrows the re-plan and the apply
-	// to that same member.
-	if result.Target == "" && disclosedPlan != nil && disclosedPlan.NarrowedTo != "" {
-		result.Target = disclosedPlan.NarrowedTo
-		h.logger.Info("apply narrowed to the rollout member its confirmed plan was made for",
+	if narrowed := narrowedLikeConfirmedPlan(result, disclosedPlan); narrowed.Target != result.Target || !slices.Equal(narrowed.Shards, result.Shards) {
+		h.logger.Info("apply narrowed to the rollout member and shards its confirmed plan was made for",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", disclosedPlan.NarrowedTo)
+			"plan_id", disclosedPlan.PlanIdentifier, "narrowed_to", narrowed.Target, "narrowed_to_shards", narrowed.Shards)
+		result = narrowed
 	}
 	// Re-plan for drift detection
 	prNumber := int32(pr)
@@ -114,6 +115,7 @@ func (h *Handler) executeApply(
 		// command carrying that decision is already resolved here.
 		GroupedExecution: storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover),
 		Target:           result.Target,
+		Shards:           result.Shards,
 	}
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
@@ -146,7 +148,7 @@ func (h *Handler) executeApply(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "action", actionName, "error", err)
 		h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-			"SchemaBot could not verify the current PR state. The apply was rejected; retry the command.")
+			"SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
 		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "final PR freshness fetch failure")
 		return
 	}
@@ -304,7 +306,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"posted_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				cause, rolloutPreview, runsMemberWork); err != nil {
+				cause, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment showing the targets' changed plans, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -348,10 +350,10 @@ func (h *Handler) executeApply(
 		// the schema check reflects that the target is up to date, the same as the
 		// no-change plan path. A narrowed re-plan speaks for one target only, so
 		// it records nothing.
-		if planResp.NarrowedTo != "" {
-			h.logger.Info("narrowed target already has the change; stored check state is left unchanged",
+		if planNarrowed(planResp) {
+			h.logger.Info("narrowed re-plan has no changes; stored check state is left unchanged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
 			h.logger.Info("no-changes check after apply not stored because the PR is closed; the aggregate check is left alone",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
@@ -437,13 +439,13 @@ func (h *Handler) executeApply(
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, unverifiedReplan)
 			return
 		}
-		changedTables := objectsChangedSinceReview(storedPlan, current)
-		if !ddlMatchesStoredPlan(planResp, storedPlan) {
+		changedTables := objectsChangedSinceReview(narrowedApplyWork(storedPlan, current))
+		if !replanMatchesPostedStatements(planResp, storedPlan, current) {
 			h.logger.Info("automatic apply downgraded: DDL drift detected",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables_with_changed_objects", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				planDriftCause(planResp, storedPlan, changedTables), rolloutPreview, runsMemberWork); err != nil {
+				replanDriftCause(planResp, storedPlan, current, changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the DDL-drift downgrade comment, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "error", err)
@@ -459,7 +461,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "posted_plan_id", storedPlan.PlanIdentifier, "tables", changedTables)
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork); err != nil {
+				objectsChangedCause(changedTables), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment showing the changed objects, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -493,7 +495,7 @@ func (h *Handler) executeApply(
 				"environment", environment, "action", actionName,
 				"plan_id", planResp.PlanID, "disclosed_plan_id", disclosedPlan.PlanIdentifier, "newly_direct", len(newlyDirect))
 			if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork); err != nil {
+				newlyDirectCause(newlyDirect), rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 				h.logger.Error("failed to post the comment disclosing the newly-direct changes, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -530,7 +532,7 @@ func (h *Handler) executeApply(
 		// lands must leave no consent behind: the next attempt stops and asks
 		// again rather than dispatching over a disclosure nobody read.
 		if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, result, requestedBy,
-			nil, rolloutPreview, runsMemberWork); err != nil {
+			nil, rolloutPreview, runsMemberWork, disclosedPlan, consentGivenOn); err != nil {
 			h.logger.Error("failed to post the comment disclosing the discard, so no consent was recorded",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
@@ -772,47 +774,10 @@ func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, pl
 	if err != nil {
 		return nil, fmt.Errorf("load the round the apply re-planned: %w", err)
 	}
-	started := roundWithPrimary(postedPrimary, posted)
-	now := roundWithPrimary(currentPrimary, current)
-	members := make(map[string]struct{}, len(started)+len(now))
-	for member := range started {
-		members[member] = struct{}{}
-	}
-	for member := range now {
-		members[member] = struct{}{}
-	}
-
-	type changedTarget struct {
-		name    string
-		was, is *storage.Plan
-	}
-	var changed []changedTarget
-	for _, member := range slices.Sorted(maps.Keys(members)) {
-		was, is := started[member], now[member]
-		named, round := is, now
-		if named == nil {
-			named, round = was, started
-		}
-		target := changedTarget{name: roundMemberName(named, round), was: was, is: is}
-		if len(targetPlanDriftEntries(target.was, target.is, "")) > 0 {
-			changed = append(changed, target)
-		}
-	}
+	changed := changedRoundTargets(roundWithPrimary(postedPrimary, posted), roundWithPrimary(currentPrimary, current))
 	// One changed target is named in the heading, so its entries need not
 	// repeat it; with several, each entry says which target it is on.
-	var entries []string
-	for _, target := range changed {
-		name := ""
-		if len(changed) > 1 {
-			name = target.name
-		}
-		entries = append(entries, targetPlanDriftEntries(target.was, target.is, name)...)
-	}
-	if len(entries) > planDriftEntryCap {
-		remaining := len(entries) - planDriftEntryCap
-		entries = append(entries[:planDriftEntryCap:planDriftEntryCap],
-			fmt.Sprintf("and %d more %s", remaining, ui.PluralizeLabel("change", "changes", remaining)))
-	}
+	entries := changedRoundTargetEntries(changed, len(changed) > 1)
 
 	heading := "The targets' plans changed before this apply could start"
 	switch {
@@ -825,6 +790,60 @@ func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, pl
 		Heading: heading,
 		Entries: entries,
 	}, nil
+}
+
+// changedRoundTarget is a target whose plan differs between two review rounds.
+// Either plan is nil when the target is in one round only.
+type changedRoundTarget struct {
+	name    string
+	was, is *storage.Plan
+}
+
+// changedRoundTargets returns, in member order, the targets whose plans differ
+// between the rounds started and now, each keyed by member with the primary
+// target's own plan included (see roundWithPrimary). A target only one round
+// has counts when its plan there has work.
+func changedRoundTargets(started, now map[string]*storage.Plan) []changedRoundTarget {
+	members := make(map[string]struct{}, len(started)+len(now))
+	for member := range started {
+		members[member] = struct{}{}
+	}
+	for member := range now {
+		members[member] = struct{}{}
+	}
+	var changed []changedRoundTarget
+	for _, member := range slices.Sorted(maps.Keys(members)) {
+		was, is := started[member], now[member]
+		named, round := is, now
+		if named == nil {
+			named, round = was, started
+		}
+		target := changedRoundTarget{name: roundMemberName(named, round), was: was, is: is}
+		if len(targetPlanDriftEntries(target.was, target.is, "")) > 0 {
+			changed = append(changed, target)
+		}
+	}
+	return changed
+}
+
+// changedRoundTargetEntries says, per table, how each changed target's plan
+// differs, starting each entry with the target's name when named is set, and
+// keeps the list to planDriftEntryCap entries.
+func changedRoundTargetEntries(changed []changedRoundTarget, named bool) []string {
+	var entries []string
+	for _, target := range changed {
+		name := ""
+		if named {
+			name = target.name
+		}
+		entries = append(entries, targetPlanDriftEntries(target.was, target.is, name)...)
+	}
+	if len(entries) > planDriftEntryCap {
+		remaining := len(entries) - planDriftEntryCap
+		entries = append(entries[:planDriftEntryCap:planDriftEntryCap],
+			fmt.Sprintf("and %d more %s", remaining, ui.PluralizeLabel("change", "changes", remaining)))
+	}
+	return entries
 }
 
 // roundWithPrimary is a round's plans keyed by member, the primary target's
@@ -910,7 +929,7 @@ func (h *Handler) rejectBlockedChanges(
 	database, dbType := schemaResult.Database, schemaResult.Type
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.logger.Info("apply rejected: re-plan contains engine-blocked changes",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 		"action", actionName, "plan_id", planResp.PlanID)
@@ -1152,7 +1171,10 @@ func deploymentDeferredCutoverCapacityMessage(refused *api.DeferredCutoverCapaci
 // postAutoConfirmDowngrade posts the locked plan comment that pauses an
 // automatic apply for manual confirmation. It carries the original command's
 // flags and the lock owner so the coached apply-confirm command re-issues the
-// operator's full intent and the comment shows who holds the lock.
+// operator's full intent and the comment shows who holds the lock. The one
+// exception is --allow-unsafe, which it carries only when the re-plan's unsafe
+// changes were all on consentPlan, the plan the flag was given against, worded
+// on the comment as consentGivenOn (see compareUnsafeConsent).
 //
 // The re-plan this downgrade acts on is the first time an automatic apply sees
 // the live database, so it is also the first time it can see a destructive
@@ -1167,10 +1189,11 @@ func (h *Handler) postAutoConfirmDowngrade(
 	repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
 	planResp *apitypes.PlanResponse, environment string, result CommandResult, requestedBy string,
 	cause *templates.PausedApplyCauseData, rolloutPreview *templates.DeploymentDriftData, runsMemberWork bool,
+	consentPlan *storage.Plan, consentGivenOn string,
 ) error {
 	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 	commentData.ScopedDatabase = result.Database
-	commentData.Target = narrowedTarget(planResp, result.Target)
+	narrowPlanComment(&commentData, planResp, result.Target)
 	h.annotateAttributedChanges(ctx, client, &commentData, planResp, rolloutPreview, repo, pr, environment)
 	commentData.IsLocked = true
 	commentData.LockOwner = fmt.Sprintf("%s#%d", repo, pr)
@@ -1182,10 +1205,52 @@ func (h *Handler) postAutoConfirmDowngrade(
 	commentData.SkipRevert = result.SkipRevert
 	commentData.PendingManualConfirmation = true
 	commentData.PausedApplyCause = cause
+	h.compareUnsafeConsent(ctx, &commentData, repo, pr, planResp, environment, consentPlan, consentGivenOn)
 	// A confirmation of this comment covers the other targets' work only if
 	// the comment renders their plans.
 	commentData.DeploymentDrift = rolloutPreview
 	return h.postCommentReportingError(repo, pr, installationID, templates.RenderPlanComment(commentData))
+}
+
+// compareUnsafeConsent compares the unsafe changes of the re-plan a stop for
+// confirmation shows with those of consentPlan, the plan the apply's
+// --allow-unsafe was given against, and records the result on the comment, so
+// its apply-confirm carries the flag only when the re-plan has no unsafe
+// change consentPlan lacked. When the comparison cannot be made the comment
+// records none, and its apply-confirm leaves the flag out.
+func (h *Handler) compareUnsafeConsent(ctx context.Context, commentData *templates.PlanCommentData, repo string, pr int,
+	planResp *apitypes.PlanResponse, environment string, consentPlan *storage.Plan, consentGivenOn string,
+) {
+	if !commentData.AllowUnsafe {
+		h.logger.Debug("stop for confirmation has no --allow-unsafe to carry, so its unsafe changes are not compared",
+			"repo", repo, "pr", pr, "environment", environment, "plan_id", planResp.PlanID)
+		return
+	}
+	if consentPlan == nil {
+		h.logger.Info("stop for confirmation leaves --allow-unsafe out of its apply-confirm: there is no plan the flag was given against to compare the re-plan with",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID)
+		return
+	}
+	current, err := h.service.Storage().Plans().Get(ctx, planResp.PlanID)
+	if err != nil {
+		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: could not load the re-plan to compare its unsafe changes with the plan the flag was given against",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier, "error", err)
+		return
+	}
+	if current == nil {
+		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: the re-plan was not stored, so its unsafe changes cannot be compared with the plan the flag was given against",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier)
+		return
+	}
+	commentData.UnsafeConsentComparedWith = consentGivenOn
+	commentData.UnsafeChangesNotShown = unsafeChangesNotShown(consentPlan, current)
+	h.logger.Info("stop for confirmation compared the re-plan's unsafe changes with the plan --allow-unsafe was given against",
+		"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+		"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier,
+		"unsafe_changes_not_shown", len(commentData.UnsafeChangesNotShown))
 }
 
 // moveConfirmationToShownReplan moves the pending confirmation onto the
@@ -1381,10 +1446,14 @@ func planDriftCause(planResp *apitypes.PlanResponse, storedPlan *storage.Plan, c
 
 	entries := append(planDriftEntries(now, started, ""), changedObjectEntries(changedTables, "")...)
 	return &templates.PausedApplyCauseData{
-		Heading: "Schema changes differ from the plan this apply was started from",
+		Heading: planDriftHeading,
 		Entries: capPlanDriftEntries(entries),
 	}
 }
+
+// planDriftHeading heads the cause of an automatic apply stopped because its
+// re-plan's statements differ from the posted plan's.
+const planDriftHeading = "Schema changes differ from the plan this apply was started from"
 
 // changedObjectEntries names, among the entries of a statement drift, each
 // table with an unchanged statement that now acts on an object the posted plan
@@ -1611,6 +1680,36 @@ func planDriftPhrase(now, started map[string]int) (string, bool) {
 	}
 }
 
+// replanMatchesPostedStatements reports whether the re-plan runs the
+// statements the posted plan showed. A re-plan narrowed to some shards leaves
+// every other shard out of its response, and its apply runs only those shards'
+// own changes, so it is compared with the posted plan by those shards alone: a
+// change on a shard the apply leaves for later is not drift in this apply. A
+// re-plan of every shard is compared change by change.
+func replanMatchesPostedStatements(planResp *apitypes.PlanResponse, posted, current *storage.Plan) bool {
+	if len(current.NarrowedToShards) == 0 {
+		return ddlMatchesStoredPlan(planResp, posted)
+	}
+	shown, work := narrowedApplyWork(posted, current)
+	return sameShardChanges(shown.Shards, work.Shards, sameStatement)
+}
+
+// replanDriftCause names how the re-plan's statements differ from the posted
+// plan's, by the same scope replanMatchesPostedStatements compared them on: the
+// named shards' own statements for a re-plan narrowed to some shards, and
+// every change otherwise.
+func replanDriftCause(planResp *apitypes.PlanResponse, posted, current *storage.Plan, changedTables []string) *templates.PausedApplyCauseData {
+	if len(current.NarrowedToShards) == 0 {
+		return planDriftCause(planResp, posted, changedTables)
+	}
+	shown, work := narrowedApplyWork(posted, current)
+	entries := append(shardStatementEntries(shown, work), changedObjectEntries(changedTables, "")...)
+	return &templates.PausedApplyCauseData{
+		Heading: planDriftHeading,
+		Entries: capPlanDriftEntries(entries),
+	}
+}
+
 // ddlMatchesStoredPlan reports whether the re-plan describes the same set of
 // table changes the operator reviewed in storedPlan. Comparison is
 // order-independent (the flattening helpers may emit changes in different order)
@@ -1710,4 +1809,22 @@ func (h *Handler) markAutoApplyCommentRefused(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "comment_id", comment.ID, "error", err)
 	}
+}
+
+// narrowedLikeConfirmedPlan returns result narrowed the way disclosedPlan, the
+// plan an apply-confirm confirms, was narrowed. apply-confirm names no target
+// or shard: it confirms the plan its apply posted, so a plan narrowed to one
+// rollout member narrows the re-plan and the apply to that same member, and a
+// plan narrowed to some shards applies those shards and no others.
+func narrowedLikeConfirmedPlan(result CommandResult, disclosedPlan *storage.Plan) CommandResult {
+	if disclosedPlan == nil {
+		return result
+	}
+	if result.Target == "" && disclosedPlan.NarrowedTo != "" {
+		result.Target = disclosedPlan.NarrowedTo
+	}
+	if len(result.Shards) == 0 && len(disclosedPlan.NarrowedToShards) > 0 {
+		result.Shards = slices.Clone(disclosedPlan.NarrowedToShards)
+	}
+	return result
 }

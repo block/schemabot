@@ -176,7 +176,7 @@ func TestImmediateStopCompletionFailureKeepsStorageErrorOutOfApplyLog(t *testing
 	require.NoError(t, err)
 	require.NotNil(t, pending, "the durable stop request stays pending for the apply owner, as the apply log says")
 	assert.Equal(t, storage.ControlRequestPending, pending.Status)
-	require.True(t, hasApplyLogMessageContaining(stores.applyLogs.logs, "SchemaBot could not record it as complete; the durable stop request remains pending"),
+	require.True(t, hasApplyLogMessageContaining(stores.applyLogs.logs, "SchemaBot could not record it as complete. The durable stop request remains pending"),
 		"the apply log records that the stop is still pending")
 	for _, entry := range stores.applyLogs.logs {
 		assert.NotContains(t, entry.Message, storageAddress, "no apply log entry names the storage address")
