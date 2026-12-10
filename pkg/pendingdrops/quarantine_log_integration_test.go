@@ -317,7 +317,7 @@ func TestCleaner_ReportsAQuarantineLogItCannotRead(t *testing.T) {
 
 // logViewColumns are the quarantine log columns the views built by
 // makeQuarantineLogReadOnly and makeQuarantineLogWritable expose.
-const logViewColumns = "quarantine_table, apply_identifier, source_schema, source_table, " + dropIdentifierColumn
+const logViewColumns = "quarantine_table, apply_identifier, source_schema, source_table, " + dropIdentifierColumn + ", " + statusColumn
 
 // makeQuarantineLogReadOnly replaces the quarantine log with a view that lists
 // the given records but refuses deletes, as a log the account can read but not
@@ -328,7 +328,8 @@ func makeQuarantineLogReadOnly(t *testing.T, db *sql.DB, records ...string) {
 		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", Database),
 		fmt.Sprintf("DROP TABLE IF EXISTS `%s`.`%s`", Database, LogTable),
 		fmt.Sprintf("CREATE TABLE `%s`.`log_base` (quarantine_table varchar(64) NOT NULL, apply_identifier varchar(255) NOT NULL, "+
-			"source_schema varchar(64) NOT NULL, source_table varchar(64) NOT NULL, %s varchar(64) NOT NULL)", Database, dropIdentifierColumn),
+			"source_schema varchar(64) NOT NULL, source_table varchar(64) NOT NULL, %s varchar(64) NOT NULL, %s %s)",
+			Database, dropIdentifierColumn, statusColumn, statusColumnType),
 		fmt.Sprintf("CREATE VIEW `%s`.`%s` AS SELECT DISTINCT %s FROM `%s`.`log_base`", Database, LogTable, logViewColumns, Database),
 	} {
 		_, err := db.ExecContext(t.Context(), stmt)
@@ -336,7 +337,8 @@ func makeQuarantineLogReadOnly(t *testing.T, db *sql.DB, records ...string) {
 	}
 	for _, name := range records {
 		_, err := db.ExecContext(t.Context(),
-			fmt.Sprintf("INSERT INTO `%s`.`log_base` (%s) VALUES (?, 'apply-old', 'testdb', ?, ?)", Database, logViewColumns),
+			fmt.Sprintf("INSERT INTO `%s`.`log_base` (quarantine_table, apply_identifier, source_schema, source_table, %s) VALUES (?, 'apply-old', 'testdb', ?, ?)",
+				Database, dropIdentifierColumn),
 			name, name, engine.PendingDropID("apply-old", "testdb", name))
 		require.NoError(t, err)
 	}
