@@ -691,19 +691,20 @@ func TestUseInstantDDL(t *testing.T) {
 
 	assert.True(t, useInstantDDL(eligible, false, false), "an eligible safe change with no held cutover deploys instantly")
 	assert.False(t, useInstantDDL(eligible, true, false), "a held cutover needs a gate, so instant DDL is declined")
-	assert.False(t, useInstantDDL(eligible, false, true), "an unsafe change needs a revert window, so instant DDL is declined")
-	assert.False(t, useInstantDDL(eligible, true, true), "a held cutover and an unsafe change each decline instant DDL on their own")
+	assert.False(t, useInstantDDL(eligible, false, true), "a change that needs a revert window declines instant DDL")
+	assert.False(t, useInstantDDL(eligible, true, true), "a held cutover and a needed revert window each decline instant DDL on their own")
 	assert.False(t, useInstantDDL(ineligible, false, false))
 	assert.False(t, useInstantDDL(&ps.DeployRequest{}, false, false), "a deploy request with no deployment is not eligible")
 }
 
-// An unsafe change — one that destroys existing data, in Spirit's unsafe
-// vocabulary — must keep the revert window that only the row-copy path
-// provides. Safe additive changes carry no such risk and stay eligible for
-// instant DDL. A statement that cannot be classified fails closed to the
+// A change that destroys existing data in any way other than dropping a
+// column must keep the revert window that only the row-copy path provides.
+// A column drop alone does not: it runs as instant DDL when eligible, the way
+// it does on every other engine. Additive changes carry no risk and stay
+// eligible too. A statement that cannot be classified fails closed to the
 // row-copy path: the cost of a misclassification must only ever be time,
 // never data.
-func TestChangesContainUnsafe(t *testing.T) {
+func TestChangesNeedRevertWindow(t *testing.T) {
 	e := &Engine{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
 	changes := func(ddls ...string) []engine.SchemaChange {
@@ -714,46 +715,51 @@ func TestChangesContainUnsafe(t *testing.T) {
 		return []engine.SchemaChange{{Namespace: "orders", TableChanges: tcs}}
 	}
 
-	t.Run("DROP TABLE is unsafe", func(t *testing.T) {
-		unsafe, reason := e.changesContainUnsafe(changes("DROP TABLE `users`"), "mydb")
-		assert.True(t, unsafe)
+	t.Run("DROP TABLE needs a revert window", func(t *testing.T) {
+		needsWindow, reason := e.changesNeedRevertWindow(changes("DROP TABLE `users`"), "mydb")
+		assert.True(t, needsWindow)
 		assert.Contains(t, reason, "DROP TABLE")
 	})
 
-	t.Run("ALTER TABLE DROP COLUMN is unsafe", func(t *testing.T) {
-		unsafe, reason := e.changesContainUnsafe(changes("ALTER TABLE `users` DROP COLUMN `email`"), "mydb")
-		assert.True(t, unsafe)
-		assert.Contains(t, reason, "DROP COLUMN")
-		assert.Contains(t, reason, "email")
+	t.Run("DROP PARTITION needs a revert window", func(t *testing.T) {
+		needsWindow, reason := e.changesNeedRevertWindow(changes("ALTER TABLE `events` DROP PARTITION p2020"), "mydb")
+		assert.True(t, needsWindow)
+		assert.Contains(t, reason, "DROP PARTITION")
 	})
 
-	t.Run("an unsafe statement among additive changes is unsafe", func(t *testing.T) {
-		unsafe, reason := e.changesContainUnsafe(changes(
+	t.Run("a column drop does not need a revert window", func(t *testing.T) {
+		needsWindow, reason := e.changesNeedRevertWindow(changes("ALTER TABLE `users` DROP COLUMN `email`"), "mydb")
+		assert.False(t, needsWindow)
+		assert.Empty(t, reason)
+	})
+
+	t.Run("a column drop beside another unsafe clause needs a revert window", func(t *testing.T) {
+		needsWindow, reason := e.changesNeedRevertWindow(changes(
 			"ALTER TABLE `users` ADD COLUMN `phone` VARCHAR(20)",
-			"ALTER TABLE `users` DROP COLUMN `fax`",
+			"ALTER TABLE `users` DROP COLUMN `fax`, DROP PRIMARY KEY",
 		), "mydb")
-		assert.True(t, unsafe)
-		assert.Contains(t, reason, "fax")
+		assert.True(t, needsWindow)
+		assert.Contains(t, reason, "DROP PRIMARY KEY")
 	})
 
-	t.Run("additive changes are safe", func(t *testing.T) {
-		unsafe, reason := e.changesContainUnsafe(changes(
+	t.Run("additive changes do not need a revert window", func(t *testing.T) {
+		needsWindow, reason := e.changesNeedRevertWindow(changes(
 			"CREATE TABLE `audit` (`id` BIGINT UNSIGNED AUTO_INCREMENT, PRIMARY KEY (`id`))",
 			"ALTER TABLE `users` ADD COLUMN `phone` VARCHAR(20)",
 		), "mydb")
-		assert.False(t, unsafe)
+		assert.False(t, needsWindow)
 		assert.Empty(t, reason)
 	})
 
 	t.Run("an unclassifiable statement fails closed", func(t *testing.T) {
-		unsafe, reason := e.changesContainUnsafe(changes("THIS IS NOT SQL"), "mydb")
-		assert.True(t, unsafe)
-		assert.NotEmpty(t, reason)
+		needsWindow, reason := e.changesNeedRevertWindow(changes("THIS IS NOT SQL"), "mydb")
+		assert.True(t, needsWindow)
+		assert.Equal(t, "a statement could not be classified", reason)
 	})
 
-	t.Run("no changes are safe", func(t *testing.T) {
-		unsafe, reason := e.changesContainUnsafe(nil, "mydb")
-		assert.False(t, unsafe)
+	t.Run("no changes do not need a revert window", func(t *testing.T) {
+		needsWindow, reason := e.changesNeedRevertWindow(nil, "mydb")
+		assert.False(t, needsWindow)
 		assert.Empty(t, reason)
 	})
 }

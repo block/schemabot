@@ -558,6 +558,10 @@ func doPostIntoWithClient(ctx context.Context, client *http.Client, endpoint, pa
 	return nil
 }
 
+// maxHTMLErrorRunes bounds how much of an HTML page's text an error quotes:
+// enough to recognize a sign-in or error page, short enough to stay readable.
+const maxHTMLErrorRunes = 200
+
 // checkNonJSONResponse provides a clear error when the server returns non-JSON
 // (e.g., an HTML auth page from a proxy). Falls back to the original parse error.
 func checkNonJSONResponse(resp *http.Response, body []byte, parseErr error) error {
@@ -568,10 +572,10 @@ func checkNonJSONResponse(resp *http.Response, body []byte, parseErr error) erro
 		text = strings.Join(strings.Fields(text), " ") // collapse whitespace
 		// The tokenizer decodes character references, so a control rune can
 		// arrive spelled out as one. They are removed before the text is cut to
-		// length.
+		// length, which is counted in runes so the cut never splits one.
 		text = ui.TerminalSafe(text)
-		if len(text) > 200 {
-			text = text[:200] + "..."
+		if runes := []rune(text); len(runes) > maxHTMLErrorRunes {
+			text = string(runes[:maxHTMLErrorRunes]) + "..."
 		}
 		if text != "" {
 			return fmt.Errorf("unexpected response from server (received HTML, expected JSON):\n  %s", text)
