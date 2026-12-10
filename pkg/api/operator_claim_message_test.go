@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // A driver's claim names the work it will drive, so the claims of a
@@ -37,4 +38,14 @@ func TestDerivedStateLogMessageNamesTheCause(t *testing.T) {
 		derivedStateLogMessage(128, state.Apply.Running, cause))
 	assert.Equal(t, "Apply state derived from its 128 operation row(s): failed_retryable",
 		derivedStateLogMessage(128, state.Apply.FailedRetryable, ""))
+}
+
+// A projected failure or pause for a retry is logged at warn, as the task's own
+// entry for that failure is, so the apply's line and its shard's line read at
+// the same level. Any other transition stays at info.
+func TestDerivedStateLogLevelWarnsOnAFailure(t *testing.T) {
+	assert.Equal(t, storage.LogLevelWarn, derivedStateLogLevel(state.Apply.FailedRetryable))
+	assert.Equal(t, storage.LogLevelWarn, derivedStateLogLevel(state.Apply.Failed))
+	assert.Equal(t, storage.LogLevelInfo, derivedStateLogLevel(state.Apply.Running))
+	assert.Equal(t, storage.LogLevelInfo, derivedStateLogLevel(state.Apply.Completed))
 }
