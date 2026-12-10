@@ -16,7 +16,7 @@ import (
 // renders for an object named "note" on "users".
 var droppedReasonSentences = map[schemadiff.DroppedKind]string{
 	schemadiff.DroppedColumn:     `statement drops column "note" from table "users": its values are deleted, and reverting the schema file does not bring them back`,
-	schemadiff.DroppedNotNull:    `statement lets column "note" of table "users" hold NULL: once NULLs are written, making it NOT NULL again means fixing those rows first`,
+	schemadiff.DroppedNotNull:    "statement lets column \"note\" of table \"users\" hold `NULL`. Once rows hold `NULL`, making it `NOT NULL` again means fixing those rows first",
 	schemadiff.DroppedConstraint: `statement drops constraint "note" from table "users": rows written after the drop are not checked against it`,
 	schemadiff.DroppedIndex:      `statement drops index "note" from table "users": queries that use it lose it, and putting it back means building it again`,
 }

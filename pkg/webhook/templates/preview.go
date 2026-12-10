@@ -185,7 +185,7 @@ func PreviewCommentPlanCatalogOnly() string {
 			Keyspace:    "app",
 			Statements:  []string{add, index},
 			CatalogOnly: map[string]bool{add: true},
-			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue; the table is not rewritten."}},
+			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue. The table is not rewritten."}},
 		}},
 	})
 }
@@ -208,7 +208,7 @@ func PreviewCommentPlanSetNotNull() string {
 			Keyspace:    "app",
 			Statements:  []string{add, validate, setNotNull, drop},
 			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
-			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }
@@ -1482,6 +1482,43 @@ func previewPlanRolloutWide(total int) string {
 					{Message: sharedTimestamp, Table: "orders", LinterName: "has_timestamp"},
 					{Message: `Column "last_login_at" uses "TIMESTAMP" which overflows on 2038-01-19. Consider using "DATETIME" instead.`, Table: "users", LinterName: "has_timestamp"},
 				}},
+			},
+		},
+	})
+}
+
+// PreviewCommentPlanRolloutOwnSchemas renders a plan comment for a rollout of
+// 40 targets that each hold the database under a schema of their own and run
+// the same DDL. The DDL renders once, and a collapsed table names the schema
+// each target runs it under, the way every shard of a keyspace shares one plan.
+func PreviewCommentPlanRolloutOwnSchemas() string {
+	var deployments []DeploymentDriftEntry
+	var members, namespaces []string
+	for n := 1; n <= 40; n++ {
+		target := fmt.Sprintf("shop-%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		members = append(members, "us/"+target)
+		namespaces = append(namespaces, fmt.Sprintf("shop_%d_production", n))
+	}
+	alter := []KeyspaceChangeData{{
+		Keyspace:   namespaces[0],
+		Statements: []string{"ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;"},
+	}}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "shop",
+		SchemaName:   "shop",
+		Environment:  "production",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes:      alter,
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans: []DeploymentPlanGroup{
+				{Members: members, MemberNamespaces: namespaces, Primary: true, Changes: alter},
 			},
 		},
 	})

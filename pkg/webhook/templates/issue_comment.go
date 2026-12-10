@@ -7,6 +7,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // RenderRollbackMissingArguments renders the message posted when `schemabot rollback`
@@ -73,7 +74,7 @@ func RenderInvalidOverrideReason(action, problem string) string {
 // line is a code span it cannot break out of.
 func RenderTargetMissingEnv(action, target string) string {
 	return "`--target` picks a target inside one environment, so it needs `-e` too.\n\n" +
-		"**Usage**: " + inlineCode(fmt.Sprintf("schemabot %s -e <environment> --target %s", action, target))
+		"**Usage**: " + ui.CodeSpan(fmt.Sprintf("schemabot %s -e <environment> --target %s", action, target))
 }
 
 // StopCommandAcceptedData contains data for a PR comment stop acknowledgement.
@@ -185,7 +186,7 @@ func RenderStartWithdrawn(data StartWithdrawnData) string {
 		body += fmt.Sprintf("**Stopped by**: @%s\n", data.StoppedBy)
 	}
 	if data.StoppedByFreeze != "" {
-		body += fmt.Sprintf("**Stopped by**: freeze %s\n", inlineCode(data.StoppedByFreeze))
+		body += fmt.Sprintf("**Stopped by**: freeze %s\n", ui.CodeSpan(data.StoppedByFreeze))
 		body += "\nA freeze that stops schema changes in this environment took effect before the start requested earlier did, so the start was withdrawn. " +
 			"The schema change stays stopped. Start it again after the freeze ends or is lifted, or add `--override` and your reason to the start command if it can't wait.\n"
 		return body

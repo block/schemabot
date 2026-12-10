@@ -1359,6 +1359,12 @@ type PlanMemberGroupResponse struct {
 	Primary bool                    `json:"primary,omitempty"`
 	Changes []*SchemaChangeResponse `json:"changes"`
 	Shards  []*ShardPlanResponse    `json:"shards,omitempty"`
+	// MemberNamespaces names, parallel to Members, the schema each member
+	// holds the database under, set when the members run the same DDL under
+	// schemas that are not all the same. Changes and Shards then name the
+	// first member's schema, so a reader names each member's own instead of
+	// that one.
+	MemberNamespaces []string `json:"member_namespaces,omitempty"`
 }
 
 // PlanMemberAttentionResponse is a rollout member an apply cannot run on as

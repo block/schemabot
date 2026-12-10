@@ -1089,3 +1089,33 @@ func TestApplyCmd_ConvergedUnsupportedMultiTargetShapeIsANoOp(t *testing.T) {
 	assert.Contains(t, out, "No changes. Your schema is up-to-date.")
 	assert.Equal(t, []string{"/api/status", "/api/plan"}, *paths, "nothing is locked or applied:\n%s", out)
 }
+
+// Targets that each hold the database under a schema of their own and run
+// the same DDL read as one group, as they do on the PR comment: the heading
+// names each target beside its schema, and the DDL opens without a schema
+// header that would claim the first target's schema for all of them.
+func TestWritePlanBody_SameDDLUnderOwnSchemasReadsAsOneGroup(t *testing.T) {
+	changes := addColumnTo("region")
+	changes[0].Namespace = "orders_1_production"
+	changes[0].TableChanges[0].Namespace = "orders_1_production"
+	plan := &apitypes.PlanResponse{
+		Database: "orders",
+		Engine:   "spirit",
+		Changes:  changes,
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members:     2,
+			Independent: true,
+			Groups: []*apitypes.PlanMemberGroupResponse{{
+				Members:          []string{"prod/payments-001", "prod/payments-002"},
+				MemberNamespaces: []string{"orders_1_production", "orders_2_production"},
+				Primary:          true,
+				Changes:          changes,
+			}},
+		},
+	}
+
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
+	assert.Contains(t, out, "▸ all 2 targets\n  prod/payments-001 (orders_1_production),\n  prod/payments-002 (orders_2_production)\n", "%s", out)
+	assert.NotContains(t, out, "── orders_1_production ──", "%s", out)
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "the DDL is shown once")
+}
