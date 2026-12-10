@@ -355,8 +355,8 @@ type PartListLine struct {
 // where it sits. Past it, only the failed parts, the slowest copying parts and
 // the parts working past the copy are named, each followed by a count of the
 // ones of its kind left unnamed; the heading already counts every other
-// state, the parts waiting for the cutover among them, so the listing does not
-// repeat the rest.
+// state, the parts waiting for the cutover or for their deploy among them, so
+// the listing does not repeat the rest.
 func ListParts(n int, part func(int) Part, noun Noun) []PartListLine {
 	if n <= partListInlineLimit {
 		lines := make([]PartListLine, n)
@@ -400,8 +400,9 @@ func ListParts(n int, part func(int) Part, noun Noun) []PartListLine {
 
 // workingPastCopy is the parts among n an engine is working on past the row
 // copy (checksumming, cutting over, recovering, reverting), in order. A part
-// waiting for the cutover has finished its work until the cutover runs, so its
-// line would only repeat what the heading already counts.
+// waiting for the cutover or for its deploy has nothing running on it until
+// that wait ends, so its line would only repeat what the heading already
+// counts.
 func workingPastCopy(n int, part func(int) Part) []int {
 	var working []int
 	for i := range n {
@@ -424,20 +425,35 @@ func WorksPastCopy(status string) bool {
 	}
 }
 
-// OmitsWaitingStatements reports whether the tables waiting for a cutover leave
-// their statement out, given the status of every table in the apply. While
-// another table is still being worked on, a waiting table has nothing to show
-// beyond its state, and its statement, which the plan already showed, would
-// push the table in flight down the view. Once every table waits or has
+// OmittedStatements reports, for each table, whether its statement is left out
+// of the progress view, given every table's status and the section it renders
+// in (section(i) for the table at i). Only a table waiting for the cutover
+// leaves its statement out, and only while another table in its section is
+// still being worked on: the waiting table has nothing to show beyond its
+// state, and its statement, which the plan already showed, would push the
+// table in flight down the view. Once every table in the section waits or has
 // finished, the cutover is the operator's next decision, so each waiting table
-// shows the statement that decision runs.
-func OmitsWaitingStatements(statuses []string) bool {
-	for _, s := range statuses {
-		if state.NormalizeTaskStatus(s) == state.Task.Running || WorksPastCopy(s) {
-			return true
+// shows the statement that decision runs. The decision is made per section
+// because a section is what the reader sees together: one deployment's tables
+// never lose their statements because another deployment is still copying.
+func OmittedStatements(statuses []string, section func(i int) string) []bool {
+	inFlight := make(map[string]bool)
+	for i, s := range statuses {
+		if worksOnTable(s) {
+			inFlight[section(i)] = true
 		}
 	}
-	return false
+	omitted := make([]bool, len(statuses))
+	for i, s := range statuses {
+		omitted[i] = inFlight[section(i)] && state.NormalizeTaskStatus(s) == state.Task.WaitingForCutover
+	}
+	return omitted
+}
+
+// worksOnTable reports whether an engine is working on a table in status,
+// copying its rows or past its copy.
+func worksOnTable(status string) bool {
+	return state.NormalizeTaskStatus(status) == state.Task.Running || WorksPastCopy(status)
 }
 
 // copyingFurthestBehindFirst is the copying parts among n, the one furthest

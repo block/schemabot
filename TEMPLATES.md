@@ -14842,6 +14842,8 @@ ESC detach • s stop
   External apply ID: remote-apply-us-east-001
 
      ~ orders: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
+       ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL;
+
 
 🔄 eu-west — running table copy (orders-eu-west)
   External operation ID: remote-op-eu-west-001

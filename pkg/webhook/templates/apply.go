@@ -29,7 +29,7 @@ type TableProgressData struct {
 	ContinuesStep bool
 	// StatementOmitted marks a table waiting for the cutover while another
 	// table is still in flight, which leaves its statement out
-	// (presentation.OmitsWaitingStatements). writeTableProgressSection sets it.
+	// (presentation.OmittedStatements). writeTableProgressSection sets it.
 	StatementOmitted bool
 	Namespace        string
 	TableName        string
@@ -997,13 +997,19 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 
 	dialect := dialectForEngine(data.Engine, data.ApplyID)
 
-	statuses := make([]string, len(data.Tables))
-	for i, table := range data.Tables {
-		statuses[i] = state.NormalizeTaskStatus(table.Status)
+	rows := sortProgressRows(data.Tables)
+	statuses := make([]string, len(rows))
+	for i, table := range rows {
+		statuses[i] = table.Status
 	}
-	omitsWaitingStatements := presentation.OmitsWaitingStatements(statuses)
+	// The comment is one section: a rollout renders each member's comment
+	// from that member's own tables.
+	statementsOmitted := presentation.OmittedStatements(statuses, func(int) string { return "" })
+	for i := range rows {
+		rows[i].StatementOmitted = statementsOmitted[i]
+	}
 
-	for _, group := range groupTablesByNamespace(sortProgressRows(data.Tables)) {
+	for _, group := range groupTablesByNamespace(rows) {
 		// Label the group by namespace when one is set. The bold metadata-style
 		// header and the row block below it stand in for a generic section header.
 		if group.namespace != "" {
@@ -1011,7 +1017,6 @@ func writeTableProgressSection(sb *strings.Builder, data ApplyStatusCommentData,
 		}
 
 		for _, table := range group.tables {
-			table.StatementOmitted = omitsWaitingStatements && state.NormalizeTaskStatus(table.Status) == state.Task.WaitingForCutover
 			// While the apply is resuming, the data plane has not yet reported whether
 			// the schema change continues from its checkpoint or restarts from scratch,
 			// so the row-copy percent is indeterminate. Render state-only until the
@@ -1125,7 +1130,7 @@ func summaryStatePriority(tableStatus string) int {
 	}
 }
 
-// sortProgressRows orders one namespace's rows for the progress comment, with
+// sortProgressRows orders the progress comment's rows across every namespace, with
 // failed and halted tables on top, then active ones, and finished ones at the
 // bottom. See sortRowsByTable.
 func sortProgressRows(rows []TableProgressData) []TableProgressData {
