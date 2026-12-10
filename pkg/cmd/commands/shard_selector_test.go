@@ -71,22 +71,24 @@ func TestApplyCmdTrimsSpacesAroundShardNames(t *testing.T) {
 	assert.Equal(t, []string{"-80", "80-c0"}, recorded.planReq.Shards)
 }
 
-// A pull request's plan cannot be applied to some of its shards from the
-// CLI, so apply refuses --shard with --repository and --pull-request before
-// it plans or asks for confirmation.
+// A pull request's plan is applied to some of its shards from a comment on
+// the pull request, so apply refuses --shard with --repository and
+// --pull-request before it plans or asks for confirmation, and names the
+// comment.
 func TestApplyCmdRefusesShardsOfAPullRequest(t *testing.T) {
 	cmd := shardNarrowedApplyCmd(t)
 	cmd.Repository, cmd.PullRequest = "octo/shop", 42
 	err := cmd.Run(t.Context(), &Globals{Endpoint: "http://unreachable.invalid"})
-	assert.EqualError(t, err, "--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Run apply without --shard, or without --repository and --pull-request")
+	assert.EqualError(t, err, "--shard cannot be used with --repository and --pull-request: only an apply from a comment on the pull request keeps its check blocked until every shard has the change. Comment schemabot apply -e production --shard=-80 on the pull request instead")
 }
 
 // A plan narrowed to shards for a pull request could never be applied from
-// the CLI, so plan refuses it before anything is sent, as apply does.
+// the CLI, so plan refuses it before anything is sent, as apply does, and
+// names the comment with the plan's own environment and shards.
 func TestPlanCmdRefusesShardsOfAPullRequest(t *testing.T) {
-	cmd := PlanCmd{SchemaDir: writeTestSchemaDir(t), Environment: "production", Shards: []string{"-80"}, Repository: "octo/shop", PullRequest: 42}
+	cmd := PlanCmd{SchemaDir: writeTestSchemaDir(t), Environment: "production", Shards: []string{"-80", "80-c0"}, Repository: "octo/shop", PullRequest: 42}
 	err := cmd.Run(&Globals{Endpoint: "http://unreachable.invalid"})
-	assert.EqualError(t, err, "--shard cannot be used with --repository and --pull-request: nothing would keep the pull request's check blocked until every shard has the change. Run plan without --shard, or without --repository and --pull-request")
+	assert.EqualError(t, err, "--shard cannot be used with --repository and --pull-request: only an apply from a comment on the pull request keeps its check blocked until every shard has the change. Comment schemabot plan -e production --shard=-80,80-c0 on the pull request instead")
 }
 
 // The unsafe-change retry names every shard of the plan in one list, so the

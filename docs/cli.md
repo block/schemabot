@@ -710,8 +710,10 @@ the environment has more than one target, together with `--target`, for a
 shard the plan does not change, and when the shards named are every shard the
 plan changes, since then nothing is left for a second apply. The CLI refuses
 `plan --shard` and `apply --shard` together with `--repository` and
-`--pull-request` before anything is sent, since nothing would keep the pull request's check blocked until every
-shard has the change. A space after a comma in the list is not part of a
+`--pull-request` before anything is sent, and names the PR comment to use
+instead, since only an apply from the comment keeps the pull request's check
+blocked until every shard has the change. A space after a comma in the list is
+not part of a
 shard name.
 
 An apply narrowed to shards cannot be rolled back. To undo it, take the change
