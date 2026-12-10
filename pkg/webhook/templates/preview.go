@@ -2252,6 +2252,20 @@ func PreviewCommentBaseSchemaFreshnessRejected() string {
 	})
 }
 
+// PreviewCommentBaseSchemaFreshnessRejectedLinkTarget renders a sample base
+// freshness rejection where the base branch changed a directory that the
+// schema directory reads through a symlink, so the schema directory's own
+// files are unchanged.
+func PreviewCommentBaseSchemaFreshnessRejectedLinkTarget() string {
+	return RenderBaseSchemaFreshnessRejection(BaseSchemaFreshnessRejectionData{
+		RequestedBy: previewRequestedBy,
+		Database:    "testapp",
+		Environment: "staging",
+		SchemaPath:  "schema/staging",
+		LinkTarget:  "schema/shared/orders",
+	})
+}
+
 // PreviewCommentBaseSchemaFreshnessRejectedSharedSchemaPeer renders a sample
 // base freshness rejection where the base branch changed the schema of a
 // database that shares a schema with the one being applied.
