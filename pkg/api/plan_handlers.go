@@ -2120,7 +2120,7 @@ func pullFailureMessage(database, environment string) string {
 // that could not list its namespaces gets the refusal without the list. The
 // requested namespace is caller input and the available ones come from the
 // target, so each is rendered through pullIdentifier before it joins a message
-// the CLI prints to a terminal (AV-8).
+// the CLI prints to a terminal (AV-19).
 func missingPullNamespaceMessage(database string, missing *engine.MissingNamespaceError) string {
 	requested := pullIdentifier(missing.Namespace)
 	available := slices.Sorted(slices.Values(missing.Available))

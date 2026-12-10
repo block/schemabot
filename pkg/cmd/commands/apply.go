@@ -848,12 +848,20 @@ func narrowedApplyRerun(r *apitypes.PlanMemberRefusalResponse, environment, sche
 
 // blockRolloutApplyRefused displays the plan and refuses an apply of the
 // whole rollout that apply creation would refuse for the members the rollout
-// lists, naming the narrowed apply that runs each one.
+// lists, naming the narrowed apply that runs each one. A target whose name
+// would print changed, because it carries a control or bidi-format rune, gets
+// no rerun: a command naming the cleaned name would apply to a target the
+// server did not name, so it is left out, as cliname leaves out such a
+// routing flag. The member is still listed among the refused.
 func blockRolloutApplyRefused(planResult *apitypes.PlanResponse, rollout *apitypes.PlanRolloutResponse, database, environment, schemaDir string) error {
 	OutputPlanResult(planResult, database, environment, schemaDir, true)
 	var reruns [][]string
 	for _, r := range rollout.Refused {
 		if r.Reason == apitypes.PlanMemberBlocked {
+			continue
+		}
+		if ui.TerminalSafeLine(r.Target) != r.Target {
+			slog.Debug("leaving a target with a control character out of rerun hints", "member", ui.TerminalSafeLine(r.Member))
 			continue
 		}
 		reruns = append(reruns, narrowedApplyRerun(r, environment, schemaDir))
