@@ -27,6 +27,15 @@ func (s *settledCutoverControlStore) GetByOperation(_ context.Context, _ int64, 
 	return s.cutover, nil
 }
 
+// UpdateMetadata rewrites the served cutover request's metadata, as the store
+// does under the request's row lock.
+func (s *settledCutoverControlStore) UpdateMetadata(ctx context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	if op != storage.ControlOperationCutover {
+		return false, nil
+	}
+	return updateServedRequestMetadata(ctx, s.cutover, update)
+}
+
 type settledCutoverStorage struct {
 	planControlStorage
 	controls *settledCutoverControlStore

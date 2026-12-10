@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/block/schemabot/pkg/ui"
+
 	mysql "github.com/block/mysql"
 	ps "github.com/planetscale/planetscale-go/planetscale"
 
@@ -40,7 +42,7 @@ import (
 // case because the rejection is deterministic and the statement is common;
 // predicting the rest would mean reimplementing the engine's own DDL acceptance
 // rules, and getting that wrong would refuse changes that work.
-const foreignKeyRefusalReason = "foreign key constraints are not supported"
+const foreignKeyRefusalReason = "foreign key constraints are not supported. Remove the foreign key, then plan again."
 
 // branchValidationAttempts and branchValidationPollInterval bound how long
 // post-apply branch validation retries a VSchema difference or a transient
@@ -976,10 +978,10 @@ func (e *Engine) verifyAdoptedDeployRequestHoldsCutover(ctx context.Context, cli
 		if ctx.Err() != nil {
 			return fmt.Errorf("adopted deploy request #%d was not deployed because reading its auto-cutover setting was interrupted: %w", number, err)
 		}
-		return engine.NewPermanentError("adopted deploy request #%d was not deployed because SchemaBot did not create it and could not confirm it holds auto-cutover off; close it in PlanetScale, then plan and apply again: %w", number, err)
+		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off. Close it in PlanetScale, then plan and apply again: %w", number, err)
 	}
 	if autoCutover {
-		return engine.NewPermanentError("adopted deploy request #%d was not deployed: SchemaBot did not create it, and it holds auto-cutover on, so it would swap the schema on its own once the deploy finishes. Auto-cutover cannot be changed after a deploy request is created, so close it in PlanetScale, then plan and apply again to get a deploy request that holds the cutover", number)
+		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it, and its auto-cutover is on, so it would swap the schema as soon as the deploy finishes. Auto-cutover can't be changed after a deploy request is created. Close it in PlanetScale, then plan and apply again.", number)
 	}
 	e.logger.Info("the adopted deploy request holds auto-cutover off",
 		"database", database, "deploy_request", number)
@@ -1339,7 +1341,7 @@ func (e *Engine) waitForDeployRequestPending(ctx context.Context, client psclien
 		case <-ticker.C:
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("deploy request #%d was still pending after %s; PlanetScale did not finish computing its schema diff", number, deployRequestPendingWait)
+			return nil, fmt.Errorf("deploy request #%d was still pending after %s, because PlanetScale had not finished computing its schema diff", number, ui.FormatHumanDuration(deployRequestPendingWait))
 		}
 		heartbeat.beat()
 		next, err := e.getDeployRequest(ctx, client, org, database, number)

@@ -332,7 +332,7 @@ func (s *Service) authorizeDirectWriteForStoredPlan(w http.ResponseWriter, r *ht
 		s.logger.Warn("rejecting direct write because the stored plan does not exist",
 			"operation", operation, "plan_id", planID, "environment", environment)
 		s.recordUnresolvedDirectWriteTarget(r, operation, environment)
-		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, storedPlanNotFoundMessage(operation, planID))
+		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, storedPlanNotFoundMessage(planID))
 		return false
 	}
 	return s.authorizeDirectWrite(w, r, operation, plan.Database, environment)

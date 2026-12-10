@@ -380,7 +380,7 @@ func TestRenderRollbackBlockedByLock(t *testing.T) {
 		rendered := RenderRollbackBlockedByLock("testapp", "staging", "cli:alice@laptop", "", 0, "", LockedDatabaseApply{})
 
 		assert.Contains(t, rendered, "## Rollback Blocked")
-		assert.Contains(t, rendered, "`cli:alice`")
+		assert.Contains(t, rendered, "held by `alice` from the CLI")
 		assert.NotContains(t, rendered, "laptop",
 			"the lock owner's machine is internal detail and stays out of PR markdown")
 		assert.Contains(t, rendered, "ask the lock owner to release it")

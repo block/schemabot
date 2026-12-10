@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,7 +64,7 @@ func TestQueueStopForTasklessApplyRecordsDurableRequest(t *testing.T) {
 		State:           state.Apply.Pending,
 		Environment:     "staging",
 	}
-	resp, responseStatus, err := svc.queueStopForApplyOwner(t.Context(), apply, "operator")
+	resp, responseStatus, err := svc.queueStopForApplyOwner(t.Context(), apply, "operator", time.Time{})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.True(t, resp.Accepted, "a task-less stop must be accepted, not refused for lack of tasks")
@@ -150,7 +151,7 @@ func TestQueueStopSupersedesThePendingStartOfAnOperationLeaseDrive(t *testing.T)
 			})
 			require.NoError(t, err)
 
-			resp, _, err := svc.queueStopForApplyOwner(t.Context(), apply, "second-operator")
+			resp, _, err := svc.queueStopForApplyOwner(t.Context(), apply, "second-operator", time.Time{})
 			require.NoError(t, err)
 			require.True(t, resp.Accepted)
 

@@ -137,10 +137,10 @@ func writeMultiDeploymentFirstFailure(failure *presentation.Deployment) {
 		return
 	}
 	if failure.Error == "" {
-		fmt.Printf("\n  %s"+glyph.Failed+" First failure: %s%s\n", ANSIRed, failure.Name, ANSIReset)
+		fmt.Printf("\n  %s"+glyph.Failed+" First failure: %s%s\n", ANSIRed(), failure.Name, ANSIReset())
 		return
 	}
-	fmt.Printf("\n  %s"+glyph.Failed+" First failure: %s — %s%s\n", ANSIRed, failure.Name, failure.Error, ANSIReset)
+	fmt.Printf("\n  %s"+glyph.Failed+" First failure: %s — %s%s\n", ANSIRed(), failure.Name, failure.Error, ANSIReset())
 }
 
 func writeDeploymentProgressSection(deployment presentation.Deployment, op ProgressOperation, data ProgressData) {
@@ -158,14 +158,14 @@ func writeDeploymentProgressSection(deployment presentation.Deployment, op Progr
 	// The external operation ID identifies this operation's own data-plane row,
 	// so it never falls back to a sibling's value.
 	if op.ExternalOperationID != "" {
-		fmt.Printf("  %sExternal operation ID: %s%s\n", ANSIDim, op.ExternalOperationID, ANSIReset)
+		fmt.Printf("  %sExternal operation ID: %s%s\n", ANSIDim(), op.ExternalOperationID, ANSIReset())
 	}
 	if externalID := SectionExternalID(op, data.Operations); externalID != "" {
-		fmt.Printf("  %sExternal apply ID: %s%s\n", ANSIDim, externalID, ANSIReset)
+		fmt.Printf("  %sExternal apply ID: %s%s\n", ANSIDim(), externalID, ANSIReset())
 	}
 
 	if deployment.Error != "" {
-		fmt.Printf("  %s%s%s\n", ANSIRed, deployment.Error, ANSIReset)
+		fmt.Printf("  %s%s%s\n", ANSIRed(), deployment.Error, ANSIReset())
 	}
 
 	// The selector takes the member's recorded target, not the resolved one the
