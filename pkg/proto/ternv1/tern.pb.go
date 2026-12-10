@@ -284,7 +284,9 @@ const (
 	PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS PendingDropsCleanup = 1
 	// The cleaner runs in dry-run mode: it logs expired copies and keeps them.
 	PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN PendingDropsCleanup = 2
-	// No cleaner of this deployment reaps the target, so expired copies stay.
+	// This deployment does not reap the target. The quarantine belongs to the
+	// server, so another deployment's cleaner, or this one's for another target
+	// on the server, can still drop its copies.
 	PendingDropsCleanup_PENDING_DROPS_CLEANUP_OFF PendingDropsCleanup = 3
 )
 

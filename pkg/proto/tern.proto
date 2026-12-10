@@ -525,7 +525,9 @@ enum PendingDropsCleanup {
   PENDING_DROPS_CLEANUP_DROPS = 1;
   // The cleaner runs in dry-run mode: it logs expired copies and keeps them.
   PENDING_DROPS_CLEANUP_DRY_RUN = 2;
-  // No cleaner of this deployment reaps the target, so expired copies stay.
+  // This deployment does not reap the target. The quarantine belongs to the
+  // server, so another deployment's cleaner, or this one's for another target
+  // on the server, can still drop its copies.
   PENDING_DROPS_CLEANUP_OFF = 3;
 }
 

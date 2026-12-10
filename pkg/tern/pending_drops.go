@@ -28,7 +28,10 @@ const PendingDropsRetentionMetadataKey = "pending_drops_retention"
 // with this target's expired copies, as one of the PendingDropsCleanup values.
 const PendingDropsCleanupMetadataKey = "pending_drops_cleanup"
 
-// The values of PendingDropsCleanupMetadataKey.
+// The values of PendingDropsCleanupMetadataKey. Off means this deployment
+// does not reap the target. The quarantine belongs to the server, so another
+// deployment's cleaner, or this one's for another target on the server, can
+// still drop its copies.
 const (
 	PendingDropsCleanupDrops  = "drops"
 	PendingDropsCleanupDryRun = "dry_run"
@@ -188,17 +191,19 @@ func (c *GRPCClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPendi
 
 // ListPendingDrops answers for the target the request names. UNIMPLEMENTED is
 // left to mean a data plane that predates the RPC, so a target whose engine has
-// no quarantine answers FAILED_PRECONDITION.
+// no quarantine answers FAILED_PRECONDITION with that authored reason. Any
+// other failure is the data plane's own, a ping or driver error that can name
+// a host or a MySQL user, so it is logged here and answered with a pointer to
+// the logs.
 func (s *Server) ListPendingDrops(ctx context.Context, req *ternv1.ListPendingDropsRequest) (*ternv1.ListPendingDropsResponse, error) {
 	resp, err := ListPendingDropsWith(ctx, s.client, req)
 	if err != nil {
-		code := codes.Internal
-		if errors.Is(err, ErrPendingDropsUnsupported) {
-			code = codes.FailedPrecondition
-		}
 		s.logger.WarnContext(ctx, "list pending drops failed",
 			"database", req.GetDatabase(), "environment", req.GetEnvironment(), "target", req.GetTarget(), "error", err)
-		return nil, status.Error(code, err.Error())
+		if errors.Is(err, ErrPendingDropsUnsupported) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		return nil, status.Error(codes.Internal, "list pending drops failed; see data plane logs")
 	}
 	return resp, nil
 }
