@@ -577,6 +577,7 @@ func TestCreateStoredApply_ConfirmedMemberUnsafeChangeNeedsOnlyTheOptIn(t *testi
 			applies, ok := svc.storage.Applies().(*capturingApplyStore)
 			require.True(t, ok)
 			require.NotNil(t, applies.apply)
+			assert.True(t, applies.apply.RecordsPendingDrops, "the plane that admits an apply tracks the tables it drops")
 		})
 	}
 }

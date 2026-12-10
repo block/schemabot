@@ -1023,7 +1023,13 @@ func (s *applyStore) CreateWithGroupedOperations(ctx context.Context, apply *sto
 		}
 	}
 	return s.createWithRows(ctx, apply, opName, deployments, func(ctx context.Context, tx *rebindTx, apply *storage.Apply, applyID int64) error {
-		return insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups)
+		if err := insertApplyGroupedOperations(ctx, tx, s.identity, s.classifier, apply, applyID, groups); err != nil {
+			return err
+		}
+		if !apply.RecordsPendingDrops {
+			return nil
+		}
+		return insertPendingDrops(ctx, tx, s.identity, apply, applyID, groups)
 	})
 }
 

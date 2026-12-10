@@ -171,6 +171,10 @@ type Storage interface {
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
 
+	// PendingDrops returns the tables admitted applies drop, tracked until
+	// every copy of each is settled.
+	PendingDrops() PendingDropStore
+
 	// WriteCutoff returns a time on the database's clock that splits row
 	// writes by their updated_at: a row whose updated_at is before the
 	// returned time was last written before WriteCutoff returned, and a write

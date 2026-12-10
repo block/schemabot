@@ -1,0 +1,23 @@
+CREATE TABLE `pending_drops` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `drop_identifier` varchar(64) NOT NULL,
+  `apply_id` bigint unsigned NOT NULL,
+  `database_name` varchar(255) NOT NULL,
+  `database_type` varchar(50) NOT NULL,
+  `environment` varchar(50) NOT NULL,
+  `schema_name` varchar(255) NOT NULL DEFAULT '',
+  `table_name` varchar(255) NOT NULL,
+  `request` varchar(32) NOT NULL DEFAULT 'none',
+  `requested_by` varchar(255) NOT NULL DEFAULT '',
+  `requested_at` datetime DEFAULT NULL,
+  `lease_owner` varchar(255) NOT NULL DEFAULT '',
+  `lease_token` varchar(64) NOT NULL DEFAULT '',
+  `lease_heartbeat` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `idx_pending_drop_identifier` (`drop_identifier`),
+  KEY `idx_pending_drop_apply` (`apply_id`),
+  KEY `idx_pending_drop_database_env` (`database_name`,`environment`),
+  KEY `idx_pending_drop_request` (`request`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
