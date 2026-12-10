@@ -201,8 +201,9 @@ such as `drop-3e9b0c7d21a4f586`.
   apply under an apply ID of its own. The dispatch will carry the control
   plane's apply ID, where today it carries only a hash of it, and the data plane
   will derive every drop ID from it, so both planes arrive at the same ID with
-  no mapping between them. Copies a data plane moved before then name its own
-  apply, and cleanup covers them (see *Copies with no row*).
+  no mapping between them. A copy a data plane moved before then names the data
+  plane's apply, which the control plane maps back to its own through the
+  operation's external ID (see *Copies with no row*).
 - **One ID covers every target.** A drop across 100 shards is one ID, one list
   entry, and one restore.
 - **A restore names the ID, never a table name.** A drop leaves a copy under a
@@ -523,11 +524,14 @@ elected control-plane instance lists each server once and records a row for
 each of them, and the drivers take it from there:
 
 - **A copy whose log names an apply SchemaBot knows** joins that apply's drop.
-  It is listed, restored, and expired like any other copy.
+  It is listed, restored, and expired like any other copy. A log row that names
+  a data plane's apply counts: the control plane maps it to its own apply
+  through the operation's external ID, as it does for every dispatched
+  operation.
 - **A copy SchemaBot cannot attribute** is recorded as unattributed. That
   covers a copy with no log record, a log row that names no apply, and a log row
-  that names an apply SchemaBot does not know, which is what every copy a data
-  plane moved under its own apply ID records. It is listed, and it expires by
+  whose apply matches no apply SchemaBot knows, or more than one. It is listed,
+  and it expires by
   the time in its name once that is past the deployment's retention, by the
   target's own check, which is the rule the cleaner applies today. With no apply
   to authorize a restore against, the API refuses to restore it, and an
