@@ -1300,6 +1300,7 @@ func (s *Service) apiRoutes() []apiRoute {
 		{"GET /api/logs/{database}", s.handleLogs},
 		{"GET /api/logs", s.handleLogsWithoutDatabase},
 		{"GET /api/pending-drops/{database}", s.handlePendingDropsList},
+		{"POST /api/pending-drops/restore", s.handlePendingDropRestore},
 		{"POST /api/checks/scan", s.handleChecksScan},
 		{"GET /api/checks/inspect", s.handleChecksInspect},
 		{"POST /api/checks/synthesize", s.handleChecksSynthesize},
