@@ -281,17 +281,18 @@ func storedPlanResponseFromStorage(plan *storage.Plan) *apitypes.StoredPlanRespo
 // whenever that deployment addresses a named one.
 func PlanContentFromStorage(plan *storage.Plan) *apitypes.PlanResponse {
 	resp := &apitypes.PlanResponse{
-		PlanID:       plan.PlanIdentifier,
-		Database:     plan.Database,
-		DatabaseType: plan.DatabaseType,
-		Environment:  plan.Environment,
-		Deployment:   plan.Deployment,
-		Target:       plan.Target,
-		NarrowedTo:   plan.NarrowedTo,
-		Engine:       storage.EngineForType(plan.DatabaseType),
-		Changes:      []*apitypes.SchemaChangeResponse{},
-		LintResults:  []*apitypes.LintViolationResponse{},
-		Errors:       []string{},
+		PlanID:           plan.PlanIdentifier,
+		Database:         plan.Database,
+		DatabaseType:     plan.DatabaseType,
+		Environment:      plan.Environment,
+		Deployment:       plan.Deployment,
+		Target:           plan.Target,
+		NarrowedTo:       plan.NarrowedTo,
+		NarrowedToShards: plan.NarrowedToShards,
+		Engine:           storage.EngineForType(plan.DatabaseType),
+		Changes:          []*apitypes.SchemaChangeResponse{},
+		LintResults:      []*apitypes.LintViolationResponse{},
+		Errors:           []string{},
 	}
 	for _, namespace := range sortedPlanNamespaces(plan.Namespaces) {
 		nsData := plan.Namespaces[namespace]

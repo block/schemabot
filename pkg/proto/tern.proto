@@ -893,6 +893,12 @@ message PlanRequest {
   // a dispatch or a resume) leaves it off: it plans only the namespaces its
   // source changed, so every other namespace would read as unmanaged.
   bool report_unmanaged_namespaces = 19;
+  // The shards the caller asks this plan to be applied to ahead of the rest,
+  // as a canary rollout's first step. A shard named here is that shard of
+  // every namespace the plan changes it in. Empty plans every shard together.
+  // The data plane records the narrowing on the plan it stores, and refuses
+  // it when its engine cannot apply a plan to some shards first.
+  repeated string narrow_to_shards = 20;
 }
 
 // DirectExecutionPolicy permits statements an engine deterministically refuses

@@ -2045,6 +2045,8 @@ func activeApplyLeavesWork(active *storage.Apply) string {
 		return "reverting"
 	case storage.ParseApplyOptions(active.Options).NarrowedTo != "":
 		return "narrowed to one target"
+	case len(storage.ParseApplyOptions(active.Options).NarrowedToShards) > 0:
+		return "narrowed to some shards"
 	}
 	return ""
 }

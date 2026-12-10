@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // storeApplyCheckRecord stores a check record when an apply plan is posted.
@@ -32,7 +33,7 @@ import (
 // terminal outcome must land on it, so only the manual plan command may
 // override that claim.
 func (h *Handler) storeApplyCheckRecord(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, rollout reviewDriftOutcome, runsMemberWork bool) (string, error) {
-	if planResp.NarrowedTo != "" {
+	if planNarrowed(planResp) {
 		return h.storeNarrowedApplyCheck(ctx, client, repo, pr, schema, planResp, environment)
 	}
 	if runsMemberWork {
@@ -64,8 +65,8 @@ type applyChangeSummary struct {
 // the primary plan's summary and the targets the apply runs on. An apply
 // narrowed to one target names that target instead, and no counts go with it.
 func (h *Handler) rolloutApplyChangeSummary(schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, work memberWork) applyChangeSummary {
-	if planResp.NarrowedTo != "" {
-		return applyChangeSummary{text: narrowedApplyCheckSummary(h.narrowedTargetName(planResp.NarrowedTo, schema.Database, environment))}
+	if planNarrowed(planResp) {
+		return applyChangeSummary{text: narrowedApplyCheckSummary(h.narrowedPlanScope(planResp, schema.Database, environment))}
 	}
 	targets, withWork := work.rolloutCounts()
 	return applyChangeSummary{
@@ -90,15 +91,59 @@ func (s applyChangeSummary) applyTo(check *storage.Check) {
 // It describes the rollout step rather than the apply, which holds whether or
 // not it goes on to run. Rolling out one target at a time is an ordinary
 // rollout, so it names the next step rather than a problem.
-func narrowedApplyCheckSummary(target string) string {
-	return sanitizeSummaryCell(fmt.Sprintf("rolling out `%s` alone. Apply the rest of the environment to finish", target))
+func narrowedApplyCheckSummary(scope narrowedScope) string {
+	return sanitizeSummaryCell(fmt.Sprintf("rolling out %s alone. Apply %s to finish", scope.subject, scope.rest))
 }
 
-// narrowedApplyCompletedSummary is the stored Change column once an apply
-// narrowed to one target completes, so a reviewer reading the check sees which
-// target the rollout last reached.
-func narrowedApplyCompletedSummary(target string) string {
-	return sanitizeSummaryCell(fmt.Sprintf("`%s` applied. Apply the rest of the environment to finish", target))
+// narrowedApplyCompletedSummary is the stored Change column once a narrowed
+// apply completes, so a reviewer reading the check sees which target or shards
+// the rollout last reached.
+func narrowedApplyCompletedSummary(scope narrowedScope) string {
+	return sanitizeSummaryCell(fmt.Sprintf("%s applied. Apply %s to finish", scope.subject, scope.rest))
+}
+
+// narrowedScope is the part of an environment a narrowed plan or apply
+// covers, as the Change column names it, and the rest a later apply finishes.
+type narrowedScope struct {
+	subject string
+	rest    string
+}
+
+// targetScope is the scope of a plan or apply narrowed to one rollout member,
+// named as narrowedTargetName names it.
+func targetScope(target string) narrowedScope {
+	return narrowedScope{subject: ui.CodeSpan(target), rest: "the rest of the environment"}
+}
+
+// shardsScope is the scope of a plan or apply narrowed to some shards of the
+// environment's one target.
+func shardsScope(shards []string) narrowedScope {
+	return narrowedScope{subject: ui.ShardList(shards), rest: "every shard"}
+}
+
+// planNarrowed reports whether a plan was narrowed to one rollout member or to
+// some shards of its target. Either way it says nothing about the rest of the
+// environment, so it never speaks for the environment's check (MG-12).
+func planNarrowed(planResp *apitypes.PlanResponse) bool {
+	return planResp.NarrowedTo != "" || len(planResp.NarrowedToShards) > 0
+}
+
+// narrowedPlanScope is the scope a narrowed plan was made for.
+func (h *Handler) narrowedPlanScope(planResp *apitypes.PlanResponse, database, environment string) narrowedScope {
+	if len(planResp.NarrowedToShards) > 0 {
+		return shardsScope(planResp.NarrowedToShards)
+	}
+	return targetScope(h.narrowedTargetName(planResp.NarrowedTo, database, environment))
+}
+
+// narrowedApplyScope is the scope a narrowed apply recorded when it was
+// created.
+func (h *Handler) narrowedApplyScope(apply *storage.Apply) narrowedScope {
+	opts := storage.ParseApplyOptions(apply.Options)
+	if len(opts.NarrowedToShards) > 0 {
+		return shardsScope(opts.NarrowedToShards)
+	}
+	return targetScope(h.narrowedTargetName(opts.NarrowedTo, apply.Database, apply.Environment))
 }
 
 // narrowedTargetName names the rollout member a narrowed plan or apply was
@@ -125,26 +170,26 @@ func (h *Handler) narrowedTargetName(memberID, database, environment string) str
 }
 
 // storeNarrowedApplyCheck blocks the environment's check before an apply
-// narrowed to one rollout member dispatches. The narrowed plan says nothing
-// about the other targets, so it cannot be recorded as the environment's plan
+// narrowed to one rollout member or to some shards dispatches. The narrowed
+// plan says nothing about the other targets or shards, so it cannot be recorded as the environment's plan
 // result, and the check must not keep reading as a pass from an earlier plan
 // while one target changes (MG-12). The block holds after the apply completes
 // (updateCheckRecordForApplyResult) and lifts when an apply or plan of the
 // whole environment records its own result.
 func (h *Handler) storeNarrowedApplyCheck(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string) (string, error) {
-	h.logger.Info("apply narrowed to one target; blocking the environment's check until a plan of every target records its result",
+	h.logger.Info("narrowed apply; blocking the environment's check until a plan of every target and shard records its result",
 		"repo", repo, "pr", pr, "head_sha", schema.HeadSHA, "environment", environment,
 		"database_type", schema.Type, "database", schema.Database,
-		"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo)
+		"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
 	blocked := reviewDriftOutcome{
 		state:    driftBlocked,
-		summary:  narrowedApplyCheckSummary(h.narrowedTargetName(planResp.NarrowedTo, schema.Database, environment)),
+		summary:  narrowedApplyCheckSummary(h.narrowedPlanScope(planResp, schema.Database, environment)),
 		block:    narrowedApplyBlock,
 		preserve: narrowedApplyKeptBlockingReasons(),
 	}
 	headSHA, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, &apitypes.PlanResponse{}, environment, blocked, "")
 	if err != nil {
-		return headSHA, fmt.Errorf("block check for apply narrowed to %s: %w", planResp.NarrowedTo, err)
+		return headSHA, fmt.Errorf("block check for apply of plan %s narrowed to target %q shards %v: %w", planResp.PlanID, planResp.NarrowedTo, planResp.NarrowedToShards, err)
 	}
 	return headSHA, nil
 }
@@ -166,10 +211,10 @@ func narrowedApplyKeepsBlock(reason string) bool {
 	return slices.Contains(narrowedApplyKeptBlockingReasons(), reason)
 }
 
-// isNarrowedApply reports whether an apply was narrowed to one rollout member.
-// The option is fixed when the apply is created.
+// isNarrowedApply reports whether an apply was narrowed to one rollout member
+// or to some shards. The options are fixed when the apply is created.
 func isNarrowedApply(apply *storage.Apply) bool {
-	return storage.ParseApplyOptions(apply.Options).NarrowedTo != ""
+	return storage.ParseApplyOptions(apply.Options).Narrowed()
 }
 
 // The two refusals updateCheckRecordForApplyStart decides on its own, wrapped
