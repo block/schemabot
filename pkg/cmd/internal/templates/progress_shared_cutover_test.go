@@ -169,10 +169,12 @@ func TestWaitingTablesShowTheirStatementOnlyWhenNothingElseIsInFlight(t *testing
 }
 
 // An apply rolls `orders` out to two deployments: us-east has finished its
-// copy and waits for the cutover while eu-west still copies. Each deployment
-// is read on its own, as each surface renders it, so us-east shows the
-// statement its cutover runs next, in the CLI and in us-east's PR comment
-// section alike (UX-8).
+// copy and waits for the cutover while eu-west still copies. The CLI reads
+// each deployment on its own, so us-east shows the statement its cutover runs
+// next. The PR comment's side, built from stored rows through its own
+// per-deployment path, is pinned in pkg/webhook by
+// TestFormatApplyStatusComment_AWaitingDeploymentShowsItsStatementWhileAnotherStillCopies
+// (UX-8).
 func TestAWaitingDeploymentShowsItsStatementWhileAnotherStillCopies(t *testing.T) {
 	alter := "ALTER TABLE `orders` ADD COLUMN `source` varchar(32) NULL"
 	member := func(deployment, status string, copied int64) *apitypes.TableProgressResponse {
@@ -201,12 +203,6 @@ func TestAWaitingDeploymentShowsItsStatementWhileAnotherStillCopies(t *testing.T
 	cli := ansiEscape.ReplaceAllString(captureStdout(t, func() { WriteProgress(data) }), "")
 	assert.Equal(t, 2, strings.Count(cli, "ADD COLUMN `source`"), "both deployments show the statement:\n%s", cli)
 
-	// The PR comment renders each deployment from that deployment's own tables.
-	usEast := *progress
-	usEast.Operations = nil
-	usEast.Tables = progress.Tables[:1]
-	pr := webhooktemplates.RenderApplyStatusComment(webhooktemplates.ApplyStatusFromProgress(&usEast, "octocat"))
-	assert.Contains(t, pr, "ADD COLUMN `source`", "us-east's section shows the statement its cutover runs:\n%s", pr)
 }
 
 // A sharded apply's comment reads its tables as one section, as the CLI does:
