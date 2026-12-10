@@ -673,6 +673,8 @@ must be lowercase. The server refuses to start otherwise.
 
 In gRPC mode, `target` is an opaque identifier understood by the remote Tern service. SchemaBot stores the resolved `target` and `deployment` on each plan, then reuses that stored route during apply. Callers do not send target or deployment in plan/apply requests.
 
+An apply request carries the schema files of every namespace the plan covers and the plan's changes, and the Tern gRPC server accepts at most 16 MiB per request. A plan whose apply request would not fit is refused while it is under review, with its size and the limit, so nobody approves an apply that cannot start. This release has no setting for the limit: raising it is a change to SchemaBot itself.
+
 The example above is a single SchemaBot deployment that owns both environments. In environment-isolated deployments, each SchemaBot config should contain only the targets for the environments that instance owns. Use `allowed_environments` to scope each instance.
 
 ## Multi-Deployment Environments
@@ -739,7 +741,7 @@ Every member's plan is reviewed, regardless of which member is primary.
 Every deployment name in `deployment_order` must be lowercase; the server
 refuses to start otherwise.
 
-Under `cutover_policy: barrier` or `parallel`, copies start in this order and cutovers follow it: a deployment's cutover runs only once every earlier deployment has completed, revert window included. An earlier deployment that failed stops holding the rollout under `on_failure: continue`, or under `pause` once the rollout is released; under `halt`, and under `pause` until a release, it holds every later cutover. An apply started with `--defer-cutover` follows the same order. Each `schemabot cutover` runs the cutover of the deployment whose turn it is, and only that deployment: a second deployment waits for a second command. A cutover requested while every ready deployment is still waiting on an earlier one is refused, and the refusal names the deployment holding the turn. Within a deployment, copies never wait on each other to start, and each shard's cutover runs as soon as it is parked, at most the server's `max_drivers_per_apply` operations of one apply at once. A `schemabot cutover` addresses the deployment's data-plane apply as a whole, so SchemaBot does not order that deployment's shards and tables among themselves. The targets of a `targets` list do not wait for each other this way; [Multi-Target Environment](#multi-target-environment) describes how their cutovers run. An apply that spans several deployments while one of them has a `targets` list is refused, so one apply never mixes the two.
+Under `cutover_policy: barrier` or `parallel`, copies start in this order and cutovers follow it: a deployment's cutover runs only once every earlier deployment has completed, revert window included. An earlier deployment that failed stops holding the rollout under `on_failure: continue`, or under `pause` once the rollout is released; under `halt`, and under `pause` until a release, it holds every later cutover. An apply started with `--defer-cutover` follows the same order. Each `schemabot cutover` runs the cutover of the deployment whose turn it is, and only that deployment: a second deployment waits for a second command. A cutover requested while every ready deployment is still waiting on an earlier one is refused, and the refusal names the deployment holding the turn. Within a deployment, copies never wait on each other to start, and each shard's cutover runs as soon as it is parked, at most `max_drivers_per_apply` operations of one apply at once, or fewer on a deployment whose remote data plane reports a lower cap. A `schemabot cutover` addresses the deployment's data-plane apply as a whole, so SchemaBot does not order that deployment's shards and tables among themselves. The targets of a `targets` list do not wait for each other this way; [Multi-Target Environment](#multi-target-environment) describes how their cutovers run. An apply that spans several deployments while one of them has a `targets` list is refused, so one apply never mixes the two.
 
 ## Multi-Target Environment
 
@@ -1064,6 +1066,8 @@ max_drivers_per_apply: 2
 
 The cap applies only to *starting* new operations — a first start, a resume after a stop, and a deferred deploy are all capped. Recovering an operation whose driver crashed, and consuming a stop or cancel request, are never capped: an apply already at its cap must still be able to recover and to be controlled, or the cap becomes the thing that wedges the apply it is bounding.
 
+**A deployment on a remote data plane is also held to its own cap.** That data plane runs at most its own `max_drivers_per_apply` operations of one apply at once, so an operation sent past that number only waits there while it holds a driver here. SchemaBot reads each remote deployment's `max_drivers_per_apply` when the operator starts and every minute after, and starts at most the lower of the two caps' worth of one apply's operations on that deployment, for its copies and its cutovers alike. The server's own cap still bounds the whole apply across every deployment. A deployment that can't be read keeps the cap it last reported, and one that has never reported, such as a deployment on an older SchemaBot, is bounded by the server's cap alone. To run more of one apply at once on a deployment, raise `max_drivers_per_apply` on both planes. The plan and progress comments and the CLI's progress state the lower cap, so "16 at a time" names the limit the queued operations actually wait behind.
+
 **The cap is a steady-state bound, not a hard admission limit.** Each claim evaluates the count independently, so drivers polling in the same instant can all read the same pre-claim value and admit together — a pod restart or rolling deploy, where every driver's first poll lands at once, is the shape that produces it. The transient ceiling is the number of drivers claiming in that window; once those leases commit, the next claim counts them and the cap binds again. Size against the steady-state number, and do not treat the cap as a guarantee that an apply can never briefly exceed it.
 
 A multi-shard apply started with a manual `--defer-cutover` keeps its drivers while it waits: unlike the automatic barrier park, a manually deferred operation holds its claim and keeps heartbeating, so it stays counted. Its cutover is accepted only once every operation waits, which takes a cap no smaller than the apply's width, so a deferred apply that would hold more operations at once than `max_drivers_per_apply` is [refused at the start](#deferred-cutover-capacity). Run it without `--defer-cutover`, or raise `max_drivers_per_apply` to at least its width.
@@ -1223,7 +1227,7 @@ Content-Type: application/json
 Retry-After: 1
 
 {
-  "error": "too many pull requests for this database and environment; retry in 1s",
+  "error": "too many pull requests for this database and environment. Retry in 1s",
   "error_code": "rate_limited",
   "retry_after_seconds": 1
 }
@@ -1789,6 +1793,13 @@ storage:
   dsn: "env:SCHEMABOT_DSN"               # SELECT, INSERT, UPDATE, DELETE
   schema_dsn: "env:SCHEMABOT_SCHEMA_DSN" # DDL on the storage database
 ```
+
+On PostgreSQL, the schema user also needs `CREATE` on the storage database
+whenever the live storage differs from the storage schema files: after an
+upgrade that changes them, and also after an index was dropped by hand or left
+invalid by a failed build. SchemaBot plans the convergence in a scratch schema
+that it creates and drops. Grant it permanently rather than only for upgrades,
+or a plain restart can fail.
 
 `schema_dsn` is used only to read and converge the storage schema: at startup,
 through the storage schema API, and by the `schemabot storage` commands. The
@@ -3174,9 +3185,12 @@ replacement; the current commit's own plan answers instead.
 By default, a superseded plan comment no apply ever acted on is deleted from
 the PR timeline outright — its DDL never ran and is reproducible from the
 commit it was rendered at, so on a busy PR the comment is pure noise. A
-superseded comment whose commit produced an apply is minimized (collapsed as
+superseded comment an apply acted on is minimized (collapsed as
 **Outdated**) rather than deleted, keeping the record of what ran expandable
-on the PR.
+on the PR. An apply acts on a comment when it runs from the comment's commit,
+or when it runs at a later commit while that comment was still the plan the
+PR showed for the apply's environment, as happens after a push that changes
+no schema file.
 
 A server can opt out to a minimize-based policy instead, which applies to
 every repository it manages:
@@ -3186,12 +3200,12 @@ delete_unactioned_plan_comments: false
 ```
 
 Under this policy, a superseded comment is minimized and stays expandable on
-GitHub — with one safety hold: a plan comment whose commit produced an apply is
-never minimized, even after new pushes. That comment is the record of what
+GitHub — with one safety hold: a plan comment an apply acted on is never
+minimized, even after new pushes. That comment is the record of what
 actually ran against the database, and it stays visible until an operator
 reconciles the apply.
 
-Unactioned means exactly that: no apply ran from the comment's commit. It says
+Unactioned means exactly that: no apply acted on the comment. It says
 nothing about human engagement — a comment people reacted to or linked
 elsewhere is still deleted if its plan never became an apply. And unlike
 minimizing, deletion is irreversible: the comment's reactions are lost, any

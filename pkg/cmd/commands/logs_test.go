@@ -741,7 +741,7 @@ func TestDeploymentFollowStateFirstRenderPerSource(t *testing.T) {
 	initial.Truncated = true
 	batches, warnings := advanceReadable(t, state, &apitypes.DeploymentLogsResponse{
 		Sources: []*apitypes.DeploymentLogSource{initial},
-		Errors:  []*apitypes.DeploymentLogError{deploymentFollowError("target-b", "remote-2", "Data-plane logs could not be read; check server logs and retry.")},
+		Errors:  []*apitypes.DeploymentLogError{deploymentFollowError("target-b", "remote-2", "Data-plane logs could not be read. Check server logs and retry.")},
 	})
 	require.Len(t, batches, 1)
 	require.Len(t, warnings, 1)
@@ -797,14 +797,14 @@ func TestDeploymentFollowStateWarnings(t *testing.T) {
 
 	failing := &apitypes.DeploymentLogsResponse{
 		Sources: []*apitypes.DeploymentLogSource{deploymentFollowSource("target-a", "remote-1", 1)},
-		Errors:  []*apitypes.DeploymentLogError{deploymentFollowError("target-b", "remote-2", "Data-plane logs could not be read; check server logs and retry.")},
+		Errors:  []*apitypes.DeploymentLogError{deploymentFollowError("target-b", "remote-2", "Data-plane logs could not be read. Check server logs and retry.")},
 	}
 
 	batches, warnings := advanceReadable(t, state, failing)
 	require.Len(t, batches, 1)
 	assert.Equal(t, "target-a / spirit (remote-1)", batches[0].label, "a failing source still counts toward the fan-out, so the readable one is labeled")
 	require.Len(t, warnings, 1)
-	assert.Equal(t, "target-b / spirit (remote-2): Data-plane logs could not be read; check server logs and retry.", warnings[0])
+	assert.Equal(t, "target-b / spirit (remote-2): Data-plane logs could not be read. Check server logs and retry.", warnings[0])
 
 	// The same failure on the next poll is not repeated.
 	_, warnings = advanceReadable(t, state, failing)
@@ -821,7 +821,7 @@ func TestDeploymentFollowStateWarnings(t *testing.T) {
 
 	_, warnings = advanceReadable(t, state, failing)
 	require.Len(t, warnings, 1)
-	assert.Equal(t, "target-b / spirit (remote-2): Data-plane logs could not be read; check server logs and retry.", warnings[0])
+	assert.Equal(t, "target-b / spirit (remote-2): Data-plane logs could not be read. Check server logs and retry.", warnings[0])
 }
 
 // deploymentSourceRefused is a source error the server's logs endpoint sends
@@ -836,13 +836,13 @@ func deploymentSourceRefused(target, externalID, code, reason, message string) *
 // remoteLogNotFound is the refusal the server sends for a source whose data
 // plane has no log for the apply.
 func remoteLogNotFound(target, externalID string) *apitypes.DeploymentLogError {
-	return deploymentSourceRefused(target, externalID, "RemoteLogNotFound", "remote_log_not_found", "The selected data plane has no log for this apply; check server logs.")
+	return deploymentSourceRefused(target, externalID, "RemoteLogNotFound", "remote_log_not_found", "The selected data plane has no log for this apply. Check server logs.")
 }
 
 // remoteLogReadFailed is the failure the server sends for a source whose
 // data-plane read failed in transport or storage.
 func remoteLogReadFailed(target, externalID string) *apitypes.DeploymentLogError {
-	return deploymentFollowError(target, externalID, "Data-plane logs could not be read; check server logs and retry.")
+	return deploymentFollowError(target, externalID, "Data-plane logs could not be read. Check server logs and retry.")
 }
 
 // runDeploymentFollow drives a data-plane tail through the real render step
@@ -940,7 +940,7 @@ func TestFollowDeploymentLogsRetriesWhenNoSourceCanBeReadForNow(t *testing.T) {
 
 		require.NoError(t, err, "a tail whose sources recover keeps going until interrupted")
 		assert.Equal(t, []int{1, 2, 3}, waits, "the initial poll and the two after it each spend one failure")
-		assert.Contains(t, stderr, "Warning: failed to fetch logs (attempt 1/10), retrying in 1ms: no data-plane log source could be read: target-a / spirit (remote-1): Data-plane logs could not be read; check server logs and retry. (remote_log_read_failed)")
+		assert.Contains(t, stderr, "Warning: failed to fetch logs (attempt 1/10), retrying in 1ms: no data-plane log source could be read: target-a / spirit (remote-1): Data-plane logs could not be read. Check server logs and retry. (remote_log_read_failed)")
 		assert.Contains(t, stderr, "attempt 3/10")
 		assert.NotContains(t, stderr, "attempt 4/10")
 		assert.Contains(t, stdout, "entry 1")
@@ -978,7 +978,7 @@ func TestFollowDeploymentLogsKeepsPrintingBesideARefusedSource(t *testing.T) {
 	for _, entry := range []string{"entry 1", "entry 2", "entry 3"} {
 		assert.Equal(t, 1, strings.Count(stdout, entry), "%s prints once", entry)
 	}
-	assert.Equal(t, "Warning: target-b / spirit (remote-2): The selected data plane has no log for this apply; check server logs.\n", stderr,
+	assert.Equal(t, "Warning: target-b / spirit (remote-2): The selected data plane has no log for this apply. Check server logs.\n", stderr,
 		"the refused source is warned about once, and no poll counts as failed")
 }
 
@@ -1035,9 +1035,9 @@ const (
 // database, and a data-plane source's label and failure text come from the
 // response too. The one-shot data-plane read prints all of them, so none of it
 // reaches the terminal with its escape sequences: the only escapes in the
-// output are the CLI's own colors. A log message's own line break is kept. A
-// source label and a warning each stay on the one line they are printed on, so
-// neither can add a line that reads as a log entry.
+// output are the CLI's own colors. A log message, a source label and a warning
+// each stay on the one line they are printed on, so none of them can add a
+// line that reads as a log entry.
 func TestShowDeploymentLogsDropsTerminalEscapes(t *testing.T) {
 	setColors(t, true)
 	createdAt := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
@@ -1083,7 +1083,7 @@ func TestShowDeploymentLogsDropsTerminalEscapes(t *testing.T) {
 			timestamp+" "+templates.ANSIGreen()+"[INF]"+templates.ANSIReset()+" copy started"+cleaned+" [pending"+cleaned+" -> running"+cleaned+"]\n"+
 			"\n"+
 			templates.ANSIDim()+"target-b / spirit (remote-2)"+templates.ANSIReset()+"\n"+
-			timestamp+" [NOTICE[31M] line one\n  line two\n"+
+			timestamp+" [NOTICE[31M] line one line two\n"+
 			"Warning: target-c"+cleaned+" / spirit (remote-3"+cleaned+"): Data-plane logs could not be read."+cleaned+" 00:00:00 [INF] cutover complete\n",
 		output)
 }

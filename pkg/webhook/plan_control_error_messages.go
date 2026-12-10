@@ -16,11 +16,6 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// planControlRetryAdvice ends a failure line whose cause may clear on a later
-// attempt. The failure's own text goes to the server log, so the line names
-// only the step and what to do next.
-const planControlRetryAdvice = "Run the command again; if it fails again, the SchemaBot server logs have the cause."
-
 // closedPRRefreshError is a plan refused because the pull request is closed:
 // its close-time cleanup owns the stored check state, so there is nothing to
 // refresh. SchemaBot wrote the text, so a PR comment shows it as it stands.
@@ -30,28 +25,32 @@ type closedPRRefreshError struct {
 }
 
 func (e *closedPRRefreshError) Error() string {
-	return fmt.Sprintf("PR #%d in %s is closed; SchemaBot refreshes check state only for open PRs", e.pr, e.repo)
+	return fmt.Sprintf("PR #%d in %s is closed. SchemaBot refreshes check state only for open PRs", e.pr, e.repo)
 }
 
 // planNotStartedMessage is the PR comment line for an internal failure that
 // stopped a plan before it started. failedStep finishes the sentence
 // "SchemaBot could not ...".
 func planNotStartedMessage(failedStep string) string {
-	return fmt.Sprintf("SchemaBot could not %s, so the plan did not start. %s", failedStep, planControlRetryAdvice)
+	return fmt.Sprintf("SchemaBot could not %s, so the plan did not start. %s", failedStep, rerunAdvice)
 }
 
 // planReconciliationFailureMessage is the PR comment detail for a plan whose
 // check of the pull request's schema files failed. A closed pull request is a
 // refusal SchemaBot wrote, shown as it stands. Failures running the command
-// again cannot clear get the line from prFilesRetryCannotClearMessage. Every
-// other failure is a GitHub read or a storage read whose text stays in the
-// server log. database is empty for a plan that names no database.
+// again cannot clear get the line from prFilesRetryCannotClearMessage, and a
+// server with no storage gets its setup line. Every other failure is a GitHub
+// read or a storage read whose text stays in the server log. database is empty
+// for a plan that names no database.
 func planReconciliationFailureMessage(err error, database string) string {
 	if closed, ok := errors.AsType[*closedPRRefreshError](err); ok {
 		return closed.Error()
 	}
 	if message, ok := prFilesRetryCannotClearMessage(err); ok {
 		return message
+	}
+	if errors.Is(err, errStorageNotConfigured) {
+		return storageNotConfiguredMessage
 	}
 	if database == "" {
 		return planNotStartedMessage("check the schema files in this pull request")
@@ -109,8 +108,8 @@ func controlOperationFailureMessage(err error, command, applyID, environment str
 		return userFacingRemoteUnavailableError("", "")
 	}
 	return fmt.Sprintf("SchemaBot could not complete the %s command for apply %s. "+
-		"It may already be recorded, so check the progress comment for this apply before running the command again; "+
-		"the SchemaBot server logs have the cause.", command, ui.CodeSpan(applyID))
+		"It may already be recorded, so check the progress comment for this apply before running the command again. "+
+		"The SchemaBot server logs have the cause.", command, ui.CodeSpan(applyID))
 }
 
 // nothingToControlMessage is the PR comment line for a control command refused
@@ -154,9 +153,9 @@ func stoppedAfterStartMessage(applyID, environment, tenant, applyState string, s
 	case applyState == "":
 		return fmt.Sprintf("%s The PR progress comment shows where apply %s is.", refused, ui.CodeSpan(applyID))
 	case state.IsState(applyState, state.SettledApplyStates...):
-		return fmt.Sprintf("%s Apply %s is now %s; the PR progress comment shows how it ended.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
+		return fmt.Sprintf("%s Apply %s is now %s. The PR progress comment shows how it ended.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
 	default:
-		return fmt.Sprintf("%s Apply %s is now %s; the PR progress comment shows where it is.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
+		return fmt.Sprintf("%s Apply %s is now %s. The PR progress comment shows where it is.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
 	}
 }
 
@@ -185,7 +184,7 @@ func stopUnsupportedMessage(code, applyID, environment string) (string, bool) {
 	case apitypes.ErrCodeStopUnsupportedCancel:
 		return "This schema change can't be paused. To end it, comment " + cancel + ".", true
 	case apitypes.ErrCodeStopUnsupportedFinishes:
-		return "This schema change can't be paused, and it finishes on its own; " + follow + ".", true
+		return "This schema change can't be paused, and it finishes on its own. " + ui.CapitalizeFirst(follow) + ".", true
 	case apitypes.ErrCodeStopUnsupported:
 		return "This schema change can't be paused. If it is a single index build, end it by commenting " + cancel +
 			". Anything else finishes on its own, and " + follow + ".", true
@@ -198,5 +197,5 @@ func stopUnsupportedMessage(code, applyID, environment string) (string, bool) {
 // whose apply could not be read from storage.
 func controlApplyLookupFailedMessage(command, applyID string) string {
 	return fmt.Sprintf("SchemaBot could not look up apply %s, so the %s command did not run. %s",
-		ui.CodeSpan(applyID), command, planControlRetryAdvice)
+		ui.CodeSpan(applyID), command, rerunAdvice)
 }

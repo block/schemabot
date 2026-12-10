@@ -125,7 +125,7 @@ func TestEngineApplyRefusesWhenTheExtensionSchemasChangedSinceThePlan(t *testing
 	outcomes := applyPlannedSteps(t, eng, dsn, plan)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
-	assert.Contains(t, outcomes[0].ErrorMessage, "against the extension schemas extensions, but the target's search_path now reaches more, extensions; re-plan")
+	assert.Contains(t, outcomes[0].ErrorMessage, "against the extension schemas extensions, but the target's search_path now reaches more, extensions. Re-plan")
 
 	var exists bool
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT pg_catalog.to_regclass('public.notes') IS NOT NULL`).Scan(&exists))
@@ -255,8 +255,8 @@ func TestEngineApplyRefusesAnApplicationObjectMovedIntoAnExtensionSchema(t *test
 	outcomes := applyPlannedSteps(t, eng, dsn, plan)
 	require.Len(t, outcomes, 1)
 	assert.Equal(t, engine.StateFailed, outcomes[0].State)
-	assert.Equal(t, `table "notes" uses function make_id() in extension schema "extensions", which no extension installs; `+
-		"move the object out of that schema, or stop listing the schema as an extension schema, then re-plan against the current schema",
+	assert.Equal(t, `table "notes" uses function make_id() in extension schema "extensions", which no extension installs. `+
+		"Move the object out of that schema, or stop listing the schema as an extension schema, then re-plan against the current schema",
 		outcomes[0].ErrorMessage)
 	var exists bool
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT to_regclass('public.notes') IS NOT NULL").Scan(&exists))

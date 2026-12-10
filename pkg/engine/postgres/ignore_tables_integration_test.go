@@ -46,7 +46,7 @@ func TestEnginePlanIgnoreTablesWithholdsUndeclaredTable(t *testing.T) {
 
 	require.Len(t, result.Changes, 1)
 	require.Len(t, result.Changes[0].TableChanges, 1,
-		"the withheld table is gone from the verdict; the table the config does not name is not")
+		"the withheld table is gone from the verdict. The table the config does not name is not")
 	assert.Equal(t, "legacy_users", result.Changes[0].TableChanges[0].Table)
 
 	for _, table := range []string{"users", "flyway_schema_history", "legacy_users"} {
