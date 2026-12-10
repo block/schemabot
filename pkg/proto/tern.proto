@@ -964,6 +964,11 @@ message PlanResponse {
   // excludes something even when no schema directory matches it. A data
   // plane that predates the field leaves it empty.
   repeated string ignored_managed_namespaces = 10;
+  // Whether the engine that produced this plan can apply it to some of a
+  // namespace's shards before the rest, as a canary rollout does. A data plane
+  // that predates the field leaves it false, so a request to narrow the plan
+  // to some of its shards is refused rather than run on every shard.
+  bool applies_shard_subsets = 11;
 }
 
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
@@ -999,6 +1004,11 @@ message PlanDiffResponse {
   // other than the primary is not reported as excluding nothing. A data
   // plane that predates the field leaves it empty.
   repeated string ignored_managed_namespaces = 10;
+  // Whether the engine that produced this diff can apply it to some of a
+  // namespace's shards before the rest, the same capability PlanResponse
+  // reports, so a plan built from the diff states it as Plan would. A data
+  // plane that predates the field leaves it false.
+  bool applies_shard_subsets = 11;
 }
 
 // ApplyRequest requests execution of a previously generated plan.

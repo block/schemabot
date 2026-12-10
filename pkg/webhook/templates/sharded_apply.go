@@ -200,6 +200,10 @@ type ShardStatus struct {
 	// another member, halted, or paused is not held back by the limit, so its
 	// operations do not count toward it.
 	CompetesForSlot bool
+	// Presentation is the shard's derived presentation state
+	// (presentation.DeriveShards), which the status line reads to tell a
+	// retrying apply whose other shards still work from one that has stalled.
+	Presentation presentation.PresentationState
 }
 
 // ShardCell is one (shard, table) operation: the statements that table runs
@@ -312,6 +316,22 @@ func writeShardedSummaryDetails(sb *strings.Builder, data ShardedApplyData, form
 	}
 }
 
+// shardPresentations is every shard's presentation state across keyspaces,
+// or nil when every keyspace runs on its only, full-range shard. The CLI
+// counts shards only for an apply with a ranged shard, so both surfaces read
+// the same apply the same way.
+func shardPresentations(keyspaces []ShardedKeyspace) []presentation.PresentationState {
+	shards := allShardStatuses(keyspaces)
+	if !slices.ContainsFunc(shards, func(s ShardStatus) bool { return s.Shard != state.FullKeyRangeShard }) {
+		return nil
+	}
+	out := make([]presentation.PresentationState, len(shards))
+	for i, s := range shards {
+		out[i] = s.Presentation
+	}
+	return out
+}
+
 // allShardStatuses flattens every keyspace's shards in resolved order, feeding
 // the rollup elements that span keyspaces — the count histogram and the
 // first-failure callout.
@@ -363,6 +383,9 @@ func writeShardedStatusLine(sb *strings.Builder, data ShardedApplyData) {
 	}
 	applied, total := shardedChangeFraction(data)
 	word := applyStatusDetail(data.State)
+	if label := presentation.PartlyRetryingLabel(data.State, shardPresentations(data.Keyspaces)); label != "" {
+		word = label
+	}
 	if data.Rollback && state.IsState(data.State, state.Apply.Completed) {
 		word = "Rolled Back"
 	}

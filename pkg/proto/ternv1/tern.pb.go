@@ -2822,8 +2822,13 @@ type PlanResponse struct {
 	// excludes something even when no schema directory matches it. A data
 	// plane that predates the field leaves it empty.
 	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether the engine that produced this plan can apply it to some of a
+	// namespace's shards before the rest, as a canary rollout does. A data plane
+	// that predates the field leaves it false, so a request to narrow the plan
+	// to some of its shards is refused rather than run on every shard.
+	AppliesShardSubsets bool `protobuf:"varint,11,opt,name=applies_shard_subsets,json=appliesShardSubsets,proto3" json:"applies_shard_subsets,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PlanResponse) Reset() {
@@ -2926,6 +2931,13 @@ func (x *PlanResponse) GetIgnoredManagedNamespaces() []string {
 	return nil
 }
 
+func (x *PlanResponse) GetAppliesShardSubsets() bool {
+	if x != nil {
+		return x.AppliesShardSubsets
+	}
+	return false
+}
+
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
 // PlanResponse but omits plan_id: PlanDiff never persists a plan, so its result
 // is not applyable. Used by the control plane to compare deployments at review
@@ -2960,8 +2972,13 @@ type PlanDiffResponse struct {
 	// other than the primary is not reported as excluding nothing. A data
 	// plane that predates the field leaves it empty.
 	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether the engine that produced this diff can apply it to some of a
+	// namespace's shards before the rest, the same capability PlanResponse
+	// reports, so a plan built from the diff states it as Plan would. A data
+	// plane that predates the field leaves it false.
+	AppliesShardSubsets bool `protobuf:"varint,11,opt,name=applies_shard_subsets,json=appliesShardSubsets,proto3" json:"applies_shard_subsets,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PlanDiffResponse) Reset() {
@@ -3062,6 +3079,13 @@ func (x *PlanDiffResponse) GetIgnoredManagedNamespaces() []string {
 		return x.IgnoredManagedNamespaces
 	}
 	return nil
+}
+
+func (x *PlanDiffResponse) GetAppliesShardSubsets() bool {
+	if x != nil {
+		return x.AppliesShardSubsets
+	}
+	return false
 }
 
 // ApplyRequest requests execution of a previously generated plan.
@@ -6549,7 +6573,7 @@ const file_tern_proto_rawDesc = "" +
 	"\tShardPlan\x12\x14\n" +
 	"\x05shard\x18\x01 \x01(\tR\x05shard\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12.\n" +
-	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xf4\x03\n" +
+	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xa8\x04\n" +
 	"\fPlanResponse\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12'\n" +
 	"\x06engine\x18\x02 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
@@ -6561,7 +6585,8 @@ const file_tern_proto_rawDesc = "" +
 	"\rexempt_tables\x18\b \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x122\n" +
 	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\x12<\n" +
 	"\x1aignored_managed_namespaces\x18\n" +
-	" \x03(\tR\x18ignoredManagedNamespaces\"\x99\x04\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\x122\n" +
+	"\x15applies_shard_subsets\x18\v \x01(\bR\x13appliesShardSubsets\"\xcd\x04\n" +
 	"\x10PlanDiffResponse\x12'\n" +
 	"\x06engine\x18\x01 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
 	"\achanges\x18\x02 \x03(\v2\x15.tern.v1.SchemaChangeR\achanges\x12?\n" +
@@ -6573,7 +6598,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x15unmatched_drop_tables\x18\b \x03(\tR\x13unmatchedDropTables\x12:\n" +
 	"\rexempt_tables\x18\t \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x12<\n" +
 	"\x1aignored_managed_namespaces\x18\n" +
-	" \x03(\tR\x18ignoredManagedNamespaces\"\xd6\x06\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\x122\n" +
+	"\x15applies_shard_subsets\x18\v \x01(\bR\x13appliesShardSubsets\"\xd6\x06\n" +
 	"\fApplyRequest\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12<\n" +
 	"\aoptions\x18\x02 \x03(\v2\".tern.v1.ApplyRequest.OptionsEntryR\aoptions\x12I\n" +
