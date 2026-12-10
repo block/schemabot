@@ -129,6 +129,8 @@ const (
 	ErrCodeChangeGateRefused       = "change_gate_refused"       // Apply, start or cutover refused by a change gate, such as a freeze; the blockers say why
 	ErrCodeChangeGateUnavailable   = "change_gate_unavailable"   // SchemaBot could not check the change gates, so nothing started; retry
 	ErrCodeRouteNotConfigured      = "route_not_configured"      // Plan or pull names a database or environment this server does not configure; the message says where the configured ones are
+	ErrCodePendingDropsUnsupported = "pending_drops_unsupported" // Pending drops request refused: the database's engine has no pending drops quarantine
+	ErrCodeDataPlaneOutdated       = "data_plane_outdated"       // Refused: the data plane runs a SchemaBot version without the request's RPC; upgrade it and try again
 	ErrCodeLockChanged             = "lock_changed"              // Apply refused: the database lock it would record, or the lock the caller named, was released, or released and taken again, before it was stored; nothing was stored
 	ErrCodePendingDropRefused      = "pending_drop_refused"      // Pending drop restore refused: the target or the copy is in a state that makes the rename unsafe; nothing changed, and the message says what to fix
 )
@@ -182,6 +184,8 @@ var authoredErrorCodes = map[string]bool{
 	ErrCodeChangeGateRefused:       true,
 	ErrCodeChangeGateUnavailable:   true,
 	ErrCodeRouteNotConfigured:      true,
+	ErrCodePendingDropsUnsupported: true,
+	ErrCodeDataPlaneOutdated:       true,
 }
 
 // IsAuthoredErrorCode reports whether the server writes the message sent under

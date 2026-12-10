@@ -123,7 +123,8 @@ when the cleaner drops it, so start there:
 
 ```console
 $ schemabot pending-drops -d app -e staging
-Pending drops for app (staging): 1 quarantined table
+Pending drops on the server for app (staging): 1 quarantined table
+The quarantine belongs to the server, so it can hold other databases' tables.
 
   20260610143022123_users
     ID:          drop-3e9b0c7d21a4f586

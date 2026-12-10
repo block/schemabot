@@ -296,12 +296,16 @@ func deploymentPlanGroups(rollup api.PlanRollup) []templates.DeploymentPlanGroup
 		// grouped under a schema of its own names that schema, in its DDL
 		// too, so it is read in the words of the group's first member.
 		e = e.InGroupOf(groupFirst[at])
+		changes := memberPlanChanges(e.ChangeSet)
 		if ok {
 			// The group renders its first member's DDL, and a later member
 			// can refuse a statement the first runs, so the summary counts
 			// it as refused for the whole group.
-			groups[at].Changes = templates.WithRefusals(groups[at].Changes, memberPlanChanges(e.ChangeSet))
+			groups[at].Changes = templates.WithRefusals(groups[at].Changes, changes)
 		}
+		// A line that describes this member alone, such as its row when the
+		// comment lists targets one row each, counts only its own refusals.
+		groups[at].MemberRefusals = append(groups[at].MemberRefusals, templates.RefusedByNamespace(changes))
 		groups[at].Members = append(groups[at].Members, names[i])
 		for _, bc := range memberBlockedChanges(e.ChangeSet) {
 			addModeTarget(&groups[at].BlockedChanges, bc, names[i])
