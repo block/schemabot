@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/alecthomas/kong"
@@ -24,19 +26,20 @@ import (
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 )
 
+// Rollback changes the environment it names, so it refuses a run without -e
+// before it plans anything, with the same answer every control command gives.
+// The endpoint is unroutable, so only a command that skipped the check would
+// get past it, and it would fail there with a different error.
 func TestRollbackRequiresEnvironmentFlag(t *testing.T) {
 	var cli CLI
-	parser, err := kong.New(&cli,
-		kong.Name("schemabot"),
-		kong.Writers(io.Discard, io.Discard),
-		kong.Vars{"cli_name": "schemabot"},
-	)
+	ctx, err := newCLIParserInto(t, &cli).Parse([]string{"rollback", "apply_abc123", "--auto-approve", "--endpoint", "http://127.0.0.1:1"})
 	require.NoError(t, err)
+	ctx.BindTo(t.Context(), (*context.Context)(nil))
 
-	_, err = parser.Parse([]string{"rollback", "apply_abc123", "--auto-approve"})
+	err = ctx.Run(&cli.Globals)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "-e")
+	assert.Contains(t, err.Error(), "pass -e <environment>")
 }
 
 func TestStorageResyncIdentitySequencesIsInvocable(t *testing.T) {
@@ -107,19 +110,50 @@ func TestInitWithoutFlagsReachesWizard(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// setStderrColors pins whether stderr takes color for the test, so assertions
+// on colored or plain error lines don't depend on where the test runs.
+func setStderrColors(t *testing.T, on bool) {
+	t.Helper()
+	prev := stderrColors
+	stderrColors = func() bool { return on }
+	t.Cleanup(func() { stderrColors = prev })
+}
+
 // main prints the error a command returns, and that error can quote text the
 // server relayed from an engine or a database. Escape sequences in it are
 // removed where it is printed, while the line break of a multi-line error stays.
 // The label and the color around the line are main's own and stay.
 func TestErrorLineDropsTerminalEscapes(t *testing.T) {
+	setStderrColors(t, true)
 	err := errors.New("cutover failed: lock wait timeout\x1b[2J\rcompleted\n  retry the apply")
 
 	assert.Equal(t, "Error: cutover failed: lock wait timeout[2Jcompleted\n  retry the apply\n",
 		errorLine("", "Error", err))
 	assert.Equal(t, "\x1b[31mError: cutover failed: lock wait timeout[2Jcompleted\n  retry the apply\x1b[0m\n",
-		errorLine(templates.ANSIRed, "Error", err))
+		errorLine(templates.SGRRed, "Error", err))
 	assert.Equal(t, "\x1b[33mWarning: cutover failed: lock wait timeout[2Jcompleted\n  retry the apply\x1b[0m\n",
-		errorLine(templates.ANSIYellow, "Warning", err))
+		errorLine(templates.SGRYellow, "Warning", err))
+}
+
+// A line for a stream that takes no color, such as a pipe or any stream under
+// NO_COLOR, carries no escape sequence at all.
+func TestErrorLineIsPlainWhenStderrTakesNoColor(t *testing.T) {
+	setStderrColors(t, false)
+	err := errors.New("initialization needs --environment")
+
+	assert.Equal(t, "Error: initialization needs --environment\n", errorLine(templates.SGRRed, "Error", err))
+	assert.Equal(t, "Warning: initialization needs --environment\n", errorLine(templates.SGRYellow, "Warning", err))
+}
+
+// The real decision is the shared one for stderr: forcing color on turns it
+// on for a stream that is not a terminal, and NO_COLOR overrides that.
+func TestStderrColorsHonorsNoColor(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("FORCE_COLOR", "1")
+	assert.True(t, stderrColors(), "FORCE_COLOR turns color on for a stream that is not a terminal")
+
+	t.Setenv("NO_COLOR", "1")
+	assert.False(t, stderrColors(), "NO_COLOR wins over FORCE_COLOR")
 }
 
 // errorLine only protects the terminal if main uses it every time it reports
@@ -212,15 +246,19 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 	}{
 		"absence the command decided": {
 			err:  &commands.NotFoundError{Message: `no schema change found for apply "apply-1" on this server`},
-			want: `{"error":{"code":"not_found","message":"no schema change found for apply \"apply-1\" on this server"}}`,
+			want: `{"error":{"code":"not_found","message":"no schema change found for apply \"apply-1\" on this server."}}`,
 		},
 		"unsafe change the command refused": {
-			err:  &commands.UnsafeChangesBlockedError{Summary: "apply blocked: 1 unsafe change(s) detected (legacy: drops a table)"},
-			want: `{"error":{"code":"unsafe_opt_in_required","message":"apply blocked: 1 unsafe change(s) detected (legacy: drops a table)"}}`,
+			err:  &commands.UnsafeChangesBlockedError{Summary: "apply blocked by 1 unsafe change(s) (legacy: drops a table). Rerun with 'schemabot apply -e staging --allow-unsafe'."},
+			want: `{"error":{"code":"unsafe_opt_in_required","message":"apply blocked by 1 unsafe change(s) (legacy: drops a table). Rerun with 'schemabot apply -e staging --allow-unsafe'."}}`,
 		},
 		"server error code": {
-			err:  fmt.Errorf("get logs: %w", &client.APIError{Status: 404, ErrorCode: "not_found", Message: "apply not found"}),
-			want: `{"error":{"code":"not_found","message":"get logs: apply not found"}}`,
+			err:  fmt.Errorf("get logs: %w", &client.APIError{Status: 404, ErrorCode: "not_found", Message: "apply not found", Authored: true}),
+			want: `{"error":{"code":"not_found","message":"apply not found."}}`,
+		},
+		"route the server does not configure": {
+			err:  fmt.Errorf("pull schema for database shop environment nosuchenv: %w", &client.APIError{Status: 400, ErrorCode: "route_not_configured", Message: `database "shop" has no environment "nosuchenv" on this server. Use one of its environments: staging, production.`, Authored: true}),
+			want: `{"error":{"code":"route_not_configured","message":"database \"shop\" has no environment \"nosuchenv\" on this server. Use one of its environments: staging, production."}}`,
 		},
 		"plain error": {
 			err:  errors.New("dial tcp: connection refused\x1b[2J"),
@@ -276,7 +314,7 @@ func TestJSONErrorFormatReadsTheCommandsJSONFlag(t *testing.T) {
 func TestReportFailureWritesOneJSONDocumentForAJSONCommand(t *testing.T) {
 	t.Run("startup failure", func(t *testing.T) {
 		var out bytes.Buffer
-		reportFailure(&out, jsonErrorDocument, templates.ANSIRed, errors.New("no token configured for profile \"missing\"; run schemabot login"))
+		reportFailure(&out, jsonErrorDocument, templates.SGRRed, errors.New("no token configured for profile \"missing\"; run schemabot login"))
 		assert.JSONEq(t, `{"error":{"message":"no token configured for profile \"missing\"; run schemabot login"}}`, out.String())
 	})
 	t.Run("already reported", func(t *testing.T) {
@@ -303,7 +341,7 @@ func TestReportFailureWritesOneJSONDocumentForAJSONCommand(t *testing.T) {
 // parse.
 func TestReportFailureEndsAJSONLinesStreamWithOneLine(t *testing.T) {
 	var out bytes.Buffer
-	reportFailure(&out, jsonErrorLine, templates.ANSIRed, errors.New("the apply was stopped; run 'schemabot start apply-1' to resume"))
+	reportFailure(&out, jsonErrorLine, templates.SGRRed, errors.New("the apply was stopped; run 'schemabot start apply-1' to resume"))
 	assert.Equal(t, `{"error":{"message":"the apply was stopped; run 'schemabot start apply-1' to resume"}}`+"\n", out.String())
 }
 
@@ -420,5 +458,42 @@ func TestReportFailureAnswersInJSONForAHostBinary(t *testing.T) {
 		var out bytes.Buffer
 		assert.Zero(t, reportCommandFailure(&out, parse("stop", "apply-1", "-e", "staging", "--json"), nil))
 		assert.Empty(t, out.String())
+	})
+}
+
+// An error that carries a message SchemaBot wrote is printed as one "Error:"
+// and that message, however many layers callers wrapped around it, on the
+// terminal and in JSON alike, so an operator reads SchemaBot's sentences and
+// none of the internal prefixes on the way up (UX-4). An answer SchemaBot did
+// not write, such as a proxy's error page, declines, and prints as it arrived.
+func TestAnErrorPrintsAsOnePrefixAndSchemaBotsOwnSentences(t *testing.T) {
+	refusal := &commands.NotFoundError{Message: `no schema change found for apply "apply-af39a664d723466a" on this server; check the ID against the applies schemabot status lists`}
+	message := `no schema change found for apply "apply-af39a664d723466a" on this server; check the ID against the applies schemabot status lists.`
+	wrapped := fmt.Errorf("get progress: %w", fmt.Errorf("resolve apply apply-af39a664d723466a: %w", refusal))
+
+	t.Run("text", func(t *testing.T) {
+		stderr := captureMainStderr(t, func() { reportFailure(io.Discard, jsonErrorNone, "", wrapped) })
+		assert.Equal(t, "Error: "+message+"\n", stderr)
+	})
+	t.Run("json", func(t *testing.T) {
+		var out bytes.Buffer
+		reportFailure(&out, jsonErrorLine, "", wrapped)
+		assert.Equal(t, `{"error":{"code":"not_found","message":`+strconv.Quote(message)+`}}`+"\n", out.String())
+	})
+	t.Run("server answer", func(t *testing.T) {
+		apiErr := &client.APIError{Status: 409, ErrorCode: "active_apply_exists", Message: "apply apply-other is still running on orders. Wait for it to finish", Authored: true}
+		stderr := captureMainStderr(t, func() { reportFailure(io.Discard, jsonErrorNone, "", fmt.Errorf("apply orders: %w", apiErr)) })
+		assert.Equal(t, "Error: apply apply-other is still running on orders. Wait for it to finish.\n", stderr)
+	})
+	t.Run("an answer that is not SchemaBot's keeps the chain", func(t *testing.T) {
+		proxy := &client.APIError{Status: 502, Message: "HTTP 502: bad gateway"}
+		stderr := captureMainStderr(t, func() { reportFailure(io.Discard, jsonErrorNone, "", fmt.Errorf("get logs: %w", proxy)) })
+		assert.Equal(t, "Error: get logs: HTTP 502: bad gateway\n", stderr)
+	})
+	t.Run("an error with no message of its own prints as it is", func(t *testing.T) {
+		stderr := captureMainStderr(t, func() {
+			reportFailure(io.Discard, jsonErrorNone, "", fmt.Errorf("read schema: %w", errors.New("permission denied")))
+		})
+		assert.Equal(t, "Error: read schema: permission denied\n", stderr)
 	})
 }

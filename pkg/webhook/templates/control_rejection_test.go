@@ -24,6 +24,16 @@ func TestRenderControlRejections(t *testing.T) {
 		assert.NotContains(t, out, "`start` was accepted but did not take effect (requested by")
 	})
 
+	t.Run("a CLI requester is named without its machine", func(t *testing.T) {
+		out := RenderControlRejections([]ControlRejectionData{
+			{Operation: "stop", Message: "no running schema change", RequestedBy: "cli:armand@laptop.example.local"},
+		})
+
+		assert.Contains(t, out, "`stop` was accepted but did not take effect (requested by `armand` from the CLI): no running schema change")
+		assert.NotContains(t, out, "laptop")
+		assert.NotContains(t, out, "@")
+	})
+
 	t.Run("an engine error cannot leak endpoints or escape the quote block", func(t *testing.T) {
 		out := RenderControlRejections([]ControlRejectionData{{
 			Operation: "stop",

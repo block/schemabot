@@ -130,7 +130,7 @@ func (d SchemaErrorData) DeploymentSubject() string {
 	case d.Deployment != "":
 		return "The " + flattenIdentifier(d.Deployment) + " SchemaBot deployment"
 	case len(d.DeploymentEnvironments) > 0:
-		return "The SchemaBot deployment serving " + joinWithAnd(inlineCodeList(d.DeploymentEnvironments))
+		return "The SchemaBot deployment serving " + ui.JoinWithAnd(inlineCodeList(d.DeploymentEnvironments))
 	default:
 		return "This SchemaBot deployment"
 	}
@@ -142,7 +142,7 @@ func (d SchemaErrorData) DeploymentSubjectLower() string {
 	case d.Deployment != "":
 		return "the " + flattenIdentifier(d.Deployment) + " SchemaBot deployment"
 	case len(d.DeploymentEnvironments) > 0:
-		return "the SchemaBot deployment serving " + joinWithAnd(inlineCodeList(d.DeploymentEnvironments))
+		return "the SchemaBot deployment serving " + ui.JoinWithAnd(inlineCodeList(d.DeploymentEnvironments))
 	default:
 		return "this SchemaBot deployment"
 	}
@@ -427,8 +427,8 @@ const commandFailedHeaderTemplate = "## " + glyph.Failed + ` {{.CommandName}} Fa
 
 {{end}}{{.Attribution}}`
 
-// nothingToControlTemplate answers a stop or cancel that found nothing to act
-// on. The command did not fail, so the heading names the outcome.
+// nothingToControlTemplate answers a control command that found nothing to
+// act on. The command did not fail, so the heading names the outcome.
 const nothingToControlTemplate = "## " + glyph.Info + ` Nothing to {{.CommandName}}
 
 {{with .EnvironmentHeader}}{{.}}
@@ -609,7 +609,7 @@ func RenderUnmanagedSchemaPlanNote(environments []string, configs []UnmanagedSch
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s This PR also changes schema under paths SchemaBot does not manage in %s, so this plan does not cover them:\n\n",
-		glyph.Info, joinWithAnd(inlineCodeList(environments)))
+		glyph.Info, ui.JoinWithAnd(inlineCodeList(environments)))
 	for _, cfg := range configs {
 		fmt.Fprintf(&sb, "- %s declares database %s\n", inlineCode(cfg.SchemaPath), inlineCode(cfg.Database))
 	}
@@ -645,8 +645,9 @@ func RenderGenericError(data SchemaErrorData) string {
 	return offerSupportChannel(renderTemplate(tmplGenericError, data))
 }
 
-// RenderNothingToControl answers a stop or cancel of a schema change that has
-// nothing left for the command to act on, such as one that already finished.
+// RenderNothingToControl answers a control command that has nothing left to
+// act on, such as a stop of a schema change that already finished, or a start
+// that a stop sent after it keeps from running.
 // ErrorDetail is the line that says why. It is sanitized like any error
 // detail, but shown as a sentence rather than quoted as an error.
 func RenderNothingToControl(data SchemaErrorData) string {

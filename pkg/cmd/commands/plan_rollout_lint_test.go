@@ -35,7 +35,7 @@ func TestWritePlanBody_IndependentRolloutListsEveryTargetsLint(t *testing.T) {
 		},
 	}
 
-	out := stripAnsi(captureStdout(func() { writePlanBody(plan, false) }))
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
 
 	assert.Contains(t, out, "Lint Warnings (2):", "%s", out)
 	assert.Contains(t, out, "  • accounts on target prod/payments-002: Column `note` uses collation `utf8mb4_general_ci`\n", "%s", out)

@@ -239,8 +239,32 @@ func TestWriteTargetTableLine_RemovedConstraint(t *testing.T) {
 		"some targets": {[]TableProgressData{cell(true), cell(false), cell(false)}, "**`users`**: ✅ Complete on 2 of 3 targets · ↩ Constraint added, then removed on 1 of 3 targets\n"},
 		// A cancel after the first target completed the step and SchemaBot
 		// removed its constraint, before the second target started it.
-		"cancelled before the next target started": {[]TableProgressData{cell(true), {TableName: "users", Status: state.Task.Cancelled}}, "**`users`**: ⊘ Cancelled · 1 not started · ↩ Constraint added, then removed on 1 of 2 targets\n"},
+		"cancelled before the next target started": {[]TableProgressData{cell(true), {TableName: "users", Status: state.Task.Cancelled}}, "**`users`**: 🚫 Cancelled · 1 not started · ↩ Constraint added, then removed on 1 of 2 targets\n"},
 		"failed on the next target":                {[]TableProgressData{cell(true), {TableName: "users", Status: state.Task.Failed}}, "**`users`**: ❌ Failed · 1 failed · ↩ Constraint added, then removed on 1 of 2 targets\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sb strings.Builder
+			writeTargetTableLine(&sb, "users", tc.cells, nil, true, false, nil, func() {})
+			assert.Equal(t, tc.want, sb.String())
+		})
+	}
+}
+
+// A table reads as complete on some targets only while every other target is
+// still queued for it. A target that reverted, or one where SchemaBot removed
+// what the step added, is neither, so the line does not count it as complete.
+func TestWriteTargetTableLine_PartlyCompleted(t *testing.T) {
+	cell := func(status string) TableProgressData {
+		return TableProgressData{TableName: "users", Status: status}
+	}
+	removed := TableProgressData{TableName: "users", Status: state.Task.Completed, ConstraintsRemoved: true}
+	for name, tc := range map[string]struct {
+		cells []TableProgressData
+		want  string
+	}{
+		"complete on one target and queued on another":           {[]TableProgressData{cell(state.Task.Completed), cell(state.Task.Pending)}, "**`users`**: ✅ Complete on 1 of 2 targets · 1 not started\n"},
+		"reverted on one target beside complete and queued":      {[]TableProgressData{cell(state.Task.RevertWindow), cell(state.Task.Reverted), cell(state.Task.Pending)}, "**`users`**: Complete (revert window open) · 1 complete, 1 not started\n"},
+		"constraint removed on one target and queued on another": {[]TableProgressData{removed, cell(state.Task.Pending)}, "**`users`**: ⊘ Not started · ↩ Constraint added, then removed on 1 of 2 targets\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var sb strings.Builder

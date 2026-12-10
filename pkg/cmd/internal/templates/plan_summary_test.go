@@ -368,6 +368,7 @@ func TestPlanOutputDropsTerminalEscapesFromSchemaFiles(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			setColors(t, true)
 			output := captureStdout(t, tc.render)
 
 			assert.Contains(t, output, tc.want)

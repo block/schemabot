@@ -43,14 +43,9 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 	if err != nil {
 		return err
 	}
-	var result *apitypes.ProgressResponse
-	err = withLoading("Loading schema change progress...", !cmd.JSON, func() error {
-		var loadErr error
-		result, loadErr = client.GetProgress(ep, cmd.ApplyID)
-		return loadErr
-	})
+	result, err := loadApplyProgress(ep, cmd.ApplyID, !cmd.JSON)
 	if err != nil {
-		return fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
+		return err
 	}
 	populateControlDisplayFields(&cmd.Database, result)
 
@@ -390,7 +385,7 @@ func (cmd *CancelCmd) awaitEnd(ep string, matcher cancelRequestMatcher) (cancelS
 			if ctx.Err() != nil {
 				return last, nil
 			}
-			return last, fmt.Errorf("get progress for apply %s: %w", cmd.ApplyID, err)
+			return last, applyNotFoundOr(cmd.ApplyID, err)
 		}
 		last = cancelSettlement{request: matcher.match(progress.ControlRequest(cancelOperation))}
 		if applyHasEnded(progress.State) {

@@ -169,7 +169,7 @@ func RenderStopCommandAccepted(data StopCommandAcceptedData) string {
 	}
 	body += "\n" + statusLine + "\n"
 	if data.Status != apitypes.ControlStatusStartWithdrawn && (data.StoppedCount > 0 || data.SkippedCount > 0) {
-		body += fmt.Sprintf("\n**Tasks selected for stop**: %d stopped, %d skipped.\n", data.StoppedCount, data.SkippedCount)
+		body += fmt.Sprintf("\n**Tables selected for stop**: %d stopped, %d skipped.\n", data.StoppedCount, data.SkippedCount)
 	}
 	return body
 }
@@ -215,7 +215,7 @@ func RenderCancelCommandAccepted(data CancelCommandAcceptedData) string {
 	}
 	body += "\n" + statusLine + "\n"
 	if data.CancelledCount > 0 || data.SkippedCount > 0 {
-		body += fmt.Sprintf("\n**Tasks selected for cancel**: %d cancelled, %d skipped.\n", data.CancelledCount, data.SkippedCount)
+		body += fmt.Sprintf("\n**Tables selected for cancel**: %d cancelled, %d skipped.\n", data.CancelledCount, data.SkippedCount)
 	}
 	return body
 }
@@ -236,7 +236,7 @@ func RenderStartCommandAccepted(data StartCommandAcceptedData) string {
 	}
 	body += "\n" + statusLine + "\n"
 	if data.StartedCount > 0 || data.SkippedCount > 0 {
-		body += fmt.Sprintf("\n**Tasks selected for start**: %d started, %d skipped.\n", data.StartedCount, data.SkippedCount)
+		body += fmt.Sprintf("\n**Tables selected for start**: %d started, %d skipped.\n", data.StartedCount, data.SkippedCount)
 	}
 	return body
 }

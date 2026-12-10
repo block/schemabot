@@ -21,6 +21,7 @@ import (
 // A declined rollback shows boxed target/source context and readable SQL under
 // the target dialect, preserving quoted identifiers and values without applying.
 func TestRollbackPreviewUsesTargetDialect(t *testing.T) {
+	setColors(t, true)
 	tests := []struct{ name, databaseType, sql, expected string }{
 		{"mysql multiline", "mysql", "alter table orders add column note varchar(32), add column item_count int", "ALTER TABLE `orders`\n    ADD COLUMN `note` varchar(32),\n    ADD COLUMN `item_count` int;"},
 		{"vitess", "vitess", "alter table orders add index idx_status(status)", "ALTER TABLE `orders`\n    ADD INDEX `idx_status`(`status`);"},
@@ -76,7 +77,7 @@ func TestRollbackPreviewUsesTargetDialect(t *testing.T) {
 			assert.Contains(t, plain, "│  Environment:   staging")
 			assert.Contains(t, plain, "│  Source apply:  apply-example-85")
 			assert.Contains(t, plain, "    "+strings.ReplaceAll(tt.expected, "\n", "\n    "))
-			assert.Contains(t, output, templates.ANSIBlue+"ALTER"+templates.ANSIReset)
+			assert.Contains(t, output, templates.ANSIBlue()+"ALTER"+templates.ANSIReset())
 			assert.Contains(t, plain, "Rollback cancelled.")
 			require.Len(t, requests, 2)
 			assert.Equal(t, "POST /api/rollback/plan", <-requests)
