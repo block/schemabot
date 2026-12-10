@@ -360,7 +360,7 @@ func TestPostgresConfigFixtureApplyPrivilegeRefusalIsPermanent(t *testing.T) {
 		"a refusal is permanent and must not be marked retryable, state=%s", task.State)
 	assert.Contains(t, task.ErrorMessage, "lacks access for",
 		"the stored error must be the classified refusal detail built from typed error fields, never wrapped server output")
-	assert.Contains(t, task.ErrorMessage, "provision with:",
+	assert.Contains(t, task.ErrorMessage, "Provision with:",
 		"the stored error must carry the provisioning instruction")
 	assert.Contains(t, task.ErrorMessage, "GRANT",
 		"the stored error must carry the exact provisioning statement")

@@ -290,7 +290,7 @@ func TestDispatchScopeCarriesReplannedUnsafeVerdict(t *testing.T) {
 			assert.True(t, scope.ddlChanges[0].IsUnsafe, "the dispatch scope the admission gate reads carries it too")
 
 			require.EqualError(t, rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, storage.ApplyOptions{}),
-				`stored plan plan_drop_legacy_id contains unsafe change for table "users": `+dropLegacyIDReason+`; retry with allow_unsafe=true`)
+				`stored plan plan_drop_legacy_id contains unsafe change for table "users": `+dropLegacyIDReason+`. Retry with allow_unsafe=true`)
 			require.NoError(t, rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, storage.ApplyOptions{AllowUnsafe: true}))
 		})
 	}
@@ -455,7 +455,7 @@ func TestMaterializedPlanCarriesReplannedVSchemaUnsafeRecords(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			require.EqualError(t, err, `stored plan plan_vschema_replanned contains an unsafe VSchema change in namespace "testapp": `+tc.wantUnsafeReasons[0]+`; retry with allow_unsafe=true`)
+			require.EqualError(t, err, `stored plan plan_vschema_replanned contains an unsafe VSchema change in namespace "testapp": `+tc.wantUnsafeReasons[0]+`. Retry with allow_unsafe=true`)
 			require.NoError(t, rejectUnsafeVSchemaChangesWithoutOptIn(plan, storage.ApplyOptions{AllowUnsafe: true}))
 		})
 	}
@@ -500,7 +500,7 @@ func TestDispatchScopeCarriesDivergentShardUnsafeVerdict(t *testing.T) {
 	assert.True(t, dropScope.ddlChanges[0].IsUnsafe, "the task rows carry the dropping shard's verdict")
 	assert.Equal(t, dropLegacyIDReason, dropScope.ddlChanges[0].UnsafeReason)
 	require.EqualError(t, rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, dropScope.ddlChanges, storage.ApplyOptions{}),
-		`stored plan plan-divergent contains unsafe change for table "users": `+dropLegacyIDReason+`; retry with allow_unsafe=true`)
+		`stored plan plan-divergent contains unsafe change for table "users": `+dropLegacyIDReason+`. Retry with allow_unsafe=true`)
 
 	addScope, err := c.dispatchScopeForApply(plan, alterUsersEmailDispatch(plan.PlanIdentifier, "-80"))
 	require.NoError(t, err)
@@ -536,7 +536,7 @@ func TestDispatchScopeCarriesSiblingShardUnsafeVerdict(t *testing.T) {
 	assert.True(t, scope.ddlChanges[0].IsUnsafe, "the sibling shard's unjudged drop is marked unsafe")
 	assert.Equal(t, unconfirmedUnsafeReason, scope.ddlChanges[0].UnsafeReason)
 	require.EqualError(t, rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, storage.ApplyOptions{}),
-		`stored plan plan_sibling contains unsafe change for table "users": `+unconfirmedUnsafeReason+`; retry with allow_unsafe=true`)
+		`stored plan plan_sibling contains unsafe change for table "users": `+unconfirmedUnsafeReason+`. Retry with allow_unsafe=true`)
 	require.NoError(t, rejectUnsafeDDLChangesWithoutOptIn(plan.PlanIdentifier, scope.ddlChanges, storage.ApplyOptions{AllowUnsafe: true}))
 
 	// The shard that materialized the row matches its own counterpart and

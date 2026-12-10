@@ -505,11 +505,11 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 		// and offering the command would contradict that.
 		if !rolloutOptions(data.Details).DeferCutover {
 			sb.WriteString("\n---\n\n")
-			fmt.Fprintf(sb, "SchemaBot will run the cutover for %s next — no action needed.\n", inlineCode(na.Name))
+			fmt.Fprintf(sb, "SchemaBot will run the cutover for %s next — no action needed.\n", ui.CodeSpan(na.Name))
 			return
 		}
 		writeFooterAction(sb,
-			fmt.Sprintf("To run the cutover for %s:", inlineCode(na.Name)),
+			fmt.Sprintf("To run the cutover for %s:", ui.CodeSpan(na.Name)),
 			AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 	case presentation.NextActionResume:
 		writeFooterAction(sb, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
@@ -549,7 +549,7 @@ func writeDeploymentSummaryList(sb *strings.Builder, model presentation.Apply, g
 	sb.WriteString("\n")
 	for _, g := range groups {
 		if len(g.Members) > 1 {
-			fmt.Fprintf(sb, "- %s — %s\n", glyphTag(g.Lead.Emoji, inlineCode(g.Deployment)), groupCountsLabel(model, g))
+			fmt.Fprintf(sb, "- %s — %s\n", glyphTag(g.Lead.Emoji, ui.CodeSpan(g.Deployment)), groupCountsLabel(model, g))
 			continue
 		}
 		d := model.Deployments[g.Members[0]]
@@ -714,7 +714,7 @@ func stripLeadingHeading(body string) string {
 // carrying a backtick or a line break from closing the span it sits in and
 // writing markdown of its own into a comment operators act on.
 func deploymentTag(d presentation.Deployment) string {
-	return glyphTag(d.Emoji, inlineCode(d.Name))
+	return glyphTag(d.Emoji, ui.CodeSpan(d.Name))
 }
 
 // deploymentTagHTML is deploymentTag for a <summary>, which GitHub reads as

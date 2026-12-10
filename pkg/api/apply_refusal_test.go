@@ -153,7 +153,7 @@ func TestApplyHandler_UnsafePlanWithoutOptInIsBadRequest(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, status)
 		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, resp.ErrorCode)
-		assert.Equal(t, `apply rejected: stored plan plan-1 contains unsafe change for table "legacy_users": DROP TABLE removes all data; retry with allow_unsafe=true`, resp.Error)
+		assert.Equal(t, `apply rejected: stored plan plan-1 contains unsafe change for table "legacy_users": DROP TABLE removes all data. Retry with allow_unsafe=true`, resp.Error)
 		assert.Nil(t, applies.apply, "an unconsented unsafe change must not store an apply")
 		assert.Empty(t, tasks.tasks)
 		assert.Equal(t, map[string]int64{"rejected": 1}, outcomes.statuses(t), "a refusal is counted apart from server errors")
@@ -171,7 +171,7 @@ func TestApplyHandler_UnsafePlanWithoutOptInIsBadRequest(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, status)
 		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, resp.ErrorCode)
-		assert.Equal(t, `apply rejected: stored plan plan-1 contains an unsafe VSchema change in namespace "testdb": removing vindex email_idx changes query routing; retry with allow_unsafe=true`, resp.Error)
+		assert.Equal(t, `apply rejected: stored plan plan-1 contains an unsafe VSchema change in namespace "testdb": removing vindex email_idx changes query routing. Retry with allow_unsafe=true`, resp.Error)
 		assert.Nil(t, applies.apply, "an unconsented unsafe VSchema change must not store an apply")
 		assert.Empty(t, tasks.tasks)
 	})
@@ -254,7 +254,7 @@ func TestApplyHandler_MemberPlanRefusalsAreClientErrors(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, status)
 		assert.Equal(t, apitypes.ErrCodeUnsafeOptInRequired, resp.ErrorCode)
-		assert.Equal(t, `apply rejected: rollout member eu/testapp-002: stored plan plan-second contains unsafe change for table "legacy_orders": DROP TABLE removes all data; retry with allow_unsafe=true`, resp.Error)
+		assert.Equal(t, `apply rejected: rollout member eu/testapp-002: stored plan plan-second contains unsafe change for table "legacy_orders": DROP TABLE removes all data. Retry with allow_unsafe=true`, resp.Error)
 		assert.Nil(t, applies.apply, "an unconsented unsafe member plan must not store an apply")
 		assert.Empty(t, tasks.tasks)
 		fields := memberRefusalLogFields(t, logs)
@@ -339,7 +339,7 @@ var errDriverStorage = errors.New("Error 1205 (HY000): Lock wait timeout exceede
 // rather than as a request it has to change. The response is a fixed line
 // naming the plan; the SQL driver's text stays in the server log.
 func TestApplyHandler_StorageFailureStaysServerError(t *testing.T) {
-	const wantMessage = "apply failed: storage error while queueing plan plan-1; see server logs and check for a stored apply before retrying"
+	const wantMessage = "apply failed: storage error while queueing plan plan-1. See server logs and check for a stored apply before retrying"
 
 	// The server log carries what the response withholds: the SQL driver's
 	// text, and the identifiers that tie the failed attempt to its plan, its
@@ -402,7 +402,7 @@ func TestApplyHandler_StorageFailureStaysServerError(t *testing.T) {
 		status, resp := postApplyForRefusal(t, svc, `{"plan_id":"plan-primary","environment":"production","renders_rollout":true}`)
 		assert.Equal(t, http.StatusInternalServerError, status)
 		assert.Equal(t, apitypes.ErrCodeStorageError, resp.ErrorCode)
-		assert.Equal(t, "apply failed: storage error while queueing plan plan-primary; see server logs and check for a stored apply before retrying", resp.Error)
+		assert.Equal(t, "apply failed: storage error while queueing plan plan-primary. See server logs and check for a stored apply before retrying", resp.Error)
 		assert.Nil(t, applies.apply)
 
 		_, _, err := svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-primary", Environment: "production", RendersRollout: true})

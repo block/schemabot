@@ -19,7 +19,9 @@ var errCloseCleanupGitHubUnavailable = errors.New("close cleanup could not read 
 
 // closedPRLiveReadError is a failed live read of a closed PR's state. Close
 // cleanup never releases a lock or deletes check state on one, because it
-// cannot tell whether the PR reopened.
+// cannot tell whether the PR reopened. That includes a 404: GitHub answers 404
+// both for a PR or repository that no longer exists and for one the App can no
+// longer read, so a 404 cannot tell a deleted PR from a reopened one.
 type closedPRLiveReadError struct {
 	repo string
 	pr   int
@@ -32,33 +34,6 @@ func (e *closedPRLiveReadError) Error() string {
 
 func (e *closedPRLiveReadError) Unwrap() error {
 	return e.err
-}
-
-// closedPRLiveReadFailed answers prStillClosed when the live read of the PR
-// failed. When GitHub says the pull request or its repository no longer
-// exists, or that the App's installation no longer exists, the PR can never
-// reopen under this repository and installation, so cleanup proceeds as for
-// a closed PR. Any other failure leaves the PR's state unknown and is
-// returned, so cleanup releases and deletes nothing.
-func (h *Handler) closedPRLiveReadFailed(repo string, pr int, installationID int64, err error) (bool, error) {
-	if gone, reason := closedPRIsGone(err); gone {
-		h.logger.Warn("PR close cleanup proceeds without the live PR state because GitHub no longer has the PR where it can reopen",
-			"repo", repo, "pr", pr, "installation_id", installationID, "reason", reason, "error", err)
-		return true, nil
-	}
-	return false, &closedPRLiveReadError{repo: repo, pr: pr, err: err}
-}
-
-// closedPRIsGone reports whether a failed live read of a closed PR means the
-// PR can no longer reopen, and why.
-func closedPRIsGone(err error) (bool, string) {
-	if ghclient.IsNotFoundError(err) {
-		return true, "the pull request or its repository is not found"
-	}
-	if status, ok := ghclient.InstallationTokenStatus(err); ok && status == http.StatusNotFound {
-		return true, "the GitHub App installation is not found"
-	}
-	return false, ""
 }
 
 // closeCleanupGitHubUnavailable reports whether close cleanup failed only
@@ -83,6 +58,38 @@ func closeCleanupGitHubUnavailable(err error) bool {
 		return status >= http.StatusInternalServerError || status == http.StatusTooManyRequests
 	}
 	return false
+}
+
+// errCloseCleanupPRNotFound marks a close cleanup whose live read of the PR
+// got a 404 for the PR or its repository. Cleanup released nothing (see
+// closedPRLiveReadError). The durable driver retries such a delivery without
+// spending an attempt while it is young (see closeCleanupWaitsForNotFound),
+// so a passing 404 cannot use up the attempts of a delivery whose lock it
+// holds.
+var errCloseCleanupPRNotFound = errors.New("close cleanup got a 404 for the live PR, so it cannot tell whether the PR reopened")
+
+// closeCleanupPRNotFound reports whether close cleanup failed only because
+// GitHub answered its live read of the PR with a 404 for the PR or its
+// repository, which can pass, such as during a permission fault on a private
+// repository. A 404 when minting the installation token is not one: it means
+// the installation the delivery names is gone, which no retry of the
+// delivery can change, so it is charged like any other rejected read.
+func closeCleanupPRNotFound(err error) bool {
+	var readErr *closedPRLiveReadError
+	if !errors.As(err, &readErr) {
+		return false
+	}
+	return ghclient.IsNotFoundError(readErr.err)
+}
+
+// closeCleanupWaitsForNotFound reports whether a close delivery whose live
+// read got a 404 goes back to the inbox without spending an attempt: it does
+// while the delivery is within unchargedRefusalWindow of being received, as
+// for a GitHub outage. After the window each 404 is charged like any other
+// failure, so a PR that is really gone still ends the delivery, and its lock
+// stays held for the operator.
+func closeCleanupWaitsForNotFound(retry bool, processErr error, event *storage.WebhookEvent, now time.Time) bool {
+	return retry && errors.Is(processErr, errCloseCleanupPRNotFound) && refusalIsUncharged(event, now)
 }
 
 // closeCleanupWaitsForGitHub reports whether a close delivery that could not

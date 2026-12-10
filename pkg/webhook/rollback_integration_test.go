@@ -1076,7 +1076,7 @@ func TestE2EApplyRejectedWhenPendingRollbackPlanUnreadable(t *testing.T) {
 	sendComment("schemabot apply -e staging")
 	refusal := awaitCommentContaining(t, result, "pending rollback. The apply was rejected")
 	assert.Contains(t, refusal, "SchemaBot could not check this PR")
-	assert.Contains(t, refusal, "retry the command")
+	assert.Contains(t, refusal, "Retry the command")
 
 	lock, err := svc.Storage().Locks().Get(ctx, dbName, "mysql")
 	require.NoError(t, err)

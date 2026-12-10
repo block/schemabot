@@ -150,7 +150,7 @@ func TestEngineApplyPartitionedIndexBuildRefusesAPlainTable(t *testing.T) {
 	assert.Equal(t, engine.StateFailed, progress.State)
 	assert.Equal(t, "refused", progress.Metadata["phase"])
 	assert.False(t, progress.Retryable)
-	assert.Equal(t, `"events" is no longer partitioned, so the index planned for its partitions was not built; re-plan against the current schema`, progress.ErrorMessage)
+	assert.Equal(t, `"events" is no longer partitioned, so the index planned for its partitions was not built. Re-plan against the current schema`, progress.ErrorMessage)
 
 	var exists bool
 	require.NoError(t, db.QueryRowContext(t.Context(),
@@ -189,9 +189,9 @@ func TestEngineApplyPartitionedUniqueIndexOnDuplicateRowsRemovesEveryIndexTheBui
 	// build gave the partition's index, and the partition whose rows to
 	// correct.
 	assert.Regexp(t, `^index "public"\."ledger_ref_key" on partition "ledger_2026" was not built: rows duplicate its key \(23505\), `+
-		`and the build removed every index it had made, so no partition created later inherits it; list them with `+
+		`and the build removed every index it had made, so no partition created later inherits it. List them with `+
 		"`"+`SELECT ref, day, count\(\*\) FROM public\.ledger WHERE ref IS NOT NULL AND day IS NOT NULL `+
-		`GROUP BY 1, 2 HAVING count\(\*\) > 1 LIMIT 20`+"`; correct the rows, then re-run$", progress.ErrorMessage)
+		`GROUP BY 1, 2 HAVING count\(\*\) > 1 LIMIT 20`+"`. Correct the rows, then re-run$", progress.ErrorMessage)
 	assertNoInvalidIndexOn(t, db, "ledger_2026")
 
 	_, err = db.ExecContext(t.Context(), "INSERT INTO public.ledger (ref, day) VALUES ('c', '2026-04-01'), ('c', '2026-04-01')")
