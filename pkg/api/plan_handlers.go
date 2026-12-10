@@ -1219,7 +1219,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 		NarrowedTo:      narrowedTo,
 	}
 	if client.IsRemote() {
-		if err := s.refuseOversizedApplyRequest(req, resp, route); err != nil {
+		if err := s.refuseOversizedApplyRequest(req, resp.PlanId, resp.Changes, resp.Shards, route); err != nil {
 			span.RecordError(err)
 			span.SetStatus(otelcodes.Error, "apply request over the size limit")
 			return nil, nil, err

@@ -301,6 +301,20 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 				results[i].Err = err
 				return nil
 			}
+			// And so must a member whose apply request its data plane would
+			// refuse as over the size limit, so review refuses it rather than
+			// the approved apply failing at dispatch.
+			if err := s.refuseMemberOversizedApplyRequest(req, target, schemaFiles, resp, directExecution); err != nil {
+				s.logger.Warn("plan deployment diff would produce an apply request over the size limit; deployment will block the review rollup",
+					"database", req.Database,
+					"environment", req.Environment,
+					"deployment", target.Deployment,
+					"target", target.Target,
+					"error", err)
+				metrics.RecordDeploymentDiff(gctx, req.Database, target.Deployment, req.Environment, "errored")
+				results[i].Err = err
+				return nil
+			}
 			results[i].Engine = resp.Engine
 			results[i].Changes = resp.Changes
 			results[i].Shards = resp.Shards
@@ -424,6 +438,32 @@ func (s *Service) planDeploymentDiff(ctx context.Context, req PlanRequest, targe
 		return nil, fmt.Errorf("plan diff on deployment %q target %q: %w", target.Deployment, target.Target, err)
 	}
 	return resp, nil
+}
+
+// refuseMemberOversizedApplyRequest holds a rollout member's diff to the size
+// refusal the primary's plan gets. The member's diff becomes the plan its
+// operation is dispatched with, to its own deployment, so a member whose apply
+// request is over that data plane's limit would pass review and fail only when
+// the approved apply reached it. Only a remote data plane is held to the limit,
+// as for the primary. The member's plan identifier is minted only when it is
+// stored, so it is measured under a freshly minted one of the same length.
+func (s *Service) refuseMemberOversizedApplyRequest(req PlanRequest, target routing.ExecutionTarget, schemaFiles map[string]*ternv1.SchemaFiles, resp *ternv1.PlanDiffResponse, directExecution *storage.DirectExecutionPolicy) error {
+	client, err := s.TernClient(target.Deployment, req.Environment)
+	if err != nil {
+		return fmt.Errorf("tern client for deployment %q environment %q: %w", target.Deployment, req.Environment, err)
+	}
+	if !client.IsRemote() {
+		return nil
+	}
+	memberReq := req
+	memberReq.SchemaFiles = schemaFiles
+	route := storedPlanRoute{
+		DatabaseType:    target.DatabaseType,
+		Deployment:      target.Deployment,
+		Target:          target.Target,
+		DirectExecution: resolvedDirectExecution(directExecution),
+	}
+	return s.refuseOversizedApplyRequest(memberReq, engine.NewPlanID(), resp.Changes, resp.Shards, route)
 }
 
 // refuseMemberWithheldDrops holds a rollout member's diff to the refusal the

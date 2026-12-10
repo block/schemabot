@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,5 +86,63 @@ func TestExecutePlan_RefusesPlanWhoseApplyRequestIsOverTheLimit(t *testing.T) {
 		plans, err := plan(t, false, fits-1)
 		require.NoError(t, err, "a local apply is never sent over gRPC")
 		require.NotNil(t, plans.created)
+	})
+}
+
+// A rollout member's diff becomes the plan its own apply is dispatched with, to
+// its own data plane, so a member whose apply request would be over the limit
+// is refused while the plan is under review, the same way the primary is. The
+// member is errored with the refusal's text, so the rollup blocks and the
+// member is never stored. A member whose request fits exactly is planned as
+// usual, and a member on a local data plane is not held to the limit.
+func TestPlanDeploymentDiffs_RefusesMemberWhoseApplyRequestIsOverTheLimit(t *testing.T) {
+	const ddl = "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"
+	primaryPlan := &ternv1.PlanResponse{PlanId: "plan_eu", Engine: ternv1.Engine_ENGINE_SPIRIT, Changes: alterUsersDiff(ddl).Changes}
+	diff := func(t *testing.T, remote bool, limit int) DeploymentPlanDiff {
+		t.Helper()
+		us := &mockTernClient{isRemote: remote, planDiffResp: alterUsersDiff(ddl)}
+		svc := twoDeploymentService(t, &mockTernClient{isRemote: true}, us)
+		svc.maxApplyRequestBytes = limit
+		results, err := svc.PlanDeploymentDiffs(t.Context(), planDiffReq(t), primaryPlan, productionMember("eu"), productionTargets(t, svc))
+		require.NoError(t, err, "a refused member does not abort the rollup")
+		require.Len(t, results, 2)
+		require.NoError(t, results[0].Err, "the primary's plan is not measured here")
+		assert.Equal(t, "us", results[1].Deployment)
+		return results[1]
+	}
+
+	// The member's request size, read from a refusal at a limit nothing fits,
+	// so each case sits exactly on one side of the limit.
+	calibration := diff(t, true, tern.ApplyDispatchReserveBytes+1)
+	require.Error(t, calibration.Err)
+	var size int
+	_, err := fmt.Sscanf(calibration.Err.Error(), "An apply of this plan would be refused: its schema files and changes come to %d bytes", &size)
+	require.NoError(t, err, "the refusal states the request's size: %v", calibration.Err)
+	require.Greater(t, size, len(ddl)+len(planDiffReq(t).SchemaFiles["testapp"].Files["users.sql"]), "the request carries the member's schema files and its change")
+	fits := size + tern.ApplyDispatchReserveBytes
+
+	t.Run("one byte over the limit", func(t *testing.T) {
+		member := diff(t, true, fits-1)
+		require.Error(t, member.Err)
+		assert.True(t, engine.IsPlanRefused(member.Err))
+		detail, ok := MemberRefusalDetail(member.Err)
+		require.True(t, ok, "the CLI and the PR show the member as refused, with the refusal's text")
+		// The detail is clamped to one line, so only its opening is pinned.
+		assert.True(t, strings.HasPrefix(detail, fmt.Sprintf(
+			"refused: An apply of this plan would be refused: its schema files and changes come to %d bytes, and the data plane accepts at most %d bytes per apply request",
+			size, fits-1)), detail)
+		assert.Nil(t, member.Changes, "a refused member carries no changes to stage")
+	})
+
+	t.Run("exactly at the limit", func(t *testing.T) {
+		member := diff(t, true, fits)
+		require.NoError(t, member.Err)
+		require.Len(t, member.Changes, 1)
+	})
+
+	t.Run("local data plane", func(t *testing.T) {
+		member := diff(t, false, fits-1)
+		require.NoError(t, member.Err, "a local apply is never sent over gRPC")
+		require.Len(t, member.Changes, 1)
 	})
 }
