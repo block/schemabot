@@ -111,6 +111,16 @@ func logRecordExists(t *testing.T, db *sql.DB, quarantineTable string) bool {
 	return n > 0
 }
 
+// recordedStatus reads the status the quarantine log records for the copy
+// named quarantineTable.
+func recordedStatus(t *testing.T, db *sql.DB, quarantineTable string) string {
+	t.Helper()
+	var state sql.NullString
+	require.NoError(t, db.QueryRowContext(t.Context(),
+		"SELECT "+statusColumn+" FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?", quarantineTable).Scan(&state))
+	return state.String
+}
+
 func restoredNote(t *testing.T, db *sql.DB, schema, table string) string {
 	t.Helper()
 	var note string
@@ -128,8 +138,9 @@ func refusedCopy(t *testing.T, err error) Copy {
 
 // An operator restores a drop on a server that holds two targets' schemas.
 // The check lists both copies and changes nothing. The restore then brings
-// both tables back under their own names with their rows, and deletes their
-// quarantine log records, so the quarantine no longer lists them.
+// both tables back under their own names with their rows, and marks their
+// quarantine log records restored, so the quarantine no longer lists them and
+// a retry can tell they were restored.
 func TestRestoreChecksThenRenamesEveryCopyOfTheDrop(t *testing.T) {
 	db := setupCleanerTest(t)
 	dropID, copies := quarantineDrop(t, db, "restore_orders", "restore_eu", "restore_us")
@@ -155,11 +166,70 @@ func TestRestoreChecksThenRenamesEveryCopyOfTheDrop(t *testing.T) {
 	for schema, table := range copies {
 		assert.Equal(t, "kept in "+schema, restoredNote(t, db, schema, "restore_orders"), "the restored table keeps its rows")
 		assert.False(t, tableExists(t, db, Database, table), "the copy left the quarantine")
-		assert.False(t, logRecordExists(t, db, table), "the record of the restored copy is deleted")
+		assert.Equal(t, statusRestored, recordedStatus(t, db, table), "the record says the copy was restored")
 	}
 	listed, err := List(t.Context(), db)
 	require.NoError(t, err)
 	assert.Empty(t, listed)
+
+	retried, err := checkThenRestore(t, db, restoreRequest(dropID))
+	require.NoError(t, err, "a retry after a lost response finds the drop restored")
+	assert.Empty(t, retried.Copies, "a retry renames nothing")
+	assert.ElementsMatch(t, req.Tables, copyTables(retried.AlreadyRestored))
+}
+
+// A target renamed a copy back and then stopped before it marked the record,
+// so the record still says restoring, the copy is gone, and the source table
+// is back. A check reports the copy as already restored and changes nothing,
+// and the restore marks the record restored. A record that says restoring
+// while its copy is still quarantined is a rename that did not land, and the
+// restore renames that copy.
+func TestRestoreReadsARenameThatLandedBeforeItsMark(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, copies := quarantineDrop(t, db, "restore_landed", "restore_eu", "restore_us")
+	landed, pending := copies["restore_eu"], copies["restore_us"]
+	for _, table := range []string{landed, pending} {
+		_, err := db.ExecContext(t.Context(),
+			"UPDATE `"+Database+"`.`"+LogTable+"` SET "+statusColumn+" = ? WHERE quarantine_table = ?", statusRestoring, table)
+		require.NoError(t, err)
+	}
+	_, err := db.ExecContext(t.Context(), fmt.Sprintf("RENAME TABLE `%s`.`%s` TO `restore_eu`.`restore_landed`", Database, landed))
+	require.NoError(t, err)
+
+	req := restoreRequest(dropID)
+	req.CheckOnly = true
+	checked, err := Restore(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.Equal(t, []string{pending}, copyTables(checked.Copies))
+	assert.Equal(t, []string{landed}, copyTables(checked.AlreadyRestored))
+	assert.Equal(t, statusRestoring, recordedStatus(t, db, landed), "a check writes nothing")
+
+	req.CheckOnly = false
+	req.Tables = copyTables(checked.Copies)
+	result, err := Restore(t.Context(), db, slog.Default(), req)
+	require.NoError(t, err)
+	assert.Equal(t, []string{pending}, copyTables(result.Copies))
+	assert.Equal(t, []string{landed}, copyTables(result.AlreadyRestored))
+	assert.Equal(t, statusRestored, recordedStatus(t, db, landed))
+	assert.Equal(t, statusRestored, recordedStatus(t, db, pending))
+	assert.Equal(t, "kept in restore_eu", restoredNote(t, db, "restore_eu", "restore_landed"))
+	assert.Equal(t, "kept in restore_us", restoredNote(t, db, "restore_us", "restore_landed"))
+}
+
+// A record that says restoring whose copy is gone without its source table
+// coming back was lost outside a restore. The restore does not report it
+// restored, so the operator is told no copy is left.
+func TestRestoreDoesNotReportACopyLostOutsideARestore(t *testing.T) {
+	db := setupCleanerTest(t)
+	dropID, copies := quarantineDrop(t, db, "restore_lost", "testdb")
+	_, err := db.ExecContext(t.Context(),
+		"UPDATE `"+Database+"`.`"+LogTable+"` SET "+statusColumn+" = ? WHERE quarantine_table = ?", statusRestoring, copies["testdb"])
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), fmt.Sprintf("DROP TABLE `%s`.`%s`", Database, copies["testdb"]))
+	require.NoError(t, err)
+
+	_, err = checkThenRestore(t, db, restoreRequest(dropID))
+	require.ErrorIs(t, err, ErrCopyNotFound)
 }
 
 // A target with schema overrides restores only into the schemas it serves. A
@@ -245,6 +315,29 @@ func TestRestoreRefusals(t *testing.T) {
 		assert.False(t, tableExists(t, db, "testdb", "restore_twice"))
 	})
 
+	t.Run("one schema holds two copies with another schema's copy between them", func(t *testing.T) {
+		db := setupCleanerTest(t)
+		// An earlier attempt of the apply left a copy from restore_us, then
+		// the drop moved restore_eu's table and restore_us's again, so the
+		// copies' names sort us, eu, us.
+		earlier := time.Now().UTC().Add(-time.Hour)
+		createRestoreSchema(t, db, "restore_us")
+		stale := createQuarantinedTable(t, db, "restore_split", earlier)
+		dropID, copies := quarantineDrop(t, db, "restore_split", "restore_eu", "restore_us")
+		_, err := RecordQuarantines(t.Context(), db, slog.Default(), "apply-restore", []QuarantinedTable{{
+			SchemaName: "restore_us", TableName: "restore_split", QuarantineTable: stale, DropID: dropID,
+		}}, earlier)
+		require.NoError(t, err)
+		require.Less(t, stale, copies["restore_eu"])
+		require.Less(t, copies["restore_eu"], copies["restore_us"])
+
+		_, err = checkThenRestore(t, db, restoreRequest(dropID))
+		require.ErrorIs(t, err, ErrDuplicateCopies)
+		assert.Equal(t, "restore_us", refusedCopy(t, err).SourceSchema)
+		assert.False(t, tableExists(t, db, "restore_us", "restore_split"), "the stale copy is not restored")
+		assert.False(t, tableExists(t, db, "restore_eu", "restore_split"))
+	})
+
 	t.Run("a source schema is gone", func(t *testing.T) {
 		db := setupCleanerTest(t)
 		dropID, copies := quarantineDrop(t, db, "restore_t", "restore_gone_schema")
@@ -268,7 +361,7 @@ func TestRestoreRefusals(t *testing.T) {
 		conn, err := db.Conn(t.Context())
 		require.NoError(t, err)
 		defer utils.CloseAndLog(conn)
-		lockName := targetLockName(Target{Database: req.Database, Environment: req.Environment})
+		lockName := serverLockName
 		acquired, err := namedlock.MySQL{}.Acquire(t.Context(), conn, lockName, 0)
 		require.NoError(t, err)
 		require.True(t, acquired, "the cleaner holds the lock")
@@ -324,6 +417,7 @@ func TestRestoreStopsAtAFailedRenameAndARetryFinishes(t *testing.T) {
 	retried, err := checkThenRestore(t, db, restoreRequest(dropID))
 	require.NoError(t, err)
 	assert.Equal(t, []string{last}, copyTables(retried.Copies))
+	assert.Equal(t, []string{first}, copyTables(retried.AlreadyRestored), "the retry reports the copy the first restore renamed")
 	for schema := range copies {
 		assert.True(t, tableExists(t, db, schema, "restore_halves"))
 	}

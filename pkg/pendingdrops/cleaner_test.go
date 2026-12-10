@@ -151,7 +151,7 @@ func TestCleaner_ReleaseIsBoundedAndSurvivesCancellation(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		cleaner.releaseCleanupLock(ctx, target, nil, targetLockName(target))
+		cleaner.releaseCleanupLock(ctx, target, nil, serverLockName)
 	}()
 	select {
 	case <-done:
@@ -164,7 +164,7 @@ func TestCleaner_ReleaseIsBoundedAndSurvivesCancellation(t *testing.T) {
 	assert.NoError(t, locker.releaseCtxErr, "the release must not inherit the pass's cancellation")
 	assert.Contains(t, logs.String(), "failed to release pending drops cleanup lock")
 	assert.Contains(t, logs.String(), context.DeadlineExceeded.Error())
-	assert.Contains(t, logs.String(), targetLockName(target))
+	assert.Contains(t, logs.String(), serverLockName)
 }
 
 // notHeldLocker is a namedlock.Locker whose Release answers that the session
@@ -192,10 +192,10 @@ func TestCleaner_ReleaseWarnsWhenTheLockWasNotHeld(t *testing.T) {
 	cleaner := NewCleaner(nil, DefaultRetention, false, slog.New(slog.NewTextHandler(&logs, nil)))
 	target := Target{Database: "testdb", Environment: "staging", Locker: notHeldLocker{}}
 
-	cleaner.releaseCleanupLock(t.Context(), target, nil, targetLockName(target))
+	cleaner.releaseCleanupLock(t.Context(), target, nil, serverLockName)
 
 	assert.Contains(t, logs.String(), "no longer held at release")
-	assert.Contains(t, logs.String(), targetLockName(target))
+	assert.Contains(t, logs.String(), serverLockName)
 	assert.NotContains(t, logs.String(), "failed to release")
 	assert.NotContains(t, logs.String(), context.DeadlineExceeded.Error())
 }

@@ -87,11 +87,25 @@ func TestGRPCClientRestorePendingDrop(t *testing.T) {
 		require.ErrorIs(t, err, ErrPendingDropRestoreUnimplemented)
 		assert.NotErrorIs(t, err, ErrPendingDropsUnsupported)
 	})
-	t.Run("a failed restore is asked once", func(t *testing.T) {
-		answering := &pendingDropRestoringClient{err: errors.New("rename timed out")}
+	t.Run("a retry reports the copies an earlier restore renamed back", func(t *testing.T) {
+		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
+			AlreadyRestored: []*ternv1.PendingDropCopy{{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"}},
+		}}
+		client := newRetryTestClient(t, NewServer(answering, logger))
+		resp, err := client.RestorePendingDrop(t.Context(), req)
+		require.NoError(t, err)
+		assert.Equal(t, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED, resp.GetRefusal())
+		assert.Empty(t, resp.GetCopies())
+		require.Len(t, resp.GetAlreadyRestored(), 1)
+		assert.Equal(t, "20261208143022123_users", resp.GetAlreadyRestored()[0].GetTable())
+	})
+	t.Run("a failed restore is asked once and names no infrastructure", func(t *testing.T) {
+		answering := &pendingDropRestoringClient{err: errors.New("rename on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		_, err := client.RestorePendingDrop(t.Context(), req)
-		require.ErrorContains(t, err, "rename timed out")
+		require.ErrorContains(t, err, "restore pending drop failed; see data plane logs")
+		assert.NotContains(t, err.Error(), "10.0.4.17")
+		assert.NotContains(t, err.Error(), "Access denied")
 		assert.Equal(t, 1, answering.calls)
 	})
 }
@@ -130,11 +144,18 @@ func TestLocalClientRestorePendingDropRefusesOtherTypes(t *testing.T) {
 	}
 }
 
-// With schema overrides, a restore covers only the physical schemas the
-// overrides map to, since the quarantine log proves where a copy came from,
-// not that this target may write there. Without them it covers every schema.
+// A restore covers only the schemas the target serves, since the quarantine
+// log proves where a copy came from, not that this target may write there.
+// With schema overrides those are the physical schemas the overrides map to,
+// and a target whose DSN names its database serves that database alone.
 func TestLocalClientRestoreSchemas(t *testing.T) {
 	client := newResolveTestClient(storage.DatabaseTypeMySQL, "unused", map[string]string{"shop_archive": "shop_eu_archive", "shop": "shop_eu"})
-	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, client.restoreSchemas())
-	assert.Nil(t, newResolveTestClient(storage.DatabaseTypeMySQL, "unused", nil).restoreSchemas())
+	schemas, err := client.restoreSchemas(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, schemas)
+
+	bound := newResolveTestClient(storage.DatabaseTypeMySQL, "tern:secret@tcp(127.0.0.1:3306)/shop_eu", nil)
+	schemas, err = bound.restoreSchemas(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"shop_eu"}, schemas)
 }
