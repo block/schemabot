@@ -251,7 +251,7 @@ any size, so the size limit does not apply to them.
 | `DROP COLUMN`, `DROP DEFAULT`, `DROP NOT NULL`, `DROP CONSTRAINT` | Always |
 
 The plan comment and `schemabot plan` mark a change made only of these with
-`ℹ️ Changes the catalog only; no table rewrite.` beneath it.
+`ℹ️ Changes the catalog only. The table is not rewritten.` beneath it.
 
 A change SchemaBot runs in several steps, such as a `NOT NULL` or a foreign
 key added through a validation, shows as one SQL block holding every step in
@@ -349,12 +349,10 @@ storage:
 - **Targets.** A transaction-mode or statement-mode pooler can move a schema
   change's session settings, such as its `statement_timeout`, onto another
   client's backend. SchemaBot refuses such a target when it plans or pulls,
-  and says which endpoint to use instead. A PgBouncer in session mode also
-  needs `lock_timeout`, `statement_timeout` and `extra_float_digits` in its
-  `ignore_startup_parameters`, and `IntervalStyle` too before PgBouncer 1.20.
-  Without them it refuses SchemaBot's login. A PgBouncer in transaction mode
-  with its defaults refuses the login the same way, so the refusal names both
-  fixes: the settings for a session-mode pooler, the endpoint for any other.
+  and says which endpoint to use instead. A PgBouncer in session mode needs no
+  change to its `ignore_startup_parameters`: when it refuses a setting
+  SchemaBot sends at login, SchemaBot logs in again without it and sets it
+  once connected.
 - **Storage.** SchemaBot coordinates its instances with session-scoped
   advisory locks, so it refuses to start on a pooled storage DSN. See
   [SchemaBot storage](#schemabot-storage).
@@ -2106,4 +2104,5 @@ A declined operation is refused at one of two layers:
 | `engine.CancelledResumeStateReclaimer.ReclaimCancelledResumeState` | Not applicable; not implemented | Each statement runs in this process against the target directly; nothing is set up in a remote service ahead of the work that owns its teardown, so a cancel that lands between drives finds no stored resume state naming work to reclaim. | [`pkg/engine/engine.go`](../pkg/engine/engine.go), [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go) |
 | `engine.ControlResumeValidator.ValidateControlResumeState` | Not applicable; not implemented | Control requests use `ResumeState.MigrationContext` only as the in-memory apply key and have no opaque, operation-specific remote state to validate. | [`pkg/engine/postgres/apply.go`](../pkg/engine/postgres/apply.go), [`pkg/engine/postgres/cancel.go`](../pkg/engine/postgres/cancel.go) |
 | `engine.ShardKeyedPlanning.PlansEachShard` | Not applicable; not implemented | A PostgreSQL target is not sharded, so its tasks carry no shard and the plan never needs to speak for one. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
+| `engine.ShardSubsetApply.AppliesShardSubsets` | Not applicable; not implemented | A PostgreSQL target is not sharded, so there is no subset of shards to apply a plan to first. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |
 | `engine.TargetDrainer.DrainTargetContext` | Not applicable; not implemented | The PostgreSQL engine tracks its in-flight work as a whole, so a drive waits for all of it through `DrainContext`. | [`pkg/engine/engine.go`](../pkg/engine/engine.go) |

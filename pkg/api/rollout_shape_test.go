@@ -44,7 +44,7 @@ func TestRefuseUnsupportedRolloutShape(t *testing.T) {
 			targets:      []routing.ExecutionTarget{target("eu", "orders-001"), target("eu", "orders-002"), target("eu", "orders-003")},
 			deferCutover: true,
 			refusal:      RolloutDeferCutoverRefused,
-			message:      "testapp/production rolls out to 3 targets, and --defer-cutover is not supported on an apply to more than one target; apply again without --defer-cutover, or apply one target with --target",
+			message:      "testapp/production rolls out to 3 targets, and --defer-cutover is not supported on an apply to more than one target. Apply again without --defer-cutover, or apply one target with --target",
 		},
 		{
 			name:         "deployments that each address one target defer cutover",
@@ -99,7 +99,7 @@ func TestApplyHandler_MultiTargetDeferCutoverIsRefused(t *testing.T) {
 
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Equal(t, apitypes.ErrCodeInvalidRequest, resp.ErrorCode)
-	assert.Equal(t, "apply rejected: testapp/production rolls out to 2 targets, and --defer-cutover is not supported on an apply to more than one target; apply again without --defer-cutover, or apply one target with --target", resp.Error)
+	assert.Equal(t, "apply rejected: testapp/production rolls out to 2 targets, and --defer-cutover is not supported on an apply to more than one target. Apply again without --defer-cutover, or apply one target with --target", resp.Error)
 	assert.Nil(t, applies.apply, "a refused rollout shape must not store an apply")
 	assert.Empty(t, tasks.tasks)
 	assert.Equal(t, map[string]int64{"rejected": 1}, outcomes.statuses(t), "a refusal is counted apart from server errors")

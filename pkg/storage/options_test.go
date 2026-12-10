@@ -29,3 +29,31 @@ func TestBuildOptions_MaxDriversPerApply(t *testing.T) {
 		})
 	}
 }
+
+// A narrowing is judged against the shards a plan changes: a shard with no
+// changes of its own is not one it changes, and naming every changing shard
+// leaves none for later.
+func TestShardsOutsideChanges(t *testing.T) {
+	change := []TableChange{{Table: "users", Operation: "alter"}}
+	shards := []ShardPlan{
+		{Namespace: "app", Shard: "-80", Changes: change},
+		{Namespace: "app", Shard: "80-c0", Changes: change},
+		{Namespace: "app", Shard: "c0-"},
+	}
+
+	unchanged, namesEvery := ShardsOutsideChanges(shards, []string{"-80"})
+	assert.Empty(t, unchanged)
+	assert.False(t, namesEvery)
+
+	unchanged, namesEvery = ShardsOutsideChanges(shards, []string{"80-c0", "-80", "-80"})
+	assert.Empty(t, unchanged)
+	assert.True(t, namesEvery, "repeats count once")
+
+	unchanged, namesEvery = ShardsOutsideChanges(shards, []string{"c0-", "-80", "zz"})
+	assert.Equal(t, []string{"c0-", "zz"}, unchanged)
+	assert.False(t, namesEvery)
+
+	unchanged, namesEvery = ShardsOutsideChanges(shards, nil)
+	assert.Empty(t, unchanged)
+	assert.False(t, namesEvery, "no narrowing names no shard")
+}

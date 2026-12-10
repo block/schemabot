@@ -2,6 +2,7 @@ package templates
 
 import (
 	"github.com/block/schemabot/pkg/caller"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // maxCallerNameRunes bounds a person's name in a comment so a long
@@ -19,7 +20,7 @@ const maxCallerNameRunes = 64
 // that it cannot break out of, which also keeps an "@" in it from notifying
 // anyone.
 func CallerMarkdown(storedCaller string) string {
-	return CallerAttribution(storedCaller, inlineCode)
+	return CallerAttribution(storedCaller, ui.CodeSpan)
 }
 
 // CallerAttribution is the one wording every surface uses to say who acted:

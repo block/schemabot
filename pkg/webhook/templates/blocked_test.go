@@ -44,10 +44,10 @@ func TestWriteEngineReasonItem(t *testing.T) {
 	// under its own bullet.
 	sb.Reset()
 	writeEngineReasonItem(&sb, "`users`", engine.JoinBlockedCauses([]string{
-		engine.BlockedCauseWithSteps("a view reads the column; outside SchemaBot, in one transaction:", []string{"Drop the view.", "Change the column."}),
+		engine.BlockedCauseWithSteps("a view reads the column. Outside SchemaBot, in one transaction:", []string{"Drop the view.", "Change the column."}),
 		engine.BlockedCauseWithSteps("a trigger reads the column; outside SchemaBot:", []string{"Change the trigger *first*."}),
 	}))
-	assert.Equal(t, "- `users`: a view reads the column; outside SchemaBot, in one transaction:\n"+
+	assert.Equal(t, "- `users`: a view reads the column. Outside SchemaBot, in one transaction:\n"+
 		"  1. Drop the view.\n"+
 		"  2. Change the column.\n"+
 		"  - a trigger reads the column; outside SchemaBot:\n"+

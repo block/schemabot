@@ -685,6 +685,13 @@ func (c *LocalClient) dispatchScopeForApply(plan *storage.Plan, req *ternv1.Appl
 	if err != nil {
 		return dispatchScope{}, err
 	}
+	if err := refuseDispatchOutsideShardNarrowing(plan, scope); err != nil {
+		c.logger.Warn("Apply: refusing a dispatch the plan's shard narrowing leaves out; dispatch is rejected",
+			"plan_id", plan.PlanIdentifier, "database", c.config.Database, "environment", req.GetEnvironment(),
+			"idempotency_key", req.GetIdempotencyKey(), "shard", scope.shard, "finalizer", scope.finalizer,
+			"narrowed_to_shards", plan.NarrowedToShards, "error", err)
+		return dispatchScope{}, err
+	}
 	if scope.shard == "" {
 		return scope, nil
 	}

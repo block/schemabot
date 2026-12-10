@@ -1,0 +1,163 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// ErrPendingDropLeaseLost reports that a pending drop's lease no longer
+// belongs to the driver that wrote with it: it expired and another driver
+// claimed the drop. The write changed nothing.
+var ErrPendingDropLeaseLost = errors.New("pending drop lease lost")
+
+// PendingDropRequest is the operator request a pending drop holds open.
+type PendingDropRequest string
+
+const (
+	// PendingDropRequestNone means no request is open.
+	PendingDropRequestNone PendingDropRequest = "none"
+	// PendingDropRequestRestore asks the driver to restore every copy.
+	PendingDropRequestRestore PendingDropRequest = "restore"
+)
+
+// PendingDropTargetState is where one copy of a pending drop stands.
+type PendingDropTargetState string
+
+const (
+	// PendingDropTargetExpected is written with the apply, before its DROP
+	// phase runs: the copy is expected but not yet seen on the target.
+	PendingDropTargetExpected PendingDropTargetState = "expected"
+	// PendingDropTargetQuarantined means the target holds the copy.
+	PendingDropTargetQuarantined PendingDropTargetState = "quarantined"
+	// PendingDropTargetNeverMoved means the table never left its source on
+	// this target.
+	PendingDropTargetNeverMoved PendingDropTargetState = "never_moved"
+	// PendingDropTargetRestored means the target renamed the copy back.
+	PendingDropTargetRestored PendingDropTargetState = "restored"
+	// PendingDropTargetDropped means the target dropped the copy past
+	// retention.
+	PendingDropTargetDropped PendingDropTargetState = "dropped"
+	// PendingDropTargetMissing means the target answered and holds no copy,
+	// and its log shows neither a restore nor a drop.
+	PendingDropTargetMissing PendingDropTargetState = "missing"
+)
+
+// PendingDropArm is the kind of work a driver claims a pending drop for.
+type PendingDropArm string
+
+const (
+	// PendingDropArmConfirm claims a drop whose apply has settled, whose
+	// DROP TABLE tasks are terminal, and which still has an expected copy.
+	PendingDropArmConfirm PendingDropArm = "confirm"
+)
+
+// PendingDrop is one table an apply drops, tracked from the apply's admission
+// until every copy of it is settled. It is the unit a driver claims.
+type PendingDrop struct {
+	ID int64
+	// DropIdentifier is the drop ID, the same on every target: see
+	// engine.PendingDropID.
+	DropIdentifier string
+	// ApplyID is applies.id of the apply that drops the table.
+	ApplyID      int64
+	Database     string
+	DatabaseType string
+	Environment  string
+	// SchemaName is the canonical schema the table is dropped from, as the
+	// plan names it. It is empty for an engine whose tables have no schema.
+	SchemaName string
+	TableName  string
+
+	Request     PendingDropRequest
+	RequestedBy string
+	RequestedAt *time.Time
+
+	LeaseOwner     string
+	LeaseToken     string
+	LeaseHeartbeat *time.Time
+
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// LogAttrs returns the triage attributes of a pending drop log line.
+func (d *PendingDrop) LogAttrs() []any {
+	if d == nil {
+		return nil
+	}
+	return []any{
+		"drop_id", d.DropIdentifier,
+		"database", d.Database,
+		"database_type", d.DatabaseType,
+		"environment", d.Environment,
+		"schema", d.SchemaName,
+		"table", d.TableName,
+	}
+}
+
+// PendingDropTarget is one copy of a pending drop: one apply operation's
+// table on one target.
+type PendingDropTarget struct {
+	ID            int64
+	PendingDropID int64
+	// Deployment is the deployment the apply ran this target on, whose
+	// retention and cleanup mode govern the copy.
+	Deployment string
+	Target     string
+	// OperationKey tells apart the operations of a keyed or sharded apply
+	// that run against one target, each on a physical schema of its own.
+	OperationKey string
+	// SourceSchema is the physical schema the copy came from, recorded at
+	// confirm.
+	SourceSchema string
+	// QuarantineTable is the copy's name in the target's quarantine, once
+	// confirmed.
+	QuarantineTable string
+	// QuarantinedAt is the time in the copy's name, once confirmed.
+	QuarantinedAt *time.Time
+	// RetentionSeconds is the deployment's retention as it last reported it.
+	RetentionSeconds int64
+	State            PendingDropTargetState
+	// Outcome is the target's last answer for this copy: a skip reason or a
+	// refusal code.
+	Outcome        string
+	OutcomeAt      *time.Time
+	RecordPrunedAt *time.Time
+
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// PendingDropStore holds the pending drops the admitting plane tracks. Only
+// the plane that admits an apply writes its rows, in the transaction that
+// creates the apply, and a driver changes a drop's target rows only under the
+// drop's lease.
+type PendingDropStore interface {
+	// Get returns the pending drop with dropID, or nil when there is none.
+	Get(ctx context.Context, dropID string) (*PendingDrop, error)
+
+	// ListByApply returns the pending drops of an apply, oldest first.
+	ListByApply(ctx context.Context, applyID int64) ([]*PendingDrop, error)
+
+	// ListTargets returns the copies of a pending drop, in the order they
+	// were written.
+	ListTargets(ctx context.Context, pendingDropID int64) ([]*PendingDropTarget, error)
+
+	// ClaimNext claims one pending drop that arm has work for and no live
+	// lease holds, for owner. It returns nil when there is none.
+	ClaimNext(ctx context.Context, owner string, arm PendingDropArm) (*PendingDrop, error)
+
+	// Heartbeat renews drop's lease. It returns ErrPendingDropLeaseLost when
+	// the lease is no longer drop's.
+	Heartbeat(ctx context.Context, drop *PendingDrop) error
+
+	// Release gives up drop's lease. A lease that is no longer drop's is
+	// left as it is.
+	Release(ctx context.Context, drop *PendingDrop) error
+
+	// UpdateTarget writes target's state, outcome, and confirmed fields under
+	// drop's lease. It returns ErrPendingDropLeaseLost, and changes nothing,
+	// when the lease is no longer drop's.
+	UpdateTarget(ctx context.Context, drop *PendingDrop, target *PendingDropTarget) error
+}
