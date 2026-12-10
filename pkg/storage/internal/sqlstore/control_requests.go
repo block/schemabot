@@ -352,6 +352,11 @@ func recordCommandOnRequest(ctx context.Context, tx *rebindTx, req *storage.Appl
 	if err != nil {
 		return "", fmt.Errorf("read rows recording command %s on %s control request for apply %d: %w", commandID, req.Operation, req.ApplyID, err)
 	}
+	// MySQL counts changed rows, not matched ones, unless the connection sets
+	// clientFoundRows, so a write that leaves the row as it was reports 0.
+	// That never happens here: TakesControlCommand is true only for a command
+	// other than the one recorded, so the metadata always changes, and 0 means
+	// the row moved.
 	if rows != 1 {
 		return "", fmt.Errorf("record command %s on %s control request for apply %d: the request changed under its row lock", commandID, req.Operation, req.ApplyID)
 	}

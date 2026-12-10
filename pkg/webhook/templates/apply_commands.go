@@ -167,7 +167,7 @@ func RenderPRCommandDatabaseNotConfigured(data ActorAuthorizationCommentData) st
 	sb.WriteString("## SchemaBot Command Not Authorized\n\n")
 	writeDBEnvLine(&sb, data.Database, data.Environment)
 	sb.WriteString("\n")
-	fmt.Fprintf(&sb, "`schemabot %s` cannot run because database %s is not configured on this SchemaBot instance.\n\n", data.CommandName, inlineCode(data.Database))
+	fmt.Fprintf(&sb, "`schemabot %s` cannot run because database %s is not configured on this SchemaBot instance.\n\n", data.CommandName, ui.CodeSpan(data.Database))
 	sb.WriteString("Verify the database name, or run the command against the SchemaBot instance that manages this database.\n")
 
 	return offerSupportChannel(sb.String())
@@ -879,10 +879,10 @@ func RenderBaseSchemaFreshnessRejection(data BaseSchemaFreshnessRejectionData) s
 		sb.WriteString("SchemaBot could not verify whether this PR includes the current base branch's schema changes. The apply was rejected to avoid reverting a change that may already be on the base branch.\n\n")
 		sb.WriteString("Retry the command. If verification continues to fail, contact a SchemaBot operator.\n")
 	case data.SharedSchemaPeer != "":
-		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, the schema of %s, which shares a schema with this database. This PR was compared with the older version of it.\n\n", inlineCode(data.SchemaPath), inlineCode(data.SharedSchemaPeer))
+		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, the schema of %s, which shares a schema with this database. This PR was compared with the older version of it.\n\n", ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
 	default:
-		fmt.Fprintf(&sb, "The base branch contains newer changes to the schema directory %s that are not included in this PR. Applying this branch could revert those changes.\n\n", inlineCode(data.SchemaPath))
+		fmt.Fprintf(&sb, "The base branch contains newer changes to the schema directory %s that are not included in this PR. Applying this branch could revert those changes.\n\n", ui.CodeSpan(data.SchemaPath))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
 	}
 
@@ -924,7 +924,7 @@ func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, actio
 func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL string) string {
 	var sb strings.Builder
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
-	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), ui.CodeSpan(database))
 	fmt.Fprintf(&sb, "The %s check is blocking this apply. [Open the %s check](%s) for details.\n", priorEnv, priorEnv, checkURL)
 	return offerSupportChannel(sb.String())
 }
@@ -933,7 +933,7 @@ func RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL st
 func RenderPendingPriorDatabases(database, environment, priorEnv, tenant string, pending []string) string {
 	var sb strings.Builder
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
-	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), inlineCode(database))
+	fmt.Fprintf(&sb, "**%s database requested**: %s\n\n", capitalizeFirst(environment), ui.CodeSpan(database))
 	command := func(name string) string {
 		return AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s -d %s", priorEnv, name), tenant)
 	}

@@ -43,5 +43,5 @@ func TestApplyAdmissionRefusesAnUnreadableExtensionSchemaRecord(t *testing.T) {
 		}}}},
 	})
 	require.Error(t, err)
-	assert.Equal(t, `apply PostgreSQL table "docs": the plan's record of its extension schemas is unreadable; re-plan`, err.Error())
+	assert.Equal(t, `apply PostgreSQL table "docs": the plan's record of its extension schemas is unreadable. Re-plan`, err.Error())
 }

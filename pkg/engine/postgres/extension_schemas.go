@@ -123,7 +123,7 @@ type extensionSchemasChangedError struct {
 }
 
 func (e *extensionSchemasChangedError) Error() string {
-	return fmt.Sprintf("the plan resolved table %q's unqualified names against the extension schemas %s, but the target's search_path now reaches %s; re-plan so the review covers how the names resolve",
+	return fmt.Sprintf("the plan resolved table %q's unqualified names against the extension schemas %s, but the target's search_path now reaches %s. Re-plan so the review covers how the names resolve",
 		e.table, schemaList(e.planned), schemaList(e.live))
 }
 

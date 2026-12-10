@@ -9,10 +9,6 @@ import (
 	"github.com/block/schemabot/pkg/ui"
 )
 
-// rollbackRetryAdvice ends a failure line whose cause may clear on a later
-// attempt.
-const rollbackRetryAdvice = "Run the command again; if it fails again, the SchemaBot server logs have the cause."
-
 // rollbackTerminalAdvice ends a failure line whose cause is the same on every
 // attempt, such as an engine rejection or a deployment the server
 // configuration gets wrong, so running the command again cannot help.
@@ -30,7 +26,7 @@ const msgRollbackConfirmPredatesPlan = "This rollback-confirm was written before
 // "SchemaBot could not ...". The failure's own text goes to the server log, so
 // the line names only the step and what to do next.
 func rollbackNotStartedMessage(failedStep string) string {
-	return fmt.Sprintf("SchemaBot could not %s, so the rollback did not start. %s", failedStep, rollbackRetryAdvice)
+	return fmt.Sprintf("SchemaBot could not %s, so the rollback did not start. %s", failedStep, rerunAdvice)
 }
 
 // rollbackStepFailureMessage is rollbackNotStartedMessage for a failure the
@@ -63,29 +59,10 @@ func rollbackPlanFailureMessage(err error, database, environment string) string 
 	if message, ok := api.AuthoredControlFailureMessage(err); ok {
 		return message
 	}
-	if unavailable, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](err); ok {
-		return remoteDeploymentUnavailableForRollbackMessage(unavailable)
+	if _, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](err); ok {
+		return remoteUnavailableNotStartedMessage(err, "rollback")
 	}
 	return rollbackStepFailureMessage(err, fmt.Sprintf("create the rollback plan for %s in %s", ui.CodeSpan(database), ui.CodeSpan(environment)))
-}
-
-// remoteDeploymentUnavailableForRollbackMessage names the deployment and target
-// a rollback plan request could not reach, leaving out whichever the error does
-// not carry. The transport's own error stays in the server log.
-func remoteDeploymentUnavailableForRollbackMessage(err *api.RemoteDeploymentUnavailableError) string {
-	service := "the remote schema change service"
-	switch {
-	case err.Deployment != "" && err.Target != "":
-		service = "the remote deployment " + ui.CodeSpan(err.Deployment) + " for target " + ui.CodeSpan(err.Target)
-	case err.Deployment != "":
-		service = "the remote deployment " + ui.CodeSpan(err.Deployment)
-	}
-	recovered := "that deployment is"
-	if err.Deployment == "" {
-		recovered = "the service is"
-	}
-	return "SchemaBot could not reach " + service + ", so the rollback did not start. Run the command again once " + recovered +
-		" healthy; if it fails again, the SchemaBot server logs have the cause."
 }
 
 // rollbackLockFailureMessage is the PR comment line for a lock write that
@@ -111,7 +88,7 @@ func rollbackConfirmPlanFailureMessage(err error, environment string) string {
 		return userFacingError(err)
 	}
 	return fmt.Sprintf("SchemaBot could not read the pending rollback for this pull request in %s, so nothing was confirmed and nothing ran. %s",
-		ui.CodeSpan(environment), rollbackRetryAdvice)
+		ui.CodeSpan(environment), rerunAdvice)
 }
 
 // rollbackCheckUpdateFailedMessage is the PR comment line for an accepted
