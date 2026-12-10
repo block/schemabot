@@ -13,6 +13,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/mysqlconn"
 	"github.com/block/schemabot/pkg/namedlock"
+	"github.com/block/schemabot/pkg/postgresconn"
 )
 
 // serverLockName is the cleanup lock, one name for the whole server. The
@@ -32,8 +33,13 @@ type Target struct {
 	// Environment is the SchemaBot environment name, used for logs and metrics.
 	Environment string
 
-	// DSN is the resolved MySQL connection string for the target.
+	// DSN is the resolved connection string for the target.
 	DSN string
+
+	// Postgres marks a PostgreSQL target, whose quarantined tables each sit
+	// in a schema of their own (QuarantineSchemaName). Otherwise the target
+	// is MySQL, with its quarantined tables in the _pending_drops database.
+	Postgres bool
 
 	// Locker is the advisory-lock implementation for this target's engine,
 	// used to serialize cleanup across SchemaBot instances with a
@@ -105,7 +111,11 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 		return fmt.Errorf("target %s/%s has no advisory locker; cleanup cannot serialize across instances without one", target.Database, target.Environment)
 	}
 
-	db, err := mysqlconn.Open(target.DSN)
+	open := func(dsn string) (*sql.DB, error) { return mysqlconn.Open(dsn) }
+	if target.Postgres {
+		open = func(dsn string) (*sql.DB, error) { return postgresconn.Open(dsn) }
+	}
+	db, err := open(target.DSN)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
 		return fmt.Errorf("open target %s/%s: %w", target.Database, target.Environment, err)
@@ -115,6 +125,16 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	if err := db.PingContext(ctx); err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
 		return fmt.Errorf("ping target %s/%s: %w", target.Database, target.Environment, err)
+	}
+	if target.Postgres {
+		// A PostgreSQL advisory lock holds only while the connection keeps
+		// one server session, which a transaction-mode pooler breaks; the
+		// pass refuses to run without the exclusion rather than race another
+		// instance's pass.
+		if err := (namedlock.Postgres{}).VerifySessionAffinity(ctx, db); err != nil {
+			metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
+			return fmt.Errorf("verify target %s/%s keeps one session per connection for the cleanup lock: %w", target.Database, target.Environment, err)
+		}
 	}
 
 	// The advisory lock is session-scoped, so hold one connection for the
@@ -143,6 +163,17 @@ func (c *Cleaner) cleanTarget(ctx context.Context, target Target) error {
 	}
 	defer c.releaseCleanupLock(ctx, target, conn, lockName)
 
+	if target.Postgres {
+		return c.cleanPostgresTarget(ctx, target, conn)
+	}
+	return c.cleanMySQLTarget(ctx, target, db, conn)
+}
+
+// cleanMySQLTarget drops the expired quarantined tables in a MySQL target's
+// _pending_drops database and prunes its quarantine log, on a connection
+// that holds the cleanup lock. The log's upgrade runs on db, the pool, since a
+// statement it kills on cancel needs a second connection to kill it from.
+func (c *Cleaner) cleanMySQLTarget(ctx context.Context, target Target, db *sql.DB, conn *sql.Conn) error {
 	exists, err := pendingDropsDatabaseExists(ctx, conn)
 	if err != nil {
 		metrics.RecordPendingDropsCleanupError(ctx, target.Database, target.Environment, "target_error")
