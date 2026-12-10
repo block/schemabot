@@ -967,6 +967,33 @@ func TestApplyCmd_SuggestedCommandsQuoteTheirArguments(t *testing.T) {
 		assert.Contains(t, out, "apply -s '"+schemaDir+"' -e production --target 'payments 002' --allow-unsafe", "%s", out)
 	})
 
+	// A target whose name carries a control rune would print as a name the
+	// server never sent, so its rerun is left out while the other member's
+	// rerun still prints exactly.
+	t.Run("narrowed rerun for a target with a control rune", func(t *testing.T) {
+		server, _ := rolloutPlanServer(t, &apitypes.PlanResponse{
+			PlanID: "plan-orders-1",
+			Engine: "mysql",
+			Rollout: &apitypes.PlanRolloutResponse{
+				Members:     3,
+				Independent: true,
+				Groups: []*apitypes.PlanMemberGroupResponse{
+					{Members: paymentsTargets(1, 1), Primary: true, Changes: []*apitypes.SchemaChangeResponse{}},
+					{Members: paymentsTargets(2, 3), Changes: drop},
+				},
+				Refused: []*apitypes.PlanMemberRefusalResponse{
+					{Member: "prod/payments-002", Target: "payments\x1b[2J-002", Reason: apitypes.PlanMemberNeedsTarget, Detail: "drops a table", AllowUnsafe: true},
+					{Member: "prod/payments-003", Target: "payments-003", Reason: apitypes.PlanMemberNeedsTarget, Detail: "drops a table", AllowUnsafe: true},
+				},
+			},
+		})
+		cmd := ApplyCmd{SchemaDir: schemaDir, Environment: "production", NoLock: true, AutoApprove: true}
+		out := stripAnsi(captureStdout(func() { _ = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) }))
+		assert.Contains(t, out, "apply -s '"+schemaDir+"' -e production --target payments-003 --allow-unsafe", "%s", out)
+		assert.Contains(t, out, "prod/payments-002", "%s", out)
+		assert.Equal(t, 1, strings.Count(out, "--target"), "%s", out)
+	})
+
 	t.Run("unsafe retry", func(t *testing.T) {
 		server, _ := rolloutPlanServer(t, &apitypes.PlanResponse{PlanID: "plan-orders-1", Engine: "mysql", Changes: drop})
 		cmd := ApplyCmd{SchemaDir: schemaDir, Environment: "production", NoLock: true, AutoApprove: true}

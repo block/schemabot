@@ -748,7 +748,8 @@ func TestTerminalOutputDropsControlRunesFromServerText(t *testing.T) {
 	}
 
 	// One refused member's change its engine refuses, and one a narrowed
-	// apply runs, so the rerun lines print the server's target.
+	// apply would run. Its target carries control runes, so no rerun names
+	// it: the members and their details are what print the server's text.
 	renderers["apply refused for a rollout's members"] = func(t *testing.T) string {
 		plan := hostilePlan("spirit", false, true, nil)
 		plan.Rollout.Refused[0].Reason = apitypes.PlanMemberBlocked
@@ -756,7 +757,7 @@ func TestTerminalOutputDropsControlRunesFromServerText(t *testing.T) {
 		output := captureOutput(t, func() {
 			require.ErrorIs(t, blockRolloutApplyRefused(plan, plan.Rollout, "orders", "staging", "schema"), ErrSilent)
 		})
-		require.Contains(t, output, "Apply each other")
+		require.NotContains(t, output, "--target")
 		return output
 	}
 
