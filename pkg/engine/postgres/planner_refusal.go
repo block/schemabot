@@ -48,15 +48,15 @@ var plannerRefusalClauseFuncs = map[planner.Reason]func(planner.Decision) refusa
 // line. A column whose domain makes it NOT NULL cannot be added nullable, so
 // its one way is the domain's base type, in pg-sprite's words.
 func notNullWithoutDefaultCause(d planner.Decision) refusalCause {
-	column := "a NOT NULL column"
+	column := "a `NOT NULL` column"
 	if d.Column != "" {
-		column = "NOT NULL column " + quoteName(d.Column)
+		column = "`NOT NULL` column " + quoteName(d.Column)
 	}
-	cause := "it adds " + column + " with no default, but the table has rows that would hold NULL"
+	cause := "it adds " + column + " with no default, but the table has rows that would hold `NULL`"
 	if d.NotNullFromType != "" {
 		return refusalCause{blocks: cause + ". " + planner.NotNullFromTypeHelp(d.NotNullFromType)}
 	}
-	return refusalCause{blocks: cause + ". Give the column a default, or add it nullable, fill every row, and set NOT NULL in a later change"}
+	return refusalCause{blocks: cause + ". Give the column a default, or add it nullable, fill every row, and set `NOT NULL` in a later change"}
 }
 
 // dependentRefusalReasons are the planner reasons whose refusal names the

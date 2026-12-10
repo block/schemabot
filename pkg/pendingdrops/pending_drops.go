@@ -109,7 +109,10 @@ func QuarantineSchemaName(schemaName, tableName string, now time.Time, attempt i
 // name produced by QuarantineSchemaName. It returns false for a name that
 // does not start with QuarantineSchemaPrefix followed by a valid timestamp
 // prefix; the cleaner must never drop such a schema, since its age, and
-// whose it is, are unknown.
+// whose it is, are unknown. A name that parses is not proof on its own that
+// SchemaBot made the schema: quarantine schemas sit among the target's own
+// schemas, so a user schema can carry such a name. A cleaner drops a schema
+// only when SchemaBot's quarantine record also names it.
 func ParseQuarantineSchemaTimestamp(name string) (time.Time, bool) {
 	rest, ok := strings.CutPrefix(name, QuarantineSchemaPrefix)
 	if !ok {
@@ -136,11 +139,13 @@ func disambiguatedTableName(prefix, schemaName, tableName string, attempt int) s
 // prefix and hash alone fill the limit, after which attempts salt the hash
 // instead, so every attempt yields a distinct name. The same table, prefix,
 // and attempt always produce the same name, and the name still starts with
-// prefix. tableName is cut at a character boundary.
+// prefix. tableName is cut at a character boundary. A negative attempt is
+// attempt 0.
 func disambiguatedName(prefix, schemaName, tableName string, attempt int, limit nameLimit) string {
 	prefixLen := limit.length(prefix)
 	maxHashLen := limit.max - prefixLen - len("_")
 	hashInput := schemaName + "\x00" + tableName
+	attempt = max(attempt, 0)
 	hashLen := disambiguatorHashLen + attempt
 	if hashLen > maxHashLen {
 		hashInput += "\x00" + strconv.Itoa(attempt)
@@ -171,9 +176,24 @@ func ParseTimestamp(name string) (time.Time, bool) {
 	if err != nil {
 		return time.Time{}, false
 	}
-	ms, err := strconv.Atoi(name[14 : timestampLen-1])
-	if err != nil || ms < 0 || ms > 999 {
+	msField := name[14 : timestampLen-1]
+	if !allASCIIDigits(msField) {
+		return time.Time{}, false
+	}
+	ms, err := strconv.Atoi(msField)
+	if err != nil {
 		return time.Time{}, false
 	}
 	return t.Add(time.Duration(ms) * time.Millisecond), true
+}
+
+// allASCIIDigits reports whether s is made only of the digits 0 to 9, which
+// strconv.Atoi alone does not check: it also accepts a leading sign.
+func allASCIIDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

@@ -131,6 +131,7 @@ const (
 	PreviewCommentPlanEnumLabelKept            PreviewType = "comment_plan_enum_label_kept"            // PostgreSQL plan with nothing to run that keeps a dropped enum label
 	PreviewCommentPlanRollbackBlockers         PreviewType = "comment_plan_rollback_blockers"          // PostgreSQL plan whose apply cannot be rolled back, and why
 	PreviewCommentPlanIgnoreTables             PreviewType = "comment_plan_ignore_tables"              // Clean plan with a live table withheld by ignore_tables
+	PreviewCommentPlanIgnoreTablesSharded      PreviewType = "comment_plan_ignore_tables_sharded"      // Clean plan whose shard schemas share one ignore_tables line
 	PreviewCommentPlanDropTables               PreviewType = "comment_plan_drop_tables"                // Plan dropping a leftover "_" table named by drop_tables
 	PreviewCommentPlanDropTablesUnmatched      PreviewType = "comment_plan_drop_tables_unmatched"      // Clean plan whose drop_tables entry names no table
 	PreviewCommentPlanWhoCanApply              PreviewType = "comment_plan_who_can_apply"              // Plan listing who can run the apply under PR command authorization
@@ -173,6 +174,8 @@ const (
 	PreviewCommentApplyPlanOptions             PreviewType = "comment_apply_plan_options"              // Locked apply-plan with options
 	PreviewCommentApplyPlanUnsafe              PreviewType = "comment_apply_plan_unsafe"               // Locked apply-plan with unsafe warning
 	PreviewCommentApplyPlanDowngraded          PreviewType = "comment_apply_plan_downgraded"           // Locked apply-plan downgraded to manual confirmation
+	PreviewCommentApplyPlanGainedUnsafe        PreviewType = "comment_apply_plan_gained_unsafe"        // Locked apply-plan paused on a plan that gained unsafe changes
+	PreviewCommentApplyPlanUnsafeUnchecked     PreviewType = "comment_apply_plan_unsafe_unchecked"     // Locked apply-plan paused without comparing its unsafe changes
 	PreviewCommentApplyPlanChangeGateRefused   PreviewType = "comment_apply_plan_change_gate_refused"  // Locked apply-plan edited after a change gate refused the apply
 	PreviewCommentApplyPlanRefusalUnposted     PreviewType = "comment_apply_plan_refusal_unposted"     // Same, when the refusal comment did not post
 	PreviewCommentApplyProgress                PreviewType = "comment_apply_progress"                  // Apply in progress (1 done, 1 running, 1 pending)

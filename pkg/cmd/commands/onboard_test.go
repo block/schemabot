@@ -699,13 +699,13 @@ func TestValidateOnboardPlanResult_VerifiesEveryRolloutMember(t *testing.T) {
 		Independent: true,
 		Groups:      []*apitypes.PlanMemberGroupResponse{{Primary: true, Members: []string{"orders-001", "orders-003"}}},
 		Attention: []*apitypes.PlanMemberAttentionResponse{{
-			Member: "orders-002", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned; see server logs for the cause, then plan again",
+			Member: "orders-002", Reason: apitypes.PlanMemberUnplanned, Detail: "could not be planned. See server logs for the cause, then plan again",
 		}},
 	}}
 	err = validateOnboardPlanResult(unplanned, "orders", "production")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "1 of 3 rollout members could not be verified")
-	assert.Contains(t, err.Error(), "orders-002: could not be planned; see server logs for the cause, then plan again")
+	assert.Contains(t, err.Error(), "orders-002: could not be planned. See server logs for the cause, then plan again")
 }
 
 func TestDescribeOnboardPlanChangesIncludesVSchemaAndClampsDDL(t *testing.T) {

@@ -338,6 +338,10 @@ func (h *Handler) shouldPostAutoPlanComment(ctx context.Context, client *ghclien
 		return true
 	}
 	comparedHeads := map[string]bool{}
+	// Every changed-file compare that proves a range schema-neutral is timed
+	// into these, so the decision not to post accounts for each GitHub call.
+	var compares int
+	var compareTotalMS int64
 	if beforeSHA == "" {
 		// A synchronize with no before range (synthesized recovery deliveries)
 		// cannot prove the push range schema-neutral, but the tracked plan
@@ -352,19 +356,24 @@ func (h *Handler) shouldPostAutoPlanComment(ctx context.Context, client *ghclien
 		h.logger.Info("auto-plan synchronize has no previous HEAD SHA; deciding from tracked plan comment freshness",
 			"repo", repo, "pr", pr, "head_sha", headSHA)
 	} else {
+		compareStart := time.Now()
 		files, err := client.FetchChangedFilesBetween(ctx, repo, beforeSHA, headSHA)
+		compareMS := time.Since(compareStart).Milliseconds()
 		if err != nil {
 			h.logger.Warn("auto-plan will post plan comment because changed files could not be compared",
-				"repo", repo, "pr", pr, "before_sha", beforeSHA, "head_sha", headSHA, "error", err)
+				"repo", repo, "pr", pr, "before_sha", beforeSHA, "head_sha", headSHA, "compare_ms", compareMS, "error", err)
 			return true
 		}
 		if ghclient.HasSchemaInputFiles(files) {
+			h.logger.Info("auto-plan will post plan comment because the push changed schema input files",
+				"repo", repo, "pr", pr, "before_sha", beforeSHA, "head_sha", headSHA, "changed_files", len(files), "compare_ms", compareMS)
 			return true
 		}
 		// The synchronize range was just proven schema-neutral. Reuse that
 		// result when the visible plan was rendered at the immediately
 		// preceding head.
 		comparedHeads[beforeSHA] = true
+		compares, compareTotalMS = compares+1, compareTotalMS+compareMS
 	}
 	for _, cfg := range configs {
 		prior, err := h.visiblePlanComment(ctx, repo, pr, cfg.Config.Database, string(cfg.Config.GetType()))
@@ -393,25 +402,28 @@ func (h *Handler) shouldPostAutoPlanComment(ctx context.Context, client *ghclien
 		if planHeadSHA == headSHA || comparedHeads[planHeadSHA] {
 			continue
 		}
+		compareStart := time.Now()
 		filesSincePlan, err := client.FetchChangedFilesBetween(ctx, repo, planHeadSHA, headSHA)
+		compareMS := time.Since(compareStart).Milliseconds()
 		if err != nil {
 			h.logger.Warn("auto-plan will post plan comment because plan freshness could not be compared",
 				"repo", repo, "pr", pr, "database", cfg.Config.Database,
 				"database_type", cfg.Config.GetType(), "plan_head_sha", planHeadSHA,
-				"head_sha", headSHA, "error", err)
+				"head_sha", headSHA, "compare_ms", compareMS, "error", err)
 			return true
 		}
 		if ghclient.HasSchemaInputFiles(filesSincePlan) {
 			h.logger.Info("auto-plan will post plan comment because the visible plan predates schema input changes",
 				"repo", repo, "pr", pr, "database", cfg.Config.Database,
 				"database_type", cfg.Config.GetType(), "plan_head_sha", planHeadSHA,
-				"head_sha", headSHA)
+				"head_sha", headSHA, "compare_ms", compareMS)
 			return true
 		}
 		comparedHeads[planHeadSHA] = true
+		compares, compareTotalMS = compares+1, compareTotalMS+compareMS
 	}
 	h.logger.Info("auto-plan will refresh checks without posting a plan comment because the visible plan covers the current schema inputs",
-		"repo", repo, "pr", pr, "before_sha", beforeSHA, "head_sha", headSHA)
+		"repo", repo, "pr", pr, "before_sha", beforeSHA, "head_sha", headSHA, "compares", compares, "compare_ms", compareTotalMS)
 	return false
 }
 
@@ -514,6 +526,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	// changes which databases the PR touches, which is the case that check
 	// exists to catch — so a base ref that cannot be established is a discovery
 	// failure like any other, not a reason to publish under a weaker guarantee.
+	readStart := time.Now()
 	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
 	if err != nil {
 		h.logger.Error("failed to read the PR for auto-plan; its base branch cannot be re-verified before publishing",
@@ -541,7 +554,9 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		return autoPlanDispatch{message: "skipped: PR target is excluded"}, nil
 	}
 	baseRef := prInfo.BaseRef
+	readMS := time.Since(readStart).Milliseconds()
 
+	discoveryStart := time.Now()
 	policy := h.config().PRSchemaCapForRepo(repo)
 	var discovery *prPlanDiscovery
 	var cacheKey prPlanDiscoveryKey
@@ -590,7 +605,10 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	// proposes and so which databases it touches. Re-read them and discard
 	// rather than publish a plan and a merge-blocking check for a PR that has
 	// moved on — whichever event moved it re-plans on its own.
+	discoveryMS := time.Since(discoveryStart).Milliseconds()
+	revalidateStart := time.Now()
 	fresh, moved, err := h.revalidateAutoPlanInputs(ctx, client, repo, pr, headSHA, prInfo)
+	revalidateMS := time.Since(revalidateStart).Milliseconds()
 	if err != nil {
 		h.logger.Error("failed to re-verify the PR before publishing its plan", "repo", repo, "pr", pr, "head_sha", headSHA, "source", source, "delivery_id", deliveryID, "error", err)
 		h.postPlanPublishVerificationFailure(ctx, client, repo, pr, headSHA, err)
@@ -605,6 +623,14 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 
 	changedFiles, files := discovery.changedFiles, discovery.files
 	discovered, configs := discovery.discovered, discovery.managed
+	// The time from a delivery's claim to its plans starting is spent here,
+	// reading the PR and its schema files from GitHub, so one line breaks it
+	// down: the PR read, the discovery of its schema inputs (none when a
+	// cached discovery answered), and the re-read that proves them current.
+	h.logger.Info("auto-plan discovered the PR's planning inputs",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "source", source, "delivery_id", deliveryID,
+		"databases", len(configs), "proposed_files", len(files), "discovery_cached", !cacheMiss,
+		"pr_read_ms", readMS, "discovery_ms", discoveryMS, "revalidate_ms", revalidateMS)
 	if policy.Limit > 0 {
 		if cacheKey != h.prPlanDiscoveryKey(repo, pr, fresh) || !fresh.IsOpen() {
 			return autoPlanMovedDuringDiscovery(false), nil
@@ -1427,7 +1453,10 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 // cleanup. A failed read never authorizes cleanup either, not even a 404
 // (see closedPRLiveReadError). A merged PR cannot
 // reopen, so merged skips the read and costs no GitHub request. Otherwise the
-// cost is one request per close delivery attempt.
+// cost is one request per claim of the close delivery. A claim whose read
+// fails for an outage or a 404 refunds its attempt for unchargedRefusalWindow,
+// so the reads per delivery are bounded by that window and the retry backoff,
+// not by the attempt count.
 func (h *Handler) prStillClosed(ctx context.Context, repo string, pr int, installationID int64, merged bool) (bool, error) {
 	if merged {
 		h.logger.Debug("PR close cleanup proceeds without a live read: a merged PR cannot reopen",

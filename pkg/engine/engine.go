@@ -297,6 +297,34 @@ func PlansEachShard(eng Engine) bool {
 	return ok && planner.PlansEachShard()
 }
 
+// ShardSubsetApply is an optional capability for sharded engines that can
+// apply a plan to some of a namespace's shards first and to the rest in a
+// later apply, as a canary rollout does. Between the two applies the
+// namespace's shards carry different schemas, so an engine declares this only
+// when its namespaces stay correct while they do, and when the work that
+// completes a namespace once every shard has the change (its group finalizer)
+// is safe to hold until the apply that finishes the rollout. That apply is
+// planned again, and the engine's Plan must report a shard that already has
+// the change as having none, so it leaves the shards the first apply changed
+// alone.
+//
+// An engine that does not implement it applies a sharded plan to every shard
+// the plan changes at once, and a request to narrow a plan to some of its
+// shards is refused.
+type ShardSubsetApply interface {
+	// AppliesShardSubsets reports whether a plan can be applied to some of a
+	// namespace's shards before the rest.
+	AppliesShardSubsets() bool
+}
+
+// AppliesShardSubsets reports whether eng declares that a plan can be applied
+// to some of a namespace's shards before the rest. Engines that do not
+// implement ShardSubsetApply apply every shard a plan changes together.
+func AppliesShardSubsets(eng Engine) bool {
+	applier, ok := eng.(ShardSubsetApply)
+	return ok && applier.AppliesShardSubsets()
+}
+
 // DeferredCutoverSignalRequest identifies the target database whose deferred
 // cutover signal should be inspected.
 type DeferredCutoverSignalRequest struct {
@@ -687,6 +715,13 @@ type PlanRequest struct {
 	// the list; every other engine refuses a plan that carries one (see
 	// DroppedTables).
 	DropTables []string
+
+	// Target names the execution target the plan reads, for the engine's
+	// logs: an environment with several targets plans each one separately,
+	// and a slow plan is only actionable once the log says which target it
+	// read. Empty when the caller addresses the database without naming a
+	// target.
+	Target string
 }
 
 // PlanResult contains the computed schema change plan.
