@@ -814,6 +814,17 @@ documented in that release's notes.
 | Cost if rows remain | Each of those progress comments stays unfolded, showing its last progress above the comment that replaced it. Nothing else reads the column: no apply, check, lock, or lease depends on it. |
 | Step 2 removes | The column from both schema files, the `PendingFreezeCommentID` field, `ClearPendingFreeze`, `finishEarlierReleaseFreeze`, and `IsFrozenByEarlierRelease` with its headline list. |
 
+### `webhook_events.command_prior_pending_plan_id`
+
+| | |
+|---|---|
+| Step | 1. Never written or read. Earlier releases wrote it when a command recorded its plan, and nothing ever read it, so no code refers to it and only the schema files still declare it. |
+| Replaced by | Nothing. A command whose undisclosed pin is withdrawn clears it, and the operator plans again; the pin the command found before it is not restored. |
+| Why it is still read | It is not. It stays in the schema files only so a pod on an earlier release, which still writes it, keeps working during the upgrade. |
+| Check before step 2 | None. A value an earlier release left in it is never read. |
+| Cost if rows remain | None. |
+| Step 2 removes | The column from both schema files. |
+
 ## Retired indexes
 
 A storage index SchemaBot no longer needs is removed from the schema files of
