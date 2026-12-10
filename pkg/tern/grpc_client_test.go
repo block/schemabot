@@ -6146,8 +6146,8 @@ func TestGRPCClient_RemoteRetryablePauseKeepsDrivePollingToCompletion(t *testing
 		assert.False(t, state.IsState(update.State, state.Apply.Failed, state.Apply.FailedRetryable),
 			"a retryable pause must never persist a failed or failed_retryable apply row while the drive polls, got %s", update.State)
 	}
-	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.Pending, state.Task.FailedRetryable),
-		"the task row must mirror the data-plane pause")
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state: failed to execute chunklet insert: Error 1041 (HY000): Out of memory", state.Task.Pending, state.Task.FailedRetryable),
+		"the task row must mirror the data-plane pause, with its cause")
 	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.FailedRetryable, state.Task.Running),
 		"the task row must follow the data plane's next recovery attempt")
 }
@@ -6228,8 +6228,8 @@ func TestGRPCClient_FailedRetryableWireStateKeepsDrivePollingToCompletion(t *tes
 		assert.False(t, state.IsState(update.State, state.Apply.Failed, state.Apply.FailedRetryable),
 			"a retryable pause must never persist a failed or failed_retryable apply row while the drive polls, got %s", update.State)
 	}
-	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.Pending, state.Task.FailedRetryable),
-		"the task row must mirror the data-plane pause")
+	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state: failed to execute chunklet insert: Error 1041 (HY000): Out of memory", state.Task.Pending, state.Task.FailedRetryable),
+		"the task row must mirror the data-plane pause, with its cause")
 	assert.True(t, hasStateTransitionLog(logs.logs, "Remote task users changed state", state.Task.FailedRetryable, state.Task.Running),
 		"the task row must follow the data plane's next recovery attempt")
 }
@@ -11201,4 +11201,18 @@ func TestRemoteTaskStateChangeMessageNamesTheShard(t *testing.T) {
 		remoteTaskStateChangeMessage(&storage.Task{TableName: "users"}))
 	assert.Equal(t, "Remote task users on shard 80-c0 changed state",
 		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0"}))
+}
+
+// A remote task that fails, or waits for SchemaBot to retry it, carries its
+// cause in the apply's log, so the log alone says why the shard stopped. A
+// task that moves on keeps the bare line even when an earlier error is still
+// stored on it.
+func TestRemoteTaskStateChangeMessageCarriesTheFailureCause(t *testing.T) {
+	const cause = "Error 1226 (42000): User 'ddl' has exceeded the 'max_user_connections' resource"
+	assert.Equal(t, "Remote task users on shard 80-c0 changed state: "+cause,
+		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0", State: state.Task.FailedRetryable, ErrorMessage: cause}))
+	assert.Equal(t, "Remote task users changed state: "+cause,
+		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", State: state.Task.Failed, ErrorMessage: cause}))
+	assert.Equal(t, "Remote task users on shard 80-c0 changed state",
+		remoteTaskStateChangeMessage(&storage.Task{TableName: "users", Shard: "80-c0", State: state.Task.Running, ErrorMessage: cause}))
 }

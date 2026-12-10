@@ -672,6 +672,48 @@ func TestApplyOperations(t *testing.T, h Harness) {
 		assert.Equal(t, parked[maxDrivers], last.ID)
 	})
 
+	// FindNextApplyOperationCutover_CapsCutoversPerDeployment verifies that a
+	// deployment with a lower cap than the server's is held to it at the
+	// cutover too. Three targets of payments-a are parked; with payments-a
+	// capped at one operation in staging, only one cuts over at a time, though
+	// the server's cap would admit two, and the next one cuts over once it
+	// completes.
+	t.Run("FindNextApplyOperationCutover_CapsCutoversPerDeployment", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		require.Equal(t, 2, storage.DefaultMaxDriversPerApply, "the server's cap alone would admit a second cutover")
+		lock := CreateLock(t, store, "operation_cutover_deployment_cap_db", storage.DatabaseTypeMySQL)
+		apply := CreateApply(t, store, lock, "apply_operation_cutover_deployment_cap", 927)
+		parked := make([]int64, 3)
+		for i := range parked {
+			target := fmt.Sprintf("payments-%03d", i+1)
+			id, err := store.ApplyOperations().Insert(ctx, &storage.ApplyOperation{
+				ApplyID: apply.ID, Deployment: "payments-a", Target: target,
+				OperationKey: storage.TargetOperationKey(target, ""), OperationKind: storage.ApplyOperationKindWork,
+				State: state.ApplyOperation.WaitingForCutover, CutoverPolicy: storage.CutoverPolicyParallel, OnFailure: storage.OnFailureHalt,
+			})
+			require.NoError(t, err)
+			parked[i] = id
+		}
+		capPaymentsA := storage.CapDeploymentDrivers(storage.DeploymentDriverCap{
+			Deployment: "payments-a", Environment: "staging", MaxDriversPerApply: 1,
+		})
+
+		first, err := store.ApplyOperations().FindNextApplyOperationCutover(ctx, "driver-cutover", capPaymentsA)
+		require.NoError(t, err)
+		require.NotNil(t, first, "the first parked target cuts over")
+		assert.Equal(t, parked[0], first.ID)
+		capped, err := store.ApplyOperations().FindNextApplyOperationCutover(ctx, "driver-cutover", capPaymentsA)
+		require.NoError(t, err)
+		assert.Nil(t, capped, "payments-a cuts over one operation at once, so the second parked target waits")
+
+		require.NoError(t, store.ApplyOperations().MarkCompleted(ctx, parked[0]))
+		next, err := store.ApplyOperations().FindNextApplyOperationCutover(ctx, "driver-cutover", capPaymentsA)
+		require.NoError(t, err)
+		require.NotNil(t, next, "a settled cutover frees payments-a's one slot")
+		assert.Equal(t, parked[1], next.ID)
+	})
+
 	// FindNextApplyOperationCutover_ConcurrentClaimsHoldTheCap verifies the
 	// cutover cap is a hard bound under contention. Eight targets of a parallel
 	// rollout are parked at the cutover, and eight drivers poll in the same
@@ -2010,6 +2052,115 @@ func TestApplyOperations(t *testing.T, h Harness) {
 			claimed++
 		}
 		assert.Equal(t, storage.DefaultMaxDriversPerApply, claimed, "a wide apply occupies exactly the cap's worth of drivers, not every claimable shard")
+	})
+
+	// FindNextApplyOperation_CapsDriversPerDeployment verifies that a
+	// deployment with a lower cap than the server's is held to it. A parallel
+	// apply queues three shards on region-a ahead of one on region-b; with region-a
+	// capped at one operation in staging, the second claim skips region-a's
+	// older shards and takes region-b's. A cap given for another environment
+	// does not bind this apply, so the same shards then claim up to the
+	// server's cap.
+	t.Run("FindNextApplyOperation_CapsDriversPerDeployment", func(t *testing.T) {
+		require.Equal(t, 2, storage.DefaultMaxDriversPerApply, "the scenario fills the server's cap with one operation per deployment")
+		seed := func(t *testing.T, store storage.Storage, name string) {
+			t.Helper()
+			lock := CreateLock(t, store, name+"_db", storage.DatabaseTypeMySQL)
+			apply := CreateApply(t, store, lock, name, 910)
+			for _, op := range []struct{ deployment, key string }{
+				{"region-a", "commerce/-40/users"},
+				{"region-a", "commerce/40-80/users"},
+				{"region-a", "commerce/80-/users"},
+				{"region-b", "commerce/-/users"},
+			} {
+				_, err := store.ApplyOperations().Insert(t.Context(), &storage.ApplyOperation{
+					ApplyID: apply.ID, Deployment: op.deployment, OperationKey: op.key,
+					OperationKind: storage.ApplyOperationKindWork,
+					// parallel drops the copy-phase ordering between
+					// deployments, so only the caps decide what starts.
+					CutoverPolicy: storage.CutoverPolicyParallel,
+				})
+				require.NoError(t, err)
+			}
+		}
+		claimAll := func(t *testing.T, store storage.Storage, opts ...storage.OperationClaimOption) []string {
+			t.Helper()
+			var claimed []string
+			for range 5 {
+				got, err := store.ApplyOperations().FindNextApplyOperation(t.Context(), "driver-a", opts...)
+				require.NoError(t, err)
+				if got == nil {
+					break
+				}
+				claimed = append(claimed, got.Deployment+" "+got.OperationKey)
+			}
+			return claimed
+		}
+
+		t.Run("deployment cap binds its own environment", func(t *testing.T) {
+			store := h.NewStorage(t)
+			seed(t, store, "apply_deployment_cap")
+			claimed := claimAll(t, store, storage.CapDeploymentDrivers(storage.DeploymentDriverCap{
+				Deployment: "region-a", Environment: "staging", MaxDriversPerApply: 1,
+			}))
+			assert.Equal(t, []string{"region-a commerce/-40/users", "region-b commerce/-/users"}, claimed,
+				"region-a runs one operation at once, so the next claim passes its queued shards for region-b's")
+		})
+
+		t.Run("deployment cap of another environment does not bind", func(t *testing.T) {
+			store := h.NewStorage(t)
+			seed(t, store, "apply_deployment_cap_other_env")
+			claimed := claimAll(t, store, storage.CapDeploymentDrivers(storage.DeploymentDriverCap{
+				Deployment: "region-a", Environment: "production", MaxDriversPerApply: 1,
+			}))
+			assert.Equal(t, []string{"region-a commerce/-40/users", "region-a commerce/40-80/users"}, claimed,
+				"a staging apply is bounded by the server's cap alone when only production's region-a is capped")
+		})
+
+		// Every arm that starts work is capped, not only the first start: a
+		// start after a stop, a deferred deploy, and a failed_retryable
+		// redispatch each pass region-a's queued shards for region-b's once
+		// region-a holds its one operation.
+		for _, arm := range []struct {
+			name       string
+			key        string
+			applyState string
+			opState    string
+			control    storage.ControlOperation
+		}{
+			{name: "start after a stop", key: "resume", applyState: state.Apply.Stopped, opState: state.ApplyOperation.Stopped, control: storage.ControlOperationStart},
+			{name: "deferred deploy", key: "deploy", applyState: state.Apply.WaitingForDeploy, opState: state.ApplyOperation.Running, control: storage.ControlOperationStart},
+			{name: "failed_retryable redispatch", key: "redispatch", applyState: state.Apply.FailedRetryable, opState: state.ApplyOperation.FailedRetryable},
+		} {
+			t.Run("deployment cap binds a "+arm.name, func(t *testing.T) {
+				store := h.NewStorage(t)
+				name := "apply_deployment_cap_" + arm.key
+				lock := CreateLock(t, store, name+"_db", storage.DatabaseTypeMySQL)
+				apply := CreateApplyWithStateAndEnv(t, store, lock, name, 910, arm.applyState, "staging")
+				for _, op := range []struct{ deployment, key string }{
+					{"region-a", "commerce/-40/users"},
+					{"region-a", "commerce/40-80/users"},
+					{"region-a", "commerce/80-/users"},
+					{"region-b", "commerce/-/users"},
+				} {
+					_, err := store.ApplyOperations().Insert(t.Context(), &storage.ApplyOperation{
+						ApplyID: apply.ID, Deployment: op.deployment, OperationKey: op.key,
+						OperationKind: storage.ApplyOperationKindWork,
+						CutoverPolicy: storage.CutoverPolicyParallel,
+						State:         arm.opState,
+					})
+					require.NoError(t, err)
+				}
+				if arm.control != "" {
+					requestControl(t, store, apply.ID, arm.control)
+				}
+				claimed := claimAll(t, store, storage.CapDeploymentDrivers(storage.DeploymentDriverCap{
+					Deployment: "region-a", Environment: "staging", MaxDriversPerApply: 1,
+				}))
+				assert.Equal(t, []string{"region-a commerce/-40/users", "region-b commerce/-/users"}, claimed,
+					"region-a runs one operation at once, so the next claim passes its queued shards for region-b's")
+			})
+		}
 	})
 
 	// FindNextApplyOperation_SkipDeferredCutoverWork verifies the claim a

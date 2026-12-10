@@ -63,18 +63,18 @@ func indexDropForApply(database, namespace, table, sql string, dropped *schemadi
 	if err != nil {
 		slog.Warn("PostgreSQL apply admission refused an index drop that is neither one DROP INDEX CONCURRENTLY nor a replaced partitioned index's drop",
 			"database", database, "namespace", namespace, "table", table, "replaced", replaced)
-		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: %w; re-plan and apply again", table, err)
+		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: %w. Re-plan and apply again", table, err)
 	}
 	index := statement.IndexRelation()
 	if index.Schema != namespace {
 		slog.Warn("PostgreSQL apply admission refused an index drop in another schema",
 			"database", database, "namespace", namespace, "table", table, "index_schema", index.Schema, "index", index.Name)
-		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: the planned index drop names schema %q but the apply targets schema %q; the target's schema route changed after planning, so plan again", table, index.Schema, namespace)
+		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: the planned index drop names schema %q but the apply targets schema %q. The target's schema route changed after planning, so plan again", table, index.Schema, namespace)
 	}
 	if dropped == nil || dropped.Kind != schemadiff.DroppedIndex || dropped.Name != index.Name {
 		slog.Warn("PostgreSQL apply admission refused an index drop whose reviewed record does not name the index",
 			"database", database, "namespace", namespace, "table", table, "index", index.Name)
-		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement drops does not name index %q; re-plan and apply again", table, index.Name)
+		return indexDropNone, fmt.Errorf("apply PostgreSQL table %q: the plan's record of the index this statement drops does not name index %q. Re-plan and apply again", table, index.Name)
 	}
 	return kind, nil
 }

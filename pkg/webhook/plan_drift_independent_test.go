@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/glyph"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/routing"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -695,4 +696,189 @@ func TestMemberBlockedChangesNameTheOneRefusedStatement(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, []string{refused}, got[0].Statements)
 	assert.Equal(t, 1, got[0].Unrefused)
+}
+
+// schemaMemberDiff builds one rollout member's diff that runs ddl on the
+// `orders` table under schemaName, the schema that target holds the database
+// under.
+func schemaMemberDiff(target, schemaName, ddl string, blocked bool) api.DeploymentPlanDiff {
+	d := independentMemberDiff(target, ddl, blocked)
+	d.Changes[0].Namespace = schemaName
+	d.Changes[0].TableChanges[0].Namespace = schemaName
+	return d
+}
+
+// Targets that each hold the database under a schema of their own, and run
+// the same DDL, render as one plan the way every shard of a keyspace does: the
+// DDL once, with a table naming each target's schema instead of a label that
+// would claim the first target's schema for all of them. A refusal on some of
+// them merges into the one disclosure, naming the targets it is refused on,
+// rather than splitting the group by schema name.
+func TestReviewDriftComment_SameDDLUnderOwnSchemasGroupsOnce(t *testing.T) {
+	email := "ALTER TABLE `orders` ADD COLUMN `email` varchar(255)"
+	diffs := []api.DeploymentPlanDiff{
+		schemaMemberDiff("orders-001", "orders_1_production", email, false),
+		schemaMemberDiff("orders-002", "orders_2_production", email, true),
+		schemaMemberDiff("orders-003", "orders_3_production", email, false),
+	}
+
+	rollup, out := renderDriftComment(t, diffs, api.PlanIndependent)
+	require.True(t, rollup.Clean)
+
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1, "the same DDL is one plan whatever each target names its schema")
+	assert.Equal(t, []string{"commerce/orders-001", "commerce/orders-002", "commerce/orders-003"}, groups[0].Members)
+	assert.Equal(t, []string{"orders_1_production", "orders_2_production", "orders_3_production"}, groups[0].MemberNamespaces)
+	require.Len(t, groups[0].BlockedChanges, 1, "the refusal is one disclosure, not one per schema")
+	assert.Equal(t, "orders", groups[0].BlockedChanges[0].Table, "the table is named without one target's schema")
+	assert.Equal(t, []string{"commerce/orders-002"}, groups[0].BlockedChanges[0].Targets)
+
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `email`"), "the DDL renders once:\n%s", out)
+	assert.Contains(t, out, "| Target | Schema Name |\n|---|---|\n"+
+		"| `commerce/orders-001` | `orders_1_production` |\n"+
+		"| `commerce/orders-002` | `orders_2_production` |\n"+
+		"| `commerce/orders-003` | `orders_3_production` |\n")
+	assert.NotContains(t, out, "Schema Name**: `orders_1_production`", "no label claims one target's schema for all")
+	assert.NotContains(t, out, "#### Schema Name: `orders_1_production`", "no label claims one target's schema for all")
+}
+
+// Targets whose schemas share a name already read correctly under the group's
+// schema label, so they get no per-target table.
+func TestReviewDriftComment_SameSchemaNameKeepsItsLabel(t *testing.T) {
+	email := "ALTER TABLE `orders` ADD COLUMN `email` varchar(255)"
+	diffs := []api.DeploymentPlanDiff{
+		schemaMemberDiff("orders-001", "orders", email, false),
+		schemaMemberDiff("orders-002", "orders", email, false),
+	}
+
+	rollup, out := renderDriftComment(t, diffs, api.PlanIndependent)
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1)
+	assert.Nil(t, groups[0].MemberNamespaces)
+	assert.NotContains(t, out, "| Target | Schema Name |")
+}
+
+// postgresSchemaMemberDiff builds one PostgreSQL rollout member's diff whose
+// DDL names the member's own schema, the way the engine writes it.
+func postgresSchemaMemberDiff(target, schemaName string, blocked bool) api.DeploymentPlanDiff {
+	d := schemaMemberDiff(target, schemaName, "ALTER TABLE "+schemaName+".orders ADD COLUMN email text", blocked)
+	d.DatabaseType = storage.DatabaseTypePostgres
+	return d
+}
+
+// PostgreSQL targets whose DDL names each target's own schema run the same
+// work, so they group, and a refusal on one of them is the group's statement
+// refused on that target: the summary counts it, and the disclosure names the
+// target, in the group's own words rather than in the refusing target's text.
+func TestReviewDriftComment_SchemaQualifiedRefusalMergesIntoTheGroup(t *testing.T) {
+	diffs := []api.DeploymentPlanDiff{
+		postgresSchemaMemberDiff("shop-001", "shop_1", false),
+		postgresSchemaMemberDiff("shop-002", "shop_2", true),
+	}
+
+	rollup, out := renderDriftComment(t, diffs, api.PlanIndependent)
+	require.True(t, rollup.Clean)
+
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1, "the same work is one plan whatever schema its DDL names")
+	first := "ALTER TABLE shop_1.orders ADD COLUMN email text"
+	require.Len(t, groups[0].Changes, 1)
+	assert.Equal(t, map[string]bool{first: true}, groups[0].Changes[0].Refused,
+		"the refusal on shop-002 marks the group's statement refused")
+	require.Len(t, groups[0].BlockedChanges, 1)
+	assert.Equal(t, "orders", groups[0].BlockedChanges[0].Table)
+	assert.Equal(t, []string{"commerce/shop-002"}, groups[0].BlockedChanges[0].Targets)
+	assert.NotContains(t, out, "shop_2.orders", "the group shows its own statement only:\n%s", out)
+}
+
+// twoSchemaPostgresDiff builds one PostgreSQL member's diff that adds the
+// same column to `orders` in both the `app` and `audit` schemas, refusing the
+// `audit` statement when refuseAudit is set.
+func twoSchemaPostgresDiff(target string, refuseAudit bool) api.DeploymentPlanDiff {
+	change := func(schemaName string, refused bool) *ternv1.SchemaChange {
+		tc := &ternv1.TableChange{
+			TableName:  "orders",
+			Namespace:  schemaName,
+			Ddl:        "ALTER TABLE " + schemaName + ".orders ADD COLUMN c integer",
+			ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+		}
+		if refused {
+			tc.ExecutionMode = engine.ExecutionModeBlocked
+		}
+		return &ternv1.SchemaChange{Namespace: schemaName, TableChanges: []*ternv1.TableChange{tc}}
+	}
+	return api.DeploymentPlanDiff{
+		DatabaseType: storage.DatabaseTypePostgres,
+		Deployment:   "commerce",
+		Target:       target,
+		Changes:      []*ternv1.SchemaChange{change("app", false), change("audit", refuseAudit)},
+	}
+}
+
+// A PostgreSQL plan that changes a table of one name in two schemas runs two
+// statements that differ only in their schema. A later target's refusal of
+// the `audit` statement marks the group's `audit` statement refused, never
+// the `app` one, so the disclosure names the schema that refuses it.
+func TestReviewDriftComment_RefusalStaysInItsOwnSchema(t *testing.T) {
+	diffs := []api.DeploymentPlanDiff{
+		twoSchemaPostgresDiff("shop-001", false),
+		twoSchemaPostgresDiff("shop-002", true),
+	}
+
+	rollup, _ := renderDriftComment(t, diffs, api.PlanIndependent)
+	require.True(t, rollup.Clean)
+
+	groups := deploymentPlanGroups(rollup)
+	require.Len(t, groups, 1)
+	refused := map[string]map[string]bool{}
+	for _, ks := range groups[0].Changes {
+		refused[ks.Keyspace] = ks.Refused
+	}
+	assert.Empty(t, refused["app"], "the app statement is not refused anywhere")
+	assert.Equal(t, map[string]bool{"ALTER TABLE audit.orders ADD COLUMN c integer": true}, refused["audit"])
+	require.Len(t, groups[0].BlockedChanges, 1)
+	assert.Equal(t, "audit", groups[0].BlockedChanges[0].Namespace)
+	assert.Equal(t, "orders", groups[0].BlockedChanges[0].Table)
+	assert.Equal(t, []string{"commerce/shop-002"}, groups[0].BlockedChanges[0].Targets)
+}
+
+// The CLI's rollout plan and the PR comment group the same rollup the same
+// way: the same groups, in the same order, with the same members, and a
+// per-target schema table on the same groups. Members whose execution
+// verdicts differ are left out: the CLI shows one verdict per group and keeps
+// them apart, while the comment discloses each verdict under the targets it
+// holds for.
+func TestRolloutGroupsAgreeAcrossCLIAndComment(t *testing.T) {
+	email := "ALTER TABLE `orders` ADD COLUMN `email` varchar(255)"
+	cases := map[string][]api.DeploymentPlanDiff{
+		"own schemas": {
+			schemaMemberDiff("orders-001", "orders_1_production", email, false),
+			schemaMemberDiff("orders-002", "orders_2_production", email, false),
+		},
+		"one schema name": {
+			schemaMemberDiff("orders-001", "orders", email, false),
+			schemaMemberDiff("orders-002", "orders", email, false),
+		},
+		"schema-qualified PostgreSQL": {
+			postgresSchemaMemberDiff("shop-001", "shop_1", false),
+			postgresSchemaMemberDiff("shop-002", "shop_2", false),
+		},
+		"different DDL": {
+			schemaMemberDiff("orders-001", "orders_1_production", email, false),
+			schemaMemberDiff("orders-002", "orders_2_production", "ALTER TABLE `orders` ADD COLUMN `phone` varchar(32)", false),
+		},
+	}
+	for name, diffs := range cases {
+		t.Run(name, func(t *testing.T) {
+			rollup, err := api.RollupDeploymentDiffs(diffs, driftMembers(diffs), api.PlanIndependent)
+			require.NoError(t, err)
+			cli := api.PlanRolloutResponse(rollup)
+			comment := deploymentPlanGroups(rollup)
+			require.Len(t, comment, len(cli.Groups))
+			for i, g := range cli.Groups {
+				assert.Equal(t, g.Members, comment[i].Members, "group %d members", i)
+				assert.Equal(t, g.MemberNamespaces, comment[i].MemberNamespaces, "group %d schema table", i)
+			}
+		})
+	}
 }
