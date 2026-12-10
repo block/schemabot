@@ -47,7 +47,8 @@ func TestMain(m *testing.M) {
 		log.Fatalf("build mysql dsn: %v", err)
 	}
 
-	code := m.Run()
+	// The PostgreSQL cleaner tests share one server, started on first use.
+	code := testutil.RunWithSharedPostgres(m)
 
 	if err := container.Terminate(ctx); err != nil {
 		log.Printf("terminate mysql container: %v", err)

@@ -367,7 +367,7 @@ func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, cut
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate %s.%s: %w", Database, LogTable, err)
 	}
-	return prunableLogRecords(recorded, tables, cutoff), nil
+	return prunableLogRecords(recorded, tables, cutoff, ParseTimestamp), nil
 }
 
 // prunableLogRecords returns the recorded copies whose log records may be
@@ -385,7 +385,12 @@ func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, cut
 // with lower_case_table_names set lists a copy under a folded name while its
 // record keeps the casing the quarantine chose, and an exact match would read
 // that live copy as gone and delete the only record of which apply moved it.
-func prunableLogRecords(recorded, remaining []string, cutoff time.Time) []string {
+// PostgreSQL compares names exactly, so folding there can only keep a record
+// longer, never prune one early.
+//
+// quarantinedAt reads the time from a recorded name: ParseTimestamp for a
+// MySQL copy, ParseQuarantineSchemaTimestamp for a PostgreSQL schema.
+func prunableLogRecords(recorded, remaining []string, cutoff time.Time, quarantinedAt func(string) (time.Time, bool)) []string {
 	existing := make(map[string]struct{}, len(remaining))
 	for _, name := range remaining {
 		existing[strings.ToLower(name)] = struct{}{}
@@ -395,8 +400,8 @@ func prunableLogRecords(recorded, remaining []string, cutoff time.Time) []string
 		if _, ok := existing[strings.ToLower(name)]; ok {
 			continue
 		}
-		quarantinedAt, ok := ParseTimestamp(name)
-		if !ok || !quarantinedAt.Before(cutoff) {
+		at, ok := quarantinedAt(name)
+		if !ok || !at.Before(cutoff) {
 			continue
 		}
 		prunable = append(prunable, name)
