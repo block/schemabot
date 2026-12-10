@@ -4271,6 +4271,33 @@ func firstOperationMessageInState(ops []*storage.ApplyOperation, opState, outcom
 	return ""
 }
 
+// derivedStateLogMessage is the apply log line for a projected state
+// transition. A failed apply, or one paused for a retry, names its cause, so
+// an operator reading the apply's log learns why without server logs.
+func derivedStateLogMessage(operationCount int, derived, errorMessage string) string {
+	message := fmt.Sprintf("Apply state derived from its %d operation row(s): %s", operationCount, derived)
+	if errorMessage != "" && applyFailedOrRetrying(derived) {
+		message += ". Cause: " + errorMessage
+	}
+	return message
+}
+
+// applyFailedOrRetrying reports that an apply in s failed or paused for a
+// retry.
+func applyFailedOrRetrying(s string) bool {
+	return state.IsState(s, state.Apply.Failed, state.Apply.FailedRetryable)
+}
+
+// derivedStateLogLevel is the apply log level for a projected transition into
+// derived: warn for a failure or a pause for a retry, as the task's own entry
+// for that failure is, and info otherwise.
+func derivedStateLogLevel(derived string) string {
+	if applyFailedOrRetrying(derived) {
+		return storage.LogLevelWarn
+	}
+	return storage.LogLevelInfo
+}
+
 // Outcome words firstOperationMessageInState puts between the operation's
 // location and its own message when the projection names the parent's reason.
 const (
@@ -4715,10 +4742,10 @@ func (s *Service) updateApplyStateFromOperations(ctx context.Context, driverID i
 	} else {
 		s.appendApplyLog(ctx, s.logger, &storage.ApplyLog{
 			ApplyID:   apply.ID,
-			Level:     storage.LogLevelInfo,
+			Level:     derivedStateLogLevel(derived),
 			EventType: storage.LogEventStateTransition,
 			Source:    storage.LogSourceSchemaBot,
-			Message:   fmt.Sprintf("Apply state derived from its %d operation row(s): %s", len(ops), derived),
+			Message:   derivedStateLogMessage(len(ops), derived, errorMessage),
 			OldState:  apply.State,
 			NewState:  derived,
 			CreatedAt: s.clock.Now(),
