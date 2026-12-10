@@ -240,15 +240,15 @@ type beforeJoinControlStore struct {
 	beforeJoin func(ctx context.Context) error
 }
 
-func (s *beforeJoinControlStore) UpdateMetadata(ctx context.Context, applyID int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+func (s *beforeJoinControlStore) RecordCommandOnObserved(ctx context.Context, applyID int64, op storage.ControlOperation, observed int64, commandID string) (storage.CommandRecord, error) {
 	if s.beforeJoin != nil {
 		beforeJoin := s.beforeJoin
 		s.beforeJoin = nil
 		if err := beforeJoin(ctx); err != nil {
-			return false, err
+			return storage.CommandRecord{}, err
 		}
 	}
-	return s.memoryControlRequestStore.UpdateMetadata(ctx, applyID, op, update)
+	return s.memoryControlRequestStore.RecordCommandOnObserved(ctx, applyID, op, observed, commandID)
 }
 
 // failAfterReleaseReadsControlStore fails the apply's pending release right

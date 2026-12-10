@@ -798,7 +798,7 @@ func TestWriteSQLChangesLabelsCatalogOnly(t *testing.T) {
 		templates.WriteSQLChanges(changes, schema.DialectPostgres)
 	}))
 
-	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders\n           ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only; no table rewrite.\n")
+	assert.Contains(t, output, "     ~ orders\n       ALTER TABLE orders\n           ALTER COLUMN note SET DEFAULT '';\n       "+glyph.Info+" Changes the catalog only. The table is not rewritten.\n")
 	assert.Equal(t, 1, strings.Count(output, "Changes the catalog only"), output)
 }
 

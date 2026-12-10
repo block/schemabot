@@ -3305,7 +3305,7 @@ func rejectUnsafeDDLChangesWithoutOptIn(planIdentifier string, changes []storage
 	}
 	for _, change := range changes {
 		if change.RequiresUnsafeOptIn() {
-			return fmt.Errorf("stored plan %s contains unsafe change for table %q: %s; retry with allow_unsafe=true", planIdentifier, change.Table, change.UnsafeOptInReason())
+			return fmt.Errorf("stored plan %s contains unsafe change for table %q: %s. Retry with allow_unsafe=true", planIdentifier, change.Table, change.UnsafeOptInReason())
 		}
 	}
 	return nil
@@ -3328,7 +3328,7 @@ func rejectUnsafeVSchemaChangesWithoutOptIn(plan *storage.Plan, applyOpts storag
 		return nil
 	}
 	change := changes[0]
-	return fmt.Errorf("stored plan %s contains an unsafe VSchema change in namespace %q: %s; retry with allow_unsafe=true", plan.PlanIdentifier, change.Namespace, change.Reason)
+	return fmt.Errorf("stored plan %s contains an unsafe VSchema change in namespace %q: %s. Retry with allow_unsafe=true", plan.PlanIdentifier, change.Namespace, change.Reason)
 }
 
 // existingIdempotentApply returns the apply previously created for

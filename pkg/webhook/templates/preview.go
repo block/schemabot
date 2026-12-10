@@ -620,7 +620,7 @@ func PreviewCommentPlanBlockedPostgres() string {
 				"Recreate the view, restoring the view's grants, comment, owner, options such as security_barrier and security_invoker, rules, INSTEAD OF triggers, and column defaults.",
 				"Commit, then plan again.",
 			}),
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -1051,7 +1051,7 @@ func PreviewCommentApplyBlockedRejected() string {
 		},
 		BlockedChanges: previewBlockedChanges(previewRefusedStatement("users", "ALTER TABLE users ADD COLUMN order_ref text UNIQUE", engine.JoinBlockedCauses([]string{
 			`statement for table "users": adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change`,
-			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit; raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
+			`statement for table "users": the table is 2.0 GiB with its indexes, over the 1.0 GiB limit SchemaBot sets for a change that reads or rewrites every row under a lock, not a PostgreSQL limit. Raise postgres.native_safe_table_size_limit_bytes to change a table this size, then plan again`,
 		}))),
 	})
 }
@@ -1307,7 +1307,7 @@ func PreviewCommentPlanDriftDetected() string {
 			Deployments: []DeploymentDriftEntry{
 				{Deployment: "eu", Primary: true, Class: "match"},
 				{Deployment: "au", Class: "diverged", Detail: "1 unexpected, 2 missing change(s) vs this plan"},
-				{Deployment: "us", Class: "errored", Detail: "diff failed; see server logs"},
+				{Deployment: "us", Class: "errored", Detail: "diff failed (see the server logs)"},
 			},
 		},
 	})
@@ -1487,6 +1487,43 @@ func previewPlanRolloutWide(total int) string {
 	})
 }
 
+// PreviewCommentPlanRolloutOwnSchemas renders a plan comment for a rollout of
+// 40 targets that each hold the database under a schema of their own and run
+// the same DDL. The DDL renders once, and a collapsed table names the schema
+// each target runs it under, the way every shard of a keyspace shares one plan.
+func PreviewCommentPlanRolloutOwnSchemas() string {
+	var deployments []DeploymentDriftEntry
+	var members, namespaces []string
+	for n := 1; n <= 40; n++ {
+		target := fmt.Sprintf("shop-%03d", n)
+		deployments = append(deployments, DeploymentDriftEntry{Deployment: "us", Target: target, Primary: n == 1, Class: "planned"})
+		members = append(members, "us/"+target)
+		namespaces = append(namespaces, fmt.Sprintf("shop_%d_production", n))
+	}
+	alter := []KeyspaceChangeData{{
+		Keyspace:   namespaces[0],
+		Statements: []string{"ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255) NULL;"},
+	}}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "shop",
+		SchemaName:   "shop",
+		Environment:  "production",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes:      alter,
+		DeploymentDrift: &DeploymentDriftData{
+			Computed: true, Clean: true, Independent: true,
+			Deployments: deployments,
+			Plans: []DeploymentPlanGroup{
+				{Members: members, MemberNamespaces: namespaces, Primary: true, Changes: alter},
+			},
+		},
+	})
+}
+
 // PreviewCommentPlanRolloutDistinctPlans renders a plan comment for a rollout of
 // independent targets that need different work: the primary target and one
 // other need the email column, and the third needs it with an index as well.
@@ -1555,7 +1592,7 @@ func PreviewCommentPlanRolloutTableSizes() string {
 func PreviewCommentPlanRolloutPrimaryTargetTableSizes() string {
 	members := previewRolloutMembers()
 	members[2].Class = "errored"
-	members[2].Detail = "diff failed; see server logs"
+	members[2].Detail = "diff failed (see the server logs)"
 	return RenderPlanComment(PlanCommentData{
 		Database:     "testapp",
 		SchemaName:   "testapp",
@@ -1942,7 +1979,7 @@ func PreviewCommentStoppedAfterStartResumed() string {
 		Timestamp:   "2026-01-15 14:30:00",
 		Environment: "staging",
 		CommandName: action.Start,
-		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`; the PR progress comment shows where it is.",
+		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.",
 	})
 }
 
@@ -2229,7 +2266,7 @@ func PreviewCommentReviewGateError() string {
 		RequestedBy: previewRequestedBy,
 		Environment: "staging",
 		CommandName: action.Apply,
-		ErrorDetail: "Review gate check failed; see server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.",
+		ErrorDetail: "Review gate check failed. See the server logs for details. If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership.",
 	})
 }
 

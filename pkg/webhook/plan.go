@@ -1977,7 +1977,7 @@ func (h *Handler) commandPlanCommentData(schemaResult *ghclient.SchemaRequestRes
 // the comment renders the other targets' plans.
 func (h *Handler) planCommentData(schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData, environment, tenant, requestedBy string) templates.PlanCommentData {
 	data := buildPlanCommentData(schemaResult, planResp, environment, tenant, requestedBy, h.agentHint(), h.cliName())
-	data.OperationsAtOnce = h.operationsAtOnce()
+	data.OperationsAtOnce = h.plannedOperationsAtOnce(environment, plannedDeployments(planResp, rollout)...)
 	data.IgnoredNamespaces = excludedNamespaces(schemaResult, planResp, rollout)
 	h.warnUnmatchedIgnoreNamespaces(schemaResult, environment, data.IgnoredNamespaces)
 	return data
@@ -2008,14 +2008,31 @@ func (h *Handler) warnUnmatchedIgnoreNamespaces(schemaResult *ghclient.SchemaReq
 		"environment", environment, "schema_root", schemaResult.SchemaPath, "unmatched_entries", unmatched)
 }
 
-// operationsAtOnce is how many of an apply's operations this server's drivers
-// run at once. The drivers that run an apply are this server's and its peers',
-// which share its config and so its per-apply limit.
-func (h *Handler) operationsAtOnce() int {
+// plannedOperationsAtOnce is how many of a planned apply's operations could run
+// at once in environment across deployments. The drivers that claim an apply
+// are this server's and its peers', which share its config and so its
+// per-apply limit, and a remote deployment that runs fewer of its operations
+// at once holds its share lower. A plan does not yet say how many operations
+// each deployment runs, so each is counted as able to fill the server's limit.
+func (h *Handler) plannedOperationsAtOnce(environment string, deployments ...string) int {
 	if h.service == nil {
 		return 0
 	}
-	return h.service.Config().OperationsAtOnce()
+	serverCap := h.service.Config().OperationsAtOnce()
+	operationsByDeployment := make(map[string]int, len(deployments))
+	for _, deployment := range deployments {
+		operationsByDeployment[deployment] = serverCap
+	}
+	return h.service.OperationsAtOnceFor(environment, operationsByDeployment)
+}
+
+// operationsAtOnceForApply is operationsAtOnce over a running apply's own
+// operation rows.
+func (h *Handler) operationsAtOnceForApply(apply *storage.Apply, ops []*storage.ApplyOperation) int {
+	if h.service == nil {
+		return 0
+	}
+	return h.service.OperationsAtOnceForApply(apply, ops)
 }
 
 // buildPlanCommentData converts plan results into template data.
@@ -2226,4 +2243,19 @@ func multiEnvPlanIDs(data templates.MultiEnvPlanCommentData) []string {
 		}
 	}
 	return ids
+}
+
+// plannedDeployments names the deployments a plan's apply would run on: the
+// plan's own and, for a rollout, every member's.
+func plannedDeployments(planResp *apitypes.PlanResponse, rollout *templates.DeploymentDriftData) []string {
+	var deployments []string
+	if planResp != nil {
+		deployments = append(deployments, planResp.Deployment)
+	}
+	if rollout != nil {
+		for _, member := range rollout.Deployments {
+			deployments = append(deployments, member.Deployment)
+		}
+	}
+	return deployments
 }

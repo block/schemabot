@@ -921,11 +921,11 @@ func TestRenderApplyStatusComment_ShardSummary(t *testing.T) {
 		Tables: []TableProgressData{{TableName: "orders", Status: "running", PercentComplete: 70, Shards: many}},
 	})
 	// Past the inline limit only failures, the slowest copiers and the shards
-	// working past the copy are named; the heading counts the rest.
+	// working past the copy are named; the heading counts the rest, the shard
+	// waiting for the cutover among them.
 	assert.Contains(t, collapsed, "- Shards: 13 (2 copying, 1 waiting for cutover, 1 queued, 9 complete)\n"+
 		"  - ◉ `slow1`: 12%\n"+
-		"  - ◉ `fast1`: 80%\n"+
-		"  - ● `ready1`: waiting for cutover\n\n")
+		"  - ◉ `fast1`: 80%\n\n")
 
 	// A table waiting on its deploy request, or reverting, is still in flight,
 	// so it lists its shards too.
@@ -2520,7 +2520,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.NotContains(t, result, "500 Internal Server Error",
 			"raw error text must never render in PR markdown")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
@@ -2569,7 +2569,7 @@ func TestRenderApplyBlockedByCheckStatusError(t *testing.T) {
 
 		assert.Contains(t, result, "## ❌ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
-		assert.Contains(t, result, "Unable to verify PR check statuses; see server logs for details.")
+		assert.Contains(t, result, "Unable to verify PR check statuses. See server logs for details.")
 		assert.Contains(t, result, "Retry:\n```\nschemabot apply -e staging\n```",
 			"retry command must be inside a fenced code block immediately after the retry copy")
 	})

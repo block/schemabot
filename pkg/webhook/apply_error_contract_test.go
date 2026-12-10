@@ -211,7 +211,7 @@ func TestApplyCommandCoreLockCheckFailureHidesTheCause(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, retry, "an unreadable lock is a transient storage failure a durable driver should re-drive")
 	body := requireComment(t, comments, "lock check failure comment")
-	assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	assert.Contains(t, body, "SchemaBot could not check the lock for `orders`, so the apply did not start. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "dial tcp")
 	assert.NotContains(t, body, "connection refused")
 }
@@ -237,7 +237,7 @@ func TestApplyCommandCorePRChangesCheckFailureHidesTheCause(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, retry, "an unreadable changed-file list is a transient GitHub failure a durable driver should re-drive")
 	body := requireComment(t, comments, "PR changes check failure comment")
-	assert.Contains(t, body, "SchemaBot could not check the schema changes in this PR for `staging`, so the apply did not start. Run the command again; if it fails again, the SchemaBot server logs have the cause.")
+	assert.Contains(t, body, "SchemaBot could not check the schema changes in this PR for `staging`, so the apply did not start. Run the command again. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "github unavailable")
 	assert.NotContains(t, body, "/repos/octocat/hello-world/pulls/1/files")
 }
@@ -248,7 +248,7 @@ func TestApplyCommandCorePRChangesCheckFailureHidesTheCause(t *testing.T) {
 const prFileCapApplyLine = "SchemaBot could not complete this command. " +
 	"This pull request changes more files than GitHub will report for a single pull request, so the changed-file list SchemaBot reads is incomplete. " +
 	"Running the command again returns the same list. " +
-	"Split this pull request so GitHub reports the full changed-file list; if it carries schema changes, move them into their own smaller pull request."
+	"Split this pull request so GitHub reports the full changed-file list. If it carries schema changes, move them into their own smaller pull request."
 
 // applyCommandCores runs each apply command's core with the same arguments.
 var applyCommandCores = []struct {
@@ -390,7 +390,7 @@ func TestApplyCommandCorePlanRemoteUnavailableHidesTheCause(t *testing.T) {
 	assert.True(t, retry, "an unreachable remote deployment is transient, so a durable driver should re-drive")
 	assert.Positive(t, remote.calls(), "the apply must have reached the plan request")
 	body := requireComment(t, comments, "remote unavailable plan failure comment")
-	assert.Contains(t, body, "SchemaBot could not reach the remote deployment `remote` for target `orders-target`, so the apply did not start. Run the command again once that deployment is healthy; if it fails again, the SchemaBot server logs have the cause.")
+	assert.Contains(t, body, "SchemaBot could not reach the remote deployment `remote` for target `orders-target`, so the apply did not start. Run the command again once that deployment is healthy. If it fails again, the SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "dial tcp")
 	assert.NotContains(t, body, "connection refused")
 	assert.NotContains(t, body, "Raw error")
@@ -479,7 +479,7 @@ func TestApplyConfirmCommandCoreMissingPlanIsTerminalAndKeepsPendingLock(t *test
 	body := requireComment(t, comments, "unverifiable-plan apply-confirm comment")
 	assert.Contains(t, body, "Apply-confirm Refused — Staging")
 	assert.Contains(t, body, "could not verify which environment")
-	assert.Contains(t, body, "nothing was applied")
+	assert.Contains(t, body, "Nothing was applied")
 	assert.Contains(t, body, "To replace that confirmation with a fresh plan and apply it in one step")
 	assert.Contains(t, body, "```\nschemabot apply -e staging\n```")
 	assert.Contains(t, body, "_Requested by @hubot_")

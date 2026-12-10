@@ -65,9 +65,11 @@ var indentContent = strings.Repeat(" ", 7)
 // indentDetail is the prefix for Rows/Shards detail lines (one level deeper than DDL, with bullet).
 const indentDetail = "       • " // 7 spaces + bullet + space
 
-// FormatKeyspaceHeader returns a keyspace divider line.
+// FormatKeyspaceHeader returns a keyspace divider line. The keyspace is named
+// by the schema files or the server, so it is held to the divider's line
+// without its control runes.
 func FormatKeyspaceHeader(ns string) string {
-	return fmt.Sprintf("\n  %s── %s ──%s\n\n", ANSIBold(), ns, ANSIReset())
+	return fmt.Sprintf("\n  %s── %s ──%s\n\n", ANSIBold(), ui.TerminalSafeLine(ns), ANSIReset())
 }
 
 // nowFunc returns the current time. Overridden in previews for deterministic output.
@@ -647,6 +649,12 @@ func FormatTableProgressWithActivity(t TableProgress, activityBar, activityLabel
 	case state.Task.WaitingForCutover:
 		bar := ui.ProgressBarWaitingCutover()
 		writeTableLine(&b, t, "%s Waiting for cutover", bar)
+		if t.StatementOmitted {
+			// The shard count follows the table's line directly: the blank
+			// line below sets a statement apart, and there is none.
+			b.WriteString(formatTableParts(t))
+			return b.String()
+		}
 		if t.DDL != "" {
 			b.WriteString(formatTableDDL(t))
 		}

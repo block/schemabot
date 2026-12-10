@@ -1483,7 +1483,7 @@ func TestRenderShardedApplySummary_FirstFailureSkipsShardsStoppedAtCutover(t *te
 		State: state.Apply.Failed, Environment: "production", Database: "shop",
 		Keyspaces: []ShardedKeyspace{
 			{Keyspace: "shop_a", Shards: []ShardStatus{
-				{Shard: "-", Emoji: "⏹️", Label: "stopped at cutover — shop_b/-80 failed; copy saved", State: state.ApplyOperation.Failed, StoppedAtCutover: true, EndedBy: "shop_b/-80"},
+				{Shard: "-", Emoji: "⏹️", Label: "stopped at cutover — copy saved after shop_b/-80 failed", State: state.ApplyOperation.Failed, StoppedAtCutover: true, EndedBy: "shop_b/-80"},
 			}},
 			{Keyspace: "shop_b", Shards: []ShardStatus{
 				{Shard: "-80", Emoji: "❌", Label: "failed", State: state.ApplyOperation.Failed, Error: "duplicate key name"},

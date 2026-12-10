@@ -27,6 +27,13 @@ const shardedTestDDL = "ALTER TABLE `orders` ADD INDEX `idx_created_at`(`created
 // manifest, and decodes it.
 func shardedProgress(t *testing.T, ops []*storage.ApplyOperation, tasks []*storage.Task, plans *staticPlanStore, manifest ...string) apitypes.ProgressResponse {
 	t.Helper()
+	return serveShardedProgress(t, shardedProgressService(t, ops, tasks, plans, manifest...))
+}
+
+// shardedProgressService is the service shardedProgress serves from, for a
+// test that adjusts it before the request.
+func shardedProgressService(t *testing.T, ops []*storage.ApplyOperation, tasks []*storage.Task, plans *staticPlanStore, manifest ...string) *Service {
+	t.Helper()
 	apply := activeTestApply("apply-sharded")
 	apply.PlanID = 7
 	apply.ExternalID = "remote-apply"
@@ -51,6 +58,13 @@ func shardedProgress(t *testing.T, ops []*storage.ApplyOperation, tasks []*stora
 		operations: &staticApplyOperationStore{operations: ops},
 	}, testServerConfig(), map[string]tern.Client{"default/staging": &mockTernClient{isRemote: true}},
 		slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+	return svc
+}
+
+// serveShardedProgress serves and decodes the progress of the apply
+// shardedProgressService stored.
+func serveShardedProgress(t *testing.T, svc *Service) apitypes.ProgressResponse {
+	t.Helper()
 	mux := http.NewServeMux()
 	svc.ConfigureRoutes(mux)
 
@@ -84,6 +98,23 @@ func TestProgressByApplyIDReportsEachShardsThrottle(t *testing.T) {
 	assert.Equal(t, "80-", shards[1].Shard)
 	assert.False(t, shards[1].Throttled)
 	assert.Empty(t, shards[1].ThrottleReason)
+}
+
+// A sharded apply on a data plane that runs 16 of an apply's operations at
+// once reports 16 at a time, not the control plane's own cap, so the CLI's
+// header names the limit the shards are actually queued behind.
+func TestProgressByApplyIDStatesTheDataPlanesOperationLimit(t *testing.T) {
+	ops := make([]*storage.ApplyOperation, 0, 40)
+	for i := range 40 {
+		ops = append(ops, shardOp(int64(i+1), fmt.Sprintf("shop_001/%02x-/orders", i), state.ApplyOperation.Pending))
+	}
+	svc := shardedProgressService(t, ops, nil, &staticPlanStore{})
+	svc.config.MaxDriversPerApply = 32
+	svc.storeDataPlaneDriverCap(deploymentCapKey{deployment: "data-plane", environment: "staging"}, 16)
+
+	resp := serveShardedProgress(t, svc)
+
+	assert.Equal(t, 16, resp.MaxOperationsAtOnce, "the data plane's lower cap is the one the response states")
 }
 
 func shardOp(id int64, key, opState string) *storage.ApplyOperation {

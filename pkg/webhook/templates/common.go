@@ -238,7 +238,7 @@ func writeVSchemaDiffFence(sb *strings.Builder, diff string, budget int) {
 	writeFencedBlock(sb, "diff", diff)
 	sb.WriteString("\n")
 	if truncated {
-		sb.WriteString("_Diff truncated to fit GitHub's comment size limit; this PR's file diff shows the full VSchema change._\n\n")
+		sb.WriteString("_Diff truncated to fit GitHub's comment size limit. This PR's file diff shows the full VSchema change._\n\n")
 	}
 }
 
