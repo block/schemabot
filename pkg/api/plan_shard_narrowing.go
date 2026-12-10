@@ -157,7 +157,7 @@ func refuseShardNarrowedRollback(apply *storage.Apply) error {
 	if len(shards) == 0 {
 		return nil
 	}
-	return controlConflictf("Apply %s changed only %s, so it cannot be rolled back. Undo the change in the schema files, then plan and apply it to the same shards.",
+	return controlConflictf("Apply %s changed only %s, so it cannot be rolled back. Undo the change in the schema files, then plan and apply it without naming shards, which changes only the shards this apply changed.",
 		ui.CodeSpan(apply.ApplyIdentifier), ui.ShardList(shards))
 }
 

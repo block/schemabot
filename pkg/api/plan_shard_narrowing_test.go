@@ -300,7 +300,7 @@ func TestRefuseShardNarrowedRollback(t *testing.T) {
 	err := refuseShardNarrowedRollback(apply)
 	require.Error(t, err)
 	assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
-	assert.Equal(t, "Apply `apply-canary` changed only shard `-40`, so it cannot be rolled back. Undo the change in the schema files, then plan and apply it to the same shards.", err.Error())
+	assert.Equal(t, "Apply `apply-canary` changed only shard `-40`, so it cannot be rolled back. Undo the change in the schema files, then plan and apply it without naming shards, which changes only the shards this apply changed.", err.Error())
 
 	assert.NoError(t, refuseShardNarrowedRollback(&storage.Apply{ApplyIdentifier: "apply-every-shard"}))
 }
