@@ -31,7 +31,7 @@ func TestPendingDropsRestoreFailsAPartialRestoreInJSONMode(t *testing.T) {
 
 	cmd := PendingDropsRestoreCmd{DropID: partial.DropID, Environment: "staging", JSON: true}
 	var runErr error
-	out := captureStdout(func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
+	out := captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) })
 
 	require.ErrorIs(t, runErr, ErrSilent, "the response is the output, so main prints nothing more")
 	var printed apitypes.PendingDropRestoreResponse

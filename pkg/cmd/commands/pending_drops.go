@@ -54,7 +54,7 @@ type PendingDropsRestoreCmd struct {
 }
 
 // Run executes the pending-drops restore command.
-func (cmd *PendingDropsRestoreCmd) Run(g *Globals) error {
+func (cmd *PendingDropsRestoreCmd) Run(ctx context.Context, g *Globals) error {
 	ep, err := resolveEndpoint(g.Endpoint, g.Profile)
 	if err != nil {
 		return err
@@ -62,7 +62,7 @@ func (cmd *PendingDropsRestoreCmd) Run(g *Globals) error {
 	var resp *apitypes.PendingDropRestoreResponse
 	err = withLoading("Restoring "+cmd.DropID+"...", !cmd.JSON, func() error {
 		var restoreErr error
-		resp, restoreErr = client.RestorePendingDrop(ep, apitypes.PendingDropRestoreRequest{Environment: cmd.Environment, DropID: cmd.DropID})
+		resp, restoreErr = client.RestorePendingDrop(ctx, ep, apitypes.PendingDropRestoreRequest{Environment: cmd.Environment, DropID: cmd.DropID})
 		return restoreErr
 	})
 	if err != nil {
