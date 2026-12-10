@@ -836,7 +836,11 @@ func writeNarrowedTo(planResult *apitypes.PlanResponse) {
 		fmt.Printf("Target: %s (this plan covers only this rollout member)\n", planResult.NarrowedTo)
 	}
 	if len(planResult.NarrowedToShards) > 0 {
-		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(planResult.NarrowedToShards, ", "))
+		shards := make([]string, len(planResult.NarrowedToShards))
+		for i, shard := range planResult.NarrowedToShards {
+			shards[i] = ui.TerminalSafeLine(shard)
+		}
+		fmt.Printf("Shards: %s (an apply of this plan runs on these shards alone; apply again without --shard to finish)\n", strings.Join(shards, ", "))
 	}
 }
 

@@ -748,10 +748,11 @@ func blockUnsafeApply(planResult *apitypes.PlanResponse, database, environment, 
 	}
 	if len(planResult.NarrowedToShards) > 0 {
 		// Each name is quoted on its own, so a comma, which the shell leaves
-		// alone, still separates them.
+		// alone, still separates them. The names are the server's echo, so
+		// each loses any control rune before it reaches the terminal.
 		shards := make([]string, len(planResult.NarrowedToShards))
 		for i, shard := range planResult.NarrowedToShards {
-			shards[i] = initShellArg(shard)
+			shards[i] = initShellArg(ui.TerminalSafeLine(shard))
 		}
 		retry = append(retry, "--shard="+strings.Join(shards, ","))
 	}
