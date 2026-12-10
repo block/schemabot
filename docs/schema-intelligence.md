@@ -141,19 +141,17 @@ at the databases command:
 A PostgreSQL target that SchemaBot cannot run against also answers `400` with
 `invalid_request`, because every retry meets the same target. Here the fix is
 on the target, not in the request: the message says what to change. The usual
-case is a DSN that points at a PgBouncer with its default
-`ignore_startup_parameters`, which refuses SchemaBot's login in every pool
-mode:
+case is a DSN that points at a transaction-mode pooler, which cannot keep the
+session SchemaBot sets its timeouts on:
 
 ```json
 {
-  "error": "pull schema failed: the connection pooler in front of the target refused a setting SchemaBot sends when it connects. On a session-mode pooler, add lock_timeout, statement_timeout and extra_float_digits to its ignore_startup_parameters (and IntervalStyle too on PgBouncer older than 1.20). A transaction-mode or statement-mode pooler is not supported either way: point the target's DSN at the direct endpoint or a session-mode endpoint. Then try again",
+  "error": "pull schema failed: the connection to the target does not keep one PostgreSQL session, which is how a transaction-mode or statement-mode connection pooler behaves (PgBouncer in transaction mode, or a hosted platform's pooled endpoint). SchemaBot keeps its lock and statement timeouts on that session, so it does not run through one. Point the target's DSN at the direct endpoint or a session-mode endpoint (on hosted PostgreSQL usually the same host on a different port), then try again",
   "error_code": "invalid_request"
 }
 ```
 
-A transaction-mode pooler that accepts the login gets a refusal that names the
-direct or session-mode endpoint instead. `POST /api/plan` refuses the same
+`POST /api/plan` refuses the same
 target with the same text, answered as `422` with `error_code`
 `schema_refused`; see
 [Refused at plan time](apply-lifecycle.md#refused-at-plan-time).
@@ -2335,7 +2333,7 @@ build fails while rows repeat its key:
   "ddl": "CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name)",
   "change_type": "create_index",
   "notes": [
-    "Builds the index while reads and writes continue; the table is not rewritten.",
+    "Builds the index while reads and writes continue. The table is not rewritten.",
     "Rebuilds invalid index `public.events_name_key`:\nOnce no build is running on it, the apply drops the invalid copy and builds it again.\nThe build fails while rows repeat its key (`name`)."
   ]
 }
@@ -2344,7 +2342,7 @@ build fails while rows repeat its key:
 ```text
      ~ events
        CREATE UNIQUE INDEX CONCURRENTLY events_name_key ON public.events USING btree (name);
-       ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+       ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
        ℹ️ Rebuilds invalid index `public.events_name_key`:
           - Once no build is running on it, the apply drops the invalid copy and builds it again.
           - The build fails while rows repeat its key (`name`).

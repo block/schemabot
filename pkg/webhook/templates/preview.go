@@ -185,7 +185,7 @@ func PreviewCommentPlanCatalogOnly() string {
 			Keyspace:    "app",
 			Statements:  []string{add, index},
 			CatalogOnly: map[string]bool{add: true},
-			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue; the table is not rewritten."}},
+			Notes:       map[string][]string{index: {"Builds the index while reads and writes continue. The table is not rewritten."}},
 		}},
 	})
 }
@@ -208,7 +208,7 @@ func PreviewCommentPlanSetNotNull() string {
 			Keyspace:    "app",
 			Statements:  []string{add, validate, setNotNull, drop},
 			CatalogOnly: map[string]bool{add: true, setNotNull: true, drop: true},
-			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten."}},
+			Notes:       map[string][]string{validate: {"Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten."}},
 		}},
 	})
 }
@@ -1128,6 +1128,21 @@ func PreviewCommentPlanNoChangesInvalidIndexUndeclared() string {
 func PreviewCommentPlanBaseSchemaChanged() string {
 	data := previewPlanData()
 	data.BaseSchema = &BaseSchemaData{BaseBranch: "main", ChangedPaths: []string{"schema/staging"}}
+	return RenderPlanComment(data)
+}
+
+// PreviewCommentPlanReplanChanged renders the plan comment the merge gate
+// posts when another PR's apply changed what this PR's plan would run: it
+// replaces the PR's earlier plan comment for the environment and says what
+// differs from it.
+func PreviewCommentPlanReplanChanged() string {
+	data := previewPlanData()
+	data.RequestedBy = ""
+	data.ScopedDatabase = data.Database
+	data.PlanChangedCause = &PausedApplyCauseData{
+		Heading: "The database changed since this PR's plan at 2026-03-14 10:30 UTC, so this plan differs from it",
+		Entries: []string{"`products` (alter) is new"},
+	}
 	return RenderPlanComment(data)
 }
 
@@ -2754,6 +2769,79 @@ func PreviewCommentApplyPlanDowngraded() string {
 				"`products` (alter) is new",
 				"`shipments` (create) is no longer planned",
 			},
+		},
+	})
+}
+
+// PreviewCommentApplyPlanGainedUnsafeChanges renders a locked apply-plan that
+// carried --allow-unsafe for a table drop the PR's plan showed and paused
+// because the plan changed since: it now also drops two columns, which the
+// comment names as new, and its apply-confirm asks for the flag again.
+func PreviewCommentApplyPlanGainedUnsafeChanges() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	dropColumns := UnsafeChangeData{
+		Table:      "users",
+		Reason:     "DROP COLUMN created_by; DROP COLUMN published_by",
+		DDL:        "ALTER TABLE `users` DROP COLUMN `created_by`, DROP COLUMN `published_by`",
+		ChangeType: "alter",
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";", dropColumns.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable, dropColumns},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The database changed since this PR's plan at 2026-03-14 09:00 UTC, so the apply plans different changes",
+			Entries: []string{"`users` (alter) is new"},
+		},
+		UnsafeConsentComparedWith: UnsafeConsentGivenOnPRPlan,
+		UnsafeChangesNotShown:     []UnsafeChangeData{dropColumns},
+	})
+}
+
+// PreviewCommentApplyPlanUnsafeConsentUnchecked renders a locked apply-plan
+// that carried --allow-unsafe for a table drop and paused because the plan the
+// PR showed could not be read, so SchemaBot could not check its unsafe changes
+// against that plan: its apply-confirm leaves the flag out.
+func PreviewCommentApplyPlanUnsafeConsentUnchecked() string {
+	dropTable := UnsafeChangeData{Table: "legacy_audit", Reason: "DROP TABLE removes all data", DDL: "DROP TABLE `legacy_audit`", ChangeType: "drop"}
+	return RenderPlanComment(PlanCommentData{
+		Database:     "testapp",
+		SchemaName:   "testapp",
+		Environment:  "staging",
+		HeadSHA:      previewHeadSHA,
+		Repository:   previewRepository,
+		RequestedBy:  previewRequestedBy,
+		IsMySQL:      true,
+		DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{{
+			Keyspace:   "testapp",
+			Statements: []string{dropTable.DDL + ";"},
+		}},
+		HasUnsafeChanges:          true,
+		AllowUnsafe:               true,
+		UnsafeChanges:             []UnsafeChangeData{dropTable},
+		IsLocked:                  true,
+		LockOwner:                 "acme/myapp#42",
+		LockAcquired:              "2026-03-14 10:30:00 UTC",
+		PendingManualConfirmation: true,
+		PausedApplyCause: &PausedApplyCauseData{
+			Heading: "The plan this PR showed before this apply could not be read",
 		},
 	})
 }

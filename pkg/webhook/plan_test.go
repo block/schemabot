@@ -1167,7 +1167,7 @@ func TestUserFacingErrorHidesTheCauseOfAFailedDropTablesCheck(t *testing.T) {
 
 	got := userFacingError(err)
 
-	assert.Equal(t, dropTablesCheckFailedMessage, got)
+	assert.Equal(t, "SchemaBot could not check whether an apply that may still resume needs a table listed under `drop_tables`, so the plan was refused. Run the command again; if it fails again, the SchemaBot server logs have the cause.", got)
 	assert.NotContains(t, got, "10.1.2.3")
 }
 

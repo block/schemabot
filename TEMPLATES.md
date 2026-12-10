@@ -749,7 +749,7 @@ CREATE INDEX CONCURRENTLY events_note_idx
     ON app.events USING btree (note);
 ```
 
-ℹ️ Builds the index while reads and writes continue; the table is not rewritten.
+ℹ️ Builds the index while reads and writes continue. The table is not rewritten.
 
 📋 **Plan**: **1** table to alter, **1** index to create
 
@@ -785,7 +785,7 @@ ALTER TABLE app.orders
     DROP CONSTRAINT orders_coupon_code_not_null_check;
 ```
 
-ℹ️ Scans the table to check its existing rows; reads and writes continue, and the table is not rewritten.
+ℹ️ Scans the table to check its existing rows. Reads and writes continue, and the table is not rewritten.
 
 📋 **Plan**: **1** table to alter
 
@@ -2915,6 +2915,69 @@ ALTER TABLE `products`
 ▶️ **To apply**, comment:
 ```
 schemabot apply -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="plan-posted-again-after-another-apply-changed-it"></a><strong>Plan Posted Again After Another Apply Changed It</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Started at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+⚠️ **The database changed since this PR's plan at 2026-03-14 10:30 UTC, so this plan differs from it**
+- `products` (alter) is new
+
+```sql
+CREATE TABLE `users` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `email` varchar(255) NOT NULL,
+    `created_at` timestamp DEFAULT current_timestamp(),
+    PRIMARY KEY(`id`),
+    INDEX `idx_email`(`email`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint NOT NULL,
+    `total_cents` bigint NOT NULL,
+    `status` varchar(50) NOT NULL DEFAULT 'pending',
+    PRIMARY KEY(`id`),
+    INDEX `idx_user_id`(`user_id`)
+) ENGINE InnoDB,
+  CHARSET utf8mb4,
+  COLLATE utf8mb4_0900_ai_ci;
+```
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price`(`category`, `price`);
+```
+
+📊 **Table sizes**:
+- `products`: ~1.1 GB
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
+2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
+
+📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging -d testapp
 ```
 
 </details>
@@ -5733,6 +5796,107 @@ ALTER TABLE `products`
 ```
 schemabot apply-confirm -e staging
 ```
+
+🔓 To discard this plan and unlock, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
+<summary><a name="schema-change-apply-gained-unsafe-changes"></a><strong>Schema Change Apply (Gained Unsafe Changes)</strong></summary>
+
+
+## Schema Change Apply — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+🔒 **Lock acquired by** `acme/myapp#42` at 2026-03-14 10:30:00 UTC
+
+```sql
+DROP TABLE `legacy_audit`;
+```
+
+```sql
+ALTER TABLE `users`
+    DROP COLUMN `created_by`,
+    DROP COLUMN `published_by`;
+```
+
+⚠️ **The database changed since this PR's plan at 2026-03-14 09:00 UTC, so the apply plans different changes**
+- `users` (alter) is new
+
+⚠️ **Not in the plan this PR showed**: 2 unsafe changes
+1. `users`: DROP COLUMN created_by
+2. `users`: DROP COLUMN published_by
+
+⚠️ **Issues**: 3 unsafe changes detected
+1. `legacy_audit`: DROP TABLE removes all data
+2. `users`: DROP COLUMN created_by
+3. `users`: DROP COLUMN published_by
+
+📋 **Plan**: **1** table to alter, **1** table to drop
+
+
+---
+
+**Confirmation required** — review the plan above, then confirm manually.
+
+The `--allow-unsafe` on this apply was given before the plan gained the unsafe changes listed under **Not in the plan this PR showed**, so the command below leaves it out.
+
+To confirm after reading them:
+1. Deploy application code that no longer reads from or writes to the dropped table and any dropped columns.
+2. Add `--allow-unsafe` to confirm 3 unsafe changes on `legacy_audit` and `users`:
+   ```
+   schemabot apply-confirm -e staging
+   ```
+
+🔓 To discard this plan and unlock, comment:
+```
+schemabot unlock
+```
+
+</details>
+
+<details>
+<summary><a name="schema-change-apply-unsafe-changes-not-checked"></a><strong>Schema Change Apply (Unsafe Changes Not Checked)</strong></summary>
+
+
+## Schema Change Apply — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+🔒 **Lock acquired by** `acme/myapp#42` at 2026-03-14 10:30:00 UTC
+
+```sql
+DROP TABLE `legacy_audit`;
+```
+
+⚠️ **The plan this PR showed before this apply could not be read**
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `legacy_audit`: DROP TABLE removes all data
+
+📋 **Plan**: **1** table to drop
+
+
+---
+
+**Confirmation required** — review the plan above, then confirm manually.
+
+SchemaBot could not check this plan's unsafe changes against the plan the `--allow-unsafe` on this apply was given for, so the command below leaves it out.
+
+To confirm after reading them:
+1. Deploy application code that no longer reads from or writes to the dropped table.
+2. Add `--allow-unsafe` to confirm 1 unsafe change on `legacy_audit`:
+   ```
+   schemabot apply-confirm -e staging
+   ```
 
 🔓 To discard this plan and unlock, comment:
 ```
@@ -9086,7 +9250,7 @@ schemabot apply -e staging
 
 *Applied by @jackjackbits at 2026-03-15 14:29:00 UTC*
 
-> ❌ **Error:** existing rows in &#34;orders&#34; hold NULL in column &#34;coupon_code&#34;, which NOT NULL does not allow; list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again
+> ❌ **Error:** existing rows in `orders` hold `NULL` in column `coupon_code`, which `NOT NULL` does not allow. List them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`. Give each of them a value, then apply again
 
 1 of 5 statements completed before failure.
 
@@ -13533,7 +13697,7 @@ schemabot apply -e staging
 
 #### Keyspace `cdb_resolute_sharded`
 
-**`mutes`**: ⊘ Cancelled — applied on 2 of 4 shards
+**`mutes`**: 🚫 Cancelled — applied on 2 of 4 shards
 
 ```sql
 ALTER TABLE `mutes`
@@ -13805,9 +13969,6 @@ To stop this schema change:
        target payments-003
        ALTER TABLE `orders`
            MODIFY COLUMN `source` varchar(32) DEFAULT NULL;
-
-       • Targets: 1 (1 waiting for cutover)
-           ● payments-003: waiting for cutover
 
 To run the cutover for prod/payments-001:
   schemabot cutover apply-multi-a1b2c3d4 -e production

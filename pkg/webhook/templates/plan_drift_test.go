@@ -661,6 +661,7 @@ func TestRenderPlanComment_RolloutApplyListsAnotherTargetsNewUnsafeChange(t *tes
 	data.LockOwner = "pr:octocat/testapp#7"
 	data.AllowUnsafe = true
 	data.PendingManualConfirmation = true
+	data.UnsafeConsentComparedWith = UnsafeConsentGivenOnPRPlan
 	data.DeploymentDrift.Plans[1].Changes = []KeyspaceChangeData{{Keyspace: "testapp", Statements: []string{"ALTER TABLE `users` DROP COLUMN `legacy_ref`"}}}
 	data.DeploymentDrift.Plans[1].UnsafeChanges = []UnsafeChangeData{{Table: "users", Reason: "DROP COLUMN discards the column's data", ChangeType: "drop"}}
 

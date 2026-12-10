@@ -185,6 +185,11 @@ type CommandResult struct {
 	// the single terminal answer after exhaustion; synchronous handling leaves
 	// it false.
 	SuppressRetryComments bool
+	// Delivery is the claimed inbox row the durable driver is driving the
+	// command from. A command that records its progress on the delivery, so a
+	// later attempt resumes rather than repeats it, writes under this row's
+	// lease token. Nil under synchronous handling.
+	Delivery *storage.WebhookEvent
 	// CommentID is the PR comment that carried this command. Handlers
 	// acknowledge it with a reaction once they commit to acting, so on a
 	// fan-out only the deployments actually doing work acknowledge.

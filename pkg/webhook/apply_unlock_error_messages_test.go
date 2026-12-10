@@ -18,7 +18,7 @@ import (
 // An apply whose plan cannot reach a remote deployment names the deployment and
 // target the operator configured and never the transport error, which carries
 // hosts and gRPC text.
-func TestApplyRemoteUnavailableMessageHidesTheTransportError(t *testing.T) {
+func TestApplyRemoteUnavailableNotStartedMessageHidesTheTransportError(t *testing.T) {
 	transport := status.Error(codes.Unavailable, "connection error: dial tcp 10.1.2.3:9090: connect: connection refused")
 
 	tests := []struct {
@@ -49,7 +49,7 @@ func TestApplyRemoteUnavailableMessageHidesTheTransportError(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := applyRemoteUnavailableMessage(tc.err)
+			got := remoteUnavailableNotStartedMessage(tc.err, "apply")
 
 			assert.Equal(t, tc.want, got)
 			assert.NotContains(t, got, "dial tcp")
