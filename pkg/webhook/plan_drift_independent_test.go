@@ -667,6 +667,8 @@ func TestRolloutSummaryCountsAStatementOneTargetRefusesAsRefused(t *testing.T) {
 	groups := deploymentPlanGroups(rollup)
 	require.Len(t, groups, 1, "both targets run the same DDL")
 	assert.Equal(t, map[string]bool{ddl: true}, groups[0].Changes[0].Refused)
+	assert.Equal(t, []map[string][]string{nil, {groups[0].Changes[0].Keyspace: {ddl}}}, groups[0].MemberRefusals,
+		"each target's own refusals are kept, so a line about one target counts only its own")
 
 	data := templates.PlanCommentData{
 		Database: "orders", Environment: "production", IsMySQL: true, DatabaseType: "mysql",

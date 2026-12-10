@@ -50,8 +50,9 @@ const lintFitPasses = 3
 // comment over, the DDL budget is cut by the overshoot and by the marker of
 // every block the earlier pass left uncut, or, when even no DDL would fit, the
 // members listings shrink to counts first, then the target plans shrink to a
-// row per target, and the last pass is only a bound.
-const commentFitPasses = 5 + lintFitPasses
+// row per target, whose blocks may again take a pass split equally and one
+// split by need, and the last pass is only a bound.
+const commentFitPasses = 6 + lintFitPasses
 
 // ddlTruncatedMarker follows a DDL block that was cut to fit the budget, so an
 // operator knows the statement shown is incomplete and where to look instead.
@@ -437,10 +438,11 @@ func newUnboundedDDLBudget(blocks int) *ddlBlockBudget {
 // their counts alone and offers the DDL the whole limit again, and the pass
 // after it cuts the DDL to whatever room that leaves. When that still leaves
 // the body over, the next pass lists a rollout's targets one row each in
-// place of their plans, again offering the DDL the whole limit. The render callback must
-// produce the same text outside the DDL and lint sections and take the same
-// blocks in the same sections on every pass: only the budget it is handed
-// changes.
+// place of their plans, again offering the DDL the whole limit and, since the
+// rows take different blocks, forgetting what the earlier passes recorded
+// each block needs. The render callback must produce the same text outside
+// the DDL and lint sections and take the same blocks in the same sections on
+// every pass with the same listing: only the budget it is handed changes.
 func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) string) string {
 	limit := commentBodyLimit - reserve
 	ddlLimit := limit
@@ -477,7 +479,10 @@ func renderWithinCommentLimit(blocks, reserve int, render func(*ddlBlockBudget) 
 			continue
 		}
 		if next < 0 && !listsTargetsOnly {
-			listsTargetsOnly, ddlLimit = true, limit
+			// The rows take none of the target plans' DDL blocks, so the
+			// demands the section passes recorded belong to other blocks.
+			// The rows pass splits the room equally again and records its own.
+			listsTargetsOnly, ddlLimit, demands = true, limit, nil
 			continue
 		}
 		ddlLimit = max(next, 0)

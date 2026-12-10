@@ -895,8 +895,9 @@ func TestPlanCommentListsTargetsByRowWhenTheirSectionsDoNotFit(t *testing.T) {
 // group holds two targets that share its DDL, but only the second finds two
 // columns of `orders` unsafe to drop, so the rows count each target's own
 // findings. The copy already on the primary target names that target under
-// the group's heading. A change that undoes another open PR's work keeps its
-// own section, since rows count unsafe findings without listing them.
+// the group's heading. The primary plan's unsafe findings are named under the
+// group too, so a change that undoes another open PR's work carries that PR's
+// link on its finding.
 func TestPlanCommentRowsKeepEachTargetsOwnDisclosures(t *testing.T) {
 	data := planRolloutTargetRowsData(200)
 	drop := UnsafeChangeData{Table: "legacy", Reason: "drops the table and all of its rows", ChangeType: "drop"}
@@ -921,7 +922,54 @@ func TestPlanCommentRowsKeepEachTargetsOwnDisclosures(t *testing.T) {
 	assert.Contains(t, body, "| `us/shop_001` | `shop_001` | 1 create, 1 alter · 1 unsafe | `plan_001` |")
 	assert.Contains(t, body, "| `us/shop_002` | `shop_001` | 1 create, 1 alter · 3 unsafe | `plan_001` |")
 	assert.Contains(t, body, "On target `us/shop_001`:\n\n⚠️ **Applying destroys work in progress**")
-	assert.Contains(t, body, "**Check before applying**: 1 destructive change SchemaBot cannot attribute to this PR")
+	assert.Contains(t, body, "⚠️ **Issues**: 1 unsafe change detected\n1. `legacy`: drops the table and all of its rows (changed by open PR [#4790](https://github.com/acme/orders/pull/4790))")
+	assert.NotContains(t, body, "**Check before applying**", "the attribution rides on the finding it explains")
+}
+
+// A rollout listed by row holds a group of two targets that run the same DDL,
+// and only the second target's engine refuses the group's ALTER. The group
+// counts the ALTER as refused, but each row counts only its own target's
+// refusals, so the first target's row still reads it as a table to alter.
+func TestPlanCommentRowsCountEachTargetsOwnRefusals(t *testing.T) {
+	data := planRolloutTargetRowsData(200)
+	drift := data.DeploymentDrift
+	g := &drift.Plans[1]
+	alter := g.Changes[0].Statements[1]
+	g.Members = []string{"us/shop_002", "us/shop_003"}
+	g.Changes[0].Refused = map[string]bool{alter: true}
+	g.MemberRefusals = []map[string][]string{nil, {"shop_002": {alter}}}
+	g.BlockedChanges = []BlockedChangeData{{
+		Namespace: "shop_002", Table: "orders", Reason: "the engine cannot drop this index online",
+		Targets: []string{"us/shop_003"}, TotalTargets: 2,
+	}}
+	drift.Plans = slices.Delete(drift.Plans, 2, 3)
+
+	body := RenderPlanComment(data)
+	require.Contains(t, body, "| Target | Schemas | Changes | Plan |", "the rollout is listed by row")
+	assert.Contains(t, body, "| `us/shop_002` | `shop_002` | 1 create, 1 alter · 1 unsafe | `plan_002` |")
+	assert.Contains(t, body, "| `us/shop_003` | `shop_002` | 1 create, 1 refused · 1 unsafe | `plan_002` |")
+}
+
+// When even the members' counts leave the comment over, the pass that lists
+// targets by row takes different DDL blocks from the passes before it, so it
+// starts without the demands those passes recorded and splits the room
+// equally, as a first pass does.
+func TestRowsPassStartsWithoutTheSectionPassesBlockDemands(t *testing.T) {
+	var rowsDemands [][]int
+	body := renderWithinCommentLimit(2, 0, func(budget *ddlBlockBudget) string {
+		if budget.listsTargetsOnly {
+			rowsDemands = append(rowsDemands, budget.knownDemands)
+			budget.spend(min(budget.take(10), 10))
+			return "rows"
+		}
+		for range 2 {
+			budget.spend(min(budget.take(100), 100))
+		}
+		return strings.Repeat("x", commentBodyLimit+1)
+	})
+	assert.Equal(t, "rows", body)
+	require.NotEmpty(t, rowsDemands, "the comment is listed by row")
+	assert.Nil(t, rowsDemands[0], "the first rows pass knows no block's demand")
 }
 
 // A rollout listed by row can still hold a group whose targets run the same

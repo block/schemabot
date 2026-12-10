@@ -3911,6 +3911,11 @@ The targets' plans are too large to show in one comment, so each target is liste
 | `us/shop_199` | `shop_199` | 1 create, 1 alter · 1 unsafe | `plan_199` |
 | `us/shop_200` | `shop_200` | 1 create, 1 alter · 1 unsafe | `plan_200` |
 
+#### Target `us/shop_001`
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `orders`: Index `idx_legacy_001` should be made invisible before dropping
+
 #### Target `us/shop_007`
 
 ⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target

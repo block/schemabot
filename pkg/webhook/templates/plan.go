@@ -693,6 +693,11 @@ type DeploymentPlanGroup struct {
 	// that are not all the same. Changes then name the first member's schema,
 	// so the comment names each member's own instead of that one.
 	MemberNamespaces []string
+	// MemberRefusals lists, parallel to Members, the statements each member's
+	// own plan refuses, by namespace, in the words of the group's first
+	// member. Changes mark a statement refused when any member refuses it, so
+	// a line that describes one member reads that member's refusals here.
+	MemberRefusals []map[string][]string
 	// Primary marks the group the primary target belongs to. Exactly one group
 	// carries it. The primary is planned first and its plan is what the
 	// comment's plan-wide sections describe, but it is no more reviewed than
@@ -1064,7 +1069,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// When the unsafe warning below lists every attributed table, the
 	// attribution rides on those findings instead of a section of its own, so
 	// each change is explained once.
-	unsafeShown := data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && data.disclosesUnsafeChanges() && !targetPlansListedByRow(data, budget)
+	unsafeShown := data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && data.disclosesUnsafeChanges()
 	attributionNotes, attributionFolded := unsafeAttributionNotes(data, unsafeShown && attributionStillActionable(data))
 	if len(data.AttributedChanges) > 0 && attributionStillActionable(data) && !attributionFolded {
 		writeAttributedChanges(&sb, data.AttributedChanges)
@@ -3839,7 +3844,9 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 // group: the changes the engine refuses (RV-4), the changes that run as
 // direct DDL, and the unfinished copies applying discards, which an apply
 // asks consent for copy by copy (RV-3). Unsafe changes are counted in each
-// row; the apply instructions name them and ask for `--allow-unsafe`.
+// row, and the primary plan's are named under its group, as its section would
+// name them: they cover one plan, so they do not grow with the rollout. The
+// apply instructions ask for `--allow-unsafe` for every one.
 func writeTargetPlanRows(sb *strings.Builder, data PlanCommentData, plans []DeploymentPlanGroup, level string, budget *ddlBlockBudget) {
 	fmt.Fprintf(sb, "%s Target plans\n\n", level)
 	fmt.Fprintf(sb, "The targets' plans are too large to show in one comment, so each target is listed with what its plan changes. %s prints a target's full plan.\n\n",
@@ -3858,11 +3865,10 @@ func writeTargetPlanRows(sb *strings.Builder, data PlanCommentData, plans []Depl
 		if !g.Primary {
 			group.BlockedChanges = g.BlockedChanges
 		}
-		summary := SummarizeChanges(group)
 		groupSchemas := tableCellText(strings.Join(inlineCodeList(planNamespaces(group.Changes)), ", "))
 		plan := inlineCodeCell(targetPlanID(g, data))
 		for i, member := range g.Members {
-			changes := summary
+			changes := targetRowSummary(group, g, i)
 			if unsafe := targetUnsafeFindingCount(data, g, member); unsafe > 0 {
 				changes += fmt.Sprintf(" · %d unsafe", unsafe)
 			}
@@ -3886,8 +3892,65 @@ func writeTargetPlanRows(sb *strings.Builder, data PlanCommentData, plans []Depl
 		if len(g.DirectChanges) > 0 {
 			writeDirectChanges(sb, g.DirectChanges, data.DatabaseType, data.IsMySQL, data.directNotesDeferCutover())
 		}
+		if g.Primary {
+			writePrimaryPlanUnsafeWarning(sb, data, nil)
+		}
 		writeTargetDiscardedCopies(sb, data, g)
 	}
+}
+
+// targetRowSummary is the Changes cell of the row for a group's i-th member.
+// The group's Changes mark a statement refused when any of its members
+// refuses it, so the row counts only the refusals that member's own plan
+// makes, from MemberRefusals, and the refused changes with no statement that
+// name it. A group without MemberRefusals is summarized as a whole.
+func targetRowSummary(group PlanCommentData, g DeploymentPlanGroup, i int) string {
+	if i >= len(g.MemberRefusals) {
+		return SummarizeChanges(group)
+	}
+	member := group
+	member.Changes = withOnlyRefusals(group.Changes, g.MemberRefusals[i])
+	member.BlockedChanges = nil
+	for _, bc := range g.BlockedChanges {
+		// A refusal every member makes names no targets.
+		if len(bc.Targets) == 0 || slices.Contains(bc.Targets, g.Members[i]) {
+			member.BlockedChanges = append(member.BlockedChanges, bc)
+		}
+	}
+	return SummarizeChanges(member)
+}
+
+// RefusedByNamespace lists, by namespace, the statements changes mark refused.
+func RefusedByNamespace(changes []KeyspaceChangeData) map[string][]string {
+	var out map[string][]string
+	for _, ks := range changes {
+		for _, stmt := range keyspaceStatements(ks) {
+			if !ks.Refused[stmt] {
+				continue
+			}
+			if out == nil {
+				out = make(map[string][]string)
+			}
+			out[ks.Keyspace] = append(out[ks.Keyspace], stmt)
+		}
+	}
+	return out
+}
+
+// withOnlyRefusals is changes with exactly the statements refused, by
+// namespace, marked refused. changes is not modified.
+func withOnlyRefusals(changes []KeyspaceChangeData, refused map[string][]string) []KeyspaceChangeData {
+	out := slices.Clone(changes)
+	for i := range out {
+		out[i].Refused = nil
+		for _, stmt := range refused[out[i].Keyspace] {
+			if out[i].Refused == nil {
+				out[i].Refused = make(map[string]bool)
+			}
+			out[i].Refused[stmt] = true
+		}
+	}
+	return out
 }
 
 // targetUnsafeFindingCount counts the unsafe findings one target's own plan
@@ -3912,18 +3975,11 @@ func targetUnsafeFindingCount(data PlanCommentData, g DeploymentPlanGroup, targe
 	return countUnsafeFindings(own)
 }
 
-// targetPlansListedByRow reports whether a rollout's target plans render as
-// one row per target. Rows count unsafe findings but do not list them, so no
-// disclosure may fold into findings the comment does not show.
-func targetPlansListedByRow(data PlanCommentData, budget *ddlBlockBudget) bool {
-	return RendersTargetPlans(data.DeploymentDrift) && !budget.listsTargetPlans()
-}
-
 // targetGroupHasRowDisclosures reports whether a target group listed by row
-// has more to disclose than its rows say: refusals, direct changes, or copies
-// already on its targets.
+// has more to disclose than its rows say: refusals, direct changes, copies
+// already on its targets, or the primary plan's unsafe findings.
 func targetGroupHasRowDisclosures(data PlanCommentData, g DeploymentPlanGroup) bool {
-	if g.Primary && hasExistingCopies(data) {
+	if g.Primary && (hasExistingCopies(data) || primaryPlanDisclosesUnsafe(data)) {
 		return true
 	}
 	if len(g.BlockedChanges) > 0 || len(g.DirectChanges) > 0 {
@@ -3937,7 +3993,6 @@ func targetGroupHasRowDisclosures(data PlanCommentData, g DeploymentPlanGroup) b
 	return false
 }
 
-// planNamespaces lists, in order, the namespaces a plan's changes name.
 // targetRowSchemas is the Schemas cell of the row for a group's i-th member.
 // A group whose members run its DDL under schemas of their own names each
 // member's schema in MemberNamespaces, since the group's Changes name only the
@@ -3949,6 +4004,7 @@ func targetRowSchemas(g DeploymentPlanGroup, i int, groupSchemas string) string 
 	return groupSchemas
 }
 
+// planNamespaces lists, in order, the namespaces a plan's changes name.
 func planNamespaces(changes []KeyspaceChangeData) []string {
 	var names []string
 	for _, ks := range changes {
@@ -3987,11 +4043,24 @@ func writeTargetDiscardedCopies(sb *strings.Builder, data PlanCommentData, g Dep
 // unsafe changes in its plan, with any its group's other targets carry beyond
 // them. Written after the last group instead, they would sit under whichever
 // target's heading came last and read as that target's. Copies are read from
-// the primary only, so in a group of several targets they name it. The
-// findings carry the same attribution notes the plan-wide warning would, since
-// the attribution section folds into them on the same condition.
+// the primary only, so in a group of several targets they name it.
 func writePrimaryTargetDisclosures(sb *strings.Builder, data PlanCommentData, g DeploymentPlanGroup) {
 	writePrimaryExistingCopies(sb, data, g)
+	writePrimaryPlanUnsafeWarning(sb, data, g.unsafeBeyondPrimaryPlan())
+}
+
+// primaryPlanDisclosesUnsafe reports whether the comment names the primary
+// plan's unsafe findings.
+func primaryPlanDisclosesUnsafe(data PlanCommentData) bool {
+	return data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && data.disclosesUnsafeChanges()
+}
+
+// writePrimaryPlanUnsafeWarning writes the primary plan's unsafe findings,
+// followed by beyond, the findings the primary's group's other targets carry
+// beyond them. The findings carry the same attribution notes the plan-wide
+// warning would, since the attribution section folds into them on the same
+// condition.
+func writePrimaryPlanUnsafeWarning(sb *strings.Builder, data PlanCommentData, beyond []UnsafeChangeData) {
 	if !data.disclosesUnsafeChanges() {
 		return
 	}
@@ -3999,7 +4068,7 @@ func writePrimaryTargetDisclosures(sb *strings.Builder, data PlanCommentData, g 
 	if data.HasUnsafeChanges {
 		unsafe = append(unsafe, data.UnsafeChanges...)
 	}
-	unsafe = append(unsafe, g.unsafeBeyondPrimaryPlan()...)
+	unsafe = append(unsafe, beyond...)
 	if len(unsafe) > 0 {
 		notes, _ := unsafeAttributionNotes(data, data.HasUnsafeChanges && len(data.UnsafeChanges) > 0 && attributionStillActionable(data))
 		writeUnsafeWarning(sb, unsafe, notes, data.DatabaseType, data.IsMySQL, !data.applyInstructionCarriesDropSteps())
@@ -5769,7 +5838,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	// Destructive changes to tables another pull request owns — resolved per
 	// environment, since the task history that attributes them is per
 	// environment.
-	unsafeShown := plan.HasUnsafeChanges && len(plan.UnsafeChanges) > 0 && !targetPlansListedByRow(*plan, budget)
+	unsafeShown := plan.HasUnsafeChanges && len(plan.UnsafeChanges) > 0
 	attributionNotes, attributionFolded := unsafeAttributionNotes(*plan, unsafeShown)
 	if len(plan.AttributedChanges) > 0 && !attributionFolded {
 		writeAttributedChanges(sb, plan.AttributedChanges)
