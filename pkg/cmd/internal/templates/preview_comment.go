@@ -573,6 +573,7 @@ func previewCommentShardedAllOutput() {
 		{"APPLY FAILED (ONE SHARD FAILED)", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyFailed()) }},
 		{"APPLY FAILED (MANY SHARDS FAILED)", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyFailedManyShards()) }},
 		{"APPLY RUNNING PAST A FAILED SHARD", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyRunningPastFailure()) }},
+		{"APPLY WITH SHARDS WAITING TO RETRY", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyPartlyRetrying()) }},
 		{"APPLY WITH DIVERGENT SHARDS", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyDivergent()) }},
 		{"APPLY ACROSS MULTIPLE KEYSPACES", func() { fmt.Print(webhooktemplates.PreviewCommentShardedApplyMultiKeyspace()) }},
 		{"SUMMARY: ALL SHARDS COMPLETED", func() { fmt.Print(webhooktemplates.PreviewCommentShardedSummaryCompleted()) }},

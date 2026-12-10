@@ -104,6 +104,14 @@ func WriteProgress(data ProgressData) {
 		}
 	}
 	colorFn := stateColorFunc(data.State)
+	// One shard waiting to retry does not stop the others, so a sharded apply
+	// with work still under way reads as running, with the retries beside it.
+	if data.Sharded {
+		if label := PartlyRetryingState(data.State, data.Operations, data.Tables, data.Released); label != "" {
+			displayState = label
+			colorFn = stateColorFunc(state.Apply.Running)
+		}
+	}
 
 	var rows []BoxRow
 
@@ -1258,6 +1266,28 @@ type ActiveApplyData struct {
 	StartedAt           string
 	CompletedAt         string
 	UpdatedAt           string
+	// StateLabel replaces the stored state in the STATE column when the apply
+	// reads differently from it, such as a sharded apply that is retrying while
+	// other shards still work ("Running · 3 shards waiting to retry"). Empty
+	// means the stored state's own label stands.
+	StateLabel string
+}
+
+// stateCell is what the STATE column shows for a.
+func (a ActiveApplyData) stateCell() string {
+	if a.StateLabel != "" {
+		return a.StateLabel
+	}
+	return state.Label(a.State)
+}
+
+// displayState is the state a's row is colored by: running for an apply that
+// reads as running, otherwise its stored state.
+func (a ActiveApplyData) displayState() string {
+	if a.StateLabel != "" {
+		return state.Apply.Running
+	}
+	return a.State
 }
 
 // StatusListData contains data for rendering the status list.
@@ -1313,7 +1343,10 @@ func statusFilterPhrases(data StatusListData) []string {
 // request's filters by state. The counts come from the server unbounded by
 // limit, so the line stays truthful when the table below it is a truncated
 // page. Ordered by count descending (ties by state name) so the dominant
-// outcome reads first.
+// outcome reads first. The counts are of stored states, so a partly retrying
+// sharded apply counts as retrying here even where its row reads as running:
+// relabelling a row takes a progress read, and the counts cover applies that
+// are not on the page.
 func writeStatusStateSummary(counts map[string]int) {
 	if len(counts) == 0 {
 		return
@@ -1361,7 +1394,7 @@ func WriteStatusList(data StatusListData) {
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
 
-	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.displayState() })
 
 	writeStatusListFooter(data)
 }
@@ -1382,7 +1415,7 @@ func writeSectionedStatusList(data StatusListData) {
 		} else {
 			writeActiveStatusHeader(data, len(data.Active))
 			fmt.Println()
-			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.State })
+			writeStatusTable(statusListColumns(data, data.Active), data.Active, func(a ActiveApplyData) string { return a.displayState() })
 			if data.ActiveHasMore {
 				fmt.Printf("\n%sShowing the %d most recent active schema changes.%s\n", ANSIDim(), len(data.Active), ANSIReset())
 			}
@@ -1398,7 +1431,7 @@ func writeSectionedStatusList(data StatusListData) {
 	fmt.Printf("%sRecent schema changes%s%s\n", ANSIBold(), ANSIReset(), statusWindowSuffix(data))
 	writeStatusStateSummary(data.StateCounts)
 	fmt.Println()
-	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.State })
+	writeStatusTable(statusListColumns(data, data.Applies), data.Applies, func(a ActiveApplyData) string { return a.displayState() })
 	writeStatusListFooter(data)
 }
 
@@ -1571,7 +1604,7 @@ func statusListColumns(data StatusListData, rows []ActiveApplyData) []statusColu
 		)
 	}
 	columns = append(columns,
-		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return state.Label(a.State) }},
+		statusColumn[ActiveApplyData]{header: "STATE", colored: true, value: func(a ActiveApplyData) string { return a.stateCell() }},
 		statusColumn[ActiveApplyData]{header: "STARTED", value: func(a ActiveApplyData) string { return formatStartedAt(a.StartedAt) }},
 	)
 	columns = append(columns,
