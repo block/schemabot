@@ -65,7 +65,7 @@ func RenderOversizedComment(data OversizedCommentData) string {
 	if data.Title != "" {
 		sb.WriteString(data.Title + "\n\n")
 	}
-	fmt.Fprintf(&sb, "%s **This comment was too large to post.** SchemaBot rendered it at %s bytes and GitHub accepts at most %s in one comment, so this notice took its place. The schema change itself is unaffected; only this view of it is missing.\n\n",
+	fmt.Fprintf(&sb, "%s **This comment was too large to post.** SchemaBot rendered it at %s bytes and GitHub accepts at most %s in one comment, so this notice took its place. The schema change itself is unaffected. Only this view of it is missing.\n\n",
 		glyph.Attention, ui.FormatNumber(int64(data.RenderedBytes)), ui.FormatNumber(int64(GitHubIssueCommentMaxChars)))
 	fmt.Fprintf(&sb, "**What to do next:** the desired schema is in this PR's schema files, and an apply's progress is available from the CLI with `%s`. The server logs record the rendering with this PR's identifiers.\n",
 		cliCommand(data.CLIName, "status "+environmentFlag(data.Environment)))
