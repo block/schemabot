@@ -85,8 +85,9 @@ type PendingDropRestoreResponse struct {
 	// ApplyID is the apply whose drop was restored.
 	ApplyID string `json:"apply_id"`
 	// Complete is true when every copy the check found was restored. When it
-	// is false, the targets whose outcome is PendingDropRestoreNotRestored
-	// still hold their copy, and running the restore again restores them.
+	// is false, each target whose outcome is PendingDropRestoreNotRestored
+	// names the copies it still holds, which running the restore again
+	// restores. A target whose copy expired after the check names none.
 	Complete bool                       `json:"complete"`
 	Targets  []PendingDropRestoreTarget `json:"targets"`
 }
@@ -100,10 +101,10 @@ type PendingDropRestoreTarget struct {
 	// Restored are the copies the target renamed back, as they were before
 	// the rename, including any an earlier restore renamed back.
 	Restored []PendingDropCopy `json:"restored,omitempty"`
-	// NotRestored names the copy the target still holds, and Reason says why,
-	// when Outcome is PendingDropRestoreNotRestored.
-	NotRestored string `json:"not_restored,omitempty"`
-	Reason      string `json:"reason,omitempty"`
+	// NotRestored names the copies the target still holds, and Reason says
+	// why, when Outcome is PendingDropRestoreNotRestored.
+	NotRestored []string `json:"not_restored,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
 	// LogRecordsKept names restored copies whose quarantine log records could
 	// not be marked restored. The tables are restored, a later restore reads
 	// the records the same, and the cleaner deletes them after retention.
