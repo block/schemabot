@@ -881,6 +881,30 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-ignore-tables-across-shards"></a><strong>MySQL Plan (Ignore Tables Across Shards)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+✅ **No schema changes detected**
+
+ℹ️ Tables in 8 namespaces (`testapp_01`, `testapp_02`, `testapp_03`, and 5 more) excluded by `ignore_tables`: `flyway_schema_history`
+
+<details>
+<summary>All 8 namespaces</summary>
+
+`testapp_01`, `testapp_02`, `testapp_03`, `testapp_04`, `testapp_05`, `testapp_06`, `testapp_07`, `testapp_08`
+
+</details>
+
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-drop-tables"></a><strong>MySQL Plan (Drop Tables)</strong></summary>
 
 
@@ -3691,6 +3715,250 @@ On targets `us/testapp_001`, `us/testapp_002`, `us/testapp_003`, `us/testapp_004
 ```
 schemabot apply -e staging
 ```
+
+</details>
+
+<details>
+<summary><a name="rollout-plans-200-targets-one-row-each"></a><strong>Rollout Plans (200 Targets, One Row Each)</strong></summary>
+
+
+## Schema Change Plan — Production
+
+**Database**: `shop` | **Type**: `MySQL` | **Schema Name**: `shop_001`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+### Target plans
+
+The targets' plans are too large to show in one comment, so each target is listed with what its plan changes. `schemabot list-plans -e production PLAN` prints a target's full plan.
+
+| Target | Schemas | Changes | Plan |
+|---|---|---|---|
+| `us/shop_001` | `shop_001` | 1 create, 1 alter · 1 unsafe | `plan_001` |
+| `us/shop_002` | `shop_002` | 1 create, 1 alter · 1 unsafe | `plan_002` |
+| `us/shop_003` | `shop_003` | 1 create, 1 alter · 1 unsafe | `plan_003` |
+| `us/shop_004` | `shop_004` | 1 create, 1 alter · 1 unsafe | `plan_004` |
+| `us/shop_005` | `shop_005` | 1 create, 1 alter · 1 unsafe | `plan_005` |
+| `us/shop_006` | `shop_006` | 1 create, 1 alter · 1 unsafe | `plan_006` |
+| `us/shop_007` | `shop_007` | 1 create, 1 alter · 1 unsafe | `plan_007` |
+| `us/shop_008` | `shop_008` | 1 create, 1 alter · 1 unsafe | `plan_008` |
+| `us/shop_009` | `shop_009` | 1 create, 1 alter · 1 unsafe | `plan_009` |
+| `us/shop_010` | `shop_010` | 1 create, 1 alter · 1 unsafe | `plan_010` |
+| `us/shop_011` | `shop_011` | 1 create, 1 alter · 1 unsafe | `plan_011` |
+| `us/shop_012` | `shop_012` | 1 create, 1 alter · 1 unsafe | `plan_012` |
+| `us/shop_013` | `shop_013` | 1 create, 1 alter · 1 unsafe | `plan_013` |
+| `us/shop_014` | `shop_014` | 1 create, 1 alter · 1 unsafe | `plan_014` |
+| `us/shop_015` | `shop_015` | 1 create, 1 alter · 1 unsafe | `plan_015` |
+| `us/shop_016` | `shop_016` | 1 create, 1 alter · 1 unsafe | `plan_016` |
+| `us/shop_017` | `shop_017` | 1 create, 1 alter · 1 unsafe | `plan_017` |
+| `us/shop_018` | `shop_018` | 1 create, 1 alter · 1 unsafe | `plan_018` |
+| `us/shop_019` | `shop_019` | 1 create, 1 alter · 1 unsafe | `plan_019` |
+| `us/shop_020` | `shop_020` | 1 create, 1 alter · 1 unsafe | `plan_020` |
+| `us/shop_021` | `shop_021` | 1 create, 1 alter · 1 unsafe | `plan_021` |
+| `us/shop_022` | `shop_022` | 1 create, 1 alter · 1 unsafe | `plan_022` |
+| `us/shop_023` | `shop_023` | 1 create, 1 alter · 1 unsafe | `plan_023` |
+| `us/shop_024` | `shop_024` | 1 create, 1 alter · 1 unsafe | `plan_024` |
+| `us/shop_025` | `shop_025` | 1 create, 1 alter · 1 unsafe | `plan_025` |
+| `us/shop_026` | `shop_026` | 1 create, 1 alter · 1 unsafe | `plan_026` |
+| `us/shop_027` | `shop_027` | 1 create, 1 alter · 1 unsafe | `plan_027` |
+| `us/shop_028` | `shop_028` | 1 create, 1 alter · 1 unsafe | `plan_028` |
+| `us/shop_029` | `shop_029` | 1 create, 1 alter · 1 unsafe | `plan_029` |
+| `us/shop_030` | `shop_030` | 1 create, 1 alter · 1 unsafe | `plan_030` |
+| `us/shop_031` | `shop_031` | 1 create, 1 alter · 1 unsafe | `plan_031` |
+| `us/shop_032` | `shop_032` | 1 create, 1 alter · 1 unsafe | `plan_032` |
+| `us/shop_033` | `shop_033` | 1 create, 1 alter · 1 unsafe | `plan_033` |
+| `us/shop_034` | `shop_034` | 1 create, 1 alter · 1 unsafe | `plan_034` |
+| `us/shop_035` | `shop_035` | 1 create, 1 alter · 1 unsafe | `plan_035` |
+| `us/shop_036` | `shop_036` | 1 create, 1 alter · 1 unsafe | `plan_036` |
+| `us/shop_037` | `shop_037` | 1 create, 1 alter · 1 unsafe | `plan_037` |
+| `us/shop_038` | `shop_038` | 1 create, 1 alter · 1 unsafe | `plan_038` |
+| `us/shop_039` | `shop_039` | 1 create, 1 alter · 1 unsafe | `plan_039` |
+| `us/shop_040` | `shop_040` | 1 create, 1 alter · 1 unsafe | `plan_040` |
+| `us/shop_041` | `shop_041` | 1 create, 1 alter · 1 unsafe | `plan_041` |
+| `us/shop_042` | `shop_042` | 1 create, 1 alter · 1 unsafe | `plan_042` |
+| `us/shop_043` | `shop_043` | 1 create, 1 alter · 1 unsafe | `plan_043` |
+| `us/shop_044` | `shop_044` | 1 create, 1 alter · 1 unsafe | `plan_044` |
+| `us/shop_045` | `shop_045` | 1 create, 1 alter · 1 unsafe | `plan_045` |
+| `us/shop_046` | `shop_046` | 1 create, 1 alter · 1 unsafe | `plan_046` |
+| `us/shop_047` | `shop_047` | 1 create, 1 alter · 1 unsafe | `plan_047` |
+| `us/shop_048` | `shop_048` | 1 create, 1 alter · 1 unsafe | `plan_048` |
+| `us/shop_049` | `shop_049` | 1 create, 1 alter · 1 unsafe | `plan_049` |
+| `us/shop_050` | `shop_050` | 1 create, 1 alter · 1 unsafe | `plan_050` |
+| `us/shop_051` | `shop_051` | 1 create, 1 alter · 1 unsafe | `plan_051` |
+| `us/shop_052` | `shop_052` | 1 create, 1 alter · 1 unsafe | `plan_052` |
+| `us/shop_053` | `shop_053` | 1 create, 1 alter · 1 unsafe | `plan_053` |
+| `us/shop_054` | `shop_054` | 1 create, 1 alter · 1 unsafe | `plan_054` |
+| `us/shop_055` | `shop_055` | 1 create, 1 alter · 1 unsafe | `plan_055` |
+| `us/shop_056` | `shop_056` | 1 create, 1 alter · 1 unsafe | `plan_056` |
+| `us/shop_057` | `shop_057` | 1 create, 1 alter · 1 unsafe | `plan_057` |
+| `us/shop_058` | `shop_058` | 1 create, 1 alter · 1 unsafe | `plan_058` |
+| `us/shop_059` | `shop_059` | 1 create, 1 alter · 1 unsafe | `plan_059` |
+| `us/shop_060` | `shop_060` | 1 create, 1 alter · 1 unsafe | `plan_060` |
+| `us/shop_061` | `shop_061` | 1 create, 1 alter · 1 unsafe | `plan_061` |
+| `us/shop_062` | `shop_062` | 1 create, 1 alter · 1 unsafe | `plan_062` |
+| `us/shop_063` | `shop_063` | 1 create, 1 alter · 1 unsafe | `plan_063` |
+| `us/shop_064` | `shop_064` | 1 create, 1 alter · 1 unsafe | `plan_064` |
+| `us/shop_065` | `shop_065` | 1 create, 1 alter · 1 unsafe | `plan_065` |
+| `us/shop_066` | `shop_066` | 1 create, 1 alter · 1 unsafe | `plan_066` |
+| `us/shop_067` | `shop_067` | 1 create, 1 alter · 1 unsafe | `plan_067` |
+| `us/shop_068` | `shop_068` | 1 create, 1 alter · 1 unsafe | `plan_068` |
+| `us/shop_069` | `shop_069` | 1 create, 1 alter · 1 unsafe | `plan_069` |
+| `us/shop_070` | `shop_070` | 1 create, 1 alter · 1 unsafe | `plan_070` |
+| `us/shop_071` | `shop_071` | 1 create, 1 alter · 1 unsafe | `plan_071` |
+| `us/shop_072` | `shop_072` | 1 create, 1 alter · 1 unsafe | `plan_072` |
+| `us/shop_073` | `shop_073` | 1 create, 1 alter · 1 unsafe | `plan_073` |
+| `us/shop_074` | `shop_074` | 1 create, 1 alter · 1 unsafe | `plan_074` |
+| `us/shop_075` | `shop_075` | 1 create, 1 alter · 1 unsafe | `plan_075` |
+| `us/shop_076` | `shop_076` | 1 create, 1 alter · 1 unsafe | `plan_076` |
+| `us/shop_077` | `shop_077` | 1 create, 1 alter · 1 unsafe | `plan_077` |
+| `us/shop_078` | `shop_078` | 1 create, 1 alter · 1 unsafe | `plan_078` |
+| `us/shop_079` | `shop_079` | 1 create, 1 alter · 1 unsafe | `plan_079` |
+| `us/shop_080` | `shop_080` | 1 create, 1 alter · 1 unsafe | `plan_080` |
+| `us/shop_081` | `shop_081` | 1 create, 1 alter · 1 unsafe | `plan_081` |
+| `us/shop_082` | `shop_082` | 1 create, 1 alter · 1 unsafe | `plan_082` |
+| `us/shop_083` | `shop_083` | 1 create, 1 alter · 1 unsafe | `plan_083` |
+| `us/shop_084` | `shop_084` | 1 create, 1 alter · 1 unsafe | `plan_084` |
+| `us/shop_085` | `shop_085` | 1 create, 1 alter · 1 unsafe | `plan_085` |
+| `us/shop_086` | `shop_086` | 1 create, 1 alter · 1 unsafe | `plan_086` |
+| `us/shop_087` | `shop_087` | 1 create, 1 alter · 1 unsafe | `plan_087` |
+| `us/shop_088` | `shop_088` | 1 create, 1 alter · 1 unsafe | `plan_088` |
+| `us/shop_089` | `shop_089` | 1 create, 1 alter · 1 unsafe | `plan_089` |
+| `us/shop_090` | `shop_090` | 1 create, 1 alter · 1 unsafe | `plan_090` |
+| `us/shop_091` | `shop_091` | 1 create, 1 alter · 1 unsafe | `plan_091` |
+| `us/shop_092` | `shop_092` | 1 create, 1 alter · 1 unsafe | `plan_092` |
+| `us/shop_093` | `shop_093` | 1 create, 1 alter · 1 unsafe | `plan_093` |
+| `us/shop_094` | `shop_094` | 1 create, 1 alter · 1 unsafe | `plan_094` |
+| `us/shop_095` | `shop_095` | 1 create, 1 alter · 1 unsafe | `plan_095` |
+| `us/shop_096` | `shop_096` | 1 create, 1 alter · 1 unsafe | `plan_096` |
+| `us/shop_097` | `shop_097` | 1 create, 1 alter · 1 unsafe | `plan_097` |
+| `us/shop_098` | `shop_098` | 1 create, 1 alter · 1 unsafe | `plan_098` |
+| `us/shop_099` | `shop_099` | 1 create, 1 alter · 1 unsafe | `plan_099` |
+| `us/shop_100` | `shop_100` | 1 create, 1 alter · 1 unsafe | `plan_100` |
+| `us/shop_101` | `shop_101` | 1 create, 1 alter · 1 unsafe | `plan_101` |
+| `us/shop_102` | `shop_102` | 1 create, 1 alter · 1 unsafe | `plan_102` |
+| `us/shop_103` | `shop_103` | 1 create, 1 alter · 1 unsafe | `plan_103` |
+| `us/shop_104` | `shop_104` | 1 create, 1 alter · 1 unsafe | `plan_104` |
+| `us/shop_105` | `shop_105` | 1 create, 1 alter · 1 unsafe | `plan_105` |
+| `us/shop_106` | `shop_106` | 1 create, 1 alter · 1 unsafe | `plan_106` |
+| `us/shop_107` | `shop_107` | 1 create, 1 alter · 1 unsafe | `plan_107` |
+| `us/shop_108` | `shop_108` | 1 create, 1 alter · 1 unsafe | `plan_108` |
+| `us/shop_109` | `shop_109` | 1 create, 1 alter · 1 unsafe | `plan_109` |
+| `us/shop_110` | `shop_110` | 1 create, 1 alter · 1 unsafe | `plan_110` |
+| `us/shop_111` | `shop_111` | 1 create, 1 alter · 1 unsafe | `plan_111` |
+| `us/shop_112` | `shop_112` | 1 create, 1 alter · 1 unsafe | `plan_112` |
+| `us/shop_113` | `shop_113` | 1 create, 1 alter · 1 unsafe | `plan_113` |
+| `us/shop_114` | `shop_114` | 1 create, 1 alter · 1 unsafe | `plan_114` |
+| `us/shop_115` | `shop_115` | 1 create, 1 alter · 1 unsafe | `plan_115` |
+| `us/shop_116` | `shop_116` | 1 create, 1 alter · 1 unsafe | `plan_116` |
+| `us/shop_117` | `shop_117` | 1 create, 1 alter · 1 unsafe | `plan_117` |
+| `us/shop_118` | `shop_118` | 1 create, 1 alter · 1 unsafe | `plan_118` |
+| `us/shop_119` | `shop_119` | 1 create, 1 alter · 1 unsafe | `plan_119` |
+| `us/shop_120` | `shop_120` | 1 create, 1 alter · 1 unsafe | `plan_120` |
+| `us/shop_121` | `shop_121` | 1 create, 1 alter · 1 unsafe | `plan_121` |
+| `us/shop_122` | `shop_122` | 1 create, 1 alter · 1 unsafe | `plan_122` |
+| `us/shop_123` | `shop_123` | 1 create, 1 alter · 1 unsafe | `plan_123` |
+| `us/shop_124` | `shop_124` | 1 create, 1 alter · 1 unsafe | `plan_124` |
+| `us/shop_125` | `shop_125` | 1 create, 1 alter · 1 unsafe | `plan_125` |
+| `us/shop_126` | `shop_126` | 1 create, 1 alter · 1 unsafe | `plan_126` |
+| `us/shop_127` | `shop_127` | 1 create, 1 alter · 1 unsafe | `plan_127` |
+| `us/shop_128` | `shop_128` | 1 create, 1 alter · 1 unsafe | `plan_128` |
+| `us/shop_129` | `shop_129` | 1 create, 1 alter · 1 unsafe | `plan_129` |
+| `us/shop_130` | `shop_130` | 1 create, 1 alter · 1 unsafe | `plan_130` |
+| `us/shop_131` | `shop_131` | 1 create, 1 alter · 1 unsafe | `plan_131` |
+| `us/shop_132` | `shop_132` | 1 create, 1 alter · 1 unsafe | `plan_132` |
+| `us/shop_133` | `shop_133` | 1 create, 1 alter · 1 unsafe | `plan_133` |
+| `us/shop_134` | `shop_134` | 1 create, 1 alter · 1 unsafe | `plan_134` |
+| `us/shop_135` | `shop_135` | 1 create, 1 alter · 1 unsafe | `plan_135` |
+| `us/shop_136` | `shop_136` | 1 create, 1 alter · 1 unsafe | `plan_136` |
+| `us/shop_137` | `shop_137` | 1 create, 1 alter · 1 unsafe | `plan_137` |
+| `us/shop_138` | `shop_138` | 1 create, 1 alter · 1 unsafe | `plan_138` |
+| `us/shop_139` | `shop_139` | 1 create, 1 alter · 1 unsafe | `plan_139` |
+| `us/shop_140` | `shop_140` | 1 create, 1 alter · 1 unsafe | `plan_140` |
+| `us/shop_141` | `shop_141` | 1 create, 1 alter · 1 unsafe | `plan_141` |
+| `us/shop_142` | `shop_142` | 1 create, 1 alter · 1 unsafe | `plan_142` |
+| `us/shop_143` | `shop_143` | 1 create, 1 alter · 1 unsafe | `plan_143` |
+| `us/shop_144` | `shop_144` | 1 create, 1 alter · 1 unsafe | `plan_144` |
+| `us/shop_145` | `shop_145` | 1 create, 1 alter · 1 unsafe | `plan_145` |
+| `us/shop_146` | `shop_146` | 1 create, 1 alter · 1 unsafe | `plan_146` |
+| `us/shop_147` | `shop_147` | 1 create, 1 alter · 1 unsafe | `plan_147` |
+| `us/shop_148` | `shop_148` | 1 create, 1 alter · 1 unsafe | `plan_148` |
+| `us/shop_149` | `shop_149` | 1 create, 1 alter · 1 unsafe | `plan_149` |
+| `us/shop_150` | `shop_150` | 1 create, 1 alter · 1 unsafe | `plan_150` |
+| `us/shop_151` | `shop_151` | 1 create, 1 alter · 1 unsafe | `plan_151` |
+| `us/shop_152` | `shop_152` | 1 create, 1 alter · 1 unsafe | `plan_152` |
+| `us/shop_153` | `shop_153` | 1 create, 1 alter · 1 unsafe | `plan_153` |
+| `us/shop_154` | `shop_154` | 1 create, 1 alter · 1 unsafe | `plan_154` |
+| `us/shop_155` | `shop_155` | 1 create, 1 alter · 1 unsafe | `plan_155` |
+| `us/shop_156` | `shop_156` | 1 create, 1 alter · 1 unsafe | `plan_156` |
+| `us/shop_157` | `shop_157` | 1 create, 1 alter · 1 unsafe | `plan_157` |
+| `us/shop_158` | `shop_158` | 1 create, 1 alter · 1 unsafe | `plan_158` |
+| `us/shop_159` | `shop_159` | 1 create, 1 alter · 1 unsafe | `plan_159` |
+| `us/shop_160` | `shop_160` | 1 create, 1 alter · 1 unsafe | `plan_160` |
+| `us/shop_161` | `shop_161` | 1 create, 1 alter · 1 unsafe | `plan_161` |
+| `us/shop_162` | `shop_162` | 1 create, 1 alter · 1 unsafe | `plan_162` |
+| `us/shop_163` | `shop_163` | 1 create, 1 alter · 1 unsafe | `plan_163` |
+| `us/shop_164` | `shop_164` | 1 create, 1 alter · 1 unsafe | `plan_164` |
+| `us/shop_165` | `shop_165` | 1 create, 1 alter · 1 unsafe | `plan_165` |
+| `us/shop_166` | `shop_166` | 1 create, 1 alter · 1 unsafe | `plan_166` |
+| `us/shop_167` | `shop_167` | 1 create, 1 alter · 1 unsafe | `plan_167` |
+| `us/shop_168` | `shop_168` | 1 create, 1 alter · 1 unsafe | `plan_168` |
+| `us/shop_169` | `shop_169` | 1 create, 1 alter · 1 unsafe | `plan_169` |
+| `us/shop_170` | `shop_170` | 1 create, 1 alter · 1 unsafe | `plan_170` |
+| `us/shop_171` | `shop_171` | 1 create, 1 alter · 1 unsafe | `plan_171` |
+| `us/shop_172` | `shop_172` | 1 create, 1 alter · 1 unsafe | `plan_172` |
+| `us/shop_173` | `shop_173` | 1 create, 1 alter · 1 unsafe | `plan_173` |
+| `us/shop_174` | `shop_174` | 1 create, 1 alter · 1 unsafe | `plan_174` |
+| `us/shop_175` | `shop_175` | 1 create, 1 alter · 1 unsafe | `plan_175` |
+| `us/shop_176` | `shop_176` | 1 create, 1 alter · 1 unsafe | `plan_176` |
+| `us/shop_177` | `shop_177` | 1 create, 1 alter · 1 unsafe | `plan_177` |
+| `us/shop_178` | `shop_178` | 1 create, 1 alter · 1 unsafe | `plan_178` |
+| `us/shop_179` | `shop_179` | 1 create, 1 alter · 1 unsafe | `plan_179` |
+| `us/shop_180` | `shop_180` | 1 create, 1 alter · 1 unsafe | `plan_180` |
+| `us/shop_181` | `shop_181` | 1 create, 1 alter · 1 unsafe | `plan_181` |
+| `us/shop_182` | `shop_182` | 1 create, 1 alter · 1 unsafe | `plan_182` |
+| `us/shop_183` | `shop_183` | 1 create, 1 alter · 1 unsafe | `plan_183` |
+| `us/shop_184` | `shop_184` | 1 create, 1 alter · 1 unsafe | `plan_184` |
+| `us/shop_185` | `shop_185` | 1 create, 1 alter · 1 unsafe | `plan_185` |
+| `us/shop_186` | `shop_186` | 1 create, 1 alter · 1 unsafe | `plan_186` |
+| `us/shop_187` | `shop_187` | 1 create, 1 alter · 1 unsafe | `plan_187` |
+| `us/shop_188` | `shop_188` | 1 create, 1 alter · 1 unsafe | `plan_188` |
+| `us/shop_189` | `shop_189` | 1 create, 1 alter · 1 unsafe | `plan_189` |
+| `us/shop_190` | `shop_190` | 1 create, 1 alter · 1 unsafe | `plan_190` |
+| `us/shop_191` | `shop_191` | 1 create, 1 alter · 1 unsafe | `plan_191` |
+| `us/shop_192` | `shop_192` | 1 create, 1 alter · 1 unsafe | `plan_192` |
+| `us/shop_193` | `shop_193` | 1 create, 1 alter · 1 unsafe | `plan_193` |
+| `us/shop_194` | `shop_194` | 1 create, 1 alter · 1 unsafe | `plan_194` |
+| `us/shop_195` | `shop_195` | 1 create, 1 alter · 1 unsafe | `plan_195` |
+| `us/shop_196` | `shop_196` | 1 create, 1 alter · 1 unsafe | `plan_196` |
+| `us/shop_197` | `shop_197` | 1 create, 1 alter · 1 unsafe | `plan_197` |
+| `us/shop_198` | `shop_198` | 1 create, 1 alter · 1 unsafe | `plan_198` |
+| `us/shop_199` | `shop_199` | 1 create, 1 alter · 1 unsafe | `plan_199` |
+| `us/shop_200` | `shop_200` | 1 create, 1 alter · 1 unsafe | `plan_200` |
+
+#### Target `us/shop_001`
+
+⚠️ **Issues**: 1 unsafe change detected
+1. `orders`: Index `idx_legacy_001` should be made invisible before dropping
+
+#### Target `us/shop_007`
+
+⚠️ **Applying destroys work in progress**: 1 unfinished copy on the target
+- `orders` in `shop_007` (last progress 3h 12m ago): the schema change differs from the one that started it, which was `` ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`) ``
+
+Applying restarts the copy from zero rows. To keep the work already done, apply the schema change that started it.
+
+📋 **Plan**: **200** tables to create, **200** tables to alter · rolling out to all 200 targets
+
+
+---
+
+▶️ **To apply**:
+1. Deploy application code that no longer reads from or writes to any dropped tables.
+2. Make any dropped indexes invisible, then verify application queries no longer rely on them for safe performance.
+3. Add `--allow-unsafe` to confirm 200 unsafe changes on `orders`:
+   ```
+   schemabot apply -e production
+   ```
 
 </details>
 

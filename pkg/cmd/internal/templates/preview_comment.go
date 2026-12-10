@@ -65,6 +65,7 @@ func previewCommentAllOutput() {
 		{"PLAN COMMENT (EXEMPT TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanExemptTables()) }},
 		{"PLAN COMMENT (NO ROLLBACK)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers()) }},
 		{"PLAN COMMENT (IGNORE TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables()) }},
+		{"PLAN COMMENT (IGNORE TABLES ACROSS SHARDS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTablesSharded()) }},
 		{"PLAN COMMENT (DROP TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTables()) }},
 		{"PLAN COMMENT (DROP TABLES ENTRY NAMES NO TABLE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTablesUnmatched()) }},
 		{"PLAN COMMENT (MANY LINT WARNINGS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanManyLintWarnings()) }},
@@ -132,6 +133,7 @@ func previewCommentAllOutput() {
 		{"ROLLOUT PLANS (DISTINCT PLANS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutDistinctPlans()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWide()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
+		{"ROLLOUT PLANS (200 TARGETS, ONE ROW EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutTargetRows()) }},
 		{"ROLLOUT PLANS (40 TARGETS, EACH UNDER ITS OWN SCHEMA)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutOwnSchemas()) }},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())
@@ -254,6 +256,7 @@ func previewCommentPlanAllOutput() {
 		{"POSTGRES PLAN (INVALID INDEX REBUILD)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanInvalidIndexRebuild()) }},
 		{"POSTGRES PLAN (ENUM LABELS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanEnumLabels()) }},
 		{"MYSQL PLAN (IGNORE TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables()) }},
+		{"MYSQL PLAN (IGNORE TABLES ACROSS SHARDS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTablesSharded()) }},
 		{"MYSQL PLAN (DROP TABLES)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTables()) }},
 		{"MYSQL PLAN (DROP TABLES ENTRY NAMES NO TABLE)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanDropTablesUnmatched()) }},
 		{"MYSQL PLAN (MANY LINT WARNINGS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanManyLintWarnings()) }},
@@ -318,6 +321,7 @@ func previewCommentPlanAllOutput() {
 		{"ROLLOUT PLANS (DISTINCT PLANS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutDistinctPlans()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWide()) }},
 		{"ROLLOUT PLANS (WIDE ROLLOUT, 128 TARGETS)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutWider()) }},
+		{"ROLLOUT PLANS (200 TARGETS, ONE ROW EACH)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutTargetRows()) }},
 		{"ROLLOUT PLANS (40 TARGETS, EACH UNDER ITS OWN SCHEMA)", func() { fmt.Print(webhooktemplates.PreviewCommentPlanRolloutOwnSchemas()) }},
 		{"ROLLOUT PLANS (COPY DISCARDED ON ANOTHER TARGET, PAUSED)", func() {
 			fmt.Print(webhooktemplates.PreviewCommentPlanRolloutCopyDiscardedPaused())

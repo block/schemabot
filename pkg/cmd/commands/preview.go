@@ -96,6 +96,7 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentPlanRollbackBlockers,
 		templates.PreviewCommentPlanUnmanagedSchema,
 		templates.PreviewCommentPlanIgnoreTables,
+		templates.PreviewCommentPlanIgnoreTablesSharded,
 		templates.PreviewCommentPlanDropTables,
 		templates.PreviewCommentPlanDropTablesUnmatched,
 		templates.PreviewCommentPlanWhoCanApply,

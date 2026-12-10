@@ -154,6 +154,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentPlanRollbackBlockers())
 	case PreviewCommentPlanIgnoreTables:
 		fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTables())
+	case PreviewCommentPlanIgnoreTablesSharded:
+		fmt.Print(webhooktemplates.PreviewCommentPlanIgnoreTablesSharded())
 	case PreviewCommentPlanDropTables:
 		fmt.Print(webhooktemplates.PreviewCommentPlanDropTables())
 	case PreviewCommentPlanDropTablesUnmatched:
