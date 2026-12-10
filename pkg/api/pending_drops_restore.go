@@ -308,9 +308,12 @@ func (s *Service) refuseRestoreWhileApplyUnsettled(ctx context.Context, drop pen
 // checkedTarget is one target's answer to the check: the copies its restore
 // renames, or the outcome that leaves it out of the renames.
 type checkedTarget struct {
-	target  routing.ExecutionTarget
-	copies  []*ternv1.PendingDropCopy
-	outcome string
+	target routing.ExecutionTarget
+	copies []*ternv1.PendingDropCopy
+	// restored are the copies an earlier restore renamed back, when the
+	// target holds no other.
+	restored []*ternv1.PendingDropCopy
+	outcome  string
 }
 
 // checkPendingDropRestore checks the drop on every target and returns each
@@ -323,7 +326,10 @@ func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop,
 	// covers, so a second target that reaches the same schemas restores them
 	// once.
 	servers := map[string][]string{}
-	holding := 0
+	// restoredOn maps each server identity to the copies an earlier restore
+	// renamed back there, so two targets on one server report them once.
+	restoredOn := map[string][]string{}
+	holding, alreadyRestored := 0, 0
 	for _, target := range targets {
 		resp, err := s.restoreOnTarget(ctx, drop, target, &ternv1.RestorePendingDropRequest{CheckOnly: true})
 		if err != nil {
@@ -346,6 +352,14 @@ func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop,
 			continue
 		default:
 			return nil, checkRefusalError(drop, target, resp.GetRefusal(), resp.GetRefusedCopy())
+		}
+		if len(resp.GetCopies()) == 0 {
+			entry, counted := s.alreadyRestoredTarget(drop, target, resp, restoredOn)
+			if counted {
+				alreadyRestored++
+			}
+			checked = append(checked, entry)
+			continue
 		}
 		if err := s.checkCopiesBelongToDrop(ctx, drop, target, resp.GetCopies()); err != nil {
 			return nil, err
@@ -373,12 +387,33 @@ func (s *Service) checkPendingDropRestore(ctx context.Context, drop pendingDrop,
 		holding++
 		checked = append(checked, checkedTarget{target: target, copies: resp.GetCopies(), outcome: apitypes.PendingDropRestoreRestored})
 	}
-	if holding == 0 {
+	if holding == 0 && alreadyRestored == 0 {
 		return nil, refuseRestore(apitypes.ErrCodeNotFound, http.StatusNotFound,
 			"No target of %s/%s holds a copy of %s any more. The cleaner may have dropped them. Run 'schemabot pending-drops -d %s -e %s' to list them.",
 			drop.Database, drop.Environment, drop.DropID, drop.Database, drop.Environment)
 	}
 	return checked, nil
+}
+
+// alreadyRestoredTarget is the outcome of a target whose check found no copy
+// left to rename. It reports the copies an earlier restore renamed back there,
+// once per server, and reports whether it counted them. A target with neither
+// answered without refusing and named nothing, which is treated as holding no
+// copy.
+func (s *Service) alreadyRestoredTarget(drop pendingDrop, target routing.ExecutionTarget, resp *ternv1.RestorePendingDropResponse, restoredOn map[string][]string) (checkedTarget, bool) {
+	attrs := []any{"database", drop.Database, "environment", drop.Environment, "deployment", target.Deployment, "target", target.Target, "drop_id", drop.DropID}
+	if len(resp.GetAlreadyRestored()) == 0 {
+		s.logger.Warn("target answered the check with no copy and no refusal; treating it as holding no copy", attrs...)
+		return checkedTarget{target: target, outcome: apitypes.PendingDropRestoreNoCopy}, false
+	}
+	tables := copyTables(resp.GetAlreadyRestored())
+	if covered, ok := restoredOn[resp.GetServerIdentity()]; ok && resp.GetServerIdentity() != "" && slices.Equal(covered, tables) {
+		s.logger.Info("target reaches the same server and restored copies as an earlier target; reporting them once", attrs...)
+		return checkedTarget{target: target, outcome: apitypes.PendingDropRestoreSameServer}, false
+	}
+	restoredOn[resp.GetServerIdentity()] = tables
+	s.logger.Info("an earlier restore renamed the target's copies of the pending drop back", append(attrs, "tables", tables)...)
+	return checkedTarget{target: target, restored: resp.GetAlreadyRestored(), outcome: apitypes.PendingDropRestoreAlreadyRestored}, true
 }
 
 // checkCopiesBelongToDrop refuses a copy whose record names an apply other
@@ -417,8 +452,13 @@ func (s *Service) renamePendingDropCopies(ctx context.Context, drop pendingDrop,
 	}
 	for _, entry := range checked {
 		outcome := apitypes.PendingDropRestoreTarget{Deployment: entry.target.Deployment, Target: entry.target.Target, Outcome: entry.outcome}
-		if entry.outcome == apitypes.PendingDropRestoreRestored {
+		switch entry.outcome {
+		case apitypes.PendingDropRestoreRestored:
 			outcome = s.renameOnTarget(ctx, drop, entry)
+		case apitypes.PendingDropRestoreAlreadyRestored:
+			for _, copied := range entry.restored {
+				outcome.Restored = append(outcome.Restored, pendingDropCopyFromProto(copied))
+			}
 		}
 		if outcome.Outcome == apitypes.PendingDropRestoreNotRestored {
 			resp.Complete = false
@@ -457,6 +497,9 @@ func (s *Service) renameOnTarget(ctx context.Context, drop pendingDrop, entry ch
 		return notRestored(tables[0], renameRefusalReason(refusal))
 	}
 	for _, copied := range resp.GetCopies() {
+		out.Restored = append(out.Restored, pendingDropCopyFromProto(copied))
+	}
+	for _, copied := range resp.GetAlreadyRestored() {
 		out.Restored = append(out.Restored, pendingDropCopyFromProto(copied))
 	}
 	out.LogRecordsKept = resp.GetLogRecordsKept()
