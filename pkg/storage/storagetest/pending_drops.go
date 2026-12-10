@@ -7,267 +7,374 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// TestPendingDrops runs the behavioral parity suite for
-// storage.PendingDropStore.
+// TestPendingDrops runs the pending drop store's parity suite.
 func TestPendingDrops(t *testing.T, h Harness) {
-	movedAt := time.Date(2026, 12, 3, 14, 5, 9, 0, time.UTC)
-	dropped := func(dropID string, applyID int64, at time.Time) *storage.PendingDrop {
-		return &storage.PendingDrop{
-			DropIdentifier: dropID, ApplyID: applyID,
-			Database: "shop", DatabaseType: storage.DatabaseTypeMySQL, Environment: "staging", Deployment: "primary", Target: "shop-staging",
-			QuarantineTable: "20261203140509_shop_refunds", SourceSchema: "shop", SourceTable: "refunds",
-			Reason: "drop", QuarantinedAt: at,
-		}
-	}
-
-	// A drop ID names one move, so the first record of it is kept and a
-	// second report of the same ID changes nothing. Get finds the row by
-	// its ID alone, with what a restore needs to find the target.
-	t.Run("RecordKeepsTheFirstRecordOfADropID", func(t *testing.T) {
+	// An apply admitted with three operations, two of which drop
+	// `shop.orders` and one of which also drops `shop.refunds`, writes one
+	// drop per table and one expected copy per operation that runs it. A
+	// third operation, on another deployment, drops `audit.orders`, which is
+	// a drop of its own because its schema differs. The ALTER writes
+	// nothing, and a second task of one operation adds no copy.
+	t.Run("AdmissionWritesOneDropPerTableAndOneCopyPerOperation", func(t *testing.T) {
 		ctx := t.Context()
-		drops := h.NewStorage(t).PendingDrops()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-admit", state.Apply.Pending)
+		groups := []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "-80", dropTask(apply, "t-a1", "shop", "orders", state.Task.Pending), dropTask(apply, "t-a2", "shop", "orders", state.Task.Pending)),
+			pendingDropGroup("primary", "db-b", "80-", dropTask(apply, "t-b1", "shop", "orders", state.Task.Pending), dropTask(apply, "t-b2", "shop", "refunds", state.Task.Pending)),
+			pendingDropGroup("eu", "db-c", "", newTask(apply, "t-c1", "users", time.Now()), dropTask(apply, "t-c2", "audit", "orders", state.Task.Pending)),
+		}
+		applyID := createAdmitted(t, store, apply, groups)
 
-		recorded, err := drops.Record(ctx, dropped("drop-3e9b0c7d21a4f586", 41, movedAt))
+		drops, err := store.PendingDrops().ListByApply(ctx, applyID)
 		require.NoError(t, err)
-		assert.True(t, recorded)
-		again := dropped("drop-3e9b0c7d21a4f586", 41, movedAt.Add(time.Hour))
-		again.Deployment = "replica-set-2"
-		recorded, err = drops.Record(ctx, again)
-		require.NoError(t, err)
-		assert.False(t, recorded, "the drop ID already has a row")
+		require.Len(t, drops, 3)
+		audit, orders, refunds := drops[0], drops[1], drops[2]
 
-		got, err := drops.Get(ctx, "drop-3e9b0c7d21a4f586")
+		assert.Equal(t, engine.PendingDropID("apply-pd-admit", "shop", "orders"), orders.DropIdentifier)
+		assert.Equal(t, "shop", orders.SchemaName)
+		assert.Equal(t, "orders", orders.TableName)
+		assert.Equal(t, applyID, orders.ApplyID)
+		assert.Equal(t, "pd_db", orders.Database)
+		assert.Equal(t, storage.DatabaseTypeMySQL, orders.DatabaseType)
+		assert.Equal(t, "staging", orders.Environment)
+		assert.Equal(t, storage.PendingDropRequestNone, orders.Request)
+		assert.Empty(t, orders.LeaseToken)
+		assert.Equal(t, engine.PendingDropID("apply-pd-admit", "shop", "refunds"), refunds.DropIdentifier)
+		assert.Equal(t, engine.PendingDropID("apply-pd-admit", "audit", "orders"), audit.DropIdentifier)
+		assert.NotEqual(t, orders.DropIdentifier, audit.DropIdentifier)
+
+		copies, err := store.PendingDrops().ListTargets(ctx, orders.ID)
+		require.NoError(t, err)
+		require.Len(t, copies, 2, "two operations drop orders, so it has two copies")
+		assert.Equal(t, [2]string{"db-a", "-80"}, [2]string{copies[0].Target, copies[0].OperationKey})
+		assert.Equal(t, [2]string{"db-b", "80-"}, [2]string{copies[1].Target, copies[1].OperationKey})
+		for _, c := range copies {
+			assert.Equal(t, "primary", c.Deployment)
+			assert.Equal(t, storage.PendingDropTargetExpected, c.State)
+			assert.Empty(t, c.QuarantineTable)
+			assert.Nil(t, c.QuarantinedAt)
+		}
+
+		copies, err = store.PendingDrops().ListTargets(ctx, refunds.ID)
+		require.NoError(t, err)
+		require.Len(t, copies, 1)
+		assert.Equal(t, "db-b", copies[0].Target)
+
+		copies, err = store.PendingDrops().ListTargets(ctx, audit.ID)
+		require.NoError(t, err)
+		require.Len(t, copies, 1)
+		assert.Equal(t, [2]string{"eu", "db-c"}, [2]string{copies[0].Deployment, copies[0].Target})
+
+		got, err := store.PendingDrops().Get(ctx, orders.DropIdentifier)
 		require.NoError(t, err)
 		require.NotNil(t, got)
-		assert.Equal(t, "drop-3e9b0c7d21a4f586", got.DropIdentifier)
-		assert.Equal(t, int64(41), got.ApplyID)
-		assert.Equal(t, "shop", got.Database)
-		assert.Equal(t, storage.DatabaseTypeMySQL, got.DatabaseType)
-		assert.Equal(t, "staging", got.Environment)
-		assert.Equal(t, "primary", got.Deployment, "the second record changed nothing")
-		assert.Equal(t, "shop-staging", got.Target)
-		assert.Equal(t, "20261203140509_shop_refunds", got.QuarantineTable)
-		assert.Equal(t, "shop", got.SourceSchema)
-		assert.Equal(t, "refunds", got.SourceTable)
-		assert.Equal(t, "drop", got.Reason)
-		assert.Equal(t, storage.PendingDropQuarantined, got.State)
-		assert.WithinDuration(t, movedAt, got.QuarantinedAt, time.Second)
-		assert.Nil(t, got.RestoredAt)
-		assert.Empty(t, got.RestoredBy)
-	})
-
-	t.Run("GetReturnsNilForAnUnknownDropID", func(t *testing.T) {
-		got, err := h.NewStorage(t).PendingDrops().Get(t.Context(), "drop-0000000000000000")
+		assert.Equal(t, orders.ID, got.ID)
+		missing, err := store.PendingDrops().Get(ctx, "drop-0000000000000000")
 		require.NoError(t, err)
-		assert.Nil(t, got)
+		assert.Nil(t, missing)
 	})
 
-	// A record that could not find or restore the table is refused rather
-	// than stored half-filled.
-	t.Run("RecordRefusesAnIncompleteRow", func(t *testing.T) {
+	// A data plane creates its own apply for a dispatched operation without
+	// the admission flag, and that apply writes no drops: only the plane that
+	// admits an apply drives its drops.
+	t.Run("AnApplyNotAdmittedHereWritesNoDrops", func(t *testing.T) {
 		ctx := t.Context()
-		drops := h.NewStorage(t).PendingDrops()
-		for name, mutate := range map[string]func(*storage.PendingDrop){
-			"no drop ID":       func(d *storage.PendingDrop) { d.DropIdentifier = "" },
-			"no apply":         func(d *storage.PendingDrop) { d.ApplyID = 0 },
-			"no environment":   func(d *storage.PendingDrop) { d.Environment = "" },
-			"no target":        func(d *storage.PendingDrop) { d.Target = "" },
-			"no source table":  func(d *storage.PendingDrop) { d.SourceTable = "" },
-			"no reason":        func(d *storage.PendingDrop) { d.Reason = "" },
-			"no quarantine at": func(d *storage.PendingDrop) { d.QuarantinedAt = time.Time{} },
-		} {
-			drop := dropped("drop-1111111111111111", 41, movedAt)
-			mutate(drop)
-			recorded, err := drops.Record(ctx, drop)
-			require.Error(t, err, name)
-			assert.False(t, recorded, name)
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-dispatched", state.Apply.Pending)
+		apply.RecordsPendingDrops = false
+		applyID, err := store.Applies().CreateWithGroupedOperations(ctx, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-a1", "shop", "orders", state.Task.Pending)),
+		})
+		require.NoError(t, err)
+		drops, err := store.PendingDrops().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		assert.Empty(t, drops)
+	})
+
+	// The confirm arm takes a drop only once its apply is settled and the
+	// drop's own DROP TABLE tasks are terminal. A pending, running, or
+	// stopped apply is not settled; a settled apply whose drop task still
+	// runs is not quiet.
+	t.Run("ConfirmClaimWaitsForASettledApplyAndTerminalDropTasks", func(t *testing.T) {
+		ctx := t.Context()
+		cases := []struct {
+			name       string
+			applyState string
+			taskState  string
+			claimable  bool
+		}{
+			{name: "pending apply", applyState: state.Apply.Pending, taskState: state.Task.Pending},
+			{name: "stopped apply", applyState: state.Apply.Stopped, taskState: state.Task.Stopped},
+			{name: "failed apply with the drop task still running", applyState: state.Apply.Failed, taskState: state.Task.Running},
+			{name: "completed apply", applyState: state.Apply.Completed, taskState: state.Task.Completed, claimable: true},
+			{name: "failed apply with the drop task failed", applyState: state.Apply.Failed, taskState: state.Task.Failed, claimable: true},
+			{name: "cancelled apply", applyState: state.Apply.Cancelled, taskState: state.Task.Cancelled, claimable: true},
 		}
-		got, err := drops.Get(ctx, "drop-1111111111111111")
-		require.NoError(t, err)
-		assert.Nil(t, got, "no refused record was stored")
-	})
-
-	// An apply's moves list in the order they were moved, and another
-	// apply's are not among them.
-	t.Run("ListByApplyReturnsTheApplysMovesInOrder", func(t *testing.T) {
-		ctx := t.Context()
-		drops := h.NewStorage(t).PendingDrops()
-		later := dropped("drop-bbbbbbbbbbbbbbbb", 41, movedAt.Add(time.Minute))
-		later.SourceTable = "refund_notes"
-		later.QuarantineTable = "20261203140609_shop_refund_notes"
-		cancelled := dropped("drop-cccccccccccccccc", 42, movedAt)
-		cancelled.Reason = "cancel"
-		for _, drop := range []*storage.PendingDrop{later, dropped("drop-aaaaaaaaaaaaaaaa", 41, movedAt), cancelled} {
-			recorded, err := drops.Record(ctx, drop)
-			require.NoError(t, err)
-			require.True(t, recorded)
-		}
-
-		list, err := drops.ListByApply(ctx, 41)
-		require.NoError(t, err)
-		require.Len(t, list, 2)
-		assert.Equal(t, "drop-aaaaaaaaaaaaaaaa", list[0].DropIdentifier)
-		assert.Equal(t, "drop-bbbbbbbbbbbbbbbb", list[1].DropIdentifier)
-		assert.Equal(t, "refund_notes", list[1].SourceTable)
-
-		list, err = drops.ListByApply(ctx, 42)
-		require.NoError(t, err)
-		require.Len(t, list, 1)
-		assert.Equal(t, "cancel", list[0].Reason)
-	})
-
-	// A restore moves the row to restored once, with who restored it. A
-	// second restore of the same ID, or one of an ID with no row, changes
-	// nothing.
-	t.Run("MarkRestoredMovesAQuarantinedRowOnce", func(t *testing.T) {
-		ctx := t.Context()
-		drops := h.NewStorage(t).PendingDrops()
-		recorded, err := drops.Record(ctx, dropped("drop-3e9b0c7d21a4f586", 41, movedAt))
-		require.NoError(t, err)
-		require.True(t, recorded)
-
-		restored, err := drops.MarkRestored(ctx, "drop-3e9b0c7d21a4f586", "octocat")
-		require.NoError(t, err)
-		assert.True(t, restored)
-		restored, err = drops.MarkRestored(ctx, "drop-3e9b0c7d21a4f586", "hubot")
-		require.NoError(t, err)
-		assert.False(t, restored, "the row is no longer quarantined")
-		restored, err = drops.MarkRestored(ctx, "drop-0000000000000000", "octocat")
-		require.NoError(t, err)
-		assert.False(t, restored, "no row has the ID")
-
-		got, err := drops.Get(ctx, "drop-3e9b0c7d21a4f586")
-		require.NoError(t, err)
-		require.NotNil(t, got)
-		assert.Equal(t, storage.PendingDropRestored, got.State)
-		assert.Equal(t, "octocat", got.RestoredBy)
-		require.NotNil(t, got.RestoredAt)
-	})
-
-	// The sweep lists what the index holds as quarantined on one server, so
-	// it can mark the rows whose copy the server no longer holds. Rows of
-	// another target, another environment, or that already left the
-	// quarantine are not among them.
-	t.Run("ListQuarantinedOnTargetReturnsOneServersQuarantinedRows", func(t *testing.T) {
-		ctx := t.Context()
-		drops := h.NewStorage(t).PendingDrops()
-		otherTarget := dropped("drop-bbbbbbbbbbbbbbbb", 41, movedAt)
-		otherTarget.Target = "shop-staging-2"
-		otherEnv := dropped("drop-cccccccccccccccc", 41, movedAt)
-		otherEnv.Environment = "production"
-		restored := dropped("drop-dddddddddddddddd", 41, movedAt)
-		later := dropped("drop-eeeeeeeeeeeeeeee", 42, movedAt.Add(time.Minute))
-		for _, drop := range []*storage.PendingDrop{later, dropped("drop-aaaaaaaaaaaaaaaa", 41, movedAt), otherTarget, otherEnv, restored} {
-			recorded, err := drops.Record(ctx, drop)
-			require.NoError(t, err)
-			require.True(t, recorded)
-		}
-		marked, err := drops.MarkRestored(ctx, "drop-dddddddddddddddd", "octocat")
-		require.NoError(t, err)
-		require.True(t, marked)
-
-		list, err := drops.ListQuarantinedOnTarget(ctx, "staging", "primary", "shop-staging")
-		require.NoError(t, err)
-		require.Len(t, list, 2)
-		assert.Equal(t, "drop-aaaaaaaaaaaaaaaa", list[0].DropIdentifier)
-		assert.Equal(t, "drop-eeeeeeeeeeeeeeee", list[1].DropIdentifier)
-
-		list, err = drops.ListQuarantinedOnTarget(ctx, "staging", "primary", "shop-staging-2")
-		require.NoError(t, err)
-		require.Len(t, list, 1)
-		assert.Equal(t, "drop-bbbbbbbbbbbbbbbb", list[0].DropIdentifier)
-	})
-
-	// Identity strings are stored folded, so a lookup finds a row whatever
-	// spelling the caller that recorded it used.
-	t.Run("RecordFoldsIdentityStrings", func(t *testing.T) {
-		ctx := t.Context()
-		drops := h.NewStorage(t).PendingDrops()
-		drop := dropped("drop-ffffffffffffffff", 41, movedAt)
-		drop.Database = "Shop"
-		drop.DatabaseType = "MySQL"
-		drop.Environment = "Staging"
-		drop.Deployment = "Primary"
-		recorded, err := drops.Record(ctx, drop)
-		require.NoError(t, err)
-		require.True(t, recorded)
-
-		list, err := drops.ListQuarantinedOnTarget(ctx, "STAGING", "primary", "shop-staging")
-		require.NoError(t, err)
-		require.Len(t, list, 1)
-		assert.Equal(t, "shop", list[0].Database)
-		assert.Equal(t, "mysql", list[0].DatabaseType)
-		assert.Equal(t, "staging", list[0].Environment)
-		assert.Equal(t, "primary", list[0].Deployment)
-	})
-
-	// A copy leaves the quarantine once. Dropping or losing a row that is
-	// no longer quarantined changes nothing, so a restored row never reads
-	// as dropped.
-	t.Run("MarkDroppedAndMarkMissingMoveAQuarantinedRowOnce", func(t *testing.T) {
-		ctx := t.Context()
-		drops := h.NewStorage(t).PendingDrops()
-		for _, id := range []string{"drop-aaaaaaaaaaaaaaaa", "drop-bbbbbbbbbbbbbbbb", "drop-cccccccccccccccc"} {
-			recorded, err := drops.Record(ctx, dropped(id, 41, movedAt))
-			require.NoError(t, err)
-			require.True(t, recorded)
-		}
-
-		marked, err := drops.MarkDropped(ctx, "drop-aaaaaaaaaaaaaaaa")
-		require.NoError(t, err)
-		assert.True(t, marked)
-		marked, err = drops.MarkMissing(ctx, "drop-aaaaaaaaaaaaaaaa")
-		require.NoError(t, err)
-		assert.False(t, marked, "a dropped row is no longer quarantined")
-
-		marked, err = drops.MarkMissing(ctx, "drop-bbbbbbbbbbbbbbbb")
-		require.NoError(t, err)
-		assert.True(t, marked)
-
-		marked, err = drops.MarkRestored(ctx, "drop-cccccccccccccccc", "octocat")
-		require.NoError(t, err)
-		require.True(t, marked)
-		marked, err = drops.MarkDropped(ctx, "drop-cccccccccccccccc")
-		require.NoError(t, err)
-		assert.False(t, marked, "a restored row is no longer quarantined")
-
-		marked, err = drops.MarkDropped(ctx, "drop-0000000000000000")
-		require.NoError(t, err)
-		assert.False(t, marked, "no row has the ID")
-
-		for id, want := range map[string]storage.PendingDropState{
-			"drop-aaaaaaaaaaaaaaaa": storage.PendingDropDropped,
-			"drop-bbbbbbbbbbbbbbbb": storage.PendingDropMissing,
-			"drop-cccccccccccccccc": storage.PendingDropRestored,
-		} {
-			got, err := drops.Get(ctx, id)
-			require.NoError(t, err)
-			require.NotNil(t, got, id)
-			assert.Equal(t, want, got.State, id)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store := h.NewStorage(t)
+				apply := pendingDropApply(t, store, "apply-pd-confirm", tc.applyState)
+				createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+					pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-a1", "shop", "orders", tc.taskState)),
+				})
+				claimed, err := store.PendingDrops().ClaimNext(ctx, "driver-1", storage.PendingDropArmConfirm)
+				require.NoError(t, err)
+				if !tc.claimable {
+					assert.Nil(t, claimed)
+					return
+				}
+				require.NotNil(t, claimed)
+				assert.Equal(t, engine.PendingDropID("apply-pd-confirm", "shop", "orders"), claimed.DropIdentifier)
+				assert.Equal(t, "driver-1", claimed.LeaseOwner)
+				assert.NotEmpty(t, claimed.LeaseToken)
+			})
 		}
 	})
 
-	// A storage failure is an error, never an empty answer a restore could
-	// read as "no such table".
+	// A drop whose every copy is past expected has nothing to confirm.
+	t.Run("ConfirmClaimSkipsADropWithNoExpectedCopy", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		drop, copies := claimedSettledDrop(t, store, "apply-pd-none-expected")
+		copies[0].State = storage.PendingDropTargetNeverMoved
+		require.NoError(t, store.PendingDrops().UpdateTarget(ctx, drop, copies[0]))
+		require.NoError(t, store.PendingDrops().Release(ctx, drop))
+
+		claimed, err := store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmConfirm)
+		require.NoError(t, err)
+		assert.Nil(t, claimed)
+	})
+
+	// A live lease keeps a second driver off the drop; releasing it hands
+	// the drop to the next claim.
+	t.Run("ALiveLeaseKeepsOtherDriversOff", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		drop, _ := claimedSettledDrop(t, store, "apply-pd-lease")
+
+		second, err := store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmConfirm)
+		require.NoError(t, err)
+		assert.Nil(t, second, "a held drop is not claimable")
+
+		require.NoError(t, store.PendingDrops().Heartbeat(ctx, drop))
+		require.NoError(t, store.PendingDrops().Release(ctx, drop))
+		second, err = store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmConfirm)
+		require.NoError(t, err)
+		require.NotNil(t, second)
+		assert.Equal(t, drop.ID, second.ID)
+		assert.NotEqual(t, drop.LeaseToken, second.LeaseToken)
+
+		// The first driver's lease is gone: its writes change nothing.
+		require.ErrorIs(t, store.PendingDrops().Heartbeat(ctx, drop), storage.ErrPendingDropLeaseLost)
+		copies, err := store.PendingDrops().ListTargets(ctx, drop.ID)
+		require.NoError(t, err)
+		copies[0].State = storage.PendingDropTargetMissing
+		require.ErrorIs(t, store.PendingDrops().UpdateTarget(ctx, drop, copies[0]), storage.ErrPendingDropLeaseLost)
+		require.NoError(t, store.PendingDrops().Release(ctx, drop), "releasing a lost lease leaves the new holder's lease alone")
+
+		after, err := store.PendingDrops().ListTargets(ctx, drop.ID)
+		require.NoError(t, err)
+		assert.Equal(t, storage.PendingDropTargetExpected, after[0].State)
+		held, err := store.PendingDrops().Get(ctx, drop.DropIdentifier)
+		require.NoError(t, err)
+		assert.Equal(t, second.LeaseToken, held.LeaseToken)
+	})
+
+	// Only the grouped create path records pending drops. Every other create
+	// path refuses an apply that asks for them, and a dispatched plane's own
+	// apply, which creates through CreateWithTasksAndOperations without the
+	// flag, records none.
+	t.Run("OnlyTheGroupedCreatePathRecordsPendingDrops", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		refusal := "pending drops are recorded only by CreateWithGroupedOperations"
+
+		apply := pendingDropApply(t, store, "apply-pd-create", state.Apply.Pending)
+		_, err := store.Applies().Create(ctx, apply)
+		require.ErrorContains(t, err, refusal)
+
+		apply = pendingDropApply(t, store, "apply-pd-create-tasks", state.Apply.Pending)
+		_, err = store.Applies().CreateWithTasks(ctx, apply, []*storage.Task{dropTask(apply, "t-ct", "shop", "orders", state.Task.Pending)})
+		require.ErrorContains(t, err, refusal)
+
+		apply = pendingDropApply(t, store, "apply-pd-create-ops", state.Apply.Pending)
+		tasks := []*storage.Task{dropTask(apply, "t-co", "shop", "orders", state.Task.Pending)}
+		operations := []*storage.ApplyOperation{{Deployment: "primary", Target: "db-a", State: state.ApplyOperation.Pending}}
+		_, err = store.Applies().CreateWithTasksAndOperations(ctx, apply, tasks, operations)
+		require.ErrorContains(t, err, refusal)
+
+		apply.RecordsPendingDrops = false
+		applyID, err := store.Applies().CreateWithTasksAndOperations(ctx, apply, tasks, operations)
+		require.NoError(t, err)
+		drops, err := store.PendingDrops().ListByApply(ctx, applyID)
+		require.NoError(t, err)
+		assert.Empty(t, drops, "a dispatched plane's apply records no drops")
+	})
+
+	// The lease holder records a confirmed copy, and a write that changes
+	// nothing is not mistaken for a lost lease.
+	t.Run("UpdateTargetRecordsTheConfirmedCopy", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		drop, copies := claimedSettledDrop(t, store, "apply-pd-update")
+		quarantinedAt := time.Now().UTC().Truncate(time.Second)
+		copies[0].State = storage.PendingDropTargetQuarantined
+		copies[0].SourceSchema = "shop_0"
+		copies[0].QuarantineTable = "_20261210T010203Z_orders"
+		copies[0].QuarantinedAt = &quarantinedAt
+		copies[0].RetentionSeconds = 604800
+		require.NoError(t, store.PendingDrops().UpdateTarget(ctx, drop, copies[0]))
+		require.NoError(t, store.PendingDrops().UpdateTarget(ctx, drop, copies[0]), "an unchanged write keeps the lease")
+
+		after, err := store.PendingDrops().ListTargets(ctx, drop.ID)
+		require.NoError(t, err)
+		require.Len(t, after, 1)
+		assert.Equal(t, storage.PendingDropTargetQuarantined, after[0].State)
+		assert.Equal(t, "shop_0", after[0].SourceSchema)
+		assert.Equal(t, "_20261210T010203Z_orders", after[0].QuarantineTable)
+		require.NotNil(t, after[0].QuarantinedAt)
+		assert.WithinDuration(t, quarantinedAt, *after[0].QuarantinedAt, time.Second)
+		assert.Equal(t, int64(604800), after[0].RetentionSeconds)
+	})
+
+	// A driver cannot write a copy that belongs to another drop.
+	t.Run("UpdateTargetRefusesAnotherDropsCopy", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		apply := pendingDropApply(t, store, "apply-pd-foreign", state.Apply.Completed)
+		createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+			pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-a1", "shop", "orders", state.Task.Completed), dropTask(apply, "t-a2", "shop", "refunds", state.Task.Completed)),
+		})
+		drop, err := store.PendingDrops().ClaimNext(ctx, "driver-1", storage.PendingDropArmConfirm)
+		require.NoError(t, err)
+		require.NotNil(t, drop)
+		drops, err := store.PendingDrops().ListByApply(ctx, drop.ApplyID)
+		require.NoError(t, err)
+		require.Len(t, drops, 2)
+		other := drops[1]
+		if other.ID == drop.ID {
+			other = drops[0]
+		}
+		foreign, err := store.PendingDrops().ListTargets(ctx, other.ID)
+		require.NoError(t, err)
+		foreign[0].State = storage.PendingDropTargetMissing
+		err = store.PendingDrops().UpdateTarget(ctx, drop, foreign[0])
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, storage.ErrPendingDropLeaseLost)
+	})
+
 	t.Run("UnreachableStorageReturnsErrors", func(t *testing.T) {
 		ctx := t.Context()
 		drops := h.NewUnreachableStorage(t).PendingDrops()
-		_, err := drops.Record(ctx, dropped("drop-3e9b0c7d21a4f586", 41, movedAt))
+		_, err := drops.Get(ctx, "drop-0000000000000000")
 		require.Error(t, err)
-		_, err = drops.Get(ctx, "drop-3e9b0c7d21a4f586")
+		_, err = drops.ListByApply(ctx, 1)
 		require.Error(t, err)
-		_, err = drops.ListByApply(ctx, 41)
+		_, err = drops.ListTargets(ctx, 1)
 		require.Error(t, err)
-		_, err = drops.MarkRestored(ctx, "drop-3e9b0c7d21a4f586", "octocat")
-		require.Error(t, err)
-		_, err = drops.ListQuarantinedOnTarget(ctx, "staging", "primary", "shop-staging")
-		require.Error(t, err)
-		_, err = drops.MarkDropped(ctx, "drop-3e9b0c7d21a4f586")
-		require.Error(t, err)
-		_, err = drops.MarkMissing(ctx, "drop-3e9b0c7d21a4f586")
+		_, err = drops.ClaimNext(ctx, "driver-1", storage.PendingDropArmConfirm)
 		require.Error(t, err)
 	})
+}
+
+// TestStalePendingDropLeaseIsTakenOver proves that a driver that stopped
+// heartbeating gives its drop up: once backdate ages the drop's lease
+// heartbeat past ApplyLeaseStaleAfter, a second driver claims it with a new
+// token and the first driver's writes are refused. Aging the heartbeat takes
+// raw SQL, which the storage interface cannot express, so each dialect suite
+// runs this with its own backdate.
+func TestStalePendingDropLeaseIsTakenOver(t *testing.T, store storage.Storage, backdate func(t *testing.T, pendingDropID int64)) {
+	ctx := t.Context()
+	drop, _ := claimedSettledDrop(t, store, "apply-pd-stale")
+
+	second, err := store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmConfirm)
+	require.NoError(t, err)
+	require.Nil(t, second, "a fresh lease is not claimable")
+
+	backdate(t, drop.ID)
+	second, err = store.PendingDrops().ClaimNext(ctx, "driver-2", storage.PendingDropArmConfirm)
+	require.NoError(t, err)
+	require.NotNil(t, second, "a stale lease is claimable")
+	assert.Equal(t, drop.ID, second.ID)
+	assert.Equal(t, "driver-2", second.LeaseOwner)
+	assert.NotEqual(t, drop.LeaseToken, second.LeaseToken)
+
+	require.ErrorIs(t, store.PendingDrops().Heartbeat(ctx, drop), storage.ErrPendingDropLeaseLost)
+	held, err := store.PendingDrops().Get(ctx, drop.DropIdentifier)
+	require.NoError(t, err)
+	assert.Equal(t, second.LeaseToken, held.LeaseToken)
+
+	third, err := store.PendingDrops().ClaimNext(ctx, "driver-3", storage.PendingDropArmConfirm)
+	require.NoError(t, err)
+	assert.Nil(t, third, "the takeover stamps a fresh heartbeat")
+}
+
+// pendingDropApply returns an apply on a fresh lock, flagged as admitted on
+// this plane.
+func pendingDropApply(t *testing.T, store storage.Storage, applyID, applyState string) *storage.Apply {
+	t.Helper()
+	lock := CreateLock(t, store, "pd_db", storage.DatabaseTypeMySQL)
+	return &storage.Apply{
+		ApplyIdentifier:     applyID,
+		LockID:              lock.ID,
+		PlanID:              9800,
+		Database:            lock.DatabaseName,
+		DatabaseType:        lock.DatabaseType,
+		Repository:          lock.Repository,
+		PullRequest:         lock.PullRequest,
+		Environment:         "staging",
+		Deployment:          "primary",
+		Engine:              storage.EngineForType(lock.DatabaseType),
+		State:               applyState,
+		RecordsPendingDrops: true,
+	}
+}
+
+// pendingDropGroup returns one operation on target with its tasks.
+func pendingDropGroup(deployment, target, operationKey string, tasks ...*storage.Task) *storage.ApplyOperationWithTasks {
+	return &storage.ApplyOperationWithTasks{
+		Operation: &storage.ApplyOperation{Deployment: deployment, Target: target, OperationKey: operationKey, State: state.ApplyOperation.Pending},
+		Tasks:     tasks,
+	}
+}
+
+// dropTask returns a DROP TABLE task for schema.table in taskState.
+func dropTask(apply *storage.Apply, identifier, schema, table, taskState string) *storage.Task {
+	task := newTask(apply, identifier, table, time.Now())
+	task.Namespace = schema
+	task.DDL = "DROP TABLE `" + table + "`"
+	task.DDLAction = "drop"
+	task.State = taskState
+	return task
+}
+
+// createAdmitted stores apply with groups and returns its row ID.
+func createAdmitted(t *testing.T, store storage.Storage, apply *storage.Apply, groups []*storage.ApplyOperationWithTasks) int64 {
+	t.Helper()
+	id, err := store.Applies().CreateWithGroupedOperations(t.Context(), apply, groups)
+	require.NoError(t, err)
+	return id
+}
+
+// claimedSettledDrop admits a completed apply that dropped one table on one
+// target, claims the drop for the confirm arm, and returns it with its copies.
+func claimedSettledDrop(t *testing.T, store storage.Storage, applyID string) (*storage.PendingDrop, []*storage.PendingDropTarget) {
+	t.Helper()
+	apply := pendingDropApply(t, store, applyID, state.Apply.Completed)
+	createAdmitted(t, store, apply, []*storage.ApplyOperationWithTasks{
+		pendingDropGroup("primary", "db-a", "", dropTask(apply, "t-"+applyID, "shop", "orders", state.Task.Completed)),
+	})
+	drop, err := store.PendingDrops().ClaimNext(t.Context(), "driver-1", storage.PendingDropArmConfirm)
+	require.NoError(t, err)
+	require.NotNil(t, drop)
+	copies, err := store.PendingDrops().ListTargets(t.Context(), drop.ID)
+	require.NoError(t, err)
+	require.Len(t, copies, 1)
+	return drop, copies
 }

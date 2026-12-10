@@ -160,6 +160,7 @@ func serveAsPaymentsOperator(t *testing.T, mux *http.ServeMux, method, path, bod
 func productionPaymentsMux() (*http.ServeMux, *[]string) {
 	writes := &[]string{}
 	svc := New(productionPaymentsStorage(writes), scopedWriteConfig(), nil, slog.New(slog.DiscardHandler))
+	svc.RegisterTernClient("payments", "production", sweepQuarantine())
 	mux := http.NewServeMux()
 	svc.ConfigureRoutes(mux)
 	return mux, writes
@@ -182,7 +183,7 @@ var environmentScopeFixtures = map[string]string{
 	"POST /api/revert":                `{"apply_id":"apply-1","environment":"production"}`,
 	"POST /api/skip-revert":           `{"apply_id":"apply-1","environment":"production"}`,
 	"POST /api/rollback/plan":         `{"apply_id":"apply-1","environment":"production"}`,
-	"POST /api/pending-drops/restore": `{"database":"payments","environment":"production","table":"20261208143022123_refunds"}`,
+	"POST /api/pending-drops/restore": `{"environment":"production","drop_id":"drop-3e9b0c7d21a4f586"}`,
 }
 
 // An operator grant can be limited to some environments, and the middleware
@@ -277,7 +278,7 @@ func TestStoredProductionWorkRejectsBodyNamingGrantedEnvironment(t *testing.T) {
 	}
 	exempt := map[string]string{
 		"POST /api/plan":                  "a plan creates new work: the body's environment is the only one, so there is nothing stored to contradict",
-		"POST /api/pending-drops/restore": "a restore names its database and environment, and is refused unless the apply recorded for the copy belongs to both",
+		"POST /api/pending-drops/restore": "a restore names only a drop ID and an environment: its database comes from the apply that made the drop, and a drop made in another environment is refused",
 	}
 
 	for route := range environmentScopeFixtures {

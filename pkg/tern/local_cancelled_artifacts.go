@@ -365,13 +365,15 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		added, leftDefinitions = retriedConstraints(physical, artifacts.addedConstraints, kind.left)
 	}
 	supported, result, err := kind.release(ctx, eng, &engine.ReleaseArtifactsRequest{
-		Database:             physical,
-		Tables:               artifacts.tables,
-		Credentials:          creds,
-		ApplyIdentifier:      apply.ApplyIdentifier,
-		AddedConstraints:     added,
-		ValidatedConstraints: artifacts.validatedConstraints,
-		LeftDefinitions:      leftDefinitions,
+		Database:              physical,
+		Tables:                artifacts.tables,
+		Credentials:           creds,
+		AddedConstraints:      added,
+		ValidatedConstraints:  artifacts.validatedConstraints,
+		LeftDefinitions:       leftDefinitions,
+		ApplyIdentifier:       apply.ApplyIdentifier,
+		OriginApplyIdentifier: apply.GetOptions().OriginApplyIdentifier,
+		CanonicalSchemas:      canonicalSchemaOf(physical, namespace),
 	})
 	if !supported {
 		// The engine leaves nothing on the target that this way of stopping
@@ -645,6 +647,16 @@ func heldConstraintMessage(constraint engine.EngineConstraint, outcome, heldBeca
 		constraint.Name, constraint.Table, outcome, heldBecause, constraint.Effect, constraint.Removal)
 }
 
+// canonicalSchemaOf maps physical to the schema repository's name for it when
+// the two differ, so a release derives the drop IDs of the copies it keeps
+// from the repository's name, as the apply's own DROP TABLE does.
+func canonicalSchemaOf(physical, namespace string) map[string]string {
+	if physical == namespace {
+		return nil
+	}
+	return map[string]string{physical: namespace}
+}
+
 // releasedArtifactsMessage describes a release for the apply log, naming where
 // preserved data was put so it can be found while it is still recoverable.
 func releasedArtifactsMessage(result *engine.ReleaseArtifactsResult) string {
@@ -654,7 +666,11 @@ func releasedArtifactsMessage(result *engine.ReleaseArtifactsResult) string {
 
 	destinations := make([]string, 0, len(result.Preserved))
 	for _, artifact := range result.Preserved {
-		destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s", artifact.Source, artifact.Destination))
+		if artifact.DropID == "" {
+			destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s", artifact.Source, artifact.Destination))
+			continue
+		}
+		destinations = append(destinations, fmt.Sprintf("%s is recoverable at %s as %s", artifact.Source, artifact.Destination, artifact.DropID))
 	}
 	return fmt.Sprintf("Reclaimed the cancelled schema change's copy: %s", strings.Join(destinations, ", "))
 }

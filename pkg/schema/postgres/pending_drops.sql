@@ -5,21 +5,17 @@ CREATE TABLE pending_drops (
   database_name varchar(255) NOT NULL,
   database_type varchar(50) NOT NULL,
   environment varchar(50) NOT NULL,
-  deployment varchar(255) NOT NULL DEFAULT '',
-  target varchar(255) NOT NULL DEFAULT '',
-  quarantine_table varchar(64) NOT NULL,
-  source_schema varchar(64) NOT NULL,
-  source_table varchar(64) NOT NULL,
-  reason varchar(32) NOT NULL,
-  state varchar(32) NOT NULL,
-  quarantined_at timestamp NOT NULL,
-  restored_at timestamp DEFAULT NULL,
-  restored_by varchar(255) NOT NULL DEFAULT '',
+  schema_name varchar(255) NOT NULL DEFAULT '',
+  table_name varchar(255) NOT NULL,
+  request varchar(32) NOT NULL DEFAULT 'none',
+  requested_by varchar(255) NOT NULL DEFAULT '',
+  requested_at timestamp DEFAULT NULL,
+  lease_owner varchar(255) NOT NULL DEFAULT '',
+  lease_token varchar(64) NOT NULL DEFAULT '',
+  lease_heartbeat timestamp DEFAULT NULL,
   created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id)
 );
 CREATE UNIQUE INDEX idx_pending_drops_drop_identifier ON pending_drops (drop_identifier);
 CREATE INDEX idx_pending_drops_apply ON pending_drops (apply_id);
-CREATE INDEX idx_pending_drops_database_env_state ON pending_drops (database_name, environment, state);
-CREATE INDEX idx_pending_drops_target_state ON pending_drops (environment, deployment, target, state);

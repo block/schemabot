@@ -6,27 +6,27 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/pendingdrops"
 )
 
-// The quarantine log's reasons are the engine's, so a reason the log records
-// reaches every operator surface unchanged.
-func TestPendingDropReasonsAreTheEngines(t *testing.T) {
-	assert.Equal(t, engine.PendingDropReasonDrop, pendingdrops.ReasonDrop)
-	assert.Equal(t, engine.PendingDropReasonCancel, pendingdrops.ReasonCancel)
-}
-
 // Each refusal the restore returns reaches the caller as the engine refusal
-// that says the same thing, with its cause kept for the logs. Any other error
-// is returned as it is.
+// that says the same thing, naming the copy it is about and keeping the
+// restore's own error for the logs. Any other error is returned as it is.
 func TestRestoreRefusalWrapsEachCauseInItsEngineRefusal(t *testing.T) {
+	copied := pendingdrops.Copy{Table: "20261203140509_shop_refunds", DropID: "drop-3e9b0c7d21a4f586", SourceSchema: "shop", SourceTable: "refunds"}
 	for _, r := range restoreRefusals {
-		cause := fmt.Errorf("restore 20261203140509_shop_refunds: %w", r.cause)
+		cause := fmt.Errorf("restore pending drop: %w", &pendingdrops.RefusedError{Copy: copied, Reason: r.cause})
 		err := restoreRefusal(cause)
+		var refused *engine.PendingDropRefusedError
+		require.ErrorAs(t, err, &refused, r.cause.Error())
 		assert.ErrorIs(t, err, r.refusal, r.cause.Error())
 		assert.ErrorIs(t, err, r.cause, r.cause.Error())
+		assert.Equal(t, "20261203140509_shop_refunds", refused.Copy.Table)
+		assert.Equal(t, "refunds", refused.Copy.SourceTable)
+		assert.Equal(t, cause.Error(), err.Error())
 	}
 	other := errors.New("connection reset")
 	assert.Same(t, other, restoreRefusal(other))

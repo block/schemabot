@@ -59,9 +59,9 @@ func TestCheckRowNamesRolloutTargets(t *testing.T) {
 func TestNarrowedApplyCheckSummaryNamesTheTarget(t *testing.T) {
 	h := shopRolloutHandler()
 
-	assert.Equal(t, "rolling out `shop-002` alone; apply the rest of the environment to finish",
+	assert.Equal(t, "rolling out `shop-002` alone. Apply the rest of the environment to finish",
 		narrowedApplyCheckSummary(h.narrowedTargetName("shop-002/shop", "shop", "production")))
-	assert.Equal(t, "`shop-002` applied; apply the rest of the environment to finish",
+	assert.Equal(t, "`shop-002` applied. Apply the rest of the environment to finish",
 		narrowedApplyCompletedSummary(h.narrowedTargetName("shop-002/shop", "shop", "production")))
 	assert.Equal(t, "region-a/shop-002", h.narrowedTargetName("region-a/shop-002", "shop", "staging"),
 		"a deployment addressing several targets is qualified with the target")
@@ -100,7 +100,7 @@ func TestApplyRowNamesTheTargetsItRuns(t *testing.T) {
 	assert.Equal(t, 3, replanned.RolloutTargetsWithWork)
 
 	narrowed := &apitypes.PlanResponse{NarrowedTo: "shop-002/shop"}
-	assert.Equal(t, applyChangeSummary{text: "rolling out `shop-002` alone; apply the rest of the environment to finish"},
+	assert.Equal(t, applyChangeSummary{text: "rolling out `shop-002` alone. Apply the rest of the environment to finish"},
 		h.rolloutApplyChangeSummary(schema, narrowed, "production", primaryOnly))
 
 	kept := &storage.Check{ChangeSummary: "1 alter", RolloutTargets: 0}

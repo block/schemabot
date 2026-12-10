@@ -35,44 +35,55 @@ const createLogTableSQL = "CREATE TABLE IF NOT EXISTS `" + Database + "`.`" + Lo
 	"`apply_identifier` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, " +
 	"`quarantined_at` datetime(3) NOT NULL, " +
 	"`" + dropIdentifierColumn + "` " + dropIdentifierColumnType + ", " +
-	"`" + reasonColumn + "` " + reasonColumnType + ", " +
+	"`" + statusColumn + "` " + statusColumnType + ", " +
 	"PRIMARY KEY (`quarantine_table`), " +
-	"UNIQUE KEY `" + dropIdentifierKey + "` (`" + dropIdentifierColumn + "`), " +
+	"KEY `" + dropIdentifierIndex + "` (`" + dropIdentifierColumn + "`), " +
 	"KEY `idx_apply_source` (`apply_identifier`, `source_schema`, `source_table`)" +
 	") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
 
-// The drop identifier names one quarantined copy the way an apply identifier
-// names an apply, and the reason says why the copy was moved. A log created
-// before either existed gains both on its next write (see ensureLogTable).
-// The records already in it keep a NULL identifier, so their copies are named
-// by table only, and take the reason drop, since a drop was the only move the
-// log recorded then.
+// The drop identifier names what one apply's DROP TABLE did to one table, the
+// same on every target the apply ran on (engine.PendingDropID). It names the
+// drop, not the record, so it is indexed rather than unique: every attempt of
+// the apply records its own destination under it, and two targets that share
+// a server under physical schemas of their own each record theirs. The
+// status is quarantined until a restore marks it restoring before it renames
+// the copy back and restored after (see Restore), so a record whose copy is
+// gone says whether a restore moved it. A log created before either existed
+// gains each one it lacks on its next write (see ensureLogTable), which also
+// gives each record already in it the identifier its own columns derive.
 const (
 	dropIdentifierColumn     = "drop_identifier"
-	dropIdentifierKey        = "uk_drop_identifier"
+	dropIdentifierIndex      = "idx_drop_identifier"
 	dropIdentifierColumnType = "varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL"
-	reasonColumn             = "reason"
-	reasonColumnType         = "varchar(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '" + ReasonDrop + "'"
+	statusColumn             = "status"
+	statusColumnType         = "varchar(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '" + statusQuarantined + "'"
 )
 
-// The reasons a quarantine log record gives for a move.
+// The statuses a record moves through.
 const (
-	// ReasonDrop is a DROP TABLE the quarantine intercepted. Its copy is the
-	// dropped table, and a restore renames it back.
-	ReasonDrop = "drop"
-	// ReasonCancel is the shadow table, or the original a completed cutover
-	// swapped out, that a cancelled schema change left. Its source is the
-	// schema change's own working table, so there is no table to restore it to.
-	ReasonCancel = "cancel"
+	// statusQuarantined is a copy no restore has marked.
+	statusQuarantined = "quarantined"
+	// statusRestoring is set before the rename. A record that still
+	// says it once its copy is gone and the source table is back is a rename
+	// that landed and was not marked after.
+	statusRestoring = "restoring"
+	// statusRestored is set after the rename.
+	statusRestored = "restored"
 )
 
-// upgradeLogSQL brings a log created before drop identifiers up to the current
-// shape in one statement, so a log never has some of the columns without the
-// others, or the identifier without its unique key.
-const upgradeLogSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
+// addDropIdentifierSQL adds the drop identifier to a log created before it
+// existed, with its index in the same statement, so a log never has the
+// identifier without the index.
+const addDropIdentifierSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
 	"ADD COLUMN `" + dropIdentifierColumn + "` " + dropIdentifierColumnType + ", " +
-	"ADD COLUMN `" + reasonColumn + "` " + reasonColumnType + ", " +
-	"ADD UNIQUE KEY `" + dropIdentifierKey + "` (`" + dropIdentifierColumn + "`)"
+	"ADD KEY `" + dropIdentifierIndex + "` (`" + dropIdentifierColumn + "`)"
+
+// addStatusSQL adds the status to a log created before it existed. A log can
+// have the drop identifier without the status, when a release that wrote drop
+// identifiers but no statuses created or upgraded it, so the status is added
+// on its own.
+const addStatusSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
+	"ADD COLUMN `" + statusColumn + "` " + statusColumnType
 
 // erDupFieldName is ER_DUP_FIELDNAME, what the server returns when another
 // writer upgraded the log first.
@@ -84,10 +95,11 @@ type rowQuerier interface {
 }
 
 // RecordQuarantines records in the target's quarantine log that the apply named
-// applyIdentifier is moving each table in moved into pending drops for reason,
-// ReasonDrop or ReasonCancel, and returns moved with each table's drop
-// identifier set. It creates the pending drops
-// database and the log when they are missing.
+// applyIdentifier is moving each table in moved into pending drops, and returns
+// moved with each table's drop identifier as recorded. Each table in moved
+// carries the identifier its caller derived (engine.PendingDropID), the same
+// on every target of the apply. It creates the pending drops database and the
+// log when they are missing.
 //
 // Record before the RENAME, not after it returns: a RENAME a stopped schema
 // change abandoned can still land on the server, and a record written only on
@@ -98,14 +110,16 @@ type rowQuerier interface {
 // Recording the same destinations again is accepted when each existing record
 // names the same apply and source, so a caller that retries after an ambiguous
 // failure converges on one record per copy, and keeps the drop identifier the
-// first attempt minted. A destination already recorded for another apply or
+// first attempt recorded. A destination already recorded for another apply or
 // another source is refused: two moves must not claim one copy.
-func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, applyIdentifier, reason string, moved []QuarantinedTable, now time.Time) ([]QuarantinedTable, error) {
+func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, applyIdentifier string, moved []QuarantinedTable, now time.Time) ([]QuarantinedTable, error) {
 	if applyIdentifier == "" {
 		return nil, errors.New("record quarantines: apply identifier is required")
 	}
-	if reason != ReasonDrop && reason != ReasonCancel {
-		return nil, fmt.Errorf("record quarantines for apply %s: unknown reason %q", applyIdentifier, reason)
+	for _, table := range moved {
+		if table.DropID == "" {
+			return nil, fmt.Errorf("record quarantine of %s.%s as %s: drop identifier is required", table.SchemaName, table.TableName, table.QuarantineTable)
+		}
 	}
 	if len(moved) == 0 {
 		return nil, nil
@@ -114,7 +128,7 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 		return nil, err
 	}
 	insert := "INSERT INTO %n.%n (quarantine_table, source_schema, source_table, apply_identifier, quarantined_at, " +
-		dropIdentifierColumn + ", " + reasonColumn + ") VALUES (%?, %?, %?, %?, %?, %?, %?)"
+		dropIdentifierColumn + ") VALUES (%?, %?, %?, %?, %?, %?)"
 	recorded := make([]QuarantinedTable, 0, len(moved))
 	for _, table := range moved {
 		existing, err := recordMatchingMove(ctx, db, table, applyIdentifier)
@@ -126,9 +140,8 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 			recorded = append(recorded, table)
 			continue
 		}
-		table.DropID = engine.NewPendingDropID()
 		if err := dbconn.ExecKillOnCancel(ctx, db, logger, insert,
-			Database, LogTable, table.QuarantineTable, table.SchemaName, table.TableName, applyIdentifier, now.UTC(), table.DropID, reason); err != nil {
+			Database, LogTable, table.QuarantineTable, table.SchemaName, table.TableName, applyIdentifier, now.UTC(), table.DropID); err != nil {
 			return nil, fmt.Errorf("record quarantine of %s.%s as %s for apply %s: %w",
 				table.SchemaName, table.TableName, table.QuarantineTable, applyIdentifier, err)
 		}
@@ -138,10 +151,11 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 }
 
 // ensureLogTable creates the pending drops database and the quarantine log
-// when they are missing, and adds drop identifiers and reasons to a log created
-// before they existed. Each statement runs through ExecKillOnCancel, so a stopped
-// schema change leaves none of them queued on the server to take effect after
-// it exits.
+// when they are missing, adds drop identifiers and statuses to a log
+// created before they existed, and gives every record that has no identifier the one its columns
+// derive. Each statement runs through ExecKillOnCancel, so a stopped schema
+// change leaves none of them queued on the server to take effect after it
+// exits.
 func ensureLogTable(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
 	if err := dbconn.ExecKillOnCancel(ctx, db, logger, "CREATE DATABASE IF NOT EXISTS %n", Database); err != nil {
 		return fmt.Errorf("create %s database: %w", Database, err)
@@ -149,51 +163,143 @@ func ensureLogTable(ctx context.Context, db *sql.DB, logger *slog.Logger) error 
 	if err := dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(createLogTableSQL)); err != nil {
 		return fmt.Errorf("create %s.%s: %w", Database, LogTable, err)
 	}
-	hasDropID, err := logHasDropIdentifier(ctx, db)
+	return upgradeLog(ctx, db, logger)
+}
+
+// upgradeLog adds the drop identifier and the status to a quarantine log
+// that lacks either, and gives every record that has no identifier the one
+// its columns derive. The log must exist.
+func upgradeLog(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
+	if err := addMissingLogColumn(ctx, db, logger, dropIdentifierColumn, addDropIdentifierSQL); err != nil {
+		return err
+	}
+	if err := addMissingLogColumn(ctx, db, logger, statusColumn, addStatusSQL); err != nil {
+		return err
+	}
+	return identifyUnidentifiedRecords(ctx, db, logger)
+}
+
+// addMissingLogColumn runs alter when the quarantine log has no column named
+// column. Another writer that adds it first makes the alter fail with a
+// duplicate column, which leaves the log as this writer wanted it.
+func addMissingLogColumn(ctx context.Context, db *sql.DB, logger *slog.Logger, column, alter string) error {
+	has, err := logHasColumn(ctx, db, column)
 	if err != nil {
 		return err
 	}
-	if hasDropID {
+	if has {
 		return nil
 	}
-	logger.Info("pending drops: adding drop identifiers and reasons to a quarantine log created before they existed",
-		"quarantine_log", Database+"."+LogTable)
-	err = dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(upgradeLogSQL))
+	logger.Info("pending drops: adding a column to a quarantine log created before it existed",
+		"quarantine_log", Database+"."+LogTable, "column", column)
+	err = dbconn.ExecKillOnCancel(ctx, db, logger, "%r", sqlescape.RawSQL(alter))
 	if mysqlerr.Is(err, erDupFieldName) {
-		// Another writer upgraded the log first, in the same one statement.
-		logger.Info("pending drops: another writer upgraded the quarantine log first",
-			"quarantine_log", Database+"."+LogTable)
+		logger.Info("pending drops: another writer added the column to the quarantine log first",
+			"quarantine_log", Database+"."+LogTable, "column", column)
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("add %s and %s to %s.%s: %w", dropIdentifierColumn, reasonColumn, Database, LogTable, err)
+		return fmt.Errorf("add %s to %s.%s: %w", column, Database, LogTable, err)
 	}
 	return nil
 }
 
-// logHasDropIdentifier reports whether the quarantine log has the drop
-// identifier column, and with it the reason, which the same statement adds. A
-// log created before they existed has neither until its next write adds them,
-// so a reader that selects them checks first.
-func logHasDropIdentifier(ctx context.Context, q rowQuerier) (bool, error) {
+// identifyUnidentifiedRecords gives each record written before drop
+// identifiers existed the identifier its own columns derive, the same one
+// every apply records (engine.PendingDropID), so a copy is restorable by the
+// ID of the drop that moved it on every target that recorded it. The update
+// only fills an identifier that is still empty, and two writers that race on
+// one record derive the same identifier, so the record ends with one ID.
+func identifyUnidentifiedRecords(ctx context.Context, db *sql.DB, logger *slog.Logger) error {
+	rows, err := db.QueryContext(ctx,
+		"SELECT quarantine_table, apply_identifier, source_schema, source_table FROM `"+Database+"`.`"+LogTable+"` WHERE "+dropIdentifierColumn+" IS NULL")
+	if err != nil {
+		return fmt.Errorf("read the %s.%s records without a drop identifier: %w", Database, LogTable, err)
+	}
+	var unidentified []unidentifiedRecord
+	for rows.Next() {
+		var record unidentifiedRecord
+		if err := rows.Scan(&record.quarantineTable, &record.applyIdentifier, &record.sourceSchema, &record.sourceTable); err != nil {
+			utils.CloseAndLog(rows)
+			return fmt.Errorf("scan a %s.%s record without a drop identifier: %w", Database, LogTable, err)
+		}
+		unidentified = append(unidentified, record)
+	}
+	if err := rows.Err(); err != nil {
+		utils.CloseAndLog(rows)
+		return fmt.Errorf("read the %s.%s records without a drop identifier: %w", Database, LogTable, err)
+	}
+	utils.CloseAndLog(rows)
+	for _, record := range unidentified {
+		name := record.quarantineTable
+		dropID := record.dropID()
+		if err := dbconn.ExecKillOnCancel(ctx, db, logger,
+			"UPDATE %n.%n SET "+dropIdentifierColumn+" = %? WHERE quarantine_table = %? AND "+dropIdentifierColumn+" IS NULL",
+			Database, LogTable, dropID, name); err != nil {
+			return fmt.Errorf("give the %s.%s record of %s a drop identifier: %w", Database, LogTable, name, err)
+		}
+		var stored sql.NullString
+		err := db.QueryRowContext(ctx,
+			"SELECT "+dropIdentifierColumn+" FROM `"+Database+"`.`"+LogTable+"` WHERE quarantine_table = ?", name).Scan(&stored)
+		if errors.Is(err, sql.ErrNoRows) {
+			// A pass pruned the record after this one read it, so its copy is
+			// gone and there is no record left to identify.
+			logger.Info("pending drops: a quarantine log record written before drop identifiers was pruned before it got one",
+				"quarantine_log", Database+"."+LogTable, "quarantine_table", name)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read back the drop identifier of the %s.%s record of %s: %w", Database, LogTable, name, err)
+		}
+		if !stored.Valid || stored.String == "" {
+			return fmt.Errorf("the %s.%s record of %s has no drop identifier after one was given", Database, LogTable, name)
+		}
+		if stored.String != dropID {
+			// Only a writer that minted identifiers for old records leaves
+			// one this pass did not derive. The stored ID is the one
+			// operators restore by, so it stays.
+			logger.Warn("pending drops: a quarantine log record written before drop identifiers keeps an identifier its columns do not derive",
+				"quarantine_log", Database+"."+LogTable, "quarantine_table", name, "drop_id", stored.String, "derived_drop_id", dropID)
+			continue
+		}
+		logger.Info("pending drops: gave a quarantine log record written before drop identifiers the one its columns derive",
+			"quarantine_log", Database+"."+LogTable, "quarantine_table", name, "drop_id", dropID)
+	}
+	return nil
+}
+
+// unidentifiedRecord is a quarantine log record written before drop
+// identifiers existed.
+type unidentifiedRecord struct {
+	quarantineTable string
+	applyIdentifier string
+	sourceSchema    string
+	sourceTable     string
+}
+
+// dropID derives the record's identifier the way the apply that wrote it
+// would have. A record with no apply identifier names no drop to share an ID
+// with, so its quarantine table, which is unique on the server, stands in
+// for the apply and keeps its ID apart from every other record's.
+func (r unidentifiedRecord) dropID() string {
+	if r.applyIdentifier == "" {
+		return engine.PendingDropID(r.quarantineTable, r.sourceSchema, r.sourceTable)
+	}
+	return engine.PendingDropID(r.applyIdentifier, r.sourceSchema, r.sourceTable)
+}
+
+// logHasColumn reports whether the quarantine log has the named column. A log
+// created before the drop identifier or the status existed lacks it until its
+// next write adds it, so a reader that selects one checks first.
+func logHasColumn(ctx context.Context, q rowQuerier, column string) (bool, error) {
 	var found int
 	err := q.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = ?",
-		Database, LogTable, dropIdentifierColumn).Scan(&found)
+		Database, LogTable, column).Scan(&found)
 	if err != nil {
-		return false, fmt.Errorf("look up the %s column of %s.%s: %w", dropIdentifierColumn, Database, LogTable, err)
+		return false, fmt.Errorf("look up the %s column of %s.%s: %w", column, Database, LogTable, err)
 	}
 	return found > 0, nil
-}
-
-// reasonSelect is the select-list expression for a record's reason: the
-// column when the log has it, and drop for a log created before it existed,
-// whose every record is a drop.
-func reasonSelect(hasDropID bool) string {
-	if hasDropID {
-		return reasonColumn
-	}
-	return "'" + ReasonDrop + "'"
 }
 
 // dropIdentifierSelect is the select-list expression for a record's drop
@@ -301,7 +407,7 @@ func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, cut
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate %s.%s: %w", Database, LogTable, err)
 	}
-	return prunableLogRecords(recorded, tables, cutoff), nil
+	return prunableLogRecords(recorded, tables, cutoff, ParseTimestamp), nil
 }
 
 // prunableLogRecords returns the recorded copies whose log records may be
@@ -319,7 +425,12 @@ func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, cut
 // with lower_case_table_names set lists a copy under a folded name while its
 // record keeps the casing the quarantine chose, and an exact match would read
 // that live copy as gone and delete the only record of which apply moved it.
-func prunableLogRecords(recorded, remaining []string, cutoff time.Time) []string {
+// PostgreSQL compares names exactly, so folding there can only keep a record
+// longer, never prune one early.
+//
+// quarantinedAt reads the time from a recorded name: ParseTimestamp for a
+// MySQL copy, ParseQuarantineSchemaTimestamp for a PostgreSQL schema.
+func prunableLogRecords(recorded, remaining []string, cutoff time.Time, quarantinedAt func(string) (time.Time, bool)) []string {
 	existing := make(map[string]struct{}, len(remaining))
 	for _, name := range remaining {
 		existing[strings.ToLower(name)] = struct{}{}
@@ -329,8 +440,8 @@ func prunableLogRecords(recorded, remaining []string, cutoff time.Time) []string
 		if _, ok := existing[strings.ToLower(name)]; ok {
 			continue
 		}
-		quarantinedAt, ok := ParseTimestamp(name)
-		if !ok || !quarantinedAt.Before(cutoff) {
+		at, ok := quarantinedAt(name)
+		if !ok || !at.Before(cutoff) {
 			continue
 		}
 		prunable = append(prunable, name)

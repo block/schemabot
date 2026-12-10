@@ -104,11 +104,12 @@ func TestHandlePendingDropsListAnswersFromTheTargetsDeployment(t *testing.T) {
 // and none of them echoes the data plane's raw error.
 func TestHandlePendingDropsListFailures(t *testing.T) {
 	for name, tc := range map[string]struct {
-		path     string
-		remote   bool
-		err      error
-		wantCode int
-		wantText string
+		path          string
+		remote        bool
+		err           error
+		wantCode      int
+		wantErrorCode string
+		wantText      string
 	}{
 		"no environment": {path: "/api/pending-drops/shop", wantCode: http.StatusBadRequest, wantText: "environment is required"},
 		"unconfigured environment": {
@@ -116,11 +117,13 @@ func TestHandlePendingDropsListFailures(t *testing.T) {
 		},
 		"no quarantine": {
 			path: "/api/pending-drops/shop?environment=staging", err: tern.ErrPendingDropsUnsupported,
-			wantCode: http.StatusBadRequest, wantText: "does not quarantine dropped tables, because its engine has no pending drops quarantine.",
+			wantCode: http.StatusBadRequest, wantErrorCode: apitypes.ErrCodePendingDropsUnsupported,
+			wantText: "does not quarantine dropped tables, because its engine has no pending drops quarantine.",
 		},
 		"data plane predates the RPC": {
 			path: "/api/pending-drops/shop?environment=staging", err: tern.ErrPendingDropsUnimplemented,
-			wantCode: http.StatusNotImplemented, wantText: "Upgrade it and try again.",
+			wantCode: http.StatusNotImplemented, wantErrorCode: apitypes.ErrCodeDataPlaneOutdated,
+			wantText: "Upgrade it and try again.",
 		},
 		"remote data plane unreachable": {
 			path: "/api/pending-drops/shop?environment=staging", remote: true,
@@ -136,7 +139,62 @@ func TestHandlePendingDropsListFailures(t *testing.T) {
 			rec := getPendingDrops(t, newPendingDropsService(t, &pendingDropsTernClient{mockTernClient: mockTernClient{isRemote: tc.remote}, err: tc.err}), tc.path)
 			assert.Equal(t, tc.wantCode, rec.Code)
 			assert.Contains(t, rec.Body.String(), tc.wantText)
+			if tc.wantErrorCode != "" {
+				assert.Contains(t, rec.Body.String(), `"error_code":"`+tc.wantErrorCode+`"`, "the CLI prints the message as its own sentence only under an authored code")
+			}
 			assert.NotContains(t, rec.Body.String(), "10.1.2.3")
 		})
+	}
+}
+
+// perTargetPendingDropsClient answers each target with a copy named after it.
+// The first target answers last, so a list that kept the order answers
+// arrived in would put it at the end.
+type perTargetPendingDropsClient struct {
+	mockTernClient
+	first   string
+	release chan struct{}
+}
+
+func (c *perTargetPendingDropsClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPendingDropsRequest) (*ternv1.ListPendingDropsResponse, error) {
+	if req.GetTarget() == c.first {
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		defer func() { c.release <- struct{}{} }()
+	}
+	return &ternv1.ListPendingDropsResponse{QuarantineEnabled: true, Copies: []*ternv1.PendingDropCopy{{Table: "copy_on_" + req.GetTarget()}}}, nil
+}
+
+// A sharded environment's targets are read at the same time, and the list
+// still comes back in the order the targets are configured, each target with
+// its own copies.
+func TestListPendingDropsReadsTargetsTogetherInConfiguredOrder(t *testing.T) {
+	client := &perTargetPendingDropsClient{first: "shop-001", release: make(chan struct{}, 2)}
+	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: &staticApplyStore{}}, &ServerConfig{
+		Databases: map[string]DatabaseConfig{
+			"shop": {
+				Type: storage.DatabaseTypeMySQL,
+				Environments: map[string]EnvironmentConfig{
+					"staging": {Deployment: "dataplane", Targets: []TargetEntry{{Target: "shop-001"}, {Target: "shop-002"}}},
+				},
+			},
+		},
+		TernDeployments: TernConfig{"dataplane": TernEndpoints{"staging": "localhost:9090"}},
+	}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.RegisterTernClient("dataplane", "staging", client)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	resp, err := svc.ListPendingDrops(ctx, "shop", "staging")
+	require.NoError(t, err, "the first target waits for the second, so reading them one at a time would time out")
+	require.Len(t, resp.Targets, 2)
+	for i, target := range []string{"shop-001", "shop-002"} {
+		assert.Equal(t, target, resp.Targets[i].Target)
+		require.Len(t, resp.Targets[i].Copies, 1)
+		assert.Equal(t, "copy_on_"+target, resp.Targets[i].Copies[0].Table)
 	}
 }

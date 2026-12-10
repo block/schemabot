@@ -51,10 +51,10 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	deferDeploy := reviewsDeploy(cmd.DeferDeploy, cmd.Watch, cmd.Output)
 	cmd.Output = cmd.Output.forTerminal(watchTerminal())
 	if cmd.NoLock && cmd.Force {
-		return fmt.Errorf("--force requires locking to break an existing lock; remove --no-lock to use it")
+		return fmt.Errorf("--force requires locking to break an existing lock. Remove --no-lock to use it")
 	}
 	if cmd.NoLock && cmd.Yield {
-		return fmt.Errorf("--yield requires locking to release after completion; remove --no-lock to use it")
+		return fmt.Errorf("--yield requires locking to release after completion. Remove --no-lock to use it")
 	}
 
 	// Load config from schema directory
@@ -137,10 +137,10 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		if cmd.Output == OutputFormatJSON {
 			// JSON output prints no member list, so the error itself names
 			// each member and what it needs.
-			return fmt.Errorf("%d of %d rollout members cannot be applied as planned; resolve each one, then apply again: %s", len(rollout.Attention), rollout.Members, rolloutAttentionSummary(rollout.Attention))
+			return fmt.Errorf("%d of %d rollout members cannot be applied as planned. Resolve each one, then apply again: %s", len(rollout.Attention), rollout.Members, rolloutAttentionSummary(rollout.Attention))
 		}
 		templates.WriteRolloutAttention(templates.RolloutNoun(rollout), rollout.Attention)
-		return fmt.Errorf("%d of %d rollout members cannot be applied as planned; resolve each one listed above, then apply again", len(rollout.Attention), rollout.Members)
+		return fmt.Errorf("%d of %d rollout members cannot be applied as planned. Resolve each one listed above, then apply again", len(rollout.Attention), rollout.Members)
 	}
 
 	// Check if there are any changes (DDL or VSchema) on any rollout member
@@ -171,7 +171,7 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 	// so the server refuses --defer-cutover there; refusing it before the
 	// prompt saves confirming an apply that will not start.
 	if rollout := planResult.WholeRollout(); cmd.DeferCutover && rollout != nil && rollout.MultiTarget {
-		return fmt.Errorf("--defer-cutover is not supported on an apply to more than one target; apply again without --defer-cutover, or apply one target with --target")
+		return fmt.Errorf("--defer-cutover is not supported on an apply to more than one target. Apply again without --defer-cutover, or apply one target with --target")
 	}
 
 	// A targeted apply's preflight: the plan has resolved its member, and has
@@ -710,9 +710,9 @@ func finishAfterCutover(result *apitypes.ProgressResponse, tables []*apitypes.Ta
 	case state.IsState(curState, state.Apply.Stopped):
 		return fmt.Errorf("schema change was stopped during cutover")
 	case state.IsState(curState, state.Apply.Cancelled):
-		return fmt.Errorf("schema change was cancelled during cutover; start a new apply to retry")
+		return fmt.Errorf("schema change was cancelled during cutover. Start a new apply to retry")
 	case state.IsState(curState, state.Apply.Reverted):
-		return fmt.Errorf("schema change was reverted after cutover; start a new apply to make it again")
+		return fmt.Errorf("schema change was reverted after cutover. Start a new apply to make it again")
 	default:
 		return fmt.Errorf("schema change ended in state %s after cutover", curState)
 	}
@@ -826,10 +826,10 @@ func rolloutRefusalSummary(refused []*apitypes.PlanMemberRefusalResponse, enviro
 	entries := make([]string, 0, len(refused))
 	for _, r := range refused {
 		if r.Reason == apitypes.PlanMemberBlocked {
-			entries = append(entries, fmt.Sprintf("%s (%s; no apply runs it, so change the schema files)", r.Member, r.Detail))
+			entries = append(entries, fmt.Sprintf("%s (%s. No apply runs it, so change the schema files)", r.Member, r.Detail))
 			continue
 		}
-		entries = append(entries, fmt.Sprintf("%s (%s; run it with: %s)", r.Member, r.Detail, cliname.Command(narrowedApplyRerun(r, environment, schemaDir)...)))
+		entries = append(entries, fmt.Sprintf("%s (%s. Run it with: %s)", r.Member, r.Detail, cliname.Command(narrowedApplyRerun(r, environment, schemaDir)...)))
 	}
 	return strings.Join(entries, "; ")
 }

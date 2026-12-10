@@ -713,9 +713,78 @@ func (c *LocalClient) remapsPostgresNamespaces() bool {
 	return c.config.Type == storage.DatabaseTypePostgres && len(c.config.SchemaOverrides) > 0
 }
 
+// applyRequestWithCanonicalSchemas returns req naming, for each physical
+// schema this target names differently from the schema repository, the
+// repository's name for it (engine.ApplyRequest.CanonicalSchemas), so
+// identifiers the engine derives agree with every other target of the apply.
+// A target names a schema differently through its schema overrides, or
+// through a MySQL target DSN that names its database, which then runs the
+// request's namespace. A target that names its schemas as the repository
+// does gets req back unchanged. The request is copied rather than written
+// through, as the caller keeps it.
+func (c *LocalClient) applyRequestWithCanonicalSchemas(req *engine.ApplyRequest) (*engine.ApplyRequest, error) {
+	canonical := make(map[string]string, len(c.config.SchemaOverrides)+1)
+	for name, physical := range c.config.SchemaOverrides {
+		canonical[physical] = name
+	}
+	bound, namespace, err := c.dsnBoundNamespace(req)
+	if err != nil {
+		return nil, err
+	}
+	if bound != "" && bound != namespace {
+		canonical[bound] = namespace
+	}
+	if len(canonical) == 0 {
+		return req, nil
+	}
+	named := *req
+	named.CanonicalSchemas = canonical
+	return &named, nil
+}
+
+// dsnBoundNamespace returns, for a MySQL target whose DSN names its database,
+// that database and the namespace the request runs in it, as the request's
+// changes name it. It returns empty names for any other target, and for a
+// request whose changes name no namespace. Such a target runs every change in
+// the DSN's database, so changes that name more than one namespace are an
+// error.
+func (c *LocalClient) dsnBoundNamespace(req *engine.ApplyRequest) (string, string, error) {
+	if !usesPerNamespaceCredentials(c.config.Type) {
+		return "", "", nil
+	}
+	database, err := mysqlDSNDatabase(c.config.TargetDSN)
+	if err != nil {
+		return "", "", fmt.Errorf("inspect MySQL target DSN for the repository's schema names: %w", err)
+	}
+	if database == "" {
+		return "", "", nil
+	}
+	namespace := ""
+	for _, change := range req.Changes {
+		if change.Namespace == "" || change.Namespace == namespace {
+			continue
+		}
+		if namespace != "" {
+			return "", "", fmt.Errorf("target DSN names database %q, but the changes span namespaces %q and %q", database, namespace, change.Namespace)
+		}
+		namespace = change.Namespace
+	}
+	if namespace == "" {
+		c.logger.Debug("LocalClient: changes name no namespace, so the target DSN's database is the repository's name for it",
+			"database", c.config.Database, "dsn_database", database)
+		return "", "", nil
+	}
+	return database, namespace, nil
+}
+
 func (c *LocalClient) applyWithEngine(ctx context.Context, eng engine.Engine, req *engine.ApplyRequest) (*engine.ApplyResult, error) {
 	ctx = withDriveWorkOwner(ctx)
 	req = applyRequestWithStatedDirectExecution(req)
+	named, err := c.applyRequestWithCanonicalSchemas(req)
+	if err != nil {
+		return nil, fmt.Errorf("name the repository's schemas for apply %s: %w", req.ApplyIdentifier, err)
+	}
+	req = named
 	if !c.remapsPostgresNamespaces() {
 		c.observeOperationDispatch(ctx)
 		return eng.Apply(ctx, req)
@@ -1893,6 +1962,9 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 			// A plan with nothing to run can still carry a finding, such as
 			// an enum label the file dropped that stays on the type.
 			LintViolations: protoLintViolations(result.LintViolations),
+			// Stated on every plan, so the control plane reads the engine's
+			// answer rather than a data plane's silence.
+			AppliesShardSubsets: engine.AppliesShardSubsets(c.getEngine()),
 		}, nil
 	}
 
@@ -1944,6 +2016,7 @@ func (c *LocalClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ternv
 		ExemptTables:             protoExemptTables(result.ExemptTables),
 		UnmatchedDropTables:      result.UnmatchedDropTables,
 		IgnoredManagedNamespaces: result.IgnoredManagedNamespaces,
+		AppliesShardSubsets:      engine.AppliesShardSubsets(c.getEngine()),
 	}, nil
 }
 
@@ -2145,6 +2218,9 @@ func (c *LocalClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*t
 		Changes:        changes,
 		LintViolations: violations,
 		Shards:         protoShards,
+		// A plan built from this diff states the engine's capability as Plan
+		// does, so it never reads as one that can only apply every shard.
+		AppliesShardSubsets: engine.AppliesShardSubsets(c.getEngine()),
 		// A member's diff can become the plan an apply runs on that member, so
 		// it discloses the copies that apply would continue or destroy exactly
 		// as Plan does. It claims to have reported them only when the engine
@@ -2408,6 +2484,7 @@ func (c *LocalClient) enginePlanRequest(req *ternv1.PlanRequest, database string
 		GroupedExecution: groupedExecution,
 		IgnoreTables:     req.GetIgnoreTables(),
 		DropTables:       req.GetDropTables(),
+		Target:           req.GetTarget(),
 	}
 }
 
@@ -3304,7 +3381,7 @@ func rejectUnsafeDDLChangesWithoutOptIn(planIdentifier string, changes []storage
 	}
 	for _, change := range changes {
 		if change.RequiresUnsafeOptIn() {
-			return fmt.Errorf("stored plan %s contains unsafe change for table %q: %s; retry with allow_unsafe=true", planIdentifier, change.Table, change.UnsafeOptInReason())
+			return fmt.Errorf("stored plan %s contains unsafe change for table %q: %s. Retry with allow_unsafe=true", planIdentifier, change.Table, change.UnsafeOptInReason())
 		}
 	}
 	return nil
@@ -3327,7 +3404,7 @@ func rejectUnsafeVSchemaChangesWithoutOptIn(plan *storage.Plan, applyOpts storag
 		return nil
 	}
 	change := changes[0]
-	return fmt.Errorf("stored plan %s contains an unsafe VSchema change in namespace %q: %s; retry with allow_unsafe=true", plan.PlanIdentifier, change.Namespace, change.Reason)
+	return fmt.Errorf("stored plan %s contains an unsafe VSchema change in namespace %q: %s. Retry with allow_unsafe=true", plan.PlanIdentifier, change.Namespace, change.Reason)
 }
 
 // existingIdempotentApply returns the apply previously created for
@@ -4317,6 +4394,10 @@ func (c *LocalClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ter
 	}
 	if app := req.GetOptions()[changeEventAppOption]; app != "" {
 		applyOpts.ChangeEventApp = app
+		apply.SetOptions(applyOpts)
+	}
+	if origin := req.GetOptions()[originApplyIdentifierOption]; origin != "" {
+		applyOpts.OriginApplyIdentifier = origin
 		apply.SetOptions(applyOpts)
 	}
 

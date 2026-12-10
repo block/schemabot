@@ -46,6 +46,9 @@ type Engine struct {
 	pullDatabase    string
 	pullCredentials *engine.Credentials
 	tableOwner      string
+	// pendingDrops quarantines a dropped table instead of dropping it; see
+	// WithPendingDrops. It is set before the engine serves any apply.
+	pendingDrops bool
 	// progress holds the latest state of every schema change this engine is
 	// tracking, keyed by the apply's identity (its
 	// ResumeState.MigrationContext). One engine is shared for the lifetime of a
@@ -255,6 +258,15 @@ func NewForTarget(tableSizeLimit int64, concurrentIndexMaxDuration time.Duration
 // creation. Empty preserves creation as the connected role.
 func (e *Engine) WithTableOwner(owner string) *Engine {
 	e.tableOwner = owner
+	return e
+}
+
+// WithPendingDrops makes a planned DROP TABLE move the table into a
+// quarantine schema of its own, recorded in the target's quarantine log,
+// instead of dropping it, so it stays recoverable until the pending drops
+// cleaner removes it. Off, the table is dropped.
+func (e *Engine) WithPendingDrops(enabled bool) *Engine {
+	e.pendingDrops = enabled
 	return e
 }
 
@@ -1126,7 +1138,7 @@ func tableChanges(report pgplan.Report, parser ddl.StatementParser, policies *de
 				stepTier = tier
 			case stepMode == "":
 				stepMode = engine.ExecutionModeBlocked
-				stepReason = fmt.Sprintf("statement for table %s is a shape SchemaBot's PostgreSQL support does not execute yet; rewriting the change cannot make it eligible", quoteName(table))
+				stepReason = fmt.Sprintf("statement for table %s is a shape SchemaBot's PostgreSQL support does not execute yet. Rewriting the change cannot make it eligible", quoteName(table))
 				stepEncoded = false
 			}
 			metadata, unrecordedDrop, err := stepDropMetadata(statement, sql)
@@ -1816,7 +1828,7 @@ func undeclaredTableKept(name string, ignored engine.IgnoredTables) undeclaredTa
 	if ignored.Withholds(name) {
 		return undeclaredTableWithheld
 	}
-	if engine.IsArchiveTable(name) {
+	if utils.IsArchiveTable(name) {
 		return undeclaredTableArchived
 	}
 	return undeclaredTableDropped
@@ -1987,7 +1999,7 @@ func blockAbsentTableDependents(changes []engine.TableChange, tiers []preflight.
 		if changes[i].ExecutionMode == "" && tiers[i] != preflight.TierCreateTable {
 			changes[i].ExecutionMode = engine.ExecutionModeBlocked
 			changes[i].ModeReason = sanitizeReasonText(fmt.Sprintf(
-				"table %s does not exist on the target; this statement depends on the statement that creates it — see that statement's verdict", quoteName(table)))
+				"table %s does not exist on the target. This statement depends on the statement that creates it, so see that statement's verdict", quoteName(table)))
 		}
 	}
 }
@@ -2390,7 +2402,7 @@ func createShapeRefusalReason(cause executor.CreateShapeCause, table string, pub
 	case executor.CreateShapeOfType:
 		reason = "declares OF against a live composite type, which SchemaBot's PostgreSQL create path does not support. Declare the new table's columns explicitly"
 	case executor.CreateShapeIfNotExists:
-		reason = "declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape; remove the clause and ensure the relation name is available"
+		reason = "declares IF NOT EXISTS, which cannot verify that an existing relation has the requested shape. Remove the clause and make sure the relation name is available"
 	case executor.CreateShapeConcurrently:
 		reason = "declares CONCURRENTLY for an index on a new table, which SchemaBot's PostgreSQL create path does not support. Remove CONCURRENTLY so the index can be built before the table receives traffic"
 	case executor.CreateShapeDuplicateName:
@@ -2446,11 +2458,11 @@ func rewriteRequiredReason(guidance suggest.Guidance, table string) (string, boo
 	case suggest.GuidanceAddColumnThenConstraint:
 		reason = "adds a column together with a constraint, which builds or checks the constraint while the table is locked. Add the column without the constraint and apply it. Then add the constraint with a name as its own change"
 	case suggest.GuidancePrevalidatedCheck:
-		reason = "attaches a partition, which scans it while the parent table is locked. Outside SchemaBot, add a CHECK constraint to the partition that matches its bound as NOT VALID and commit it. Then validate it in its own transaction and plan again. Drop that CHECK once the partition is attached"
+		reason = "attaches a partition, which scans it while the parent table is locked. Outside SchemaBot, add a `CHECK` constraint to the partition that matches its bound as `NOT VALID` and commit it. Then validate it in its own transaction and plan again. Drop that `CHECK` once the partition is attached"
 	case suggest.GuidanceNotNullScaffold:
-		reason = "sets NOT NULL, which scans the table while it is locked. Outside SchemaBot, add a CHECK (column IS NOT NULL) constraint as NOT VALID and commit it. Then validate it in its own transaction and plan again"
+		reason = "sets `NOT NULL`, which scans the table while it is locked. Outside SchemaBot, add a `CHECK (column IS NOT NULL)` constraint as `NOT VALID` and commit it. Then validate it in its own transaction and plan again"
 	case suggest.GuidanceNameConstraintThenValidate:
-		reason = "adds a constraint, which checks every row while the table is locked. Outside SchemaBot, add the constraint with a name as NOT VALID and commit it. Then validate it in its own transaction and plan again"
+		reason = "adds a constraint, which checks every row while the table is locked. Outside SchemaBot, add the constraint with a name as `NOT VALID` and commit it. Then validate it in its own transaction and plan again"
 	case suggest.GuidanceUniqueIndexThenConstraint:
 		reason = "adds a primary key or unique constraint, which builds its index while the table is locked. Outside SchemaBot, build a unique index on the same columns with CREATE UNIQUE INDEX CONCURRENTLY, keeping the statement's INCLUDE, NULLS NOT DISTINCT, WITH (...) and TABLESPACE. Attach it with ADD CONSTRAINT ... USING INDEX, keeping any DEFERRABLE and INITIALLY DEFERRED, then plan again"
 	case suggest.GuidanceExpandContractColumn:
@@ -2558,7 +2570,7 @@ func copyAndSwapRefusalReason(schema, table string, statement pgplan.Statement) 
 			"Add the column outside SchemaBot through a separately reviewed process, then plan again", quoteName(table))
 	}
 	if fit, ok := statementTypeFit(schema, table, statement); ok {
-		return sentencesWithFinder(
+		return detailWithFinder(
 			fmt.Sprintf("statement for table %s changes column %s to %s, which fails on any existing value %s cannot hold", quoteName(table), quoteName(fit.Column), fit.Type, fit.Type),
 			fit.Finder,
 			fmt.Sprintf(". Find them by checking %s for values outside the limits of %s", quoteName(fit.Column), fit.Type),
@@ -2680,7 +2692,7 @@ func destructiveReason(statement pgplan.Statement, table string, addsColumn bool
 		}
 		return reason
 	case schemadiff.DroppedNotNull:
-		return fmt.Sprintf("statement lets column %s of table %s hold NULL: once NULLs are written, making it NOT NULL again means fixing those rows first", findingName(name), findingName(table))
+		return fmt.Sprintf("statement lets column %s of table %s hold `NULL`. Once rows hold `NULL`, making it `NOT NULL` again means fixing those rows first", findingName(name), findingName(table))
 	case schemadiff.DroppedConstraint:
 		if strings.HasPrefix(dropped.Definition, "UNIQUE ") {
 			if reason, ok := keptByReason(statement, "unique constraint", name, table, true); ok {

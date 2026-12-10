@@ -8,7 +8,7 @@ import (
 
 // PendingDropQuarantine is an optional capability for engines that can move a
 // dropped table into a quarantine on its target instead of destroying it, list
-// what the quarantine holds, and restore a table from it to the table it was
+// what the quarantine holds, and restore a drop from it to the tables it was
 // moved from. An engine that does not implement it has no quarantine: its
 // drops are protected only by the consent gate, and a request to list or
 // restore one is refused as unsupported rather than answered as empty.
@@ -20,33 +20,25 @@ type PendingDropQuarantine interface {
 	// server creds connect to, newest first.
 	ListPendingDrops(ctx context.Context, creds *Credentials) ([]PendingDrop, error)
 
-	// RestorePendingDrop moves one quarantined table back to the table it
-	// was moved from. It checks the quarantine's own record of the table
-	// against the request first, and refuses with one of the
-	// ErrPendingDrop... errors, changing nothing, when the table cannot be
-	// restored as asked. The caller holds the apply target, so no apply runs
-	// while it restores; the engine keeps its own cleanup off the table.
+	// RestorePendingDrop checks, or moves back, the copies of one drop that
+	// come from the request's schemas. When a copy cannot be restored as
+	// asked, it changes nothing and returns a *PendingDropRefusedError whose
+	// reason is one of the ErrPendingDrop... errors. It returns a result
+	// whenever it reached the server, with an error too when it refused or
+	// renamed only part of the drop, so the caller always learns the server
+	// it reached and what moved. The caller holds the apply target, so no
+	// apply runs while it restores; the engine keeps its own cleanup off the
+	// copies.
 	RestorePendingDrop(ctx context.Context, req *RestorePendingDropRequest) (*RestorePendingDropResult, error)
 }
-
-// The reasons a table is quarantined.
-const (
-	// PendingDropReasonDrop is a table a DROP TABLE moved.
-	PendingDropReasonDrop = "drop"
-	// PendingDropReasonCancel is the copy a cancelled schema change left.
-	PendingDropReasonCancel = "cancel"
-)
 
 // PendingDrop is one table held in a target's quarantine.
 type PendingDrop struct {
 	// Table is the table's name in the quarantine.
 	Table string
-	// DropID is the table's drop ID, from NewPendingDropID, or empty for a
-	// table quarantined before drop IDs existed.
+	// DropID is the drop the table belongs to, from NewPendingDropID, or
+	// empty for a table the quarantine has no record of.
 	DropID string
-	// Reason is PendingDropReasonDrop or PendingDropReasonCancel, or empty
-	// for a table the quarantine has no record of.
-	Reason string
 	// QuarantinedAt is when the table was moved, or zero when the engine
 	// cannot tell.
 	QuarantinedAt time.Time
@@ -61,52 +53,83 @@ type PendingDrop struct {
 	Bytes int64
 }
 
-// RestorePendingDropRequest names a quarantined table and the record of it the
-// caller read. The engine refuses when its record no longer says the same.
+// RestorePendingDropRequest names a drop and the schemas its copies may be
+// restored into.
 type RestorePendingDropRequest struct {
 	Credentials *Credentials
 	// Database and Environment are the database and environment the restore
-	// is authorized against, which scope the engine's cleanup lock.
+	// is authorized against.
 	Database    string
 	Environment string
-	// Table is the table's name in the quarantine.
-	Table           string
-	SourceSchema    string
-	SourceTable     string
-	ApplyIdentifier string
-	// DropID, when set, is the drop ID the record must carry.
+	// DropID is the drop to restore.
 	DropID string
+	// Schemas are the source schemas the target serves. Only copies from
+	// these schemas are checked or restored, and an empty list restores
+	// nothing.
+	Schemas []string
+	// CheckOnly checks that every copy can be restored and renames nothing.
+	CheckOnly bool
+	// Tables, when set, are the quarantine names a check returned. The
+	// restore refuses when the copies it finds are no longer those.
+	Tables []string
 }
 
-// RestorePendingDropResult is what a restore moved.
+// RestorePendingDropResult is what a restore checked or moved.
 type RestorePendingDropResult struct {
-	// Restored is the table as the quarantine recorded it before the move.
-	Restored PendingDrop
-	// RecordKept reports that the table was restored but the quarantine's
-	// record of it could not be removed.
-	RecordKept bool
+	// ServerIdentity names the server the restore reached, so a caller that
+	// reaches one server through two targets restores it once.
+	ServerIdentity string
+	// Copies are the copies checked, or with CheckOnly unset, restored, as
+	// the quarantine recorded them before the move.
+	Copies []PendingDrop
+	// Incomplete reports a restore that renamed some copies and then failed;
+	// Failed is the copy it stopped at, which is still quarantined.
+	Incomplete bool
+	Failed     PendingDrop
+	// LogRecordsKept are the restored tables whose quarantine records could
+	// not be removed.
+	LogRecordsKept []string
+	// AlreadyRestored are copies an earlier restore of the drop moved back.
+	AlreadyRestored []PendingDrop
 }
 
-// The refusals RestorePendingDrop returns. An engine wraps its own failure in
-// the one that says what kept the table from being restored, so every
-// operator surface explains it the same way whatever the engine.
+// The reasons RestorePendingDrop refuses. An engine wraps its own failure in
+// the one that says what kept the drop from being restored, so every operator
+// surface explains it the same way whatever the engine.
 var (
-	// ErrPendingDropNotFound is a table the quarantine does not hold.
-	ErrPendingDropNotFound = errors.New("no such table in the pending drops quarantine")
-	// ErrPendingDropNotRecorded is a table the quarantine holds with no
-	// record of where it came from.
-	ErrPendingDropNotRecorded = errors.New("the pending drops quarantine has no record of the table")
-	// ErrPendingDropRecordChanged is a record that no longer says what the
-	// request read.
-	ErrPendingDropRecordChanged = errors.New("the pending drops record of the table changed")
+	// ErrPendingDropNotFound is a drop with no copy in the quarantine.
+	ErrPendingDropNotFound = errors.New("no copy of the drop is in the pending drops quarantine")
+	// ErrPendingDropCopiesChanged is a drop whose copies are no longer the
+	// ones a check returned.
+	ErrPendingDropCopiesChanged = errors.New("the copies of the drop changed since they were checked")
+	// ErrPendingDropDuplicateCopies is a schema that holds two copies of the
+	// drop, so the engine cannot tell which to restore.
+	ErrPendingDropDuplicateCopies = errors.New("the schema holds more than one copy of the drop")
 	// ErrPendingDropSourceSchemaMissing is a source schema that no longer
 	// exists.
 	ErrPendingDropSourceSchemaMissing = errors.New("the source schema does not exist")
 	// ErrPendingDropSourceTableExists is a source name another table holds.
 	ErrPendingDropSourceTableExists = errors.New("a table with the source name already exists")
-	// ErrPendingDropCancelledCopy is the copy a cancelled schema change
-	// left, which has no table to restore it to.
-	ErrPendingDropCancelledCopy = errors.New("the table is what a cancelled schema change left")
 	// ErrPendingDropCleanupRunning is a restore that met a cleanup pass.
 	ErrPendingDropCleanupRunning = errors.New("a pending drops cleanup pass is running")
 )
+
+// PendingDropRefusedError is a restore the engine refused. Reason is one of
+// the ErrPendingDrop... refusals, and Copy the copy it is about, when the
+// refusal names one.
+type PendingDropRefusedError struct {
+	Reason error
+	Copy   PendingDrop
+	// Cause is the engine's own error, kept for the logs.
+	Cause error
+}
+
+func (e *PendingDropRefusedError) Error() string {
+	if e.Cause == nil {
+		return e.Reason.Error()
+	}
+	return e.Cause.Error()
+}
+
+// Unwrap returns both the refusal and its cause, so errors.Is matches either.
+func (e *PendingDropRefusedError) Unwrap() []error { return []error{e.Reason, e.Cause} }

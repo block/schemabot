@@ -297,6 +297,34 @@ func PlansEachShard(eng Engine) bool {
 	return ok && planner.PlansEachShard()
 }
 
+// ShardSubsetApply is an optional capability for sharded engines that can
+// apply a plan to some of a namespace's shards first and to the rest in a
+// later apply, as a canary rollout does. Between the two applies the
+// namespace's shards carry different schemas, so an engine declares this only
+// when its namespaces stay correct while they do, and when the work that
+// completes a namespace once every shard has the change (its group finalizer)
+// is safe to hold until the apply that finishes the rollout. That apply is
+// planned again, and the engine's Plan must report a shard that already has
+// the change as having none, so it leaves the shards the first apply changed
+// alone.
+//
+// An engine that does not implement it applies a sharded plan to every shard
+// the plan changes at once, and a request to narrow a plan to some of its
+// shards is refused.
+type ShardSubsetApply interface {
+	// AppliesShardSubsets reports whether a plan can be applied to some of a
+	// namespace's shards before the rest.
+	AppliesShardSubsets() bool
+}
+
+// AppliesShardSubsets reports whether eng declares that a plan can be applied
+// to some of a namespace's shards before the rest. Engines that do not
+// implement ShardSubsetApply apply every shard a plan changes together.
+func AppliesShardSubsets(eng Engine) bool {
+	applier, ok := eng.(ShardSubsetApply)
+	return ok && applier.AppliesShardSubsets()
+}
+
 // DeferredCutoverSignalRequest identifies the target database whose deferred
 // cutover signal should be inspected.
 type DeferredCutoverSignalRequest struct {
@@ -367,10 +395,6 @@ type ReleaseArtifactsRequest struct {
 	Database    string
 	Tables      []string
 	Credentials *Credentials
-	// ApplyIdentifier names the cancelled apply. An engine that keeps the
-	// rows an artifact holds records it beside them, so an operator can tell
-	// which apply left them.
-	ApplyIdentifier string
 	// AddedConstraints names, per table, the constraints the cancelled
 	// apply's own statements added: those of its tasks that ran. An engine
 	// removes a constraint a stopped change left only when the apply added
@@ -391,6 +415,17 @@ type ReleaseArtifactsRequest struct {
 	// unchanged, and reports one that differs as preexisting: it was replaced
 	// under the name since, so it is not the one the apply added.
 	LeftDefinitions map[string]map[string]string
+	// ApplyIdentifier names the cancelled apply, as ApplyRequest's does. An
+	// engine that keeps what the schema change built, by moving it into a
+	// quarantine, records each copy it moves under this apply on the target
+	// before it moves it, so the copy is listed, restored, and expired as the
+	// apply's. Empty when the caller drives no stored apply.
+	ApplyIdentifier string
+	// OriginApplyIdentifier and CanonicalSchemas are ApplyRequest's. An engine
+	// derives each kept copy's drop ID from them, as it does a dropped
+	// table's, so the copy has one ID on every target of the apply.
+	OriginApplyIdentifier string
+	CanonicalSchemas      map[string]string
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
@@ -453,6 +488,9 @@ type EngineConstraint struct {
 type PreservedArtifact struct {
 	Source      string
 	Destination string
+	// DropID is the ID a restore takes to bring the copy back, or empty when
+	// the release recorded no apply for it.
+	DropID string
 }
 
 // ReleaseCancelledArtifacts reclaims eng's leftovers for the given target when
@@ -691,6 +729,13 @@ type PlanRequest struct {
 	// the list; every other engine refuses a plan that carries one (see
 	// DroppedTables).
 	DropTables []string
+
+	// Target names the execution target the plan reads, for the engine's
+	// logs: an environment with several targets plans each one separately,
+	// and a slow plan is only actionable once the log says which target it
+	// read. Empty when the caller addresses the database without naming a
+	// target.
+	Target string
 }
 
 // PlanResult contains the computed schema change plan.
@@ -1381,13 +1426,28 @@ type ApplyRequest struct {
 	// keys them by it so a later attempt in another process can recognize its
 	// own work. Empty when the caller drives no stored apply.
 	ApplyIdentifier string
-	Database        string             // Target database
-	Changes         []SchemaChange     // Per-namespace changes to apply (DDL + files from plan)
-	TargetShards    []string           // Optional shard selector for sharded engines
-	SchemaFiles     schema.SchemaFiles // Full declarative schema files (for engines that apply whole files)
-	Options         map[string]string  // Options like "defer_cutover", "skip_revert"
-	ResumeState     *ResumeState       // Fresh context or full resume state after restart
-	Credentials     *Credentials       // Resolved credentials (from discovery)
+	// OriginApplyIdentifier names the apply as the control plane that admitted
+	// it names it, when a data plane drives it under an apply of its own. Each
+	// data plane mints its own ApplyIdentifier, so this is the one name every
+	// target of the apply shares: an engine derives from it the identifiers a
+	// person uses to act on the same work across all of them, such as a
+	// dropped table's drop ID. Empty when ApplyIdentifier is itself the
+	// origin, as it is when one server admits and drives the apply.
+	OriginApplyIdentifier string
+	// CanonicalSchemas maps each physical schema this target names differently
+	// from the schema repository (schema overrides) to the repository's name
+	// for it. An engine derives identifiers that must agree across targets,
+	// such as a dropped table's drop ID, from the repository's name, so
+	// targets whose physical schemas embed a region or environment still
+	// agree. Empty when every schema is named as the repository names it.
+	CanonicalSchemas map[string]string
+	Database         string             // Target database
+	Changes          []SchemaChange     // Per-namespace changes to apply (DDL + files from plan)
+	TargetShards     []string           // Optional shard selector for sharded engines
+	SchemaFiles      schema.SchemaFiles // Full declarative schema files (for engines that apply whole files)
+	Options          map[string]string  // Options like "defer_cutover", "skip_revert"
+	ResumeState      *ResumeState       // Fresh context or full resume state after restart
+	Credentials      *Credentials       // Resolved credentials (from discovery)
 
 	// IgnoreTables lists the live tables the plan was reviewed under the
 	// ignore_tables config withholding (see PlanRequest.IgnoreTables). An engine

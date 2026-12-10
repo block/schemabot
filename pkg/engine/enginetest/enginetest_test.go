@@ -113,6 +113,7 @@ var optionalCapabilityDecisions = map[reflect.Type]string{
 	reflect.TypeFor[engine.FailedArtifactReleaser]():          "artifact naming and disposal are engine-specific",
 	reflect.TypeFor[engine.CancelledResumeStateReclaimer]():   "resume state contents and their disposal are engine-specific",
 	reflect.TypeFor[engine.ShardKeyedPlanning]():              "plan shape is judged by the resume re-plan tests",
+	reflect.TypeFor[engine.ShardSubsetApply]():                "shard narrowing is judged by the control plane's plan and apply tests",
 	reflect.TypeFor[engine.PendingDropQuarantine]():           "quarantine layout and restore checks are engine-specific",
 }
 

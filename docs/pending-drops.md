@@ -101,13 +101,12 @@ against the live schema.
 leaves a shadow table holding every row copied so far, and — if its cutover had already
 run — the original table it swapped out. Both hold data the change may
 have spent days producing, so both go through the same quarantine as a table an
-operator deleted from a schema file, under the same retention. The metadata
-describing where the copy had got to (the checkpoint tables and the deferred
-cutover sentinel) is dropped outright, because a checkpoint whose shadow table
-is gone describes a copy that no longer exists. The quarantine log records the
-copy with the apply that cancelled and the reason `cancel`, so
-`schemabot pending-drops` shows which change left it. Restore refuses such a
-copy: its source is the change's working table, not a table anyone dropped.
+operator deleted from a schema file, under the same retention. Each one is a
+pending drop of its own: `schemabot pending-drops` lists it with a drop ID,
+and `schemabot pending-drops restore` takes that ID to rename it back into its
+schema. The metadata describing where the copy had got to (the checkpoint
+tables and the deferred cutover sentinel) is dropped outright, because a
+checkpoint whose shadow table is gone describes a copy that no longer exists.
 
 The operational consequence is the one below: **cancelling no longer frees disk
 immediately.** Before the quarantine, cancelling dropped the shadow table and
@@ -121,79 +120,106 @@ to reclaim space from a quarantined `DROP TABLE`.
 
 Within the retention period, restore a quarantined table with
 `schemabot pending-drops restore`. `schemabot pending-drops` lists each
-quarantined copy with its source table, the apply that moved it, and when the
-cleaner drops it, so start there:
+quarantined copy with its ID, its source table, the apply that moved it, and
+when the cleaner drops it, so start there:
 
 ```console
 $ schemabot pending-drops -d app -e staging
-Pending drops for app (staging): 1 quarantined table
+Pending drops on the server for app (staging): 1 quarantined table
+The quarantine belongs to the server, so it can hold other databases' tables.
 
   20260610143022123_users
     ID:          drop-3e9b0c7d21a4f586
     Source:      app.users
-    Apply:       apply-7f3c9a21e4b05d6c
+    Apply:       apply_7f3c9a21
     Quarantined: 1 hour ago
     Expires:     in 6d 22h (2026-06-17 14:30 UTC)
     Size:        ~48.2k rows, ~9.4 MB
-
-To restore a table:
-  schemabot pending-drops restore <id> -e staging
 ```
 
-Restore a copy by its drop ID. The ID is enough to find the database, so only
-the environment is needed:
+Then restore it by its ID:
 
 ```console
 $ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
-Restored app.users from _pending_drops.20260610143022123_users.
+Restored app.users.
 Now restore users.sql in the schema repository. Without it, the next plan drops the table again.
 ```
 
-SchemaBot finds the copy in the quarantines of the environment's MySQL
-databases and restores it through the database whose apply quarantined it,
-checking that you may write to that database. A copy recorded before drop IDs
-existed has none, so restore it by its quarantined name with its database:
-`schemabot pending-drops restore 20260610143022123_users -d app -e staging`.
+Every target of one apply records the same drop ID for a table, so one command
+restores the table on all of them. SchemaBot takes the database from the apply
+that dropped the table, and authorizes you against that database. It holds the
+environment's apply target while it works, and refuses while an apply of the
+database can still run, since that apply could drop the table again. It checks
+every target before it renames on any. A refusal changes nothing and says what
+to fix:
 
-The restore renames the copy back to the table its quarantine log record
-names, then deletes the record. It refuses, and changes nothing, when:
+| Refusal | What to do |
+|---|---|
+| No copy has the ID | Check the ID and the environment with `schemabot pending-drops -d <database> -e <environment>`. |
+| The source table name is taken | Check whether the new table holds rows you need. Then remove its `.sql` file from the schema repository, apply that change, and retry. |
+| The source schema is gone | Create the schema again, then retry. |
+| A target cannot be reached | Retry once it answers. |
+| The cleaner is running | Retry in a minute. |
 
-- an apply of the database in that environment has not finished, because the
-  apply could drop the table again. Wait for it or cancel it.
-- a table already holds the source name, for example one a plan created again,
-  empty. Remove its `.sql` file from the schema repository and apply that
-  change first.
-- the copy has no quarantine log record, so its source is unknown.
-- the apply the record names belongs to another database. The quarantine
-  belongs to the server, so databases that share a server share it. Restore
-  the copy through the database that dropped it.
-- the source schema no longer exists. Create it again first.
+A rename can still fail after the checks pass, for example when a target stops
+answering. The copies already renamed stay restored, because renaming back is
+the safe direction. The command names each target that still holds its copy and
+exits non-zero, and running it again restores the rest. Pressing Ctrl+C stops
+the command waiting, but the server still finishes the restore it started, so
+run the command again to see what it did.
 
-A quarantined name does not record which schema the table came from, and a
-name that was shortened to fit the 64-character limit (one ending in `_<hash>`)
-does not carry the full table name either. Two records pair each copy with its
-source. The apply log writes a line of the form
+### Renaming a copy back by hand
+
+A few refusals name no step SchemaBot can take: two copies of the drop in one
+schema, copies quarantined by two applies, an apply SchemaBot has no record of,
+and a copy with no log row. A data plane too old to restore is the same until it
+is upgraded. Within retention, someone with write access to the server can still
+rename the copy back by hand. This is the last resort, because it skips the
+checks a restore makes: nothing holds the apply target, and nothing confirms the
+copy belongs to the drop.
+
+First confirm that no apply of the database is running in that environment
+(`schemabot status` lists none), since a running apply could drop the table
+again, and that no cleaner is in a pass on the server (`IS_USED_LOCK` returns
+`NULL`). Then confirm the copy is still in the quarantine and that its source
+name is free, and rename it:
+
+```sql
+SELECT IS_USED_LOCK('schemabot_pending_drops');
+SHOW TABLES FROM `_pending_drops` LIKE '%\_users';
+SHOW TABLES FROM `app` LIKE 'users';
+RENAME TABLE `_pending_drops`.`20260610143022123_users` TO `app`.`users`;
+```
+
+Then restore `users.sql` in the schema repository, as after a restore. The
+copy's log row stays behind, and the cleaner deletes it after retention.
+
+When the drop left two copies in one schema, the apply dropped the table more
+than once, so each copy is the table as it stood at one drop. The timestamp at
+the front of each name says when it moved. Compare the two before you choose,
+for example by their row counts and newest rows. Rename back the one you
+choose, usually the later one, and leave the other in the quarantine until you
+are sure.
+
+Two records pair each copy with its source, since a quarantined name does not
+record which schema the table came from. The apply log writes a line of the
+form
 ``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users` (drop-3e9b0c7d21a4f586); recoverable until the pending drops retention period expires``
 for every table it quarantines. The quarantine log,
 `_pending_drops`.`schemabot_quarantine_log`, records the same pairing on the
 target itself, one row per copy with the apply that moved it and the copy's
-drop ID. A drop ID has the same shape as an apply ID. A copy recorded before
-drop IDs existed has none, and is named by its table. Restore reads
-this record, which is why a copy without one cannot be restored.
-
-The quarantine log is written before the `RENAME`, so a row can name a copy
-that does not exist when the rename never landed; the list leaves such rows
-out. A resumed DROP phase reads this log, so an attempt of the same apply on
-another server, or after a restart, recognizes a table it already quarantined
-instead of reporting the drop as lost. Leave the log in place: it is
-SchemaBot's durable record of which apply made each copy, the cleaner never
-drops it, and the cleaner deletes a row on its own once that row's copy is gone
-and past retention. `schemabot pending-drops restore` deletes the row of the
-copy it restores.
+drop ID. The restore reads it, and so does a resumed DROP phase, so an attempt
+of the same apply on another server, or after a restart, recognizes a table it
+already quarantined instead of reporting the drop as lost. Leave the log in
+place: it is SchemaBot's durable record of which apply made each copy, the
+cleaner never drops it, and the cleaner deletes a row on its own once that
+row's copy is gone and past retention. A copy with no log row has no ID, so no
+restore can name it.
 
 > **Warning:** re-adding the `.sql` file alone does not recover the data. Since
 > SchemaBot is declarative, a plan for the re-added file creates a **new empty
-> table**. Restore the quarantined table first, then restore its `.sql` file.
+> table**. Always restore the quarantined table first, then make the schema
+> files match.
 
 After the retention period the cleaner drops the table permanently and the data
 is unrecoverable (outside of database backups).
@@ -201,9 +227,10 @@ is unrecoverable (outside of database backups).
 ## Cleanup coordination
 
 Every SchemaBot instance with `pending_drops.cleanup_enabled: true` runs the
-cleaner, but passes are serialized per target with a MySQL advisory lock
-(`GET_LOCK`), so concurrent instances never clean the same database at the same
-time. The cleaner only inspects local-mode MySQL databases — environments
+cleaner, but passes are serialized per server with a MySQL advisory lock
+(`GET_LOCK`). The pending drops database belongs to the server, so concurrent
+instances never clean it at the same time, even for different databases on that
+server. The cleaner only inspects local-mode MySQL databases — environments
 configured with a `dsn`. For databases routed to a remote deployment over gRPC,
 the control-plane process does not have the target DSN and cannot clean that
 target. Cleanup runs only if the remote deployment is also a SchemaBot server
@@ -242,7 +269,7 @@ See [Configuration](configuration.md#pending-drops) for field semantics.
 | `schemabot.pending_drops.tables_moved_total` | Tables quarantined instead of dropped, by database and environment. |
 | `schemabot.pending_drops.cleanup_dropped_total` | Expired quarantined tables permanently dropped by the cleaner. |
 | `schemabot.pending_drops.cleanup_skipped_total` | Quarantined tables skipped because their names carry no valid timestamp prefix. A sustained nonzero rate means tables are accumulating that an operator must inspect and remove manually. |
-| `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the per-target advisory lock. |
+| `schemabot.pending_drops.cleanup_lock_skipped_total` | Cleanup target passes skipped because another instance held the server's advisory lock. |
 | `schemabot.pending_drops.cleanup_errors_total` | Cleanup failures by reason (`dsn_resolution_error`, `locker_missing`, `target_error`, `drop_error`, or `log_error`, a quarantine log read or prune that failed). Failed work retries on the next pass, but `locker_missing` is a producer wiring bug that fails every pass until fixed. |
 
 The apply log for a schema change that drops a table records the quarantine

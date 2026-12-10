@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -33,15 +34,46 @@ func (c *pendingDropRestoringClient) RestorePendingDrop(context.Context, *ternv1
 // predates the RPC from one whose target has no quarantine. A failed restore
 // is not retried, because the rename may have landed.
 func TestGRPCClientRestorePendingDrop(t *testing.T) {
-	req := &ternv1.RestorePendingDropRequest{Database: "shop", Type: storage.DatabaseTypeMySQL, Environment: "staging", Target: "shop-eu", Table: "20261208143022123_users"}
+	req := &ternv1.RestorePendingDropRequest{Database: "shop", Type: storage.DatabaseTypeMySQL, Environment: "staging", Target: "shop-eu", DropId: "drop-3e9b0c7d21a4f586", CheckOnly: true}
 	logger := slog.New(slog.DiscardHandler)
 
 	t.Run("a refusal passes through", func(t *testing.T) {
-		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{Refusal: ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS}}
+		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
+			Refusal:        ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS,
+			RefusedCopy:    &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users"},
+			ServerIdentity: "3e9b0c7d-21a4-11ef-a586-0242ac120002",
+		}}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		resp, err := client.RestorePendingDrop(t.Context(), req)
 		require.NoError(t, err)
 		assert.Equal(t, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS, resp.GetRefusal())
+		assert.Equal(t, "shop_eu", resp.GetRefusedCopy().GetSourceSchema())
+		assert.Equal(t, "3e9b0c7d-21a4-11ef-a586-0242ac120002", resp.GetServerIdentity())
+	})
+	t.Run("a check returns the copies it would restore", func(t *testing.T) {
+		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
+			Copies: []*ternv1.PendingDropCopy{
+				{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
+				{Table: "20261208143022123_users_1a2b", SourceSchema: "shop_eu_archive", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
+			},
+		}}
+		client := newRetryTestClient(t, NewServer(answering, logger))
+		resp, err := client.RestorePendingDrop(t.Context(), req)
+		require.NoError(t, err)
+		require.Len(t, resp.GetCopies(), 2)
+		assert.Equal(t, "shop_eu_archive", resp.GetCopies()[1].GetSourceSchema())
+	})
+	t.Run("an incomplete restore says which copy is left", func(t *testing.T) {
+		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
+			Copies:      []*ternv1.PendingDropCopy{{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users"}},
+			Incomplete:  true,
+			FailedTable: "20261208143022123_users_1a2b",
+		}}
+		client := newRetryTestClient(t, NewServer(answering, logger))
+		resp, err := client.RestorePendingDrop(t.Context(), req)
+		require.NoError(t, err)
+		assert.True(t, resp.GetIncomplete())
+		assert.Equal(t, "20261208143022123_users_1a2b", resp.GetFailedTable())
 	})
 	t.Run("a target with no quarantine", func(t *testing.T) {
 		client := newRetryTestClient(t, NewServer(&pendingDropRestoringClient{err: ErrPendingDropsUnsupported}, logger))
@@ -55,39 +87,54 @@ func TestGRPCClientRestorePendingDrop(t *testing.T) {
 		require.ErrorIs(t, err, ErrPendingDropRestoreUnimplemented)
 		assert.NotErrorIs(t, err, ErrPendingDropsUnsupported)
 	})
-	t.Run("a schema the target does not serve", func(t *testing.T) {
-		client := newRetryTestClient(t, NewServer(&pendingDropRestoringClient{err: ErrSourceSchemaNotServed}, logger))
-		_, err := client.RestorePendingDrop(t.Context(), req)
-		require.ErrorIs(t, err, ErrSourceSchemaNotServed)
-		assert.NotErrorIs(t, err, ErrPendingDropsUnsupported)
+	t.Run("a retry reports the copies an earlier restore renamed back", func(t *testing.T) {
+		answering := &pendingDropRestoringClient{resp: &ternv1.RestorePendingDropResponse{
+			AlreadyRestored: []*ternv1.PendingDropCopy{{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"}},
+		}}
+		client := newRetryTestClient(t, NewServer(answering, logger))
+		resp, err := client.RestorePendingDrop(t.Context(), req)
+		require.NoError(t, err)
+		assert.Equal(t, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED, resp.GetRefusal())
+		assert.Empty(t, resp.GetCopies())
+		require.Len(t, resp.GetAlreadyRestored(), 1)
+		assert.Equal(t, "20261208143022123_users", resp.GetAlreadyRestored()[0].GetTable())
 	})
-	t.Run("a failed restore is asked once", func(t *testing.T) {
-		answering := &pendingDropRestoringClient{err: errors.New("rename timed out")}
+	t.Run("a failed restore is asked once and names no infrastructure", func(t *testing.T) {
+		answering := &pendingDropRestoringClient{err: errors.New("rename on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		_, err := client.RestorePendingDrop(t.Context(), req)
-		require.ErrorContains(t, err, "rename timed out")
+		require.ErrorContains(t, err, "restore pending drop failed; see data plane logs")
+		assert.NotContains(t, err.Error(), "10.0.4.17")
+		assert.NotContains(t, err.Error(), "Access denied")
 		assert.Equal(t, 1, answering.calls)
 	})
 }
 
-// Every refusal the target makes is reported as a refusal, so the operator is
-// told what to fix instead of reading an internal error.
+// Every refusal the target makes is reported as a refusal with the copy it is
+// about, so the operator is told what to fix instead of reading an internal
+// error.
 func TestRestoreRefusalOfCoversEveryRefusal(t *testing.T) {
+	about := engine.PendingDrop{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
 	for _, mapped := range restoreRefusals {
-		refusal, ok := restoreRefusalOf(fmt.Errorf("restore: %w", mapped.err))
+		refusal, copied, ok := restoreRefusalOf(fmt.Errorf("restore: %w", &engine.PendingDropRefusedError{Copy: about, Reason: mapped.err}))
 		assert.True(t, ok, "%v", mapped.err)
 		assert.Equal(t, mapped.refusal, refusal)
+		assert.Equal(t, "shop_eu", copied.GetSourceSchema(), "%v", mapped.err)
 	}
 	assert.Len(t, restoreRefusals, len(ternv1.RestorePendingDropRefusal_name)-1, "every refusal value but UNSPECIFIED has an error")
-	_, ok := restoreRefusalOf(errors.New("connection reset"))
+
+	_, copied, ok := restoreRefusalOf(&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropNotFound})
+	assert.True(t, ok)
+	assert.Nil(t, copied, "a refusal about the whole drop names no copy")
+	_, _, ok = restoreRefusalOf(errors.New("connection reset"))
 	assert.False(t, ok)
-	_, ok = restoreRefusalOf(nil)
+	_, _, ok = restoreRefusalOf(nil)
 	assert.False(t, ok)
 }
 
-// The quarantine is built for MySQL, so a local client of any other type
-// refuses to restore rather than open its target.
-func TestLocalClientRestorePendingDropRefusesOtherTypes(t *testing.T) {
+// A local client whose engine has no quarantine refuses to restore rather
+// than open its target.
+func TestLocalClientRestorePendingDropRefusesEnginesWithoutAQuarantine(t *testing.T) {
 	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
@@ -97,26 +144,18 @@ func TestLocalClientRestorePendingDropRefusesOtherTypes(t *testing.T) {
 	}
 }
 
-// With schema overrides configured, a restore writes only into a schema the
-// overrides serve. A copy whose log records another schema on the same server
-// is refused before the target is reached, however the log reads.
-func TestLocalClientRestorePendingDropChecksTheSchemaOverrides(t *testing.T) {
-	// The client has no engine, so a restore that gets past the check fails on
-	// the missing quarantine instead.
-	client := newResolveTestClient(storage.DatabaseTypeMySQL, "root@tcp(127.0.0.1:1)/", map[string]string{"shop": "shop_eu"})
-	restore := func(sourceSchema string) error {
-		_, err := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{
-			Database: "shop", Environment: "staging", Table: "20261208143022123_users", SourceSchema: sourceSchema, SourceTable: "users",
-		})
-		return err
-	}
+// A restore covers only the schemas the target serves, since the quarantine
+// log proves where a copy came from, not that this target may write there.
+// With schema overrides those are the physical schemas the overrides map to,
+// and a target whose DSN names its database serves that database alone.
+func TestLocalClientRestoreSchemas(t *testing.T) {
+	client := newResolveTestClient(storage.DatabaseTypeMySQL, "unused", map[string]string{"shop_archive": "shop_eu_archive", "shop": "shop_eu"})
+	schemas, err := client.restoreSchemas(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"shop_eu", "shop_eu_archive"}, schemas)
 
-	err := restore("shop_us")
-	require.ErrorIs(t, err, ErrSourceSchemaNotServed)
-	assert.ErrorContains(t, err, `schema "shop_us" is not one of the schemas [shop_eu] this target serves`)
-
-	err = restore("shop_eu")
-	require.Error(t, err)
-	assert.NotErrorIs(t, err, ErrSourceSchemaNotServed)
-	assert.ErrorIs(t, err, ErrPendingDropsUnsupported)
+	bound := newResolveTestClient(storage.DatabaseTypeMySQL, "tern:secret@tcp(127.0.0.1:3306)/shop_eu", nil)
+	schemas, err = bound.restoreSchemas(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"shop_eu"}, schemas)
 }

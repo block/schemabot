@@ -335,51 +335,51 @@ quarantine holds for a database in one environment:
 
 ```console
 $ schemabot pending-drops -d orders -e staging
-Pending drops for orders (staging): 2 quarantined tables
+Pending drops on the server for orders (staging): 2 quarantined tables
+The quarantine belongs to the server, so it can hold other databases' tables.
 
   20261208143022123_refunds
     ID:          drop-3e9b0c7d21a4f586
     Source:      orders.refunds
-    Apply:       apply-7f3c9a21e4b05d6c
+    Apply:       apply_7f3c9a21
     Quarantined: 1 hour ago
     Expires:     in 6d 22h (2026-12-15 14:30 UTC)
     Size:        ~48.2k rows, ~9.4 MB
 
   20261201090000000__line_items_new
-    ID:          drop-9a1c2e3f4b5d6e7f
-    Source:      orders._line_items_new, left by a cancelled schema change, so it cannot be restored
-    Apply:       apply-2b8e4f60c1d97a35
+    Source:      not recorded
     Quarantined: 7 days ago
-    Expires:     due now (2026-12-08 09:00 UTC); the cleaner drops it on its next pass
+    Expires:     due now (2026-12-08 09:00 UTC). The cleaner drops it on its next pass.
     Size:        ~0 rows, ~16.4 KB
-
-To restore a table:
-  schemabot pending-drops restore <id> -e staging
 ```
 
-`ID`, `Source` and `Apply` come from the quarantine log. A copy with no log
-row, such as one moved in by hand, shows `not recorded`. The working table a
-cancelled schema change leaves is recorded but cannot be restored, since no
-table was dropped. Once a copy is past retention, `Expires` says whether the
-cleaner drops it, keeps it in dry-run mode, or does not reap the server at all. Pass `--json` for the same
+`Source` and `Apply` come from the quarantine log. A copy with no log row, such
+as the shadow table a cancelled apply leaves behind, shows `not recorded`. Once a copy is
+past retention, `Expires` says whether the cleaner drops it, keeps it in
+dry-run mode, or does not reap this target. The quarantine belongs to the
+server, so the list shows every database's copies there, and targets that
+share a server list the same copies under each target's own count. Pass `--json` for the same
 list in a script. The list covers databases whose engine quarantines dropped tables, which today is MySQL.
 
-Restore a copy to the table it was dropped from by its drop ID. The ID finds
-the database, so only the environment is needed:
+### Restore a quarantined table
+
+Restore a dropped table by its ID. The command renames every copy of the drop
+back, on every target of the database whose apply dropped it:
 
 ```console
 $ schemabot pending-drops restore drop-3e9b0c7d21a4f586 -e staging
-Restored orders.refunds from _pending_drops.20261208143022123_refunds.
+Restored orders.refunds.
 Now restore refunds.sql in the schema repository. Without it, the next plan drops the table again.
 ```
 
-A copy recorded before drop IDs existed has no ID; restore it by its
-quarantined name with `-d`, as in
-`schemabot pending-drops restore 20261208143022123_refunds -d orders -e staging`.
-
-A restore refuses while an apply of the database in that environment can still
-run, and when a table already holds the source name. [Recovering a dropped
-table](pending-drops.md#recovering-a-dropped-table) lists every refusal.
+You name only the ID and the environment. SchemaBot finds the database from the
+apply that dropped the table and checks that you may change it. It checks every
+target before it renames on any, so a problem it can see in advance, such as a
+new `orders.refunds` already in place, restores nothing and says what to fix. A
+rename that fails after the checks leaves that target holding its copy. The
+output names it, the command exits non-zero, and running it again restores the
+rest. While an apply of the database can still run, the restore is refused,
+because the apply could drop the table again.
 
 ## Plan and apply a change
 
@@ -682,7 +682,10 @@ targets are now each planned against their own schema.
 ### Understand a refusal
 
 Changes classified as unsafe require an explicit `--allow-unsafe` opt-in.
-Review the exact DDL and its consequences before providing it. Some changes
+Review the exact DDL and its consequences before providing it. On Vitess, a
+column drop approved this way runs as instant DDL, so it takes effect at once
+and has no revert window. Apply with `--defer-cutover` to keep one; see
+[The revert window](vitess.md#the-revert-window). Some changes
 are unsupported or blocked by the engine; the flag does not make them valid.
 `apply` and `rollback` refuse a blocked plan before they check or take a lock
 or ask for confirmation, for a single target, the whole rollout, or `--target`
@@ -1687,7 +1690,7 @@ bar returns to blue):
 
 **Cancelled** (sequential mode — earlier table failed, this one never ran):
 ```
-  products: ⊘ Cancelled (not started)
+  products: ⏭️ Not run
             ALTER TABLE `products`
                 ADD COLUMN `weight` decimal(10,2)
 ```

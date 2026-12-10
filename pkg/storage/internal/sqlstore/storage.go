@@ -112,7 +112,7 @@ func NewWithDependencies(deps Dependencies) *Storage {
 		webhookEvents:     &webhookEventStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity, classifier: deps.Classifier},
 		driverPools:       &driverPoolStore{db: rdb, dialect: deps.Dialect},
 		artifactReleases:  &artifactReleaseStore{db: rdb, dialect: deps.Dialect, locker: deps.Locker, classifier: deps.Classifier},
-		pendingDrops:      &pendingDropStore{db: rdb, dialect: deps.Dialect, classifier: deps.Classifier},
+		pendingDrops:      &pendingDropStore{db: rdb, dialect: deps.Dialect, identity: deps.Identity},
 	}
 	if deps.Options.ChangeEvents != nil {
 		logger := deps.Options.ChangeEventLog
@@ -213,7 +213,7 @@ func (s *Storage) ArtifactReleases() storage.ArtifactReleaseStore {
 	return s.artifactReleases
 }
 
-// PendingDrops returns the index of the tables SchemaBot quarantined.
+// PendingDrops returns the pending drop store.
 func (s *Storage) PendingDrops() storage.PendingDropStore {
 	return s.pendingDrops
 }

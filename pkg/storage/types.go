@@ -1969,6 +1969,15 @@ type Apply struct {
 	// on this apply's own row.
 	TakesOverApplyIDs []int64
 
+	// RecordsPendingDrops says this apply is being admitted on the plane that
+	// tracks its pending drops. CreateWithGroupedOperations then writes a
+	// pending drop for each table the apply drops in the transaction that
+	// creates it, and every other create path refuses an apply that sets it.
+	// A data plane's own apply for a dispatched
+	// operation leaves it unset, so only one plane ever drives a drop. It is
+	// never stored on the apply's row.
+	RecordsPendingDrops bool
+
 	// Engine is the schema change engine: "spirit", "planetscale", etc.
 	Engine string
 
@@ -2443,6 +2452,13 @@ type ApplyOptions struct {
 	// options.
 	ChangeEventApp string `json:"change_event_app,omitempty"`
 
+	// OriginApplyIdentifier names the apply as the control plane that
+	// dispatched it names it, so a resumed drive passes the engine the same
+	// origin as the first (engine.ApplyRequest.OriginApplyIdentifier). It is
+	// stored on the data plane's apply and kept out of engine options, and is
+	// empty when this server admitted the apply itself.
+	OriginApplyIdentifier string `json:"origin_apply_identifier,omitempty"`
+
 	// AllowUnsafe permits destructive changes (DROP TABLE, DROP COLUMN).
 	AllowUnsafe bool `json:"allow_unsafe,omitempty"`
 
@@ -2893,6 +2909,32 @@ func (r *ApplyControlRequest) TakesControlCommand(commandID string) (bool, error
 		return true, nil
 	}
 	return supersedesControlCommand(commandID, recorded), nil
+}
+
+// CommandRecordOutcome is what ControlRequestStore.RecordCommandOnObserved did
+// with the command it was asked to record.
+type CommandRecordOutcome string
+
+const (
+	// CommandRecorded means the command is now the one the request carries.
+	CommandRecorded CommandRecordOutcome = "recorded"
+	// CommandKept means the request keeps the command it already carries,
+	// because the given command is the same, an earlier one from the same
+	// origin, one with no order against it, or none at all.
+	CommandKept CommandRecordOutcome = "kept"
+	// CommandRevisionMoved means the request was re-armed after the caller read
+	// it. It is a later request and is left as it is.
+	CommandRevisionMoved CommandRecordOutcome = "revision_moved"
+	// CommandRequestMissing means the apply has no request for the operation.
+	CommandRequestMissing CommandRecordOutcome = "request_missing"
+)
+
+// CommandRecord is the answer of ControlRequestStore.RecordCommandOnObserved.
+// Request is the request as it stands after the call, in whatever status it
+// has reached, and is nil when Outcome is CommandRequestMissing.
+type CommandRecord struct {
+	Outcome CommandRecordOutcome
+	Request *ApplyControlRequest
 }
 
 // supersedesControlCommand reports whether the recorded command was issued
@@ -3596,8 +3638,8 @@ type ApplyComment struct {
 // PlanComment tracks a plan comment posted on a PR so a newer plan comment for
 // the same database can retire it on GitHub. Rows are written only when a
 // comment is actually posted — a plan whose comment was suppressed leaves no
-// row. Retirement takes one of two forms: a comment whose head an apply owns
-// is minimized (collapsed in the PR timeline but still expandable as the
+// row. Retirement takes one of two forms: a comment an apply acted on is
+// minimized (collapsed in the PR timeline but still expandable as the
 // record of what was planned for that apply), while a comment no apply ever
 // acted on is deleted from the timeline entirely. The row itself is never
 // deleted, so the identifiers of a deleted comment remain available for
@@ -3662,7 +3704,9 @@ type PlanComment struct {
 	// fully visible on the PR.
 	DeletedAt *time.Time
 
-	// CreatedAt is when the comment was posted.
+	// CreatedAt is when the comment's row was recorded, just after GitHub
+	// published the comment, so the comment can have been on the PR a little
+	// earlier.
 	CreatedAt time.Time
 
 	// UpdatedAt is when this record last changed.
@@ -4175,59 +4219,4 @@ type WebhookCommandProgress struct {
 	// CommentID is the GitHub ID of the posted plan comment, zero until
 	// CommentPostedAt is set.
 	CommentID int64
-}
-
-// PendingDropState is where a table SchemaBot quarantined stands.
-type PendingDropState string
-
-const (
-	// PendingDropQuarantined is a table held in the target's pending drops
-	// database, which the sweep drops once its retention passes.
-	PendingDropQuarantined PendingDropState = "quarantined"
-	// PendingDropRestored is a table an operator restored to the table it
-	// was moved from.
-	PendingDropRestored PendingDropState = "restored"
-	// PendingDropDropped is a table the sweep dropped after its retention
-	// passed.
-	PendingDropDropped PendingDropState = "dropped"
-	// PendingDropMissing is a table the target no longer holds, though
-	// SchemaBot neither restored nor dropped it: another cleaner, or someone
-	// on the server, removed it.
-	PendingDropMissing PendingDropState = "missing"
-)
-
-// PendingDrop is one row in pending_drops: SchemaBot's index of a table it
-// moved into a target's pending drops database instead of dropping it. The
-// target's quarantine log is the record a restore acts on; this row is what
-// finds the target from a drop ID alone, and what ties the table to the apply
-// that moved it on the server that drove the apply.
-type PendingDrop struct {
-	// DropIdentifier is the table's drop ID, which the target's quarantine
-	// log records too.
-	DropIdentifier string
-	// ApplyID points to applies.id: the apply whose schema change moved the
-	// table.
-	ApplyID      int64
-	Database     string
-	DatabaseType string
-	Environment  string
-	// Deployment and Target are the execution target that holds the table:
-	// the server whose pending drops database the sweep read it from.
-	Deployment string
-	Target     string
-	// QuarantineTable is the table's name in the pending drops database.
-	QuarantineTable string
-	// SourceSchema and SourceTable are the table it was moved from.
-	SourceSchema string
-	SourceTable  string
-	// Reason is why it was moved: "drop" for a dropped table, "cancel" for
-	// the copy a cancelled schema change left.
-	Reason        string
-	State         PendingDropState
-	QuarantinedAt time.Time
-	RestoredAt    *time.Time
-	// RestoredBy is who restored the table.
-	RestoredBy string
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
 }

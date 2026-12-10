@@ -126,8 +126,12 @@ type TernClient interface {
 	// returns FAILED_PRECONDITION, and a data plane that predates this RPC
 	// returns UNIMPLEMENTED.
 	ListPendingDrops(ctx context.Context, in *ListPendingDropsRequest, opts ...grpc.CallOption) (*ListPendingDropsResponse, error)
-	// RestorePendingDrop renames a copy in the pending drops quarantine back to
-	// the table its quarantine log record names, and deletes the record.
+	// RestorePendingDrop renames the copies of a drop in the pending drops
+	// quarantine of the target's server back to the tables their quarantine log
+	// records name, and deletes the records. It covers only the copies from
+	// schemas the target serves. With check_only it checks every copy and
+	// renames none; a restore then names the copies the check returned, and is
+	// refused unless they are still exactly the drop's copies.
 	//
 	// The caller makes sure no apply can run on the database while it restores.
 	// A refusal changes nothing and is reported in the response, not as an
@@ -575,8 +579,12 @@ type TernServer interface {
 	// returns FAILED_PRECONDITION, and a data plane that predates this RPC
 	// returns UNIMPLEMENTED.
 	ListPendingDrops(context.Context, *ListPendingDropsRequest) (*ListPendingDropsResponse, error)
-	// RestorePendingDrop renames a copy in the pending drops quarantine back to
-	// the table its quarantine log record names, and deletes the record.
+	// RestorePendingDrop renames the copies of a drop in the pending drops
+	// quarantine of the target's server back to the tables their quarantine log
+	// records name, and deletes the records. It covers only the copies from
+	// schemas the target serves. With check_only it checks every copy and
+	// renames none; a restore then names the copies the check returned, and is
+	// refused unless they are still exactly the drop's copies.
 	//
 	// The caller makes sure no apply can run on the database while it restores.
 	// A refusal changes nothing and is reported in the response, not as an

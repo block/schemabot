@@ -284,7 +284,9 @@ const (
 	PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS PendingDropsCleanup = 1
 	// The cleaner runs in dry-run mode: it logs expired copies and keeps them.
 	PendingDropsCleanup_PENDING_DROPS_CLEANUP_DRY_RUN PendingDropsCleanup = 2
-	// No cleaner of this deployment reaps the target, so expired copies stay.
+	// This deployment does not reap the target. The quarantine belongs to the
+	// server, so another deployment's cleaner, or this one's for another target
+	// on the server, can still drop its copies.
 	PendingDropsCleanup_PENDING_DROPS_CLEANUP_OFF PendingDropsCleanup = 3
 )
 
@@ -331,81 +333,23 @@ func (PendingDropsCleanup) EnumDescriptor() ([]byte, []int) {
 	return file_tern_proto_rawDescGZIP(), []int{3}
 }
 
-// PendingDropReason is why a table was moved into the pending drops
-// quarantine.
-type PendingDropReason int32
-
-const (
-	// The quarantine log has no record of the copy.
-	PendingDropReason_PENDING_DROP_REASON_UNSPECIFIED PendingDropReason = 0
-	// A DROP TABLE was intercepted, so the copy is the dropped table.
-	PendingDropReason_PENDING_DROP_REASON_DROP PendingDropReason = 1
-	// A cancelled schema change left the copy, so it holds the change's
-	// unfinished work rather than a dropped table.
-	PendingDropReason_PENDING_DROP_REASON_CANCEL PendingDropReason = 2
-)
-
-// Enum value maps for PendingDropReason.
-var (
-	PendingDropReason_name = map[int32]string{
-		0: "PENDING_DROP_REASON_UNSPECIFIED",
-		1: "PENDING_DROP_REASON_DROP",
-		2: "PENDING_DROP_REASON_CANCEL",
-	}
-	PendingDropReason_value = map[string]int32{
-		"PENDING_DROP_REASON_UNSPECIFIED": 0,
-		"PENDING_DROP_REASON_DROP":        1,
-		"PENDING_DROP_REASON_CANCEL":      2,
-	}
-)
-
-func (x PendingDropReason) Enum() *PendingDropReason {
-	p := new(PendingDropReason)
-	*p = x
-	return p
-}
-
-func (x PendingDropReason) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (PendingDropReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_tern_proto_enumTypes[4].Descriptor()
-}
-
-func (PendingDropReason) Type() protoreflect.EnumType {
-	return &file_tern_proto_enumTypes[4]
-}
-
-func (x PendingDropReason) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use PendingDropReason.Descriptor instead.
-func (PendingDropReason) EnumDescriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{4}
-}
-
-// RestorePendingDropRefusal says why a restore changed nothing.
 type RestorePendingDropRefusal int32
 
 const (
 	// The restore was not refused.
 	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED RestorePendingDropRefusal = 0
-	// The pending drops database holds no table by that name.
+	// The target holds no copy of the drop.
 	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND RestorePendingDropRefusal = 1
-	// The quarantine log has no record of the copy.
-	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_RECORDED RestorePendingDropRefusal = 2
-	// The copy's record no longer names the source and apply the caller read.
-	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_RECORD_CHANGED RestorePendingDropRefusal = 3
-	// The schema the copy came from no longer exists.
+	// The drop's copies are not the ones the check returned.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED RestorePendingDropRefusal = 2
+	// One schema holds two copies of the drop.
+	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES RestorePendingDropRefusal = 3
+	// The schema a copy came from no longer exists.
 	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING RestorePendingDropRefusal = 4
-	// A table already holds the source name.
+	// A table already holds a copy's source name.
 	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS RestorePendingDropRefusal = 5
 	// A cleanup pass held the cleanup lock for the whole wait.
 	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING RestorePendingDropRefusal = 6
-	// The copy is what a cancelled schema change left, not a dropped table.
-	RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY RestorePendingDropRefusal = 7
 )
 
 // Enum value maps for RestorePendingDropRefusal.
@@ -413,22 +357,20 @@ var (
 	RestorePendingDropRefusal_name = map[int32]string{
 		0: "RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED",
 		1: "RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND",
-		2: "RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_RECORDED",
-		3: "RESTORE_PENDING_DROP_REFUSAL_RECORD_CHANGED",
+		2: "RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED",
+		3: "RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES",
 		4: "RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING",
 		5: "RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS",
 		6: "RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING",
-		7: "RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY",
 	}
 	RestorePendingDropRefusal_value = map[string]int32{
 		"RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED":           0,
 		"RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND":        1,
-		"RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_RECORDED":     2,
-		"RESTORE_PENDING_DROP_REFUSAL_RECORD_CHANGED":        3,
+		"RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED":          2,
+		"RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES":      3,
 		"RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING": 4,
 		"RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS":   5,
 		"RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING":       6,
-		"RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY":        7,
 	}
 )
 
@@ -443,11 +385,11 @@ func (x RestorePendingDropRefusal) String() string {
 }
 
 func (RestorePendingDropRefusal) Descriptor() protoreflect.EnumDescriptor {
-	return file_tern_proto_enumTypes[5].Descriptor()
+	return file_tern_proto_enumTypes[4].Descriptor()
 }
 
 func (RestorePendingDropRefusal) Type() protoreflect.EnumType {
-	return &file_tern_proto_enumTypes[5]
+	return &file_tern_proto_enumTypes[4]
 }
 
 func (x RestorePendingDropRefusal) Number() protoreflect.EnumNumber {
@@ -456,7 +398,7 @@ func (x RestorePendingDropRefusal) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RestorePendingDropRefusal.Descriptor instead.
 func (RestorePendingDropRefusal) EnumDescriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{5}
+	return file_tern_proto_rawDescGZIP(), []int{4}
 }
 
 type PullCatalogDetail int32
@@ -494,11 +436,11 @@ func (x PullCatalogDetail) String() string {
 }
 
 func (PullCatalogDetail) Descriptor() protoreflect.EnumDescriptor {
-	return file_tern_proto_enumTypes[6].Descriptor()
+	return file_tern_proto_enumTypes[5].Descriptor()
 }
 
 func (PullCatalogDetail) Type() protoreflect.EnumType {
-	return &file_tern_proto_enumTypes[6]
+	return &file_tern_proto_enumTypes[5]
 }
 
 func (x PullCatalogDetail) Number() protoreflect.EnumNumber {
@@ -507,7 +449,7 @@ func (x PullCatalogDetail) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PullCatalogDetail.Descriptor instead.
 func (PullCatalogDetail) EnumDescriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{6}
+	return file_tern_proto_rawDescGZIP(), []int{5}
 }
 
 // BootRemovalPolicy is what a boot of the answering deployment does to storage
@@ -557,11 +499,11 @@ func (x BootRemovalPolicy) String() string {
 }
 
 func (BootRemovalPolicy) Descriptor() protoreflect.EnumDescriptor {
-	return file_tern_proto_enumTypes[7].Descriptor()
+	return file_tern_proto_enumTypes[6].Descriptor()
 }
 
 func (BootRemovalPolicy) Type() protoreflect.EnumType {
-	return &file_tern_proto_enumTypes[7]
+	return &file_tern_proto_enumTypes[6]
 }
 
 func (x BootRemovalPolicy) Number() protoreflect.EnumNumber {
@@ -570,7 +512,7 @@ func (x BootRemovalPolicy) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BootRemovalPolicy.Descriptor instead.
 func (BootRemovalPolicy) EnumDescriptor() ([]byte, []int) {
-	return file_tern_proto_rawDescGZIP(), []int{7}
+	return file_tern_proto_rawDescGZIP(), []int{6}
 }
 
 // SchemaFiles contains the schema files for a namespace (e.g. schema name for MySQL, keyspace for Vitess).
@@ -1112,10 +1054,7 @@ type PendingDropCopy struct {
 	// drop_id is the copy's drop identifier, as the quarantine log records it.
 	// It is empty when the log has no record of the copy, or recorded it before
 	// drop identifiers existed.
-	DropId string `protobuf:"bytes,8,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
-	// reason is why the copy was moved, as the quarantine log records it. It is
-	// unspecified when the log has no record of the copy.
-	Reason        PendingDropReason `protobuf:"varint,9,opt,name=reason,proto3,enum=tern.v1.PendingDropReason" json:"reason,omitempty"`
+	DropId        string `protobuf:"bytes,8,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1206,13 +1145,6 @@ func (x *PendingDropCopy) GetDropId() string {
 	return ""
 }
 
-func (x *PendingDropCopy) GetReason() PendingDropReason {
-	if x != nil {
-		return x.Reason
-	}
-	return PendingDropReason_PENDING_DROP_REASON_UNSPECIFIED
-}
-
 // RestorePendingDropRequest names the copy to restore and the quarantine log
 // record the caller expects it to have.
 type RestorePendingDropRequest struct {
@@ -1225,18 +1157,14 @@ type RestorePendingDropRequest struct {
 	Environment string `protobuf:"bytes,3,opt,name=environment,proto3" json:"environment,omitempty"`
 	// Opaque target a data plane resolves; empty for a local target.
 	Target string `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
-	// table is the copy's name in the pending drops database.
-	Table string `protobuf:"bytes,5,opt,name=table,proto3" json:"table,omitempty"`
-	// source_schema, source_table, and apply_identifier are the record the
-	// caller read for the copy. The restore is refused when the log no longer
-	// holds that record.
-	SourceSchema    string `protobuf:"bytes,6,opt,name=source_schema,json=sourceSchema,proto3" json:"source_schema,omitempty"`
-	SourceTable     string `protobuf:"bytes,7,opt,name=source_table,json=sourceTable,proto3" json:"source_table,omitempty"`
-	ApplyIdentifier string `protobuf:"bytes,8,opt,name=apply_identifier,json=applyIdentifier,proto3" json:"apply_identifier,omitempty"`
-	// drop_id is the drop ID the caller read for the copy, empty for a record
-	// written before drop IDs. When set, the restore is refused unless the
-	// record holds it.
-	DropId        string `protobuf:"bytes,9,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// drop_id names the drop, as the quarantine log records it.
+	DropId string `protobuf:"bytes,5,opt,name=drop_id,json=dropId,proto3" json:"drop_id,omitempty"`
+	// check_only checks every copy the restore would rename, and renames none.
+	CheckOnly bool `protobuf:"varint,6,opt,name=check_only,json=checkOnly,proto3" json:"check_only,omitempty"`
+	// tables are the copies a check returned, which the restore renames. The
+	// restore is refused unless they are exactly the drop's copies on the
+	// target. Ignored with check_only.
+	Tables        []string `protobuf:"bytes,7,rep,name=tables,proto3" json:"tables,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1299,34 +1227,6 @@ func (x *RestorePendingDropRequest) GetTarget() string {
 	return ""
 }
 
-func (x *RestorePendingDropRequest) GetTable() string {
-	if x != nil {
-		return x.Table
-	}
-	return ""
-}
-
-func (x *RestorePendingDropRequest) GetSourceSchema() string {
-	if x != nil {
-		return x.SourceSchema
-	}
-	return ""
-}
-
-func (x *RestorePendingDropRequest) GetSourceTable() string {
-	if x != nil {
-		return x.SourceTable
-	}
-	return ""
-}
-
-func (x *RestorePendingDropRequest) GetApplyIdentifier() string {
-	if x != nil {
-		return x.ApplyIdentifier
-	}
-	return ""
-}
-
 func (x *RestorePendingDropRequest) GetDropId() string {
 	if x != nil {
 		return x.DropId
@@ -1334,18 +1234,48 @@ func (x *RestorePendingDropRequest) GetDropId() string {
 	return ""
 }
 
-// RestorePendingDropResponse reports a restore or the refusal that stopped it.
+func (x *RestorePendingDropRequest) GetCheckOnly() bool {
+	if x != nil {
+		return x.CheckOnly
+	}
+	return false
+}
+
+func (x *RestorePendingDropRequest) GetTables() []string {
+	if x != nil {
+		return x.Tables
+	}
+	return nil
+}
+
 type RestorePendingDropResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// refusal is set when nothing changed.
 	Refusal RestorePendingDropRefusal `protobuf:"varint,1,opt,name=refusal,proto3,enum=tern.v1.RestorePendingDropRefusal" json:"refusal,omitempty"`
-	// restored is the copy as it was before the rename, when the restore ran.
-	Restored *PendingDropCopy `protobuf:"bytes,2,opt,name=restored,proto3" json:"restored,omitempty"`
-	// log_record_kept is true when the table was restored but its quarantine
-	// log record could not be deleted. The cleaner deletes it after retention.
-	LogRecordKept bool `protobuf:"varint,3,opt,name=log_record_kept,json=logRecordKept,proto3" json:"log_record_kept,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// refused_copy is the copy the refusal is about, when it is about one.
+	RefusedCopy *PendingDropCopy `protobuf:"bytes,2,opt,name=refused_copy,json=refusedCopy,proto3" json:"refused_copy,omitempty"`
+	// copies are the drop's copies on the target as they were before any
+	// rename: the ones a check would rename, or the ones a restore renamed.
+	Copies []*PendingDropCopy `protobuf:"bytes,3,rep,name=copies,proto3" json:"copies,omitempty"`
+	// incomplete is true when a rename failed after the checks passed. The
+	// copies listed stay restored, and failed_table and the copies after it
+	// stay quarantined for a retry.
+	Incomplete  bool   `protobuf:"varint,4,opt,name=incomplete,proto3" json:"incomplete,omitempty"`
+	FailedTable string `protobuf:"bytes,5,opt,name=failed_table,json=failedTable,proto3" json:"failed_table,omitempty"`
+	// log_records_kept names the restored copies whose quarantine log records
+	// could not be marked restored. A later restore reads them as restored,
+	// and the cleaner deletes them after retention.
+	LogRecordsKept []string `protobuf:"bytes,6,rep,name=log_records_kept,json=logRecordsKept,proto3" json:"log_records_kept,omitempty"`
+	// server_identity names the server the target runs on, the same through
+	// every target that reaches it, so a caller restoring on several targets
+	// can tell when two of them share a server.
+	ServerIdentity string `protobuf:"bytes,7,opt,name=server_identity,json=serverIdentity,proto3" json:"server_identity,omitempty"`
+	// already_restored are the drop's copies an earlier restore already renamed
+	// back, so a retry after a lost response or a crash reports them instead
+	// of finding no copy.
+	AlreadyRestored []*PendingDropCopy `protobuf:"bytes,8,rep,name=already_restored,json=alreadyRestored,proto3" json:"already_restored,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RestorePendingDropResponse) Reset() {
@@ -1385,18 +1315,53 @@ func (x *RestorePendingDropResponse) GetRefusal() RestorePendingDropRefusal {
 	return RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED
 }
 
-func (x *RestorePendingDropResponse) GetRestored() *PendingDropCopy {
+func (x *RestorePendingDropResponse) GetRefusedCopy() *PendingDropCopy {
 	if x != nil {
-		return x.Restored
+		return x.RefusedCopy
 	}
 	return nil
 }
 
-func (x *RestorePendingDropResponse) GetLogRecordKept() bool {
+func (x *RestorePendingDropResponse) GetCopies() []*PendingDropCopy {
 	if x != nil {
-		return x.LogRecordKept
+		return x.Copies
+	}
+	return nil
+}
+
+func (x *RestorePendingDropResponse) GetIncomplete() bool {
+	if x != nil {
+		return x.Incomplete
 	}
 	return false
+}
+
+func (x *RestorePendingDropResponse) GetFailedTable() string {
+	if x != nil {
+		return x.FailedTable
+	}
+	return ""
+}
+
+func (x *RestorePendingDropResponse) GetLogRecordsKept() []string {
+	if x != nil {
+		return x.LogRecordsKept
+	}
+	return nil
+}
+
+func (x *RestorePendingDropResponse) GetServerIdentity() string {
+	if x != nil {
+		return x.ServerIdentity
+	}
+	return ""
+}
+
+func (x *RestorePendingDropResponse) GetAlreadyRestored() []*PendingDropCopy {
+	if x != nil {
+		return x.AlreadyRestored
+	}
+	return nil
 }
 
 // PullSchemaRequest requests a live schema export for a database route.
@@ -3468,8 +3433,13 @@ type PlanResponse struct {
 	// excludes something even when no schema directory matches it. A data
 	// plane that predates the field leaves it empty.
 	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether the engine that produced this plan can apply it to some of a
+	// namespace's shards before the rest, as a canary rollout does. A data plane
+	// that predates the field leaves it false, so a request to narrow the plan
+	// to some of its shards is refused rather than run on every shard.
+	AppliesShardSubsets bool `protobuf:"varint,11,opt,name=applies_shard_subsets,json=appliesShardSubsets,proto3" json:"applies_shard_subsets,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PlanResponse) Reset() {
@@ -3572,6 +3542,13 @@ func (x *PlanResponse) GetIgnoredManagedNamespaces() []string {
 	return nil
 }
 
+func (x *PlanResponse) GetAppliesShardSubsets() bool {
+	if x != nil {
+		return x.AppliesShardSubsets
+	}
+	return false
+}
+
 // PlanDiffResponse contains a deployment's desired-vs-live diff. It mirrors
 // PlanResponse but omits plan_id: PlanDiff never persists a plan, so its result
 // is not applyable. Used by the control plane to compare deployments at review
@@ -3606,8 +3583,13 @@ type PlanDiffResponse struct {
 	// other than the primary is not reported as excluding nothing. A data
 	// plane that predates the field leaves it empty.
 	IgnoredManagedNamespaces []string `protobuf:"bytes,10,rep,name=ignored_managed_namespaces,json=ignoredManagedNamespaces,proto3" json:"ignored_managed_namespaces,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether the engine that produced this diff can apply it to some of a
+	// namespace's shards before the rest, the same capability PlanResponse
+	// reports, so a plan built from the diff states it as Plan would. A data
+	// plane that predates the field leaves it false.
+	AppliesShardSubsets bool `protobuf:"varint,11,opt,name=applies_shard_subsets,json=appliesShardSubsets,proto3" json:"applies_shard_subsets,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PlanDiffResponse) Reset() {
@@ -3708,6 +3690,13 @@ func (x *PlanDiffResponse) GetIgnoredManagedNamespaces() []string {
 		return x.IgnoredManagedNamespaces
 	}
 	return nil
+}
+
+func (x *PlanDiffResponse) GetAppliesShardSubsets() bool {
+	if x != nil {
+		return x.AppliesShardSubsets
+	}
+	return false
 }
 
 // ApplyRequest requests execution of a previously generated plan.
@@ -7003,7 +6992,7 @@ const file_tern_proto_rawDesc = "" +
 	"\x06copies\x18\x01 \x03(\v2\x18.tern.v1.PendingDropCopyR\x06copies\x12-\n" +
 	"\x12quarantine_enabled\x18\x02 \x01(\bR\x11quarantineEnabled\x12+\n" +
 	"\x11retention_seconds\x18\x03 \x01(\x03R\x10retentionSeconds\x126\n" +
-	"\acleanup\x18\x04 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\acleanup\"\xb8\x02\n" +
+	"\acleanup\x18\x04 \x01(\x0e2\x1c.tern.v1.PendingDropsCleanupR\acleanup\"\x84\x02\n" +
 	"\x0fPendingDropCopy\x12\x14\n" +
 	"\x05table\x18\x01 \x01(\tR\x05table\x12%\n" +
 	"\x0equarantined_at\x18\x02 \x01(\tR\rquarantinedAt\x12#\n" +
@@ -7012,22 +7001,27 @@ const file_tern_proto_rawDesc = "" +
 	"\x10apply_identifier\x18\x05 \x01(\tR\x0fapplyIdentifier\x12\x12\n" +
 	"\x04rows\x18\x06 \x01(\x03R\x04rows\x12\x14\n" +
 	"\x05bytes\x18\a \x01(\x03R\x05bytes\x12\x17\n" +
-	"\adrop_id\x18\b \x01(\tR\x06dropId\x122\n" +
-	"\x06reason\x18\t \x01(\x0e2\x1a.tern.v1.PendingDropReasonR\x06reason\"\xa7\x02\n" +
+	"\adrop_id\x18\b \x01(\tR\x06dropId\"\xd5\x01\n" +
 	"\x19RestorePendingDropRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
 	"\venvironment\x18\x03 \x01(\tR\venvironment\x12\x16\n" +
-	"\x06target\x18\x04 \x01(\tR\x06target\x12\x14\n" +
-	"\x05table\x18\x05 \x01(\tR\x05table\x12#\n" +
-	"\rsource_schema\x18\x06 \x01(\tR\fsourceSchema\x12!\n" +
-	"\fsource_table\x18\a \x01(\tR\vsourceTable\x12)\n" +
-	"\x10apply_identifier\x18\b \x01(\tR\x0fapplyIdentifier\x12\x17\n" +
-	"\adrop_id\x18\t \x01(\tR\x06dropId\"\xb8\x01\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\x12\x17\n" +
+	"\adrop_id\x18\x05 \x01(\tR\x06dropId\x12\x1d\n" +
+	"\n" +
+	"check_only\x18\x06 \x01(\bR\tcheckOnly\x12\x16\n" +
+	"\x06tables\x18\a \x03(\tR\x06tables\"\xa4\x03\n" +
 	"\x1aRestorePendingDropResponse\x12<\n" +
-	"\arefusal\x18\x01 \x01(\x0e2\".tern.v1.RestorePendingDropRefusalR\arefusal\x124\n" +
-	"\brestored\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\brestored\x12&\n" +
-	"\x0flog_record_kept\x18\x03 \x01(\bR\rlogRecordKept\"\xf4\x02\n" +
+	"\arefusal\x18\x01 \x01(\x0e2\".tern.v1.RestorePendingDropRefusalR\arefusal\x12;\n" +
+	"\frefused_copy\x18\x02 \x01(\v2\x18.tern.v1.PendingDropCopyR\vrefusedCopy\x120\n" +
+	"\x06copies\x18\x03 \x03(\v2\x18.tern.v1.PendingDropCopyR\x06copies\x12\x1e\n" +
+	"\n" +
+	"incomplete\x18\x04 \x01(\bR\n" +
+	"incomplete\x12!\n" +
+	"\ffailed_table\x18\x05 \x01(\tR\vfailedTable\x12(\n" +
+	"\x10log_records_kept\x18\x06 \x03(\tR\x0elogRecordsKept\x12'\n" +
+	"\x0fserver_identity\x18\a \x01(\tR\x0eserverIdentity\x12C\n" +
+	"\x10already_restored\x18\b \x03(\v2\x18.tern.v1.PendingDropCopyR\x0falreadyRestored\"\xf4\x02\n" +
 	"\x11PullSchemaRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12 \n" +
@@ -7229,7 +7223,7 @@ const file_tern_proto_rawDesc = "" +
 	"\tShardPlan\x12\x14\n" +
 	"\x05shard\x18\x01 \x01(\tR\x05shard\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12.\n" +
-	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xf4\x03\n" +
+	"\achanges\x18\x03 \x03(\v2\x14.tern.v1.TableChangeR\achanges\"\xa8\x04\n" +
 	"\fPlanResponse\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12'\n" +
 	"\x06engine\x18\x02 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
@@ -7241,7 +7235,8 @@ const file_tern_proto_rawDesc = "" +
 	"\rexempt_tables\x18\b \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x122\n" +
 	"\x15unmatched_drop_tables\x18\t \x03(\tR\x13unmatchedDropTables\x12<\n" +
 	"\x1aignored_managed_namespaces\x18\n" +
-	" \x03(\tR\x18ignoredManagedNamespaces\"\x99\x04\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\x122\n" +
+	"\x15applies_shard_subsets\x18\v \x01(\bR\x13appliesShardSubsets\"\xcd\x04\n" +
 	"\x10PlanDiffResponse\x12'\n" +
 	"\x06engine\x18\x01 \x01(\x0e2\x0f.tern.v1.EngineR\x06engine\x12/\n" +
 	"\achanges\x18\x02 \x03(\v2\x15.tern.v1.SchemaChangeR\achanges\x12?\n" +
@@ -7253,7 +7248,8 @@ const file_tern_proto_rawDesc = "" +
 	"\x15unmatched_drop_tables\x18\b \x03(\tR\x13unmatchedDropTables\x12:\n" +
 	"\rexempt_tables\x18\t \x03(\v2\x15.tern.v1.ExemptTablesR\fexemptTables\x12<\n" +
 	"\x1aignored_managed_namespaces\x18\n" +
-	" \x03(\tR\x18ignoredManagedNamespaces\"\xd6\x06\n" +
+	" \x03(\tR\x18ignoredManagedNamespaces\x122\n" +
+	"\x15applies_shard_subsets\x18\v \x01(\bR\x13appliesShardSubsets\"\xd6\x06\n" +
 	"\fApplyRequest\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\tR\x06planId\x12<\n" +
 	"\aoptions\x18\x02 \x03(\v2\".tern.v1.ApplyRequest.OptionsEntryR\aoptions\x12I\n" +
@@ -7574,20 +7570,15 @@ const file_tern_proto_rawDesc = "" +
 	"!PENDING_DROPS_CLEANUP_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bPENDING_DROPS_CLEANUP_DROPS\x10\x01\x12!\n" +
 	"\x1dPENDING_DROPS_CLEANUP_DRY_RUN\x10\x02\x12\x1d\n" +
-	"\x19PENDING_DROPS_CLEANUP_OFF\x10\x03*v\n" +
-	"\x11PendingDropReason\x12#\n" +
-	"\x1fPENDING_DROP_REASON_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18PENDING_DROP_REASON_DROP\x10\x01\x12\x1e\n" +
-	"\x1aPENDING_DROP_REASON_CANCEL\x10\x02*\xb0\x03\n" +
+	"\x19PENDING_DROPS_CLEANUP_OFF\x10\x03*\xfc\x02\n" +
 	"\x19RestorePendingDropRefusal\x12,\n" +
 	"(RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED\x10\x00\x12/\n" +
-	"+RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND\x10\x01\x122\n" +
-	".RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_RECORDED\x10\x02\x12/\n" +
-	"+RESTORE_PENDING_DROP_REFUSAL_RECORD_CHANGED\x10\x03\x126\n" +
+	"+RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND\x10\x01\x12-\n" +
+	")RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED\x10\x02\x121\n" +
+	"-RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES\x10\x03\x126\n" +
 	"2RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING\x10\x04\x124\n" +
 	"0RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS\x10\x05\x120\n" +
-	",RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\x06\x12/\n" +
-	"+RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY\x10\a*T\n" +
+	",RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING\x10\x06*T\n" +
 	"\x11PullCatalogDetail\x12\x1d\n" +
 	"\x19PULL_CATALOG_DETAIL_BASIC\x10\x00\x12 \n" +
 	"\x1cPULL_CATALOG_DETAIL_DETAILED\x10\x01*|\n" +
@@ -7635,227 +7626,227 @@ func file_tern_proto_rawDescGZIP() []byte {
 	return file_tern_proto_rawDescData
 }
 
-var file_tern_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
+var file_tern_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
 var file_tern_proto_msgTypes = make([]protoimpl.MessageInfo, 87)
 var file_tern_proto_goTypes = []any{
 	(Engine)(0),                             // 0: tern.v1.Engine
 	(State)(0),                              // 1: tern.v1.State
 	(ChangeType)(0),                         // 2: tern.v1.ChangeType
 	(PendingDropsCleanup)(0),                // 3: tern.v1.PendingDropsCleanup
-	(PendingDropReason)(0),                  // 4: tern.v1.PendingDropReason
-	(RestorePendingDropRefusal)(0),          // 5: tern.v1.RestorePendingDropRefusal
-	(PullCatalogDetail)(0),                  // 6: tern.v1.PullCatalogDetail
-	(BootRemovalPolicy)(0),                  // 7: tern.v1.BootRemovalPolicy
-	(*SchemaFiles)(nil),                     // 8: tern.v1.SchemaFiles
-	(*CompareSchemaFileChangeRequest)(nil),  // 9: tern.v1.CompareSchemaFileChangeRequest
-	(*CompareSchemaFileChangeResponse)(nil), // 10: tern.v1.CompareSchemaFileChangeResponse
-	(*ResolveNamespacesRequest)(nil),        // 11: tern.v1.ResolveNamespacesRequest
-	(*ResolveNamespacesResponse)(nil),       // 12: tern.v1.ResolveNamespacesResponse
-	(*ListPendingDropsRequest)(nil),         // 13: tern.v1.ListPendingDropsRequest
-	(*ListPendingDropsResponse)(nil),        // 14: tern.v1.ListPendingDropsResponse
-	(*PendingDropCopy)(nil),                 // 15: tern.v1.PendingDropCopy
-	(*RestorePendingDropRequest)(nil),       // 16: tern.v1.RestorePendingDropRequest
-	(*RestorePendingDropResponse)(nil),      // 17: tern.v1.RestorePendingDropResponse
-	(*PullSchemaRequest)(nil),               // 18: tern.v1.PullSchemaRequest
-	(*PulledNamespace)(nil),                 // 19: tern.v1.PulledNamespace
-	(*UnmanagedObject)(nil),                 // 20: tern.v1.UnmanagedObject
-	(*LeftOutIndex)(nil),                    // 21: tern.v1.LeftOutIndex
-	(*SkippedTable)(nil),                    // 22: tern.v1.SkippedTable
-	(*NamespaceCatalog)(nil),                // 23: tern.v1.NamespaceCatalog
-	(*TableCatalog)(nil),                    // 24: tern.v1.TableCatalog
-	(*ColumnCatalog)(nil),                   // 25: tern.v1.ColumnCatalog
-	(*IndexCatalog)(nil),                    // 26: tern.v1.IndexCatalog
-	(*ForeignKeyCatalog)(nil),               // 27: tern.v1.ForeignKeyCatalog
-	(*PullSchemaResponse)(nil),              // 28: tern.v1.PullSchemaResponse
-	(*PlanRequest)(nil),                     // 29: tern.v1.PlanRequest
-	(*DirectExecutionPolicy)(nil),           // 30: tern.v1.DirectExecutionPolicy
-	(*TableChange)(nil),                     // 31: tern.v1.TableChange
-	(*CollationChange)(nil),                 // 32: tern.v1.CollationChange
-	(*SchemaChange)(nil),                    // 33: tern.v1.SchemaChange
-	(*LintViolation)(nil),                   // 34: tern.v1.LintViolation
-	(*ExistingCopy)(nil),                    // 35: tern.v1.ExistingCopy
-	(*ExemptTables)(nil),                    // 36: tern.v1.ExemptTables
-	(*ShardPlan)(nil),                       // 37: tern.v1.ShardPlan
-	(*PlanResponse)(nil),                    // 38: tern.v1.PlanResponse
-	(*PlanDiffResponse)(nil),                // 39: tern.v1.PlanDiffResponse
-	(*ApplyRequest)(nil),                    // 40: tern.v1.ApplyRequest
-	(*ApplyConflict)(nil),                   // 41: tern.v1.ApplyConflict
-	(*ApplyResponse)(nil),                   // 42: tern.v1.ApplyResponse
-	(*ProgressRequest)(nil),                 // 43: tern.v1.ProgressRequest
-	(*BatchProgressRequest)(nil),            // 44: tern.v1.BatchProgressRequest
-	(*BatchProgressResponse)(nil),           // 45: tern.v1.BatchProgressResponse
-	(*OperationProgress)(nil),               // 46: tern.v1.OperationProgress
-	(*LogsRequest)(nil),                     // 47: tern.v1.LogsRequest
-	(*ApplyLog)(nil),                        // 48: tern.v1.ApplyLog
-	(*LogsResponse)(nil),                    // 49: tern.v1.LogsResponse
-	(*ShardProgress)(nil),                   // 50: tern.v1.ShardProgress
-	(*TableProgress)(nil),                   // 51: tern.v1.TableProgress
-	(*SettledControlRequest)(nil),           // 52: tern.v1.SettledControlRequest
-	(*ProgressResponse)(nil),                // 53: tern.v1.ProgressResponse
-	(*CutoverRequest)(nil),                  // 54: tern.v1.CutoverRequest
-	(*CutoverResponse)(nil),                 // 55: tern.v1.CutoverResponse
-	(*RevertRequest)(nil),                   // 56: tern.v1.RevertRequest
-	(*RevertResponse)(nil),                  // 57: tern.v1.RevertResponse
-	(*SkipRevertRequest)(nil),               // 58: tern.v1.SkipRevertRequest
-	(*SkipRevertResponse)(nil),              // 59: tern.v1.SkipRevertResponse
-	(*HealthRequest)(nil),                   // 60: tern.v1.HealthRequest
-	(*HealthResponse)(nil),                  // 61: tern.v1.HealthResponse
-	(*DriverCapacityRequest)(nil),           // 62: tern.v1.DriverCapacityRequest
-	(*DriverCapacityResponse)(nil),          // 63: tern.v1.DriverCapacityResponse
-	(*StopRequest)(nil),                     // 64: tern.v1.StopRequest
-	(*StopResponse)(nil),                    // 65: tern.v1.StopResponse
-	(*CancelRequest)(nil),                   // 66: tern.v1.CancelRequest
-	(*CancelResponse)(nil),                  // 67: tern.v1.CancelResponse
-	(*StartRequest)(nil),                    // 68: tern.v1.StartRequest
-	(*StartResponse)(nil),                   // 69: tern.v1.StartResponse
-	(*StorageSchemaPlanRequest)(nil),        // 70: tern.v1.StorageSchemaPlanRequest
-	(*StorageSchemaStatement)(nil),          // 71: tern.v1.StorageSchemaStatement
-	(*StorageSchemaReport)(nil),             // 72: tern.v1.StorageSchemaReport
-	(*StorageSchemaPlanResponse)(nil),       // 73: tern.v1.StorageSchemaPlanResponse
-	(*StorageSchemaApplyRequest)(nil),       // 74: tern.v1.StorageSchemaApplyRequest
-	(*StorageSchemaApplyResponse)(nil),      // 75: tern.v1.StorageSchemaApplyResponse
-	(*PlanRefusal)(nil),                     // 76: tern.v1.PlanRefusal
-	(*PlanProblem)(nil),                     // 77: tern.v1.PlanProblem
-	nil,                                     // 78: tern.v1.SchemaFiles.FilesEntry
-	nil,                                     // 79: tern.v1.ResolveNamespacesResponse.SchemasEntry
-	nil,                                     // 80: tern.v1.PulledNamespace.TablesEntry
-	nil,                                     // 81: tern.v1.PulledNamespace.ArtifactsEntry
-	nil,                                     // 82: tern.v1.PulledNamespace.TableCatalogEntry
-	nil,                                     // 83: tern.v1.PulledNamespace.EnumTypesEntry
-	nil,                                     // 84: tern.v1.PullSchemaResponse.NamespacesEntry
-	nil,                                     // 85: tern.v1.PlanRequest.SchemaFilesEntry
-	nil,                                     // 86: tern.v1.TableChange.MetadataEntry
-	nil,                                     // 87: tern.v1.SchemaChange.MetadataEntry
-	nil,                                     // 88: tern.v1.SchemaChange.OriginalFilesEntry
-	nil,                                     // 89: tern.v1.LintViolation.ContextEntry
-	nil,                                     // 90: tern.v1.ApplyRequest.OptionsEntry
-	nil,                                     // 91: tern.v1.ApplyRequest.SchemaFilesEntry
-	nil,                                     // 92: tern.v1.ProgressResponse.MetadataEntry
-	nil,                                     // 93: tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
-	nil,                                     // 94: tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
+	(RestorePendingDropRefusal)(0),          // 4: tern.v1.RestorePendingDropRefusal
+	(PullCatalogDetail)(0),                  // 5: tern.v1.PullCatalogDetail
+	(BootRemovalPolicy)(0),                  // 6: tern.v1.BootRemovalPolicy
+	(*SchemaFiles)(nil),                     // 7: tern.v1.SchemaFiles
+	(*CompareSchemaFileChangeRequest)(nil),  // 8: tern.v1.CompareSchemaFileChangeRequest
+	(*CompareSchemaFileChangeResponse)(nil), // 9: tern.v1.CompareSchemaFileChangeResponse
+	(*ResolveNamespacesRequest)(nil),        // 10: tern.v1.ResolveNamespacesRequest
+	(*ResolveNamespacesResponse)(nil),       // 11: tern.v1.ResolveNamespacesResponse
+	(*ListPendingDropsRequest)(nil),         // 12: tern.v1.ListPendingDropsRequest
+	(*ListPendingDropsResponse)(nil),        // 13: tern.v1.ListPendingDropsResponse
+	(*PendingDropCopy)(nil),                 // 14: tern.v1.PendingDropCopy
+	(*RestorePendingDropRequest)(nil),       // 15: tern.v1.RestorePendingDropRequest
+	(*RestorePendingDropResponse)(nil),      // 16: tern.v1.RestorePendingDropResponse
+	(*PullSchemaRequest)(nil),               // 17: tern.v1.PullSchemaRequest
+	(*PulledNamespace)(nil),                 // 18: tern.v1.PulledNamespace
+	(*UnmanagedObject)(nil),                 // 19: tern.v1.UnmanagedObject
+	(*LeftOutIndex)(nil),                    // 20: tern.v1.LeftOutIndex
+	(*SkippedTable)(nil),                    // 21: tern.v1.SkippedTable
+	(*NamespaceCatalog)(nil),                // 22: tern.v1.NamespaceCatalog
+	(*TableCatalog)(nil),                    // 23: tern.v1.TableCatalog
+	(*ColumnCatalog)(nil),                   // 24: tern.v1.ColumnCatalog
+	(*IndexCatalog)(nil),                    // 25: tern.v1.IndexCatalog
+	(*ForeignKeyCatalog)(nil),               // 26: tern.v1.ForeignKeyCatalog
+	(*PullSchemaResponse)(nil),              // 27: tern.v1.PullSchemaResponse
+	(*PlanRequest)(nil),                     // 28: tern.v1.PlanRequest
+	(*DirectExecutionPolicy)(nil),           // 29: tern.v1.DirectExecutionPolicy
+	(*TableChange)(nil),                     // 30: tern.v1.TableChange
+	(*CollationChange)(nil),                 // 31: tern.v1.CollationChange
+	(*SchemaChange)(nil),                    // 32: tern.v1.SchemaChange
+	(*LintViolation)(nil),                   // 33: tern.v1.LintViolation
+	(*ExistingCopy)(nil),                    // 34: tern.v1.ExistingCopy
+	(*ExemptTables)(nil),                    // 35: tern.v1.ExemptTables
+	(*ShardPlan)(nil),                       // 36: tern.v1.ShardPlan
+	(*PlanResponse)(nil),                    // 37: tern.v1.PlanResponse
+	(*PlanDiffResponse)(nil),                // 38: tern.v1.PlanDiffResponse
+	(*ApplyRequest)(nil),                    // 39: tern.v1.ApplyRequest
+	(*ApplyConflict)(nil),                   // 40: tern.v1.ApplyConflict
+	(*ApplyResponse)(nil),                   // 41: tern.v1.ApplyResponse
+	(*ProgressRequest)(nil),                 // 42: tern.v1.ProgressRequest
+	(*BatchProgressRequest)(nil),            // 43: tern.v1.BatchProgressRequest
+	(*BatchProgressResponse)(nil),           // 44: tern.v1.BatchProgressResponse
+	(*OperationProgress)(nil),               // 45: tern.v1.OperationProgress
+	(*LogsRequest)(nil),                     // 46: tern.v1.LogsRequest
+	(*ApplyLog)(nil),                        // 47: tern.v1.ApplyLog
+	(*LogsResponse)(nil),                    // 48: tern.v1.LogsResponse
+	(*ShardProgress)(nil),                   // 49: tern.v1.ShardProgress
+	(*TableProgress)(nil),                   // 50: tern.v1.TableProgress
+	(*SettledControlRequest)(nil),           // 51: tern.v1.SettledControlRequest
+	(*ProgressResponse)(nil),                // 52: tern.v1.ProgressResponse
+	(*CutoverRequest)(nil),                  // 53: tern.v1.CutoverRequest
+	(*CutoverResponse)(nil),                 // 54: tern.v1.CutoverResponse
+	(*RevertRequest)(nil),                   // 55: tern.v1.RevertRequest
+	(*RevertResponse)(nil),                  // 56: tern.v1.RevertResponse
+	(*SkipRevertRequest)(nil),               // 57: tern.v1.SkipRevertRequest
+	(*SkipRevertResponse)(nil),              // 58: tern.v1.SkipRevertResponse
+	(*HealthRequest)(nil),                   // 59: tern.v1.HealthRequest
+	(*HealthResponse)(nil),                  // 60: tern.v1.HealthResponse
+	(*DriverCapacityRequest)(nil),           // 61: tern.v1.DriverCapacityRequest
+	(*DriverCapacityResponse)(nil),          // 62: tern.v1.DriverCapacityResponse
+	(*StopRequest)(nil),                     // 63: tern.v1.StopRequest
+	(*StopResponse)(nil),                    // 64: tern.v1.StopResponse
+	(*CancelRequest)(nil),                   // 65: tern.v1.CancelRequest
+	(*CancelResponse)(nil),                  // 66: tern.v1.CancelResponse
+	(*StartRequest)(nil),                    // 67: tern.v1.StartRequest
+	(*StartResponse)(nil),                   // 68: tern.v1.StartResponse
+	(*StorageSchemaPlanRequest)(nil),        // 69: tern.v1.StorageSchemaPlanRequest
+	(*StorageSchemaStatement)(nil),          // 70: tern.v1.StorageSchemaStatement
+	(*StorageSchemaReport)(nil),             // 71: tern.v1.StorageSchemaReport
+	(*StorageSchemaPlanResponse)(nil),       // 72: tern.v1.StorageSchemaPlanResponse
+	(*StorageSchemaApplyRequest)(nil),       // 73: tern.v1.StorageSchemaApplyRequest
+	(*StorageSchemaApplyResponse)(nil),      // 74: tern.v1.StorageSchemaApplyResponse
+	(*PlanRefusal)(nil),                     // 75: tern.v1.PlanRefusal
+	(*PlanProblem)(nil),                     // 76: tern.v1.PlanProblem
+	nil,                                     // 77: tern.v1.SchemaFiles.FilesEntry
+	nil,                                     // 78: tern.v1.ResolveNamespacesResponse.SchemasEntry
+	nil,                                     // 79: tern.v1.PulledNamespace.TablesEntry
+	nil,                                     // 80: tern.v1.PulledNamespace.ArtifactsEntry
+	nil,                                     // 81: tern.v1.PulledNamespace.TableCatalogEntry
+	nil,                                     // 82: tern.v1.PulledNamespace.EnumTypesEntry
+	nil,                                     // 83: tern.v1.PullSchemaResponse.NamespacesEntry
+	nil,                                     // 84: tern.v1.PlanRequest.SchemaFilesEntry
+	nil,                                     // 85: tern.v1.TableChange.MetadataEntry
+	nil,                                     // 86: tern.v1.SchemaChange.MetadataEntry
+	nil,                                     // 87: tern.v1.SchemaChange.OriginalFilesEntry
+	nil,                                     // 88: tern.v1.LintViolation.ContextEntry
+	nil,                                     // 89: tern.v1.ApplyRequest.OptionsEntry
+	nil,                                     // 90: tern.v1.ApplyRequest.SchemaFilesEntry
+	nil,                                     // 91: tern.v1.ProgressResponse.MetadataEntry
+	nil,                                     // 92: tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
+	nil,                                     // 93: tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
 }
 var file_tern_proto_depIdxs = []int32{
-	78, // 0: tern.v1.SchemaFiles.files:type_name -> tern.v1.SchemaFiles.FilesEntry
-	79, // 1: tern.v1.ResolveNamespacesResponse.schemas:type_name -> tern.v1.ResolveNamespacesResponse.SchemasEntry
-	15, // 2: tern.v1.ListPendingDropsResponse.copies:type_name -> tern.v1.PendingDropCopy
+	77, // 0: tern.v1.SchemaFiles.files:type_name -> tern.v1.SchemaFiles.FilesEntry
+	78, // 1: tern.v1.ResolveNamespacesResponse.schemas:type_name -> tern.v1.ResolveNamespacesResponse.SchemasEntry
+	14, // 2: tern.v1.ListPendingDropsResponse.copies:type_name -> tern.v1.PendingDropCopy
 	3,  // 3: tern.v1.ListPendingDropsResponse.cleanup:type_name -> tern.v1.PendingDropsCleanup
-	4,  // 4: tern.v1.PendingDropCopy.reason:type_name -> tern.v1.PendingDropReason
-	5,  // 5: tern.v1.RestorePendingDropResponse.refusal:type_name -> tern.v1.RestorePendingDropRefusal
-	15, // 6: tern.v1.RestorePendingDropResponse.restored:type_name -> tern.v1.PendingDropCopy
-	6,  // 7: tern.v1.PullSchemaRequest.catalog_detail:type_name -> tern.v1.PullCatalogDetail
-	80, // 8: tern.v1.PulledNamespace.tables:type_name -> tern.v1.PulledNamespace.TablesEntry
-	81, // 9: tern.v1.PulledNamespace.artifacts:type_name -> tern.v1.PulledNamespace.ArtifactsEntry
-	23, // 10: tern.v1.PulledNamespace.namespace_catalog:type_name -> tern.v1.NamespaceCatalog
-	82, // 11: tern.v1.PulledNamespace.table_catalog:type_name -> tern.v1.PulledNamespace.TableCatalogEntry
-	22, // 12: tern.v1.PulledNamespace.skipped_tables:type_name -> tern.v1.SkippedTable
-	83, // 13: tern.v1.PulledNamespace.enum_types:type_name -> tern.v1.PulledNamespace.EnumTypesEntry
-	21, // 14: tern.v1.PulledNamespace.left_out_indexes:type_name -> tern.v1.LeftOutIndex
-	20, // 15: tern.v1.PulledNamespace.unmanaged_objects:type_name -> tern.v1.UnmanagedObject
-	25, // 16: tern.v1.TableCatalog.columns:type_name -> tern.v1.ColumnCatalog
-	26, // 17: tern.v1.TableCatalog.indexes:type_name -> tern.v1.IndexCatalog
-	27, // 18: tern.v1.TableCatalog.foreign_keys:type_name -> tern.v1.ForeignKeyCatalog
-	84, // 19: tern.v1.PullSchemaResponse.namespaces:type_name -> tern.v1.PullSchemaResponse.NamespacesEntry
-	85, // 20: tern.v1.PlanRequest.schema_files:type_name -> tern.v1.PlanRequest.SchemaFilesEntry
-	30, // 21: tern.v1.PlanRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
-	2,  // 22: tern.v1.TableChange.change_type:type_name -> tern.v1.ChangeType
-	86, // 23: tern.v1.TableChange.metadata:type_name -> tern.v1.TableChange.MetadataEntry
-	32, // 24: tern.v1.TableChange.collation_changes:type_name -> tern.v1.CollationChange
-	31, // 25: tern.v1.SchemaChange.table_changes:type_name -> tern.v1.TableChange
-	87, // 26: tern.v1.SchemaChange.metadata:type_name -> tern.v1.SchemaChange.MetadataEntry
-	88, // 27: tern.v1.SchemaChange.original_files:type_name -> tern.v1.SchemaChange.OriginalFilesEntry
-	22, // 28: tern.v1.SchemaChange.rollback_blockers:type_name -> tern.v1.SkippedTable
-	89, // 29: tern.v1.LintViolation.context:type_name -> tern.v1.LintViolation.ContextEntry
-	31, // 30: tern.v1.ShardPlan.changes:type_name -> tern.v1.TableChange
-	0,  // 31: tern.v1.PlanResponse.engine:type_name -> tern.v1.Engine
-	33, // 32: tern.v1.PlanResponse.changes:type_name -> tern.v1.SchemaChange
-	34, // 33: tern.v1.PlanResponse.lint_violations:type_name -> tern.v1.LintViolation
-	37, // 34: tern.v1.PlanResponse.shards:type_name -> tern.v1.ShardPlan
-	35, // 35: tern.v1.PlanResponse.existing_copies:type_name -> tern.v1.ExistingCopy
-	36, // 36: tern.v1.PlanResponse.exempt_tables:type_name -> tern.v1.ExemptTables
-	0,  // 37: tern.v1.PlanDiffResponse.engine:type_name -> tern.v1.Engine
-	33, // 38: tern.v1.PlanDiffResponse.changes:type_name -> tern.v1.SchemaChange
-	34, // 39: tern.v1.PlanDiffResponse.lint_violations:type_name -> tern.v1.LintViolation
-	37, // 40: tern.v1.PlanDiffResponse.shards:type_name -> tern.v1.ShardPlan
-	35, // 41: tern.v1.PlanDiffResponse.existing_copies:type_name -> tern.v1.ExistingCopy
-	36, // 42: tern.v1.PlanDiffResponse.exempt_tables:type_name -> tern.v1.ExemptTables
-	90, // 43: tern.v1.ApplyRequest.options:type_name -> tern.v1.ApplyRequest.OptionsEntry
-	91, // 44: tern.v1.ApplyRequest.schema_files:type_name -> tern.v1.ApplyRequest.SchemaFilesEntry
-	31, // 45: tern.v1.ApplyRequest.ddl_changes:type_name -> tern.v1.TableChange
-	30, // 46: tern.v1.ApplyRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
-	31, // 47: tern.v1.ApplyRequest.plan_ddl_changes:type_name -> tern.v1.TableChange
-	41, // 48: tern.v1.ApplyResponse.conflict:type_name -> tern.v1.ApplyConflict
-	46, // 49: tern.v1.BatchProgressResponse.operations:type_name -> tern.v1.OperationProgress
-	53, // 50: tern.v1.OperationProgress.progress:type_name -> tern.v1.ProgressResponse
-	48, // 51: tern.v1.LogsResponse.logs:type_name -> tern.v1.ApplyLog
-	50, // 52: tern.v1.TableProgress.shards:type_name -> tern.v1.ShardProgress
-	2,  // 53: tern.v1.TableProgress.change_type:type_name -> tern.v1.ChangeType
-	1,  // 54: tern.v1.ProgressResponse.state:type_name -> tern.v1.State
-	0,  // 55: tern.v1.ProgressResponse.engine:type_name -> tern.v1.Engine
-	51, // 56: tern.v1.ProgressResponse.tables:type_name -> tern.v1.TableProgress
-	92, // 57: tern.v1.ProgressResponse.metadata:type_name -> tern.v1.ProgressResponse.MetadataEntry
-	52, // 58: tern.v1.ProgressResponse.settled_control_requests:type_name -> tern.v1.SettledControlRequest
-	1,  // 59: tern.v1.ProgressResponse.apply_state:type_name -> tern.v1.State
-	93, // 60: tern.v1.StorageSchemaPlanRequest.schema_files:type_name -> tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
-	71, // 61: tern.v1.StorageSchemaReport.outstanding:type_name -> tern.v1.StorageSchemaStatement
-	71, // 62: tern.v1.StorageSchemaReport.destructive:type_name -> tern.v1.StorageSchemaStatement
-	71, // 63: tern.v1.StorageSchemaReport.manual:type_name -> tern.v1.StorageSchemaStatement
-	7,  // 64: tern.v1.StorageSchemaReport.boot_removal_policy:type_name -> tern.v1.BootRemovalPolicy
-	72, // 65: tern.v1.StorageSchemaPlanResponse.report:type_name -> tern.v1.StorageSchemaReport
-	94, // 66: tern.v1.StorageSchemaApplyRequest.schema_files:type_name -> tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
-	72, // 67: tern.v1.StorageSchemaApplyResponse.planned:type_name -> tern.v1.StorageSchemaReport
-	72, // 68: tern.v1.StorageSchemaApplyResponse.remaining:type_name -> tern.v1.StorageSchemaReport
-	77, // 69: tern.v1.PlanRefusal.problems:type_name -> tern.v1.PlanProblem
-	24, // 70: tern.v1.PulledNamespace.TableCatalogEntry.value:type_name -> tern.v1.TableCatalog
-	19, // 71: tern.v1.PullSchemaResponse.NamespacesEntry.value:type_name -> tern.v1.PulledNamespace
-	8,  // 72: tern.v1.PlanRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
-	8,  // 73: tern.v1.ApplyRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
-	18, // 74: tern.v1.Tern.PullSchema:input_type -> tern.v1.PullSchemaRequest
-	29, // 75: tern.v1.Tern.Plan:input_type -> tern.v1.PlanRequest
-	29, // 76: tern.v1.Tern.PlanDiff:input_type -> tern.v1.PlanRequest
-	9,  // 77: tern.v1.Tern.CompareSchemaFileChange:input_type -> tern.v1.CompareSchemaFileChangeRequest
-	11, // 78: tern.v1.Tern.ResolveNamespaces:input_type -> tern.v1.ResolveNamespacesRequest
-	13, // 79: tern.v1.Tern.ListPendingDrops:input_type -> tern.v1.ListPendingDropsRequest
-	16, // 80: tern.v1.Tern.RestorePendingDrop:input_type -> tern.v1.RestorePendingDropRequest
-	40, // 81: tern.v1.Tern.Apply:input_type -> tern.v1.ApplyRequest
-	43, // 82: tern.v1.Tern.Progress:input_type -> tern.v1.ProgressRequest
-	44, // 83: tern.v1.Tern.BatchProgress:input_type -> tern.v1.BatchProgressRequest
-	47, // 84: tern.v1.Tern.Logs:input_type -> tern.v1.LogsRequest
-	54, // 85: tern.v1.Tern.Cutover:input_type -> tern.v1.CutoverRequest
-	56, // 86: tern.v1.Tern.Revert:input_type -> tern.v1.RevertRequest
-	58, // 87: tern.v1.Tern.SkipRevert:input_type -> tern.v1.SkipRevertRequest
-	60, // 88: tern.v1.Tern.Health:input_type -> tern.v1.HealthRequest
-	62, // 89: tern.v1.Tern.DriverCapacity:input_type -> tern.v1.DriverCapacityRequest
-	64, // 90: tern.v1.Tern.Stop:input_type -> tern.v1.StopRequest
-	66, // 91: tern.v1.Tern.Cancel:input_type -> tern.v1.CancelRequest
-	68, // 92: tern.v1.Tern.Start:input_type -> tern.v1.StartRequest
-	70, // 93: tern.v1.Tern.StorageSchemaPlan:input_type -> tern.v1.StorageSchemaPlanRequest
-	74, // 94: tern.v1.Tern.StorageSchemaApply:input_type -> tern.v1.StorageSchemaApplyRequest
-	28, // 95: tern.v1.Tern.PullSchema:output_type -> tern.v1.PullSchemaResponse
-	38, // 96: tern.v1.Tern.Plan:output_type -> tern.v1.PlanResponse
-	39, // 97: tern.v1.Tern.PlanDiff:output_type -> tern.v1.PlanDiffResponse
-	10, // 98: tern.v1.Tern.CompareSchemaFileChange:output_type -> tern.v1.CompareSchemaFileChangeResponse
-	12, // 99: tern.v1.Tern.ResolveNamespaces:output_type -> tern.v1.ResolveNamespacesResponse
-	14, // 100: tern.v1.Tern.ListPendingDrops:output_type -> tern.v1.ListPendingDropsResponse
-	17, // 101: tern.v1.Tern.RestorePendingDrop:output_type -> tern.v1.RestorePendingDropResponse
-	42, // 102: tern.v1.Tern.Apply:output_type -> tern.v1.ApplyResponse
-	53, // 103: tern.v1.Tern.Progress:output_type -> tern.v1.ProgressResponse
-	45, // 104: tern.v1.Tern.BatchProgress:output_type -> tern.v1.BatchProgressResponse
-	49, // 105: tern.v1.Tern.Logs:output_type -> tern.v1.LogsResponse
-	55, // 106: tern.v1.Tern.Cutover:output_type -> tern.v1.CutoverResponse
-	57, // 107: tern.v1.Tern.Revert:output_type -> tern.v1.RevertResponse
-	59, // 108: tern.v1.Tern.SkipRevert:output_type -> tern.v1.SkipRevertResponse
-	61, // 109: tern.v1.Tern.Health:output_type -> tern.v1.HealthResponse
-	63, // 110: tern.v1.Tern.DriverCapacity:output_type -> tern.v1.DriverCapacityResponse
-	65, // 111: tern.v1.Tern.Stop:output_type -> tern.v1.StopResponse
-	67, // 112: tern.v1.Tern.Cancel:output_type -> tern.v1.CancelResponse
-	69, // 113: tern.v1.Tern.Start:output_type -> tern.v1.StartResponse
-	73, // 114: tern.v1.Tern.StorageSchemaPlan:output_type -> tern.v1.StorageSchemaPlanResponse
-	75, // 115: tern.v1.Tern.StorageSchemaApply:output_type -> tern.v1.StorageSchemaApplyResponse
-	95, // [95:116] is the sub-list for method output_type
-	74, // [74:95] is the sub-list for method input_type
-	74, // [74:74] is the sub-list for extension type_name
-	74, // [74:74] is the sub-list for extension extendee
-	0,  // [0:74] is the sub-list for field type_name
+	4,  // 4: tern.v1.RestorePendingDropResponse.refusal:type_name -> tern.v1.RestorePendingDropRefusal
+	14, // 5: tern.v1.RestorePendingDropResponse.refused_copy:type_name -> tern.v1.PendingDropCopy
+	14, // 6: tern.v1.RestorePendingDropResponse.copies:type_name -> tern.v1.PendingDropCopy
+	14, // 7: tern.v1.RestorePendingDropResponse.already_restored:type_name -> tern.v1.PendingDropCopy
+	5,  // 8: tern.v1.PullSchemaRequest.catalog_detail:type_name -> tern.v1.PullCatalogDetail
+	79, // 9: tern.v1.PulledNamespace.tables:type_name -> tern.v1.PulledNamespace.TablesEntry
+	80, // 10: tern.v1.PulledNamespace.artifacts:type_name -> tern.v1.PulledNamespace.ArtifactsEntry
+	22, // 11: tern.v1.PulledNamespace.namespace_catalog:type_name -> tern.v1.NamespaceCatalog
+	81, // 12: tern.v1.PulledNamespace.table_catalog:type_name -> tern.v1.PulledNamespace.TableCatalogEntry
+	21, // 13: tern.v1.PulledNamespace.skipped_tables:type_name -> tern.v1.SkippedTable
+	82, // 14: tern.v1.PulledNamespace.enum_types:type_name -> tern.v1.PulledNamespace.EnumTypesEntry
+	20, // 15: tern.v1.PulledNamespace.left_out_indexes:type_name -> tern.v1.LeftOutIndex
+	19, // 16: tern.v1.PulledNamespace.unmanaged_objects:type_name -> tern.v1.UnmanagedObject
+	24, // 17: tern.v1.TableCatalog.columns:type_name -> tern.v1.ColumnCatalog
+	25, // 18: tern.v1.TableCatalog.indexes:type_name -> tern.v1.IndexCatalog
+	26, // 19: tern.v1.TableCatalog.foreign_keys:type_name -> tern.v1.ForeignKeyCatalog
+	83, // 20: tern.v1.PullSchemaResponse.namespaces:type_name -> tern.v1.PullSchemaResponse.NamespacesEntry
+	84, // 21: tern.v1.PlanRequest.schema_files:type_name -> tern.v1.PlanRequest.SchemaFilesEntry
+	29, // 22: tern.v1.PlanRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
+	2,  // 23: tern.v1.TableChange.change_type:type_name -> tern.v1.ChangeType
+	85, // 24: tern.v1.TableChange.metadata:type_name -> tern.v1.TableChange.MetadataEntry
+	31, // 25: tern.v1.TableChange.collation_changes:type_name -> tern.v1.CollationChange
+	30, // 26: tern.v1.SchemaChange.table_changes:type_name -> tern.v1.TableChange
+	86, // 27: tern.v1.SchemaChange.metadata:type_name -> tern.v1.SchemaChange.MetadataEntry
+	87, // 28: tern.v1.SchemaChange.original_files:type_name -> tern.v1.SchemaChange.OriginalFilesEntry
+	21, // 29: tern.v1.SchemaChange.rollback_blockers:type_name -> tern.v1.SkippedTable
+	88, // 30: tern.v1.LintViolation.context:type_name -> tern.v1.LintViolation.ContextEntry
+	30, // 31: tern.v1.ShardPlan.changes:type_name -> tern.v1.TableChange
+	0,  // 32: tern.v1.PlanResponse.engine:type_name -> tern.v1.Engine
+	32, // 33: tern.v1.PlanResponse.changes:type_name -> tern.v1.SchemaChange
+	33, // 34: tern.v1.PlanResponse.lint_violations:type_name -> tern.v1.LintViolation
+	36, // 35: tern.v1.PlanResponse.shards:type_name -> tern.v1.ShardPlan
+	34, // 36: tern.v1.PlanResponse.existing_copies:type_name -> tern.v1.ExistingCopy
+	35, // 37: tern.v1.PlanResponse.exempt_tables:type_name -> tern.v1.ExemptTables
+	0,  // 38: tern.v1.PlanDiffResponse.engine:type_name -> tern.v1.Engine
+	32, // 39: tern.v1.PlanDiffResponse.changes:type_name -> tern.v1.SchemaChange
+	33, // 40: tern.v1.PlanDiffResponse.lint_violations:type_name -> tern.v1.LintViolation
+	36, // 41: tern.v1.PlanDiffResponse.shards:type_name -> tern.v1.ShardPlan
+	34, // 42: tern.v1.PlanDiffResponse.existing_copies:type_name -> tern.v1.ExistingCopy
+	35, // 43: tern.v1.PlanDiffResponse.exempt_tables:type_name -> tern.v1.ExemptTables
+	89, // 44: tern.v1.ApplyRequest.options:type_name -> tern.v1.ApplyRequest.OptionsEntry
+	90, // 45: tern.v1.ApplyRequest.schema_files:type_name -> tern.v1.ApplyRequest.SchemaFilesEntry
+	30, // 46: tern.v1.ApplyRequest.ddl_changes:type_name -> tern.v1.TableChange
+	29, // 47: tern.v1.ApplyRequest.direct_execution:type_name -> tern.v1.DirectExecutionPolicy
+	30, // 48: tern.v1.ApplyRequest.plan_ddl_changes:type_name -> tern.v1.TableChange
+	40, // 49: tern.v1.ApplyResponse.conflict:type_name -> tern.v1.ApplyConflict
+	45, // 50: tern.v1.BatchProgressResponse.operations:type_name -> tern.v1.OperationProgress
+	52, // 51: tern.v1.OperationProgress.progress:type_name -> tern.v1.ProgressResponse
+	47, // 52: tern.v1.LogsResponse.logs:type_name -> tern.v1.ApplyLog
+	49, // 53: tern.v1.TableProgress.shards:type_name -> tern.v1.ShardProgress
+	2,  // 54: tern.v1.TableProgress.change_type:type_name -> tern.v1.ChangeType
+	1,  // 55: tern.v1.ProgressResponse.state:type_name -> tern.v1.State
+	0,  // 56: tern.v1.ProgressResponse.engine:type_name -> tern.v1.Engine
+	50, // 57: tern.v1.ProgressResponse.tables:type_name -> tern.v1.TableProgress
+	91, // 58: tern.v1.ProgressResponse.metadata:type_name -> tern.v1.ProgressResponse.MetadataEntry
+	51, // 59: tern.v1.ProgressResponse.settled_control_requests:type_name -> tern.v1.SettledControlRequest
+	1,  // 60: tern.v1.ProgressResponse.apply_state:type_name -> tern.v1.State
+	92, // 61: tern.v1.StorageSchemaPlanRequest.schema_files:type_name -> tern.v1.StorageSchemaPlanRequest.SchemaFilesEntry
+	70, // 62: tern.v1.StorageSchemaReport.outstanding:type_name -> tern.v1.StorageSchemaStatement
+	70, // 63: tern.v1.StorageSchemaReport.destructive:type_name -> tern.v1.StorageSchemaStatement
+	70, // 64: tern.v1.StorageSchemaReport.manual:type_name -> tern.v1.StorageSchemaStatement
+	6,  // 65: tern.v1.StorageSchemaReport.boot_removal_policy:type_name -> tern.v1.BootRemovalPolicy
+	71, // 66: tern.v1.StorageSchemaPlanResponse.report:type_name -> tern.v1.StorageSchemaReport
+	93, // 67: tern.v1.StorageSchemaApplyRequest.schema_files:type_name -> tern.v1.StorageSchemaApplyRequest.SchemaFilesEntry
+	71, // 68: tern.v1.StorageSchemaApplyResponse.planned:type_name -> tern.v1.StorageSchemaReport
+	71, // 69: tern.v1.StorageSchemaApplyResponse.remaining:type_name -> tern.v1.StorageSchemaReport
+	76, // 70: tern.v1.PlanRefusal.problems:type_name -> tern.v1.PlanProblem
+	23, // 71: tern.v1.PulledNamespace.TableCatalogEntry.value:type_name -> tern.v1.TableCatalog
+	18, // 72: tern.v1.PullSchemaResponse.NamespacesEntry.value:type_name -> tern.v1.PulledNamespace
+	7,  // 73: tern.v1.PlanRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
+	7,  // 74: tern.v1.ApplyRequest.SchemaFilesEntry.value:type_name -> tern.v1.SchemaFiles
+	17, // 75: tern.v1.Tern.PullSchema:input_type -> tern.v1.PullSchemaRequest
+	28, // 76: tern.v1.Tern.Plan:input_type -> tern.v1.PlanRequest
+	28, // 77: tern.v1.Tern.PlanDiff:input_type -> tern.v1.PlanRequest
+	8,  // 78: tern.v1.Tern.CompareSchemaFileChange:input_type -> tern.v1.CompareSchemaFileChangeRequest
+	10, // 79: tern.v1.Tern.ResolveNamespaces:input_type -> tern.v1.ResolveNamespacesRequest
+	12, // 80: tern.v1.Tern.ListPendingDrops:input_type -> tern.v1.ListPendingDropsRequest
+	15, // 81: tern.v1.Tern.RestorePendingDrop:input_type -> tern.v1.RestorePendingDropRequest
+	39, // 82: tern.v1.Tern.Apply:input_type -> tern.v1.ApplyRequest
+	42, // 83: tern.v1.Tern.Progress:input_type -> tern.v1.ProgressRequest
+	43, // 84: tern.v1.Tern.BatchProgress:input_type -> tern.v1.BatchProgressRequest
+	46, // 85: tern.v1.Tern.Logs:input_type -> tern.v1.LogsRequest
+	53, // 86: tern.v1.Tern.Cutover:input_type -> tern.v1.CutoverRequest
+	55, // 87: tern.v1.Tern.Revert:input_type -> tern.v1.RevertRequest
+	57, // 88: tern.v1.Tern.SkipRevert:input_type -> tern.v1.SkipRevertRequest
+	59, // 89: tern.v1.Tern.Health:input_type -> tern.v1.HealthRequest
+	61, // 90: tern.v1.Tern.DriverCapacity:input_type -> tern.v1.DriverCapacityRequest
+	63, // 91: tern.v1.Tern.Stop:input_type -> tern.v1.StopRequest
+	65, // 92: tern.v1.Tern.Cancel:input_type -> tern.v1.CancelRequest
+	67, // 93: tern.v1.Tern.Start:input_type -> tern.v1.StartRequest
+	69, // 94: tern.v1.Tern.StorageSchemaPlan:input_type -> tern.v1.StorageSchemaPlanRequest
+	73, // 95: tern.v1.Tern.StorageSchemaApply:input_type -> tern.v1.StorageSchemaApplyRequest
+	27, // 96: tern.v1.Tern.PullSchema:output_type -> tern.v1.PullSchemaResponse
+	37, // 97: tern.v1.Tern.Plan:output_type -> tern.v1.PlanResponse
+	38, // 98: tern.v1.Tern.PlanDiff:output_type -> tern.v1.PlanDiffResponse
+	9,  // 99: tern.v1.Tern.CompareSchemaFileChange:output_type -> tern.v1.CompareSchemaFileChangeResponse
+	11, // 100: tern.v1.Tern.ResolveNamespaces:output_type -> tern.v1.ResolveNamespacesResponse
+	13, // 101: tern.v1.Tern.ListPendingDrops:output_type -> tern.v1.ListPendingDropsResponse
+	16, // 102: tern.v1.Tern.RestorePendingDrop:output_type -> tern.v1.RestorePendingDropResponse
+	41, // 103: tern.v1.Tern.Apply:output_type -> tern.v1.ApplyResponse
+	52, // 104: tern.v1.Tern.Progress:output_type -> tern.v1.ProgressResponse
+	44, // 105: tern.v1.Tern.BatchProgress:output_type -> tern.v1.BatchProgressResponse
+	48, // 106: tern.v1.Tern.Logs:output_type -> tern.v1.LogsResponse
+	54, // 107: tern.v1.Tern.Cutover:output_type -> tern.v1.CutoverResponse
+	56, // 108: tern.v1.Tern.Revert:output_type -> tern.v1.RevertResponse
+	58, // 109: tern.v1.Tern.SkipRevert:output_type -> tern.v1.SkipRevertResponse
+	60, // 110: tern.v1.Tern.Health:output_type -> tern.v1.HealthResponse
+	62, // 111: tern.v1.Tern.DriverCapacity:output_type -> tern.v1.DriverCapacityResponse
+	64, // 112: tern.v1.Tern.Stop:output_type -> tern.v1.StopResponse
+	66, // 113: tern.v1.Tern.Cancel:output_type -> tern.v1.CancelResponse
+	68, // 114: tern.v1.Tern.Start:output_type -> tern.v1.StartResponse
+	72, // 115: tern.v1.Tern.StorageSchemaPlan:output_type -> tern.v1.StorageSchemaPlanResponse
+	74, // 116: tern.v1.Tern.StorageSchemaApply:output_type -> tern.v1.StorageSchemaApplyResponse
+	96, // [96:117] is the sub-list for method output_type
+	75, // [75:96] is the sub-list for method input_type
+	75, // [75:75] is the sub-list for extension type_name
+	75, // [75:75] is the sub-list for extension extendee
+	0,  // [0:75] is the sub-list for field type_name
 }
 
 func init() { file_tern_proto_init() }
@@ -7872,7 +7863,7 @@ func file_tern_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_tern_proto_rawDesc), len(file_tern_proto_rawDesc)),
-			NumEnums:      8,
+			NumEnums:      7,
 			NumMessages:   87,
 			NumExtensions: 0,
 			NumServices:   1,

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
@@ -49,11 +50,11 @@ func (s *Service) handlePendingDropsList(w http.ResponseWriter, r *http.Request)
 			fmt.Sprintf("The deployment for %s/%s is unavailable. Try again shortly.", database, environment))
 	case errors.Is(err, tern.ErrPendingDropsUnsupported):
 		s.logger.Warn("list pending drops rejected for a database without the quarantine", attrs...)
-		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest,
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodePendingDropsUnsupported,
 			fmt.Sprintf("Database %s does not quarantine dropped tables, because its engine has no pending drops quarantine.", database))
 	case errors.Is(err, tern.ErrPendingDropsUnimplemented):
 		s.logger.Warn("list pending drops failed because the data plane predates it", attrs...)
-		s.writeError(w, http.StatusNotImplemented,
+		s.writeErrorCode(w, http.StatusNotImplemented, apitypes.ErrCodeDataPlaneOutdated,
 			fmt.Sprintf("The data plane for %s/%s runs a SchemaBot version that cannot list pending drops. Upgrade it and try again.", database, environment))
 	default:
 		s.logger.Error("list pending drops failed", attrs...)
@@ -62,27 +63,38 @@ func (s *Service) handlePendingDropsList(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+// pendingDropsListConcurrency bounds how many targets one list reads at once.
+// Each read opens a connection to the target's server, and a sharded
+// environment has to be listed inside the caller's budget. It matches the cap
+// a pull reads members under (pullMemberConcurrency).
+const pendingDropsListConcurrency = 16
+
 // ListPendingDrops lists the pending drops quarantine of every execution target
-// of database's environment. It fails when any target cannot answer, because a
-// partial list could hide the copy an operator is looking for.
+// of database's environment, in the order the targets resolve. It fails when
+// any target cannot answer, because a partial list could hide the copy an
+// operator is looking for.
 func (s *Service) ListPendingDrops(ctx context.Context, database, environment string) (*apitypes.PendingDropsResponse, error) {
 	targets, err := s.config.ResolveDatabaseTargets(database, environment)
 	if err != nil {
 		return nil, fmt.Errorf("resolve targets for %s/%s: %w", database, environment, err)
 	}
-	resp := &apitypes.PendingDropsResponse{
-		Database:    database,
-		Environment: environment,
-		Targets:     make([]apitypes.PendingDropsTarget, 0, len(targets)),
+	listed := make([]apitypes.PendingDropsTarget, len(targets))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(pendingDropsListConcurrency)
+	for i, target := range targets {
+		g.Go(func() error {
+			out, err := s.listTargetPendingDrops(gctx, database, environment, target)
+			if err != nil {
+				return err
+			}
+			listed[i] = out
+			return nil
+		})
 	}
-	for _, target := range targets {
-		listed, err := s.listTargetPendingDrops(ctx, database, environment, target)
-		if err != nil {
-			return nil, err
-		}
-		resp.Targets = append(resp.Targets, listed)
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
-	return resp, nil
+	return &apitypes.PendingDropsResponse{Database: database, Environment: environment, Targets: listed}, nil
 }
 
 func (s *Service) listTargetPendingDrops(ctx context.Context, database, environment string, target routing.ExecutionTarget) (apitypes.PendingDropsTarget, error) {
@@ -121,7 +133,6 @@ func (s *Service) listTargetPendingDrops(ctx context.Context, database, environm
 		out.Copies = append(out.Copies, apitypes.PendingDropCopy{
 			Table:         copied.GetTable(),
 			DropID:        copied.GetDropId(),
-			Reason:        pendingDropReasonName(copied.GetReason()),
 			QuarantinedAt: copied.GetQuarantinedAt(),
 			ExpiresAt:     expiresAt,
 			SourceSchema:  copied.GetSourceSchema(),
@@ -144,19 +155,6 @@ func pendingDropsCleanupName(cleanup ternv1.PendingDropsCleanup) string {
 		return apitypes.PendingDropsCleanupDryRun
 	case ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_OFF:
 		return apitypes.PendingDropsCleanupOff
-	default:
-		return ""
-	}
-}
-
-// pendingDropReasonName names why a copy was moved for the API, or returns ""
-// for a copy the quarantine log has no record of.
-func pendingDropReasonName(reason ternv1.PendingDropReason) string {
-	switch reason {
-	case ternv1.PendingDropReason_PENDING_DROP_REASON_DROP:
-		return apitypes.PendingDropReasonDrop
-	case ternv1.PendingDropReason_PENDING_DROP_REASON_CANCEL:
-		return apitypes.PendingDropReasonCancel
 	default:
 		return ""
 	}

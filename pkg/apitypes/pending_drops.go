@@ -41,16 +41,6 @@ const (
 	PendingDropsCleanupOff = "off"
 )
 
-// The values of PendingDropCopy.Reason.
-const (
-	// PendingDropReasonDrop means a DROP TABLE was quarantined, so the copy is
-	// the dropped table and can be restored.
-	PendingDropReasonDrop = "drop"
-	// PendingDropReasonCancel means a cancelled schema change left the copy.
-	// It holds the change's unfinished work, so it cannot be restored.
-	PendingDropReasonCancel = "cancel"
-)
-
 // PendingDropCopy is one quarantined table.
 type PendingDropCopy struct {
 	// Table is the copy's name in the _pending_drops database.
@@ -59,10 +49,6 @@ type PendingDropCopy struct {
 	// quarantine log has no record of, and for one recorded before drop
 	// identifiers existed.
 	DropID string `json:"drop_id,omitempty"`
-	// Reason is why the copy was moved: PendingDropReasonDrop or
-	// PendingDropReasonCancel. It is empty for a copy the quarantine log has
-	// no record of.
-	Reason string `json:"reason,omitempty"`
 	// QuarantinedAt is when the copy was made, in RFC 3339 UTC. ExpiresAt is
 	// when the cleaner drops it. Both are empty for a copy whose name carries
 	// no timestamp, which the cleaner never drops, and ExpiresAt is empty
@@ -70,9 +56,9 @@ type PendingDropCopy struct {
 	QuarantinedAt string `json:"quarantined_at,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
 	// SourceSchema and SourceTable name the table the copy was made from, and
-	// ApplyID the apply that made it. For a copy a cancelled schema change
-	// left, the source is that change's own working table. They are empty
-	// when the quarantine log has no record of the copy.
+	// ApplyID the apply that made it. They are empty when the quarantine log
+	// has no record of the copy, as for the shadow table a cancelled schema
+	// change leaves.
 	SourceSchema string `json:"source_schema,omitempty"`
 	SourceTable  string `json:"source_table,omitempty"`
 	ApplyID      string `json:"apply_id,omitempty"`
@@ -82,33 +68,65 @@ type PendingDropCopy struct {
 	Bytes int64 `json:"bytes"`
 }
 
-// PendingDropRestoreRequest asks to restore one quarantined table of a
-// database's environment to the table it was dropped from.
+// PendingDropRestoreRequest asks to restore a drop on every target of the
+// environment that holds a copy of it. The database is read from the apply
+// that made the drop, never from the caller.
 type PendingDropRestoreRequest struct {
-	// Database may be left out when DropID names the copy: the control plane
-	// finds the copy in the environment and reads the database from the apply
-	// that quarantined it.
-	Database    string `json:"database,omitempty"`
 	Environment string `json:"environment"`
-	// Table is the copy's name in the pending drops database, as the list
-	// reports it. A request names the copy by Table or by DropID, not both.
-	Table string `json:"table,omitempty"`
-	// DropID is the copy's drop ID, as the list reports it.
-	DropID string `json:"drop_id,omitempty"`
+	// DropID names the drop, as the list reports it.
+	DropID string `json:"drop_id"`
 }
 
-// PendingDropRestoreResponse reports a completed restore.
+// PendingDropRestoreResponse reports what a restore did on each target.
 type PendingDropRestoreResponse struct {
-	Database     string `json:"database"`
-	Environment  string `json:"environment"`
-	Deployment   string `json:"deployment,omitempty"`
-	Target       string `json:"target,omitempty"`
-	Table        string `json:"table"`
-	DropID       string `json:"drop_id,omitempty"`
-	SourceSchema string `json:"source_schema"`
-	SourceTable  string `json:"source_table"`
-	ApplyID      string `json:"apply_id"`
-	// LogRecordKept is true when the table was restored but its quarantine log
-	// record could not be deleted. The cleaner deletes it after retention.
-	LogRecordKept bool `json:"log_record_kept,omitempty"`
+	Database    string `json:"database"`
+	Environment string `json:"environment"`
+	DropID      string `json:"drop_id"`
+	// ApplyID is the apply whose drop was restored.
+	ApplyID string `json:"apply_id"`
+	// SourceTable is the table the drop dropped, as its copies record it.
+	SourceTable string `json:"source_table,omitempty"`
+	// Complete is true when every copy the check found was restored. When it
+	// is false, each target whose outcome is PendingDropRestoreNotRestored
+	// names the copies it still holds, which running the restore again
+	// restores. A target whose copy expired after the check names none.
+	Complete bool                       `json:"complete"`
+	Targets  []PendingDropRestoreTarget `json:"targets"`
 }
+
+// PendingDropRestoreTarget is the outcome of a restore on one target.
+type PendingDropRestoreTarget struct {
+	Deployment string `json:"deployment,omitempty"`
+	Target     string `json:"target,omitempty"`
+	// Outcome is one of the PendingDropRestore values below.
+	Outcome string `json:"outcome"`
+	// Restored are the copies the target renamed back, as they were before
+	// the rename, including any an earlier restore renamed back.
+	Restored []PendingDropCopy `json:"restored,omitempty"`
+	// NotRestored names the copies the target still holds, and Reason says
+	// why, when Outcome is PendingDropRestoreNotRestored.
+	NotRestored []string `json:"not_restored,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+	// LogRecordsKept names restored copies whose quarantine log records could
+	// not be marked restored. The tables are restored, a later restore reads
+	// the records the same, and the cleaner deletes them after retention.
+	LogRecordsKept []string `json:"log_records_kept,omitempty"`
+}
+
+// The values of PendingDropRestoreTarget.Outcome.
+const (
+	// PendingDropRestoreRestored means the target renamed its copies back.
+	PendingDropRestoreRestored = "restored"
+	// PendingDropRestoreNoCopy means the target holds no copy of the drop:
+	// its copy expired, or the drop never reached it.
+	PendingDropRestoreNoCopy = "no_copy"
+	// PendingDropRestoreSameServer means the target reaches the server and
+	// schemas of another target in the list, which restored the copies once.
+	PendingDropRestoreSameServer = "same_server"
+	// PendingDropRestoreNotRestored means the target still holds a copy.
+	PendingDropRestoreNotRestored = "not_restored"
+	// PendingDropRestoreAlreadyRestored means an earlier restore renamed the
+	// target's copies back, as a retry finds after a restore that stopped
+	// part-way. Restored lists them.
+	PendingDropRestoreAlreadyRestored = "already_restored"
+)

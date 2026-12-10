@@ -21,14 +21,8 @@ import (
 // RestorePendingDrop RPC. Upgrading that data plane lets it restore.
 var ErrPendingDropRestoreUnimplemented = errors.New("data plane predates restoring pending drops")
 
-// ErrSourceSchemaNotServed marks a restore whose recorded source schema is not
-// one this target's schema overrides allow. The quarantine log proves where a
-// copy came from, not that the target may write there, so such a restore is
-// refused before it connects.
-var ErrSourceSchemaNotServed = errors.New("source schema is not served by this target")
-
-// PendingDropRestorer restores a copy from the pending drops quarantine of the
-// server a database's target runs on.
+// PendingDropRestorer restores a drop from the pending drops quarantine of
+// the server a database's target runs on.
 type PendingDropRestorer interface {
 	RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error)
 }
@@ -43,84 +37,131 @@ func RestorePendingDropWith(ctx context.Context, client Client, req *ternv1.Rest
 	return restorer.RestorePendingDrop(ctx, req)
 }
 
-// restoreRefusals maps each refusal an engine's restore returns to the value
-// the response reports it as.
+// restoreRefusals maps each engine refusal to the value the response reports
+// it as.
 var restoreRefusals = []struct {
 	err     error
 	refusal ternv1.RestorePendingDropRefusal
 }{
 	{engine.ErrPendingDropNotFound, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_FOUND},
-	{engine.ErrPendingDropNotRecorded, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_NOT_RECORDED},
-	{engine.ErrPendingDropRecordChanged, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_RECORD_CHANGED},
+	{engine.ErrPendingDropCopiesChanged, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_COPY_CHANGED},
+	{engine.ErrPendingDropDuplicateCopies, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_DUPLICATE_COPIES},
 	{engine.ErrPendingDropSourceSchemaMissing, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_SCHEMA_MISSING},
 	{engine.ErrPendingDropSourceTableExists, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_SOURCE_TABLE_EXISTS},
 	{engine.ErrPendingDropCleanupRunning, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CLEANUP_RUNNING},
-	{engine.ErrPendingDropCancelledCopy, ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_CANCELLED_COPY},
 }
 
-func restoreRefusalOf(err error) (ternv1.RestorePendingDropRefusal, bool) {
+// restoreRefusalOf returns the refusal err reports and the copy it is about,
+// or false when err is not a refusal.
+func restoreRefusalOf(err error) (ternv1.RestorePendingDropRefusal, *ternv1.PendingDropCopy, bool) {
+	var refused *engine.PendingDropRefusedError
+	if !errors.As(err, &refused) {
+		return ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED, nil, false
+	}
+	var about *ternv1.PendingDropCopy
+	if refused.Copy.Table != "" {
+		about = pendingDropCopyProto(refused.Copy)
+	}
 	for _, mapped := range restoreRefusals {
-		if errors.Is(err, mapped.err) {
-			return mapped.refusal, true
+		if errors.Is(refused.Reason, mapped.err) {
+			return mapped.refusal, about, true
 		}
 	}
-	return ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED, false
+	return ternv1.RestorePendingDropRefusal_RESTORE_PENDING_DROP_REFUSAL_UNSPECIFIED, nil, false
 }
 
-// RestorePendingDrop restores a copy from the quarantine of the server this
-// client executes against, through its engine. The engine keeps its cleanup
-// off the copy while it restores, and the caller holds the apply target, so
-// no apply runs while it restores. An engine with no quarantine fails with
-// ErrPendingDropsUnsupported.
+// RestorePendingDrop checks, or renames back, the copies of a drop in the
+// quarantine of the server this client executes against that come from
+// schemas this target serves, through its engine. The engine keeps its
+// cleanup off the copies while it restores, and the caller holds the apply
+// target, so no apply runs while it restores. An engine with no quarantine
+// fails with ErrPendingDropsUnsupported.
 func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
-	if err := c.checkRestoreSchemaServed(req.GetSourceSchema()); err != nil {
-		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetTable(), c.config.Database, err)
-	}
 	quarantine, err := c.pendingDropQuarantine("restore pending drop")
 	if err != nil {
 		return nil, err
 	}
+	schemas, err := c.restoreSchemas(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the schemas database %s serves to restore pending drop %s: %w", c.config.Database, req.GetDropId(), err)
+	}
+	if len(schemas) == 0 {
+		// An empty list would let the restore write into any schema, so a
+		// target that serves none restores nothing.
+		return nil, fmt.Errorf("restore pending drop %s for database %s: the target serves no schema to restore into", req.GetDropId(), c.config.Database)
+	}
 	result, err := quarantine.RestorePendingDrop(ctx, &engine.RestorePendingDropRequest{
-		Credentials:     c.credentials(),
-		Database:        c.config.Database,
-		Environment:     req.GetEnvironment(),
-		Table:           req.GetTable(),
-		SourceSchema:    req.GetSourceSchema(),
-		SourceTable:     req.GetSourceTable(),
-		ApplyIdentifier: req.GetApplyIdentifier(),
-		DropID:          req.GetDropId(),
+		Credentials: c.credentials(),
+		Database:    c.config.Database,
+		Environment: req.GetEnvironment(),
+		DropID:      req.GetDropId(),
+		Schemas:     schemas,
+		CheckOnly:   req.GetCheckOnly(),
+		Tables:      req.GetTables(),
 	})
-	if refusal, refused := restoreRefusalOf(err); refused {
+	var serverIdentity string
+	if result != nil {
+		serverIdentity = result.ServerIdentity
+	}
+	if refusal, about, refused := restoreRefusalOf(err); refused {
 		c.logger.Info("refused to restore pending drop",
-			"database", c.config.Database, "environment", req.GetEnvironment(), "quarantine_table", req.GetTable(),
-			"source_schema", req.GetSourceSchema(), "source_table", req.GetSourceTable(), "apply_id", req.GetApplyIdentifier(),
-			"refusal", refusal.String(), "reason", err)
-		return &ternv1.RestorePendingDropResponse{Refusal: refusal}, nil
+			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
+			"check_only", req.GetCheckOnly(), "refusal", refusal.String(), "reason", err)
+		return &ternv1.RestorePendingDropResponse{Refusal: refusal, RefusedCopy: about, ServerIdentity: serverIdentity}, nil
+	}
+	if result != nil && result.Incomplete {
+		// The raw error can name the server, so it is logged here and the
+		// response names only the copy that is still quarantined.
+		failed := result.Failed.Table
+		c.logger.Error("restored part of a pending drop; the rest is still quarantined and a retry restores it",
+			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
+			"restored", len(result.Copies), "failed_table", failed, "error", err)
+		return &ternv1.RestorePendingDropResponse{
+			Copies:          pendingDropCopiesProto(result.Copies),
+			Incomplete:      true,
+			FailedTable:     failed,
+			LogRecordsKept:  result.LogRecordsKept,
+			ServerIdentity:  serverIdentity,
+			AlreadyRestored: pendingDropCopiesProto(result.AlreadyRestored),
+		}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetTable(), c.config.Database, targetauth.Wrap(err))
+		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetDropId(), c.config.Database, targetauth.Wrap(err))
 	}
 	return &ternv1.RestorePendingDropResponse{
-		Restored:      pendingDropCopyProto(result.Restored),
-		LogRecordKept: result.RecordKept,
+		Copies:          pendingDropCopiesProto(result.Copies),
+		LogRecordsKept:  result.LogRecordsKept,
+		ServerIdentity:  serverIdentity,
+		AlreadyRestored: pendingDropCopiesProto(result.AlreadyRestored),
 	}, nil
 }
 
-// checkRestoreSchemaServed refuses a source schema outside this target's schema
-// overrides. With overrides configured they are a strict allowlist of the
-// physical schemas the target serves, and a restore writes into the source
-// schema as recorded, so it must be one of them.
-func (c *LocalClient) checkRestoreSchemaServed(sourceSchema string) error {
-	if len(c.config.SchemaOverrides) == 0 {
-		return nil
+// restoreSchemas returns the source schemas a restore on this target may
+// write into, which are the schemas the target serves, since the quarantine
+// log proves where a copy came from, not that this target may write there.
+// With schema overrides they are the physical schemas the overrides map to.
+// Without them they are the ones a pull reads: the database the DSN names, or
+// else every schema the target's session can see.
+func (c *LocalClient) restoreSchemas(ctx context.Context) ([]string, error) {
+	if len(c.config.SchemaOverrides) > 0 {
+		return slices.Sorted(maps.Values(c.config.SchemaOverrides)), nil
 	}
-	if _, served := c.canonicalNamespaceIfMapped(sourceSchema); served {
-		return nil
+	database, err := mysqlDSNDatabase(c.config.TargetDSN)
+	if err != nil {
+		return nil, fmt.Errorf("inspect the target DSN of database %s: %w", c.config.Database, err)
 	}
-	served := slices.Sorted(maps.Values(c.config.SchemaOverrides))
-	c.logger.Warn("refused to restore pending drop into a schema the target's schema overrides do not serve",
-		"database", c.config.Database, "source_schema", sourceSchema, "served_schemas", served)
-	return fmt.Errorf("schema %q is not one of the schemas %v this target serves: %w", sourceSchema, served, ErrSourceSchemaNotServed)
+	if database != "" {
+		return []string{database}, nil
+	}
+	return c.listMySQLPullNamespaces(ctx, c.config.TargetDSN)
+}
+
+func pendingDropCopiesProto(copies []engine.PendingDrop) []*ternv1.PendingDropCopy {
+	out := make([]*ternv1.PendingDropCopy, 0, len(copies))
+	for _, copied := range copies {
+		out = append(out, pendingDropCopyProto(copied))
+	}
+	return out
 }
 
 // RestorePendingDrop restores on the server the request's target resolves to.
@@ -144,7 +185,7 @@ func (r *TargetRouter) RestorePendingDrop(ctx context.Context, req *ternv1.Resto
 	return response, err
 }
 
-// RestorePendingDrop asks the remote data plane to restore a copy.
+// RestorePendingDrop asks the remote data plane to check or restore a drop.
 func (c *GRPCClient) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
 	resp, err := c.client.RestorePendingDrop(ctx, req)
 	switch status.Code(err) {
@@ -152,32 +193,27 @@ func (c *GRPCClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restore
 		return nil, fmt.Errorf("remote data plane predates restoring pending drops for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropRestoreUnimplemented, err)
 	case codes.FailedPrecondition:
 		return nil, fmt.Errorf("remote data plane has no pending drops quarantine for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropsUnsupported, err)
-	case codes.PermissionDenied:
-		return nil, fmt.Errorf("remote data plane refused to restore pending drop %s for database %s target %s into schema %s: %w: %w", req.GetTable(), req.GetDatabase(), req.GetTarget(), req.GetSourceSchema(), ErrSourceSchemaNotServed, err)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("restore pending drop %s for database %s target %s: %w", req.GetTable(), req.GetDatabase(), req.GetTarget(), err)
+		return nil, fmt.Errorf("restore pending drop %s for database %s target %s: %w", req.GetDropId(), req.GetDatabase(), req.GetTarget(), err)
 	}
 	return resp, nil
 }
 
 // RestorePendingDrop answers for the target the request names. UNIMPLEMENTED
 // is left to mean a data plane that predates the RPC, so a target whose engine
-// has no quarantine answers FAILED_PRECONDITION. A source schema the target's
-// overrides do not serve answers PERMISSION_DENIED.
+// has no quarantine answers FAILED_PRECONDITION.
 func (s *Server) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
 	resp, err := RestorePendingDropWith(ctx, s.client, req)
 	if err != nil {
-		code := codes.Internal
-		switch {
-		case errors.Is(err, ErrPendingDropsUnsupported):
-			code = codes.FailedPrecondition
-		case errors.Is(err, ErrSourceSchemaNotServed):
-			code = codes.PermissionDenied
-		}
 		s.logger.WarnContext(ctx, "restore pending drop failed",
-			"database", req.GetDatabase(), "environment", req.GetEnvironment(), "target", req.GetTarget(), "quarantine_table", req.GetTable(), "error", err)
-		return nil, status.Error(code, err.Error())
+			"database", req.GetDatabase(), "environment", req.GetEnvironment(), "target", req.GetTarget(), "drop_id", req.GetDropId(), "error", err)
+		if errors.Is(err, ErrPendingDropsUnsupported) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		// The raw error can name the server's address, account, or driver
+		// internals, so the caller is told only where to look.
+		return nil, status.Error(codes.Internal, "restore pending drop failed; see data plane logs")
 	}
 	return resp, nil
 }

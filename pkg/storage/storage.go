@@ -171,8 +171,8 @@ type Storage interface {
 	// on a live table, which a later pass retries.
 	ArtifactReleases() ArtifactReleaseStore
 
-	// PendingDrops returns the index of the tables SchemaBot moved into a
-	// target's pending drops database instead of dropping them.
+	// PendingDrops returns the tables admitted applies drop, tracked until
+	// every copy of each is settled.
 	PendingDrops() PendingDropStore
 
 	// WriteCutoff returns a time on the database's clock that splits row
@@ -740,48 +740,6 @@ type ArtifactReleaseStore interface {
 	ListByApply(ctx context.Context, applyID int64) ([]*ArtifactRelease, error)
 }
 
-// PendingDropStore indexes the tables SchemaBot moved into a target's pending
-// drops database, by drop ID. The target's quarantine log stays the record a
-// restore acts on, and a restore checks the target before it moves anything:
-// the index finds the target from a drop ID, and ties the table to the apply
-// that moved it on the server that drove the apply, whose apply identifier
-// the target's log may not carry.
-//
-// A drop ID names one move, so the first record of it is kept and a later
-// record of the same ID changes nothing. That is what lets the sweep record
-// every move it reads on every pass.
-type PendingDropStore interface {
-	// Record stores drop as a quarantined table. It reports false, and
-	// changes nothing, when its drop ID already has a row.
-	Record(ctx context.Context, drop *PendingDrop) (bool, error)
-
-	// Get returns the table with dropID, or nil when there is none.
-	Get(ctx context.Context, dropID string) (*PendingDrop, error)
-
-	// ListByApply returns the tables the apply moved, in the order they
-	// were moved.
-	ListByApply(ctx context.Context, applyID int64) ([]*PendingDrop, error)
-
-	// ListQuarantinedOnTarget returns the quarantined tables on one
-	// execution target, in the order they were moved.
-	ListQuarantinedOnTarget(ctx context.Context, environment, deployment, target string) ([]*PendingDrop, error)
-
-	// MarkRestored records that restoredBy restored the quarantined table
-	// with dropID. It reports false, and changes nothing, when no
-	// quarantined table has the ID.
-	MarkRestored(ctx context.Context, dropID, restoredBy string) (bool, error)
-
-	// MarkDropped records that the sweep dropped the quarantined table with
-	// dropID. It reports false, and changes nothing, when no quarantined
-	// table has the ID.
-	MarkDropped(ctx context.Context, dropID string) (bool, error)
-
-	// MarkMissing records that the target no longer holds the quarantined
-	// table with dropID. It reports false, and changes nothing, when no
-	// quarantined table has the ID.
-	MarkMissing(ctx context.Context, dropID string) (bool, error)
-}
-
 // WebhookEventStore manages durable webhook inbox rows. It is the storage
 // primitive behind fast webhook acknowledgement: handlers can persist a delivery
 // before returning 2xx, and drivers can claim/retry the stored event after the
@@ -1321,11 +1279,6 @@ type PlanStore interface {
 	DeleteByPR(ctx context.Context, repo string, pr int) error
 }
 
-// ApplyStore manages schema change execution state.
-// Applies are created when Apply() is called and updated during execution.
-// Methods accepting *Apply canonicalize repository, database, database type,
-// and environment in place before persisting; Update rewrites these fields on
-// the struct even though its SQL statement writes only state and progress.
 // UnsettledWork names an apply whose work can still change its target. The
 // operation fields are set when the apply has settled and one of its
 // operations has not.
@@ -1336,6 +1289,11 @@ type UnsettledWork struct {
 	OperationState      string
 }
 
+// ApplyStore manages schema change execution state.
+// Applies are created when Apply() is called and updated during execution.
+// Methods accepting *Apply canonicalize repository, database, database type,
+// and environment in place before persisting; Update rewrites these fields on
+// the struct even though its SQL statement writes only state and progress.
 type ApplyStore interface {
 	// Create stores a new apply and returns its ID.
 	// Returns ErrActiveApplyExists if another active apply already exists for
@@ -2356,7 +2314,7 @@ const UnpublishedOutcomeLookback = 24 * time.Hour
 
 // PlanCommentStore tracks plan comments posted on PRs so a newer plan comment
 // for the same database can retire the ones it supersedes — minimizing a
-// comment whose head an apply owns, deleting one no apply acted on. Rows exist
+// comment an apply acted on, deleting one no apply acted on. Rows exist
 // only for comments actually posted; minimized_at and deleted_at are set only
 // after the corresponding GitHub call succeeded, so an unretired row is always
 // retried by the next supersede.
@@ -2373,6 +2331,13 @@ type PlanCommentStore interface {
 	// ascending. The caller decides which of them a newly posted comment
 	// supersedes.
 	ListUnretiredForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
+
+	// ListForSlot returns every comment recorded for a (repository,
+	// pull_request, database) slot, minimized and deleted ones included,
+	// ordered by id ascending. A caller reconstructing which comment the PR
+	// showed at an earlier moment needs the comments retired since, with the
+	// times they were retired.
+	ListForSlot(ctx context.Context, repo string, pr int, database, databaseType string) ([]*PlanComment, error)
 
 	// ListUnretiredForRepoPR returns the comments neither minimized nor
 	// deleted for a whole pull request, across every database, ordered by id
@@ -2614,9 +2579,11 @@ type ApplyOperationStore interface {
 	// re-leased without changing its state — recovering an in-flight cutover whose
 	// driver died, which carries no ordering gate.
 	//
-	// owner identifies the claiming driver and is required. Returns the claimed
-	// row, or nil if nothing is ready to cut over.
-	FindNextApplyOperationCutover(ctx context.Context, owner string) (*ApplyOperation, error)
+	// owner identifies the claiming driver and is required. opts carry the
+	// deployment caps (CapDeploymentDrivers) that also bound how many of a
+	// deployment's operations cut over at once. Returns the claimed row, or nil
+	// if nothing is ready to cut over.
+	FindNextApplyOperationCutover(ctx context.Context, owner string, opts ...OperationClaimOption) (*ApplyOperation, error)
 
 	// CutoverBlocker returns the earliest earlier operation of another rollout
 	// member (deployment, target) that holds the operation's cutover, or nil
@@ -2889,6 +2856,24 @@ type ControlRequestStore interface {
 	// write, so it must decide from the request it is given. The request's
 	// status and timestamps are left as they are.
 	UpdateMetadata(ctx context.Context, applyID int64, operation ControlOperation, update func(*ApplyControlRequest) ([]byte, error)) (found bool, err error)
+
+	// RecordCommandOnObserved records the operator command commandID on the
+	// apply's request for operation, the one the caller read at revision
+	// observed, when it is the latest command to reach that request
+	// (ApplyControlRequest.TakesControlCommand). The check and the write are
+	// made under the request's row lock and change only its metadata: the
+	// request keeps its status and revision, so recording a command never
+	// re-arms a request, and the driver that settles the request settles the
+	// same one that now answers one more command.
+	//
+	// A request that settled after the caller read it still records the
+	// command, so a re-send of the command finds the request settled
+	// (ApplyControlRequest.SettledByControlCommand); CommandRecord.Request
+	// carries its status for the caller to answer with. A request whose
+	// revision is no longer observed was re-armed by a later command and is
+	// never written: the outcome is CommandRevisionMoved. A commandID that
+	// names no command records nothing and is CommandKept.
+	RecordCommandOnObserved(ctx context.Context, applyID int64, operation ControlOperation, observed int64, commandID string) (CommandRecord, error)
 
 	// GetPending returns the pending request for an apply operation.
 	GetPending(ctx context.Context, applyID int64, operation ControlOperation) (*ApplyControlRequest, error)

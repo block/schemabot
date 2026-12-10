@@ -100,7 +100,7 @@ func PreviewCommentSummaryPostgresSetNotNullFailed() string {
 	})
 	data.StartedAt = sampleTime().Add(-1 * time.Minute).UTC().Format(time.RFC3339)
 	data.CompletedAt = sampleTime().UTC().Format(time.RFC3339)
-	data.ErrorMessage = "existing rows in \"orders\" hold NULL in column \"coupon_code\", which NOT NULL does not allow; " +
-		"list them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`; give each of them a value, then apply again"
+	data.ErrorMessage = "existing rows in \"orders\" hold `NULL` in column \"coupon_code\", which `NOT NULL` does not allow. " +
+		"List them with `SELECT * FROM public.orders WHERE coupon_code IS NULL LIMIT 20`. Give each of them a value, then apply again"
 	return RenderApplySummaryComment(data)
 }

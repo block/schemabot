@@ -1,6 +1,9 @@
 package commands
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,22 +12,30 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 )
 
-// An operator restores a copy by the drop ID the list showed with only -e, or
-// by its table name with -d. A table name without -d is refused before any
-// request, since only an ID can find its own database.
-func TestPendingDropsRestoreRequest(t *testing.T) {
-	req, err := (&PendingDropsRestoreCmd{Copy: "drop-3e9b0c7d21a4f586", Environment: "staging"}).request()
-	require.NoError(t, err)
-	assert.Equal(t, apitypes.PendingDropRestoreRequest{Environment: "staging", DropID: "drop-3e9b0c7d21a4f586"}, req)
+// A restore that left a target holding its copy fails in JSON mode as it does
+// in text mode, after printing the response, so a script cannot take a
+// partial restore for success.
+func TestPendingDropsRestoreFailsAPartialRestoreInJSONMode(t *testing.T) {
+	partial := apitypes.PendingDropRestoreResponse{
+		Database: "app", Environment: "staging", DropID: "drop-3e9b0c7d21a4f586", Complete: false,
+		Targets: []apitypes.PendingDropRestoreTarget{
+			{Deployment: "dataplane", Target: "app-shard-017", Outcome: apitypes.PendingDropRestoreNotRestored, Reason: "the target could not be reached"},
+		},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/pending-drops/restore", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(partial))
+	}))
+	t.Cleanup(server.Close)
 
-	req, err = (&PendingDropsRestoreCmd{Copy: "drop-3e9b0c7d21a4f586", Database: "shop", Environment: "staging"}).request()
-	require.NoError(t, err)
-	assert.Equal(t, apitypes.PendingDropRestoreRequest{Database: "shop", Environment: "staging", DropID: "drop-3e9b0c7d21a4f586"}, req)
+	cmd := PendingDropsRestoreCmd{DropID: partial.DropID, Environment: "staging", JSON: true}
+	var runErr error
+	out := captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL}) })
 
-	req, err = (&PendingDropsRestoreCmd{Copy: "20261208143022123_users", Database: "shop", Environment: "staging"}).request()
-	require.NoError(t, err)
-	assert.Equal(t, apitypes.PendingDropRestoreRequest{Database: "shop", Environment: "staging", Table: "20261208143022123_users"}, req)
-
-	_, err = (&PendingDropsRestoreCmd{Copy: "20261208143022123_users", Environment: "staging"}).request()
-	require.EqualError(t, err, "restoring by table name needs -d <database>; pass the copy's drop ID to restore without it")
+	require.ErrorIs(t, runErr, ErrSilent, "the response is the output, so main prints nothing more")
+	var printed apitypes.PendingDropRestoreResponse
+	require.NoError(t, json.Unmarshal([]byte(out), &printed))
+	assert.Equal(t, partial.DropID, printed.DropID)
+	assert.False(t, printed.Complete)
 }
