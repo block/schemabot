@@ -17,6 +17,8 @@ func shardNarrowedPlan() PlanCommentData {
 // A plan narrowed to some shards reads like any other plan: the metadata line
 // names the shards beside the database, and its apply carries the same shards
 // in one --shard list, bound with `=` so a shard named `-80` stays the shard.
+// One line more says the apply changes those shards alone and names the apply
+// that finishes the change on the rest.
 func TestPlanCommentNarrowedToSomeShards(t *testing.T) {
 	data := shardNarrowedPlan()
 	data.ScopedDatabase = "orders"
@@ -27,9 +29,11 @@ func TestPlanCommentNarrowedToSomeShards(t *testing.T) {
 
 	assert.Contains(t, rendered, "**Database**: `orders` | **Type**: `MySQL` | **Shards**: `-80`, `80-c0`")
 	assert.Contains(t, rendered, "schemabot apply -e production -d orders --shard=-80,80-c0")
-	assert.Equal(t, strings.Count(whole, "\n"), strings.Count(rendered, "\n"), "narrowing adds no lines to the comment")
+	assert.Contains(t, rendered, "This apply changes only the shards named above. To finish the change on every other shard, comment `schemabot apply -e production -d orders` after it completes.\n")
+	assert.Equal(t, strings.Count(whole, "\n")+1, strings.Count(rendered, "\n"), "narrowing adds only the line that says how to finish")
 	assert.NotContains(t, whole, "--shard")
 	assert.NotContains(t, whole, "**Shards")
+	assert.NotContains(t, whole, "every other shard")
 }
 
 // apply-confirm on a shard-narrowed apply takes no --shard: the pending plan

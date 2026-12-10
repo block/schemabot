@@ -3400,6 +3400,7 @@ ALTER TABLE `products`
 ```
 schemabot apply -e production --shard=-80
 ```
+This apply changes only the shards named above. To finish the change on every other shard, comment `schemabot apply -e production` after it completes.
 
 </details>
 

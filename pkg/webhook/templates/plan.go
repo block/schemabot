@@ -1201,6 +1201,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 			applyCmd += fmt.Sprintf(" --tenant %s", data.Tenant)
 		}
 		writeApplyInstruction(&sb, appendFreezeOverride(applyCmd, data.Freezes), data)
+		writeNarrowedApplyFinish(&sb, data)
 		writeWhoCanApplyIfApplyOffered(&sb, data)
 	}
 
@@ -1651,6 +1652,18 @@ func AppendShardFlags(command string, shards []string) string {
 // comment's pasteable command has to carry.
 func appendNarrowingFlags(command, target string, shards []string) string {
 	return AppendShardFlags(appendTargetFlag(command, target), shards)
+}
+
+// writeNarrowedApplyFinish tells the operator of a plan narrowed to some
+// shards that its apply changes those shards alone, and which apply finishes
+// the change on the rest: the same apply without --shard, which keeps the
+// plan's database, target and tenant.
+func writeNarrowedApplyFinish(sb *strings.Builder, data PlanCommentData) {
+	if len(data.Shards) == 0 {
+		return
+	}
+	finish := AppendTenantFlag(appendTargetFlag(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target), data.Tenant)
+	fmt.Fprintf(sb, "This apply changes only the shards named above. To finish the change on every other shard, comment %s after it completes.\n", ui.CodeSpan(finish))
 }
 
 // writePlanMetadata writes the metadata line for plan comments.
