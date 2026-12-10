@@ -14,7 +14,6 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/inventory"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
-	"github.com/block/schemabot/pkg/targetauth"
 )
 
 // ErrPendingDropRestoreUnimplemented marks a data plane that predates the
@@ -126,7 +125,7 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 		}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetDropId(), c.config.Database, targetauth.Wrap(err))
+		return nil, fmt.Errorf("restore pending drop %s for database %s: %w", req.GetDropId(), c.config.Database, err)
 	}
 	return &ternv1.RestorePendingDropResponse{
 		Copies:          pendingDropCopiesProto(result.Copies),

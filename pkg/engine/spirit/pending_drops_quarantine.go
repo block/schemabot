@@ -14,12 +14,15 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/mysqlconn"
 	"github.com/block/schemabot/pkg/pendingdrops"
+	"github.com/block/schemabot/pkg/targetauth"
 )
 
 var _ engine.PendingDropQuarantine = (*Engine)(nil)
 
 // ListPendingDrops lists the pending drops database of the server creds
-// connect to.
+// connect to. Only a failed first ping is classified as the target refusing
+// the session, so a router retries on fresh credentials only before anything
+// was read.
 func (e *Engine) ListPendingDrops(ctx context.Context, creds *engine.Credentials) ([]engine.PendingDrop, error) {
 	if creds == nil || creds.DSN == "" {
 		return nil, fmt.Errorf("DSN credentials required to list pending drops")
@@ -30,7 +33,7 @@ func (e *Engine) ListPendingDrops(ctx context.Context, creds *engine.Credentials
 	}
 	defer utils.CloseAndLog(db)
 	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("connect to the target to list pending drops: %w", err)
+		return nil, fmt.Errorf("connect to the target to list pending drops: %w", targetauth.Wrap(err))
 	}
 	copies, err := pendingdrops.List(ctx, db)
 	if err != nil {
@@ -41,7 +44,9 @@ func (e *Engine) ListPendingDrops(ctx context.Context, creds *engine.Credentials
 
 // RestorePendingDrop checks, or renames back, the copies of a drop in the
 // server's pending drops database that come from the request's schemas, under
-// the cleanup lock every cleaner on the server takes.
+// the cleanup lock every cleaner on the server takes. Only a failed first ping
+// is classified as the target refusing the session, so a router retries on
+// fresh credentials only before anything could have been renamed.
 func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePendingDropRequest) (*engine.RestorePendingDropResult, error) {
 	if req == nil {
 		return nil, fmt.Errorf("restore pending drop request is required")
@@ -69,7 +74,7 @@ func (e *Engine) RestorePendingDrop(ctx context.Context, req *engine.RestorePend
 	}
 	defer utils.CloseAndLog(db)
 	if err := db.PingContext(ctx); err != nil {
-		return nil, fmt.Errorf("connect to database %s to restore pending drop %s: %w", req.Database, req.DropID, err)
+		return nil, fmt.Errorf("connect to database %s to restore pending drop %s: %w", req.Database, req.DropID, targetauth.Wrap(err))
 	}
 	serverIdentity, err := pendingdrops.ServerIdentity(ctx, db)
 	if err != nil {

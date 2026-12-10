@@ -300,6 +300,32 @@ func TestRestorePendingDropLeavesOutServersWithoutAQuarantine(t *testing.T) {
 	assert.Equal(t, []string{"shop-001:20261208143022123_refunds", "shop-002:20261208143022456_refunds"}, client.renames())
 }
 
+// Whether a server can hold the drop is its engine's to say, not the
+// database's type: ledger runs on an engine of another type that implements
+// the quarantine, so the search reads its server and restores its drop.
+func TestRestorePendingDropFindsADropOnAnyEngineWithAQuarantine(t *testing.T) {
+	ledgerApply := &storage.Apply{ApplyIdentifier: "apply-ledger", Database: "ledger", DatabaseType: storage.DatabaseTypePostgres, Environment: "staging", State: state.Apply.Completed}
+	applies := &restoreApplyStore{applies: []*storage.Apply{ledgerApply}}
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"ledger-001": {server: "uuid-9", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "ledger", "apply-ledger")}},
+	}}
+	svc := newRestoreService(t, applies, nil, client)
+	svc.config.Databases["ledger"] = DatabaseConfig{
+		Type: storage.DatabaseTypePostgres,
+		Environments: map[string]EnvironmentConfig{
+			"staging": {Deployment: "dataplane", Targets: []TargetEntry{{Target: "ledger-001"}}},
+		},
+	}
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.Equal(t, "ledger", resp.Database)
+	assert.Equal(t, "apply-ledger", resp.ApplyID)
+	assert.True(t, resp.Complete)
+	assert.Equal(t, []string{"ledger-001:20261208143022123_refunds"}, client.renames())
+	assert.Equal(t, []string{"ledger/postgres/staging"}, applies.held)
+}
+
 // A data plane records the apply it executed, not the control plane's. The
 // restore maps that identifier back to the apply that dispatched it to find
 // the database.

@@ -13,7 +13,6 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/inventory"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
-	"github.com/block/schemabot/pkg/targetauth"
 )
 
 // PendingDropsRetentionMetadataKey carries the deployment's pending drops
@@ -70,7 +69,7 @@ func (c *LocalClient) ListPendingDrops(ctx context.Context, req *ternv1.ListPend
 	}
 	copies, err := quarantine.ListPendingDrops(ctx, c.credentials())
 	if err != nil {
-		return nil, fmt.Errorf("list pending drops for database %s: %w", c.config.Database, targetauth.Wrap(err))
+		return nil, fmt.Errorf("list pending drops for database %s: %w", c.config.Database, err)
 	}
 	resp := &ternv1.ListPendingDropsResponse{
 		QuarantineEnabled: !pendingDropsDisabled(c.config.Metadata),

@@ -3,16 +3,19 @@ package tern
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/block/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/engine"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/targetauth"
 )
 
 // pendingDropsAnsweringClient answers ListPendingDrops with a fixed response
@@ -154,15 +157,23 @@ type quarantineEngine struct {
 	engine.Engine
 	creds    *engine.Credentials
 	restored *engine.RestorePendingDropRequest
+	// err, when set, fails every call.
+	err error
 }
 
 func (e *quarantineEngine) ListPendingDrops(_ context.Context, creds *engine.Credentials) ([]engine.PendingDrop, error) {
 	e.creds = creds
+	if e.err != nil {
+		return nil, e.err
+	}
 	return []engine.PendingDrop{{Table: "20261203140509_shop_refunds", DropID: "drop-3e9b0c7d21a4f586", SourceSchema: "shop_eu", SourceTable: "refunds", ApplyIdentifier: "apply-abc"}}, nil
 }
 
 func (e *quarantineEngine) RestorePendingDrop(_ context.Context, req *engine.RestorePendingDropRequest) (*engine.RestorePendingDropResult, error) {
 	e.restored = req
+	if e.err != nil {
+		return nil, e.err
+	}
 	about := engine.PendingDrop{Table: "20261203140509_shop_refunds", DropID: req.DropID, SourceSchema: "shop_eu", SourceTable: "refunds"}
 	return &engine.RestorePendingDropResult{ServerIdentity: "server-1"},
 		&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropSourceTableExists, Copy: about, Cause: errors.New("table shop_eu.refunds exists")}
@@ -199,4 +210,32 @@ func TestLocalClientPendingDropsUseTheEnginesQuarantine(t *testing.T) {
 	assert.Equal(t, []string{"shop_eu"}, eng.restored.Schemas)
 	assert.True(t, eng.restored.CheckOnly)
 	assert.Equal(t, "examplesql://shop", eng.restored.Credentials.DSN)
+}
+
+// Whether a failure means the target refused the session is the engine's to
+// say, since only it knows which call was its first ping. A local client
+// passes that classification through and never adds one, so a query that
+// fails after the ping is never retried as a refused session.
+func TestLocalClientPendingDropsKeepTheEnginesAuthClassification(t *testing.T) {
+	refused := &mysql.MySQLError{Number: 1045, Message: "access denied"}
+	for name, tc := range map[string]struct {
+		err      error
+		wantAuth bool
+	}{
+		"a failed first ping": {err: fmt.Errorf("connect: %w", targetauth.Wrap(refused)), wantAuth: true},
+		"a failed query":      {err: fmt.Errorf("list: %w", refused), wantAuth: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newResolveTestClient("examplesql", "examplesql://shop", map[string]string{"shop": "shop_eu"})
+			client.customEngine = &quarantineEngine{err: tc.err}
+
+			_, listErr := client.ListPendingDrops(t.Context(), &ternv1.ListPendingDropsRequest{Database: "shop"})
+			_, restoreErr := client.RestorePendingDrop(t.Context(), &ternv1.RestorePendingDropRequest{Database: "shop", DropId: "drop-3e9b0c7d21a4f586"})
+			for _, err := range []error{listErr, restoreErr} {
+				require.Error(t, err)
+				_, isAuth := targetauth.ClassificationOf(err)
+				assert.Equal(t, tc.wantAuth, isAuth, err.Error())
+			}
+		})
+	}
 }
