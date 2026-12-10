@@ -270,6 +270,12 @@ func (e *Engine) WithPendingDrops(enabled bool) *Engine {
 	return e
 }
 
+// PendingDrops reports whether a planned DROP TABLE quarantines the table
+// rather than dropping it (WithPendingDrops), for wiring verification.
+func (e *Engine) PendingDrops() bool {
+	return e.pendingDrops
+}
+
 // TableSizeLimit exposes the native-safe ceiling for wiring verification and observability.
 func (e *Engine) TableSizeLimit() int64 {
 	return e.tableSizeLimit

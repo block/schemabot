@@ -6469,6 +6469,34 @@ func TestNewLocalClientConfiguresPostgresTableSizeLimit(t *testing.T) {
 	assert.Equal(t, int64(4<<30), eng.TableSizeLimit())
 }
 
+// A PostgreSQL drop is quarantined only when the server states the opt-in in
+// the pending_drops metadata key, as a MySQL drop is: the key absent or false
+// drops the table, so an embedder that never opted in never leaves quarantine
+// schemas on its targets.
+func TestNewLocalClientQuarantinesPostgresDropsOnlyWhenPendingDropsIsOn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		metadata map[string]string
+		want     bool
+	}{
+		"key absent":  {metadata: nil, want: false},
+		"turned off":  {metadata: map[string]string{"pending_drops": "false"}, want: false},
+		"turned on":   {metadata: map[string]string{"pending_drops": "true"}, want: true},
+		"other value": {metadata: map[string]string{"pending_drops": "yes"}, want: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := NewLocalClient(LocalConfig{
+				Database: "orders",
+				Type:     storage.DatabaseTypePostgres,
+				Metadata: tc.metadata,
+			}, nil, slog.Default())
+			require.NoError(t, err)
+			eng, ok := c.getEngine().(*postgresengine.Engine)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, eng.PendingDrops())
+		})
+	}
+}
+
 // The configured concurrent index bound reaches the PostgreSQL engine the
 // local client builds, so a configured value governs every concurrent build
 // instead of silently reverting to the default.

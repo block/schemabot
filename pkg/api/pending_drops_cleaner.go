@@ -18,9 +18,9 @@ import (
 const PendingDropsCleanupInterval = 6 * time.Hour
 
 // StartPendingDropsCleaner starts the background loop that permanently drops
-// expired quarantined tables from local-mode MySQL databases. It declines to
+// expired quarantined tables from local-mode MySQL and PostgreSQL databases. It declines to
 // start when the quarantine is off, when cleanup is disabled for this process,
-// when the configured retention cannot be parsed, or when no local MySQL
+// when the configured retention cannot be parsed, or when no local MySQL or PostgreSQL
 // targets are configured (gRPC-mode targets are cleaned by the deployment that
 // executes the schema changes). Each cause logs its own line.
 func (s *Service) StartPendingDropsCleaner(ctx context.Context) {
@@ -59,8 +59,8 @@ func (s *Service) StartPendingDropsCleaner(ctx context.Context) {
 		// The counts separate that from a process that executes against
 		// targets it never configured, which quarantines tables no cleaner
 		// will reach.
-		s.logger.Info("pending drops cleaner not started because no local MySQL database targets are configured; the deployment that executes against each target reaps it",
-			"routed_mysql_targets", routed,
+		s.logger.Info("pending drops cleaner not started because no local MySQL or PostgreSQL database targets are configured; the deployment that executes against each target reaps it",
+			"routed_targets", routed,
 		)
 		return
 	}
@@ -128,30 +128,30 @@ func (s *Service) runPendingDropsCleanupPass(ctx context.Context, retention time
 	targets, unresolved := s.pendingDropsTargets(ctx)
 	if len(targets) == 0 {
 		if unresolved > 0 {
-			return fmt.Errorf("resolve pending drops cleanup targets: %d local MySQL target(s) could not resolve DSN", unresolved)
+			return fmt.Errorf("resolve pending drops cleanup targets: %d local MySQL or PostgreSQL target(s) could not resolve DSN", unresolved)
 		}
-		s.logger.Warn("pending drops cleanup pass found no resolved local MySQL targets; targets with unresolved DSNs will retry on the next pass")
+		s.logger.Warn("pending drops cleanup pass found no resolved local MySQL or PostgreSQL targets; targets with unresolved DSNs will retry on the next pass")
 		return nil
 	}
 	cleaner := pendingdrops.NewCleaner(targets, retention, dryRun, s.logger)
 	if err := cleaner.Run(ctx); err != nil {
 		if unresolved > 0 {
-			return fmt.Errorf("clean resolved pending drops targets; %d local MySQL target(s) could not resolve DSN: %w", unresolved, err)
+			return fmt.Errorf("clean resolved pending drops targets; %d local MySQL or PostgreSQL target(s) could not resolve DSN: %w", unresolved, err)
 		}
 		return err
 	}
 	if unresolved > 0 {
-		return fmt.Errorf("resolve pending drops cleanup targets: %d local MySQL target(s) could not resolve DSN", unresolved)
+		return fmt.Errorf("resolve pending drops cleanup targets: %d local MySQL or PostgreSQL target(s) could not resolve DSN", unresolved)
 	}
 	return nil
 }
 
-// pendingDropsTargetCounts returns how many configured MySQL database targets
+// pendingDropsTargetCounts returns how many configured MySQL and PostgreSQL database targets
 // this process executes against itself (local) and how many it routes to
 // another deployment (routed). Only local targets are reapable from here; the
 // routed count tells an operator whether a process with no local targets is a
 // control plane whose deployments reap their own targets, or a process with no
-// MySQL topology at all.
+// MySQL or PostgreSQL topology at all.
 //
 // A multi-deployment environment routes to each of its deployments, so it
 // contributes one target per deployment: the count is of execution targets,
@@ -162,7 +162,7 @@ func (s *Service) runPendingDropsCleanupPass(ctx context.Context, retention time
 // counting it as routed would claim a deployment reaps it when none does.
 func (s *Service) pendingDropsTargetCounts() (local, routed int) {
 	for _, dbConfig := range s.config.DatabaseConfigs() {
-		if dbConfig.Type != storage.DatabaseTypeMySQL {
+		if !reapsPendingDrops(dbConfig.Type) {
 			continue
 		}
 		for _, envConfig := range dbConfig.Environments {
@@ -179,19 +179,31 @@ func (s *Service) pendingDropsTargetCounts() (local, routed int) {
 	return local, routed
 }
 
-// pendingDropsTargets resolves the local-mode MySQL databases the cleaner
-// inspects. The mysql type filter is a deliberate capability boundary, not an
-// incidental selection: the pending-drops quarantine is implemented with the
-// Go MySQL driver and MySQL-specific discovery, advisory locking, and DROP
-// statements, so targets of any other database family must never reach the
-// cleaner. Databases without a local DSN are executed by a remote deployment,
-// which owns quarantine cleanup for its own targets.
+// reapsPendingDrops reports whether the cleaner reaps databases of this type:
+// MySQL, whose quarantined tables sit in the _pending_drops database, and
+// PostgreSQL, whose quarantined tables each sit in a schema of their own. The
+// filter is a deliberate capability boundary: the cleaner's discovery,
+// locking, and drop statements exist only for these two, so a target of any
+// other family, such as Vitess with its own table lifecycle, never reaches it.
+func reapsPendingDrops(databaseType string) bool {
+	return databaseType == storage.DatabaseTypeMySQL || databaseType == storage.DatabaseTypePostgres
+}
+
+// pendingDropsTargets resolves the local-mode MySQL and PostgreSQL databases
+// the cleaner inspects (see reapsPendingDrops), each with the advisory locker
+// of its engine. Databases without a local DSN are executed by a remote
+// deployment, which owns quarantine cleanup for its own targets.
 func (s *Service) pendingDropsTargets(ctx context.Context) ([]pendingdrops.Target, int) {
 	var targets []pendingdrops.Target
 	var unresolved int
 	for dbName, dbConfig := range s.config.DatabaseConfigs() {
-		if dbConfig.Type != storage.DatabaseTypeMySQL {
+		if !reapsPendingDrops(dbConfig.Type) {
 			continue
+		}
+		postgres := dbConfig.Type == storage.DatabaseTypePostgres
+		var locker namedlock.Locker = namedlock.MySQL{}
+		if postgres {
+			locker = namedlock.Postgres{}
 		}
 		for envName, envConfig := range dbConfig.Environments {
 			if !envConfig.HasLocalDSN() {
@@ -212,7 +224,8 @@ func (s *Service) pendingDropsTargets(ctx context.Context) ([]pendingdrops.Targe
 				Database:    dbName,
 				Environment: envName,
 				DSN:         dsn,
-				Locker:      namedlock.MySQL{},
+				Postgres:    postgres,
+				Locker:      locker,
 			})
 		}
 	}

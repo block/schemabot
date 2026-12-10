@@ -1377,9 +1377,10 @@ installation, App, remaining quota, reserve, and reset time.
 
 ## Pending Drops
 
-For MySQL databases executed by the Spirit engine, `DROP TABLE` statements can
-be quarantined instead of executed: the table is renamed into a
-`_pending_drops` database on the target server with a timestamp prefix, and the
+For MySQL and PostgreSQL databases, `DROP TABLE` statements can be quarantined
+instead of executed. On MySQL the table is renamed into a `_pending_drops`
+database on the target server with a timestamp prefix; on PostgreSQL it is
+moved into a schema of its own named `_pending_drops_<timestamp>_<table>`. The
 data stays recoverable until a background cleaner permanently drops it after
 the retention period. See [Pending Drops](pending-drops.md) for the full
 lifecycle and recovery steps.
@@ -1406,11 +1407,11 @@ deployment owns cleanup for the same targets.
 it would drop without dropping them, which is useful when previewing a retention
 change.
 
-The cleaner only runs against local-mode MySQL databases (environments with a
-`dsn`). For databases routed to a remote deployment over gRPC, the control-plane
-process has no target DSN and cannot clean that target. Cleanup runs only if the
-remote deployment is also a SchemaBot server with the target configured as
-local-mode MySQL and `cleanup_enabled: true`.
+The cleaner only runs against local-mode MySQL and PostgreSQL databases
+(environments with a `dsn`). For databases routed to a remote deployment over
+gRPC, the control-plane process has no target DSN and cannot clean that target.
+Cleanup runs only if the remote deployment is also a SchemaBot server with the
+target configured in local mode and `cleanup_enabled: true`.
 
 ## Direct Execution
 
