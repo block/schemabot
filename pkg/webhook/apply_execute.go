@@ -1217,9 +1217,10 @@ func (h *Handler) postAutoConfirmDowngrade(
 // compareUnsafeConsent compares the unsafe changes of the re-plan a stop for
 // confirmation shows with those of consentPlan, the plan the apply's
 // --allow-unsafe was given against, and records the result on the comment, so
-// its apply-confirm carries the flag only when the re-plan has no unsafe
-// change consentPlan lacked. When the comparison cannot be made the comment
-// records none, and its apply-confirm leaves the flag out.
+// its apply-confirm carries the flag only when no target of the re-plan's round
+// has an unsafe change that target lacked in consentPlan's round. When the
+// comparison cannot be made the comment records none, and its apply-confirm
+// leaves the flag out.
 func (h *Handler) compareUnsafeConsent(ctx context.Context, commentData *templates.PlanCommentData, repo string, pr int,
 	planResp *apitypes.PlanResponse, environment string, consentPlan *storage.Plan, consentGivenOn string,
 ) {
@@ -1247,8 +1248,15 @@ func (h *Handler) compareUnsafeConsent(ctx context.Context, commentData *templat
 			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier)
 		return
 	}
+	notShown, err := h.roundUnsafeChangesNotShown(ctx, consentPlan, current, environment)
+	if err != nil {
+		h.logger.Warn("stop for confirmation leaves --allow-unsafe out of its apply-confirm: could not compare every target's unsafe changes in the re-plan's round with the round the flag was given against",
+			"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
+			"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier, "error", err)
+		return
+	}
 	commentData.UnsafeConsentComparedWith = consentGivenOn
-	commentData.UnsafeChangesNotShown = unsafeChangesNotShown(consentPlan, current)
+	commentData.UnsafeChangesNotShown = notShown
 	h.logger.Info("stop for confirmation compared the re-plan's unsafe changes with the plan --allow-unsafe was given against",
 		"repo", repo, "pr", pr, "database", commentData.Database, "database_type", commentData.DatabaseType,
 		"environment", environment, "plan_id", planResp.PlanID, "consent_plan_id", consentPlan.PlanIdentifier,

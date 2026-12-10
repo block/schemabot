@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -307,6 +308,57 @@ func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChang
 		})
 	}
 	return notShown
+}
+
+// roundUnsafeChangesNotShown is unsafeChangesNotShown over a whole rollout
+// round: the unsafe changes current's primary target would run that shown's did
+// not have, then those of each other target, found by comparing the plan each
+// target has in current's round with the plan it has in shown's round. A change
+// of another target names that target. A comparison that cannot be made returns
+// an error and no changes, so the caller leaves the opt-in out: the primary
+// target is not the one shown's plan reviewed, a round cannot be read, or a
+// target that now has an unsafe change had no plan in shown's round to hold it
+// against.
+func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current *storage.Plan, environment string) ([]templates.UnsafeChangeData, error) {
+	if primaryTargetChanged(shown, current) {
+		return nil, fmt.Errorf("plan %s was made for target %s, not the target of plan %s",
+			shown.PlanIdentifier, memberIDOf(shown), current.PlanIdentifier)
+	}
+	shownMembers, err := h.service.MemberPlansForReviewRound(ctx, shown, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", shown.PlanIdentifier, err)
+	}
+	currentMembers, err := h.service.MemberPlansForReviewRound(ctx, current, environment)
+	if err != nil {
+		return nil, fmt.Errorf("load the other targets' plans of round %s: %w", current.PlanIdentifier, err)
+	}
+	notShown := unsafeChangesNotShown(shown, current)
+	round := roundWithPrimary(current, currentMembers)
+	for _, member := range slices.Sorted(maps.Keys(currentMembers)) {
+		plan := currentMembers[member]
+		was, paired := shownMembers[member]
+		if !paired {
+			was = &storage.Plan{}
+		}
+		changes := unsafeChangesNotShown(was, plan)
+		if len(changes) == 0 {
+			continue
+		}
+		if !paired {
+			return nil, fmt.Errorf("target %s has unsafe changes but no plan in round %s to compare them with", member, shown.PlanIdentifier)
+		}
+		name := roundMemberName(plan, round)
+		for i := range changes {
+			changes[i].Targets = []string{name}
+		}
+		notShown = append(notShown, changes...)
+	}
+	return notShown, nil
+}
+
+// memberIDOf is the identity a plan's target has within its rollout round.
+func memberIDOf(plan *storage.Plan) string {
+	return routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}.MemberID()
 }
 
 // shardStatementEntries names each shard whose own statements differ between

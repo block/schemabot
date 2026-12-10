@@ -570,8 +570,7 @@ func objectsDifferenceReason(primary string, tables []string) string {
 }
 
 func primaryTargetChanged(pinned, current *storage.Plan) bool {
-	return (routing.ExecutionTarget{Deployment: pinned.Deployment, Target: pinned.Target}).MemberID() !=
-		(routing.ExecutionTarget{Deployment: current.Deployment, Target: current.Target}).MemberID()
+	return memberIDOf(pinned) != memberIDOf(current)
 }
 
 func (h *Handler) logConfirmedPrimaryTargetChanged(pinned, current *storage.Plan, environment string) {
