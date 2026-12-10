@@ -131,6 +131,7 @@ func TestApplyOperations(t *testing.T, h Harness) {
 
 		placements := map[string]int{}
 		claimedB := false
+		var copyingOnA int64
 		for range 3 {
 			claimed, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
 			require.NoError(t, err)
@@ -141,10 +142,29 @@ func TestApplyOperations(t *testing.T, h Harness) {
 			claimedB = claimedB || claimed.ID == hostB
 			if claimed.Placement == "host-a" {
 				assert.True(t, hostA[claimed.ID])
+				copyingOnA = claimed.ID
 			}
 		}
 		assert.Equal(t, map[string]int{"host-a": 1, "host-b": 1}, placements)
 		assert.True(t, claimedB, "the shard on the idle host starts rather than waiting behind host-a")
+
+		// A held deferred cutover leaves the operation running with its table
+		// waiting for the operator, which frees host-a for its other shard.
+		// host-b's shard finishes first so the driver cap has room.
+		require.NotZero(t, copyingOnA)
+		require.NoError(t, store.ApplyOperations().MarkCompleted(ctx, hostB))
+		now := time.Now()
+		_, err = store.Tasks().Create(ctx, &storage.Task{
+			TaskIdentifier: "task_placement_parked", ApplyID: apply.ID, ApplyOperationID: &copyingOnA, PlanID: apply.PlanID,
+			Database: apply.Database, DatabaseType: apply.DatabaseType, Environment: apply.Environment, Engine: apply.Engine,
+			TableName: "orders", State: state.Task.WaitingForCutover, Options: []byte("{}"), CreatedAt: now, UpdatedAt: now,
+		})
+		require.NoError(t, err)
+		next, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver")
+		require.NoError(t, err)
+		require.NotNil(t, next, "the parked shard frees host-a")
+		assert.True(t, hostA[next.ID])
+		assert.NotEqual(t, copyingOnA, next.ID)
 	})
 
 	// Insert_RolloutStepRoundTrips verifies that a row inserted with a table

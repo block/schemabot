@@ -1819,6 +1819,25 @@ func placementCopyingStates() []string {
 	}
 }
 
+// placementCopyingTaskStates are the task states in which a table's copy may
+// still be running or about to run. A sibling in a copying state whose tasks
+// have all left these states has finished copying: under a manual deferred
+// cutover its driver keeps the claim and the operation stays running while
+// every table waits for the operator, and that sibling must not hold the
+// placement, or the shard that shares its host could never copy and reach
+// the cutover with it. A state missing here frees the placement early, which
+// the soft gate tolerates; it never strands a shard.
+func placementCopyingTaskStates() []string {
+	return []string{
+		state.Task.Pending,
+		state.Task.Running,
+		state.Task.Recovering,
+		state.Task.CatchingUp,
+		state.Task.Checksumming,
+		state.Task.PostChecksum,
+	}
+}
+
 // placementGateSQL excludes an operation that would start a copy while a
 // sibling of the same apply is copying on its placement. An engine names a
 // placement for each shard it plans, such as the host that serves it, and an
@@ -1831,7 +1850,9 @@ func placementCopyingStates() []string {
 // A sibling counts by its state, not by its lease. A copy keeps running on
 // its host after the driver that dispatched it dies, so a stale lease does not
 // free the placement. The exception is failed_retryable, which is copying only
-// while a driver redispatches it, so it counts only under a fresh lease.
+// while a driver redispatches it, so it counts only under a fresh lease. A
+// sibling in a copying state whose tasks have all finished copying (see
+// placementCopyingTaskStates) does not count either; one with no tasks does.
 //
 // It gates only the arms that start a copy, never crash recovery. A row it
 // holds back is pending, stopped, or awaiting a retry, none of which counts,
@@ -1839,9 +1860,10 @@ func placementCopyingStates() []string {
 // recovery re-leases them, so the placement always frees and no operation is
 // stranded behind another.
 //
-// It begins with AND, takes two format arguments in order: the copying-state
-// placeholder list and the dialect's staleness cutoff expression, and binds
-// one argument per copying state and then failed_retryable.
+// It begins with AND, takes three format arguments in order: the copying-state
+// placeholder list, the copying task-state placeholder list, and the dialect's
+// staleness cutoff expression. It binds one argument per copying state, one
+// per copying task state, and then failed_retryable.
 const placementGateSQL = `
 				AND (
 					apply_operations.placement = ''
@@ -1852,7 +1874,22 @@ const placementGateSQL = `
 							AND copying_here.placement = apply_operations.placement
 							AND copying_here.id <> apply_operations.id
 							AND (
-								copying_here.state IN (%s)
+								(
+									copying_here.state IN (%s)
+									AND (
+										NOT EXISTS (
+											SELECT 1
+											FROM tasks AS op_task
+											WHERE op_task.apply_operation_id = copying_here.id
+										)
+										OR EXISTS (
+											SELECT 1
+											FROM tasks AS copying_task
+											WHERE copying_task.apply_operation_id = copying_here.id
+												AND copying_task.state IN (%s)
+										)
+									)
+								)
 								OR (
 									copying_here.state = ?
 									AND copying_here.lease_owner <> ''
@@ -1866,8 +1903,10 @@ const placementGateSQL = `
 // positional arguments.
 func placementGateClause(staleClaimCutoff string) (string, []any) {
 	copying := placementCopyingStates()
-	clause := fmt.Sprintf(placementGateSQL, placeholders(len(copying)), staleClaimCutoff)
-	return clause, append(stringArgs(copying), state.ApplyOperation.FailedRetryable)
+	copyingTasks := placementCopyingTaskStates()
+	clause := fmt.Sprintf(placementGateSQL, placeholders(len(copying)), placeholders(len(copyingTasks)), staleClaimCutoff)
+	args := append(stringArgs(copying), stringArgs(copyingTasks)...)
+	return clause, append(args, state.ApplyOperation.FailedRetryable)
 }
 
 // deploymentLeaseCountSQL is freshLeaseCountSQL for one deployment of one

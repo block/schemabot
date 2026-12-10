@@ -134,6 +134,58 @@ func TestApplyOperationStore_FindNextApplyOperation_CutoverWaitFreesPlacement(t 
 	assert.Equal(t, waiting, claimed[0].ID)
 }
 
+// insertOperationTask records one table of the operation in the given task
+// state and returns the task's identifier.
+func insertOperationTask(t *testing.T, store *Storage, apply *storage.Apply, operationID int64, table, taskState string) string {
+	t.Helper()
+	now := time.Now()
+	identifier := "task_" + table
+	_, err := store.Tasks().Create(t.Context(), &storage.Task{
+		TaskIdentifier: identifier, ApplyID: apply.ID, ApplyOperationID: &operationID, PlanID: apply.PlanID,
+		Database: apply.Database, DatabaseType: apply.DatabaseType, Environment: apply.Environment, Engine: apply.Engine,
+		TableName: table, State: taskState, Options: []byte("{}"), CreatedAt: now, UpdatedAt: now,
+	})
+	require.NoError(t, err)
+	return identifier
+}
+
+// Under a manual deferred cutover the driver keeps its claim while the shard
+// waits for the operator, so the operation stays running. Its table has
+// finished copying, though, so the shard that shares its host starts its copy
+// and both shards can reach the cutover. While the table is still copying,
+// the second shard waits.
+func TestApplyOperationStore_FindNextApplyOperation_DeferredCutoverFreesPlacement(t *testing.T) {
+	clearTables(t)
+	ctx := t.Context()
+	store := NewMySQL(testDB, storage.WithMaxDriversPerApply(8))
+
+	lock := createTestLock(t, store, "deferreddb", "mysql")
+	apply := createTestApply(t, store, lock, "apply_op_placement_deferred", 1)
+	insertPlacedOperation(t, store, apply.ID, "commerce/-80/orders", "host-a")
+	insertPlacedOperation(t, store, apply.ID, "commerce/80-/orders", "host-a")
+
+	first := drainOperationClaims(t, store, 5)
+	require.Len(t, first, 1)
+	copying := first[0]
+	taskID := insertOperationTask(t, store, apply, copying.ID, "orders", state.Task.Running)
+	assert.Empty(t, drainOperationClaims(t, store, 5), "the second shard waits while the first copies")
+
+	task, err := store.Tasks().Get(ctx, taskID)
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	task.State = state.Task.WaitingForCutover
+	require.NoError(t, store.Tasks().Update(ctx, task))
+	held, err := store.ApplyOperations().Get(ctx, copying.ID)
+	require.NoError(t, err)
+	require.NotNil(t, held)
+	require.Equal(t, state.ApplyOperation.Running, held.State, "the held claim leaves the operation running")
+
+	next := drainOperationClaims(t, store, 5)
+	require.Len(t, next, 1, "the parked shard frees host-a for the other shard")
+	assert.NotEqual(t, copying.ID, next[0].ID)
+	assert.Equal(t, "host-a", next[0].Placement)
+}
+
 // A copy whose driver died keeps running on its host, so its placement stays
 // held until crash recovery re-leases it. Recovery itself is never held back
 // by the placement, even when two copies already share one host, so neither
