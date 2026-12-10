@@ -173,7 +173,7 @@ func TestCleanerSkipsAPostgresTargetWhoseCleanupLockIsHeld(t *testing.T) {
 	holder, err := db.Conn(t.Context())
 	require.NoError(t, err)
 	defer utils.CloseAndLog(holder)
-	acquired, err := namedlock.Postgres{}.Acquire(t.Context(), holder, targetLockName(cleaner.targets[0]), 0)
+	acquired, err := namedlock.Postgres{}.Acquire(t.Context(), holder, serverLockName, 0)
 	require.NoError(t, err)
 	require.True(t, acquired, "the other instance takes the cleanup lock first")
 
