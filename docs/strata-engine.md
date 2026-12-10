@@ -91,10 +91,13 @@ databases map to one keyspace.
 
 ### Shard selection (phased applies)
 
-The `ApplyRequest.target_shards` proto field is reserved for phased/canary
-rollouts — applying to a subset of shards first, then the rest. It is not yet
-sent by SchemaBot or honored by the apply; wiring it and sequencing waves is
-future work.
+A plan can be narrowed to some shards first (`schemabot plan --shard`) when the
+deployment reports that its engine applies a plan to a subset of shards
+(`PlanResponse.applies_shard_subsets`). The apply of that plan runs only the
+named shards' work, each dispatched with its shard in
+`ApplyRequest.target_shards`, and holds each keyspace's finalizer. A later apply
+of every shard runs the rest and the finalizer. Each wave is its own apply,
+started by the operator.
 
 ## Progress and control
 
@@ -132,8 +135,7 @@ that target from the topology.
 
 ## Non-goals (for now)
 
-- Phased/canary wave sequencing. The `ApplyRequest.target_shards` proto field is
-  reserved as the hook, but it is not yet sent or honored.
+- Automatic wave sequencing. An operator starts each wave as its own apply.
 - `Revert` and `SkipRevert` for strata (unsupported, as for MySQL/Spirit).
 - In-process (local-mode) execution. Strata runs remotely today; local mode
   could be added later.

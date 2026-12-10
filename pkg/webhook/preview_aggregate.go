@@ -119,7 +119,7 @@ func PreviewAggregateCheckRollout() string {
 	narrowed := &storage.Check{
 		DatabaseType: "mysql", DatabaseName: "orders", HasChanges: true,
 		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired,
-		BlockingReason: narrowedApplyBlock.blockingReason, ChangeSummary: narrowedApplyCompletedSummary("shop-002"),
+		BlockingReason: narrowedApplyBlock.blockingReason, ChangeSummary: narrowedApplyCompletedSummary(targetScope("shop-002")),
 	}
 	const applyID = 7
 	running := row(checkStatusInProgress, "", reviewDriftOutcome{state: driftClean, work: rest, dispatchesApply: true})
